@@ -164,7 +164,9 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994).
+    /// own sketch (`direction`, #6994). `whole`: a curve that runs on round the face is kept or
+    /// left out whole, not cut to the side the projection meets first (a design saved by 0.69.0
+    /// or before, whose line across a whole cylinder is a closed ring and stays one).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -172,6 +174,8 @@ pub enum LinkSource {
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
@@ -208,6 +212,9 @@ pub enum LinkSource {
         angle: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font: Option<String>,
+        /// Custom text colour in RGB (none: use the current theme colour).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<[u8; 3]>,
         /// Bold or italic, alignment, spacing and the curve the text follows.
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
@@ -1732,6 +1739,41 @@ impl Sketch {
         self.geometry_present(geom, LinkKind::Intersect, Some((source, placement)))
     }
 
+    /// The links whose curves already show the curves of `geom`, laid out as a new link of `kind`
+    /// would be, each once in the order first met: the references a Project or Intersect refused
+    /// as already in the sketch names, so the user finds the outline there (#34593). Curves match
+    /// as in [`Sketch::link_geometry_present`]; points on their own name no link.
+    pub fn links_showing(&self, geom: &[LinkGeom], kind: LinkKind) -> Vec<String> {
+        let Ok(lay) = layout(geom, kind) else { return Vec::new() };
+        let mut out: Vec<String> = Vec::new();
+        for c in &lay.curves {
+            if let Some(link) = self.linked_curve_on(&lay, c).and_then(|i| self.curves.get(i)).and_then(|k| k.link.clone())
+                && !out.contains(&link)
+            {
+                out.push(link);
+            }
+        }
+        out
+    }
+
+    /// The index of the first linked curve lying on `c` of `lay`: lines with either end first,
+    /// circles by centre and radius, arcs by centre and ends; other curves never match.
+    fn linked_curve_on(&self, lay: &Layout, c: &LCurve) -> Option<usize> {
+        let at = |i: usize| self.points.get(i).map(|p| p.pos);
+        let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
+        self.curves.iter().position(|k| {
+            k.link.is_some()
+                && match (c, &k.kind) {
+                    (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => {
+                        (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p)))
+                    }
+                    (&LCurve::Circle(c, r), CurveKind::Circle { c: p, r: s }) => near(c, at(*p)) && (r - s).abs() <= MERGE_TOL,
+                    (&LCurve::Arc(c, a, b), CurveKind::Arc { c: p, a: q, b: e }) => near(c, at(*p)) && near(a, at(*q)) && near(b, at(*e)),
+                    _ => false,
+                }
+        })
+    }
+
     /// `kind` lays `geom` out as a new link of that kind would be (see [`layout`]). With
     /// `source` (Intersect), points on their own count, and only those of links that read the
     /// same reference as `source` (see [`same_reference`]).
@@ -1745,17 +1787,8 @@ impl Sketch {
         if !points && (lay.curves.is_empty() || !lay.lone.is_empty()) {
             return false;
         }
-        let at = |i: usize| self.points.get(i).map(|p| p.pos);
         let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
-        let curve_present = |c: &LCurve| {
-            self.curves.iter().filter(|k| k.link.is_some()).any(|k| match (c, &k.kind) {
-                (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p))),
-                (&LCurve::Circle(c, r), CurveKind::Circle { c: p, r: s }) => near(c, at(*p)) && (r - s).abs() <= MERGE_TOL,
-                (&LCurve::Arc(c, a, b), CurveKind::Arc { c: p, a: q, b: e }) => near(c, at(*p)) && near(a, at(*q)) && near(b, at(*e)),
-                _ => false,
-            })
-        };
-        if !lay.curves.iter().all(curve_present) {
+        if !lay.curves.iter().all(|c| self.linked_curve_on(&lay, c).is_some()) {
             return false;
         }
         // Only a linked point on its own counts: the end or centre of a linked curve (the border

@@ -745,6 +745,28 @@ pub fn no_window_message(error: &str, settings: Option<&Path>) -> String {
     )
 }
 
+/// This is the 32-bit Windows program. Direct3D 12 refuses every pipeline there on current Windows,
+/// also on the software renderer: wgpu lays out their settings wrongly in 32-bit programs
+/// (gfx-rs/wgpu#11520, #37249). Remove what depends on this when the wgpu we use has the fix.
+pub const PROGRAM_32_BIT: bool = cfg!(all(target_os = "windows", target_arch = "x86"));
+
+/// The message when the 32-bit SolidCraft can't open its window on 64-bit Windows, which can run
+/// the 64-bit download. `windows` is `PROCESSOR_ARCHITEW6432`, which Windows sets only for a 32-bit
+/// program on a 64-bit system, to that system's processor. `None` on a 32-bit PC.
+pub fn needs_64_bit_message(error: &str, program_32_bit: bool, windows: Option<&str>) -> Option<String> {
+    let installer = match windows.filter(|_| program_32_bit)?.trim().to_ascii_uppercase().as_str() {
+        "AMD64" => "solidcraft-windows-x64.msi",
+        "ARM64" => "solidcraft-windows-arm64.msi",
+        _ => return None,
+    };
+    Some(format!(
+        "This is the 32-bit SolidCraft, and it can't open its window on this PC.\n\n\
+         Your Windows is 64-bit, so install the 64-bit SolidCraft instead:\n\
+         https://github.com/tangency-labs/solidcraft/releases/latest/download/{installer}\n\n\
+         {error}"
+    ))
+}
+
 /// `solidcraft --open-url LINK`, as the system starts SolidCraft for a `solidcraft://` link
 /// (Windows' `--open-url "%1"`, the Linux handler entry's `--open-url %u`). `None`: no
 /// `--open-url`, an ordinary launch. `Some(link)`: the argument right after the first
@@ -1445,7 +1467,7 @@ mod tests {
 
     /// #4164: two windows saving at once leave `app.ron` holding one whole save, never a short
     /// save with a longer one's tail behind it, and no temporary files. A window starting
-    /// meanwhile reads one whole save too, reading the way a window does (`eframe::read_settings`).
+    /// meanwhile reads one whole save too, reading the way a window does (`settings_file::read`).
     #[test]
     fn settings_saved_at_once_from_two_windows_stay_whole() {
         let keys = ["solidcraft.prefs"];
@@ -1459,18 +1481,20 @@ mod tests {
         };
         let (long, short) = (save(200_000), save(10));
         let whole = |text: &str| ron::from_str::<std::collections::HashMap<String, String>>(text).is_ok_and(|kv| kv == long || kv == short);
-        eframe::save_to_disk(&path, &short);
+        crate::settings_file::save(&path, &short);
         let saving = std::sync::atomic::AtomicBool::new(true);
         let damaged = std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 let mut damaged = 0;
                 while saving.load(std::sync::atomic::Ordering::Relaxed) {
-                    damaged += usize::from(!eframe::read_settings(&path).is_ok_and(|t| whole(&t)));
+                    damaged += usize::from(!crate::settings_file::read(&path).is_ok_and(|t| whole(&t)));
                 }
                 damaged
             });
-            let writers: Vec<_> =
-                [&long, &short, &long, &short].into_iter().map(|kv| s.spawn(|| (0..40).for_each(|_| eframe::save_to_disk(&path, kv)))).collect();
+            let writers: Vec<_> = [&long, &short, &long, &short]
+                .into_iter()
+                .map(|kv| s.spawn(|| (0..40).for_each(|_| crate::settings_file::save(&path, kv))))
+                .collect();
             writers.into_iter().for_each(|w| w.join().unwrap());
             saving.store(false, std::sync::atomic::Ordering::Relaxed);
             reader.join().unwrap()
@@ -1490,7 +1514,7 @@ mod tests {
         let path = d.join("app.ron");
         // A folder with something in it can't be replaced by a file, so every rename fails.
         std::fs::create_dir_all(path.join("inside")).unwrap();
-        eframe::save_to_disk(&path, &std::collections::HashMap::from([("k".to_string(), "v".to_string())]));
+        crate::settings_file::save(&path, &std::collections::HashMap::from([("k".to_string(), "v".to_string())]));
         assert!(path.join("inside").is_dir(), "what was there stays");
         let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["app.ron"], "no temporary files are left");
@@ -1566,6 +1590,15 @@ mod tests {
     fn the_message_names_the_settings_folder_and_safe_mode() {
         let m = no_window_message("no adapter", Some(Path::new("/x/SolidCraft")));
         assert!(m.contains("no adapter") && m.contains("/x/SolidCraft") && m.contains("--safe-mode"));
+    }
+
+    #[test]
+    fn only_the_32_bit_app_on_64_bit_windows_is_told_to_install_the_64_bit_one() {
+        let x64 = needs_64_bit_message("why", true, Some("AMD64")).unwrap();
+        assert!(x64.contains("/solidcraft-windows-x64.msi") && x64.contains("why"), "{x64}");
+        assert!(needs_64_bit_message("why", true, Some("ARM64")).unwrap().contains("/solidcraft-windows-arm64.msi"));
+        assert_eq!(needs_64_bit_message("why", true, None), None, "a 32-bit PC can't run it");
+        assert_eq!(needs_64_bit_message("why", false, Some("AMD64")), None, "already the 64-bit app");
     }
 
     #[test]

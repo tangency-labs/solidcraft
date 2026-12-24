@@ -63,7 +63,7 @@ const WIDEN_ABS: f64 = 1.0e-300;
 /// less than `f64::MIN_POSITIVE`, 2.2250738585072014e-308).
 const WIDEN_TINY: f64 = 9.0e-293;
 /// Below this, `|x| * WIDEN_REL` is strictly under half an ulp of [`WIDEN_ABS`]
-/// (`0.5 * 2^-1050 ~= 3.913e-317`, `1.7e-301 * 2.3e-16 = 3.91e-317`), so
+/// (`2^-1050 ~= 8.29e-317`; `1.7e-301 * 2.3e-16 = 3.91e-317`), so
 /// `|x| * WIDEN_REL + WIDEN_ABS == WIDEN_ABS` bit for bit.
 const WIDEN_ABS_FLOOR: f64 = 1.7e-301;
 /// Exact bit pattern of [`widening_tiny`] at [`WIDEN_ABS`] (`1.0e-300`), the most frequent

@@ -2322,6 +2322,74 @@ fn a_lune_between_two_poles_keeps_its_width_round_the_axis() {
     }
 }
 
+/// [`form::extent`] takes a lune between two poles as the narrower of the two its meridians
+/// bound, whichever way its loop runs. [`form::extent_by_side`], for a loop known to run the right
+/// way round, takes the one on the loop's left: `width` up the far meridian and down the near
+/// one, the rest of the turn the other way, from wherever the loop starts.
+#[test]
+fn a_lune_whose_loop_is_settled_is_as_wide_as_the_loop_says() {
+    let r = 10.0f64;
+    let sphere = Surface::Sphere {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: r,
+    };
+    let meridian = |a: f64| Curve::Circle {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [det::cos(a), det::sin(a), 0.],
+            y_axis: [0., 0., 1.],
+        },
+        radius: r,
+    };
+    let (half, whole) = ([-FRAC_PI_2, FRAC_PI_2], TAU);
+    for near in [0.0, 1.0, -0.05, 6.2] {
+        for width in [0.2, 3.0, 3.2, 4.7, 6.2] {
+            let (a, b) = (meridian(near), meridian(near + width));
+            for (name, lune, expected) in [
+                (
+                    "up far, down near",
+                    vec![(&b, half, true), (&a, half, false)],
+                    width,
+                ),
+                (
+                    "up near, down far",
+                    vec![(&a, half, true), (&b, half, false)],
+                    whole - width,
+                ),
+                (
+                    "from the far one's middle",
+                    vec![
+                        (&b, [0., FRAC_PI_2], true),
+                        (&a, half, false),
+                        (&b, [-FRAC_PI_2, 0.], true),
+                    ],
+                    width,
+                ),
+            ] {
+                let wide = |found: [[f64; 2]; 2]| found[0][1] - found[0][0];
+                let by_side = form::extent_by_side(&sphere, std::slice::from_ref(&lune), 1e-9)
+                    .unwrap()
+                    .expect("an extent");
+                assert!(
+                    (wide(by_side) - expected).abs() < 1e-9,
+                    "{near}, {width}, {name}: {by_side:?}"
+                );
+                let nearest = form::extent(&sphere, &[lune], 1e-9)
+                    .unwrap()
+                    .expect("an extent");
+                assert!(
+                    (wide(nearest) - width.min(whole - width)).abs() < 1e-9,
+                    "{near}, {width}, {name}: {nearest:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn attachment_residuals_keep_derivatives_of_the_point_and_the_moving_curve() {
     use super::constraint::{self as k, Dual, Num, V};
@@ -2598,4 +2666,81 @@ fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller(
         assert_eq!(d, [Vec3::new(speed, -1.0, 0.0), Vec3::ZERO, Vec3::ZERO]);
     }
     assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
+}
+
+/// Spline knots retain their own domain when a trim window is unwrapped by a period.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [
+        (9., 0.),
+        (9., 2.),
+        (7., 2.),
+        (5., 2.),
+        (5., 0.),
+        (5., -2.),
+        (7., -2.),
+        (9., -2.),
+        (9., 0.),
+    ];
+    // Independent closed rational quadratic circle on a deliberately nonangular domain.
+    let knots = vec![10., 10., 10., 11., 11., 12., 12., 13., 13., 14., 14., 14.];
+    let homogeneous: Vec<[f64; 4]> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, z))| {
+            let weight = if i % 2 == 0 { 1.0 } else { w };
+            [x * weight, 0.0, z * weight, weight]
+        })
+        .collect();
+    // Pin the producer's contract directly, independently of any importer fallback.
+    for forward in [false, true] {
+        let label = Surface::PlacedRevolution {
+            profile: Box::new(Curve::RationalSpline {
+                knots: knots.clone(),
+                homogeneous: homogeneous.clone(),
+            }),
+            origin: [0.; 3],
+            axis: [0., 0., 1.],
+            matrix: [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [0., 0., 0., 1.],
+            ],
+            forward,
+        };
+        let extent = if forward {
+            [[6., 10.], [0., 2. * PI]]
+        } else {
+            [[0., 2. * PI], [6., 10.]]
+        };
+        let (_, domain) = form::surface_within(&label, extent, 1e-5).unwrap();
+        assert_eq!(domain[usize::from(!forward)], [10., 14.]);
+    }
+}
+
+/// A point off a surface along its normal has its foot where it left it; one moved sideways as
+/// well (by 0.5, far past the 1e-9 reach) has not, so a projection clamped onto a boundary is
+/// told from a true foot. Read on a cylinder at a general (u, v): the normal there is
+/// ∂S/∂u × ∂S/∂v, and a step along ∂S/∂u made unit lies in the tangent plane.
+#[test]
+fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
+    let cylinder = SurfaceEval::new(&Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    })
+    .unwrap();
+    let uv = [0.7, 1.3];
+    let (q, su, sv) = cylinder.derivs(uv[0], uv[1]).unwrap();
+    let n = su.cross(sv);
+    let n = n * (1.0 / n.length());
+    let t = su * (1.0 / su.length());
+    assert_eq!(cylinder.is_foot(uv, q + n * 3.0, 1e-9), Some(true));
+    assert_eq!(cylinder.is_foot(uv, q - n * 0.5, 1e-9), Some(true));
+    assert_eq!(
+        cylinder.is_foot(uv, q + n * 3.0 + t * 0.5, 1e-9),
+        Some(false)
+    );
 }

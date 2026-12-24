@@ -88,237 +88,224 @@ pub fn span(u: &[f64], p: usize, n: usize, x: f64) -> usize {
     k
 }
 
-/// Maximum curve/derivative degree handled on the stack without heap allocations.
-const STACK_DEG: usize = 7;
-/// Buffer stride for degrees up to [`STACK_DEG`].
-const STACK_CAP: usize = STACK_DEG + 1;
+/// Maximum B-spline degree handled with stack buffers in [`ders_basis_into`].
+pub(crate) const MAX_STACK_DEG: usize = 8;
+const MAX_STACK_DIM: usize = MAX_STACK_DEG + 1;
 
-/// Fixed-stride mutable slice view of a row-major matrix, matching [`Mat`]'s signed indexing.
-struct MatMut<'a, T> {
-    cols: usize,
-    data: &'a mut [T],
-}
-
-impl<T: GnScalar> MatMut<'_, T> {
-    #[inline]
-    fn index(&self, i: isize, j: isize) -> Option<usize> {
-        let i = usize::try_from(i).ok()?;
-        let j = usize::try_from(j).ok()?;
-        if j >= self.cols {
-            return None;
-        }
-        Some(i * self.cols + j)
-    }
-
-    #[inline]
-    fn at(&self, i: isize, j: isize) -> T {
-        self.index(i, j)
-            .and_then(|x| self.data.get(x))
-            .copied()
-            .unwrap_or_else(|| T::of(0.0))
-    }
-
-    #[inline]
-    fn set(&mut self, i: isize, j: isize, v: T) {
-        if let Some(x) = self.index(i, j).and_then(|x| self.data.get_mut(x)) {
-            *x = v;
-        }
-    }
-}
-
-/// Core `ders_basis` kernel writing `(d + 1) x (p + 1)` row-major entries into `ders_out`
-/// using caller-supplied scratch slices (stack arrays for `p <= STACK_DEG`, heap otherwise).
+/// Shared B-spline basis-derivative recurrence operating on caller-provided scratch slices
+/// (`ndu` of length `(p + 1)^2`, `left`/`right` of length `p + 1`, `a` of length `2 * (p + 1)`).
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn ders_basis_core<T: GnScalar>(
+fn ders_basis_with_scratch<T: GnScalar>(
     u: &[f64],
     k: usize,
     p: usize,
     x: T,
     d: usize,
-    ndu_buf: &mut [T],
+    ndu: &mut [T],
     left: &mut [T],
     right: &mut [T],
-    a_buf: &mut [T],
-    ders_out: &mut [T],
+    a: &mut [T],
+    out: &mut [T],
 ) {
-    let (k, p) = (k as isize, p as isize);
-    let pu = p as usize;
-    let cols = pu + 1;
-    let mut ndu = MatMut {
-        cols,
-        data: ndu_buf,
-    };
-    let at = |v: &[T], i: isize| {
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| v.get(i))
-            .copied()
-            .unwrap_or_else(|| T::of(0.0))
-    };
-    let put = |v: &mut [T], i: isize, val: T| {
-        if let Some(y) = usize::try_from(i).ok().and_then(|i| v.get_mut(i)) {
-            *y = val;
+    let stride = p + 1;
+    let zero = T::of(0.0);
+    let ki = k as isize;
+    let at = |s: &[T], idx: usize| s.get(idx).copied().unwrap_or(zero);
+    let set = |s: &mut [T], idx: usize, v: T| {
+        if let Some(slot) = s.get_mut(idx) {
+            *slot = v;
         }
     };
-    ndu.set(0, 0, T::of(1.0));
+    set(ndu, 0, T::of(1.0));
     for j in 1..=p {
-        put(left, j, x - T::of(knot(u, k + 1 - j)));
-        put(right, j, T::of(knot(u, k + j)) - x);
-        let mut saved = T::of(0.0);
+        let ji = j as isize;
+        set(left, j, x - T::of(knot(u, ki + 1 - ji)));
+        set(right, j, T::of(knot(u, ki + ji)) - x);
+        let mut saved = zero;
         for r in 0..j {
+            let ri = r as isize;
             // the knots are exact: their difference is rounded in T (outward for an
             // interval), never as a double first (#2559)
-            ndu.set(
-                j,
-                r,
-                T::of(knot(u, k + r + 1)) - T::of(knot(u, k + 1 - j + r)),
-            );
-            let temp = ndu.at(r, j - 1) / ndu.at(j, r);
-            ndu.set(r, j, saved + at(right, r + 1) * temp);
+            let denom = T::of(knot(u, ki + ri + 1)) - T::of(knot(u, ki + 1 - ji + ri));
+            set(ndu, j * stride + r, denom);
+            let temp = at(ndu, r * stride + (j - 1)) / denom;
+            set(ndu, r * stride + j, saved + at(right, r + 1) * temp);
             saved = at(left, j - r) * temp;
         }
-        ndu.set(j, j, saved);
+        set(ndu, j * stride + j, saved);
     }
-    let mut ders = MatMut {
-        cols,
-        data: ders_out,
-    };
     for j in 0..=p {
-        ders.set(0, j, ndu.at(j, p));
+        set(out, j, at(ndu, j * stride + p));
     }
-    let mut a = MatMut { cols, data: a_buf };
-    let du = if (d as isize) < p { d as isize } else { p };
+    let du = d.min(p);
     for r in 0..=p {
-        let (mut s1, mut s2) = (0_isize, 1_isize);
-        a.set(0, 0, T::of(1.0));
+        let (mut s1, mut s2) = (0usize, 1usize);
+        set(a, 0, T::of(1.0));
         for kk in 1..=du {
-            let mut dd = T::of(0.0);
-            let rk = r - kk;
+            let mut dd = zero;
+            let rk = r as isize - kk as isize;
             let pk = p - kk;
             if r >= kk {
-                a.set(s2, 0, a.at(s1, 0) / ndu.at(pk + 1, rk));
-                dd = a.at(s2, 0) * ndu.at(rk, pk);
+                let rku = rk as usize;
+                let v = at(a, s1 * stride) / at(ndu, (pk + 1) * stride + rku);
+                set(a, s2 * stride, v);
+                dd = v * at(ndu, rku * stride + pk);
             }
-            let j1 = if rk >= -1 { 1 } else { -rk };
-            let j2 = if r - 1 <= pk { kk - 1 } else { p - r };
+            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+            let j2 = if (r as isize) - 1 <= pk as isize {
+                kk - 1
+            } else {
+                p - r
+            };
             for j in j1..=j2 {
-                a.set(
-                    s2,
-                    j,
-                    (a.at(s1, j) - a.at(s1, j - 1)) / ndu.at(pk + 1, rk + j),
-                );
-                dd = dd + a.at(s2, j) * ndu.at(rk + j, pk);
+                let rkj = (rk + j as isize) as usize;
+                let v = (at(a, s1 * stride + j) - at(a, s1 * stride + (j - 1)))
+                    / at(ndu, (pk + 1) * stride + rkj);
+                set(a, s2 * stride + j, v);
+                dd = dd + v * at(ndu, rkj * stride + pk);
             }
             if r <= pk {
-                a.set(s2, kk, (T::of(0.0) - a.at(s1, kk - 1)) / ndu.at(pk + 1, r));
-                dd = dd + a.at(s2, kk) * ndu.at(r, pk);
+                let v = (zero - at(a, s1 * stride + (kk - 1))) / at(ndu, (pk + 1) * stride + r);
+                set(a, s2 * stride + kk, v);
+                dd = dd + v * at(ndu, r * stride + pk);
             }
-            ders.set(kk, r, dd);
+            set(out, kk * stride + r, dd);
             core::mem::swap(&mut s1, &mut s2);
         }
     }
     let mut f = p as f64;
     for kk in 1..=du {
+        let tf = T::of(f);
+        let row = kk * stride;
         for j in 0..=p {
-            ders.set(kk, j, ders.at(kk, j) * T::of(f));
+            let v = at(out, row + j) * tf;
+            set(out, row + j, v);
         }
         f *= (p - kk) as f64;
     }
 }
 
-/// Evaluates `ders_basis` into caller-owned row-major slice `ders_out` (length `(d + 1) * (p + 1)`),
-/// keeping all scratch storage on the stack for `p <= STACK_DEG`.
-pub(crate) fn ders_basis_into_slice<T: GnScalar>(
+/// Fast path of [`ders_basis_into`] for `p <= 3` (compact 4-element scratch buffers).
+fn ders_basis_into_deg3<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize, out: &mut [T]) {
+    const DIM: usize = 4;
+    let zero = T::of(0.0);
+    let mut ndu = [zero; DIM * DIM];
+    let mut left = [zero; DIM];
+    let mut right = [zero; DIM];
+    let mut a = [zero; 2 * DIM];
+    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
+}
+
+/// Heap-backed fallback of [`ders_basis_into`] for `p > MAX_STACK_DEG`.
+fn ders_basis_into_heap<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize, out: &mut [T]) {
+    let stride = p + 1;
+    let zero = T::of(0.0);
+    let mut ndu = vec![zero; stride * stride];
+    let mut left = vec![zero; stride];
+    let mut right = vec![zero; stride];
+    let mut a = vec![zero; 2 * stride];
+    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
+}
+
+/// Computes `ders[r * (p + 1) + j]` for `0 <= r <= d`, `0 <= j <= p` into `out` (which must
+/// have length at least `(d + 1) * (p + 1)`), using stack buffers for `p <= MAX_STACK_DEG`.
+pub(crate) fn ders_basis_into<T: GnScalar>(
     u: &[f64],
     k: usize,
     p: usize,
     x: T,
     d: usize,
-    ders_out: &mut [T],
+    out: &mut [T],
 ) {
-    let cols = p + 1;
+    let stride = p + 1;
+    let total = (d + 1) * stride;
     let zero = T::of(0.0);
-    ders_out.fill(zero);
-    if p <= STACK_DEG {
-        let mut ndu = [zero; STACK_CAP * STACK_CAP];
-        let mut left = [zero; STACK_CAP];
-        let mut right = [zero; STACK_CAP];
-        let mut a = [zero; 2 * STACK_CAP];
-        if let (Some(ndu_s), Some(left_s), Some(right_s), Some(a_s)) = (
-            ndu.get_mut(..cols * cols),
-            left.get_mut(..cols),
-            right.get_mut(..cols),
-            a.get_mut(..2 * cols),
-        ) {
-            ders_basis_core(u, k, p, x, d, ndu_s, left_s, right_s, a_s, ders_out);
-            return;
-        }
+    if let Some(slice) = out.get_mut(..total) {
+        slice.fill(zero);
+    } else {
+        out.fill(zero);
     }
-    let mut ndu = vec![zero; cols * cols];
-    let mut left = vec![zero; cols];
-    let mut right = vec![zero; cols];
-    let mut a = vec![zero; 2 * cols];
-    ders_basis_core(
-        u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, ders_out,
-    );
+    if p <= 3 {
+        ders_basis_into_deg3(u, k, p, x, d, out);
+        return;
+    }
+    if p > MAX_STACK_DEG {
+        ders_basis_into_heap(u, k, p, x, d, out);
+        return;
+    }
+    let mut ndu = [zero; MAX_STACK_DIM * MAX_STACK_DIM];
+    let mut left = [zero; MAX_STACK_DIM];
+    let mut right = [zero; MAX_STACK_DIM];
+    let mut a = [zero; 2 * MAX_STACK_DIM];
+    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
 }
 
-/// Interval specialization of [`ders_basis_into_slice`] that precomputes the outward-rounded
-/// reciprocal of each knot-span denominator `ndu(j, r)` once and multiplies in the derivative
-/// loop, producing bit-identical `Ivl` results to `Ivl::div` with far fewer divisions and
-/// widenings per span.
+/// [`ders_basis_into`] for intervals, with the same bits: the outward rounded reciprocal of
+/// each knot difference is taken once and multiplied by, where the generic loop divides by the
+/// difference every time.
 pub(crate) fn ders_basis_ivl_into_slice(
     u: &[f64],
     k: usize,
     p: usize,
     x: Ivl,
     d: usize,
-    ders_out: &mut [Ivl],
+    out: &mut [Ivl],
 ) {
-    let cols = p + 1;
-    ders_out.fill(IZ);
-    if p <= STACK_DEG {
-        let mut ndu = [IZ; STACK_CAP * STACK_CAP];
-        let mut inv_ndu = [None; STACK_CAP * STACK_CAP];
-        let mut left = [IZ; STACK_CAP];
-        let mut right = [IZ; STACK_CAP];
-        let mut a = [IZ; 2 * STACK_CAP];
-        if let (Some(ndu_s), Some(inv_s), Some(left_s), Some(right_s), Some(a_s)) = (
-            ndu.get_mut(..cols * cols),
-            inv_ndu.get_mut(..cols * cols),
-            left.get_mut(..cols),
-            right.get_mut(..cols),
-            a.get_mut(..2 * cols),
-        ) {
-            ders_basis_ivl_core(u, k, p, x, d, ndu_s, inv_s, left_s, right_s, a_s, ders_out);
-            return;
-        }
+    out.fill(IZ);
+    if p <= 3 {
+        ders_basis_ivl_on_stack::<4>(u, k, p, x, d, out);
+    } else if p <= MAX_STACK_DEG {
+        ders_basis_ivl_on_stack::<MAX_STACK_DIM>(u, k, p, x, d, out);
+    } else {
+        let stride = p + 1;
+        let mut ndu = vec![IZ; stride * stride];
+        let mut inv = vec![None; stride * stride];
+        let mut left = vec![IZ; stride];
+        let mut right = vec![IZ; stride];
+        let mut a = vec![IZ; 2 * stride];
+        ders_basis_ivl_with_scratch(
+            u, k, p, x, d, &mut ndu, &mut inv, &mut left, &mut right, &mut a, out,
+        );
     }
-    let mut ndu = vec![IZ; cols * cols];
-    let mut inv_ndu = vec![None; cols * cols];
-    let mut left = vec![IZ; cols];
-    let mut right = vec![IZ; cols];
-    let mut a = vec![IZ; 2 * cols];
-    ders_basis_ivl_core(
+}
+
+/// [`ders_basis_ivl_into_slice`] with its scratch on the stack, for `p < DIM`.
+fn ders_basis_ivl_on_stack<const DIM: usize>(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: Ivl,
+    d: usize,
+    out: &mut [Ivl],
+) {
+    let mut ndu = [[IZ; DIM]; DIM];
+    let mut inv = [[None; DIM]; DIM];
+    let mut left = [IZ; DIM];
+    let mut right = [IZ; DIM];
+    let mut a = [[IZ; DIM]; 2];
+    ders_basis_ivl_with_scratch(
         u,
         k,
         p,
         x,
         d,
-        &mut ndu,
-        &mut inv_ndu,
+        ndu.as_flattened_mut(),
+        inv.as_flattened_mut(),
         &mut left,
         &mut right,
-        &mut a,
-        ders_out,
+        a.as_flattened_mut(),
+        out,
     );
 }
 
+/// The reciprocal of `d`, `None` where `d` holds 0.
 #[inline]
 fn ivl_reciprocal(d: Ivl) -> Option<Ivl> {
     (d.lo > 0.0 || d.hi < 0.0).then(|| Ivl::checked(1.0 / d.hi, 1.0 / d.lo))
 }
 
+/// `num / d` with the bits of the division, `inv` being [`ivl_reciprocal`] of `d`.
 #[inline]
 fn ivl_mul_recip(num: Ivl, inv: Option<Ivl>) -> Ivl {
     match inv {
@@ -327,127 +314,102 @@ fn ivl_mul_recip(num: Ivl, inv: Option<Ivl>) -> Ivl {
     }
 }
 
+/// [`ders_basis_with_scratch`] over intervals; `inv` (of `ndu`'s length) holds the reciprocals
+/// of the knot differences in `ndu`'s lower half, at the same places.
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn ders_basis_ivl_core(
+fn ders_basis_ivl_with_scratch(
     u: &[f64],
     k: usize,
     p: usize,
     x: Ivl,
     d: usize,
-    ndu_buf: &mut [Ivl],
-    inv_buf: &mut [Option<Ivl>],
+    ndu: &mut [Ivl],
+    inv: &mut [Option<Ivl>],
     left: &mut [Ivl],
     right: &mut [Ivl],
-    a_buf: &mut [Ivl],
-    ders_out: &mut [Ivl],
+    a: &mut [Ivl],
+    out: &mut [Ivl],
 ) {
-    let (k, p) = (k as isize, p as isize);
-    let pu = p as usize;
-    let cols = pu + 1;
-    let mut ndu = MatMut {
-        cols,
-        data: ndu_buf,
-    };
-    let at = |v: &[Ivl], i: isize| {
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| v.get(i))
-            .copied()
-            .unwrap_or(IZ)
-    };
-    let put = |v: &mut [Ivl], i: isize, val: Ivl| {
-        if let Some(y) = usize::try_from(i).ok().and_then(|i| v.get_mut(i)) {
-            *y = val;
+    let stride = p + 1;
+    let ki = k as isize;
+    let at = |s: &[Ivl], idx: usize| s.get(idx).copied().unwrap_or(IZ);
+    let recip = |s: &[Option<Ivl>], idx: usize| s.get(idx).copied().flatten();
+    let set = |s: &mut [Ivl], idx: usize, v: Ivl| {
+        if let Some(slot) = s.get_mut(idx) {
+            *slot = v;
         }
     };
-    let set_inv = |v: &mut [Option<Ivl>], i: isize, j: isize, val: Option<Ivl>| {
-        if let (Ok(iu), Ok(ju)) = (usize::try_from(i), usize::try_from(j)) {
-            if ju < cols {
-                if let Some(slot) = v.get_mut(iu * cols + ju) {
-                    *slot = val;
-                }
-            }
-        }
-    };
-    let get_inv = |v: &[Option<Ivl>], i: isize, j: isize| -> Option<Ivl> {
-        let iu = usize::try_from(i).ok()?;
-        let ju = usize::try_from(j).ok()?;
-        if ju >= cols {
-            return None;
-        }
-        v.get(iu * cols + ju).copied().flatten()
-    };
-
-    ndu.set(0, 0, Ivl::from(1.0));
+    set(ndu, 0, Ivl::from(1.0));
     for j in 1..=p {
-        put(left, j, x - Ivl::from(knot(u, k + 1 - j)));
-        put(right, j, Ivl::from(knot(u, k + j)) - x);
+        let ji = j as isize;
+        set(left, j, x - Ivl::from(knot(u, ki + 1 - ji)));
+        set(right, j, Ivl::from(knot(u, ki + ji)) - x);
         let mut saved = IZ;
         for r in 0..j {
-            let denom = Ivl::from(knot(u, k + r + 1)) - Ivl::from(knot(u, k + 1 - j + r));
-            ndu.set(j, r, denom);
-            let inv = ivl_reciprocal(denom);
-            set_inv(inv_buf, j, r, inv);
-            let temp = ivl_mul_recip(ndu.at(r, j - 1), inv);
-            ndu.set(r, j, saved + at(right, r + 1) * temp);
+            let ri = r as isize;
+            let denom = Ivl::from(knot(u, ki + ri + 1)) - Ivl::from(knot(u, ki + 1 - ji + ri));
+            let by = ivl_reciprocal(denom);
+            if let Some(slot) = inv.get_mut(j * stride + r) {
+                *slot = by;
+            }
+            let temp = ivl_mul_recip(at(ndu, r * stride + (j - 1)), by);
+            set(ndu, r * stride + j, saved + at(right, r + 1) * temp);
             saved = at(left, j - r) * temp;
         }
-        ndu.set(j, j, saved);
+        set(ndu, j * stride + j, saved);
     }
-    let mut ders = MatMut {
-        cols,
-        data: ders_out,
-    };
     for j in 0..=p {
-        ders.set(0, j, ndu.at(j, p));
+        set(out, j, at(ndu, j * stride + p));
     }
-    let mut a = MatMut { cols, data: a_buf };
-    let du = if (d as isize) < p { d as isize } else { p };
+    let du = d.min(p);
     for r in 0..=p {
-        let (mut s1, mut s2) = (0_isize, 1_isize);
-        a.set(0, 0, Ivl::from(1.0));
+        let (mut s1, mut s2) = (0usize, 1usize);
+        set(a, 0, Ivl::from(1.0));
         for kk in 1..=du {
             let mut dd = IZ;
-            let rk = r - kk;
+            let rk = r as isize - kk as isize;
             let pk = p - kk;
             if r >= kk {
-                a.set(
-                    s2,
-                    0,
-                    ivl_mul_recip(a.at(s1, 0), get_inv(inv_buf, pk + 1, rk)),
-                );
-                dd = a.at(s2, 0) * ndu.at(rk, pk);
+                let rku = rk as usize;
+                let v = ivl_mul_recip(at(a, s1 * stride), recip(inv, (pk + 1) * stride + rku));
+                set(a, s2 * stride, v);
+                dd = v * at(ndu, rku * stride + pk);
             }
-            let j1 = if rk >= -1 { 1 } else { -rk };
-            let j2 = if r - 1 <= pk { kk - 1 } else { p - r };
+            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+            let j2 = if (r as isize) - 1 <= pk as isize {
+                kk - 1
+            } else {
+                p - r
+            };
             for j in j1..=j2 {
-                a.set(
-                    s2,
-                    j,
-                    ivl_mul_recip(
-                        a.at(s1, j) - a.at(s1, j - 1),
-                        get_inv(inv_buf, pk + 1, rk + j),
-                    ),
+                let rkj = (rk + j as isize) as usize;
+                let v = ivl_mul_recip(
+                    at(a, s1 * stride + j) - at(a, s1 * stride + (j - 1)),
+                    recip(inv, (pk + 1) * stride + rkj),
                 );
-                dd = dd + a.at(s2, j) * ndu.at(rk + j, pk);
+                set(a, s2 * stride + j, v);
+                dd = dd + v * at(ndu, rkj * stride + pk);
             }
             if r <= pk {
-                a.set(
-                    s2,
-                    kk,
-                    ivl_mul_recip(IZ - a.at(s1, kk - 1), get_inv(inv_buf, pk + 1, r)),
+                let v = ivl_mul_recip(
+                    IZ - at(a, s1 * stride + (kk - 1)),
+                    recip(inv, (pk + 1) * stride + r),
                 );
-                dd = dd + a.at(s2, kk) * ndu.at(r, pk);
+                set(a, s2 * stride + kk, v);
+                dd = dd + v * at(ndu, r * stride + pk);
             }
-            ders.set(kk, r, dd);
+            set(out, kk * stride + r, dd);
             core::mem::swap(&mut s1, &mut s2);
         }
     }
     let mut f = p as f64;
     for kk in 1..=du {
-        let fk = Ivl::from(f);
+        let tf = Ivl::from(f);
+        let row = kk * stride;
         for j in 0..=p {
-            ders.set(kk, j, ders.at(kk, j) * fk);
+            let v = at(out, row + j) * tf;
+            set(out, row + j, v);
         }
         f *= (p - kk) as f64;
     }
@@ -458,7 +420,7 @@ fn ders_basis_ivl_core(
 #[must_use]
 pub fn ders_basis_flat<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize) -> Mat<T> {
     let mut ders = Mat::zeros(d + 1, p + 1);
-    ders_basis_into_slice(u, k, p, x, d, &mut ders.data);
+    ders_basis_into(u, k, p, x, d, &mut ders.data);
     ders
 }
 
@@ -585,6 +547,78 @@ pub fn curve_derivs_over_centred(
     derivs_over(cn, s, ld, piece, CurveShift::Middle)
 }
 
+/// Enclose the curve on a closed subinterval by its restricted Bernstein controls.
+/// Each knot piece is converted from its homogeneous Taylor polynomial to Bernstein
+/// form using interval arithmetic. Positive restricted weights make its Euclidean
+/// curve a convex combination of those controls. Refuse nonpositive weights or a
+/// span outside the knots; no sampling is used.
+pub fn curve_control_box(cn: &NurbsCurve, s: Ivl) -> Option<V3<Ivl>> {
+    if cn.p > solidcore_nurbs::MAX_SPLINE_DEGREE
+        || cn.n <= cn.p
+        || cn.n.checked_mul(4) != Some(cn.pw.len())
+        || cn.n.checked_add(cn.p)?.checked_add(1)? != cn.u.len()
+        || cn.u.iter().chain(&cn.pw).any(|x| !x.is_finite())
+        || cn.u.windows(2).any(|pair| matches!(pair, [a, b] if a > b))
+        || !s.lo.is_finite()
+        || !s.hi.is_finite()
+    {
+        return None;
+    }
+    if cn
+        .pw
+        .chunks_exact(4)
+        .any(|c| c.get(3).is_none_or(|w| !w.is_finite() || *w <= 0.0))
+    {
+        return None;
+    }
+    let cuts = crate::geom::nurbs_enclosure::knot_cuts(&cn.u, cn.p, cn.n, s.lo, s.hi, 0).ok()?;
+    let mut out = None;
+    for (a, b, k) in cuts {
+        let basis = ders_basis_flat(&cn.u, k, cn.p, Ivl::from(a), cn.p);
+        let mut derivatives = Vec::new();
+        for d in 0..=cn.p {
+            let mut h = [IZ; 4];
+            for i in 0..=cn.p {
+                let control = k.checked_add(i)?.checked_sub(cn.p)?.checked_mul(4)?;
+                let coefficient = basis.at(d as isize, i as isize);
+                for (axis, value) in h.iter_mut().enumerate() {
+                    *value =
+                        *value + coefficient * Ivl::from(*cn.pw.get(control.checked_add(axis)?)?);
+                }
+            }
+            derivatives.push(h);
+        }
+        for j in 0..=cn.p {
+            let mut h = [IZ; 4];
+            let mut factor = Ivl::from(1.0);
+            for (d, derivative) in derivatives.iter().take(j + 1).enumerate() {
+                if d > 0 {
+                    factor = factor * (Ivl::from(b) - Ivl::from(a)) * Ivl::from((j + 1 - d) as f64)
+                        / Ivl::from((cn.p + 1 - d) as f64)
+                        / Ivl::from(d as f64);
+                }
+                for (value, term) in h.iter_mut().zip(derivative) {
+                    *value = *value + factor * *term;
+                }
+            }
+            let [x, y, z, w] = h;
+            if w.lo <= 0.0 || !w.lo.is_finite() || !w.hi.is_finite() {
+                return None;
+            }
+            let point = V3 {
+                x: x / w,
+                y: y / w,
+                z: z / w,
+            };
+            out = Some(match out {
+                None => point,
+                Some(previous) => v_hull(previous, point),
+            });
+        }
+    }
+    out
+}
+
 /// The point the rational quotient of [`derivs_over`] is taken about.
 #[derive(Clone, Copy)]
 enum CurveShift {
@@ -595,6 +629,154 @@ enum CurveShift {
     /// Each non-degenerate piece's midpoint `o`, added back to `D[0]`
     /// ([`curve_derivs_over_centred`]).
     Middle,
+}
+
+/// Evaluates one span `[a, b]` of [`derivs_over`] using caller-supplied scratch slices
+/// (`nb` of len >= `(p+1)^2`, `am`/`wm` >= `p+1`, `av`/`wv`/`cv` >= `ld+1`).
+#[allow(clippy::too_many_arguments)]
+fn derivs_over_span_with_scratch(
+    cn: &NurbsCurve,
+    k: usize,
+    a: f64,
+    b: f64,
+    ld: usize,
+    shift: CurveShift,
+    nb: &mut [Ivl],
+    am: &mut [V3<Ivl>],
+    wm: &mut [Ivl],
+    av: &mut [V3<Ivl>],
+    wv: &mut [Ivl],
+    cv: &mut [V3<Ivl>],
+    steps: &mut [Ivl],
+    rd: &mut [V3<Ivl>],
+    first: &mut bool,
+) {
+    let p = cn.p;
+    let stride = p + 1;
+    // the homogeneous curve is a polynomial of degree p on the span: its derivatives
+    // over [a, b] are its Taylor polynomials at the middle m, from exact point
+    // derivatives (rounding only)
+    let m = 0.5 * (a + b);
+    ders_basis_ivl_into_slice(&cn.u, k, p, Ivl::from(m), p, nb);
+    for d in 0..=p {
+        let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
+        let row = d * stride;
+        for j in 0..=p {
+            // k >= p (sm_Span)
+            let li = 4 * (k + j - p);
+            let nj = nb.get(row + j).copied().unwrap_or(IZ);
+            let weight = pw_at(&cn.pw, li + 3);
+            let coordinate = |axis: usize| {
+                let value = Ivl::from(pw_at(&cn.pw, li + axis));
+                match shift {
+                    // Subtract before summing derivatives. At collapsed
+                    // polynomial endpoints this preserves the exact zero
+                    // controls instead of subtracting two wide sums.
+                    CurveShift::About(o) => {
+                        let origin = Ivl::from(o.get(axis).copied().unwrap_or(f64::NAN));
+                        value
+                            - if weight == 1.0 {
+                                origin
+                            } else {
+                                origin * Ivl::from(weight)
+                            }
+                    }
+                    _ => value,
+                }
+            };
+            x = x + nj * coordinate(0);
+            y = y + nj * coordinate(1);
+            z = z + nj * coordinate(2);
+            w = w + nj * Ivl::from(weight);
+        }
+        if let (Some(ad), Some(wd)) = (am.get_mut(d), wm.get_mut(d)) {
+            *ad = V3 { x, y, z };
+            *wd = w;
+        }
+    }
+    let (about, add_back) = match shift {
+        CurveShift::None | CurveShift::About(_) => (None, false),
+        CurveShift::Middle if a == b => (None, false),
+        CurveShift::Middle => {
+            // The curve's point at the piece's middle, as doubles: any finite point is
+            // sound, and this makes C − o smallest over [a, b].
+            let a0 = at1(am, 0, VZ);
+            let w0 = at1(wm, 0, IZ).mid();
+            let o = [a0.x.mid() / w0, a0.y.mid() / w0, a0.z.mid() / w0];
+            let finite = o.iter().all(|x| x.is_finite());
+            (finite.then_some(o), finite)
+        }
+    };
+    if let Some([ox, oy, oz]) = about {
+        for (ad, &w) in am.iter_mut().zip(wm.iter()).take(stride) {
+            // (A − o w): the homogeneous form of C − o
+            ad.x = ad.x - Ivl::from(ox) * w;
+            ad.y = ad.y - Ivl::from(oy) * w;
+            ad.z = ad.z - Ivl::from(oz) * w;
+        }
+    }
+    let dt = Ivl::new(a, b) - Ivl::from(m);
+    // the Taylor steps `dt^s / s!`, shared by the derivatives
+    let (mut pwr, mut f) = (Ivl::from(1.0), 1.0_f64);
+    for (s, step) in steps.iter_mut().take(stride).enumerate() {
+        if s > 0 {
+            pwr = pwr * dt;
+            f *= s as f64;
+        }
+        *step = pwr * (Ivl::from(1.0) / Ivl::from(f));
+    }
+    for d in 0..=ld {
+        let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
+        for j in d..=p {
+            let c = at1(steps, j - d, IZ);
+            let aj = at1(am, j, VZ);
+            x = x + aj.x * c;
+            y = y + aj.y * c;
+            z = z + aj.z * c;
+            w = w + at1(wm, j, IZ) * c;
+        }
+        if let (Some(ad), Some(wd)) = (av.get_mut(d), wv.get_mut(d)) {
+            *ad = V3 { x, y, z };
+            *wd = w;
+        }
+    }
+    let by_w0 = ivl_reciprocal(at1(wv, 0, IZ));
+    for d in 0..=ld {
+        let mut v = at1(av, d, VZ);
+        let mut c = 1.0_f64;
+        for i in 1..=d {
+            c = c * (d - i + 1) as f64 / i as f64;
+            let wi = at1(wv, i, IZ);
+            let cdi = at1(cv, d - i, VZ);
+            let cwi = Ivl::from(c) * wi;
+            v.x = v.x - cwi * cdi.x;
+            v.y = v.y - cwi * cdi.y;
+            v.z = v.z - cwi * cdi.z;
+        }
+        if let Some(cd) = cv.get_mut(d) {
+            *cd = V3 {
+                x: ivl_mul_recip(v.x, by_w0),
+                y: ivl_mul_recip(v.y, by_w0),
+                z: ivl_mul_recip(v.z, by_w0),
+            };
+        }
+    }
+    if let (true, Some([ox, oy, oz])) = (add_back, about) {
+        // C = (C − o) + o, rounded outward
+        if let Some(c0) = cv.first_mut() {
+            c0.x = c0.x + Ivl::from(ox);
+            c0.y = c0.y + Ivl::from(oy);
+            c0.z = c0.z + Ivl::from(oz);
+        }
+    }
+    for (r, c) in rd.iter_mut().zip(cv.iter().take(ld + 1)) {
+        if *first {
+            *r = *c;
+        } else {
+            *r = v_hull(*r, *c);
+        }
+    }
+    *first = false;
 }
 
 /// [`curve_derivs_over`], the quotient taken about the point `shift` names.
@@ -643,8 +825,8 @@ fn derivs_over(
     }
     let sizes = p
         .checked_add(1)
-        .and_then(|p_len| Some((p_len, p_len.checked_mul(p_len)?, ld.checked_add(1)?)));
-    let Some((p_len, nb_len, ld_len)) = sizes else {
+        .and_then(|stride| Some((stride, stride.checked_mul(stride)?, ld.checked_add(1)?)));
+    let Some((stride, stride_sq, ld_len)) = sizes else {
         return Err(SolidError::blend(
             OP,
             BlendFailure::Defect {
@@ -657,63 +839,149 @@ fn derivs_over(
     let mut first = true;
     let mut rd = vec![VZ; ld_len];
 
-    // Stack-allocated scratch for the common degree/derivative range (`p <= 7, ld <= 7`);
-    // higher degrees allocate once outside the span loop and reuse across spans.
-    let mut nb_stack = [IZ; STACK_CAP * STACK_CAP];
-    let mut am_stack = [VZ; STACK_CAP];
-    let mut wm_stack = [IZ; STACK_CAP];
-    let mut av_stack = [VZ; STACK_CAP];
-    let mut wv_stack = [IZ; STACK_CAP];
-    let mut cv_stack = [VZ; STACK_CAP];
-    let mut nb_heap = Vec::new();
-    let mut am_heap = Vec::new();
-    let mut wm_heap = Vec::new();
-    let mut av_heap = Vec::new();
-    let mut wv_heap = Vec::new();
-    let mut cv_heap = Vec::new();
-    let (nb_buf, am, wm): (&mut [Ivl], &mut [V3<Ivl>], &mut [Ivl]) =
-        if let (Some(nb), Some(a_s), Some(w_s)) = (
-            nb_stack.get_mut(..nb_len),
-            am_stack.get_mut(..p_len),
-            wm_stack.get_mut(..p_len),
-        ) {
-            (nb, a_s, w_s)
-        } else {
-            nb_heap.resize(nb_len, IZ);
-            am_heap.resize(p_len, VZ);
-            wm_heap.resize(p_len, IZ);
-            (&mut nb_heap, &mut am_heap, &mut wm_heap)
-        };
-    let (av, wv, cv): (&mut [V3<Ivl>], &mut [Ivl], &mut [V3<Ivl>]) =
-        if let (Some(a_s), Some(w_s), Some(c_s)) = (
-            av_stack.get_mut(..ld_len),
-            wv_stack.get_mut(..ld_len),
-            cv_stack.get_mut(..ld_len),
-        ) {
-            (a_s, w_s, c_s)
-        } else {
-            av_heap.resize(ld_len, VZ);
-            wv_heap.resize(ld_len, IZ);
-            cv_heap.resize(ld_len, VZ);
-            (&mut av_heap, &mut wv_heap, &mut cv_heap)
-        };
+    let mut run_spans = |nb: &mut [Ivl],
+                         am: &mut [V3<Ivl>],
+                         wm: &mut [Ivl],
+                         av: &mut [V3<Ivl>],
+                         wv: &mut [Ivl],
+                         cv: &mut [V3<Ivl>],
+                         steps: &mut [Ivl]| {
+        for k in k0..=k1 {
+            let Some((a, b)) = covered(k) else {
+                continue;
+            };
+            derivs_over_span_with_scratch(
+                cn, k, a, b, ld, shift, nb, am, wm, av, wv, cv, steps, &mut rd, &mut first,
+            );
+        }
+    };
 
-    for k in k0..=k1 {
-        let Some((a, b)) = covered(k) else {
-            continue;
-        };
+    if p <= 3 && ld <= 3 {
+        const DIM: usize = 4;
+        let mut nb = [IZ; DIM * DIM];
+        let mut am = [VZ; DIM];
+        let mut wm = [IZ; DIM];
+        let mut av = [VZ; DIM];
+        let mut wv = [IZ; DIM];
+        let mut cv = [VZ; DIM];
+        let mut steps = [IZ; DIM];
+        run_spans(
+            &mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv, &mut steps,
+        );
+    } else if p <= MAX_STACK_DEG && ld <= MAX_STACK_DEG {
+        let mut nb = [IZ; MAX_STACK_DIM * MAX_STACK_DIM];
+        let mut am = [VZ; MAX_STACK_DIM];
+        let mut wm = [IZ; MAX_STACK_DIM];
+        let mut av = [VZ; MAX_STACK_DIM];
+        let mut wv = [IZ; MAX_STACK_DIM];
+        let mut cv = [VZ; MAX_STACK_DIM];
+        let mut steps = [IZ; MAX_STACK_DIM];
+        run_spans(
+            &mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv, &mut steps,
+        );
+    } else {
+        let mut nb = vec![IZ; stride_sq];
+        let mut am = vec![VZ; stride];
+        let mut wm = vec![IZ; stride];
+        let mut av = vec![VZ; ld_len];
+        let mut wv = vec![IZ; ld_len];
+        let mut cv = vec![VZ; ld_len];
+        let mut steps = vec![IZ; stride];
+        run_spans(
+            &mut nb, &mut am, &mut wm, &mut av, &mut wv, &mut cv, &mut steps,
+        );
+    }
+
+    if first {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
+        ));
+    }
+    Ok(rd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clamped knots of `n` control points of degree `p` over [0, 1], evenly spaced.
+    fn even_knots(p: usize, n: usize) -> Vec<f64> {
+        let mut u = vec![0.0; p + 1];
+        u.extend((1..n - p).map(|i| i as f64 / (n - p) as f64));
+        u.extend(std::iter::repeat_n(1.0, p + 1));
+        u
+    }
+
+    fn same_bits(a: &Ivl, b: &Ivl) -> bool {
+        a.lo.to_bits() == b.lo.to_bits() && a.hi.to_bits() == b.hi.to_bits()
+    }
+
+    /// The basis with its scratch on the stack, and the interval form with stored reciprocals,
+    /// against the generic loop on heap scratch, for degrees on both sides of the stack limit.
+    #[test]
+    fn stack_ders_basis_matches_heap_bit_for_bit() {
+        for p in [1_usize, 2, 3, 4, 5, 7, 8, 9, 10] {
+            let n = p + 3;
+            let u = even_knots(p, n);
+            for x in [
+                Ivl::from(0.125),
+                Ivl::from(0.4),
+                Ivl::from(0.99),
+                Ivl::new(0.4, 0.6),
+            ] {
+                let sp = span(&u, p, n, x.lo);
+                for d in 0..=p {
+                    let mut expected = vec![IZ; (d + 1) * (p + 1)];
+                    ders_basis_into_heap(&u, sp, p, x, d, &mut expected);
+                    let flat = ders_basis_flat(&u, sp, p, x, d).data;
+                    // stale scratch is not read
+                    let mut stored = vec![Ivl::from(7.0); (d + 1) * (p + 1)];
+                    ders_basis_ivl_into_slice(&u, sp, p, x, d, &mut stored);
+                    for got in [&flat, &stored] {
+                        assert_eq!(got.len(), expected.len());
+                        for (a, b) in got.iter().zip(&expected) {
+                            assert!(same_bits(a, b), "p={p} d={d} x={x:?}: {a:?} {b:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The loop over one span as it was before it kept its Taylor steps and reciprocals: every
+    /// step, product and quotient taken where it is used.
+    #[allow(clippy::too_many_arguments)]
+    fn old_span_loop(
+        cn: &NurbsCurve,
+        k: usize,
+        a: f64,
+        b: f64,
+        ld: usize,
+        shift: CurveShift,
+        nb: &mut [Ivl],
+        am: &mut [V3<Ivl>],
+        wm: &mut [Ivl],
+        av: &mut [V3<Ivl>],
+        wv: &mut [Ivl],
+        cv: &mut [V3<Ivl>],
+        rd: &mut [V3<Ivl>],
+        first: &mut bool,
+    ) {
+        let p = cn.p;
+        let stride = p + 1;
         // the homogeneous curve is a polynomial of degree p on the span: its derivatives
         // over [a, b] are its Taylor polynomials at the middle m, from exact point
         // derivatives (rounding only)
         let m = 0.5 * (a + b);
-        ders_basis_ivl_into_slice(&cn.u, k, p, Ivl::from(m), p, nb_buf);
+        ders_basis_into(&cn.u, k, p, Ivl::from(m), p, nb);
         for d in 0..=p {
             let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
-            let row_off = d * p_len;
+            let row = d * stride;
             for j in 0..=p {
                 // k >= p (sm_Span)
                 let li = 4 * (k + j - p);
-                let nj = nb_buf.get(row_off + j).copied().unwrap_or(IZ);
+                let nj = nb.get(row + j).copied().unwrap_or(IZ);
                 let weight = pw_at(&cn.pw, li + 3);
                 let coordinate = |axis: usize| {
                     let value = Ivl::from(pw_at(&cn.pw, li + axis));
@@ -757,7 +1025,7 @@ fn derivs_over(
             }
         };
         if let Some([ox, oy, oz]) = about {
-            for (ad, &w) in am.iter_mut().zip(wm.iter()) {
+            for (ad, &w) in am.iter_mut().zip(wm.iter()).take(stride) {
                 // (A − o w): the homogeneous form of C − o
                 ad.x = ad.x - Ivl::from(ox) * w;
                 ad.y = ad.y - Ivl::from(oy) * w;
@@ -765,29 +1033,15 @@ fn derivs_over(
             }
         }
         let dt = Ivl::new(a, b) - Ivl::from(m);
-        // Precompute `dt^s * (1 / s!)` once per span for `s = 0..=p` instead of recomputing
-        // the power and interval division for every `(d, j)` pair with `s = j - d`.
-        let mut c_step_stack = [IZ; STACK_CAP];
-        let mut c_step_heap = Vec::new();
-        let c_step: &mut [Ivl] = if let Some(s) = c_step_stack.get_mut(..p_len) {
-            s
-        } else {
-            c_step_heap.resize(p_len, IZ);
-            &mut c_step_heap
-        };
-        let mut pwr = Ivl::from(1.0);
-        let mut fact = 1.0_f64;
-        for (s, slot) in c_step.iter_mut().enumerate() {
-            if s > 0 {
-                pwr = pwr * dt;
-                fact *= s as f64;
-            }
-            *slot = pwr * (Ivl::from(1.0) / Ivl::from(fact));
-        }
         for d in 0..=ld {
-            let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
+            let (mut x, mut y, mut z, mut w, mut pwr) = (IZ, IZ, IZ, IZ, Ivl::from(1.0));
+            let mut f = 1.0_f64;
             for j in d..=p {
-                let c = c_step.get(j - d).copied().unwrap_or(IZ);
+                if j > d {
+                    pwr = pwr * dt;
+                    f *= (j - d) as f64;
+                }
+                let c = pwr * (Ivl::from(1.0) / Ivl::from(f));
                 let aj = at1(am, j, VZ);
                 x = x + aj.x * c;
                 y = y + aj.y * c;
@@ -800,7 +1054,6 @@ fn derivs_over(
             }
         }
         let w0 = at1(wv, 0, IZ);
-        let inv_w0 = ivl_reciprocal(w0);
         for d in 0..=ld {
             let mut v = at1(av, d, VZ);
             let mut c = 1.0_f64;
@@ -808,16 +1061,15 @@ fn derivs_over(
                 c = c * (d - i + 1) as f64 / i as f64;
                 let wi = at1(wv, i, IZ);
                 let cdi = at1(cv, d - i, VZ);
-                let cwi = Ivl::from(c) * wi;
-                v.x = v.x - cwi * cdi.x;
-                v.y = v.y - cwi * cdi.y;
-                v.z = v.z - cwi * cdi.z;
+                v.x = v.x - Ivl::from(c) * wi * cdi.x;
+                v.y = v.y - Ivl::from(c) * wi * cdi.y;
+                v.z = v.z - Ivl::from(c) * wi * cdi.z;
             }
             if let Some(cd) = cv.get_mut(d) {
                 *cd = V3 {
-                    x: ivl_mul_recip(v.x, inv_w0),
-                    y: ivl_mul_recip(v.y, inv_w0),
-                    z: ivl_mul_recip(v.z, inv_w0),
+                    x: v.x / w0,
+                    y: v.y / w0,
+                    z: v.z / w0,
                 };
             }
         }
@@ -829,99 +1081,130 @@ fn derivs_over(
                 c0.z = c0.z + Ivl::from(oz);
             }
         }
-        for (r, c) in rd.iter_mut().zip(cv.iter()) {
-            if first {
+        for (r, c) in rd.iter_mut().zip(cv.iter().take(ld + 1)) {
+            if *first {
                 *r = *c;
             } else {
                 *r = v_hull(*r, *c);
             }
         }
-        first = false;
-    }
-    if first {
-        return Err(SolidError::blend(
-            OP,
-            BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
-        ));
-    }
-    Ok(rd)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn reference_ders_basis<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize) -> Mat<T> {
-        let cols = p + 1;
-        let mut ndu = vec![T::of(0.0); cols * cols];
-        let mut left = vec![T::of(0.0); cols];
-        let mut right = vec![T::of(0.0); cols];
-        let mut a = vec![T::of(0.0); 2 * cols];
-        let mut out = Mat::zeros(d + 1, cols);
-        ders_basis_core(
-            u,
-            k,
-            p,
-            x,
-            d,
-            &mut ndu,
-            &mut left,
-            &mut right,
-            &mut a,
-            &mut out.data,
-        );
-        out
+        *first = false;
     }
 
-    #[test]
-    fn stack_ders_basis_matches_heap_bit_for_bit() {
-        for p in [1_usize, 2, 3, 5, 7, 8] {
-            let n = p + 3;
-            let mut u = vec![0.0; p + 1];
-            for i in 1..(n - p) {
-                u.push(i as f64 / (n - p) as f64);
-            }
-            u.extend(std::iter::repeat_n(1.0, p + 1));
-            for &t in &[0.125, 0.4, 0.73, 0.99] {
-                let sp = span(&u, p, n, t);
-                let got = ders_basis_flat(&u, sp, p, Ivl::from(t), p);
-                let expected = reference_ders_basis(&u, sp, p, Ivl::from(t), p);
-                assert_eq!(got.data.len(), expected.data.len());
-                for (a, b) in got.data.iter().zip(&expected.data) {
-                    assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "p={p} t={t}");
-                    assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "p={p} t={t}");
-                }
-                let mut got_ivl = vec![IZ; (p + 1) * (p + 1)];
-                ders_basis_ivl_into_slice(&u, sp, p, Ivl::from(t), p, &mut got_ivl);
-                for (a, b) in got_ivl.iter().zip(&expected.data) {
-                    assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "ivl p={p} t={t}");
-                    assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "ivl p={p} t={t}");
-                }
+    /// [`derivs_over`] with [`old_span_loop`], over the spans the interval covers.
+    fn old_derivs_over(
+        cn: &NurbsCurve,
+        s: Ivl,
+        ld: usize,
+        piece: Option<usize>,
+        shift: CurveShift,
+    ) -> Vec<V3<Ivl>> {
+        let (p, n) = (cn.p, cn.n);
+        let (mut rd, mut first) = (vec![VZ; ld + 1], true);
+        let spans = match piece {
+            Some(k) => k..=k,
+            None => span(&cn.u, p, n, s.lo)..=span(&cn.u, p, n, s.hi),
+        };
+        for k in spans {
+            let (from, to) = (knot(&cn.u, k as isize), knot(&cn.u, k as isize + 1));
+            let a = if k == p || piece.is_some() {
+                s.lo
+            } else {
+                cmax(s.lo, from)
+            };
+            let b = if k + 1 == n || piece.is_some() {
+                s.hi
+            } else {
+                cmin(s.hi, to)
+            };
+            if from < to && a <= b && (a < b || s.lo == s.hi) {
+                let (ivls, points) = (|| vec![IZ; (p + 1) * (p + 1)], || vec![VZ; p + ld + 1]);
+                old_span_loop(
+                    cn,
+                    k,
+                    a,
+                    b,
+                    ld,
+                    shift,
+                    &mut ivls(),
+                    &mut points(),
+                    &mut ivls(),
+                    &mut points(),
+                    &mut vec![IZ; ld + 1],
+                    &mut points(),
+                    &mut rd,
+                    &mut first,
+                );
             }
         }
+        assert!(!first);
+        rd
     }
 
+    /// The point at `t` by de Boor in intervals: it holds the exact point.
+    fn de_boor(cn: &NurbsCurve, t: f64) -> [Ivl; 3] {
+        let (p, k, t) = (cn.p, span(&cn.u, cn.p, cn.n, t), Ivl::from(t));
+        let u = |i: usize| Ivl::from(cn.u[i]);
+        let mut d: Vec<[Ivl; 4]> = (k - p..=k)
+            .map(|i| core::array::from_fn(|c| Ivl::from(cn.pw[4 * i + c])))
+            .collect();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = j + k - p;
+                let alpha = (t - u(i)) / (u(i + 1 + p - r) - u(i));
+                let (q, h) = (d[j - 1], d[j]);
+                d[j] = core::array::from_fn(|c| (Ivl::from(1.0) - alpha) * q[c] + alpha * h[c]);
+            }
+        }
+        let [x, y, z, w] = d[p];
+        [x / w, y / w, z / w]
+    }
+
+    /// Every bound of a rational curve's derivatives is the old loop's bit for bit, and the
+    /// curve's own points lie in the enclosure, for degrees on both sides of both stack limits.
     #[test]
-    fn stack_and_heap_derivs_over_cover_exact_points() {
-        for p in [1_usize, 3, 7, 8] {
-            let n = p + 2;
-            let mut u = vec![0.0; p + 1];
-            u.push(0.5);
-            u.extend(std::iter::repeat_n(1.0, p + 1));
-            let mut pw = Vec::with_capacity(4 * n);
+    fn derivs_over_has_the_bits_of_the_old_loop_and_covers_the_curve() {
+        for p in [1_usize, 2, 3, 4, 5, 7, 8, 9, 10] {
+            let n = p + 4;
+            let mut pw = Vec::new();
             for i in 0..n {
                 let t = i as f64 / (n - 1) as f64;
-                let w = 1.0 + 0.1 * (i % 3) as f64;
-                pw.extend_from_slice(&[t * w, (t * t) * w, (0.25 * t) * w, w]);
+                let w = 1.0 + 0.3 * (i % 3) as f64;
+                let y = [1.0, -0.5, 2.0, 0.25][i % 4];
+                pw.extend([(3.0 * t - 1.0) * w, y * w, (0.1 + t * t) * w, w]);
             }
+            let u = even_knots(p, n);
             let cn = NurbsCurve { p, n, u, pw };
-            let d_mid = curve_derivs_over(&cn, Ivl::new(0.2, 0.7), 2, None).unwrap();
-            let d_about =
-                curve_derivs_over_about(&cn, Ivl::new(0.2, 0.7), 2, None, [0.4, 0.2, 0.1]).unwrap();
-            assert_eq!(d_mid.len(), 3);
-            assert_eq!(d_about.len(), 3);
-            for v in &d_mid {
-                assert!(v.x.lo <= v.x.hi && v.y.lo <= v.y.hi && v.z.lo <= v.z.hi);
+            let wide = Ivl::new(0.2, 0.7);
+            let one = span(&cn.u, p, n, 0.3);
+            let about = CurveShift::About([0.4, 0.2, 0.1]);
+            for shift in [CurveShift::None, CurveShift::Middle, about] {
+                for (s, piece) in [
+                    (wide, None),
+                    (Ivl::new(0.0, 1.0), None),
+                    (Ivl::from(0.3), None),
+                    (Ivl::new(0.26, 0.31), Some(one)),
+                ] {
+                    for ld in 0..=3 {
+                        let got = derivs_over(&cn, s, ld, piece, shift).unwrap();
+                        let old = old_derivs_over(&cn, s, ld, piece, shift);
+                        assert_eq!(got.len(), ld + 1);
+                        for (a, b) in got.iter().zip(&old) {
+                            for (a, b) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+                                assert!(a.is_finite(), "p={p} ld={ld} {s:?}");
+                                assert!(same_bits(&a, &b), "p={p} ld={ld} {s:?}: {a:?} {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+            let over = derivs_over(&cn, wide, 0, None, CurveShift::Middle).unwrap();
+            for i in 0..=50 {
+                let t = 0.2 + 0.5 * (f64::from(i) / 50.0);
+                let point = de_boor(&cn, t.min(0.7));
+                for (a, b) in point.iter().zip([over[0].x, over[0].y, over[0].z]) {
+                    assert!(b.lo <= a.hi && a.lo <= b.hi, "p={p} t={t}: {a:?} {b:?}");
+                }
             }
         }
     }
@@ -958,5 +1241,45 @@ mod tests {
             pw: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
         };
         assert!(curve_derivs_over(&order, Ivl::new(0.0, 1.0), usize::MAX, None).is_err());
+    }
+
+    #[test]
+    fn ders_basis_into_and_derivs_over_cover_deg3_stack_and_heap_paths() {
+        // Test degrees 1, 2, 3 (deg-3 stack), 5 (deg-8 stack), and 9 (heap fallback).
+        for p in [1usize, 2, 3, 5, 9] {
+            let n = p + 2;
+            let mut u = vec![0.0; p + 1];
+            u.push(0.5);
+            u.extend(std::iter::repeat_n(1.0, p + 1));
+            let k = span(&u, p, n, 0.25);
+            let x = Ivl::from(0.25);
+            let d = p.min(3);
+            let flat = ders_basis_flat(&u, k, p, x, d);
+            let mut heap_out = vec![IZ; (d + 1) * (p + 1)];
+            ders_basis_into_heap(&u, k, p, x, d, &mut heap_out);
+            assert_eq!(flat.data.len(), heap_out.len());
+            for (a, b) in flat.data.iter().zip(&heap_out) {
+                assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "p={p}");
+                assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "p={p}");
+            }
+            // Partition of unity for 0th derivatives.
+            let sum: Ivl = (0..=p).fold(IZ, |acc, j| acc + flat.at(0, j as isize));
+            assert!(sum.lo <= 1.0 && 1.0 <= sum.hi, "p={p}, sum={sum:?}");
+
+            // Check curve_derivs_over on a straight rational curve of degree `p`.
+            let mut pw = Vec::new();
+            for i in 0..n {
+                let t = (i as f64) / ((n - 1) as f64);
+                let w = if i % 2 == 1 { 1.25 } else { 1.0 };
+                pw.extend_from_slice(&[t * w, 2.0 * t * w, -0.5 * t * w, w]);
+            }
+            let cn = NurbsCurve { p, n, u, pw };
+            let ds = curve_derivs_over(&cn, Ivl::new(0.1, 0.4), d, None).unwrap();
+            assert_eq!(ds.len(), d + 1);
+            assert!(ds[0].x.is_finite() && ds[1].x.lo > 0.0);
+            let centred = curve_derivs_over_centred(&cn, Ivl::new(0.1, 0.4), d, None).unwrap();
+            assert_eq!(centred.len(), d + 1);
+            assert!(centred[0].x.is_finite() && centred[1].x.lo > 0.0);
+        }
     }
 }

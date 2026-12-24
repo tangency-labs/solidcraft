@@ -32,8 +32,21 @@ pub(crate) fn fillet(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
 
 /// [`fillet`], with the picks whose edges a larger, overflowing round removed whole.
 pub(crate) fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()])?;
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()], false)?;
     Ok((b, edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()))
+}
+
+/// [`fillet_removing`] as the caller's last try (solidcore#3466): a round refused as running into
+/// an open run of walls square to its face, that its edge runs into at its end, built cut off by
+/// those walls carried on.
+pub(crate) fn fillet_removing_into_square_walls(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()], true)?;
+    Ok((b, edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()))
+}
+
+/// [`chamfer`] as the caller's last try, as [`fillet_removing_into_square_walls`].
+pub(crate) fn chamfer_into_square_walls(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    imp::blend_dropping(body, "chamfer", Kind::Chamfer, edges, &vec![distance; edges.len()], true).map(|(b, _)| b)
 }
 
 /// Each edge rounded at its own radius ([`crate::fillet_each`]), turning at side edges as `turn`
@@ -280,11 +293,23 @@ mod imp {
     /// stands off the edge by up to the mesh's chord, and can lie nearer another edge than its
     /// own: on a 1000 mm plate hollowed to a 0.24 mm wall (#24999), the 2 mm chord's middle of the
     /// top rim at the plate's tip lay nearer the rim of the cavity 0.24 mm in and down, and SMLib
-    /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
-    /// polyline's middle.
-    fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
+    /// chamfered that. `None` for an edge with no curve to evaluate: [`resolve`] keeps the
+    /// polyline's middle, [`reblend`] the middle of its kernel's points ([`sampled_middle`]).
+    pub(super) fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
         let (eval, [t0, t1]) = edge_curve(body, i)?;
         eval.point(t0 + (t1 - t0) * 0.5)
+    }
+
+    /// The middle of the points the kernel holding `body` samples along edge `i` within `chord`
+    /// ([`crate::held_query::HeldQuery::edge_points`]), for an edge with no curve to evaluate
+    /// ([`exact_middle`]): a polyline's middle, as [`reblend`] took from the body's mesh before,
+    /// read from its kernel without meshing the body. `None` for a body no other kernel holds:
+    /// its polylines ([`Body::edge_polylines`]) and its mesh's edges are sampled on the same curve
+    /// [`exact_middle`] reads, so an edge with no curve has none. `None` too for an edge its
+    /// kernel gives no points for.
+    pub(super) fn sampled_middle(body: &Body, i: usize, chord: f64) -> Option<Vec3> {
+        let points: Vec<Vec3> = body.held_query()?.edge_points(i, chord)?.into_iter().map(|(_, p)| p).collect();
+        (!points.is_empty()).then(|| crate::body::polyline_mid(&points).0)
     }
 
     /// Edge `i`'s curve to evaluate (its B-spline form where it has one) and its interval in that
@@ -315,8 +340,12 @@ mod imp {
         if sizes.is_empty() || sizes.len() > solidcraft_smlib::MAX_POINTS {
             return Err(KernelError::Invalid(format!("{what}: select 1…{} edges", solidcraft_smlib::MAX_POINTS)));
         }
-        if sizes.iter().any(|s| !(s.is_finite() && *s > 1e-6 && *s < 1e6)) {
-            return Err(KernelError::Invalid(format!("{what}: the size must be positive and finite")));
+        if let Some(bad) = sizes.iter().find(|s| !crate::checks::blend_size_ok(**s)) {
+            return Err(crate::checks::blend_size_refusal(
+                *bad,
+                &format!("{what}: the size"),
+                &format!("{what}: the size must be positive and finite"),
+            ));
         }
         Ok(())
     }
@@ -342,37 +371,87 @@ mod imp {
     }
 
     pub(super) fn blend(body: &Body, what: &str, kind: Kind, edges: &[Vec3], sizes: &[f64]) -> Result<Body> {
-        blend_dropping(body, what, kind, edges, sizes).map(|(b, _)| b)
+        blend_dropping(body, what, kind, edges, sizes, false).map(|(b, _)| b)
     }
 
     /// [`blend`], with whether each of `edges` picked an edge a larger round removed whole: a
     /// round overflowing its faces is built first, and an edge it takes away is gone.
-    pub(super) fn blend_dropping(body: &Body, what: &str, kind: Kind, edges: &[Vec3], sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+    /// `square_walls`: the caller's last try, a blend refused as running into an open run of
+    /// walls square to its face built cut off by them (solidcore#3466).
+    pub(super) fn blend_dropping(
+        body: &Body,
+        what: &str,
+        kind: Kind,
+        edges: &[Vec3],
+        sizes: &[f64],
+        square_walls: bool,
+    ) -> Result<(Body, Vec<bool>)> {
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
         let picked = resolve(body, edges)?;
-        let turns = in_turns(body, &picked, |b, group, at| {
-            let sizes: Vec<f64> = group.iter().filter_map(|&i| sizes.get(i).copied()).collect();
-            blend_dropping(b, what, kind, at, &sizes)
-        })?;
+        let sizes_of = |group: &[usize]| -> Vec<f64> { group.iter().filter_map(|&i| sizes.get(i).copied()).collect() };
+        let closing = crate::blend::closing_groups(body, &picked.edges)?;
+        let turns = in_turns(body, &picked, closing, |b, group, at| blend_dropping(b, what, kind, at, &sizes_of(group), square_walls))?;
         if let Some(done) = turns {
             return Ok(done);
         }
+        let out = match blend_at_once(body, what, kind, &picked, sizes, square_walls) {
+            // A corner no blend builds in one: where it is two edges running on into each other
+            // past a step, their blends build one after the other.
+            Err(e @ KernelError::Invalid(_)) if edges.len() > 1 && !crate::blend::cancelled() => {
+                crate::blend::or_refused(e, || run_on_in_turns(body, what, kind, &picked, sizes_of, square_walls))
+            }
+            out => out,
+        };
+        out.map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+    }
+
+    /// The blend of picks where two run on into each other past a step
+    /// ([`crate::blend::run_on_groups`]), each group in turn on the body the one before it made.
+    /// `None` where no two do, or where a turn does not build: the caller keeps its refusal. A
+    /// turn too large for its faces is refused as that, since a smaller size builds.
+    fn run_on_in_turns(
+        body: &Body,
+        what: &str,
+        kind: Kind,
+        picked: &Picked,
+        sizes_of: impl Fn(&[usize]) -> Vec<f64>,
+        square_walls: bool,
+    ) -> Result<Option<(Body, Vec<bool>)>> {
+        let groups = crate::blend::run_on_groups(body, &picked.edges)?;
+        let built = in_turns(body, picked, groups, |b, group, at| {
+            // each edge is picked by its middle, which the turn before must have left on it
+            if !at.iter().all(|p| super::edge_still_at(b, *p)) {
+                return Err(KernelError::Invalid(format!("an earlier turn of the {what} took an edge picked for a later one")));
+            }
+            blend_at_once(b, what, kind, &resolve(b, at)?, &sizes_of(group), square_walls)
+        });
+        match built {
+            Err(e) if crate::blend::cancelled() || matches!(e, KernelError::TooLarge(_)) => Err(e),
+            Err(_) => Ok(None),
+            built => built,
+        }
+    }
+
+    /// The blend of `picked` at `sizes` in one, every corner where they meet built with them.
+    /// `square_walls` as [`blend_dropping`] takes it.
+    fn blend_at_once(body: &Body, what: &str, kind: Kind, picked: &Picked, sizes: &[f64], square_walls: bool) -> Result<(Body, Vec<bool>)> {
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
             let kind = blend_kind(kind);
-            return run_with(body, what, &picked.edges, BlendInput::Edges, |b, edge_ids| match edge_ids {
-                Some(edge_ids) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
-                None => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
+            return run_with(body, what, &picked.edges, BlendInput::Edges, |b, edge_ids| match (edge_ids, square_walls) {
+                (Some(edge_ids), false) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
+                (Some(edge_ids), true) => b.blend_dropping_edges_into_square_walls(kind, Turn::Mitre, edge_ids, sizes),
+                (None, false) => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
+                (None, true) => b.blend_dropping_into_square_walls(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
-            .map(|(out, dropped, _)| (out, dropped))
-            .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden));
+            .map(|(out, dropped, _)| (out, dropped));
         };
         // Constant-radius rounds: the body keeps what they were made on, and a later round at a
         // corner where they meet blends them again with it (crate::blend_corner).
         let fillet_turn = turn;
         let turn = smlib_turn(fillet_turn);
-        let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
+        match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
             Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new)| {
                 // A picked seam has no round of its own: only the new edges can be removed.
                 let dropped = picked
@@ -382,31 +461,35 @@ mod imp {
                     .collect();
                 (b.with_rounds(body, new, fillet_turn), dropped)
             }),
-            None => run_with(body, what, &picked.edges, BlendInput::Round, |b, edge_ids| match edge_ids {
-                Some(edge_ids) => b.blend_dropping_edges(Blend::Round, turn, edge_ids, sizes),
-                None => b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol),
+            None => run_with(body, what, &picked.edges, BlendInput::Round, |b, edge_ids| match (edge_ids, square_walls) {
+                (Some(edge_ids), false) => b.blend_dropping_edges(Blend::Round, turn, edge_ids, sizes),
+                (Some(edge_ids), true) => b.blend_dropping_edges_into_square_walls(Blend::Round, turn, edge_ids, sizes),
+                (None, false) => b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol),
+                (None, true) => b.blend_dropping_into_square_walls(Blend::Round, turn, &picked.points, sizes, tol),
             })
             .map(|(out, dropped, _)| {
                 (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped)
             }),
-        };
-        out.map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+        }
     }
 
-    /// Where two picked edges end at a vertex where both their creases close up
-    /// ([`crate::blend::closing_groups`]: the halves of a mitre's ellipse where its tubes are
-    /// tangent), which SMLib builds no corner for: `op` on each group in turn, each on the body the
-    /// one before it made, its edges picked by their middles on `body` (`op` gets the group, each
-    /// pick by its place in `picked`, and those points), with the history composed over `body`,
-    /// and whether `op` said each pick's edge was removed whole. Each group's blends end where
-    /// their creases close, so a later group's edges are still there, unmoved. The result keeps no
-    /// [`crate::blend_corner::Rounds`]: no one blend made it. `None` where one blend takes every pick.
+    /// Where picked edges meet at a vertex SMLib builds no corner for (both their creases close
+    /// up there, the halves of a mitre's ellipse where its tubes are tangent:
+    /// [`crate::blend::closing_groups`]; or they run on into each other past a step:
+    /// [`crate::blend::run_on_groups`]), `groups` keeps them apart: `op` on each group in turn,
+    /// each on the body the one before it made, its edges picked by their middles on `body` (`op`
+    /// gets the group, each pick by its place in `picked`, and those points), with the history
+    /// composed over `body`, and whether `op` said each pick's edge was removed whole. Each
+    /// group's blends end at the vertex that parts them, so a later group's edges are still
+    /// there, unmoved. The result keeps no [`crate::blend_corner::Rounds`]: no one blend made it.
+    /// `None` where one blend takes every pick (no `groups`).
     fn in_turns(
         body: &Body,
         picked: &Picked,
+        groups: Option<Vec<Vec<usize>>>,
         mut op: impl FnMut(&Body, &[usize], &[Vec3]) -> Result<(Body, Vec<bool>)>,
     ) -> Result<Option<(Body, Vec<bool>)>> {
-        let Some(groups) = crate::blend::closing_groups(body, &picked.edges)? else { return Ok(None) };
+        let Some(groups) = groups else { return Ok(None) };
         let mut out = body.clone();
         let mut history: Option<History> = None;
         let mut dropped = vec![false; picked.edges.len()];
@@ -454,28 +537,44 @@ mod imp {
     /// corners on and the new edges in one, with its history over `body`, the body the later
     /// round was given ([`crate::blend_corner::rebase`]), and whether each new edge (in
     /// `later`'s order) was removed whole by a larger, overflowing round. Each Turn corner keeps
-    /// the turn choice of the feature that formed or completed it.
+    /// the turn choice of the feature that formed or completed it. The edges are `base`'s by
+    /// index; where SMLib's edges are not numbered as `base`'s, each is picked by the point
+    /// halfway along its curve ([`exact_middle`]), or for an edge with no curve to evaluate, the
+    /// middle of its kernel's points ([`sampled_middle`]); an edge with neither is refused.
     fn reblend(body: &Body, what: &str, later: &crate::blend_corner::Later, turn: Turn) -> Result<(Body, Vec<bool>)> {
         let base = &later.base;
-        let mesh = base.mesh(&crate::MeshTolerance::chord((base.size() * 2e-3).max(1e-3)))?;
+        let count = base.edge_count();
         let mut indices = Vec::with_capacity(later.edges.len());
-        let mut points = Vec::with_capacity(later.edges.len());
         let mut radii = Vec::with_capacity(later.edges.len());
         let mut edge_turns = Vec::with_capacity(later.edges.len());
         for (e, r, edge_turn, group) in &later.edges {
-            let line = mesh.edges.get(*e).ok_or_else(|| failed(what, "corner", "an earlier round's edge is not in the body it was made on"))?;
-            let mid = exact_middle(base, *e).unwrap_or_else(|| crate::body::polyline_mid(line).0);
+            if *e >= count {
+                return Err(failed(what, "corner", "an earlier round's edge is not in the body it was made on"));
+            }
             indices.push(*e);
-            points.push([mid.x, mid.y, mid.z]);
             radii.push(*r);
             edge_turns.push(solidcraft_smlib::EdgeTurn { turn: smlib_turn(*edge_turn), group: *group });
         }
         sizes_ok(what, &radii)?;
         let tol = pick_tolerance(base);
+        let chord = (base.size() * 2e-3).max(1e-3);
+        let mut no_point = false;
         let (out, dropped, _) = run_with(base, what, &indices, BlendInput::Edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_dropping_turns_edges(Blend::Round, turn, &edge_turns, edge_ids, &radii),
-            None => b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol),
-        })?;
+            // The points only where SMLib's edges are not numbered as `base`'s.
+            None => {
+                let mut points = Vec::with_capacity(indices.len());
+                for (point, &e) in indices.iter().enumerate() {
+                    let Some(mid) = exact_middle(base, e).or_else(|| sampled_middle(base, e, chord)) else {
+                        no_point = true;
+                        return Err(SmError::NoMatch { point });
+                    };
+                    points.push([mid.x, mid.y, mid.z]);
+                }
+                b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol)
+            }
+        })
+        .map_err(|e| if no_point { failed(what, "corner", "an earlier round's edge has no curve or points to pick it by") } else { e })?;
         // The new edges are the last of `later.edges`.
         let dropped_new = dropped.get(dropped.len().saturating_sub(later.new_count())..).map(<[bool]>::to_vec).unwrap_or_default();
         let history = out.history().and_then(|h| crate::blend_corner::rebase(h, later, body));
@@ -621,7 +720,7 @@ mod imp {
             };
             sides_along(b, at, d1, side, firsts).map(|b| (b, Vec::new()))
         };
-        if let Some((done, _)) = in_turns(body, &picked, turn)? {
+        if let Some((done, _)) = in_turns(body, &picked, crate::blend::closing_groups(body, &picked.edges)?, turn)? {
             return Ok(done);
         }
         let second = match side {
@@ -646,7 +745,8 @@ mod imp {
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
         let picked = resolve(body, edges)?;
-        if let Some((done, _)) = in_turns(body, &picked, |b, _, at| two_distances(b, at, distances, flip).map(|b| (b, Vec::new())))? {
+        let closing = crate::blend::closing_groups(body, &picked.edges)?;
+        if let Some((done, _)) = in_turns(body, &picked, closing, |b, _, at| two_distances(b, at, distances, flip).map(|b| (b, Vec::new())))? {
             return Ok(done);
         }
         let tol = pick_tolerance(body);
@@ -765,9 +865,11 @@ mod imp {
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
             // The body's own SMLib form passed its whole check (its feature's end check, kept with
-            // its record): the blend takes it as checked rather than checking it again. Only a
-            // pass is told, and only of the form the check was of (not a shaft's copy).
-            let checked = own_form && crate::validation::known_now(body).is_some_and(|c| c.is_valid());
+            // its record), or is valid by construction (a straight prism over a region proven
+            // simple, whose step skipped the check): the blend takes it as checked rather than
+            // checking it again. Only a pass is told, and only of the form the check was of (not a
+            // shaft's copy).
+            let checked = own_form && (crate::validation::known_now(body).is_some_and(|c| c.is_valid()) || crate::validation::constructed_now(body));
             let blended = if checked { tagged.with_input_checked(|| op(&tagged, edge_ids.as_deref())) } else { op(&tagged, edge_ids.as_deref()) };
             let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
@@ -819,7 +921,17 @@ mod imp {
                     ))
                 }
                 // Not a size a smaller radius fixes: the face has no width there at all.
-                SmError::FaceClosesToPoint { at } => {
+                // Two walls touching along a line pinch the face: the remedy is in the model,
+                // with the face's width beside the edge to say how near they are.
+                SmError::FaceClosesToPoint { at, walls_gap: Some(gap) } => {
+                    let at = at.map(|[x, y, z]| format!(" through ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+                    KernelError::Invalid(format!(
+                        "the {what} cannot be built: the walls on either side of a face beside its edge touch only along a line{at}, \
+                         so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no {what} of any size \
+                         fits there; make the walls overlap there, or move them apart by more than twice the {what}'s size"
+                    ))
+                }
+                SmError::FaceClosesToPoint { at, walls_gap: None } => {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!(
                         "the {what} cannot be built: a face beside its edge narrows to a point{at}, where the edge touches another edge \
@@ -1031,6 +1143,38 @@ mod tests {
 
     fn cube() -> Body {
         box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap()
+    }
+
+    /// An earlier round's edge with no curve to evaluate is picked, where SMLib's edges are not
+    /// numbered as the body's, by the middle of the points its kernel samples along it
+    /// (`sampled_middle`), without a mesh. No kernel here holds an edge without a curve, so this
+    /// reads the points the loopback kernel gives for the 20 mm cube's 12 edges: each runs
+    /// between two corners along one axis, so its middle has that coordinate 10 and the other two
+    /// 0 or 20, and the 12 middles are the 12 such points. A body no other kernel holds samples
+    /// its edges on the same curve the exact middle reads, so it gives none.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn an_edge_without_a_curve_is_picked_by_its_kernels_points() {
+        use solidcraft_geom::prelude::*;
+        let held = crate::loopback::hold(cube());
+        assert!(held.held_body().is_some(), "the loopback kernel holds the cube");
+        assert_eq!(held.edge_count(), 12);
+        let mut middles: Vec<[f64; 3]> = (0..12)
+            .map(|e| {
+                let m = imp::sampled_middle(&held, e, 0.04).expect("the loopback kernel gives the edge's points");
+                assert!(imp::exact_middle(&held, e).is_some_and(|x| x.dist(m) < 1e-12), "edge {e}: its curve's middle is the same point");
+                [m.x, m.y, m.z]
+            })
+            .collect();
+        for m in &middles {
+            let tens = m.iter().filter(|c| (*c - 10.0).abs() < 1e-12).count();
+            let ends = m.iter().filter(|c| c.abs() < 1e-12 || (*c - 20.0).abs() < 1e-12).count();
+            assert_eq!((tens, ends), (1, 2), "{m:?} is the middle of a cube edge");
+        }
+        middles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        middles.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-9));
+        assert_eq!(middles.len(), 12, "each edge its own middle");
+        assert_eq!(imp::sampled_middle(&cube(), 0, 0.04), None, "a body no other kernel holds");
     }
 
     fn volume(b: &Body) -> f64 {
