@@ -1330,9 +1330,8 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let src = if let Some(id) = selected { s.doc.occurrences.iter().find(|o| o.id == id) } else { s.doc.occurrence_of(comp) }
         .cloned()
         .ok_or_else(|| bad(cmd, "that component has no occurrence"))?;
-    if p.get("path").is_some() {
-        occurrence_path(s, p, src.id, cmd)?;
-    }
+    // The placement the copy is made from: the path given when it names one, else the first.
+    let source_path = if p.get("path").is_some() { Some(occurrence_path(s, p, src.id, cmd)?) } else { None };
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { src.parent };
     // An occurrence a link keeps is its linked design's, and so is what a kept component holds.
     if let Some(why) = super::component_link::kept_occurrence_refusal(s, src.id).or_else(|| super::component_link::kept_component_refusal(s, parent))
@@ -1357,14 +1356,15 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
-    // What the source placement hides, the copy hides (#25107). Naming every placed body is
-    // only worth it when something is hidden; otherwise every copy paid for the whole design.
-    if !s.visibility.hidden_bodies.is_empty() {
-        let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+    // What marks the source placement's bodies (hidden, locked, see-through), marks the copy's
+    // (#25107). Naming every placed body is only worth it when something is marked; otherwise
+    // every copy paid for the whole design.
+    let marks = crate::occurrences::BodyMarks::of(&s.visibility);
+    if !marks.is_empty() {
+        let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
         let to = [s.doc.first_path(parent), vec![id]].concat();
         let before = s.placed_body_names();
-        let hidden = s.visibility.hidden_bodies.clone();
-        s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
+        s.mark_copied_bodies(&before, &marks, (&from, &to), |b| Some(b.to_string()), Some);
     }
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }

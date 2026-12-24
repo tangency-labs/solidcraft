@@ -2842,8 +2842,7 @@ pub(crate) struct StripProbe {
 
 /// One run of [`StripProbe`]: the drop at tolerance `tol`, with `extra` added to the
 /// strip's enclosure, the dropped curve's gap and N's piece's gap (in that order), and,
-/// with `event_on_n`, a synthetic interval end on N at the middle of its piece; with
-/// `split`, each curve of one interval split beside its start on an edge.
+/// with `event_on_n`, a synthetic interval end on N at the middle of its piece.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct StripProbeRun {
@@ -2853,9 +2852,6 @@ pub(crate) struct StripProbeRun {
     pub(crate) extra: [f64; 3],
     /// A synthetic interval end on N inside its piece.
     pub(crate) event_on_n: bool,
-    /// Each curve of one interval that starts on an edge is split a millionth of the way
-    /// along it, at a point classified where the start is (a curve that comes back to it).
-    pub(crate) split: bool,
 }
 
 impl Default for Kernel {
