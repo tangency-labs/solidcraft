@@ -162,7 +162,7 @@ fn a_wall_on_a_crowned_six_sided_patch_saved_by_0_70_0_opens_as_saved() {
 /// curved rim patched with crown 0.1 and thickened by 0.6 mm, saved by 0.70.0. The smooth rise
 /// bends tighter beside the long edges than that wall is thick, so this build refuses it: the
 /// design opens as saved, the wall with it, and says why and what fits. Undo shows the rebuilt
-/// design, which has the new patch and no wall. The new patch takes a wall of 0.4 mm.
+/// design, which has the patch as built fresh here and no wall. The new patch takes a wall of 0.4 mm.
 #[test]
 fn a_wall_too_thick_for_the_smooth_crown_saved_by_0_70_0_opens_as_saved_and_says_why() {
     let wall = |s: &Session| Some(solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall")?.body).unwrap().volume);
@@ -177,8 +177,21 @@ fn a_wall_too_thick_for_the_smooth_crown_saved_by_0_70_0_opens_as_saved_and_says
     assert!((wall(&s).unwrap() - saved).abs() < 1e-6 && (area(&s, "Cover") - cover).abs() < 1e-6, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(wall(&s), None, "the wall that can't be rebuilt");
-    let rebuilt = area(&s, "Cover");
-    assert!(rebuilt > 320.0 && rebuilt < cover, "the smooth rise over the 40 x 8 slot has less area than the lumpy one: {rebuilt} vs {cover}");
+    let mut fresh = Session::default();
+    run(&mut fresh, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut fresh, "sketch.line", json!({"points": [[-20, -4], [20, -4], [20, 4], [-20, 4]], "closed": true}));
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "solid.extrude", json!({"sketch": "S", "distance": 60, "body_name": "Cup"}));
+    run(
+        &mut fresh,
+        "solid.cylinder",
+        json!({"radius": 60, "height": 200, "base": [0, -100, 75], "axis": "Y", "operation": "cut", "targets": ["Cup"]}),
+    );
+    let high = 75.0 - (60.0f64 * 60.0 - 20.0 * 20.0).sqrt();
+    let rim = json!([[20, 0, high], [0, 4, 15], [-20, 0, high], [0, -4, 15]]);
+    run(&mut fresh, "surface.patch", json!({"edges": rim, "body": "Cup", "body_name": "Cover", "crown": 0.1}));
+    let (rebuilt, now) = (area(&s, "Cover"), area(&fresh, "Cover"));
+    assert!((rebuilt - now).abs() < 1e-6 && (now - cover).abs() > 0.1, "rebuilt as built here: {rebuilt} vs {now}, saved {cover}");
     run(&mut s, "surface.thicken", json!({"bodies": ["Cover"], "thickness": 0.4, "operation": "new", "body_name": "Thin"}));
     assert!(s.world_state().unwrap().body("Thin").is_some());
 }
