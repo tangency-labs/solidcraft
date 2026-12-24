@@ -195,6 +195,31 @@ fn the_pmi_of_an_export_reads_back_on_the_imported_bodies() {
     assert_eq!(got, expected);
 }
 
+/// #36562: the file reads back the same whichever AP242 edition it declares, its bodies and every
+/// kind of PMI.
+#[test]
+fn bodies_and_pmi_read_back_the_same_from_every_edition() {
+    let (bodies, pmi) = every_kind();
+    let exported: Vec<ExportBody> = bodies.iter().map(|body| ExportBody { name: "Part".into(), body, color: None }).collect();
+    let read = |edition| {
+        let header = StepHeader { edition, ..Default::default() };
+        let text = step_export_bodies_with_pmi(&exported, &header, |_, _| String::new(), &pmi).unwrap().text;
+        let imported = crate::step_import(&text).unwrap();
+        assert!(imported.warnings.is_empty(), "{edition:?}: {:?}", imported.warnings);
+        let pmi = step_read_pmi(&text, &imported.bodies).unwrap();
+        assert_eq!(pmi.not_read, Vec::<String>::new(), "{edition:?}");
+        let geometry: Vec<_> = imported.bodies.iter().map(|b| (b.face_origin.clone(), crate::measure(&b.body).unwrap().volume)).collect();
+        (text, geometry, pmi)
+    };
+    let (first, geometry, annotations) = read(crate::Ap242Edition::First);
+    assert_eq!((geometry.len(), annotations.pmi.datums.is_empty()), (3, false));
+    for edition in [crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
+        let (text, bodies, pmi) = read(edition);
+        assert!(text.contains(&edition.schema()) && !first.contains(&edition.schema()));
+        assert_eq!((bodies, pmi), (geometry.clone(), annotations.clone()), "{edition:?}");
+    }
+}
+
 /// A file with no PMI reads as none; a record whose face is not in the file is left out and said.
 #[test]
 fn a_file_without_pmi_reads_none_and_what_cannot_be_read_is_listed() {
