@@ -5,7 +5,9 @@
 //! {"message": "drawing.paper.cell.title", "text": "Title"}}`). Text someone typed is only the text.
 //! A cell that reads the name of the drawing's file (`drawing.file_name`, the built-in block's Reference)
 //! is saved there too, by its parts' places (`"file_name": [0]`), and reads the drawing's number to a
-//! release without that field.
+//! release without that field. One that reads the title of what its sheet documents (`component.title`, the
+//! built-in block's Title: the description, else the name) is saved there the same way (`"title": [0]`), and
+//! reads the name to such a release, as the Title always did.
 //!
 //! An older drawing has typed text only: it prints as it did, in English, and no step rewrites it, as
 //! its English can't be told from English typed on purpose. What it prints that it doesn't save (a

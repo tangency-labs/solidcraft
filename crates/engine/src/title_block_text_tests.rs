@@ -428,7 +428,7 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
     );
     let too_long = json!([{"fit": "width"}, {"fit": "too_long"}]);
     assert_eq!(notes(&mut s, "legal_owner"), too_long);
-    assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 26, "max": 25}]));
+    assert_eq!(notes(&mut s, "title"), Value::Null, "no most letters: a description is as long as it has to be");
     assert_eq!(notes(&mut s, "reference"), too_long);
     assert_eq!(notes(&mut s, "general_tolerances"), too_long);
     let drawn = runs(&s, sheet);
@@ -1222,6 +1222,48 @@ fn mass_cell_writes_the_drawings_decimal_mark() {
     run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some("kg"))}));
     assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "0,01 kg");
+}
+
+/// The Title is the description of what the sheet documents, the design's or its component's, and the name while there is
+/// none (#22084). It follows either at once. A long one goes on a second row and gets smaller, whole, and says when it
+/// is too long; the ISO 7200 block's Title is the name as ever, and so is the one of a block saved before.
+#[test]
+fn the_title_is_the_description_and_the_name_while_there_is_none() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lug"}));
+    run(&mut s, "component.rename", json!({"component": 0, "name": "Test stand"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let source = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sources[0].id);
+    let bracket = s.doc.components[0].id;
+    let shows = |s: &mut Session, component: u64| {
+        run(s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": source, "component": component}}));
+        inspect_cell_on(s, 0, "title")
+    };
+    assert_eq!((shows(&mut s, 0), shows(&mut s, bracket)), ("Test stand".to_string(), "Bracket".to_string()));
+    run(&mut s, "document.metadata.set", json!({"values": {"description": "Stand for the wheel test"}}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bracket", "description": "Mounting bracket, left"}));
+    assert_eq!((shows(&mut s, 0), shows(&mut s, bracket)), ("Stand for the wheel test".to_string(), "Mounting bracket, left".to_string()));
+    assert_eq!(notes(&mut s, "title"), Value::Null);
+
+    let long = "Mounting bracket for the left rear wheel sensor, with two slotted holes for adjusting it in height, anodized";
+    let mut last = f64::INFINITY;
+    for text in [&long[..47], long, &[long; 6].join(", ")] {
+        run(&mut s, "component.metadata.set", json!({"component": "Bracket", "description": text}));
+        let set = value_caps(&s, sheet, "title");
+        assert_eq!(set.iter().map(|(run, _)| run.text.as_str()).collect::<Vec<_>>().join(" "), text, "whole");
+        let cap = set.iter().map(|(_, cap)| *cap).fold(f64::INFINITY, f64::min);
+        assert!(cap <= last, "{cap} after {last}");
+        assert_eq!(notes(&mut s, "title").to_string().contains("too_long"), cap < 1.8 - 1e-6, "{cap} mm: {text}");
+        last = cap;
+    }
+    assert!(last < 1.8, "the longest is too long");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"}));
+    assert_eq!(inspect_cell_on(&mut s, 0, "title"), "Bracket");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bracket", "description": null}));
+    assert_eq!(inspect_cell_on(&mut s, 0, "title"), "Bracket", "none again");
 }
 
 /// "auto" picks g below 1 kg (24.3 g Aluminum: 90 x 10 x 10 mm at 2.70 g/cm³) and kg at or above

@@ -211,6 +211,41 @@ fn the_drawings_file_name_is_empty_until_it_is_saved() {
     assert_eq!((saved.text(&content), saved.empty_fields(&content)), ("Bracket.rev2".to_string(), Vec::new()));
 }
 
+/// The title of what a sheet documents is its description, or its name while it has none (#22084); a release that
+/// doesn't have the field reads the name there, and it is back once the drawing is read here.
+#[test]
+fn a_title_is_the_description_or_else_the_name() {
+    let d = drawing();
+    let content = Content(vec![field(Source::Component, "title")]);
+    let mut metadata = Metadata::default();
+    let read = |metadata: &Metadata| {
+        let bracket =
+            Component { name: "Bracket", metadata, properties: None, name_split: None, material: None, finish: None, mass: None, sheet_metal: None };
+        let values = Values {
+            drawing: &d,
+            sheet: 0,
+            component: Documented::Present(bracket),
+            model_units: None,
+            file_name: None,
+            answers: None,
+            parameters: None,
+        };
+        (values.text(&content), values.empty_fields(&content))
+    };
+    assert_eq!(read(&metadata), ("Bracket".to_string(), Vec::new()));
+    metadata.set(crate::metadata::Owner::Design, crate::metadata::DESCRIPTION, "Mounting bracket, left".into()).unwrap();
+    assert_eq!(read(&metadata), ("Mounting bracket, left".to_string(), Vec::new()));
+    metadata.set(crate::metadata::Owner::Design, crate::metadata::DESCRIPTION, "".into()).unwrap();
+    assert_eq!(read(&metadata), ("Bracket".to_string(), Vec::new()));
+    assert!(no_field(Source::Component, TITLE).is_none() && !COMPONENT.contains(&TITLE));
+
+    let saved: serde_json::Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+    let cells = saved["sheets"][0]["title_block"]["cells"].as_array().unwrap();
+    let title = cells.iter().find(|cell| cell["name"] == "title").unwrap();
+    assert_eq!(title["kind"]["text"]["content"][0]["field"]["key"], "name", "what a release without it reads");
+    assert_eq!(Drawing::from_json(&saved.to_string()).unwrap(), d);
+}
+
 /// Sheets are numbered among the counted ones: the second of three is "2/3". A sheet left out of
 /// the count shows neither, and the sheets after it close up.
 #[test]

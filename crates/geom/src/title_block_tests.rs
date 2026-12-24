@@ -83,7 +83,7 @@ fn tiled(block: &TitleBlock, cells: usize, size_mm: Vec2) {
     }
 }
 
-/// The built-in block (#22084), cell by cell: the title is the documented component's name, the
+/// The built-in block (#22084), cell by cell: the title is what the documented component is called, the
 /// reference the drawing's file, both 3.5 mm high on the bottom row, and only the date's cell prints a
 /// format. None of the cells it leaves out is there.
 #[test]
@@ -110,7 +110,7 @@ fn the_built_in_blocks_cells() {
     ];
     assert_eq!(names, expected);
     let cell = |name: &str| text_of(block.cells.iter().find(|c| c.name == name).unwrap());
-    assert_eq!(cell("title").content, Content(vec![field(Source::Component, "name")]));
+    assert_eq!(cell("title").content, Content(vec![field(Source::Component, "title")]));
     assert_eq!(cell("reference").content, Content(vec![field(Source::Drawing, "file_name")]));
     assert_eq!(cell("general_tolerances").content, Content(Vec::new()));
     assert_eq!(cell("document_type").content, Content(Vec::new()));

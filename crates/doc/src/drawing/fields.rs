@@ -11,7 +11,7 @@
 //!
 //! - **component:** `name`, `part_number`, `description`, `revision`, `finish` (its part properties; a part with no
 //!   finish property shows its free property of that name), `material`, `mass`, and `properties.<name>`
-//!   (its free-text properties);
+//!   (its free-text properties); `title`, what a drawing of it is called: its description, else its name (#22084);
 //!   for a sheet metal part ([`SheetMetal`]), `thickness`, `sheet_rule`, `k_factor`, `bend_radius`,
 //!   `flat_length` and `flat_width`, each shown only when every sheet metal body it owns gives the
 //!   same value;
@@ -43,6 +43,10 @@ use crate::display_units::{DecimalMarker, format_length};
 use crate::{ComponentNameSplit, DocError, Metadata, Result};
 
 const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
+/// The component's field that titles a drawing of it: its description, or its name while it has none. Design Info and
+/// a note's fields offer the two by themselves. Releases up to 0.70 don't have it, so a title block is saved with the
+/// name in its place ([`super::words`]).
+pub const TITLE: &str = "title";
 /// A component's sheet metal fields ([`SheetMetal`]).
 pub const SHEET_METAL: [&str; 6] = ["bend_radius", "flat_length", "flat_width", "k_factor", "sheet_rule", "thickness"];
 /// The decimals a sheet metal length is shown with: a new dimension's.
@@ -202,7 +206,7 @@ pub enum FieldState {
 pub fn has_key(source: Source, key: &str) -> bool {
     let property = key.strip_prefix(PROPERTIES).is_some_and(|name| !name.is_empty());
     match source {
-        Source::Component => COMPONENT.contains(&key) || SHEET_METAL.contains(&key) || property,
+        Source::Component => COMPONENT.contains(&key) || key == TITLE || SHEET_METAL.contains(&key) || property,
         Source::Drawing => DRAWING.contains(&key) || property,
         Source::Sheet => SHEET.contains(&key),
         Source::Revision => Field::ALL.iter().any(|f| f.key() == key),
@@ -357,6 +361,7 @@ impl Values<'_> {
                 let c = self.component.component()?;
                 match key {
                     "name" => Some(c.name.to_string()),
+                    TITLE => c.metadata.text(crate::metadata::DESCRIPTION).or(Some(c.name)).map(str::to_string),
                     // What its bodies are made of, else the material its properties name.
                     "material" => c.material.or_else(|| c.metadata.text(crate::metadata::MATERIAL)).map(str::to_string),
                     "mass" => c.mass.map(str::to_string),

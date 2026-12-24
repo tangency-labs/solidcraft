@@ -186,9 +186,9 @@ fn symbol_size(room: Vec2) -> Option<f64> {
 /// with room beside it. Labels are 1.8 mm high (ISO 3098-0's smallest lettering), values 2.5 mm, and the
 /// title and the reference, which share the bottom row, 3.5 mm. Values come from the component the sheet
 /// documents, the drawing, its newest revision and the sheet, as in [`iso_7200_block`]; the title is the
-/// documented component's name and the reference is the name of the file the drawing is in
-/// (`drawing.file_name`). The document type and the general tolerances start empty: a template writes
-/// its own there.
+/// documented component's description, or its name while it has none (`component.title`), and the
+/// reference is the name of the file the drawing is in (`drawing.file_name`). The document type and the
+/// general tolerances start empty: a template writes its own there.
 ///
 /// It is narrower than ISO 7200's 180 mm and has a reference for its identification number. It leaves
 /// out the revision, the status and the department: [`iso_7200_block`] has them.
@@ -201,7 +201,8 @@ pub fn default_block() -> TitleBlock {
         cell.date_format = true;
     }
     let cells = [
-        ("title", [-170.0, 0.0, -100.0, 10.0], text_value(3.5, Start, title_fit(), vec![field(Component, "name")])),
+        // A description, often longer than a name: it takes two rows, and says itself when it is too long.
+        ("title", [-170.0, 0.0, -100.0, 10.0], text_value(3.5, Start, whole, vec![field(Component, "title")])),
         ("reference", [-100.0, 0.0, -30.0, 10.0], text_value(3.5, Start, whole, vec![field(Drawing, "file_name")])),
         ("document_type", [-30.0, 0.0, 0.0, 10.0], text_value(2.5, Start, most(24), Vec::new())),
         ("created_by", [-170.0, 10.0, -120.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "designer")])),

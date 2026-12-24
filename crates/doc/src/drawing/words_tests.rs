@@ -135,6 +135,11 @@ fn random_words_are_the_same_bytes_saved_opened_and_saved_again() {
                     0 => text.content = Content(vec![name]),
                     1 => text.content = Content(vec![number.clone(), name, Part::Text("-".into()), number]),
                     2 => text.content = Content(vec![number]),
+                    // And some the title or the name of what the sheet documents.
+                    3 => {
+                        let of = |key: &str| Part::Field { source: Source::Component, key: key.into(), format: Default::default() };
+                        text.content = Content(vec![of("title"), Part::Text(" / ".into()), of("name")]);
+                    }
                     _ => {}
                 }
             }
