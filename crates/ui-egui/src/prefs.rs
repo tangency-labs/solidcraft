@@ -14384,7 +14384,7 @@ mod tests {
     }
 
     /// #38987: while the driver's profile turns axes off, a note above the axis table names the
-    /// motions that drive those rows; with every axis on there is no note.
+    /// motions to switch on there, whichever motions the rows read; with every axis on there is no note.
     #[test]
     fn mouse3d_axes_name_the_motions_the_drivers_profile_turns_off() {
         use crate::space_mouse::DriverMapping;
@@ -14408,7 +14408,7 @@ mod tests {
         assert!(note.bottom() <= table.top() + 1.0, "{note:?} is above {table:?}");
         let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
         let texts: Vec<&str> = nodes.iter().filter_map(|(_, node)| node.value().or(node.label())).collect();
-        assert!(texts.iter().any(|text| text.contains("Rotation Y, Translation X.")), "{texts:?}");
+        assert!(texts.iter().any(|text| text.contains("Rotation Y, Rotation Z.")), "{texts:?}");
     }
 
     #[test]

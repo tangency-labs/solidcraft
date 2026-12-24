@@ -256,10 +256,8 @@ fn axes(app: &mut SolveApp, ui: &mut egui::Ui) {
         let off_tip = tr!(app, "ui.3d_mouse_view_off_tip").to_owned();
         let motions: Vec<String> = crate::space_mouse::MOTIONS.iter().map(|motion| app.tr_by_id(motion).to_owned()).collect();
         // Rows the driver turns off say only "Off": name their motions and where to turn them on (#38987).
-        let off: Vec<&str> = std::iter::zip(&rows, app.preferences.space_mouse_axis_source)
-            .filter(|((_, off), _)| *off)
-            .filter_map(|(_, motion)| motions.get(motion).map(String::as_str))
-            .collect();
+        // The driver's switch belongs to the row's own motion, whichever motion the row reads here.
+        let off: Vec<&str> = std::iter::zip(&rows, &motions).filter(|((_, off), _)| *off).map(|(_, motion)| motion.as_str()).collect();
         if !off.is_empty() && !ui_kit::settings_search::suppress_chrome(ui) {
             let note = tr!("ui.3d_mouse_axes_off_note", motions = &off.join(", "));
             let response = ui_kit::text(ui, &note, ui_kit::Text::Note("space_mouse_axes_off"));
