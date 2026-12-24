@@ -5680,6 +5680,8 @@ pub fn shell_brep_simple_reporting(
         let again = shell_trying_splits(kernel, original, options, faces);
         kernel.short_walls.leave_alone(false);
         let wall = -options.offset.distance;
+        // this try ran last: its own refusal says whether square ends can help
+        edge_vanishes = again.as_ref().err().is_some_and(is_edge_vanishes);
         let kept = again.and_then(|made| {
             let shell = &made.shell;
             let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
@@ -5693,7 +5695,11 @@ pub fn shell_brep_simple_reporting(
         }
     }
     if edge_vanishes {
-        if let Some(made) = shell_with_square_ends(kernel, original, options, faces)? {
+        // with the short walls as the last try took them
+        kernel.short_walls.leave_alone(met);
+        let square = shell_with_square_ends(kernel, original, options, faces, met);
+        kernel.short_walls.leave_alone(false);
+        if let Some(made) = square? {
             return Ok(made);
         }
     }
@@ -5750,25 +5756,33 @@ fn shell_cutting_again(
         }
     }
     let last = if cut { &refused_uncut } else { &refused };
-    *edge_vanishes = matches!(
-        last.as_ref().and_then(|e| e.failure()).map(|f| &f.reason),
-        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
-    );
+    *edge_vanishes = last.as_ref().is_some_and(is_edge_vanishes);
     Err(refused.or(refused_uncut).unwrap_or_else(|| {
         let what = crate::error::offset::Unsoundness::NotManifoldSolid;
         SolidError::offset(OP_EXTENDED, OffsetFailure::Unsound { what })
     }))
 }
 
+/// Whether an offset was refused because an edge of it closes to nothing.
+fn is_edge_vanishes(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
+    )
+}
+
 /// [`shell_brep_simple_reporting`]'s last try: the walls that run smoothly into an open face end
 /// square at its edges. `None` where no wall does, or that shell is refused, fails the full check
-/// or lost the hollow behind an open face.
+/// or lost the hollow behind an open face, or, with the short walls left to the merge
+/// (`short_walls_left`), its wall is somewhere thinner than asked.
 fn shell_with_square_ends(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
+    short_walls_left: bool,
 ) -> Result<Option<SimpleShell>> {
+    use crate::offset::wall_room;
     let wall = -options.offset.distance;
     match super::open_splits::any_wall_ends_on_an_opening(kernel, original, faces, wall) {
         Ok(true) => {}
@@ -5784,7 +5798,8 @@ fn shell_with_square_ends(
     let mut copy = made.shell.clone_standing_for_self()?;
     let checked = crate::error::ignored(standing(kernel, &mut copy))?;
     if !checked.is_some_and(|s| s.check.failures().next().is_none())
-        || crate::offset::wall_room::opening_lost(kernel, original, &made.shell, faces, wall)?
+        || wall_room::opening_lost(kernel, original, &made.shell, faces, wall)?
+        || short_walls_left && !wall_room::wall_kept(kernel, original, &made.shell, faces, wall)?
     {
         return Ok(None);
     }
