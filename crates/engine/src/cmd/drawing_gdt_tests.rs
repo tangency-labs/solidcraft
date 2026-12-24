@@ -1571,6 +1571,29 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
 }
 
+/// Two corners one above the other are 0 apart sideways. A STEP dimension's length is above 0, and
+/// the writer refuses the whole file for one, so the export and its dry run list the dimension as
+/// left out and the height between the same corners is written.
+#[test]
+fn step_export_with_pmi_leaves_out_a_dimension_of_0() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for (axis, text_at) in [("vertical", [-20, 15]), ("horizontal", [10, 40])] {
+        let corners = [[0, 0, 0], [0, 0, 30]].map(|at| json!({"vertex": at, "body": "Box"}));
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": corners, "type": axis, "text_at": text_at}));
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-zero-{}.step", std::process::id()));
+    let dry = run(&mut s, "file.export_step", json!({"pmi": true, "dry_run": true}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(dry["pmi"], reply["pmi"]);
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    let left_out = reply["pmi"]["not_written"].as_array().unwrap();
+    assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("its length is 0"), "{reply}");
+    assert_eq!(text.matches("DIMENSIONAL_LOCATION(").count(), 1, "{text}");
+}
+
 /// A distance from the hole's centre (its projected circle's centre point) to the left side edge
 /// ends on the hole's axis, a centre of symmetry derived from its cylinder face.
 #[test]
