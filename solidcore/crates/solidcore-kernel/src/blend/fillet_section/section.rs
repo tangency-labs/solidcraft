@@ -695,9 +695,83 @@ pub(crate) fn inner_knots(nf: &Nurbs, c: usize) -> Vec<f64> {
     inner
 }
 
+/// Rounds of the plain secant placing a station where a foot crosses a knot line.
+const SECANT_ROUNDS: usize = 60;
+
+/// All rounds of that search: past [`SECANT_ROUNDS`] the end that stays put loses weight.
+const CROSSING_ROUNDS: usize = 120;
+
+/// The search for the station where a foot crosses a knot line: the parameters bracketing it
+/// and how far past the line the foot is at each.
+struct CrossingBracket {
+    s0: f64,
+    s1: f64,
+    x0: f64,
+    x1: f64,
+    /// The rounds taken.
+    round: usize,
+    /// Whether the last round moved the bracket's start.
+    moved_start: Option<bool>,
+}
+
+impl CrossingBracket {
+    fn new([s0, s1]: [f64; 2], [x0, x1]: [f64; 2]) -> Self {
+        Self {
+            s0,
+            s1,
+            x0,
+            x1,
+            round: 0,
+            moved_start: None,
+        }
+    }
+
+    /// The next parameter to try: the secant's, or the middle where that leaves the bracket.
+    fn next(&self) -> f64 {
+        let ds = self.s0 - self.x0 * (self.s1 - self.s0) / (self.x1 - self.x0);
+        if ds > self.s0 && ds < self.s1 {
+            ds
+        } else {
+            0.5 * (self.s0 + self.s1)
+        }
+    }
+
+    /// Takes the foot at `ds`, `x` past the line. Near the largest blend that fits a foot can
+    /// run so unevenly over the line that the secant moves one end only, by a few percent a
+    /// round: after [`SECANT_ROUNDS`] the end kept twice running counts half (the Illinois rule).
+    fn narrow(&mut self, ds: f64, x: f64) {
+        let start = (x < 0.0) == (self.x0 < 0.0);
+        let stuck = self.round >= SECANT_ROUNDS && self.moved_start == Some(start);
+        if start {
+            self.s0 = ds;
+            self.x0 = x;
+            if stuck {
+                self.x1 *= 0.5;
+            }
+        } else {
+            self.s1 = ds;
+            self.x1 = x;
+            if stuck {
+                self.x0 *= 0.5;
+            }
+        }
+        self.moved_start = Some(start);
+        self.round += 1;
+    }
+}
+
+/// Why a crossing station that did not reach its knot line is refused.
+const UNPLACED_CROSSING: &str = "the search placing a station where a foot crosses a knot line \
+                                 did not reach the line";
+
+/// How far from the knot `dk` a foot's parameter still counts as on it.
+fn knot_margin(dk: f64) -> f64 {
+    1.0e-9 * (1.0 + dk.abs())
+}
+
 /// Whether a foot's parameter crosses the knot `dk` between two stations, `xa` to `xb`.
 pub(crate) fn crosses_knot(xa: f64, xb: f64, dk: f64) -> bool {
-    let margin = 1.0e-9 * (1.0 + dk.abs());
+    let margin = knot_margin(dk);
     (xa < dk - margin && xb > dk + margin) || (xa > dk + margin && xb < dk - margin)
 }
 
@@ -2453,15 +2527,18 @@ impl GnSectionFsg {
                             // type, [`may_kink`]; a knot under its degree's multiplicity,
                             // or a net G1 across it, [`knot_line_turns`]): the pieces'
                             // feet are one, and the crossing is placed as before
-                            let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa - dk, xb - dk);
+                            let mut bracket = CrossingBracket::new([a.s, b.s], [xa - dk, xb - dk]);
+                            // (nothing is proved over a sampled span, so nothing is refused:
+                            // it keeps the station the secant reached)
+                            let rounds = if uncertified {
+                                SECANT_ROUNDS
+                            } else {
+                                CROSSING_ROUNDS
+                            };
                             let mut at: Option<GnStation> = None;
-                            for _ in 0..60 {
+                            for _ in 0..rounds {
                                 k.check_cancelled(OP_CERTIFY)?;
-                                let mut ds = s0 - x0 * (s1 - s0) / (x1 - x0);
-                                let inside = ds > s0 && ds < s1;
-                                if !inside {
-                                    ds = 0.5 * (s0 + s1);
-                                }
+                                let ds = bracket.next();
                                 let t = (ds - a.s) / (b.s - a.s);
                                 let mut seed = [0.0_f64; 4];
                                 for (q2, sq) in seed.iter_mut().enumerate() {
@@ -2496,13 +2573,7 @@ impl GnSectionFsg {
                                 if x.abs() <= 1.0e-12 * (1.0 + dk.abs()) {
                                     break;
                                 }
-                                if (x < 0.0) == (x0 < 0.0) {
-                                    s0 = ds;
-                                    x0 = x;
-                                } else {
-                                    s1 = ds;
-                                    x1 = x;
-                                }
+                                bracket.narrow(ds, x);
                             }
                             if let Some(st) = at {
                                 // on the knot line the face's derivatives of order n + 1
@@ -2527,6 +2598,17 @@ impl GnSectionFsg {
                                     false,
                                     law,
                                 )?;
+                                // a station beside the line leaves the crossing inside a span,
+                                // which the reader refuses ([`crosses_knot`]'s margin)
+                                let off = (param(&st, q, 0, 0) - dk).abs();
+                                if !uncertified && (off.is_nan() || off > knot_margin(dk)) {
+                                    return Err(SolidError::blend(
+                                        OP_CERTIFY,
+                                        BlendFailure::Defect {
+                                            why: UNPLACED_CROSSING,
+                                        },
+                                    ));
+                                }
                                 st.before = ai_before;
                                 next.push(st);
                             }
@@ -2569,16 +2651,12 @@ impl GnSectionFsg {
                                 },
                             ));
                         }
-                        let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa_after, xb - dk);
+                        let mut bracket = CrossingBracket::new([a.s, b.s], [xa_after, xb - dk]);
                         let mut at: Option<GnStation> = None;
                         let mut placed = false;
-                        for _ in 0..60 {
+                        for _ in 0..CROSSING_ROUNDS {
                             k.check_cancelled(OP_CERTIFY)?;
-                            let mut ds = s0 - x0 * (s1 - s0) / (x1 - x0);
-                            let inside = ds > s0 && ds < s1;
-                            if !inside {
-                                ds = 0.5 * (s0 + s1);
-                            }
+                            let ds = bracket.next();
                             let t = (ds - a.s) / (b.s - a.s);
                             let mut seed = [0.0_f64; 4];
                             for (q2, sq) in seed.iter_mut().enumerate() {
@@ -2614,20 +2692,13 @@ impl GnSectionFsg {
                                 placed = true;
                                 break;
                             }
-                            if (x < 0.0) == (x0 < 0.0) {
-                                s0 = ds;
-                                x0 = x;
-                            } else {
-                                s1 = ds;
-                                x1 = x;
-                            }
+                            bracket.narrow(ds, x);
                         }
                         if !placed {
                             return Err(SolidError::blend(
                                 OP_CERTIFY,
                                 BlendFailure::Defect {
-                                    why: "the secant placing a station where a foot crosses a \
-                                          knot line did not reach the line in its 60 rounds",
+                                    why: UNPLACED_CROSSING,
                                 },
                             ));
                         }
