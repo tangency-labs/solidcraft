@@ -14602,15 +14602,31 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
 }
 
+/// Which way along the sketch line `sel` the Plane at Angle being edited turns, when it is the line
+/// the plane has already and it keeps one.
+fn kept_way_round(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<bool> {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let FeatureKind::ConstructionPlane { plane } = &app.session.doc.feature(d.editing?.0)?.kind else { return None };
+    let PlaneRef::AtAngle { line: Some(line), .. } = plane.unreversed().0 else { return None };
+    let GeoRef::SketchCurve { sketch, curve } = line.as_ref() else { return None };
+    (crate::selection::curve_pick(curve, *sketch, app.session.active_sketch) == *sel).then(|| plane.along_line(line)).flatten()
+}
+
 /// The axis the Plane at Angle dialog turns about, as the command reads it: the picked axis, a
 /// sketch line or an edge, or the axis an edited feature stored (numbers, a name, or a saved
 /// reference).
 pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     if let Some(sel) = d.inputs.get(1).and_then(|i| i.items.first()) {
         // A sketch line goes to the command as a reference (#28545), and the command turns about
-        // it in the direction the model gives every followed axis: the handle turns the same way.
+        // it in the direction the model gives every followed axis, or the one an edited plane keeps
+        // on its line (#38476): the handle turns the same way.
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
-            return axis_of(app, sel).map(|(origin, dir)| (origin, solidcraft_engine::doc::construct::canonical_dir(dir)));
+            let dir = |drawn: Vec3| match kept_way_round(app, d, sel) {
+                Some(true) => drawn,
+                Some(false) => -drawn,
+                None => solidcraft_engine::doc::construct::canonical_dir(drawn),
+            };
+            return axis_of(app, sel).map(|(origin, drawn)| (origin, dir(drawn)));
         }
         return picked_axis(app, sel);
     }

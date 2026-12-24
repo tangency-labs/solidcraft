@@ -531,6 +531,91 @@ fn plane_at_angle_from_a_base_about_a_sketch_line_follows_the_line() {
     through(&again, 40.0);
 }
 
+/// A line from the origin along the direction `A` on XY, and `Slanted` turned 30 degrees about it,
+/// from XY or from the line alone.
+fn slanted_about_a_turning_line(base: &Value, a: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": format!("{a} deg")}));
+    let guide = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}))["sketch"].clone();
+    run(&mut s, "sketch.line", json!({"points": [["0 mm", "0 mm"], ["20 mm*cos(A)", "20 mm*sin(A)"]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let axis = json!({"sketch": guide, "curve": "l"});
+    run(&mut s, "construct.plane.at_angle", json!({"base": base, "axis": axis, "angle": "30 deg", "name": "Slanted"}));
+    s
+}
+
+/// `v` turned by `degrees` about Z.
+fn turned_about_z(v: Vec3, degrees: f64) -> Vec3 {
+    let (sin, cos) = cad_geom::det::DetMath::det_sin_cos(degrees.to_radians());
+    Vec3::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos, v.z)
+}
+
+/// #38476: a plane turned about a sketch line keeps its tilt as the line turns; before, it tilted to
+/// the other side when the line's direction passed 135 degrees. The line turns about the origin in
+/// its own plane, so the plane turns with it about Z, from wherever it was made: as the line is
+/// drawn (at 134 degrees) or the other way (at 314). An edit that keeps the line keeps the side,
+/// and so does the design opened again.
+#[test]
+fn a_plane_turned_about_a_sketch_line_keeps_its_tilt_as_the_line_turns() {
+    for base in [json!("XY"), Value::Null] {
+        for made in [134.0, 314.0] {
+            let mut s = slanted_about_a_turning_line(&base, made);
+            let first = slanted(&s).normal();
+            let follows = |s: &mut Session, what: &str| {
+                for a in [136.0, 200.0, 316.0, 40.0, made] {
+                    run(s, "parameters.change", json!({"name": "A", "expression": format!("{a} deg")}));
+                    let (normal, want) = (slanted(s).normal(), turned_about_z(first, a - made));
+                    assert!(normal.dist(want) < 1e-9, "{what}, made at {made}, now {a} from {base}: {normal:?}, not {want:?}");
+                }
+            };
+            follows(&mut s, "as made");
+            let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            follows(&mut opened, "opened again");
+            run(&mut s, "parameters.change", json!({"name": "A", "expression": format!("{} deg", made + 60.0)}));
+            let feature = s.doc.find_feature("Slanted").unwrap().id;
+            let sketch = s.doc.find_feature("Guide").unwrap().id;
+            let params = json!({"base": base, "axis": {"sketch": sketch, "curve": "l"}, "angle": "30 deg"});
+            run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "construct.plane.at_angle", "params": params}));
+            follows(&mut s, "edited");
+        }
+    }
+}
+
+/// A design saved before #38476 names no side: it opens as it was saved, on the side the line's
+/// direction gives (past 135 degrees, the one against the line as drawn). Editing the plane keeps
+/// that side from then on.
+#[test]
+fn a_plane_turned_about_a_sketch_line_saved_before_opens_on_the_side_it_was_saved() {
+    let s = slanted_about_a_turning_line(&json!("XY"), 134.0);
+    let first = slanted(&s).normal();
+    let json = s.doc.to_json();
+    let mut older: Value = serde_json::from_str(&json).unwrap();
+    fn forget(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => usize::from(o.remove("along_line").is_some()) + o.values_mut().map(forget).sum::<usize>(),
+            Value::Array(a) => a.iter_mut().map(forget).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(forget(&mut older), 1, "{json}");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&older.to_string()).unwrap());
+    assert!(slanted(&s).normal().dist(first) < 1e-9);
+    // Turned the other way about the line: the tilt from Z mirrored.
+    let other = |a: f64| {
+        let n = turned_about_z(first, a - 134.0);
+        Vec3::new(-n.x, -n.y, n.z)
+    };
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "136 deg"}));
+    assert!(slanted(&s).normal().dist(other(136.0)) < 1e-9, "as 0.70.0 has it: {:?}", slanted(&s));
+    let (feature, sketch) = (s.doc.find_feature("Slanted").unwrap().id, s.doc.find_feature("Guide").unwrap().id);
+    let params = json!({"base": "XY", "axis": {"sketch": sketch, "curve": "l"}, "angle": "30 deg"});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "construct.plane.at_angle", "params": params}));
+    for a in [136.0, 134.0, 40.0] {
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": format!("{a} deg")}));
+        assert!(slanted(&s).normal().dist(other(a)) < 1e-9, "edited, now {a}: {:?}", slanted(&s));
+    }
+}
+
 /// #17274: Plane at Angle from one line takes hostile lines, sketches, curves, bases and angles
 /// without panicking: each call is refused and leaves the design as it was, or builds planes that
 /// are all finite.
