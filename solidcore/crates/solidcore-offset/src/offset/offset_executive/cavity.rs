@@ -398,7 +398,7 @@ const CLEAR: f64 = 10.0;
 
 /// (not upstream, solidcraft#36836) Where [`points_along_rounds`] takes its points across a face's
 /// UV box, each way.
-const ALONG: [f64; 11] = [
+const ALONG_ROUND: [f64; 11] = [
     0.02, 0.04, 0.08, 0.15, 0.3, 0.5, 0.7, 0.85, 0.92, 0.96, 0.98,
 ];
 
@@ -559,6 +559,8 @@ fn stepped_points(
 /// [`solid_where_hollow`], close together towards the edges of each. Where a round ends flush with
 /// the inset of the face across, as it does under a wall of half the width, the hollow between the
 /// two is a wedge that starts at nothing, and the points of [`stepped_points`] miss a narrow one.
+/// `cavity` is the one they are tried against: its tolerance counts in how far a point has to be
+/// clear of the walls, as `body`'s does.
 ///
 /// # Errors
 ///
@@ -569,9 +571,11 @@ pub(super) fn points_along_rounds(
     body: &Brep,
     open: &[FaceId],
     wall: f64,
+    cavity: &Brep,
 ) -> Result<Vec<Point3>> {
     let mut body = body.clone_standing_for_self()?;
-    let step = wall + 2.0 * CLEAR * largest_tolerance(&body)?;
+    let fit = largest_tolerance(&body)?.max(largest_tolerance(cavity)?);
+    let step = wall + 2.0 * CLEAR * fit;
     let mut points = Vec::new();
     for f in bp1::faces(&body, None)? {
         kernel.check_cancelled(OP_SOLID)?;
@@ -609,8 +613,8 @@ pub(super) fn points_along_rounds(
         let whole = body.face(f)?.uv_domain;
         let domain = around.unwrap_or(whole);
         let (lo, hi) = (domain.min(), domain.max());
-        for a in ALONG {
-            for b in ALONG {
+        for a in ALONG_ROUND {
+            for b in ALONG_ROUND {
                 let uv = Point2::new(lo.x + (hi.x - lo.x) * a, lo.y + (hi.y - lo.y) * b);
                 if ignored(face_classify_uv(kernel, &mut body, f, uv))?
                     != Some(PointClassType::Face)

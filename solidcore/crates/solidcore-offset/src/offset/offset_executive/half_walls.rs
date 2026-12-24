@@ -172,7 +172,7 @@ fn cavity_moving(
     // a thin wedge beside a round can be lost with every face of it, and nothing is left over
     // then for the merge to tell by
     let wall = -options.offset.distance;
-    let rounds = points_along_rounds(kernel, source, opened, wall)?;
+    let rounds = points_along_rounds(kernel, source, opened, wall, &made)?;
     let fit = source.tolerance();
     if !rounds.is_empty()
         && solid_where_hollow(kernel, source, opened, wall, fit, &made, Some(rounds))?.is_some()
