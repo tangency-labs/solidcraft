@@ -32,7 +32,7 @@ fn schemas_and_the_key_check_agree() {
 }
 
 /// A fill's `spans` offer 2 to 16, the kernel's own range (the schema's attribute is a literal, so
-/// this keeps the two together); its order offers the attachment's words; an edge's order with
+/// this keeps the two together); its order offers the attachment's words, or null for the default; an edge's order with
 /// another key is refused.
 #[test]
 fn a_fills_spans_and_orders_are_the_kernels() {
@@ -41,7 +41,7 @@ fn a_fills_spans_and_orders_are_the_kernels() {
     let range = solidcraft_kernel::tspline::FILL_SPANS;
     let want = (u64::try_from(*range.start()).ok(), u64::try_from(*range.end()).ok());
     assert_eq!((v["properties"]["spans"]["minimum"].as_u64(), v["properties"]["spans"]["maximum"].as_u64()), want, "{v}");
-    assert_eq!(v["properties"]["order"]["enum"], serde_json::json!(["g0", "g1", "g2"]), "{v}");
+    assert_eq!(v["properties"]["order"]["enum"], serde_json::json!(["g0", "g1", "g2", null]), "{v}");
     let read = |p: serde_json::Value| serde_json::from_value::<FillParams>(p);
     let q = read(serde_json::json!({"edges": [[0, 0, 0]], "orders": [{"edge": [1, 0, 0], "order": "g0"}]})).unwrap();
     assert_eq!((q.spans, q.join, q.orders.map(|o| o.len())), (None, None, Some(1)));
