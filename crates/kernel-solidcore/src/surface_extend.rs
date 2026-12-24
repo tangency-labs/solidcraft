@@ -431,6 +431,40 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
     Ok(picked)
 }
 
+/// The picks `at` on a one-face `body`, as the kernel's own nearest-edge pick ([`one_face`]) is to
+/// read them. That pick can take the face's seam where [`picked_edges`] took a rim: at the corner
+/// the two share, where the last digit decides, or a little way off it along the seam. A pick no
+/// farther from a seam than from the outline edge nearest it (the kernel's closest points) is
+/// moved to that outline edge's middle; any other finds an outline edge by itself and stays.
+fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
+    let r = body.record();
+    // An edge the one face uses twice is a seam.
+    let is_seam = |e: &brep::Edge| e.uses.len() > 1;
+    let form = if r.edges.iter().any(is_seam) { body.ops_body() } else { None };
+    let Some(form) = form else { return Ok(at.to_vec()) };
+    let (ops, order) = &*form;
+    let on = body.size() * 1e-9 + 1e-9;
+    let mut out = at.to_vec();
+    for p in &mut out {
+        let mut seam = f64::INFINITY;
+        let mut outline: Option<(f64, usize)> = None;
+        for (i, e) in r.edges.iter().enumerate() {
+            let Some(c) = ops.edge_closest_point(order, i, [p.x, p.y, p.z]).map_err(|err| crate::body::ops_failure("pick", err))? else { continue };
+            if is_seam(e) {
+                seam = seam.min(c.distance);
+            } else if on_an_outline(e) && outline.is_none_or(|(d, _)| c.distance < d) {
+                outline = Some((c.distance, i));
+            }
+        }
+        if let Some((d, e)) = outline
+            && seam <= d + on
+        {
+            *p = edge_middle(r, e)?;
+        }
+    }
+    Ok(out)
+}
+
 /// The faces of `body` continued `distance` past the picked edges (`at`, which `picked` names
 /// with their faces), as `mode` says, and the faces that grew. One face is extended by SMLib
 /// ([`one_face`]); a body of several grows face by face ([`grown`] says which past which edges),
@@ -477,7 +511,7 @@ fn continued(
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
-        let (out, notes) = one_face(body, at, distance, mode, measure)?;
+        let (out, notes) = one_face(body, &past_seams(body, at)?, distance, mode, measure)?;
         return Ok((out, vec![0], BTreeSet::new(), notes, Vec::new()));
     }
     let r = body.record();
@@ -3127,6 +3161,56 @@ mod tests {
         fin.interval = [0.0, 1.0];
         record.edges.push(fin);
         assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
+    }
+
+    /// A tube of radius 5 about z, 10 high, its seam at x = 5.
+    fn tube() -> Body {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap()
+    }
+
+    /// A pick no farther from a tube's seam than from its rim, at their corner or a little below
+    /// or above it, extends the rim (#37398): it is read half a turn round, at x = -5. By 3 the
+    /// tube is 13 high, by 2 at both rims 14, up to z = 15 it is 15: 2π·5 times each.
+    #[test]
+    fn a_pick_on_a_seam_by_a_rim_extends_the_rim() {
+        let tube = tube();
+        let r = tube.record();
+        let top = (0..r.edges.len()).find(|&i| on_an_outline(&r.edges[i]) && edge_middle(r, i).unwrap().z > 5.0).unwrap();
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap());
+        for z in [10.0, 9.99, 10.01] {
+            let at = [Vec3::new(5.0, 0.0, z)];
+            let read = past_seams(&tube, &at).unwrap();
+            assert!(read[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "{z}: {}", read[0]);
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+                let (out, ..) = continued(&tube, &at, &[], 3.0, mode, true).unwrap();
+                assert!(rel(area(&out), 130.0 * PI) < 1e-7, "{mode:?} {z}: {}", area(&out));
+            }
+            let both = [at[0], Vec3::new(5.0, 0.0, 10.0 - z)];
+            let (out, ..) = continued(&tube, &both, &[], 2.0, ExtendMode::Natural, true).unwrap();
+            assert!(rel(area(&out), 140.0 * PI) < 1e-7, "both {z}: {}", area(&out));
+            let out = up_to(&tube, &at, &[(top, 0)], &tool, ExtendMode::Natural).unwrap();
+            assert!(rel(area(&out), 150.0 * PI) < 1e-7, "up to {z}: {}", area(&out));
+        }
+    }
+
+    /// A tube cut by the plane z = 10 + x: its top is the half circle on x > 0, in two pieces that
+    /// meet at the seam, and an arc of an ellipse. A pick at the seam's end, or a little below it,
+    /// is read inside one of the two pieces. One on a piece, however near the seam, or at a corner
+    /// away from the seam stays, as every pick on a sheet with no seam does.
+    #[test]
+    fn a_pick_by_a_seam_is_read_on_a_rim_in_two_pieces_and_no_other_moves() {
+        let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::new(-1.0, 0.0, 1.0)).unwrap());
+        let cut = crate::trim(&tube(), &slant, Vec3::new(5.0, 0.0, 1.0)).unwrap();
+        assert_eq!((cut.face_count(), edges(&cut)), (1, 5), "the seam, the bottom rim, two arcs and the cut");
+        for z in [10.0, 9.99] {
+            let p = past_seams(&cut, &[Vec3::new(5.0, 0.0, z)]).unwrap()[0];
+            assert!((p.z - 10.0).abs() < 1e-9 && p.x > 0.5 && p.y.abs() > 0.5, "{z}: {p}");
+        }
+        let stay = [Vec3::new(5.0 * 0.01f64.det_cos(), 5.0 * 0.01f64.det_sin(), 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(-5.0, 0.0, 0.0)];
+        assert_eq!(past_seams(&cut, &stay).unwrap(), stay.to_vec());
+        let corner = [Vec3::new(10.0, 10.0, 0.0)];
+        assert_eq!(past_seams(&square(), &corner).unwrap(), corner.to_vec());
     }
 
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.

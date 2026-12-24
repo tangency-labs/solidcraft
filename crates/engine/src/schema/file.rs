@@ -1432,7 +1432,7 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
 pub const KICAD_OPEN_OPTIONS: &[&str] =
-    &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "component_bodies", "solder_mask"];
+    &["thickness", "components", "copper", "silkscreen", "stackup", "holes", "color", "representation", "component_bodies", "solder_mask"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1450,6 +1450,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             "description": "KiCad board only: none (default) or mesh (front and back solder mask with pad, via and graphic openings)",
         },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
+        "stackup": {"type": "string", "enum": ["off", "exact"], "description": "KiCad board only: exact uses complete setup stackup dimensions; off preserves general thickness (default). Invalid stackups warn and fall back. Explicit thickness overrides the body span."},
         "component_bodies": {"type": "string", "enum": ["mesh", "solid"], "description": "KiCad STEP component models: mesh (default) or exact solid bodies; VRML stays mesh"},
         "holes": {
             "type": "string",
@@ -1488,6 +1489,9 @@ fn kicad_solder_mask_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
+}
+fn kicad_stackup_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("stackup")
 }
 fn kicad_component_bodies_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("component_bodies")
@@ -1650,6 +1654,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_holes_schema")]
     pub holes: Option<String>,
+    /// For a KiCad board: off (default) or exact stackup dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_stackup_schema")]
+    pub stackup: Option<String>,
     /// For a KiCad board only: mesh (default) or solid STEP component models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_component_bodies_schema")]
