@@ -595,10 +595,11 @@ fn a_drafted_or_turned_floor_through_the_underside_is_refused() {
 
 /// #36367 review: what the floor passes lies in the space it swept though the floor itself is back
 /// in the material. A bore (radius 1 at z 2.5) under a floor that turns 2 degrees or under
-/// drafted walls, and a ball-shaped hollow, are refused; the same moves with nothing under the
-/// floor build.
+/// drafted walls is refused; the same moves with nothing under the floor build. A closed hollow
+/// (a ball of radius 1.5) that the floor passes whole is part of the pocket then, and gone: the
+/// floor 4.5 lower at z 0.5 leaves 60000 - 14 x 10 x 19.5 (#37378).
 #[test]
-fn a_floor_turned_or_drafted_past_a_bore_or_past_a_hollow_is_refused() {
+fn a_floor_turned_or_drafted_past_a_bore_is_refused_and_past_a_hollow_opens_it() {
     let walls = [Vec3::new(17.0, 25.0, 12.0), Vec3::new(31.0, 25.0, 12.0)];
     let bore = cylinder(Vec3::new(-1.0, 25.0, 2.5), Vec3::X, 1.0, 62.0).unwrap();
     let bored = boolean(&pocketed(), &bore, BoolOp::Cut).unwrap().unwrap();
@@ -607,10 +608,13 @@ fn a_floor_turned_or_drafted_past_a_bore_or_past_a_hollow_is_refused() {
     let hollow = boolean(&pocketed(), &ball, BoolOp::Cut).unwrap().unwrap();
     let floor = Vec3::new(24.0, 25.0, 5.0);
     let moved = |b: &Body, by: f64, turn: f64| crate::transform_face(b, floor, Vec3::Z * by, floor, Vec3::Y, turn.to_radians());
-    for (b, by, turn) in [(&bored, -4.2, 2.0), (&draft(&bored), -4.5, 0.0), (&hollow, -4.5, 0.0)] {
+    for (b, by, turn) in [(&bored, -4.2, 2.0), (&draft(&bored), -4.5, 0.0)] {
         let e = moved(b, by, turn).map(|r| r.measured_volume()).unwrap_err().to_string();
         assert!(e.contains("the face would pass through another face of the body"), "{by} {turn}: {e}");
     }
+    let past = volume(&moved(&hollow, -4.5, 0.0).unwrap());
+    let want = 60000.0 - 14.0 * 10.0 * 19.5;
+    assert!((past - want).abs() < 1e-6, "{past} not {want}");
     // clear of the bore and the hollow, or with neither there
     for (b, by, turn) in
         [(&bored, -0.5, 2.0), (&draft(&bored), -1.0, 0.0), (&hollow, -0.5, 0.0), (&pocketed(), -4.2, 2.0), (&draft(&pocketed()), -4.5, 0.0)]
@@ -1137,6 +1141,53 @@ mod smlib {
         let e = thinner_shell_hint(2.0, &folds, first(), |_| false).to_string();
         assert!(e.contains("no thinner wall builds either"), "{e}");
         assert!(!e.contains("shell_brep") && !e.contains("status") && !e.contains("1001"), "{e}");
+    }
+
+    /// The thinner walls are tried beside each other, and the answer is the one of trying them in
+    /// turn: the first that builds, though a later one is done sooner; and a wall that builds
+    /// stops the kernel work of those after it, never of those before.
+    #[test]
+    fn thinner_walls_tried_beside_each_other_name_the_first_that_builds() {
+        use crate::offset_backend::first_that_builds;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
+        let pause = std::time::Duration::from_millis(30);
+        let late_first = |w: f64| {
+            if w > 1.5 {
+                std::thread::sleep(pause);
+            }
+            !stopped()
+        };
+        assert_eq!(first_that_builds(&[2.0, 1.0], late_first), Some(2.0));
+        assert_eq!(first_that_builds(&[2.0, 1.0, 0.5], |w| w < 1.5), Some(1.0));
+        assert_eq!(first_that_builds(&[2.0, 1.0], |_| false), None);
+        assert_eq!(first_that_builds(&[], |_| true), None);
+        // The first wall waits for the second to begin, and the second goes on until the first
+        // stops it (each for a limited time: on one thread the second is never begun).
+        let (begun, ended) = (AtomicBool::new(false), AtomicBool::new(false));
+        let found = first_that_builds(&[2.0, 1.0], |w| {
+            let first = w > 1.5;
+            if !first {
+                begun.store(true, Ordering::Relaxed);
+            }
+            for _ in 0..200 {
+                if if first { begun.load(Ordering::Relaxed) } else { stopped() } {
+                    break;
+                }
+                std::thread::sleep(pause);
+            }
+            if !first {
+                ended.store(stopped(), Ordering::Relaxed);
+            }
+            first
+        });
+        assert_eq!(found, Some(2.0));
+        assert_eq!(ended.into_inner(), begun.into_inner());
+        // Where the kernel counts its work the walls are tried in turn, on this thread.
+        let here = std::thread::current().id();
+        let (found, _) =
+            solidcraft_smlib::stop::within_polls(1000, || first_that_builds(&[2.0, 1.0], |w| std::thread::current().id() == here && w < 1.5));
+        assert_eq!(found, Some(1.0));
     }
 
     /// Where the kernel refused a wall for folding and no thinner wall builds, the refusal says

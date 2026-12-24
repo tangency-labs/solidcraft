@@ -12880,7 +12880,6 @@ mod drafts {
     /// S1767 of the public stress corpus: two touching pads, the second 0.00002
     /// taller, stay above the cylinder's top while its side drafts under their feet.
     #[test]
-    #[ignore = "S1767: the joined input fails draft's solid precondition (#18805)"]
     fn a_cylinder_with_touching_stepped_bosses_drafts_under_both() {
         all_fixes();
         let cylinder = make_cylinder([0.0; 3], 1.5, 4.0).unwrap();
@@ -13383,6 +13382,79 @@ mod drafts {
             b.check_solid().unwrap();
             let report = b.check(crate::CheckLevel::All).unwrap();
             assert_eq!(report.failures, 0, "{}", report.text);
+        }
+    }
+
+    /// #36571: half an ellipsoid of revolution, a = 40 across and c = 48 up, turned from a
+    /// quarter ellipse, under a round boss R = 10 from z = 38 to 58; the boss's wall drafted
+    /// about z = 48, or offset. The boss's seam is turned away from the dome's.
+    ///
+    /// The wall becomes the cone (or cylinder) r(z) = r0 - (z - 48) t about the dome's axis
+    /// (r0 = 10, t the draft's tangent; or r0 = 10 + d, t = 0). It crosses the dome, z =
+    /// c sqrt(1 - r^2 / a^2), on a circle: (z / c)^2 + ((k - t z) / a)^2 = 1 with k = r0 +
+    /// 48 t, so A z^2 - 2 B z + C = 0 with A = 1/c^2 + t^2/a^2, B = k t / a^2, C = k^2/a^2 - 1,
+    /// and z* = (B + sqrt(B^2 - A C)) / A, r* = k - t z*. Below z* the solid is the dome,
+    /// pi a^2 (z* - z*^3 / (3 c^2)); above it the frustum to z = 58, of height h = 58 - z* and
+    /// radii r* and r1 = r0 - 10 t: pi h (r*^2 + r* r1 + r1^2) / 3.
+    #[test]
+    #[allow(clippy::disallowed_methods, clippy::float_cmp)] // the test's own oracle and cases
+    fn a_boss_on_an_ellipsoid_dome_drafts_and_offsets() {
+        use crate::sweep::{revolve, Curve};
+        all_fixes();
+        let (a, c) = (40.0_f64, 48.0_f64);
+        let line = |start, end| Curve::Line { start, end };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quarter = Curve::Nurbs {
+            degree: 2,
+            points: vec![[a, 0.0, 0.0, 1.0], [a, 0.0, c, w], [0.0, 0.0, c, 1.0]],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            quarter,
+            line([0.0, 0.0, c], [0.0; 3]),
+            line([0.0; 3], [a, 0.0, 0.0]),
+        ];
+        let tan_one = 0.017_455_064_928_217_585;
+        // (the boss's turn, the draft's angle and tangent, or the offset)
+        let drafts = [
+            (PI / 4.0, FIVE, TAN_FIVE, 0.0),
+            (PI, FIVE, TAN_FIVE, 0.0),
+            (PI, -FIVE, -TAN_FIVE, 0.0),
+            (PI / 4.0, PI / 180.0, tan_one, 0.0),
+            (PI / 4.0, 0.0, 0.0, 1.0),
+            (PI, 0.0, 0.0, -1.0),
+        ];
+        for (turn, angle, t, d) in drafts {
+            let dome = revolve(&profile, [0.0; 3], Z, 2.0 * PI, true).unwrap();
+            let boss = make_cylinder([0.0, 0.0, 38.0], 10.0, 20.0).unwrap();
+            let turned = crate::affine::rotation([0.0; 3], Z, turn).unwrap();
+            boss.transform(&turned).unwrap();
+            let b = crate::boolean::boolean(dome, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let wall = face(&b, &o, |bx| {
+                bx.min().z > 40.0 && bx.max().z - bx.min().z > 1.0
+            });
+            let at = format!("turn {turn}, angle {angle}, offset {d}");
+            let done = if d == 0.0 {
+                draft(&b, &o, &[wall], [0.0, 0.0, 48.0], Z, Z, angle)
+            } else {
+                crate::offset::offset_faces(&b, &o, &[wall], d)
+            };
+            done.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let r0 = 10.0 + d;
+            let k = r0 + 48.0 * t;
+            let qa = 1.0 / (c * c) + t * t / (a * a);
+            let qb = k * t / (a * a);
+            let qc = k * k / (a * a) - 1.0;
+            let z = (qb + (qb * qb - qa * qc).sqrt()) / qa;
+            let (r, r1, h) = (k - t * z, r0 - 10.0 * t, 58.0 - z);
+            let want = PI * a * a * (z - z * z * z / (3.0 * c * c))
+                + PI * h * (r * r + r * r1 + r1 * r1) / 3.0;
+            assert!(rel(volume(&b), want) < 1e-6, "{at}: {} {want}", volume(&b));
+            assert!(b.is_manifold_solid().unwrap(), "{at}");
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{at}");
         }
     }
 }
@@ -21786,5 +21858,280 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
         let want = 80.0 * 60.0 * 40.0 - 2.0 * 10.0 * 60.0 * 6.0 - cavity;
         let got = volume(&b);
         assert!(rel(got, want) < 1e-9, "w={w}: {got} != {want}");
+    }
+}
+
+/// The profile of #36371 in the xz plane, turned `angle` about z: straight from (10, 20) down to
+/// (10, 0), out to (40, 0) and up to (40, 20), closed by `top` back to (10, 20). Read back from its
+/// record, as SolidCraft passes a body between features: `top`'s face is a spline surface there.
+fn revolved_under(top: crate::sweep::Curve, angle: f64) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let profile = [
+        line([10.0, 20.0], [10.0, 0.0]),
+        line([10.0, 0.0], [40.0, 0.0]),
+        line([40.0, 0.0], [40.0, 20.0]),
+        top,
+    ];
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+    let record = made.to_record().unwrap().0;
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// [`revolved_under`] `top` turned `degrees`, its top moved `d`: a valid solid with the faces it
+/// had, and its volume.
+fn revolved_top_moved(top: crate::sweep::Curve, degrees: f64, d: f64) -> f64 {
+    all_fixes();
+    let b = revolved_under(top, degrees / 180.0 * PI);
+    let o = order(&b);
+    let picked = face(&b, &o, |x| x.min().z > 15.0);
+    if let Err(e) = offset_faces(&b, &o, &[picked], d) {
+        let kind = &b.to_record().unwrap().0.faces[picked].surface;
+        panic!("{degrees} degrees by {d}: {e:?} on {kind:?}");
+    }
+    assert!(b.is_manifold_solid().unwrap(), "{degrees} degrees by {d}");
+    let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+    assert_eq!(failures, 0, "{degrees} degrees by {d}");
+    let faces = if degrees < 360.0 { 6 } else { 4 };
+    assert_eq!(b.counts().unwrap()[0], faces, "{degrees} degrees by {d}");
+    volume(&b)
+}
+
+/// #36371: a part turn's wavy spline top moved by itself was refused at every distance ("how
+/// far its neighbours extend to meet it has no certified bound"), while the full turn built. The end
+/// planes hold the axis, so a part turn is its share of the full turn. The moved face is held to
+/// 1e-5 mm, over an area under `50 angle 33`, so the volume to within `0.02 angle`.
+#[test]
+fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
+    let spline = || crate::sweep::Curve::Nurbs {
+        degree: 3,
+        points: [
+            [40.0, 20.0],
+            [33.0, 25.0],
+            [25.0, 20.0],
+            [17.0, 26.0],
+            [10.0, 20.0],
+        ]
+        .map(|[x, z]| [x, 0.0, z, 1.0])
+        .to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+    };
+    for d in [1.0, -1.0, 0.01] {
+        let full = revolved_top_moved(spline(), 360.0, d) / 2.0 / PI;
+        for degrees in [30.0_f64, 90.0, 155.0, 180.0, 270.0] {
+            let angle = degrees / 180.0 * PI;
+            let (got, want) = (revolved_top_moved(spline(), degrees, d), full * angle);
+            assert!(
+                (got - want).abs() < 0.02 * angle,
+                "{degrees} degrees by {d}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// solidcraft#37378: a skin of the body moved over another whole, so no face crosses any other.
+/// A 20 cube's side moved 15 over a separate 5 cube 5 beside it left that cube a hollow of the
+/// 35 x 20 x 20 block (13 875). A piece in another's hollow, grown past the hollow's walls or past
+/// the whole outer piece, is one block with it; a wall moved past a hollow leaves the hollow
+/// nowhere, not a piece of its own; and a hollow grown past its whole piece leaves nothing, which
+/// is refused. A move that stops short of the other skin changes neither.
+#[test]
+fn a_face_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
+    all_fixes();
+    let cube = |at: f64, size: f64| make_box([at; 3], [size; 3]).unwrap();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let hollowed = |a: Body, b: Body| op(a, b, crate::BooleanOp::Subtract);
+    let with = |a: Body, b: Body| op(a, b, crate::BooleanOp::Union);
+    // the six sides of the cube from `at` to `at + size`
+    let sides = |at: f64, size: f64| -> Vec<[f64; 3]> {
+        let mid = at + size / 2.0;
+        (0..6)
+            .map(|i| {
+                let mut p = [mid; 3];
+                p[i / 2] = if i % 2 == 0 { at } else { at + size };
+                p
+            })
+            .collect()
+    };
+    let beside = || {
+        let piece = make_box([25.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        with(cube(0.0, 20.0), piece)
+    };
+    let nested = || {
+        with(
+            hollowed(cube(0.0, 40.0), cube(10.0, 20.0)),
+            cube(15.0, 10.0),
+        )
+    };
+    let long = || {
+        let hollow = make_box([25.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        hollowed(make_box([0.0; 3], [40.0, 20.0, 20.0]).unwrap(), hollow)
+    };
+    let pick = |b: &Body, points: &[[f64; 3]]| -> Vec<_> {
+        let o = order(b);
+        points.iter().map(|&p| through(b, &o, p)).collect()
+    };
+    let (side, end) = (vec![[20.0, 10.0, 10.0]], vec![[40.0, 10.0, 10.0]]);
+    let inner = sides(15.0, 10.0);
+    for (what, b, points, by, want, faces) in [
+        (
+            "short of the piece",
+            beside(),
+            &side,
+            3.0,
+            9200.0 + 125.0,
+            12,
+        ),
+        ("over the piece", beside(), &side, 15.0, 14_000.0, 6),
+        (
+            "inside the hollow",
+            nested(),
+            &inner,
+            3.0,
+            56_000.0 + 4096.0,
+            18,
+        ),
+        ("past the hollow", nested(), &inner, 8.0, 64_000.0, 6),
+        ("past the outer piece", nested(), &inner, 20.0, 125_000.0, 6),
+        (
+            "short of the hollow",
+            long(),
+            &end,
+            -5.0,
+            14_000.0 - 125.0,
+            12,
+        ),
+        ("back over the hollow", long(), &end, -20.0, 8000.0, 6),
+    ] {
+        let picked = pick(&b, points);
+        offset_faces(&b, &order(&b), &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) <= 1e-9,
+            "{what}: {} not {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+    let b = hollowed(cube(0.0, 20.0), cube(5.0, 10.0));
+    let picked = pick(&b, &sides(5.0, 10.0));
+    let moved = offset_faces(&b, &order(&b), &picked, -10.0);
+    assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+    assert!(rel(volume(&b), 7000.0) <= 1e-9, "{}", volume(&b));
+}
+
+/// The closed hollow of a ball stays when no face moved reaches it (#37378), whether the ball is the
+/// body, a piece beside a block or a piece in the block's own hollow, and whether the ball or the
+/// block is moved. A ball of radius 3 with a hollow of radius 1 is 4/3 pi (27 - 1); the ball grown
+/// by 1 is 4/3 pi (64 - 1), and with a 2 mm cube for the hollow 4/3 pi 64 - 8. The 24 mm block with a
+/// side moved out by 2 is 24 x 24 x 26. Grown over a separate 1 mm cube beside it, the ball is the
+/// whole of it, and the block moved over the whole ball fills it.
+#[test]
+fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
+    fn cube(at: f64, size: f64) -> Body {
+        make_box([at; 3], [size; 3]).unwrap()
+    }
+    fn op(a: Body, b: Body, op: crate::BooleanOp) -> Body {
+        crate::boolean::boolean(a, b, op).unwrap().unwrap()
+    }
+    fn hollowed(a: Body, b: Body) -> Body {
+        op(a, b, crate::BooleanOp::Subtract)
+    }
+    fn with(a: Body, b: Body) -> Body {
+        op(a, b, crate::BooleanOp::Union)
+    }
+    fn ball(x: f64, r: f64) -> Body {
+        make_sphere([x, 0.0, 0.0], r).unwrap()
+    }
+    fn shell(c: [f64; 3]) -> Body {
+        hollowed(make_sphere(c, 3.0).unwrap(), make_sphere(c, 1.0).unwrap())
+    }
+    fn alone() -> Body {
+        shell([0.0; 3])
+    }
+    fn beside() -> Body {
+        with(cube(0.0, 24.0), shell([40.0, 12.0, 12.0]))
+    }
+    fn nested() -> Body {
+        with(hollowed(cube(0.0, 24.0), cube(4.0, 16.0)), shell([12.0; 3]))
+    }
+    all_fixes();
+    let sphere = |r3: f64| 4.0 / 3.0 * PI * r3;
+    let grown = 24.0 * 24.0 * 26.0;
+    let near_side = [24.0, 11.0, 13.0];
+    let cases: [(_, fn() -> Body, _, _, _, _); 9] = [
+        ("alone", alone, [3.0, 0.0, 0.0], 1.0, sphere(63.0), 2),
+        (
+            "off its centre",
+            || hollowed(ball(0.0, 3.0), ball(0.6, 1.0)),
+            [3.0, 0.0, 0.0],
+            1.0,
+            sphere(63.0),
+            2,
+        ),
+        (
+            "a cube in it",
+            || hollowed(ball(0.0, 3.0), cube(-1.0, 2.0)),
+            [3.0, 0.0, 0.0],
+            1.0,
+            sphere(64.0) - 8.0,
+            7,
+        ),
+        ("the block", beside, near_side, 2.0, grown + sphere(26.0), 8),
+        (
+            "the block's far side",
+            beside,
+            [0.0, 11.0, 13.0],
+            2.0,
+            grown + sphere(26.0),
+            8,
+        ),
+        (
+            "the ball beside",
+            beside,
+            [43.0, 12.0, 12.0],
+            1.0,
+            13_824.0 + sphere(63.0),
+            8,
+        ),
+        (
+            "round the ball",
+            nested,
+            near_side,
+            2.0,
+            grown - 4096.0 + sphere(26.0),
+            14,
+        ),
+        (
+            "the ball over a cube",
+            || with(alone(), make_box([4.0, -0.5, -0.5], [1.0; 3]).unwrap()),
+            [-3.0, 0.0, 0.0],
+            4.0,
+            sphere(343.0 - 1.0),
+            2,
+        ),
+        (
+            "the block over the ball",
+            beside,
+            near_side,
+            30.0,
+            24.0 * 24.0 * 54.0,
+            6,
+        ),
+    ];
+    for (what, b, at, by, want, faces) in cases {
+        let b = b();
+        let picked = [through(&b, &order(&b), at)];
+        offset_faces(&b, &order(&b), &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) <= 1e-9,
+            "{what}: {} not {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }

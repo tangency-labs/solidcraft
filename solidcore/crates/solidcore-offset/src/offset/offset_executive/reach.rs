@@ -3002,10 +3002,11 @@ fn cylinder_section(
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
-/// of the piece (by linear-predictor Krawczyk [`net::line_meets_piece`] on closed nets, and
-/// [`net::line_meets`] on open nets), `√(|x0 − p|² + τ²)` from the edge point; the same at
-/// the middle is the value that steers the halving. `guess` carries Newton's last root from
-/// piece to piece.
+/// of the piece ([`net::line_meets_piece`], which takes the root's motion along the edge out
+/// of the proof: a box about the still root is as wide as that motion, and on a doubly curved
+/// net certifies only pieces so short that an edge has more of them than [`MAX_INTERVALS`]),
+/// `√(|x0 − p|² + τ²)` from the edge point; the same at the middle is the value that steers
+/// the halving. `guess` carries Newton's last root from piece to piece.
 fn plane_net_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -3034,47 +3035,31 @@ fn plane_net_piece(
         let along = round_up(tau.mag() * net::length_bound(u));
         round_up(sqrt(round_up(foot2.hi.max(0.0) + round_up(along * along))))
     };
-    let (upper, lower) = if net.is_closed() {
-        let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
-        let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
-        let u_over = centred(line.u, mline.u);
-        let piece = net::LinePiece {
-            x0_mid: values(mline.x0),
-            u_mid: values(mline.u),
-            x0_over: centred(line.x0, mline.x0),
-            dx0_over: derivs(line.x0),
-            u_over,
-            du_over: derivs(line.u),
-            mid_x0: numbers(mline.x0),
-            mid_u: numbers(mline.u),
-            mid_dx0: deriv_numbers(mline.x0),
-            mid_du: deriv_numbers(mline.u),
-            dt,
-        };
-        let Ok(Some((tau, tau_mid))) = net::line_meets_piece(net, &piece, guess) else {
-            return PieceBound::Unknown;
-        };
-        let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, u_over);
-        let lower = match tau_mid {
-            Some(tau) => sqrt(mline.foot2.v.lo.max(0.0) + tau.mig() * tau.mig()),
-            None => 0.0,
-        };
-        (upper, lower)
-    } else {
-        let at_middle = (numbers(mline.x0), numbers(mline.u));
-        let piece = (centred(line.x0, mline.x0), centred(line.u, mline.u));
-        let Ok(Some(tau)) = net::line_meets(net, piece, at_middle, guess) else {
-            return PieceBound::Unknown;
-        };
-        let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, piece.1);
-        // a meeting at the middle, from its own box: its distance only steers the halving (it
-        // need not be the nearest meeting there, nor rounded down)
-        let lower =
-            match net::line_meets(net, (values(mline.x0), values(mline.u)), at_middle, guess) {
-                Ok(Some(tau)) => sqrt(mline.foot2.v.lo.max(0.0) + tau.mig() * tau.mig()),
-                _ => 0.0,
-            };
-        (upper, lower)
+    let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
+    let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
+    let u_over = centred(line.u, mline.u);
+    let piece = net::LinePiece {
+        x0_mid: values(mline.x0),
+        u_mid: values(mline.u),
+        x0_over: centred(line.x0, mline.x0),
+        dx0_over: derivs(line.x0),
+        u_over,
+        du_over: derivs(line.u),
+        mid_x0: numbers(mline.x0),
+        mid_u: numbers(mline.u),
+        mid_dx0: deriv_numbers(mline.x0),
+        mid_du: deriv_numbers(mline.u),
+        dt,
+    };
+    let Ok(Some((tau, tau_mid))) = net::line_meets_piece(net, &piece, guess) else {
+        return PieceBound::Unknown;
+    };
+    let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, u_over);
+    // a meeting at the middle, from its own box: its distance only steers the halving (it
+    // need not be the nearest meeting there, nor rounded down)
+    let lower = match tau_mid {
+        Some(tau) => sqrt(mline.foot2.v.lo.max(0.0) + tau.mig() * tau.mig()),
+        None => 0.0,
     };
     if upper.is_finite() {
         PieceBound::Value {
@@ -3480,6 +3465,36 @@ fn coaxial_plane_meeting(circle: Coaxial, plane: Tangent, quadric: &Implicit) ->
         upper: round_up(sqrt(d2.hi.max(0.0))),
         lower: sqrt(d2.lo.max(0.0)),
         crosses: true,
+    }
+}
+
+/// The bound over a piece of an edge beside two surfaces turned about one line, where they
+/// meet on `circle` ([`net::Net::meeting_circle`]): the distance of the edge's point from
+/// that circle, `√((h − h*)² + (ρ − ρ*)²)` for its height `h` along the axis and distance
+/// `ρ` from it, its square enclosed by its mean-value form over the piece.
+fn coaxial_net_piece(over: Dv, mid: Dv, dt: Ivl, circle: &net::MeetingCircle) -> PieceBound {
+    let still = |v: Ivl| Di {
+        v,
+        d: Ivl::from(0.0),
+    };
+    let square = |x: Dv| {
+        let a = Dv::constant(circle.axis);
+        let v = x.sub(Dv::constant(circle.origin));
+        let h = v.dot(a);
+        let radial = v.sub(a.scale(h));
+        let up = h - still(circle.h);
+        let out = radial.dot(radial).sqrt() - still(circle.rho);
+        up * up + out * out
+    };
+    let at = square(mid);
+    let enclosed = mean_value(square(over), at, dt);
+    if !enclosed.hi.is_finite() {
+        return PieceBound::Unknown;
+    }
+    PieceBound::Value {
+        upper: round_up(sqrt(enclosed.hi.max(0.0))),
+        lower: sqrt(at.v.lo.max(0.0)),
+        crosses: false,
     }
 }
 
@@ -4639,6 +4654,12 @@ fn kept_straight_edge_corner(
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
 ///
+/// A surface of revolution beside a plane, cylinder, cone, sphere or torus turned about the
+/// same line, crossing it along the edge (not tangent), where those sections are not proved:
+/// they meet on a circle about that line,
+/// proved once on the surface's own net, and the edge's distance from the circle bounds the
+/// reach.
+///
 /// An edge's bound by pieces is taken from `bounds` where the operation already found it from
 /// the edge's other face ([`EdgeBounds`]), and recorded there otherwise.
 ///
@@ -4897,6 +4918,63 @@ pub fn local_extension_reach_across(
                     None => net_moved = true,
                 }
             }
+            // surfaces turned about one line, where the normal sections are not proved: they
+            // meet on a circle about it, which the edge is as far from however it is turned
+            let coaxial = |q: &Implicit,
+                           n: &net::Net,
+                           bounds: &mut EdgeBounds|
+             -> Result<Option<(f64, bool, bool)>> {
+                let Some(cn) = edge_nurbs(b, e)? else {
+                    return Ok(None);
+                };
+                let interval = edge::interval(b, e)?;
+                let middle = 0.5 * (interval.min() + interval.max());
+                let Some((p, _)) = point_and_tangent(&cn, Ivl::from(middle))? else {
+                    return Ok(None);
+                };
+                // only where the faces as they stand cross along the edge: moved off a
+                // tangency, they cross or part, and which side the faces keep is not
+                // proved here
+                let standing = |face: Option<FaceId>| -> Result<Option<Exact>> {
+                    let Some(face) = face else {
+                        return Ok(None);
+                    };
+                    match crate::topology::face::p2::surface(b, face)? {
+                        Some(s) => exact_class(k, s, tolerance),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(first), Some(second)) = (standing(own_face)?, standing(other_face)?)
+                else {
+                    return Ok(None);
+                };
+                let ((Exact::Net(net), beside) | (beside, Exact::Net(net))) = (first, second)
+                else {
+                    return Ok(None);
+                };
+                let beside = match beside {
+                    Exact::Plane(t) => Implicit::Plane {
+                        origin: t.point,
+                        normal: t.raw,
+                    },
+                    Exact::Quadric(s) | Exact::Torus(s) => s,
+                    Exact::Net(_) => return Ok(None),
+                };
+                let at_edge = Vec3::new(p.x.v.mid(), p.y.v.mid(), p.z.v.mid());
+                if !net.crosses_at(&beside, at_edge, tangent_sine)? {
+                    return Ok(None);
+                }
+                let Some(circle) = n.meeting_circle(k, q, [p.x.v, p.y.v, p.z.v])? else {
+                    return Ok(None);
+                };
+                let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    Ok(coaxial_net_piece(over.0, mid.0, dt, &circle))
+                };
+                let pair =
+                    EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                // a length to extend by ([`Slack::Part`]), not recorded
+                pieces_to(&piece, Slack::Part, bounds, pair, None).map(Some)
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -5122,8 +5200,11 @@ pub fn local_extension_reach_across(
                     };
                     pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
                 }
-                (Exact::Torus(_), Exact::Net(_)) | (Exact::Net(_), Exact::Torus(_)) => {
-                    return Err(uncertified())
+                (Exact::Torus(q), Exact::Net(n)) | (Exact::Net(n), Exact::Torus(q)) => {
+                    match coaxial(q, n, bounds)? {
+                        Some(found) => found,
+                        None => return Err(uncertified()),
+                    }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5138,7 +5219,25 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    pieces(&piece, bounds, pair, surfaces.as_deref())?
+                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => {
+                            let flat = Implicit::Plane {
+                                origin: plane.point,
+                                normal: plane.raw,
+                            };
+                            match coaxial(&flat, n, bounds)? {
+                                Some(found) => found,
+                                None => return Err(err),
+                            }
+                        }
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5160,7 +5259,13 @@ pub fn local_extension_reach_across(
                     } else {
                         Slack::Tolerance
                     };
-                    pieces_to(&piece, slack, bounds, pair, surfaces.as_deref())?
+                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => match coaxial(q, n, bounds)? {
+                            Some(found) => found,
+                            None => return Err(err),
+                        },
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(a), Exact::Quadric(c)) => {
                     let pair =
@@ -10084,5 +10189,106 @@ mod tests {
             first_calls,
             "second plane-net lookup must hit EdgeBounds with 0 piece evaluations"
         );
+    }
+
+    /// #36371: a revolved top moved `d`, beside the end plane of its part turn. The plane holds
+    /// the axis, so it holds the meridian edge and the edge's normals: in every normal section
+    /// the moved net meets it `|d|` from the edge point, along the whole edge. The root moves
+    /// along the edge as fast as the edge point, so a box about the still root was as wide as
+    /// that motion; on these doubly curved nets it certified only pieces so short that the edge
+    /// ran past [`MAX_INTERVALS`] and had no bound. With the motion taken out, and each
+    /// piece's meeting looked for from its own edge point where the start carried from a distant
+    /// piece leads nowhere, it is bounded in a small part of them. The tops: the arc of radius 25 about (25, 0) from (40, 20) to
+    /// (10, 20), whose turn is the horn torus with no label, and a wavy cubic of two spans.
+    #[test]
+    #[allow(clippy::many_single_char_names)] // coordinates and weights
+    fn a_revolved_tops_meridian_on_its_end_plane_is_bounded_in_few_pieces() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        use crate::surface::offset_surface::OffsetSurface;
+        // the arc's middle control point is on both end tangents, 25 / cos from its centre
+        let cos = 0.8;
+        let arc = (
+            2,
+            vec![
+                [10.0, 20.0, 1.0],
+                [25.0, 25.0 / cos, cos],
+                [40.0, 20.0, 1.0],
+            ],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        );
+        let wave = (
+            3,
+            [
+                [10.0, 20.0],
+                [17.0, 26.0],
+                [25.0, 20.0],
+                [33.0, 25.0],
+                [40.0, 20.0],
+            ]
+            .map(|[r, z]| [r, z, 1.0])
+            .to_vec(),
+            vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+        );
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let turn = [[1.0, 0.0, 1.0], [1.0, 1.0, half], [0.0, 1.0, 1.0]];
+        let k = Kernel::default();
+        let tolerance = 1e-5;
+        for (name, (degree, profile, knots)) in [("arc", arc), ("wave", wave)] {
+            let rows = profile
+                .iter()
+                .map(|&[r, z, w]| {
+                    turn.iter()
+                        .map(|&[x, y, t]| {
+                            CPoint::new(r * x * w * t, r * y * w * t, z * w * t, w * t)
+                        })
+                        .collect()
+                })
+                .collect();
+            let round = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let patch = Patch::new(rows, degree, 2, knots.clone(), round).unwrap();
+            let top = Surface::from(BSplineSurface::from_gw_nurb(&patch));
+            let edge = NurbsCurve {
+                p: degree,
+                n: profile.len(),
+                u: knots,
+                pw: profile
+                    .iter()
+                    .flat_map(|&[r, z, w]| [r * w, 0.0, z * w, w])
+                    .collect(),
+            };
+            let end = Tangent {
+                point: Vec3::ZERO,
+                normal: Vec3::Y,
+                raw: Vec3::Y,
+            };
+            for d in [1.0_f64, -1.0, 0.01] {
+                let moved = OffsetSurface::new(&k, d, top.clone(), true, 0).unwrap();
+                let Some(Exact::Net(net)) =
+                    exact_class(&k, &Surface::from(moved), tolerance).unwrap()
+                else {
+                    panic!("{name} {d}: a moved net");
+                };
+                let pieces = std::cell::Cell::new(0_usize);
+                let guess = std::cell::Cell::new(None);
+                let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    pieces.set(pieces.get() + 1);
+                    Ok(plane_net_piece(over, mid, dt, end, &net, &guess))
+                };
+                let whole = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
+                let found =
+                    interval_maximum(&k, &edge, whole, &piece, tolerance, Slack::Attained).unwrap();
+                let pieces = pieces.get();
+                let Some((reach, apart, _)) = found else {
+                    panic!("{name} {d}: no certified bound after {pieces} pieces");
+                };
+                assert!(!apart, "{name} {d}");
+                // at least the meeting's distance, and at most as much again
+                let by = d.abs();
+                let within = reach >= by - 1e-12 && reach <= 2.0 * by + tolerance;
+                assert!(within, "{name} {d}: {reach}");
+                assert!(pieces < MAX_INTERVALS / 16, "{name} {d}: {pieces} pieces");
+            }
+        }
     }
 }

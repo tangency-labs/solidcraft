@@ -1,0 +1,528 @@
+//! Offset Face on the top of a bent sheet: the round of each bend that rolls on the top follows it.
+
+use super::*;
+
+/// The volume of the only body and its number of faces.
+fn sheet(s: &mut Session) -> (f64, u64) {
+    let m = run(s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    let b = &m["bodies"][0];
+    (b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap())
+}
+
+/// A sheet `t` thick and 50 wide, flat for 30, bent up at one end and down at the other with `r`
+/// inside, each leg 18 long; the flat's top is moved in by `d`. The up bend's inside round and the
+/// down bend's outside round go with the top, so the section loses `d` over the 30, over `r` at the
+/// up bend and over `r + t` at the down bend. From some depth on it was refused ("its offset's
+/// loops cross"): each bend's inside corner, sharp until its round is back, reaches past the round
+/// outside it, and the two bends have that round on opposite sides of the sheet.
+#[test]
+fn the_top_of_a_sheet_bent_up_and_down_moves_in_by_most_of_its_thickness() {
+    let half = 0.5_f64.sqrt();
+    for (t, r) in [(2.5, 2.5), (3.0, 3.0), (1.0, 1.0), (2.0, 3.0)] {
+        for share in [0.3, 0.6, 0.8, 0.9] {
+            let (d, big) = (share * t, r + t);
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            let mut line = |points: Value| run(&mut s, "sketch.line", json!({"points": points}));
+            line(json!([[0, 0], [30, 0]]));
+            line(json!([[30.0 + big, big], [30.0 + big, big + 18.0], [30.0 + r, big + 18.0], [30.0 + r, big]]));
+            line(json!([[30, t], [0, t]]));
+            line(json!([[-big, -r], [-big, -r - 18.0], [-r, -r - 18.0], [-r, -r]]));
+            let mut arc = |start: [f64; 2], end: [f64; 2], through: [f64; 2]| {
+                run(&mut s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+            };
+            arc([30.0, 0.0], [30.0 + big, big], [30.0 + big * half, big - big * half]);
+            arc([30.0 + r, big], [30.0, t], [30.0 + r * half, big - r * half]);
+            arc([0.0, t], [-big, -r], [-big * half, big * half - r]);
+            arc([-r, -r], [0.0, 0.0], [-r * half, r * half - r]);
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 50, "body_name": "B"}));
+            let (whole, faces) = sheet(&mut s);
+            run(&mut s, "solid.offset_face", json!({"faces": [[15, 25, -t]], "distance": -d}));
+            let (volume, now) = sheet(&mut s);
+            let want = whole - 50.0 * (30.0 + r + big) * d;
+            assert!(rel(volume, want) < 1e-6 && now == faces, "{t} {r} {d}: {volume} with {now} faces, against {want} with {faces}");
+        }
+    }
+}
+
+/// #37278: the volume of a plate 80 long and `wide`, `t` thick, with a flange `high` on its short
+/// edge, bent with `r` inside, less what its top moved in by `d` takes off: the top and the inside round go
+/// down together over the `80 - t` from the far edge to the flange's inside.
+fn flanged(wide: f64, t: f64, r: f64, high: f64, d: f64) -> f64 {
+    let bend = std::f64::consts::PI / 4.0 * ((r + t) * (r + t) - r * r);
+    wide * (t * (80.0 - r - t) + bend + t * (high - r - t) - (80.0 - t) * d)
+}
+
+/// #37278: at these thicknesses and radii the bend's cylinder runs on past the bend, so the bend
+/// was not taken for a round: the top moved without it and left a step `d` high where the bend
+/// begins, as wide as the plate, with nothing said. The bend follows now, in and out, and however
+/// long it is: a surface that runs on by a small angle runs on, beside 5 m of bend too.
+#[test]
+fn a_flange_s_bend_follows_the_top_at_every_radius() {
+    let short = [(1.0, 1.0), (2.0, 1.2), (2.0, 4.0), (2.5, 2.5), (3.0, 3.0), (5.0, 5.0)].map(|(t, r)| (50.0, t, r));
+    let long = [(300.0, 3.0, 3.0), (2000.0, 1.0, 1.0), (2000.0, 3.0, 3.0), (5000.0, 5.0, 5.0)];
+    for (wide, t, r) in short.into_iter().chain(long) {
+        for share in [0.9, 0.5, -0.4] {
+            let (d, high): (f64, f64) = (share * t, 15.0 + r + t);
+            let mut s = Session::default();
+            let rule = json!({"name": "R", "thickness": format!("{t} mm"), "k_factor": 0.44, "bend_radius": format!("{r} mm"), "active": true});
+            run(&mut s, "sheet.manage_rules", rule);
+            run(&mut s, "sketch.create", json!({"name": "Base", "plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"sketch": "Base", "p0": [0, 0], "p1": [80, wide]}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[80, wide / 2.0, t]], "height": high}));
+            run(&mut s, "solid.offset_face", json!({"faces": [[30, 20, t]], "distance": -d}));
+            let (volume, faces) = sheet(&mut s);
+            let want = flanged(wide, t, r, high, d);
+            assert!(rel(volume, want) < 1e-6 && faces == 10, "{wide} {t} {r} {d}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// #37278: `offset-flanged-plate-step-0.69.0.sc` and `offset-flanged-plate-step-0.70.0.sc`, saved
+/// by those releases: a 3 mm plate bent with 3 mm inside, its top moved in by 2 mm and the step of
+/// 300 mm³ left at the bend. Each opens as saved and says that it now comes out differently. Undo
+/// shows the rebuild, whose bend moved with the top, and so does another distance.
+#[test]
+fn a_plate_saved_with_a_step_opens_as_saved_and_says_so() {
+    for release in ["0.69.0", "0.70.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/offset-flanged-plate-step-{release}.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("differently"), "{release}: {said}");
+        let (volume, faces) = sheet(&mut s);
+        let saved = flanged(50.0, 3.0, 3.0, 15.0, 2.0) + 300.0;
+        assert!(rel(volume, saved) < 1e-6 && faces == 11, "{release}: {volume} with {faces} faces, against {saved}");
+        run(&mut s, "edit.undo", json!({}));
+        let (volume, faces) = sheet(&mut s);
+        let want = flanged(50.0, 3.0, 3.0, 15.0, 2.0);
+        assert!(rel(volume, want) < 1e-6 && faces == 10, "{release} rebuilt: {volume} with {faces} faces, against {want}");
+        for d in [1.0, 2.0] {
+            run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -d}}));
+            let (volume, faces) = sheet(&mut s);
+            let want = flanged(50.0, 3.0, 3.0, 15.0, d);
+            assert!(rel(volume, want) < 1e-6 && faces == 10, "{release} {d}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// #37278: a 40 x 30 box `H` high with one long edge rounded `R`, the corner cut away and a whole
+/// cylinder joined there. A round made so was no round to the move, and stayed behind. All four
+/// edges follow now, the one that the cylinder's seam splits too: the end section is the box's, `d`
+/// higher, less the corner's `(1 - pi / 4) R^2`.
+#[test]
+fn a_round_made_by_joining_a_cylinder_follows_the_face_at_every_edge() {
+    let (high, r) = (19.47, 8.33);
+    for (right, top) in [(false, false), (true, false), (false, true), (true, true)] {
+        for d in [-0.684, 1.2] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": high, "body_name": "Part"}));
+            let corner = json!([if right { 40.0 - r } else { 0.0 }, 0, if top { high - r } else { 0.0 }]);
+            let cut = json!({"corner": corner, "length": r, "width": 30, "height": r, "operation": "cut", "targets": ["Part"]});
+            run(&mut s, "solid.box", cut);
+            let base = json!([if right { 40.0 - r } else { r }, 0, if top { high - r } else { r }]);
+            run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 1, 0], "radius": r, "height": 30, "operation": "join"}));
+            let on = json!([20, 15, if top { high } else { 0.0 }]);
+            run(&mut s, "solid.offset_face", json!({"faces": [on], "distance": d}));
+            let (volume, faces) = sheet(&mut s);
+            let want = 30.0 * (40.0 * (high + d) - (1.0 - std::f64::consts::PI / 4.0) * r * r);
+            assert!(rel(volume, want) < 1e-6 && faces == 7, "{right} {top} {d}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// The sides of a link: from the round `a` about the origin to the round `b` about `(l, 0)`, the
+/// upper tangent points of both.
+fn link_side(a: f64, b: f64, l: f64) -> [[f64; 2]; 2] {
+    let s = (a - b) / l;
+    let c = (1.0 - s * s).sqrt();
+    [[a * s, a * c], [l + b * s, b * c]]
+}
+
+/// #37278: one side of a link 8 thick, a plate with a cylinder joined at each end, moved in. Its
+/// large end turns more than half a circle, so the sides meet behind it and it rounds no corner
+/// between them; the small end goes with it. Both stay, as they always did, and so they do where
+/// the link is drawn with arcs, which was refused. The move takes off the strip `d` deep along the
+/// side, `l cos` long, and beyond each tangent point the half of the round's segment `d` deep.
+#[test]
+fn a_link_s_side_moves_between_its_round_ends() {
+    let half = |r: f64, d: f64| (r * r * ((r - d) / r).det_acos() - (r - d) * (r * r - (r - d) * (r - d)).sqrt()) / 2.0;
+    for (a, b, l, d) in [(10.01, 2.83, 49.5, 0.766), (12.0, 5.0, 30.0, 1.5), (6.0, 6.0, 40.0, 1.0)] {
+        let [p, q] = link_side(a, b, l);
+        let on = json!([[(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, 4]]);
+        for arcs in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+            let (below_p, below_q) = ([p[0], -p[1]], [q[0], -q[1]]);
+            if arcs {
+                run(&mut s, "sketch.line", json!({"sketch": "S", "points": [p, q]}));
+                run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": q, "end": below_q, "through": [l + b, 0]}));
+                run(&mut s, "sketch.line", json!({"sketch": "S", "points": [below_q, below_p]}));
+                run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": below_p, "end": p, "through": [-a, 0]}));
+            } else {
+                run(&mut s, "sketch.line", json!({"sketch": "S", "points": [p, q, below_q, below_p, p]}));
+            }
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "body_name": "Link"}));
+            if !arcs {
+                for (x, r) in [(0.0, a), (l, b)] {
+                    run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "join"}));
+                }
+            }
+            let whole = sheet(&mut s).0;
+            run(&mut s, "solid.offset_face", json!({"faces": on, "distance": -d}));
+            let (volume, faces) = sheet(&mut s);
+            let side = (l * l - (a - b) * (a - b)).sqrt();
+            let want = whole - 8.0 * (side * d + half(a, d) + half(b, d));
+            assert!(rel(volume, want) < 1e-6 && faces == 6, "{a} {b} {arcs}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// #37278: the tip of a lug, a round between two sides that meet beyond it, follows a side that
+/// moves whether it was drawn with an arc, as it always did, or made by joining a cylinder, and
+/// wherever the cylinder's seam lies on it. The sharp outline is a triangle on the line `x = 0`
+/// with its sides at `h` to the x axis; its tip loses `r^2 (cot h - (pi / 2 - h))` to the round.
+#[test]
+fn a_lug_s_tip_follows_its_side_however_it_was_made() {
+    let (r, l, d) = (4.0, 30.0, -0.7);
+    for degrees in [45.0_f64, 30.0, 10.0] {
+        let h = degrees.to_radians();
+        let (n, c) = ([h.det_sin(), h.det_cos()], h.det_sin() * l + r);
+        // the base's half, and the moved side's end on it; the corner the two sides meet at
+        let (base, moved) = (c / n[1], (c + d) / n[1]);
+        let corner = (2.0 * c + d) / (2.0 * n[0]);
+        let round = r * r * (1.0 / h.det_tan() - (std::f64::consts::FRAC_PI_2 - h));
+        let want = 8.0 * ((base + moved) * corner / 2.0 - round);
+        for turn in 0..4 {
+            let at = |x: f64, y: f64| match turn {
+                0 => [x, y],
+                1 => [-y, x],
+                2 => [-x, -y],
+                _ => [y, -x],
+            };
+            let t = [l + r * n[0], r * n[1]];
+            let (foot, head, above, below) = (at(0.0, -base), at(0.0, base), at(t[0], t[1]), at(t[0], -t[1]));
+            for arc in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+                if arc {
+                    run(&mut s, "sketch.line", json!({"sketch": "S", "points": [below, foot, head, above]}));
+                    run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": above, "end": below, "through": at(l + r, 0.0)}));
+                } else {
+                    run(&mut s, "sketch.line", json!({"sketch": "S", "points": [foot, head, above, below, foot]}));
+                }
+                run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "body_name": "Lug"}));
+                if !arc {
+                    let [x, y] = at(l, 0.0);
+                    run(&mut s, "solid.cylinder", json!({"base": [x, y, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "join"}));
+                }
+                let [x, y] = at(t[0] / 2.0, (base + t[1]) / 2.0);
+                run(&mut s, "solid.offset_face", json!({"faces": [[x, y, 4]], "distance": d}));
+                let (volume, _) = sheet(&mut s);
+                assert!(rel(volume, want) < 1e-6, "{degrees} {turn} {arc}: {volume} against {want}");
+            }
+        }
+    }
+}
+
+/// `offset-flanged-plate-hole-0.70.0.sc`, saved by SolidCraft 0.70.0: a 3 mm sheet drawn bent with
+/// 3 mm inside, a 3 mm hole drilled down through the bend where the flat top meets it, and the top
+/// moved in by 2 mm, which was refused ("its contact line in pieces"). It opens as saved, without
+/// the move, and says that it now comes out differently. Undo shows the rebuild: the hole lies
+/// within the 57 mm from the far edge to the flange's inside, so the move takes off
+/// `(50 * 57 - pi 1.5^2) d`. Another distance builds too, and so does a hole drilled sideways
+/// through the bend, as if it were drilled after the move. A fillet on the hole's rim finds it
+/// there, also once the distance is edited.
+#[test]
+fn the_top_of_a_flanged_plate_with_a_hole_through_its_bend_moves() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-flanged-plate-hole-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (saved, faces) = sheet(&mut s);
+    assert_eq!(faces, 11);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("differently"), "{said}");
+    assert!(rel(sheet(&mut s).0, saved) < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let at = |s: &mut Session, d: f64| {
+        let (volume, faces) = sheet(s);
+        let want = saved - (50.0 * 57.0 - std::f64::consts::PI * 2.25) * d;
+        assert!(rel(volume, want) < 1e-6 && faces == 11, "{d}: {volume} with {faces} faces, against {want}");
+    };
+    at(&mut s, 2.0);
+    for d in [0.5, 2.6] {
+        run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -d}}));
+        at(&mut s, d);
+    }
+
+    let sideways = |moved_first: bool| {
+        let mut s = Session::default();
+        let half = 0.5_f64.sqrt();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XZ"}));
+        let through = [54.0 + 6.0 * half, 6.0 - 6.0 * half];
+        run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": [54, 0], "end": [60, 6], "through": through}));
+        run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[60, 6], [60, 21], [57, 21], [57, 6]]}));
+        let through = [54.0 + 3.0 * half, 6.0 - 3.0 * half];
+        run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": [57, 6], "end": [54, 3], "through": through}));
+        run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[54, 3], [0, 3], [0, 0], [54, 0]]}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 50, "body_name": "Sheet"}));
+        let hole = json!({"radius": 1.5, "height": 20, "base": [54, 25, -5.4], "axis": [1, 0, 0], "operation": "cut"});
+        let offset = json!({"faces": [[20, 25, -3]], "distance": -1.5});
+        for (command, params) in if moved_first {
+            [("solid.offset_face", offset), ("solid.cylinder", hole)]
+        } else {
+            [("solid.cylinder", hole), ("solid.offset_face", offset)]
+        } {
+            run(&mut s, command, params);
+        }
+        let drilled = sheet(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 25, -6.9]], "radius": 0.3}));
+        let rounded = sheet(&mut s);
+        run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -0.8}}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        [drilled, rounded, sheet(&mut s)]
+    };
+    let (drilled_first, moved_first) = (sideways(false), sideways(true));
+    for ((volume, faces), (want, same)) in drilled_first.into_iter().zip(moved_first) {
+        assert!(rel(volume, want) < 1e-6 && faces == same, "{drilled_first:?} {moved_first:?}");
+    }
+    let [(drilled, _), (rounded, _), (edited, _)] = drilled_first;
+    assert!(drilled - rounded > 0.1 && edited - rounded > 1000.0, "{drilled_first:?}");
+}
+
+/// #37278: a lug 8 thick, its sides at `h` to its axis, its round tip `r` about a point `l` from the
+/// flat base: its volume whole, with one side moved in by `d` and the tip left behind (less the
+/// strip along the side, cut slanting at the base, and half the round's segment `d` deep), and with
+/// the tip following (as in [`a_lug_s_tip_follows_its_side_however_it_was_made`]).
+fn lug_volumes(r: f64, l: f64, h: f64, d: f64) -> (f64, f64, f64) {
+    let (n, c) = ([h.det_sin(), h.det_cos()], h.det_sin() * l + r);
+    let round = r * r * (1.0 / h.det_tan() - (std::f64::consts::FRAC_PI_2 - h));
+    let lug = |d: f64| 8.0 * ((2.0 * c - d) / n[1] * (2.0 * c - d) / (2.0 * n[0]) / 2.0 - round);
+    let strip = d * (l + r * n[0]) / n[1] - d * d * h.det_tan() / 2.0;
+    let half = (r * r * ((r - d) / r).det_acos() - (r - d) * (r * r - (r - d) * (r - d)).sqrt()) / 2.0;
+    (lug(0.0), lug(0.0) - 8.0 * (strip + half), lug(d))
+}
+
+/// #37278: `offset-lug-tip-0.70.0.sc`, saved by SolidCraft 0.70.0: a lug 8 thick with its sides at
+/// 30 degrees to its axis and a round tip of 4 made by joining a cylinder, one side moved in by
+/// 0.7. The tip stayed there. The design keeps that shape when it is opened, when a later feature
+/// is added and when it is saved and opened again, and it says that the move now comes out
+/// differently. Only Undo of that, which asks for the rebuild, lets the tip follow.
+///
+/// Both volumes are [`lug_volumes`].
+#[test]
+fn a_lug_saved_with_its_tip_left_behind_keeps_its_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-lug-tip-0.70.0.sc");
+    let open = |path: &std::path::Path| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s
+    };
+    let (r, l, d, h) = (4.0_f64, 30.0, 0.7, 30.0_f64.to_radians());
+    let (_, saved, rebuilt) = lug_volumes(r, l, h, d);
+    assert!(saved - rebuilt > 29.0);
+
+    let mut s = open(&path);
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let (volume, _) = sheet(s);
+        assert!(rel(volume, want) < 1e-6, "{when}: {volume} against {want}");
+    };
+    is(&mut s, saved, "opened");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("differently"), "{said}");
+    is(&mut s, saved, "checked");
+    run(&mut s, "edit.undo", json!({}));
+    is(&mut s, rebuilt, "rebuilt");
+
+    let mut s = open(&path);
+    s.settle_recheck(true);
+    let hole = std::f64::consts::PI * 8.0;
+    run(&mut s, "solid.cylinder", json!({"base": [-10, 0, 0], "axis": [0, 0, 1], "radius": 1, "height": 8, "operation": "cut"}));
+    is(&mut s, saved - hole, "drilled");
+    let again = std::env::temp_dir().join(format!("offset-lug-tip-{}.sc", std::process::id()));
+    run(&mut s, "file.save_as", json!({"path": again}));
+    let mut s = open(&again);
+    is(&mut s, saved - hole, "saved and opened again");
+    s.settle_recheck(true);
+    is(&mut s, saved - hole, "checked again");
+    std::fs::remove_file(&again).unwrap();
+}
+
+/// A lug's round tip made by joining a cylinder can't always be taken off to follow a side: with
+/// sides nearly parallel they meet far away. The side moved in cuts the tip then, as up to 0.70.0,
+/// and isn't refused. Moved out it would leave a step there: refused. With sides at 5 degrees the
+/// tip follows, 8.6 mm for a move of 1.5: past the lug's own bore, which would be gone, so the side
+/// cuts the tip there too, and a move of 0.3 keeps the bore and takes the tip along. The last lug,
+/// its numbers rounded, gives 5032.6115 mm³ in 0.69.0 and 0.70.0.
+#[test]
+fn a_side_whose_round_tip_cannot_follow_cuts_the_tip() {
+    let lug = |base: f64, x: f64, y: f64, l: f64, r: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[0, -base], [x, -y], [x, y], [0, base], [0, -base]]}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "body_name": "Lug"}));
+        run(&mut s, "solid.cylinder", json!({"base": [l, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "join"}));
+        s
+    };
+    for (degrees, d) in [(1.0_f64, 1.5), (2.0, 1.5), (5.0, 1.5), (5.0, 0.3)] {
+        let (r, l, h) = (5.0, 56.0, degrees.to_radians());
+        let (base, x, y) = ((h.det_sin() * l + r) / h.det_cos(), l + r * h.det_sin(), r * h.det_cos());
+        let (_, stays, follows) = lug_volumes(r, l, h, d);
+        let on = json!([[x / 2.0, (base + y) / 2.0, 4]]);
+        for bore in [0.0, 2.0] {
+            let mut s = lug(base, x, y, l, r);
+            if bore > 0.0 {
+                run(&mut s, "solid.cylinder", json!({"base": [l, 0, 0], "axis": [0, 0, 1], "radius": bore, "height": 8, "operation": "cut"}));
+            }
+            let (whole, faces) = sheet(&mut s);
+            if degrees == 2.0 {
+                let out = s.execute("solid.offset_face", &json!({"faces": on, "distance": d}));
+                assert!(out.is_err() && rel(sheet(&mut s).0, whole) < 1e-9, "{degrees} {bore}: moved out");
+            }
+            run(&mut s, "solid.offset_face", json!({"faces": on, "distance": -d}));
+            let ((volume, now), can_follow) = (sheet(&mut s), degrees == 5.0 && (bore == 0.0 || d < 1.0));
+            let want = if can_follow { follows } else { stays } - std::f64::consts::PI * bore * bore * 8.0;
+            assert!(rel(volume, want) < 1e-6 && now == faces, "{degrees} {d} {bore}: {volume} with {now} faces, against {want}");
+        }
+    }
+    let mut s = lug(6.932, 56.765663, 5.0813, 56.6, 5.084);
+    run(&mut s, "solid.offset_face", json!({"faces": [[28.382831, 6.00665, 4.7]], "distance": -1.548}));
+    let (volume, _) = sheet(&mut s);
+    assert!((volume - 5032.6115).abs() < 1e-3, "{volume}");
+}
+
+/// A link's small round end stays when a side moves, and stays too when a hole through the edge
+/// between that side and the large end parts the two: the link moved and then drilled, 4734.703 mm³
+/// in 0.70.0. The small end followed the side, as no edge told of the large one any more.
+#[test]
+fn a_hole_at_a_link_s_large_end_does_not_move_its_small_end() {
+    let (a, b, l, d) = (8.584, 2.458, 43.118, 0.272);
+    let [p, q] = link_side(a, b, l);
+    let made = |moved_first: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"sketch": "S", "points": [p, q, [q[0], -q[1]], [p[0], -p[1]], p]}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "body_name": "Link"}));
+        for (x, r) in [(0.0, a), (l, b)] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "join"}));
+        }
+        let hole = ("solid.cylinder", json!({"base": [0, a, -1], "axis": [0, 0, 1], "radius": 0.15 * a, "height": 10, "operation": "cut"}));
+        let side = ("solid.offset_face", json!({"faces": [[(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, 4]], "distance": -d}));
+        for (command, params) in if moved_first { [side, hole] } else { [hole, side] } {
+            run(&mut s, command, params);
+        }
+        sheet(&mut s)
+    };
+    let (drilled_first, moved_first) = (made(false), made(true));
+    assert!(rel(drilled_first.0, moved_first.0) < 1e-6 && drilled_first.1 == moved_first.1, "{drilled_first:?} {moved_first:?}");
+    assert!((drilled_first.0 - 4734.703).abs() < 2e-3, "{drilled_first:?}");
+}
+
+/// A block with one upright edge rounded and a hole through that round: the side beside the round
+/// moved in takes the round along, or is refused, the block as it was. With the hole filled the
+/// round once stayed where it was and the side cut into it, with no message: 15195.910 mm³ for the first
+/// block moved by 1.382, where the block drawn at its new width, rounded and drilled the same way,
+/// has 15171.559.
+#[test]
+fn a_rounded_edge_with_a_hole_through_it_is_not_left_behind() {
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let blocks = [
+        ([28.898, 28.839, 19.519], 2.667, 1.553, [-184.015199, -184.074199, 9.7595], [diagonal, diagonal, 0.0], [-0.276, -0.553, -1.382]),
+        ([29.261, 31.954, 10.952], 2.905, 2.192, [-100.0, 29.7066, 5.476], [1.0, 0.0, 0.0], [-0.03, -0.06, -0.8]),
+    ];
+    let mut made = 0;
+    for ([x, y, z], round, bore, at, axis, moves) in blocks {
+        let block = |y: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": x, "width": y, "height": z, "body_name": "A"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[x, y, z / 2.0]], "radius": round}));
+            run(&mut s, "solid.cylinder", json!({"base": at, "axis": axis, "radius": bore, "height": 600, "operation": "cut", "targets": ["A"]}));
+            s
+        };
+        for d in moves {
+            let mut s = block(y);
+            let before = sheet(&mut s).0;
+            let out = s.execute("solid.offset_face", &json!({"faces": [[5, y, 0.9 * z]], "distance": d}));
+            let (now, want) = (sheet(&mut s).0, sheet(&mut block(y + d)).0);
+            let kept = if out.is_ok() { want } else { before };
+            assert!(rel(now, kept) < 1e-6, "{y} {d}: {now} against {kept}, {out:?}");
+            made += usize::from(out.is_ok());
+        }
+    }
+    assert!(made > 0, "no move is made");
+}
+
+/// A block's corner rounded with a joined cylinder, whose seam splits the round, and a hole through
+/// the round: a side moved out takes the round along or is refused, and never leaves a step beside it.
+/// The side moved is the one at the seam. Against the block drawn at its new length.
+#[test]
+fn a_corner_rounded_with_a_joined_cylinder_and_a_hole_through_it_leaves_no_step() {
+    let [y, z] = [38.738_907, 15.350_736];
+    let block = |x: f64, round: f64, bore: f64, along: [f64; 2]| {
+        let [cx, cy] = [28.010_78 - round, y - round];
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": x, "width": y, "height": z, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [x - round, cy, -1], "length": round + 1.0, "width": round + 1.0, "height": z + 2.0, "operation": "cut", "targets": ["A"]}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [x - round, cy, 0], "radius": round, "height": z, "operation": "join", "targets": ["A"]}));
+        let on = [cx + round * along[0], cy + round * along[1]];
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [on[0] - 60.0 * along[0], on[1] - 60.0 * along[1], 6.2], "axis": [along[0], along[1], 0], "radius": bore, "height": 120, "operation": "cut", "targets": ["A"]}),
+        );
+        s
+    };
+    let mut made = 0;
+    for (round, bore, degrees, d) in
+        [(5.915_241, 0.324_373, 54.05_f64, 3.526), (3.429_735, 0.451_084, 19.2, 0.996), (4.332_576, 0.7, 40.0, 1.461), (4.332_576, 0.7, 40.0, -1.1)]
+    {
+        let turn = degrees * std::f64::consts::PI / 180.0;
+        let along = [cad_geom::det::cos(turn), cad_geom::det::sin(turn)];
+        let x = 28.010_78;
+        let mut s = block(x, round, bore, along);
+        let before = sheet(&mut s).0;
+        let out = s.execute("solid.offset_face", &json!({"faces": [[x, 4.6, 1.5]], "distance": d}));
+        let (now, want) = (sheet(&mut s).0, sheet(&mut block(x + d, round, bore, along)).0);
+        let kept = if out.is_ok() { want } else { before };
+        assert!(rel(now, kept) < 1e-6, "{round} {d}: {now} against {kept}, {out:?}");
+        made += usize::from(out.is_ok());
+    }
+    assert!(made >= 2, "only {made} moves are made");
+}
+
+/// The inside corner of an L rounded with a cylinder cut or with Fillet, and a hole through the round: a
+/// side moved in takes the round along. Against the L drawn with the side in its new place.
+#[test]
+fn an_inside_corner_with_a_hole_through_its_round_follows() {
+    let part = |y: f64, cut: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": y, "height": 12, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [0, y, 0], "length": 20, "width": 30.0 - y, "height": 12, "operation": "join", "targets": ["A"]}));
+        if cut {
+            run(&mut s, "solid.box", json!({"corner": [20, y, 0], "length": 2, "width": 2, "height": 12, "operation": "join", "targets": ["A"]}));
+            run(&mut s, "solid.cylinder", json!({"base": [22, y + 2.0, -1], "radius": 2, "height": 14, "operation": "cut", "targets": ["A"]}));
+        } else {
+            run(&mut s, "solid.fillet", json!({"edges": [[20, y, 6]], "radius": 2}));
+        }
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0.5858, -4.4142, 6], "axis": [1, 1, 0], "radius": 0.4, "height": 60, "operation": "cut", "targets": ["A"]}),
+        );
+        s
+    };
+    for cut in [true, false] {
+        let mut s = part(15.0, cut);
+        run(&mut s, "solid.offset_face", json!({"faces": [[39, 15, 2]], "distance": -1.2}));
+        let (now, want) = (sheet(&mut s), sheet(&mut part(13.8, cut)));
+        assert!(rel(now.0, want.0) < 1e-6, "cut {cut}: {} against {}", now.0, want.0);
+    }
+}

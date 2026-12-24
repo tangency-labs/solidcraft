@@ -857,10 +857,16 @@ fn set_edge_curve(brep: &mut Brep, e: EdgeId, curve: Option<Curve>) -> Result<()
 /// so the edge is the other, whatever the angle it sweeps. (The chord from the rail's end
 /// heads along a circle's arc only where the arc is shorter than a half turn.)
 ///
+/// Every cap edge that continues N on N's own two faces is built so (solidcraft#36165). N's
+/// curve may be fitted there, so with `side_only` the arc need only leave `far` on that side
+/// of N's tangent, not within the angle tolerance of it
+/// (`SrfSrfOptions::heading_side_only`).
+///
 /// # Errors
 /// Those of the intersection (with no curve that leaves `far` against `along_n`,
 /// [`crate::error::blend::BlendFailure::SrfSrfHeadingNotFollowed`], an empty search) and of
 /// the reversal.
+#[allow(clippy::too_many_arguments)] // the arc's ends, its heading, its surfaces and tolerances
 pub(crate) fn turned_back_arc(
     k: &Kernel,
     ends: [Point3; 2],
@@ -869,6 +875,7 @@ pub(crate) fn turned_back_arc(
     surfaces: [&Surface; 2],
     tol: f64,
     angle_tol: f64,
+    side_only: bool,
 ) -> Result<Option<Curve>> {
     let [start, end] = ends;
     let (from, to) = if far_at_start {
@@ -892,7 +899,7 @@ pub(crate) fn turned_back_arc(
             skip_two_pnts_intersection: false,
             ref_point: None,
             closed_by_start_direction: true,
-            heading_side_only: false,
+            heading_side_only: side_only,
         },
     )?
     .curve_3d;
@@ -2775,8 +2782,10 @@ impl FilletBrep {
         // (tangency-labs/smlib@d5ebcb3, WR-457). The end face is the one the corner's topology
         // picked: the fork takes the edge's first face with an extended surface, which is the
         // other face where another corner of the session ends on it (#17605).
+        let mut on_own_faces = true;
         if let Some(side) = self.fillet_edge(e)?.original_face() {
             if !faces.contains(&side) {
+                on_own_faces = false;
                 let end_face = the_corner
                     .end_face
                     .ok_or_else(|| broken_link(OP_EXT_EDGE, NO_EXTENDED_END_FACE))?;
@@ -2841,32 +2850,51 @@ impl FilletBrep {
         // cap edge (`SM_FV_ON_VERTEX`): it leaves that vertex against N's own tangent there
         // (`turned_back_arc`).
         let turned_back = the_corner.turned_back_arcs.contains(&Some(e));
-        let curve_3d = if turned_back {
-            let mut leaving = None;
-            for (fv, far_at_start) in [(start_fv, true), (end_fv, false)] {
-                let on = self.fillet_vertex(fv)?.point_classification().object();
-                if let Some(EntityRef::Vertex(far)) = on {
-                    if let Some(along_n) =
-                        crate::blend::fillet_corner::topology::nx1_end::tangent_leaving(
-                            k, target, orig_edge, far,
-                        )?
-                    {
-                        leaving = Some((far_at_start, along_n));
-                        break;
-                    }
+        // Any other cap edge from a rail's end past the original edge N to N's vertex, on N's own
+        // two faces, is N's curve continued past that vertex: it leaves the vertex the same way,
+        // against N. The chord does not say which way that is where the faces meet in a closed
+        // curve: with the curve's start (a cylinder's seam) between the cap edge's ends, the span
+        // between their parameters is the long way round, back over N (solidcraft#36165). On
+        // another pair of faces (`on_own_faces`, the side face past a tangent side edge) the cap
+        // edge leaves N's line, and N's tangent says nothing of it; a closed N leaves its vertex
+        // both ways. There the chord stands.
+        let one_way =
+            edge::start_vertex(target, orig_edge)? != edge::end_vertex(target, orig_edge)?;
+        let mut leaving = None;
+        for (fv, rail_end, far_at_start) in [(start_fv, end_fv, true), (end_fv, start_fv, false)] {
+            let continues = on_own_faces
+                && one_way
+                && self.fillet_vertex(rail_end)?.fillet_vertex_type()
+                    == FilletVertexType::RailXExtendedEdgeuse;
+            if !(turned_back || continues) {
+                continue;
+            }
+            let on = self.fillet_vertex(fv)?.point_classification().object();
+            if let Some(EntityRef::Vertex(far)) = on {
+                if let Some(along_n) =
+                    crate::blend::fillet_corner::topology::nx1_end::tangent_leaving(
+                        k, target, orig_edge, far,
+                    )?
+                {
+                    leaving = Some((far_at_start, along_n));
+                    break;
                 }
             }
+        }
+        if turned_back && leaving.is_none() {
             // (the cap edge is made with an end on N's vertex: a defect otherwise)
-            let (far_at_start, along_n) =
-                leaving.ok_or_else(|| defect(OP_EXT_EDGE, TURNED_BACK_OFF_N))?;
+            return Err(defect(OP_EXT_EDGE, TURNED_BACK_OFF_N));
+        }
+        let curve_3d = if let Some((far_at_start, along_n)) = leaving {
             turned_back_arc(
                 k,
-                [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?],
+                ends,
                 far_at_start,
                 along_n,
                 [&surface1, &surface2],
                 tol,
                 angle_tol,
+                !turned_back,
             )?
         } else {
             srf_srf_intersection(
@@ -5754,6 +5782,7 @@ mod tests {
                             [&cylinder, &plane],
                             1e-5,
                             2.0 * PI / 180.0,
+                            false,
                         )
                         .unwrap_or_else(|e| panic!("{what}: {e:?}"))
                         .unwrap_or_else(|| panic!("{what}: no curve"));

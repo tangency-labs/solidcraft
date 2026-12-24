@@ -1248,6 +1248,24 @@ fn thickness_in_a_rule_is_the_rules_even_beside_a_parameter_of_that_name() {
     assert!(rel(w, v) < 1e-9, "{w} against {v}");
 }
 
+/// A hem closed to a millionth of a millimetre has a volume (#38455): the plate, 80 deep, half a
+/// ring from r = gap / 2 to r + t for the bend, and a leg of what is left of the hem's length:
+/// 50558.584 mm3 for the first, 52798.584 mm3 and 15128.429 mm3 for the others.
+#[test]
+fn a_hem_closed_to_a_millionth_of_a_millimetre_is_measured() {
+    let gap = 1e-6;
+    for (t, bend, width, length) in [(4.0, 6.0, 140.0, 8.0), (4.0, 4.0, 140.0, 12.0), (1.5, 1.5, 100.0, 20.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": t, "bend_radius": bend, "k_factor": 0.44, "active": true}));
+        base(&mut s, width, 80.0);
+        run(&mut s, "sheet.hem", json!({"edges": [[width / 2.0, 80, 0]], "length": length, "gap": gap}));
+        let r = gap / 2.0;
+        let want = width * (80.0 * t + PI / 2.0 * t * (t + 2.0 * r) + (length - r - t) * t);
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 1e-3, "{t} thick, {length} long: {got} vs {want}");
+    }
+}
+
 #[test]
 fn contour_flange_hem_and_tray() {
     // Oracle 72.
@@ -3844,8 +3862,8 @@ fn tongues_build_on_every_edge_of_a_hole_in_every_position() {
 /// saying why, and the document is left as it was: one that runs past the hole's far edge, or
 /// ends on it. The reliefs inside the hole leave room beside whatever bends from its edge: a hem
 /// there, or a flange on the tongue's tip, builds where it fits in the hole and is refused where it
-/// runs past. With no relief width in the rule there is no such room: a tongue as wide as the hole
-/// has no bend relief, and a hem lies along the hole's sides. A tongue on a step 20 wide in the
+/// runs past. With no relief width in the rule there is no such room: a hem lies along the hole's
+/// sides, and a flange as wide as the hole still may not end on its far edge. A tongue on a step 20 wide in the
 /// hole's edge, its reliefs inside the step, takes a hem or a flange of its own alike.
 #[test]
 fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
@@ -3913,8 +3931,9 @@ fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
     base(&mut s, 200.0, 100.0);
     rectangle_tool(&mut s, "Cut", hole[0], hole[1]);
     run(&mut s, "solid.extrude", json!({"sketch": "Cut", "through_all": true, "direction": "symmetric", "operation": "cut"}));
-    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90}));
-    assert!(error.contains("a flange on a hole's edge has no bend relief"), "{error}");
+    // Its flat ends at 24 + height + π: on the far edge (y 90) at 66 − π.
+    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 66.0 - PI, "angle": 90}));
+    assert!(error.contains("a flange on a hole's edge ends on the hole's edge when laid flat"), "{error}");
     let error = refused(&mut s, "sheet.hem", json!({"edges": [[100, 30, 2]], "length": 10, "gap": 1}));
     assert!(error.contains("a hem on a hole's edge lies along the hole's sides when laid flat"), "{error}");
     // A narrow tongue: the hole's bottom edge steps down 2 over its middle 20 (y 28).
@@ -3951,6 +3970,37 @@ fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
             assert!(error.contains(&format!("a hem on a hole's edge runs {:.3} mm past the hole's edge", 28.0 + 1.5 * PI + 67.5 - 90.0)), "{error}");
         }
     }
+}
+
+/// With no relief width in the rule, a flange on a hole's edge (40 x 60) takes the edge's whole
+/// width and the blank is cut with no width along its sides. T 2, R 1, K 0.5: the bend starts 3
+/// outside the hole (y 27), takes π/2 · (1 + 1) = π of the flat, and the leg is 20 − 3 = 17, so
+/// each cut runs 17 + π and the two lie 40 apart. The flat is the plate 200 x 100 less the hole
+/// 40 x 60, less the 40 x 3 under the bend, plus the tongue 40 x (17 + π): 18160 + 40π, and the
+/// folded body is that by 2 (at K 0.5 the bend keeps its volume).
+#[test]
+fn a_flange_as_wide_as_its_hole_is_cut_free_along_its_sides() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "relief_width": "0 mm", "active": true}),
+    );
+    plate_with_a_cut(&mut s, [[80.0, 30.0], [120.0, 90.0]]);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90}));
+    assert!(one_valid_shell(&s), "{:?}", s.model.results);
+    let area = 18_160.0 + 40.0 * PI;
+    assert!((volume(&mut s) - 2.0 * area).abs() < 1e-6);
+    let f = flat(&mut s);
+    assert!((flat_area(&f) - area).abs() < 1e-6, "{f}");
+    let slits: Vec<[[f64; 2]; 2]> = serde_json::from_value(f["slits"].clone()).unwrap();
+    assert_eq!(slits.len(), 2, "{f}");
+    for [a, b] in &slits {
+        assert!(((a[0] - b[0]).det_hypot(a[1] - b[1]) - (17.0 + PI)).abs() < 1e-6, "{f}");
+    }
+    let middle = |[a, b]: [[f64; 2]; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+    let (m, n) = (middle(slits[0]), middle(slits[1]));
+    assert!(((m[0] - n[0]).det_hypot(m[1] - n[1]) - 40.0).abs() < 1e-6, "{f}");
 }
 
 /// Tongues on a hole's opposite edges (40 x 60) are laid out in it together: 20 high each they fit;
