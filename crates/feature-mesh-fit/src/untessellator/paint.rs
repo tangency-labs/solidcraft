@@ -658,6 +658,9 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     // a group on a surface of no plausible size (a torus of a thousand on a small hole) takes a plausible type
     let (mut out_groups, mut supergroups) = (out_groups, supergroups);
     super::refine::plausible_types(mesh, &mut out_groups);
+    // two rows of vertices round one axis lie on a sphere too: a band whose facets cut across that sphere is the
+    // cylinder or cone they lie along
+    super::refine::ruled_bands(mesh, &mut out_groups);
     // a shaft and the first row of the round at its end are on one torus too, though not on the round's: the rows of
     // the groups beside it tell
     let before = (out_groups.clone(), supergroups.clone(), owner.clone());
@@ -667,7 +670,7 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     }
     let finished = |mut groups: Vec<Group>, supergroups: Vec<SuperGroup>, mut owner: Vec<i64>| {
         // the arc through the three circles of two bands holds their vertices as the two cones do: unevenly turning
-        // bands are the cones
+        // bands are the cones, and a torus that may as well be two is marked for the conversion to say so
         super::refine::part_uneven_bands(mesh, &mut groups, &mut owner);
         let unpainted = owner.iter().filter(|o| **o < 0).count();
         Painted { groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups, without_rounds_beside: None }

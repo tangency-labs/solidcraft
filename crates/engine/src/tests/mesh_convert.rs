@@ -2245,6 +2245,89 @@ fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// Two frusta on one axis as a closed mesh of 36 sides: radius 7 at z = 0, 8.5 at z = 2 and 10 at z = 10.
+fn two_cones() -> Session {
+    let (n, rings) = (36u32, [(0.0, 7.0), (2.0, 8.5), (10.0, 10.0)]);
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, 0.0, 0.0, 0.0, 10.0]);
+    let (bottom, top) = (3 * n, 3 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 2 * n + i, 2 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "two-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    Session::new(doc)
+}
+
+/// The exact volume of [`two_cones`]: each frustum is `π h (R² + R r + r²) / 3`.
+fn two_cones_volume() -> f64 {
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    frustum(2.0, 7.0, 8.5) + frustum(8.0, 8.5, 10.0)
+}
+
+/// #35873: the vertices of each band lie on a sphere as well as on its cone, and Reconstruct took
+/// both bands as spheres, a solid that failed the check.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_stacked_frusta_as_cones() {
+    let mut s = two_cones();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&2), 4), "{faces:?}");
+    }
+    let got = volume(&mut s);
+    assert!((got - two_cones_volume()).abs() < 0.05, "{got} against {}", two_cones_volume());
+}
+
+/// `mesh-convert-two-cones-0.63.0.sc`, saved by SolidCraft 0.63.0, holds the same mesh converted
+/// with Reconstruct: its two bands are spheres, which bulge to 2817.75 mm³. Opened, it is shown
+/// as saved, and the rebuild says it came out differently (the exchange family's pending result
+/// version, `exchange-reconstruct-ruled-bands.txt`).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_cones_saved_as_spheres_by_0_63_0_are_rebuilt_as_cones() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mesh-convert-two-cones-0.63.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = 2_817.746_754;
+    let got = volume(&mut opened);
+    assert!((got - saved).abs() < 1e-3, "shown as 0.63.0 saved it: {got}");
+    let said = opened.settle_recheck(true);
+    let line = said.iter().find(|line| line.starts_with("ab came out differently")).unwrap_or_else(|| panic!("{said:?}"));
+    if line.contains("Undo shows the rebuilt one") {
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    let got = volume(&mut opened);
+    assert!((got - two_cones_volume()).abs() < 0.05, "rebuilt: {got} against {}", two_cones_volume());
+}
+
 /// #38379: three cones on one axis, meshed 72 round, came back with the upper two bands as one torus through their
 /// three circles, 4360.04 mm³ and no warning.
 ///
@@ -2602,4 +2685,89 @@ fn reconstruct_reads_a_shaft_and_the_round_at_its_end_as_two_faces() {
     both.extend([(0.0, 20.0), (10.0, 20.0)]);
     both.extend(rows(2).map(|(up, r)| (10.0 + up, r)));
     assert_shaft_with_rounds(&both, 2, shaft + 2.0 * round);
+}
+
+/// Two stacks of three cones whose lower two bands lie on one torus through their three circles as exactly as on
+/// their cones. Read as that torus, they came out at 2461.92 and 3697.72 mm³ with nothing said; main refused both.
+/// The first is meshed 72 round and its bands turn nearly alike on the torus, the second only 12 round.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 461.64, 673.88, and 1354.82, together 2490.34 mm³, and 939.73, 612.86,
+/// and 2104.36, together 3656.95 mm³. The mesh's corners are on the cones exactly, so the cones through them are
+/// those cones to rounding. The tolerance of 0.05 mm would allow far more, 0.05 mm over the bands' 800 mm² or so, but
+/// 0.05 mm³ is still far under the 28 and 41 mm³ the torus is off.
+///
+/// The third, two cones and a cylinder, had its lowest band alone read as the sphere through its two circles: 12
+/// round, the middles of the band's sides are 0.297 mm from the cone and 0.463 from the sphere. It came out at
+/// 1461.67 mm³. Its frustums are 835.90, 531.49, and 47.23, together 1414.62 mm³. That band fits a ball's zone as
+/// well, so the conversion says so.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
+    let stacks: [(u32, [(f64, f64); 4], f64, usize); 3] = [
+        (72, [(0.0, 4.192), (6.3562, 5.399), (11.726, 7.1988), (18.8552, 8.3424)], 2_490.342, 3),
+        (12, [(0.0, 8.8231), (3.5838, 9.4453), (5.9055, 8.8848), (12.2072, 11.6722)], 3_656.951, 3),
+        (12, [(0.0, 9.3788), (3.528, 7.9709), (10.0565, 1.5), (16.738, 1.5)], 1_414.62, 2),
+    ];
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    for (n, rings, stated, cones) in stacks {
+        let exact: f64 = rings.windows(2).map(|w| frustum(w[1].0 - w[0].0, w[0].1, w[1].1)).sum();
+        assert!((exact - stated).abs() < 0.001, "{exact}");
+        for upside_down in [false, true] {
+            let height = |z: f64| if upside_down { rings[3].0 - z } else { z };
+            let mut positions = Vec::new();
+            for (z, r) in rings {
+                for i in 0..n {
+                    let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+                    positions.extend([r * cos, r * sin, height(z)]);
+                }
+            }
+            positions.extend([0.0, 0.0, height(rings[0].0), 0.0, 0.0, height(rings[3].0)]);
+            let (bottom, top) = (4 * n, 4 * n + 1);
+            let mut triangles = Vec::new();
+            for i in 0..n {
+                let k = (i + 1) % n;
+                for band in [0, n, 2 * n] {
+                    let (a, b) = (band, band + n);
+                    triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+                }
+                triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+            }
+            if upside_down {
+                // mirrored, each facet faces in until two of its corners change places
+                for facet in triangles.as_chunks_mut::<3>().0 {
+                    facet.swap(1, 2);
+                }
+            }
+            let mesh = MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            };
+            let mut doc = Document::default();
+            doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+            let mut s = Session::new(doc);
+            run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+            assert_no_errors(&s);
+            {
+                let state = s.model.state();
+                let solid = &state.body("Mesh").unwrap().body;
+                assert!(!solid.is_mesh());
+                assert!(solid.validity().is_empty());
+                let measurement = solidcraft_kernel::measure(solid).unwrap();
+                let faces = &measurement.merged.face_types;
+                let found = (faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>());
+                assert_eq!(found, (Some(&2), Some(&cones), 5), "{n} round, upside down {upside_down}: {faces:?}");
+            }
+            let got = volume(&mut s);
+            assert!((got - exact).abs() < 0.05, "{n} round, upside down {upside_down}: {got} against {exact}");
+            // where the bands were first read as the torus that holds their corners too, the conversion says so; where
+            // they were read as cones from the start, it has nothing to say
+            let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+            assert!(notes.iter().all(|note| note.contains("in 1 place(s) could also be one round face")), "{notes:?}");
+            assert!(cones == 3 || !notes.is_empty(), "{n} round, upside down {upside_down}: nothing said");
+        }
+    }
 }
