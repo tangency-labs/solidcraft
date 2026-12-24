@@ -544,13 +544,14 @@ impl<'a> TangentTracer<'a> {
     /// [`SolidError::Unported`] from the evaluations.
     pub(crate) fn branches_meet(&self, k: &Kernel, x: &[f64; 4]) -> Result<bool> {
         if self.meets(k, x)? == Some(false) {
-            return Ok(false);
+            return Ok(!k.contact_readings().passes_beside(true));
         }
         let [u1, v1, u2, v2] = *x;
         let (Some(e1), Some(e2)) = (self.eval(k, 0, u1, v1)?, self.eval(k, 1, u2, v2)?) else {
             return Ok(true);
         };
-        Ok(!branches_pass_beside(&[e1, e2], self.tol, &self.starts))
+        let beside = branches_pass_beside(&[e1, e2], self.tol, &self.starts);
+        Ok(!k.contact_readings().passes_beside(beside))
     }
 
     /// `Clamp`: both parameter pairs clamped to their domains.

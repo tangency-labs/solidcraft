@@ -2215,7 +2215,7 @@ impl<'s> SurfaceIntersector<'s> {
                     .crossing_near(k, curve.evaluate_point(k, drop.parameter)?)?
                     .is_some_and(|there| there.dot(crossing) > 0.0)
             {
-                return Ok(true);
+                return Ok(k.contact_readings().passes_beside(true));
             }
         }
         Ok(false)

@@ -274,15 +274,59 @@ const HELD_WITHOUT: f64 = 1000.0;
 /// other. A piece of a side that dips through a face and then runs flush with it can be taken for
 /// flush all along: the answer lost the dip, and was a valid body. Such an answer does not stand, and
 /// the one made without the crossings is refused too where it is wrong there.
+///
+/// Where the curves of two surfaces were found to pass a place on either side where the surfaces
+/// only come near each other ([`ContactReadings::passed_beside`], tangency-labs/solidcraft#38848)
+/// and no answer stands, all of that is done once more with such places read as touches, as they
+/// were before. That answer is returned where it stands, the first otherwise.
 pub fn settling_contacts_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
-    let crossings = AddedCrossings::default();
-    let (first, stood) = settled(&crossings, &mut attempt, &stands);
-    if !crossings.any() {
+    let beside = Cell::new(false);
+    let (first, stood) = settled_held(
+        || {
+            let answer = attempt();
+            if CONTACTS.with(|c| c.borrow().passed_beside()) {
+                beside.set(true);
+            }
+            answer
+        },
+        &stands,
+        &refuted,
+    );
+    if !beside.get() || stood.unwrap_or_else(|| stands(&first)) {
         return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let (touching, stood) = settled_held(
+        || {
+            let readings = CONTACTS.with(|c| c.borrow().touching_misses());
+            reading_contacts(readings, &mut attempt)
+        },
+        &stands,
+        &refuted,
+    );
+    if stood.unwrap_or_else(|| stands(&touching)) {
+        return touching;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// [`settling_contacts_held`] with near misses read one way: the answer, and whether it stands
+/// where that is known.
+fn settled_held<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+    refuted: &impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> (T, Option<bool>) {
+    let crossings = AddedCrossings::default();
+    let (first, stood) = settled(&crossings, &mut attempt, stands);
+    if !crossings.any() {
+        return (first, stood);
     }
     let dips = crossings.dips();
     let deeper = |than: f64| -> Vec<[f64; 3]> {
@@ -290,12 +334,15 @@ pub fn settling_contacts_held<T>(
         dips.iter().filter(deep).map(|d| d.at).collect()
     };
     if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
-        return first;
+        return (first, Some(true));
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
-    let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
-    refuted(&without, &deeper(HELD_WITHOUT)).unwrap_or(without)
+    let (without, stood) = settled(&AddedCrossings::left_out(), &mut attempt, stands);
+    match refuted(&without, &deeper(HELD_WITHOUT)) {
+        Some(refusal) => (refusal, None),
+        None => (without, stood),
+    }
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the

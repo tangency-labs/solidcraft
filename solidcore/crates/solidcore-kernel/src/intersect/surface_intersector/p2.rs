@@ -838,9 +838,10 @@ impl SurfaceIntersector<'_> {
                     point.point_type = IntersectionPointType::Unknown;
                     self.compute_point_values(k, uvs_found, point, None, None)?;
                     // Not upstream (#38848): not one two curves pass on either side
-                    if self.boundary_starts.as_ref().is_some_and(|starts| {
+                    let beside = self.boundary_starts.as_ref().is_some_and(|starts| {
                         curves_pass_beside(point, self.this_approx_tol_3d, starts)
-                    }) {
+                    });
+                    if k.contact_readings().passes_beside(beside) {
                         *point = traced;
                     } else {
                         parallel = true;

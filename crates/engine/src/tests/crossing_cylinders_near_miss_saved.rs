@@ -28,3 +28,33 @@ fn a_cylinder_that_lost_an_end_to_a_cut_a_hair_past_its_wall_saved_by_0_69_0_get
     assert!((rebuilt - 7300.389295).abs() < 1e-3, "both ends: {rebuilt}");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
+
+/// #38848: a thinner cylinder whose bore ends 6.9e-8 mm inside the other's wall, so that a film that
+/// thin is left. The two walls come near each other there without meeting, and with their two
+/// curves kept apart the cut was refused, though every version before had built it: it is made again
+/// with the place read as a touch.
+///
+/// By hand: at a height `y` square to both axes each cylinder is a strip, the strips share a
+/// rectangle, and the rectangles add up to 613.325521657 of the first cylinder's 4273.410326768 mm3.
+#[test]
+fn a_bore_that_leaves_a_film_of_7e_8_mm_is_still_cut() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, -8.786640593548242], "axis": [0, 0, 1], "radius": 8.79804, "height": 17.573281187096484,
+               "operation": "new_body", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-18.142106354380687, 5.007650516545983, -1.1108836238341582e-15], "axis": [1.0, 0, 6.123233995736766e-17],
+               "radius": 3.790389414006246, "height": 36.28421270876137, "operation": "new_body", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "subtract"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{m}");
+    let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 3660.084805).abs() < 1e-4, "{volume}");
+}

@@ -179,6 +179,9 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Whether two surfaces that only come near each other are read as touching there
+    /// ([`Self::touching_misses`]).
+    misses_touch: bool,
     crossings: AddedCrossings,
 }
 
@@ -397,6 +400,42 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+    }
+}
+
+/// How a place is read where two surfaces come near each other without meeting, the curves they
+/// meet in passing it on either side (not upstream, tangency-labs/solidcraft#38848), and whether
+/// one was found.
+impl ContactReadings {
+    const PASSED_BESIDE: u8 = 1 << 6;
+
+    /// These readings with such a place read as one where the surfaces touch and their curves
+    /// meet. A film far thinner than the tolerance is left where the one just stays inside the
+    /// other: with its two curves apart a boolean may not tell its sides apart, and builds with
+    /// them as one point. They note into the same record.
+    #[must_use]
+    pub fn touching_misses(&self) -> Self {
+        Self {
+            misses_touch: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the curves pass such a place on either side, where that was `found`: not where
+    /// it is read as a touch ([`Self::touching_misses`]). Notes it otherwise.
+    pub(crate) fn passes_beside(&self, found: bool) -> bool {
+        let beside = found && !self.misses_touch;
+        if beside {
+            self.given.fetch_or(Self::PASSED_BESIDE, Ordering::Relaxed);
+        }
+        beside
+    }
+
+    /// Whether curves were found to pass such a place, so an operation that failed may succeed
+    /// with [`Self::touching_misses`].
+    #[must_use]
+    pub fn passed_beside(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::PASSED_BESIDE != 0
     }
 }
 
