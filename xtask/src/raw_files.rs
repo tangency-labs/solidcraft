@@ -25,10 +25,13 @@ const TYPES: [&str; 3] = ["File", "OpenOptions", "DirBuilder"];
 const METHODS: [&str; 4] = ["canonicalize", "read_dir", "read_link", "symlink_metadata"];
 
 /// Whether `path` calls the disk: a function of an `fs` module (`std::fs::read`,
-/// `std::os::unix::fs::symlink`) or of one of [`TYPES`] (`File::open`). A type alone
-/// (`std::fs::Metadata`) does not.
+/// `std::os::unix::fs::symlink`) or of one of [`TYPES`] (`File::open`), or one of [`METHODS`]
+/// named by its type (`Path::canonicalize`). A type alone (`std::fs::Metadata`) does not.
 fn is_raw(path: &[String]) -> bool {
-    path.windows(2).any(|w| (w[0] == "fs" || TYPES.contains(&w[0].as_str())) && w[1] != "self" && w[1].starts_with(|c: char| c.is_lowercase()))
+    path.windows(2).any(|w| match w[0].as_str() {
+        "Path" | "PathBuf" => METHODS.contains(&w[1].as_str()),
+        from => (from == "fs" || TYPES.contains(&from)) && w[1] != "self" && w[1].starts_with(|c: char| c.is_lowercase()),
+    })
 }
 
 #[derive(Default)]
@@ -255,6 +258,8 @@ mod tests {
             ("fn f() { matches!(std::fs::metadata(p), Err(_)); }", "std::fs::metadata"),
             ("fn f() { assert!(ok && { p.read_link().is_ok() }); }", ".read_link()"),
             ("fn f(dir: &Path) { dir.read_dir(); }", ".read_dir()"),
+            ("fn f() { p.map(Path::canonicalize); }", "Path::canonicalize"),
+            ("fn f() { std::path::PathBuf::read_link(&p); }", "std::path::PathBuf::read_link"),
         ] {
             assert_eq!(calls(source), [call], "{source}");
         }
@@ -266,6 +271,7 @@ mod tests {
             "use std::fs::{self, File, Metadata}; fn f(m: &fs::Metadata, f: File) {}",
             "use std::os::unix::fs::PermissionsExt;",
             "use solidcraft_io::vfs; fn f() { vfs::read(p, 9); vfs::canonicalize(p); }",
+            "fn f() { Path::new(p); PathBuf::from(p); p.map(Path::to_path_buf); }",
             "fn f() { println!(\"std::fs::read\"); } // std::fs::read(p)",
             "#[cfg(test)] mod tests { fn f() { std::fs::read(p); } }",
             "#[test] fn f() { std::fs::read(p); }",
