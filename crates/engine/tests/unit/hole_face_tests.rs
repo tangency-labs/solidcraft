@@ -3773,9 +3773,15 @@ fn a_hole_picked_on_a_concave_bore_facet_snaps_onto_the_face_and_drills() {
     assert!(out.contains("is not on a face of a body"), "{out}");
 }
 
+/// What a Hole says in the Hole window and in its command's reply when it goes right through.
+fn remarked(s: &Session, feature: &str) -> String {
+    let id = s.doc.find_feature(feature).unwrap().id;
+    s.model.result(id).unwrap().hole_past_body_note().unwrap_or_default().to_string()
+}
+
 /// A blind hole whose depth runs past the far side of the part is a through hole, and builds as one
-/// with the volume of one. It still says so, with the depth and the thickness, as a Deboss that
-/// cuts through does. A depth short of the thickness, one equal to it, a hole with no depth (through
+/// with the volume of one. Its command's reply says so, with the depth and the thickness; the
+/// finished hole carries no warning. A depth short of the thickness, one equal to it, a hole with no depth (through
 /// all), and a tapped hole or a counterbore that stops inside the part say nothing.
 #[test]
 fn a_blind_hole_deeper_than_the_part_says_it_goes_through() {
@@ -3793,12 +3799,15 @@ fn a_blind_hole_deeper_than_the_part_says_it_goes_through() {
             params["position"] = json!([10, 15, 10]);
             params["depth"] = json!(depth);
             params["name"] = json!("H");
-            run(&mut s, "solid.hole", params);
-            let what = format!("{kind} depth={depth}: {}", said(&s, "H"));
+            let reply = run(&mut s, "solid.hole", params);
+            let what = format!("{kind} depth={depth}: {}", remarked(&s, "H"));
+            // Nothing is wrong with the finished hole, and the reply says what the result keeps.
+            assert_eq!(said(&s, "H"), "", "{what}");
+            assert_eq!(reply["warning"].as_str().unwrap_or_default(), remarked(&s, "H"), "{what}");
             if through {
-                assert!(said(&s, "H").contains(&format!("the hole is {depth} mm deep but `Plate` ends 10 mm from where it starts")), "{what}");
+                assert!(remarked(&s, "H").contains(&format!("the hole is {depth} mm deep but `Plate` ends 10 mm from where it starts")), "{what}");
             } else {
-                assert_eq!(said(&s, "H"), "", "{what}");
+                assert_eq!(remarked(&s, "H"), "", "{what}");
             }
             if kind == "simple" {
                 // The cut is the one it always was: a 6 mm bore as far as the plate goes.
@@ -3813,22 +3822,22 @@ fn a_blind_hole_deeper_than_the_part_says_it_goes_through() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "diameter": 6, "name": "H"}));
-    assert_eq!(said(&s, "H"), "");
+    assert_eq!(remarked(&s, "H"), "");
     // Two spots past the part: one note counts them.
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "HP"}));
     run(&mut s, "sketch.point", json!({"point": [20, 8], "id": "a"}));
     run(&mut s, "sketch.point", json!({"point": [30, 22], "id": "b"}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.hole", json!({"sketch": "HP", "points": ["a", "b"], "diameter": 3, "depth": 20, "name": "H2"}));
-    assert!(said(&s, "H2").contains("2 of 2 holes are 20 mm deep but `Plate` ends 10 mm from where the first starts"), "{}", said(&s, "H2"));
+    assert!(remarked(&s, "H2").contains("2 of 2 holes are 20 mm deep but `Plate` ends 10 mm from where the first starts"), "{}", remarked(&s, "H2"));
     // An inch design: the depth and the thickness are read in its unit and told in millimetres.
     let mut inch = crate::session();
     run(&mut inch, "document.units", json!({"units": "in"}));
     run(&mut inch, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0], "body_name": "Block"}));
     run(&mut inch, "solid.hole", json!({"position": [50, 50, 25.4], "diameter": 0.25, "depth": 0.5, "name": "Short"}));
-    assert_eq!(said(&inch, "Short"), "");
+    assert_eq!(remarked(&inch, "Short"), "");
     run(&mut inch, "solid.hole", json!({"position": [80, 80, 25.4], "diameter": 0.25, "depth": 2, "name": "Long"}));
-    assert!(said(&inch, "Long").contains("ends 25.4 mm from where it starts"), "{}", said(&inch, "Long"));
+    assert!(remarked(&inch, "Long").contains("ends 25.4 mm from where it starts"), "{}", remarked(&inch, "Long"));
 }
 
 /// The note about a blind hole that goes right through names the body the cut takes material from:
@@ -3846,9 +3855,17 @@ fn the_through_note_of_a_blind_hole_names_the_body_a_joined_target_is_part_of() 
     run(&mut s, "sketch.point", json!({"point": [15, 5], "id": "p"}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.hole", json!({"sketch": "Spot", "points": ["p"], "diameter": 4, "depth": 30, "targets": ["Boss"], "name": "Joined hole"}));
-    assert!(said(&s, "Joined hole").contains("the hole is 30 mm deep but `Boss` ends 10 mm from where it starts"), "{}", said(&s, "Joined hole"));
+    assert!(
+        remarked(&s, "Joined hole").contains("the hole is 30 mm deep but `Boss` ends 10 mm from where it starts"),
+        "{}",
+        remarked(&s, "Joined hole")
+    );
     run(&mut s, "timeline.edit", json!({"feature": "Joined", "set": {"tools": ["Extra", "Boss"]}}));
-    assert!(said(&s, "Joined hole").contains("the hole is 30 mm deep but `Base` ends 10 mm from where it starts"), "{}", said(&s, "Joined hole"));
+    assert!(
+        remarked(&s, "Joined hole").contains("the hole is 30 mm deep but `Base` ends 10 mm from where it starts"),
+        "{}",
+        remarked(&s, "Joined hole")
+    );
 }
 
 /// A depth counted from the hole's position is counted from the face the hole enters, as the cut
@@ -3860,7 +3877,7 @@ fn the_through_note_of_a_blind_hole_measured_from_its_position_counts_from_the_e
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
         let hole = json!({"position": [10, 15, 15], "direction": [0, 0, -1], "diameter": 6, "depth": depth, "measure_from": "position", "name": "H"});
         run(&mut s, "solid.hole", hole);
-        let note = said(&s, "H");
+        let note = remarked(&s, "H");
         if through {
             assert!(note.contains("the hole is 11 mm deep but `Plate` ends 10 mm from where it starts"), "{depth}: {note}");
         } else {
@@ -3883,9 +3900,9 @@ fn the_through_note_of_a_feature_with_many_spots_is_a_lower_bound() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.hole", json!({"sketch": "Grid", "points": ids, "diameter": 2, "depth": 20, "name": "Many"}));
     assert!(
-        said(&s, "Many").contains("at least 200 of 201 holes are 20 mm deep but `Plate` ends 10 mm from where the first starts"),
+        remarked(&s, "Many").contains("at least 200 of 201 holes are 20 mm deep but `Plate` ends 10 mm from where the first starts"),
         "{}",
-        said(&s, "Many")
+        remarked(&s, "Many")
     );
 }
 
@@ -3901,7 +3918,7 @@ fn the_through_note_of_a_blind_hole_in_a_thin_body_ignores_a_huge_body_on_its_ax
         json!({"length": 2e6, "width": 2e6, "height": 1e6, "corner": [-1e6, -1e6, -3e6], "operation": "new", "body_name": "Big"}),
     );
     run(&mut s, "solid.hole", json!({"position": [10, 10, 0.5], "diameter": 4, "depth": 5, "targets": ["Foil"], "name": "Foil hole"}));
-    assert!(said(&s, "Foil hole").contains("the hole is 5 mm deep but `Foil` ends 0.5 mm from where it starts"), "{}", said(&s, "Foil hole"));
+    assert!(remarked(&s, "Foil hole").contains("the hole is 5 mm deep but `Foil` ends 0.5 mm from where it starts"), "{}", remarked(&s, "Foil hole"));
 }
 
 /// A hole typed onto a partial revolve's round wall drills along the wall's normal, also where the

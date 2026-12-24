@@ -16263,6 +16263,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         kept_separate: None,
         split_off: None,
         slow_cut: None,
+        past_hole: None,
         grown: None,
         tab_slot: None,
         living_hinge: None,

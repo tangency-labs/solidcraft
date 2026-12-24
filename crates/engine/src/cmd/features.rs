@@ -1868,8 +1868,9 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // A warning (a reference found again elsewhere, a reduced radius) is part of
     // the reply: a script or an agent sees it without asking the timeline (#616).
     // A large Cell Grid says here, once, that it takes a while to cut: not on its timeline row
-    // (#32143).
-    let warning = [r.as_ref().and_then(|r| r.warning.clone()), r.as_ref().and_then(solidcraft_doc::FeatureResult::slow_cut_note)]
+    // (#32143). A blind hole deeper than its body says here that it goes right through, likewise.
+    let past_body = r.as_ref().and_then(|r| r.hole_past_body_note()).map(str::to_string);
+    let warning = [r.as_ref().and_then(|r| r.warning.clone()), r.as_ref().and_then(solidcraft_doc::FeatureResult::slow_cut_note), past_body]
         .into_iter()
         .flatten()
         .reduce(|a, b| format!("{a}; {b}"));

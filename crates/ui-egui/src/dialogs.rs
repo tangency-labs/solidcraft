@@ -17928,6 +17928,43 @@ mod refused_ok_tests {
         steps(h, &[json!({"click": {"handle": "dialog:Depth"}}), json!({"key": "A", "cmd": true}), json!({"text": depth})]);
     }
 
+    /// Whether one more frame paints a text holding `part`.
+    fn paints(h: &mut Harness, part: &str) -> bool {
+        let input = egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() };
+        let output = h.ctx.run_ui(input, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text().contains(part))
+    }
+
+    /// A blind hole deeper than its part says so in the Hole window while the depth is set, for a new hole and
+    /// one opened for editing; the finished hole carries no warning.
+    #[test]
+    fn a_depth_past_the_part_is_said_in_the_hole_window_not_on_the_hole() {
+        let note = "goes right through";
+        let mut h = hole_dialog();
+        set_depth(&mut h, "50");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        assert!(paints(&mut h, note));
+        set_depth(&mut h, "5");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        assert!(!paints(&mut h, note));
+        set_depth(&mut h, "50");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        steps(&mut h, &[json!({"key": "Enter"})]);
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let id = h.app.session.doc.features.last().unwrap().id;
+        assert_eq!(h.app.session.model.result(id).and_then(|r| r.warning.clone()), None);
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        assert!(paints(&mut h, note));
+    }
+
     #[test]
     fn recessed_drill_point_controls_and_payload_follow_the_bottom_choice() {
         for recessed in [1, 2] {
