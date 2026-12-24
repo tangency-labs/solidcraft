@@ -11519,33 +11519,35 @@ fn plane_touching_a_cone_rim_keeps_its_exact_hyperbola() {
     );
 }
 
-/// A prism of height 3.039 on z = 0 over the triangle of the flats at the distances
+/// A prism on z = 0 of the height `height` over the polygon of the flats at the distances
 /// `flats[i].1` from the axis, facing the directions `flats[i].0` (radians, anticlockwise).
 #[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
-fn triangle_prism(flats: [(f64, f64); 3]) -> Body {
+fn prism_of_flats(flats: &[(f64, f64)], height: f64) -> Body {
+    let n = flats.len();
     let corner = |i: usize| {
-        let ((a, da), (b, db)) = (flats[i % 3], flats[(i + 1) % 3]);
+        let ((a, da), (b, db)) = (flats[i % n], flats[(i + 1) % n]);
         let ((sa, ca), (sb, cb)) = (det::sin_cos(a), det::sin_cos(b));
         let sine = ca * sb - sa * cb;
         [(da * sb - db * sa) / sine, (ca * db - cb * da) / sine, 0.0]
     };
-    let profile = [0, 1, 2].map(|i| Curve::Line {
+    let side = |i: usize| Curve::Line {
         start: corner(i),
         end: corner(i + 1),
-    });
+    };
+    let profile: Vec<Curve> = (0..n).map(side).collect();
     let up = [0.0, 0.0, 1.0];
-    extrude(&profile, up, 3.039, 0.0, DraftCorner::default(), true).unwrap()
+    extrude(&profile, up, height, 0.0, DraftCorner::default(), true).unwrap()
 }
 
-/// A round blank of radius 6.825 on z = 0 whose foot is turned down to a cone: radius 3.25 at
-/// the bottom, widening by `slope` per unit of height.
-fn blank_with_a_cone_foot(slope: f64) -> Body {
+/// A round blank on z = 0 of the radius 2.1 r and the height 2.2 r whose foot is turned down to
+/// a cone: radius r at the bottom, widening by `slope` (at least 1) per unit of height.
+fn blank_with_a_cone_foot(r: f64, slope: f64) -> Body {
     let points = [
         [0.0, 0.0, 0.0],
-        [3.25, 0.0, 0.0],
-        [6.825, 0.0, 3.575 / slope],
-        [6.825, 0.0, 7.0],
-        [0.0, 0.0, 7.0],
+        [r, 0.0, 0.0],
+        [2.1 * r, 0.0, 1.1 * r / slope],
+        [2.1 * r, 0.0, 2.2 * r],
+        [0.0, 0.0, 2.2 * r],
     ];
     let profile = [0, 1, 2, 3, 4].map(|i| Curve::Line {
         start: points[i],
@@ -11554,30 +11556,36 @@ fn blank_with_a_cone_foot(slope: f64) -> Body {
     revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
 }
 
-/// The volume of [`triangle_prism`] outside [`blank_with_a_cone_foot`], and inside it, by hand.
+/// The volume of [`prism_of_flats`] outside [`blank_with_a_cone_foot`], and inside it, by hand
+/// (a prism no wider than the blank and no higher).
 ///
 /// In the direction t the prism reaches out to R = d / cos(t - a), a and d the angle and the
-/// distance of the flat there; the cone's radius at height z is 3.25 + slope z, so at t the
+/// distance of the flat there; the cone's radius at height z is r + slope z, so at t the
 /// prism is outside it up to Z, where that reaches R, or the prism's top. Over the height the
-/// sector's area outside, (R^2 - (3.25 + slope z)^2) / 2, sums to
-/// (R^2 Z - ((3.25 + slope Z)^3 - 3.25^3) / (3 slope)) / 2, and over t, flat by flat, by
+/// sector's area outside, (R^2 - (r + slope z)^2) / 2, sums to
+/// (R^2 Z - ((r + slope Z)^3 - r^3) / (3 slope)) / 2, and over t, flat by flat, by
 /// Simpson's rule (400 steps and 2000 give the same to 1e-5 mm^3 and better). The whole prism
-/// is its triangle, the sum of d^2 (tan - tan) / 2 between each flat's corners, times its height.
+/// is its polygon, the sum of d^2 (tan - tan) / 2 between each flat's corners, times its height.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn outside_and_inside_the_cone(flats: [(f64, f64); 3], slope: f64) -> (f64, f64) {
+fn outside_and_inside_the_cone(
+    flats: &[(f64, f64)],
+    height: f64,
+    r: f64,
+    slope: f64,
+) -> (f64, f64) {
     const STEPS: u32 = 2000;
-    let (r, height) = (3.25, 3.039);
+    let n = flats.len();
     // where flat i ends and flat i + 1 starts, as an angle from flat i's direction
     let end = |i: usize| {
-        let ((a, da), (b, db)) = (flats[i % 3], flats[(i + 1) % 3]);
+        let ((a, da), (b, db)) = (flats[i % n], flats[(i + 1) % n]);
         let (s, c) = det::sin_cos(b - a);
         det::atan2(db - da * c, da * s)
     };
-    let (mut outside, mut triangle) = (0.0, 0.0);
-    for i in 0..3 {
-        let ((a, d), (before, _)) = (flats[i], flats[(i + 2) % 3]);
+    let (mut outside, mut polygon) = (0.0, 0.0);
+    for i in 0..n {
+        let ((a, d), (before, _)) = (flats[i], flats[(i + n - 1) % n]);
         let turn = (a - before).rem_euclid(TAU);
-        let (from, to) = (end(i + 2) - turn, end(i));
+        let (from, to) = (end(i + n - 1) - turn, end(i));
         let sector = |t: f64| {
             let reach = d / det::cos(t);
             let z = ((reach - r) / slope).min(height);
@@ -11593,21 +11601,27 @@ fn outside_and_inside_the_cone(flats: [(f64, f64); 3], slope: f64) -> (f64, f64)
             };
             outside += weight * step / 3.0 * sector(from + f64::from(j) * step);
         }
-        triangle += 0.5 * d * d * (det::tan(to) - det::tan(from));
+        polygon += 0.5 * d * d * (det::tan(to) - det::tan(from));
     }
-    (outside, triangle * height - outside)
+    (outside, polygon * height - outside)
 }
 
-/// The prism cut by the blank and intersected with it: both valid and of the volumes by hand.
-/// Where the cone's rim meets the flats (within the tolerance, 1e-5) what the cut leaves is
-/// the three corners, each a solid; past it a strip joins them past the rim, one solid.
-fn check_prism_and_cone(flats: [(f64, f64); 3], slope: f64, touching: bool, label: &str) {
-    let (outside, inside) = outside_and_inside_the_cone(flats, slope);
-    let prism = triangle_prism(flats);
-    let blank = blank_with_a_cone_foot(slope);
+/// The prism of height `height` cut by the blank, intersected with it and joined to it: all
+/// valid and of the volumes by hand. The cone's rim has the radius `r`. Outside it the cut
+/// leaves a ring round the rim, thinned to nothing at each flat the rim meets (within the
+/// tolerance, 1e-5): as many solids as such flats, or one.
+fn check_prism_and_cone(flats: &[(f64, f64)], height: f64, r: f64, slope: f64, label: &str) {
+    let (outside, inside) = outside_and_inside_the_cone(flats, height, r, slope);
+    let met = flats.iter().filter(|(_, d)| d - r <= 1e-5).count();
+    let prism = prism_of_flats(flats, height);
+    let blank = blank_with_a_cone_foot(r, slope);
+    // the cone's foot, a frustum from r to 2.1 r, and the cylinder above it
+    let foot = 1.1 * r / slope;
+    let whole = PI * r * r * (foot * (1.0 + 2.1 + 4.41) / 3.0 + 4.41 * (2.2 * r - foot));
     for (op, want, solids) in [
         (BooleanOp::Intersect, inside, 1),
-        (BooleanOp::Subtract, outside, if touching { 3 } else { 1 }),
+        (BooleanOp::Subtract, outside, met.max(1)),
+        (BooleanOp::Union, whole + outside, 1),
     ] {
         let body = boolean(prism.copy().unwrap(), blank.copy().unwrap(), op)
             .unwrap_or_else(|e| panic!("{label} {op:?}: {e:?}"))
@@ -11636,7 +11650,7 @@ fn a_cone_just_touching_a_prisms_flats_cuts_every_corner() {
     let slope = det::tan(PI / 3.0);
     // by hand, at e = 0: 12.5279 outside the cone and 154.2657 inside it
     let exact = [0.5, 1.5, 2.5].map(|i| (i * third, 3.25));
-    let (outside, inside) = outside_and_inside_the_cone(exact, slope);
+    let (outside, inside) = outside_and_inside_the_cone(&exact, 3.039, 3.25, slope);
     assert!((outside - 12.5279).abs() < 1e-4 && (inside - 154.2657).abs() < 1e-4);
     for e in [0.0, 0.9e-5, 1.05e-5, 1.25e-5, 1.5e-5, 1.9e-5, 2.5e-5] {
         // one flat at the rim exactly, the two others the gap outside it
@@ -11645,7 +11659,8 @@ fn a_cone_just_touching_a_prisms_flats_cuts_every_corner() {
             (1.5 * third, 3.25),
             (2.5 * third, 3.25 + e),
         ];
-        check_prism_and_cone(flats, slope, e < 1e-5, &format!("60 degrees, e = {e:e}"));
+        let label = format!("60 degrees, e = {e:e}");
+        check_prism_and_cone(&flats, 3.039, 3.25, slope, &label);
     }
     // a cone of 45 degrees, where the hyperbola stands as far off the edge as the rim does
     for e in [0.8e-5, 1.05e-5] {
@@ -11654,7 +11669,8 @@ fn a_cone_just_touching_a_prisms_flats_cuts_every_corner() {
             (1.5 * third, 3.25),
             (2.5 * third, 3.25 + e),
         ];
-        check_prism_and_cone(flats, 1.0, e < 1e-5, &format!("45 degrees, e = {e:e}"));
+        let label = format!("45 degrees, e = {e:e}");
+        check_prism_and_cone(&flats, 3.039, 3.25, 1.0, &label);
     }
 }
 
@@ -11669,8 +11685,35 @@ fn a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
     let slope = det::tan(PI / 3.0);
     for e in [0.9e-5, 1.25e-5, 1.9e-5] {
         let flats = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + e));
-        check_prism_and_cone(flats, slope, e < 1e-5, &format!("seam, e = {e:e}"));
+        let label = format!("the rim's start, e = {e:e}");
+        check_prism_and_cone(&flats, 3.039, 3.25, slope, &label);
     }
+}
+
+/// #37653's hexagon: across corners 5 / cos 30 degrees = 5.7735, which rounded to four decimals
+/// (its half to 2.8868) puts four flats 1.99e-5 outside a rim of radius 5 and leaves two on it.
+/// By hand 666.945 is inside a cone of 75 degrees, whose hyperbolas stand 5.3e-6 above the
+/// edges; two of the six corners came off (667.281). At 60 degrees they stand 1.15e-5 above.
+#[test]
+#[allow(clippy::disallowed_methods)] // the angles' tangents, for the test's operands
+fn a_cone_just_touching_a_hexagons_flats_cuts_every_corner() {
+    all_fixes();
+    let sixth = PI / 3.0;
+    let (on, off) = (5.0, 5.0 + 1.99e-5);
+    let flats = [
+        (0.5 * sixth, off),
+        (1.5 * sixth, on),
+        (2.5 * sixth, off),
+        (3.5 * sixth, off),
+        (4.5 * sixth, on),
+        (5.5 * sixth, off),
+    ];
+    let steep = det::tan(1.25 * sixth);
+    let (_, inside) = outside_and_inside_the_cone(&flats, 7.707, 5.0, steep);
+    assert!((inside - 666.945).abs() < 1e-3, "{inside}");
+    check_prism_and_cone(&flats, 7.707, 5.0, steep, "a hexagon, 75 degrees");
+    let slope = det::tan(sixth);
+    check_prism_and_cone(&flats, 7.707, 5.0, slope, "a hexagon, 60 degrees");
 }
 
 /// #37653's prism with a cylinder in the cone's place, which came out right at every gap: what
@@ -11687,7 +11730,7 @@ fn a_cylinder_just_touching_a_prisms_flats_keeps_its_volume() {
             (2.5 * third, 3.25 + e),
         ];
         let rod = solidcore_ops::make_cylinder([0.0; 3], 3.25, 5.0).unwrap();
-        let body = boolean(triangle_prism(flats), rod, BooleanOp::Intersect)
+        let body = boolean(prism_of_flats(&flats, 3.039), rod, BooleanOp::Intersect)
             .unwrap()
             .unwrap();
         let report = body.check(CheckLevel::All).unwrap();
