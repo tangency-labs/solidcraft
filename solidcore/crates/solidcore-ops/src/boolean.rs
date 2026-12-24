@@ -759,6 +759,8 @@ struct WitnessCheck {
     points: Vec<([f64; 3], f64)>,
     /// How many faces, edges and vertices the operand has ([`counts`]).
     counts: [usize; 3],
+    /// How many shells it has.
+    shells: usize,
     against: Brep,
     material: bool,
 }
@@ -782,6 +784,7 @@ impl Witnesses {
             held.push(WitnessCheck {
                 points: held_points(k, from)?,
                 counts: counts(from),
+                shells: from.shells().ids().count(),
                 against: against.clone_for_trial_keeping_definitions()?,
                 material,
             });
@@ -845,18 +848,19 @@ impl Witnesses {
     /// intersection that came back as a whole operand though part of that operand lies outside
     /// the other: a point of its boundary in the other's void is in no intersection. An
     /// intersection of the operands was missed, and every face of one was taken for inside
-    /// (two cylinders overlapping by a hair, the tube and ball of #35905). Only a result with as
-    /// many faces, edges and vertices as the operand can be it whole, so others cost nothing.
+    /// (two cylinders overlapping by a hair, the tube and ball of #35905). Only a result with at
+    /// least as many faces, edges and vertices as the operand (more where a wall came back
+    /// split), and as many shells, can be it whole, so others cost nothing.
     fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
         let Done::Body(result, outward) = done else {
             return done;
         };
         let of_result = counts(&result);
-        for check in self
-            .0
-            .iter()
-            .filter(|c| c.material && c.counts == of_result)
-        {
+        for check in self.0.iter().filter(|c| {
+            c.material
+                && c.shells == result.shells().ids().count()
+                && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
+        }) {
             // Well outside only: an operand that comes out by about its tolerance can be within
             // that of the right result.
             let wide: Vec<([f64; 3], f64)> = check

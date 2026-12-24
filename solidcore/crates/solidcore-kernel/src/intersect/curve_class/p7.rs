@@ -72,7 +72,10 @@
 //!   other cylinder, hundreds of millimetres outside the face. It was imprinted there, no loop
 //!   closed, and the Boolean lost a whole operand. Such an interval, its other end
 //!   unclassified, is now inside only if some point along it is not well outside the trims
-//!   (ten tolerances: a crossing 5e-4 long just past a chamfer's corner keeps its reading).
+//!   (ten tolerances: a crossing 5e-4 long just past a chamfer's corner keeps its reading), or
+//!   if some point close to the classified end is strictly inside them: a curve that dips into
+//!   the face past the rim and leaves it again (two caps of rods crossing at a few degrees,
+//!   0.1 mm along and 3.6e-5 deep) was read right at its end, and the body needs its imprint.
 //!   Only for a curve in the plane of a flat face, where a point's place is certain, and not
 //!   for a fillet's rails (`doing_fillets`), which may run past the face on its surface.
 //! - **Debug-only work** (`SM_DEBUG_CODE`, `SM_DBG_WARN`, `bReportProb` messages, the
@@ -2310,6 +2313,7 @@ fn classify_face_interval_on<O: ClassObject>(
         && one_end_inside
         && !did_mid
         && runs_outside_face(k, access, ctx, &ivl.interval)?
+        && !starts_inside_face(k, access, ctx, &ivl.interval, did_min)?
     {
         return Ok(());
     }
@@ -2459,6 +2463,30 @@ fn runs_outside_face<O: ClassObject>(
         }
     }
     Ok(true)
+}
+
+/// Not upstream (#37969): whether the classified curve is strictly inside the face, by more than
+/// its zone tolerance, at one of four parameters close to one end of `interval`: its start when
+/// `at_start`, else its end. Within the tolerance of the rim both sides read as on the face, so a
+/// point there does not tell which side the curve left on.
+fn starts_inside_face<O: ClassObject>(
+    k: &Kernel,
+    access: &mut impl FaceQueries<O>,
+    ctx: &FaceIntervalContext<O>,
+    interval: &Extent1d,
+    at_start: bool,
+) -> Result<bool> {
+    let tol = ctx.src_zone_tol_3d;
+    for fraction in [0.001, 0.003, 0.01, 0.03] {
+        let t = interval.evaluate(if at_start { fraction } else { 1.0 - fraction });
+        let point = context_curve(access.geometry(), ctx)?.evaluate_point(k, t)?;
+        let mut sample = PointClassification::new(tol);
+        let read = ignored(access.point_3d_classify(k, ctx.face, point, tol, true, &mut sample))?;
+        if read.is_some() && sample.point_class() == PointClassType::Face {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#37969): a point of the plane face `face` lies on and its unit normal; `None`

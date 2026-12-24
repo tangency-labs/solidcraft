@@ -623,16 +623,27 @@ pub(super) fn lies_in(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) 
 }
 
 /// The bodies a design's saved model has, each with how the rebuild in `rebuilt` differs from it:
-/// those that differ only, in the saved model's order.
+/// those that differ only, in the saved model's order. A body that came out the same differs too
+/// where the rebuild separated pieces from it that the saved model does not have: a join saved
+/// with only one of its two bodies, the other lost, gives both (#37969).
 fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelBody, Option<String>, bool)> {
     saved
         .bodies
         .iter()
         .filter_map(|body| {
             let now = rebuilt.body(&body.name);
-            difference(body, now).map(|why| (body, Some(why), now.is_some()))
+            difference(body, now).or_else(|| more_pieces(saved, rebuilt, &body.name)).map(|why| (body, Some(why), now.is_some()))
         })
         .collect()
+}
+
+/// The pieces `rebuilt` separated from the body `name` that `saved` does not have, in plain words;
+/// `None` where there are none.
+fn more_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> Option<String> {
+    let mut pieces = with_pieces(saved, rebuilt, name);
+    pieces.remove(name);
+    let names: Vec<String> = pieces.into_iter().collect();
+    (!names.is_empty()).then(|| format!("rebuilt, it is in more pieces: also {}", names.join(", ")))
 }
 
 /// What came out differently in the press-in hardware the sheets of a design's saved model keep
