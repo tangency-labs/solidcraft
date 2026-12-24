@@ -43,6 +43,30 @@ struct IntoWallMade;
 
 impl AttributeHandlers for IntoWallMade {}
 
+/// Which edges [`blend_into_walls`] blends on the part without the walls, where the cut parted a
+/// picked edge (#39360): those through the picked edges' middles, or all its pieces, joined.
+#[derive(Clone, Copy)]
+pub(super) enum Pieces<'a> {
+    /// The middles', and all where that blend leaves part of a picked edge sharp. Where it is
+    /// refused the caller's other answers come first, and the cell is set if there are pieces to
+    /// join.
+    WhereSharp(&'a std::cell::Cell<bool>),
+    /// All, the middles' having been refused.
+    All,
+    /// The middles', and all where that blend is refused or leaves part sharp.
+    Either,
+}
+
+/// What [`blend_and_give_back`] built.
+enum GivenBack {
+    /// The body, and the faces the blend made by index in its face list.
+    Built(Body, Vec<usize>),
+    /// Nothing: the blend left part of the edges asked for sharp.
+    Sharp,
+    /// Nothing: the blend or a boolean was refused.
+    Refused,
+}
+
 fn a3(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
@@ -101,7 +125,7 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 /// `leaning_only`: build only where a planned wall leans over its face (T-7242), for a blend
 /// refused for no room. `square_runs`: the last answer to the refusal, with the open runs of
 /// walls all square to the face planned too; `None` where none is planned (the build without
-/// them was tried first).
+/// them was tried first). `pieces`: which edges are blended ([`Pieces`]).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -116,6 +140,7 @@ pub(super) fn blend_into_walls(
     leaning_only: bool,
     split: SplitEnds,
     square_runs: bool,
+    pieces: Pieces<'_>,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -213,6 +238,7 @@ pub(super) fn blend_into_walls(
         size,
         options,
         split,
+        pieces,
     ) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(Some(built)) => Ok(Some(built)),
@@ -258,6 +284,7 @@ pub(super) fn blend_into_walls(
                     size,
                     options,
                     split,
+                    pieces,
                 ) {
                     Err(e) if spheres.is_empty() => return Err(e),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -271,7 +298,8 @@ pub(super) fn blend_into_walls(
     // walls on a sphere, with the flat faces' columns: only where those alone do not build
     let built = match built {
         None if !spheres.is_empty() => build(
-            &snapshot, &columns, &spheres, &picked, &mids, ends, expect, kind, size, options, split,
+            &snapshot, &columns, &spheres, &picked, &mids, ends, expect, kind, size, options,
+            split, pieces,
         )?,
         built => built,
     };
@@ -427,6 +455,7 @@ fn build(
     size: f64,
     options: BlendOptions,
     split: SplitEnds,
+    pieces: Pieces<'_>,
 ) -> Result<Option<(Body, Vec<usize>)>> {
     #[cfg(test)]
     if FAIL_OPEN_RUNS.with(std::cell::Cell::get)
@@ -646,18 +675,14 @@ fn build(
         })?
     };
     let (middles, every, mut asked) = picked_again(&without)?;
-    // The blend on the edges through the middles first. It may run on over a piece they missed,
-    // and a design saved with it has a face for each edge, which its later features name. The
-    // pieces are joined only where that blend leaves one sharp, or is refused.
-    if let Some(at) = &middles {
+    // The blend on the edges through the middles first: it may run on over a piece they missed,
+    // and a design saved with it has a face for each edge, which its later features name
+    if let (Some(at), Pieces::WhereSharp(_) | Pieces::Either) = (&middles, pieces) {
         let mut kept = Vec::new();
-        for b in &back {
+        for b in back.iter().chain(&leaning) {
             kept.push(b.copy()?);
         }
-        if let Some(l) = &leaning {
-            kept.push(l.copy()?);
-        }
-        match blend_and_give_back(
+        let first = blend_and_give_back(
             without.copy()?,
             at,
             kept,
@@ -668,10 +693,17 @@ fn build(
             size,
             options,
             split,
-        ) {
-            Ok(Some(built)) => return Ok(Some(built)),
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Ok(None) | Err(_) => {}
+        );
+        match (first, pieces) {
+            (Ok(GivenBack::Built(out, made)), _) => return Ok(Some((out, made))),
+            (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _) => return Err(e),
+            (Ok(GivenBack::Refused) | Err(_), Pieces::WhereSharp(missed)) => {
+                if every.as_ref().is_some_and(|every| every != at) {
+                    missed.set(true);
+                }
+                return Ok(None);
+            }
+            _ => {}
         }
     }
     let Some(mut at) = every else {
@@ -700,14 +732,18 @@ fn build(
         return Ok(None);
     }
     let kept = back.into_iter().chain(leaning).collect();
-    blend_and_give_back(
+    let last = blend_and_give_back(
         without, &at, kept, &asked, tolerance, expect, kind, size, options, split,
-    )
+    )?;
+    Ok(match last {
+        GivenBack::Built(out, made) => Some((out, made)),
+        GivenBack::Sharp | GivenBack::Refused => None,
+    })
 }
 
 /// The last steps of [`build`]: the blend on the edges `at` of `without`, the part without its
-/// walls, and the walls' solids `back` joined on again. `None` too where one of the points `asked`,
-/// on the edges to be blended, still lies on an edge of the body: the blend left it sharp.
+/// walls, and the walls' solids `back` joined on again. [`GivenBack::Sharp`] where one of the points
+/// `asked`, on the edges to be blended, still lies on an edge of the body blended.
 #[allow(clippy::too_many_arguments)]
 fn blend_and_give_back(
     without: Body,
@@ -720,7 +756,7 @@ fn blend_and_give_back(
     size: f64,
     options: BlendOptions,
     split: SplitEnds,
-) -> Result<Option<(Body, Vec<usize>)>> {
+) -> Result<GivenBack> {
     let sizes = vec![size; at.len()];
     // the caller's judge is asked of the body it keeps, the walls given back ([`done`] below)
     let inner = BlendOptions {
@@ -742,13 +778,13 @@ fn blend_and_give_back(
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(GivenBack::Refused),
     };
     let sharp = with_body("blend_into_walls", &without, |k, b| {
         Ok(Ok::<_, Error>(any_on_an_edge(k, b, asked, tolerance)?))
     })??;
     if sharp {
-        return Ok(None);
+        return Ok(GivenBack::Sharp);
     }
     with_body("blend_into_walls", &without, |_, b| {
         let faces = b.face_list().to_vec();
@@ -766,7 +802,7 @@ fn blend_and_give_back(
     let mut out = without;
     for kept in back {
         let Some(joined) = crate::boolean::boolean(out, kept, BooleanOp::Union)? else {
-            return Ok(None);
+            return Ok(GivenBack::Refused);
         };
         out = joined;
     }
@@ -794,7 +830,10 @@ fn blend_and_give_back(
         }
         Ok(Ok(Some(made)))
     })??;
-    Ok(made.map(|made| (out, made)))
+    Ok(match made {
+        Some(made) => GivenBack::Built(out, made),
+        None => GivenBack::Refused,
+    })
 }
 
 #[cfg(test)]
