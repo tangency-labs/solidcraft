@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn a_small_face_far_from_the_origin_is_kept() {
         for away in [0., 1e6, 1e15] {
-            for offset in [Vec3::X, Vec3::Z, Vec3::splat(1.)].map(|along| along * away) {
+            for offset in [Vec3::X, Vec3::Z, Vec3::new(1., 1., 1.)].map(|along| along * away) {
                 let points = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| p + offset);
                 let mesh = mesh_heights(&Kernel::default(), &points, Vec3::Z, 2.).unwrap();
                 assert_eq!((mesh.patches.len(), mesh.discarded), (1, 0), "{offset:?}");
