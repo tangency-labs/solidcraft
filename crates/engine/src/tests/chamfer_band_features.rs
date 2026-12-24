@@ -218,6 +218,26 @@ fn a_chamfer_covers_a_tube_lower_than_it() {
     assert!((added - 0.5 * 2.5 * 2.5 * 20.0).abs() < 1e-6, "{added}");
 }
 
+/// A pin of radius 0.75 standing 0.4 out of the block 1 from the wall, a cone of 0.9 to 0.675 over 0.09
+/// round its foot, under a chamfer that is 0.6 high at the cone's far side: covered whole. The cone
+/// rises by 22° only and both its edges turn in, as those of a pocket's floor do. Taken for one, it
+/// had the chamfer refused for filling a hole.
+#[test]
+fn a_chamfer_covers_a_pin_with_a_shallow_cone_at_its_foot() {
+    let mut s = Session::default();
+    block(&mut s, 0.0, "B");
+    let plain = volume(&mut s);
+    run(&mut s, "solid.cylinder", json!({"radius": 0.75, "height": 1.4, "base": [10, -11, 11], "axis": [0, 0, 1], "operation": "join"}));
+    run(
+        &mut s,
+        "solid.cone",
+        json!({"radius": 0.9, "top_radius": 0.675, "height": 0.09, "base": [10, -11, 12], "axis": [0, 0, 1], "operation": "join"}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[5, -10, 12]], "distance": 2.5}));
+    let added = volume(&mut s) - plain;
+    assert!((added - 0.5 * 2.5 * 2.5 * 20.0).abs() < 1e-6, "{added}");
+}
+
 /// A tube of radius 0.5 standing 1.2 out of the block 1 from the wall, its bore of radius 0.25 closed
 /// 5 down, under a chamfer of 2.5 that covers the bore's mouth but not the far side of the tube's top.
 /// That side stays, and the bore runs on up through the chamfer to its flat, 1.5 high at the bore's

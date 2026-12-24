@@ -398,7 +398,7 @@ fn above(
         let Ok(Some(normal)) = face_normal_at_point(k, b, f, p, b.tolerance(), fu) else {
             continue;
         };
-        if below > 2.0 * zone && normal.value.dot(up) > LOOKS_UP && walled_in(k, b, f)? {
+        if below > 2.0 * zone && normal.value.dot(up) > LOOKS_UP && walled_in(k, b, f, up, zone)? {
             pockets.push((p + up * probe_step(below, zone), p + up * below + step));
         }
     }
@@ -580,15 +580,18 @@ const MOUTH_SAMPLES: usize = 32;
 const FOOT_STEP: f64 = 1e-3;
 
 /// Whether walls rise from every edge of `f`, as from a pocket's floor: not from the side of a boss
-/// sunk in a leaning wall, which may look the same way. An edge that cannot be read counts as none.
+/// sunk in a leaning wall, which may look the same way, and not from a shallow cone's at a boss's
+/// foot: the face past its lower edge looks along `up` too and lies no higher than the edge (by
+/// twice `zone`), so it is no wall. An edge that cannot be read counts as none.
 ///
 /// # Errors
 /// A failed read of the topology, and a cancellation.
-fn walled_in(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+fn walled_in(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, zone: f64) -> Result<bool> {
     let mut walls = false;
     for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        let beside = edge::faces(b, e, None)?;
         // (a seam)
-        if edge::faces(b, e, None)?.iter().all(|&g| g == f) {
+        if beside.iter().all(|&g| g == f) {
             continue;
         }
         match is_concave_edge(k, b, e) {
@@ -596,8 +599,33 @@ fn walled_in(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(false) | Err(_) => return Ok(false),
         }
+        for g in beside.into_iter().filter(|&g| g != f) {
+            if lies_flat(k, b, g, e, up, zone)? {
+                return Ok(false);
+            }
+        }
     }
     Ok(walls)
+}
+
+/// Whether face `g` beside edge `e` looks along `up` ([`LOOKS_UP`]) and lies no higher than the
+/// edge by twice `zone`: the flat a boss stands on, not a wall, nor the other half of a pocket's
+/// floor that rises on both sides of the edge. `false` where it cannot be read.
+fn lies_flat(k: &Kernel, b: &mut Brep, g: FaceId, e: EdgeId, up: Vec3, zone: f64) -> Result<bool> {
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(false);
+    };
+    let at = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+    let Ok(p) = face_internal_point(k, b, g) else {
+        return Ok(false);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, g)? else {
+        return Ok(false);
+    };
+    let Ok(Some(normal)) = face_normal_at_point(k, b, g, p, b.tolerance(), fu) else {
+        return Ok(false);
+    };
+    Ok(normal.value.dot(up) > LOOKS_UP && (p - at).dot(up) <= 2.0 * zone)
 }
 
 /// How nearly along the normal of the face an island stands on a face of it looks to be a
