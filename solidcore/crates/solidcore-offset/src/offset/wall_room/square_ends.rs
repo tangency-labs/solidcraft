@@ -6,8 +6,8 @@
 //! is refused: nothing that built before is lost by it.
 
 use super::{
-    box_distance, edge_points, sample_wall, sharp_corners, Climbs, FaceSet, CLEAR_OF_WALLS, ONE,
-    OP, RESOLUTION,
+    box_distance, edge_points, sample_wall, sharp_corners, Climbs, FaceSet, SharpCorner,
+    CLEAR_OF_WALLS, CORNER_MARGIN, ONE, OP, RESOLUTION,
 };
 use crate::error::ignored;
 use crate::intersect::point_class::PointClassType;
@@ -25,11 +25,12 @@ use crate::topology::face::p2::{calculate_an_internal_point, outer_faceuse};
 use crate::topology::{Brep, FaceId};
 use crate::Result;
 use solidcore_kernel::error::EntityRef;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether the inward shell `made` of the solid `b`, the faces `open` open and its walls ending
-/// square at their edges, is hollow wherever its walls leave room ([`hollow_kept`]) and has its
-/// walls nowhere thinner than `wall` ([`walls_kept_beside_ends`]).
+/// square at their edges, is hollow wherever its walls leave room ([`hollow_kept`],
+/// [`opened_beside_ends`]) and has its walls nowhere thinner than `wall`
+/// ([`walls_kept_beside_ends`]).
 ///
 /// # Errors
 /// Those of the evaluations, classifications and closest-point solves but operation failures,
@@ -41,14 +42,88 @@ pub(crate) fn square_ends_hold(
     open: &[FaceId],
     wall: f64,
 ) -> Result<bool> {
-    let held = match walls_kept_beside_ends(k, b, made, open, wall) {
-        Ok(true) => hollow_kept(k, b, made, open, wall),
-        held => held,
-    };
-    match held {
-        Err(e) if e.is_operation_failure() => Ok(false),
-        held => held,
+    for held in [walls_kept_beside_ends, opened_beside_ends, hollow_kept] {
+        match held(k, b, made, open, wall) {
+            Ok(true) => {}
+            Err(e) if !e.is_operation_failure() => return Err(e),
+            _ => return Ok(false),
+        }
     }
+    Ok(true)
+}
+
+/// Whether each open face that walls run smoothly into is open wherever no other wall reaches it:
+/// a wall that ends square at the face's edge has none of its thickness over the face, so only
+/// the other closed faces count, and the sharp corners of their walls ([`super::SharpCorner`]).
+/// A point a wall or more from each of those (by [`CORNER_MARGIN`]) lies outside `made`.
+fn opened_beside_ends(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let corners = sharp_corners(k, &mut read, open, wall, 1.0)?;
+    let mut ending: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for at in smooth_openings(k, &mut read, open, tangency())? {
+        ending.entry(at.open).or_default().insert(at.wall);
+    }
+    let mut over = Vec::new();
+    for (&face, ends) in &ending {
+        let mut others = FaceSet::new();
+        for f in brep_p1::faces(b, None)? {
+            if !open.contains(&f) && !ends.contains(&f) && !others.add(k, b, f)? {
+                return Ok(false);
+            }
+        }
+        let domain = b.face(face)?.uv_domain;
+        let mut samples = Vec::new();
+        sample_wall(k, &mut read, face, domain, 1.0, 0, &mut samples)?;
+        over.push((others, samples));
+    }
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let zone = RESOLUTION * made.tolerance().max(b.tolerance());
+    let result = made.clone_standing_for_self_keeping_definitions()?;
+    let mut classifier = BrepClassifier::of_brep(&result);
+    for (others, samples) in &over {
+        for &(p, _, _) in samples {
+            k.check_cancelled(OP)?;
+            let clear = others.faces.is_empty()
+                || others.clear_of(k, &objects, p, CORNER_MARGIN * wall, usize::MAX)?;
+            if clear
+                && !outside(k, &mut classifier, zone, p)?
+                && !in_a_corner(k, b, &corners, p, wall)?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether one of `corners` may hold `p`.
+fn in_a_corner(
+    k: &Kernel,
+    b: &Brep,
+    corners: &[SharpCorner],
+    p: Point3,
+    wall: f64,
+) -> Result<bool> {
+    for corner in corners {
+        if corner.may_hold(k, b, p, wall)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The angle in degrees within which a wall runs smoothly into an open face, as the offset takes
+/// it.
+fn tangency() -> f64 {
+    OffsetGeometryCreation::default_tangency_tol_radians().to_degrees()
 }
 
 /// Whether every point inside `b` met by the search that is [`CLEAR_OF_WALLS`] walls or more from
@@ -89,7 +164,7 @@ fn hollow_kept(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId], wall: f64
     }
     let corners = {
         let mut read = b.clone_standing_for_self_keeping_definitions()?;
-        sharp_corners(k, &mut read, open, wall)?
+        sharp_corners(k, &mut read, open, wall, CLEAR_OF_WALLS)?
     };
     let query = BrepQuery::of_brep(&read);
     let identity = query.effective_identity();
@@ -122,14 +197,7 @@ fn hollow_kept(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId], wall: f64
                 _ => continue,
             }
         };
-        if outside(k, &mut classifier, zone, p)? {
-            continue;
-        }
-        let mut held = false;
-        for corner in &corners {
-            held = held || corner.may_hold(k, b, p, wall)?;
-        }
-        if !held {
+        if !outside(k, &mut classifier, zone, p)? && !in_a_corner(k, b, &corners, p, wall)? {
             return Ok(false);
         }
     }
@@ -169,8 +237,7 @@ fn walls_kept_beside_ends(
     wall: f64,
 ) -> Result<bool> {
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
-    let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
-    let ending: BTreeSet<FaceId> = smooth_openings(k, &mut read, open, tangency)?
+    let ending: BTreeSet<FaceId> = smooth_openings(k, &mut read, open, tangency())?
         .into_iter()
         .map(|at| at.wall)
         .collect();

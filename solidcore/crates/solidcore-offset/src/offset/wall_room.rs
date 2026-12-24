@@ -509,12 +509,18 @@ fn corner_reach(m: [Vec3; 3], open: bool) -> Option<f64> {
     Some((b.cross(c) + c.cross(a) + along * third).length() / det.abs())
 }
 
-/// The corners of the solid `b`, shelled `wall` with the faces `open` left out, that reach
-/// [`CLEAR_OF_WALLS`] or farther ([`SharpCorner`]).
+/// The corners of the solid `b`, shelled `wall` with the faces `open` left out, that reach `from`
+/// walls or farther ([`SharpCorner`]).
 ///
 /// # Errors
 /// Those of the topology and of evaluating the faces at their edges.
-fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<SharpCorner>> {
+fn sharp_corners(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    from: f64,
+) -> Result<Vec<SharpCorner>> {
     /// A face at a point of one of its edges: the point, the direction into the body square to
     /// the face, and the one into the face square to the edge.
     type At = (Point3, Vec3, Vec3);
@@ -595,7 +601,7 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
         }
         let mut keep = |edge, at: Point3, reach: f64| {
             let reach = CORNER_MARGIN * reach;
-            if reach >= CLEAR_OF_WALLS {
+            if reach >= from {
                 found.push(SharpCorner {
                     edge,
                     at,
@@ -723,7 +729,7 @@ pub(crate) fn opening_lost(
         }
         if corners.is_none() {
             let mut read = b.clone_standing_for_self_keeping_definitions()?;
-            corners = match sharp_corners(k, &mut read, open, wall) {
+            corners = match sharp_corners(k, &mut read, open, wall, CLEAR_OF_WALLS) {
                 Ok(found) => Some(found),
                 Err(e) if e.is_operation_failure() => return Ok(false),
                 Err(e) => return Err(e),
