@@ -276,7 +276,9 @@ use crate::geom::geom_utility::p1::point_project_to_plane;
 use crate::geom::geom_utility::p2::{circle_plane_intersect, ContinuityType, CurveIntersection};
 use crate::geom::global_solver::{ObjectZoneTol, SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
-use crate::geom::tol::{approx_tol3d, are_same, within_contact_tol, zone_tol_3d_of_curve};
+use crate::geom::tol::{
+    approx_tol3d, are_same, scaled_zero2, within_contact_tol, zone_tol_3d_of_curve,
+};
 use crate::intersect::point_class::{ClassGeometry, ClassObject};
 use crate::kernel::{Kernel, NodeEnds};
 use crate::math::det;
@@ -2147,6 +2149,38 @@ pub fn is_first_point_again(
         return Ok(false);
     }
     is_closed_base(k, curve, &span, tol)
+}
+
+/// (#32275) Whether the candidate at `t` is the first trim point, at `t_first`, again though
+/// the parameters are not the same ([`are_same`]): the piece of `curve` between them is a point
+/// while the curve is not, both by [`Curve::is_degenerate`] at the scaled zero of the two
+/// points' coordinates, `SM_EFF_ZERO * (1 + max |coord|)`. That is the rule [`are_same`] applies
+/// to parameters, applied to the piece in space, and the kernel's own test of a point curve.
+///
+/// Far from the origin the solutions give an open edge's first trim point again a rounding of
+/// the coordinates along its curve: the top of a 0.3 block at (100000, -200000, 50000), drafted
+/// until it closes to a point, has each edge cut by both its neighbours at the apex at
+/// parameters 7e-12 to 3.7e-11 past the first, over [`are_same`]'s 1e-12, on a line whose piece
+/// between them is far shorter than the scaled zero there, 2e-7. Taken as the second end, the
+/// edge was kept with no length instead of closing to the apex (#30176). A real second end
+/// further off than the scaled zero stays a candidate, however short (WR-673). On a curve that
+/// is itself a point every piece is a point and says nothing about where the edge ends: the
+/// parameter test stays (`gen0051` of the offset geometry creation goldens, a 3D curve whose
+/// every point is (0, 0, 5), trimmed from 0 to 22.96 of 0 to 30.61).
+///
+/// # Errors
+///
+/// Those of [`Curve::evaluate_point`] and [`Curve::is_degenerate`].
+fn is_first_trim_point(k: &Kernel, curve: &Curve, t_first: f64, t: f64) -> Result<bool> {
+    let first = curve.evaluate_point(k, t_first)?;
+    let point = curve.evaluate_point(k, t)?;
+    let zero = scaled_zero2(&first, &point);
+    // (ends further apart than the scaled zero: no point, as is_degenerate would also say)
+    if distance(first, point) > zero {
+        return Ok(false);
+    }
+    let piece = Extent1d::from_min_max(smos_min(t_first, t), smos_max(t_first, t));
+    Ok(curve.is_degenerate(k, zero, Some(&piece))? && !curve.is_degenerate(k, zero, None)?)
 }
 
 /// (not upstream, #29694) The closed B-spline `curve` started again at `start` inside its
@@ -7418,6 +7452,18 @@ impl OffsetGeometryCreation {
                     ends_apart,
                 )
             };
+            // (#32275) a candidate at the first trim point: its parameter, or for an open edge's
+            // second end in a local operation the piece of curve between them a point
+            // ([`is_first_trim_point`]). A local operation closes such an edge to that point
+            // (#26099, #30176, below); elsewhere the parameter test stays, as before. A closed
+            // edge's second end is the seam's other end, the first point again in space, and
+            // keeps the parameter test.
+            let in_space = open_second && executive.is_local_operation();
+            let at_first = |t: f64| -> Result<bool> {
+                Ok(are_same(t, trim_ivl.min())
+                    || (in_space
+                        && is_first_trim_point(k, curve_of(brep, curve_3d)?, trim_ivl.min(), t)?))
+            };
             // (not upstream, #14062) a closed edge's second trim point is its one vertex
             // again: where that point is the seam of a closed 3D curve (a loft's floor circle
             // offset, its seam at the vertex) it has the curve's two ends as parameters, and
@@ -7464,13 +7510,10 @@ impl OffsetGeometryCreation {
 
                     // search for the best solution
                     let dist_moved = distance(pnt, base_point);
-                    if open_second
-                        && dist_moved < again_dist
-                        && (are_same(t, trim_ivl.min()) || first_again(t)?)
-                    {
+                    if open_second && dist_moved < again_dist && (at_first(t)? || first_again(t)?) {
                         again_dist = dist_moved;
                     }
-                    if dist_moved < found_dist && !are_same(t, trim_ivl.min()) && !first_again(t)? {
+                    if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
                         found_param = t;
                         found_dist = dist_moved;
                         found = true;
@@ -7485,7 +7528,7 @@ impl OffsetGeometryCreation {
                     let pnt = curve_of(brep, curve_3d)?.evaluate_point(k, t)?;
                     let dist_moved = distance(pnt, base_point);
 
-                    if dist_moved < found_dist && !are_same(t, trim_ivl.min()) && !first_again(t)? {
+                    if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
                         found_param = t;
                         found_dist = dist_moved;
                         found = true;
@@ -7591,7 +7634,15 @@ impl OffsetGeometryCreation {
                                 same_tol,
                                 ends_apart,
                             )?;
-                        if !are_same(param, trim_ivl.min()) && !repeats_first {
+                        let param_is_first = are_same(param, trim_ivl.min())
+                            || (in_space
+                                && is_first_trim_point(
+                                    k,
+                                    curve_of(brep, curve_3d)?,
+                                    trim_ivl.min(),
+                                    param,
+                                )?);
+                        if !param_is_first && !repeats_first {
                             found_param = param;
                         }
                     }
