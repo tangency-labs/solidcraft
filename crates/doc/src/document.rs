@@ -7328,6 +7328,16 @@ pub fn part_scope_participants(component: u64) -> Vec<String> {
     vec![format!("{PART_SCOPE}{component}")]
 }
 
+/// A picked sheet of a Midsurface by its walls ([`Feature::sheet_walls`]): the pick, as the name in
+/// `face_names` and its point, and the names of the two walls the sheet lies halfway between. A
+/// pick with another name or point is another pick, and this says nothing of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SheetWalls {
+    pub face: String,
+    pub at: Vec3,
+    pub walls: [String; 2],
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -7426,6 +7436,11 @@ pub struct Feature {
     /// feature with face names stored by an older build) keeps the names older builds gave.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
+    /// The two walls that each picked sheet of a Midsurface lies halfway between (#39192): its number
+    /// can be another sheet's after an edit. Set when the sheet is picked; a pick without it (saved
+    /// before then) is found by its number, its point and the Midsurface's own picks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_walls: Vec<SheetWalls>,
     /// A Tab and Slot's plates keep the face history of the cuts that made them (#26957), so a
     /// face it only notches keeps its name. Set on a Tab and Slot when it is made; one without it
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
@@ -10678,6 +10693,7 @@ impl Document {
             least_face_piece_order: false,
             name_kept_by: None,
             section_face_order: false,
+            sheet_walls: Vec::new(),
             plate_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,

@@ -342,6 +342,7 @@ pub use eval::same_extrude_from_face;
 pub use eval::second_side;
 pub use eval::select_profiles;
 pub use eval::shaft_radius_at;
+pub use eval::sheet_walls;
 pub use eval::sketch_hole_direction;
 pub use eval::sketch_line_plane;
 pub use eval::spline_start_at;

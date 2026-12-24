@@ -1448,6 +1448,13 @@ fn doubtful(s: &Session, name: &str) -> bool {
     off_warning(s, name).contains("check that this is still on the right sheet")
 }
 
+/// The design as a build before `sheet_walls` saved it: no pick keeps the walls of its sheet.
+fn without_sheet_walls(s: &mut Session) {
+    let doc = s.doc_mut();
+    assert!(doc.features.iter().any(|f| !f.sheet_walls.is_empty()), "a pick keeps the walls of its sheet");
+    doc.features.iter_mut().for_each(|f| f.sheet_walls.clear());
+}
+
 /// What the feature that made the body `name` warns of.
 fn off_warning(s: &Session, name: &str) -> String {
     let state = s.model.state();
@@ -1462,14 +1469,15 @@ fn off_warning(s: &Session, name: &str) -> String {
 #[test]
 fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
     let picks = [("OffFirst", [16.0, 12.0, 14.0]), ("OffSecond", [31.0, 20.0, 14.0]), ("OffPlate", [100.0, 40.0, 1.5])];
-    // Each edit, and the Offsets that say so where the number now is the other rib's.
+    // Each edit, and the Offsets that say so where the number now is the other rib's and the design
+    // was saved without the walls of the sheets picked. With them none is in doubt.
     let edits: [(&[(&str, f64)], &[&str]); 4] = [
         (&[("H1", 25.0)], &["OffSecond"]),
         (&[("H0", 25.0)], &[]),
         (&[("X1", 45.0), ("X0", 30.0)], &[]),
         (&[("H1", 25.0), ("L1", 15.0)], &["OffSecond"]),
     ];
-    for (edit, doubts) in edits {
+    for (edit, doubts, kept) in edits.iter().flat_map(|(edit, doubts)| [(*edit, *doubts, false), (*edit, &[][..], true)]) {
         let mut size = std::collections::BTreeMap::from([("X0", 15.0), ("X1", 30.0), ("L0", 25.0), ("L1", 25.0), ("H0", 20.0), ("H1", 20.0)]);
         let mut commands: Vec<(&str, Value)> =
             size.iter().map(|(name, value)| ("parameters.add", json!({"name": name, "value": value.to_string()}))).collect();
@@ -1483,6 +1491,9 @@ fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
         commands.push(("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})));
         commands.extend(picks.iter().map(|(name, at)| ("surface.offset", json!({"faces": [at], "distance": 5, "body_name": name}))));
         let mut s = design(&commands);
+        if !kept {
+            without_sheet_walls(&mut s);
+        }
         for (name, value) in edit {
             size.insert(name, *value);
             s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
@@ -1496,7 +1507,7 @@ fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
             let ((area, at), want) = (off(name), size[long] * (size[high] + 1.5));
             assert!((area - want).abs() < 1e-6, "{edit:?}: {name} is {area} mm², not {want}");
             assert!(((at.x - size[x] - 1.0).abs() - 5.0).abs() < 1e-6, "{edit:?}: {name} is at {at:?}");
-            assert_eq!(doubtful(&s, name), doubts.contains(&name), "{edit:?}: {name}");
+            assert_eq!(doubtful(&s, name), doubts.contains(&name), "{edit:?}, walls kept: {kept}: {name}");
         }
         let (area, at) = off("OffPlate");
         assert!((area - 7800.0).abs() < 1e-6 && ((at.z - 1.5).abs() - 5.0).abs() < 1e-6, "{edit:?}: the plate's is {area} mm² at {at:?}");
@@ -1505,31 +1516,78 @@ fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
 
 /// #39192: two ribs of one size, 30 long and 12 high on a plate 150 x 70 x 4, trade places before
 /// their sheets are picked. Each sheet is then where the other's walls were when the Midsurface was
-/// made, so walls and number do not agree, and 0.71.0 had the number right. Moved by 3, the second
-/// keeps its own Offset (30 x 14, 5 beside x = 18), which says so.
+/// made. The picks keep the walls their sheets are between, so after each of a row of edits, a
+/// saved copy opened again among them, each rib keeps its own Offset (30 x (its height + 2), 5
+/// beside it) and nothing is in doubt.
 #[test]
 fn an_offset_picked_after_the_ribs_traded_places_stays_on_its_rib() {
-    let rib = |x: &str| json!({"corner": [x, 0, 4], "length": 2, "width": 30, "height": 12, "operation": "join", "targets": ["P"]});
-    let mut s = design(&[
+    let mut s = ribs_that_traded_places();
+    let mut size = std::collections::BTreeMap::from([("X0", 29.0), ("X1", 14.0), ("H0", 12.0), ("H1", 12.0)]);
+    for (name, value) in [("X1", 17.0), ("H0", 15.0), ("X0", 14.0), ("X1", 29.0), ("H1", 18.0), ("X0", 44.0), ("H0", 12.0)] {
+        size.insert(name, value);
+        s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        if name == "H1" {
+            let saved = s.doc.to_json();
+            assert!(saved.contains("sheet_walls"), "the picks are saved with their walls");
+            s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+        }
+        for (body, x, high) in [("OffFirst", "X0", "H0"), ("OffSecond", "X1", "H1")] {
+            let state = s.model.state();
+            let made = state.body(body).unwrap_or_else(|| panic!("no body {body}"));
+            let (area, at) = made.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+            let want = 30.0 * (size[high] + 2.0);
+            assert!((area - want).abs() < 1e-6, "{name} = {value}: {body} is {area} mm², not {want}");
+            assert!(((at.x - size[x] - 1.0).abs() - 5.0).abs() < 1e-6, "{name} = {value}: {body} is at {at:?}");
+            assert!(!doubtful(&s, body), "{name} = {value}: {body} is told by its walls");
+        }
+    }
+}
+
+/// #39192: the same design saved without the walls of the sheets picked, as 0.71.0 saves it. Walls
+/// and number do not agree, and 0.71.0 had the number right. Moved by 3, the second keeps its own
+/// Offset (30 x 14, 5 beside x = 18), which says so, until its sheet is picked again.
+#[test]
+fn an_offset_saved_without_its_walls_says_it_can_be_another_ribs_until_picked_again() {
+    let mut s = ribs_that_traded_places();
+    without_sheet_walls(&mut s);
+    s.execute("parameters.change", &json!({"name": "X1", "value": "17"})).unwrap_or_else(|e| panic!("{e}"));
+    let on_its_rib = |s: &Session, name: &str, x: f64| {
+        let state = s.model.state();
+        let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+        let (area, at) = body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+        assert!((area - 420.0).abs() < 1e-6 && ((at.x - x).abs() - 5.0).abs() < 1e-6, "{name} is {area} mm² at {at:?}");
+    };
+    on_its_rib(&s, "OffFirst", 30.0);
+    on_its_rib(&s, "OffSecond", 18.0);
+    assert!(doubtful(&s, "OffSecond"), "it could be the other rib's");
+    let id = s.model.state().body("OffSecond").unwrap_or_else(|| panic!("no body")).feature;
+    s.execute("timeline.edit", &json!({"feature": id, "set": {"faces": [[18, 9, 11]]}})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.doc.feature(id).map(|f| f.sheet_walls.len()), Some(1), "the new pick keeps its walls");
+    for x in [17.0, 20.0, 32.0] {
+        s.execute("parameters.change", &json!({"name": "X1", "value": x.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        on_its_rib(&s, "OffSecond", x + 1.0);
+        assert!(!doubtful(&s, "OffSecond"), "X1 = {x}: picked again, its walls tell");
+    }
+}
+
+/// Two ribs of one size at x = `X0` and `X1`, `H0` and `H1` high, that trade places (14 and 29)
+/// between the Midsurface and the Offsets of their sheets, `OffFirst` and `OffSecond`.
+fn ribs_that_traded_places() -> Session {
+    let rib = |x: &str, h: &str| json!({"corner": [x, 0, 4], "length": 2, "width": 30, "height": h, "operation": "join", "targets": ["P"]});
+    design(&[
         ("parameters.add", json!({"name": "X0", "value": "14"})),
         ("parameters.add", json!({"name": "X1", "value": "29"})),
+        ("parameters.add", json!({"name": "H0", "value": "12"})),
+        ("parameters.add", json!({"name": "H1", "value": "12"})),
         ("solid.box", json!({"corner": [0, 0, 0], "length": 150, "width": 70, "height": 4, "body_name": "P"})),
-        ("solid.box", rib("X0")),
-        ("solid.box", rib("X1")),
+        ("solid.box", rib("X0", "H0")),
+        ("solid.box", rib("X1", "H1")),
         ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
         ("parameters.change", json!({"name": "X0", "value": "29"})),
         ("parameters.change", json!({"name": "X1", "value": "14"})),
         ("surface.offset", json!({"faces": [[30, 9, 11]], "distance": 5, "body_name": "OffFirst"})),
         ("surface.offset", json!({"faces": [[15, 9, 11]], "distance": 5, "body_name": "OffSecond"})),
-    ]);
-    s.execute("parameters.change", &json!({"name": "X1", "value": "17"})).unwrap_or_else(|e| panic!("{e}"));
-    let state = s.model.state();
-    for (name, x) in [("OffFirst", 30.0), ("OffSecond", 18.0)] {
-        let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
-        let (area, at) = body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
-        assert!((area - 420.0).abs() < 1e-6 && ((at.x - x).abs() - 5.0).abs() < 1e-6, "{name} is {area} mm² at {at:?}");
-    }
-    assert!(doubtful(&s, "OffSecond"), "it could be the other rib's");
+    ])
 }
 
 /// #39192: two ribs in line, 20 and 24 long at x = 30 on a plate 110 x 60 x 3, have one halfway
