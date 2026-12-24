@@ -5161,6 +5161,10 @@ impl Session {
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
             }
+            // A join of an older design that split no body when it opened stores it now.
+            if let Some(record) = cmd::piece_names::first_record(&self.doc, f, &r.state) {
+                piece_pins.push((f.id, record));
+            }
             // A pattern of several bodies stores its names source by source, so after its count
             // changes they are stored again as the copies have them now (#12114). Filled in
             // slot by slot, a name of the old count would stay in a later source's place. One
@@ -6254,6 +6258,11 @@ impl Session {
         // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
+        let unsplit = (outermost
+            && live.is_none()
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+            && cmd::piece_names::may_split_first(&self.doc))
+        .then(|| self.model.state());
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
@@ -6525,12 +6534,18 @@ impl Session {
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }
                     if pin {
+                        if let Some(was) = unsplit {
+                            cmd::piece_names::evaluate_first_splits(self, &was);
+                        }
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
                             && before_state.is_some_and(|prev| !Arc::ptr_eq(&prev, &self.model.state()))
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
+                        }
+                        if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                            cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
                         }
                         self.pin_body_names();
                         self.pin_dropped_link_names();

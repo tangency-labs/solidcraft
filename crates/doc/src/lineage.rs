@@ -2013,6 +2013,28 @@ impl crate::ModelState {
     }
 }
 
+impl crate::ModelState {
+    /// For each body the joins of `feature` split ([`Self::bodies_split_by_join`]), the record that
+    /// keeps its name on the piece that has it: the body's feature and a face only that piece holds.
+    pub(crate) fn first_pieces(&self, feature: u64) -> Vec<(u64, String)> {
+        let mut record: Vec<(u64, String)> = Vec::new();
+        for split in self.bodies_split_by_join(feature) {
+            let Some(face) = split.pieces.into_iter().next().and_then(|(_, face)| face) else { continue };
+            record.retain(|(source, _)| *source != split.source);
+            record.push((split.source, face));
+        }
+        record
+    }
+
+    /// The names of the pieces each body the joins of `feature` split is in, its own first, whether or
+    /// not the state still has the history of their faces.
+    pub fn pieces_kept_apart(&self, feature: u64) -> Vec<Vec<String>> {
+        let mut families = Vec::new();
+        gather_separated(&self.bodies, feature, &mut families);
+        families.iter().map(|members| members.iter().filter_map(|i| self.bodies.get(*i)).map(|b| b.name.clone()).collect()).collect()
+    }
+}
+
 /// The family and the place in its `keys` of the piece a cut's record `entry` names, `None` where it
 /// names none (then the face order stands). The entry is matched only in the families of bodies
 /// its feature made: to the piece that holds its key or, where none does (an upstream edit changed
