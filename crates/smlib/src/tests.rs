@@ -416,7 +416,7 @@ fn every_entry_point_answers() {
     says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0).map(|(made, _)| made));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
-    says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0));
+    says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());

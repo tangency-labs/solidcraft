@@ -861,8 +861,11 @@ pub fn shell_with_walls(
 /// [`Error::BlendsNotFollowed`] for either of the last two where the kernel says why;
 /// [`Error::NoEffect`] for a move that moved nothing; the kernel's other refusals.
 pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) -> Result<()> {
-    offset_faces_with(body, order, faces, distance, Contract::Proved)
+    offset_faces_with(body, order, faces, distance, Contract::Proved).map(|_| ())
 }
+
+/// The axis of a round: a point on it and its direction.
+pub type RoundAxis = ([f64; 3], [f64; 3]);
 
 /// [`offset_faces`] under `contract`. [`Contract::Proved`] is [`offset_faces`]'s own: the input
 /// proved a valid solid facing out before the move, and the result proved so too. Under
@@ -870,6 +873,10 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
 /// given (as [`shell_with`] and a boolean under Closed take theirs), and the result is given by
 /// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
 /// (SolidCraft checks every feature's body once): no proof is made of either.
+///
+/// Returns the axes, each a point on it and its direction, of the cylinders, cones, spheres and
+/// tori beside the faces that the move extended and that are on their own surface again in the
+/// result.
 ///
 /// # Errors
 /// Those of [`offset_faces`], the result's under `contract`; under [`Contract::Closed`] a
@@ -880,10 +887,11 @@ pub fn offset_faces_with(
     faces: &[usize],
     distance: f64,
     contract: Contract,
-) -> Result<()> {
+) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
+    let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
@@ -1007,13 +1015,19 @@ pub fn offset_faces_with(
                     };
                 }
             }
+            rounds_kept.extend(
+                exec.rounds_kept()
+                    .iter()
+                    .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
+            );
         }
         let moved = std::mem::take(b);
         match contract {
             Contract::Proved => replace_keeping(k, b, moved, expect, kept),
             Contract::Closed => replace_closed(k, b, moved, expect),
         }
-    })?
+    })??;
+    Ok(rounds_kept)
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
