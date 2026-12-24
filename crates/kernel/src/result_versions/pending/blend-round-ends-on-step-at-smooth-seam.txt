@@ -1,0 +1,1 @@
+blend: A round that ends on a step exactly where the face it rolls on runs on smoothly into the next one is built up to the step's plane; it was refused.

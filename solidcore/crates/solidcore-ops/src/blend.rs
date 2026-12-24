@@ -151,6 +151,7 @@ mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
 mod past_opening;
+mod past_seam;
 mod past_voids;
 mod resize;
 mod rim_cone;
@@ -8535,6 +8536,33 @@ fn blend_routes(
                         crate::session::note_back(note);
                         crate::session::failure_back(failed);
                     }
+                }
+            }
+            // (not upstream) a convex round that ends on a step at the very vertex where the
+            // face it rolls on runs on tangentially into the next one, which no corner builds:
+            // the round of the part with its wall carried on past the step, kept up to the
+            // step's plane ([`past_seam::round_past_seam`]). Tried after every route above, so
+            // whatever one of them builds keeps its result
+            if in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && !any_swept(turn, edge_turns)
+            {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.round_past_seam", || {
+                    past_seam::round_past_seam(body, order, edges, &each, options, split)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
             Err(refused)

@@ -54,6 +54,20 @@ fn v2(q: [f64; 2]) -> Vec2 {
 /// The opening's column: its floor's outline extruded along the walls' direction, trimmed to the
 /// void side of the floor when [`PastOpening::floor_bound`] is set.
 fn column(p: &PastOpening) -> Result<Option<Body>> {
+    let col = column_of(p.frame, &p.profile, p.levels)?;
+    match p.floor_bound {
+        Some(bound) => within(&col, bound),
+        None => Ok(Some(col)),
+    }
+}
+
+/// The column of the outline `profile` in the plane of `frame` (its origin and unit `x` and
+/// `y`), between `levels` along the plane's normal from the origin.
+pub(super) fn column_of(
+    [origin, x, y]: [Vec3; 3],
+    profile: &[Vec<Piece>],
+    levels: [f64; 2],
+) -> Result<Body> {
     let seg = |piece: &Piece| match *piece {
         Piece::Line { a, b } => Seg2::Line { a: v2(a), b: v2(b) },
         Piece::Arc {
@@ -68,7 +82,7 @@ fn column(p: &PastOpening) -> Result<Option<Body>> {
             sweep,
         },
     };
-    let mut loops = p.profile.iter().map(|l| Loop2 {
+    let mut loops = profile.iter().map(|l| Loop2 {
         segs: l.iter().map(seg).collect(),
     });
     let Some(outer) = loops.next() else {
@@ -78,21 +92,16 @@ fn column(p: &PastOpening) -> Result<Option<Body>> {
         outer,
         holes: loops.collect(),
     };
-    let [origin, x, y] = p.frame;
-    let col = crate::prism::extrude_planar_regions(
+    crate::prism::extrude_planar_regions(
         &Plane {
             origin: r3(origin),
             x: r3(x),
             y: r3(y),
         },
         &[region],
-        p.levels[0],
-        p.levels[1],
-    )?;
-    match p.floor_bound {
-        Some(bound) => within(&col, bound),
-        None => Ok(Some(col)),
-    }
+        levels[0],
+        levels[1],
+    )
 }
 
 /// The connected solid of `tool` that holds `beyond`, when `tool` has more than one lump: an
@@ -115,7 +124,7 @@ fn opening_lump(tool: Body, beyond: [f64; 3]) -> Result<Option<Body>> {
 
 /// The material of one of the round's faces carried on, within `column`: `None` where a
 /// boolean gives nothing.
-fn within(column: &Body, s: Support) -> Result<Option<Body>> {
+pub(super) fn within(column: &Body, s: Support) -> Result<Option<Body>> {
     match s {
         Support::Behind {
             origin,
