@@ -285,7 +285,12 @@ fn middles(tris: &[usize], mesh: &Mesh) -> Option<Mesh> {
 /// facets between two circles round one axis (a frustum meshed with one row) has every vertex on a sphere as
 /// exactly as on the cone its straight sides run along; only between the vertices are the two apart. Two bands
 /// taken as spheres made a solid that failed the check. This may give a cone whose apex is far off
-/// (plausible_types keeps such a cone too, having no simpler type for it). Returns how many groups changed type.
+/// (plausible_types keeps such a cone too, having no simpler type for it).
+///
+/// On a mesh with few steps round the axis the middles of the steps lie as far inside the cone as inside the sphere,
+/// so there the height of the arc between the two circles tells (row_beside_round), and the group is typed
+/// ALSO_ONE_ROUND for the conversion to say: such a row fits a ball's zone as well. Returns how many groups changed
+/// type.
 pub fn ruled_bands(mesh: &Mesh, groups: &mut [Group]) -> usize {
     let tol = mesh.exact();
     let found = par_map(groups.len(), |i| {
@@ -302,20 +307,51 @@ pub fn ruled_bands(mesh: &Mesh, groups: &mut [Group]) -> usize {
         }
         [Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
             let s = fit_region_as(k, &g.tris, mesh)?.surface;
-            (holds(&g.tris, mesh, &s, tol) && 2.0 * worst_distance(&all, &between, &s, f64::INFINITY) < far).then_some(s)
+            if !holds(&g.tris, mesh, &s, tol) {
+                return None;
+            }
+            if 2.0 * worst_distance(&all, &between, &s, f64::INFINITY) < far {
+                return Some((s, "ruled band: its facets lie along it, not across a sphere"));
+            }
+            row_beside_round(&g.tris, mesh, &s, &round).then_some((s, ALSO_ONE_ROUND))
         })
     });
     let mut changed = 0;
-    for (g, s) in groups.iter_mut().zip(found) {
-        let Some(s) = s else { continue };
+    for (g, found) in groups.iter_mut().zip(found) {
+        let Some((s, typed_by)) = found else { continue };
         let (fit, max_deviation) = fit_on(&g.tris, mesh, &s);
         g.kind = Some(s.kind());
         g.fit = Some(fit);
         g.max_deviation = max_deviation;
-        g.typed_by = "ruled band: its facets lie along it, not across a sphere";
+        g.typed_by = typed_by;
         changed += 1;
     }
     changed
+}
+
+/// How ruled_bands types a band only the height of the arc shows to be no zone of a ball: its corners are on that
+/// ball too, so the mesh does not say which it was.
+pub(crate) const ALSO_ONE_ROUND: &str = "one band, also on a sphere: a cylinder or cone";
+
+/// Whether `tris`, held by the cylinder or cone `ruled` and the sphere `round` alike, are one row of facets between two
+/// circles round the axis of `ruled`, and the arc of `round` between those circles stands off the row by more than the
+/// tolerance (Mesh::exact). Not when a facet beside them leads on along `round`: they are one row of a ball then.
+fn row_beside_round(tris: &[usize], mesh: &Mesh, ruled: &Surface, round: &Surface) -> bool {
+    let tol = mesh.exact();
+    let Surface::Sphere { radius, .. } = *round else { return false };
+    let (origin, axis) = match *ruled {
+        Surface::Cylinder { axis, point, .. } => (point, axis),
+        Surface::Cone { axis, apex, .. } => (apex, axis),
+        Surface::Plane { .. } | Surface::Sphere { .. } | Surface::Torus { .. } => return false,
+    };
+    let facet = |t: usize| [0, 1, 2].map(|k| mesh.corner(t, k));
+    let Some(circles) = two_circles(tris.iter().flat_map(|&t| facet(t)), origin, axis, tol) else { return false };
+    let own: BTreeSet<usize> = tris.iter().copied().collect();
+    // a facet of a flat end has its corners on the row's own circle, or on the axis off the sphere
+    let goes_on = tris.iter().flat_map(|&t| &mesh.adjacency[t]).map(|e| e.neighbor).filter(|t| !own.contains(t)).any(|t| {
+        worst_distance(&[t], mesh, round, tol) <= tol && two_circles(tris.iter().flat_map(|&t| facet(t)).chain(facet(t)), origin, axis, tol).is_none()
+    });
+    rise(half_turn(circles, radius), radius) > tol && !goes_on
 }
 
 /// A surface no CAD face of the part is likely on: a radius past the part's diagonal (a cylinder, a sphere, either
@@ -477,8 +513,8 @@ impl Rows {
 }
 
 /// `tris`, on the sphere or torus `round`, as two rows of facets round one axis, each between two circles, lying along
-/// a cylinder or cone much nearer than along `round`, which stands off the middles of their sides by more than the
-/// tolerance. Any three circles round one axis lie on a torus as exactly as on the cones between them.
+/// a cylinder or cone, while the arc of `round` stands off the longer by more than the tolerance. Any three circles
+/// round one axis lie on a torus as exactly as on the cones between them.
 fn rows_on_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<Rows> {
     let tol = mesh.exact();
     let (radius, ring) = match *round {
@@ -501,9 +537,7 @@ fn rows_on_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<Rows> {
         let along = |part: &[usize]| {
             [Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
                 let s = fit_region_as(k, part, mesh)?.surface;
-                // a coarse step round the axis puts the middles of its sides as far inside a cone as inside a torus,
-                // so on a torus the arc's own height tells, below
-                (holds(part, mesh, &s, tol) && (ring.is_some() || 2.0 * middle_off(part, mesh, &s) < far)).then_some(s)
+                holds(part, mesh, &s, tol).then_some(s)
             })
         };
         let (on_a, on_b) = (along(&a)?, along(&b)?);
@@ -517,7 +551,10 @@ fn rows_on_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<Rows> {
         // how far round the arc each row turns (half of it), from its chord
         let (turn_a, turn_b) = (half_turn(circles_a, radius), half_turn(circles_b, radius));
         let turns = [turn_a.max(turn_b), turn_a.min(turn_b)];
-        if ring.is_some() && !(rise(turns[0], radius) > tol) {
+        // a coarse step round the axis puts the middles of its sides as far inside a cone as inside the round, so the
+        // arc's own height tells; on a sphere, so do two bands that both lie much nearer than it
+        let nearer = || ring.is_none() && [(&a, &on_a), (&b, &on_b)].into_iter().all(|(part, s)| 2.0 * middle_off(part, mesh, s) < far);
+        if !(rise(turns[0], radius) > tol) && !nearer() {
             return None;
         }
         let step = half_step(tris.iter().map(facet), origin, axis, tol)?;
@@ -2640,6 +2677,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// One band between (0, 9.3788) and (3.528, 7.9709), heights and radii, 12 round, on the sphere through its circles:
+    /// the centre at height (7.9709² - 9.3788² + 3.528²) / (2 · 3.528) = -1.6978 and the radius 9.5312. The middles of
+    /// its sides are up to 0.297 from the cone and 0.463 from the sphere, not twice as far, but the arc stands
+    /// 9.5312 (1 - cos 11.50°) = 0.191 off its chord. It is the cone, and marked. 72 round, the cone lies much nearer
+    /// and nothing is marked.
+    #[test]
+    fn a_band_of_few_steps_on_a_sphere_is_its_cone() {
+        let circles = [(0.0, 9.3788), (3.528, 7.9709)];
+        let h: f64 = (7.9709 * 7.9709 - 9.3788 * 9.3788 + 3.528 * 3.528) / (2.0 * 3.528);
+        let sphere = Surface::Sphere { center: [0.0, 0.0, h], radius: (h * h + 9.3788 * 9.3788).sqrt() };
+        for (n, marked) in [(12, true), (72, false)] {
+            let mesh = turned(&circles, n);
+            let mut groups = one_group(&mesh, Some(sphere));
+            assert!(groups[0].max_deviation < 1e-9, "{n} round: {}", groups[0].max_deviation);
+            assert_eq!(ruled_bands(&mesh, &mut groups), 1, "{n} round");
+            assert_eq!((groups[0].kind, groups[0].typed_by == ALSO_ONE_ROUND), (Some(Kind::Cone), marked), "{n} round");
+            assert!(groups[0].max_deviation < 1e-6);
+        }
+    }
+
+    /// A row of 20° of a ball of radius 14.71, 12 round, whose next row is painted apart: that row leads on along the
+    /// ball, so the first stays the sphere. Without the next row it fits a cone as well, and is that cone, marked.
+    #[test]
+    fn a_row_that_leads_on_along_its_ball_stays_the_sphere() {
+        let sphere = Surface::Sphere { center: [0.0; 3], radius: 14.71 };
+        let ball = rows_on(0.0, 14.71, 12, [10.0, 30.0, 50.0]);
+        let mut groups = one_group(&ball, Some(sphere));
+        // each step round is two facets of the first row, then two of the second
+        groups[0].tris.retain(|t| t % 4 < 2);
+        assert_eq!(ruled_bands(&ball, &mut groups), 0);
+        assert_eq!((groups[0].kind, groups[0].typed_by), (Some(Kind::Sphere), ""));
+        let circle = |deg: f64| {
+            let (s, c) = deg.to_radians().det_sin_cos();
+            (14.71 * s, 14.71 * c)
+        };
+        let alone = turned(&[circle(10.0), circle(30.0)], 12);
+        let mut groups = one_group(&alone, Some(sphere));
+        assert_eq!(ruled_bands(&alone, &mut groups), 1);
+        assert_eq!((groups[0].kind, groups[0].typed_by), (Some(Kind::Cone), ALSO_ONE_ROUND));
     }
 
     /// Half an ellipse of half axes 10 and 6 turned about its long axis, 72 round, in rows of 15° of its parameter:

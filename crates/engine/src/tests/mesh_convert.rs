@@ -2605,15 +2605,21 @@ fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
 /// and 2104.36, together 3656.95 mm³. The mesh's corners are on the cones exactly, so the cones through them are
 /// those cones to rounding. The tolerance of 0.05 mm would allow far more, 0.05 mm over the bands' 800 mm² or so, but
 /// 0.05 mm³ is still far under the 28 and 41 mm³ the torus is off.
+///
+/// The third, two cones and a cylinder, had its lowest band alone read as the sphere through its two circles: 12
+/// round, the middles of the band's sides are 0.297 mm from the cone and 0.463 from the sphere. It came out at
+/// 1461.67 mm³. Its frustums are 835.90, 531.49, and 47.23, together 1414.62 mm³. That band fits a ball's zone as
+/// well, so the conversion says so.
 #[cfg(feature = "mesh-convert")]
 #[test]
 fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
-    let stacks: [(u32, [(f64, f64); 4], f64); 2] = [
-        (72, [(0.0, 4.192), (6.3562, 5.399), (11.726, 7.1988), (18.8552, 8.3424)], 2_490.342),
-        (12, [(0.0, 8.8231), (3.5838, 9.4453), (5.9055, 8.8848), (12.2072, 11.6722)], 3_656.951),
+    let stacks: [(u32, [(f64, f64); 4], f64, usize); 3] = [
+        (72, [(0.0, 4.192), (6.3562, 5.399), (11.726, 7.1988), (18.8552, 8.3424)], 2_490.342, 3),
+        (12, [(0.0, 8.8231), (3.5838, 9.4453), (5.9055, 8.8848), (12.2072, 11.6722)], 3_656.951, 3),
+        (12, [(0.0, 9.3788), (3.528, 7.9709), (10.0565, 1.5), (16.738, 1.5)], 1_414.62, 2),
     ];
     let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
-    for (n, rings, stated) in stacks {
+    for (n, rings, stated, cones) in stacks {
         let exact: f64 = rings.windows(2).map(|w| frustum(w[1].0 - w[0].0, w[0].1, w[1].1)).sum();
         assert!((exact - stated).abs() < 0.001, "{exact}");
         for upside_down in [false, true] {
@@ -2663,7 +2669,7 @@ fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
                 let measurement = solidcraft_kernel::measure(solid).unwrap();
                 let faces = &measurement.merged.face_types;
                 let found = (faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>());
-                assert_eq!(found, (Some(&2), Some(&3), 5), "{n} round, upside down {upside_down}: {faces:?}");
+                assert_eq!(found, (Some(&2), Some(&cones), 5), "{n} round, upside down {upside_down}: {faces:?}");
             }
             let got = volume(&mut s);
             assert!((got - exact).abs() < 0.05, "{n} round, upside down {upside_down}: {got} against {exact}");
@@ -2671,6 +2677,7 @@ fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
             // they were read as cones from the start, it has nothing to say
             let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
             assert!(notes.iter().all(|note| note.contains("in 1 place(s) could also be one round face")), "{notes:?}");
+            assert!(cones == 3 || !notes.is_empty(), "{n} round, upside down {upside_down}: nothing said");
         }
     }
 }

@@ -46,7 +46,7 @@ pub struct Reconstruction {
     pub brep: brep::Brep,
     /// The tolerance the surfaces were fitted to (mm), after the limits [`reconstruct`] states.
     pub tolerance: f64,
-    /// Places read as two bands of cylinders or cones whose corners are on one sphere or torus too.
+    /// Places read as one or two bands of cylinders or cones whose corners are on one sphere or torus too.
     pub also_round: usize,
     /// Tori read as one round face whose two rows of facets may as well be two bands of cylinders or cones.
     pub also_bands: usize,
@@ -110,8 +110,9 @@ pub fn reconstruct_watched(
     if brep.bodies != 1 {
         return Err(format!("the mesh is {} separate bodies: reconstruct rebuilds one", brep.bodies).into());
     }
-    // two groups a place
-    let also_round = painted.groups.iter().filter(|g| g.typed_by == refine::ALSO_ROUND).count() / 2;
+    // two groups a place, or one
+    let typed = |by: &str| painted.groups.iter().filter(|g| g.typed_by == by).count();
+    let also_round = typed(refine::ALSO_ROUND) / 2 + typed(refine::ALSO_ONE_ROUND);
     let also_bands: Vec<f64> = painted
         .groups
         .iter()
