@@ -256,6 +256,49 @@ fn pick_extrude(h: &mut Harness, to: usize) {
     }
 }
 
+/// A cut shows its tool while its distance changes, and once it stands still the part it leaves,
+/// solid, with the original round it to pick on and nothing red. One that misses the part keeps
+/// its tool in sight.
+#[test]
+fn a_cut_shows_the_part_it_leaves_once_its_inputs_stand_still() {
+    let mut h = cube();
+    h.app.run("sketch.create", json!({"plane": {"face": [10, 5, 5]}, "project_edges": false})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [5, 5], "diameter": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    checked(&mut h);
+    let set = |h: &mut Harness, to: &str| {
+        if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *distance = to.into();
+        }
+        h.frames_after_preview(2);
+    };
+    // Whether the tool is drawn (see-through, through the part), and the bodies stood in for.
+    let shown = |h: &Harness| {
+        let pv = &h.app.preview;
+        let tool = pv.slot.lock().unwrap().as_ref().is_some_and(|s| !s.xray.is_empty());
+        (tool, pv.replaced.clone(), pv.originals.clone())
+    };
+    let base = || vec!["Base".to_string()];
+    pick_extrude(&mut h, CUT);
+    set(&mut h, "4 mm");
+    h.frames_after_preview(30);
+    assert_eq!(shown(&h), (true, vec![], vec![]), "away from the cube it cuts nothing: its tool stays");
+    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
+    set(&mut h, "5 mm");
+    assert_eq!(shown(&h), (true, vec![], vec![]), "its tool, while the inputs change");
+    h.frames_after_preview(30);
+    assert_eq!(shown(&h), (false, base(), base()), "{:?}", h.app.preview.error);
+    set(&mut h, "6 mm");
+    assert_eq!(shown(&h), (true, vec![], vec![]), "another distance brings the tool back");
+    h.frames_after_preview(30);
+    assert_eq!(shown(&h), (false, base(), base()));
+    ok(&mut h);
+    let volume = h.app.session.model.state().body("Base").unwrap().measure().unwrap().volume;
+    assert!((volume - (1000.0 - std::f64::consts::PI * 4.0 * 6.0)).abs() < 1e-3, "{volume}");
+}
+
 /// A Join picked by hand is evaluated ahead, off the window thread, and OK takes that evaluation
 /// rather than running the boolean again; New Body picked by hand runs nothing ahead (T-4536).
 #[test]
