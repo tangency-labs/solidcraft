@@ -388,3 +388,28 @@ fn a_low_cone_whose_hollowing_0_69_0_refused_is_hollowed_when_opened() {
     let want = hollowed_quarter_cone(50.0, 0.3, 2.0);
     assert!(rel(volume(&mut opened), want) < 1e-9, "rebuilt: {} vs {want}", volume(&mut opened));
 }
+
+/// #38008: `loft-round-wall-cyl-0.70.0.sc` and `loft-round-wall-cone-free-0.70.0.sc`, saved by the
+/// 0.70.0 release, are lofts between two circles about z, the upper one `H` up: radius 20 and 20 with
+/// H = 30, and 17.53 and 25.69 with H = 34.07. Edit Face moved the control point at the upper
+/// circle's corner at 45 degrees by (-0.2, -0.1, 0), on the cone with Convert to freeform. The wall
+/// was a spline of 2 x 9 points then and is a cylinder or cone of 9 x 2 now. The edit stays on it: the
+/// designs open as saved, and with H 5 more they have the volume 0.70.0 gave them, whose wall was
+/// the same surface; so they have with H as it was.
+#[test]
+fn an_edit_of_a_lofted_round_wall_saved_by_0_70_0_follows_the_loft() {
+    for (file, h, saved, taller) in [("cyl", 30.0, 37673.42600837174, 43952.33034310037), ("cone-free", 34.07, 50544.469477657796, 57962.20788060142)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-round-wall-{file}-0.70.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}, as saved: {} against {saved}", volume(&mut s));
+        s.settle_recheck(true);
+        for (h, want) in [(h + 5.0, taller), (h, saved)] {
+            run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+            let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+            assert!(refused.is_empty(), "{file}, H {h}: {refused:?}");
+            assert!(rel(volume(&mut s), want) < 1e-7, "{file}, H {h}: {} against {want}", volume(&mut s));
+        }
+    }
+}
