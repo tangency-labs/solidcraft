@@ -171,6 +171,7 @@ impl Fixture {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             length_format: None,
             first_end: None,

@@ -96,6 +96,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             length_format: None,
             first_end: None,
@@ -508,6 +509,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -555,6 +557,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -618,6 +621,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -684,6 +688,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -741,6 +746,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             length_format: None,
             first_end: None,
@@ -901,6 +907,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -990,6 +997,35 @@ fn a_dimension_saves_which_model_dimension_it_shows() {
     dim(&mut doubled, &length_id)["from_model"] = json!({"sketch": {"sketch": 3, "constraint": "c12"}});
     let read = Drawing::from_json(&doubled.to_string()).unwrap();
     assert_eq!(read.showing(&width), Some(linear.min(length)));
+}
+
+/// A dimension saves whose tolerance it shows (#39134), by the sketch dimension and never the
+/// tolerance; one that follows none writes nothing, an older drawing's has none, and the name keeps
+/// the rule of the one it shows. A model dimension the design doesn't have says nothing.
+#[test]
+fn a_dimension_saves_whose_tolerance_it_shows() {
+    let (mut d, [linear, ..]) = measured();
+    let id = ids::encode(linear);
+    let plain = file(&d);
+    assert_eq!(dim(&mut plain.clone(), &id).get("tolerance_from"), None, "none: not written");
+    let width = ModelDimension::Sketch { sketch: 3, constraint: "c12".into() };
+    let i = d.dimension_index(linear).unwrap();
+    Arc::make_mut(&mut d.dimensions[i]).tolerance_from = Some(width.clone());
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &id)["tolerance_from"], json!({"sketch": {"sketch": 3, "constraint": "c12"}}));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(read, d);
+    assert!(read.dimension(linear).unwrap().own().is_plain(), "the tolerance isn't copied");
+    assert_eq!(read.showing(&width), None, "it only borrows the tolerance: another may still show the dimension");
+    dim(&mut v, &id).as_object_mut().unwrap().remove("tolerance_from");
+    assert_eq!(v, plain, "an older drawing's reads with none");
+
+    let rule = format!("dimension {id}: the model dimension whose tolerance it shows is named in 1 to 256 bytes, without control characters");
+    for bad in [String::new(), "x".repeat(257), "c\n1".into()] {
+        let said = refused(&d, |v| dim(v, &id)["tolerance_from"] = json!({"sketch": {"sketch": 3, "constraint": bad}}));
+        assert!(said.ends_with(&rule), "{said}");
+    }
+    assert_eq!(Document::default().annotated(&width), None);
 }
 
 /// A model dimension's constraint id or parameter label is 1 to 256 bytes without control
@@ -1819,6 +1855,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         first_end: None,
         second_end: None,

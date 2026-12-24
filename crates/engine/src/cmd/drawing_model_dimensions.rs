@@ -7,7 +7,9 @@
 //! as `add` places one ([`placed`]) and kept only when it reads the model dimension's own value, so
 //! an edge the sketch didn't make is never taken for one it did. A dimension saves which model
 //! dimension it shows, and one a dimension of the drawing already shows is skipped, so each shows
-//! once. Everything added is one undo step; nothing is laid out beyond `add`'s default place.
+//! once. One that shows a sketch's dimension shows that one's tolerance, fit or exact mark too, read
+//! from the sketch each time ([`Dimension::tolerance_from`], #39134). Everything added is one undo
+//! step; nothing is laid out beyond `add`'s default place.
 
 use cad_geom::det::DetMath;
 use std::collections::HashSet;
@@ -78,7 +80,8 @@ pub static COMMANDS: &[CommandSpec] =
              distance between its two caps, a box's Length, Width and Height as the distance between its two faces along x, y or z, a \
              fillet's Radius and a hole's Diameter as the radial dimension of a circular edge of that size on a face it made (a hole's on a \
              view that sees that edge edge-on as the diameter between its wall's silhouettes), a cylinder's Height as the distance \
-             between its caps and its Radius as a cap edge's radius, or on a side view as its diameter between its silhouettes. Each is kept only when it reads the model dimension's value. reason is one \
+             between its caps and its Radius as a cap edge's radius, or on a side view as its diameter between its silhouettes. Each is kept only when it reads the model dimension's value. One that shows a sketch's dimension shows that one's tolerance, \
+             fit or role (sketch.dimension_tolerance) too, and follows it when it changes in the sketch. reason is one \
              of a closed list: already_shown (a dimension of the drawing shows it: shown_as), not_supported, driven (a driven sketch \
              dimension), not_face_on, not_found (no edge, corner or face, or several, at its points), not_drawn (the view doesn't \
              draw its body), unmeasurable, value_differs (what was found reads another value), in_component (a sketch or feature \
@@ -138,7 +141,9 @@ fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        match place(s, &mut staged, view, measure)? {
+        // Only a sketch's dimension has a tolerance or a role to show (#39134).
+        let follows = matches!(candidate.model, ModelDimension::Sketch { .. }).then(|| candidate.model.clone());
+        match place(s, &mut staged, view, measure, follows.as_ref())? {
             Ok(mut dimension) => {
                 dimension.from_model = Some(candidate.model);
                 let dimension = Arc::new(dimension);
@@ -161,18 +166,30 @@ fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `measure` placed on `view` as `drawing.dimension.add` places a dimension, when its view draws
 /// and measures it and it reads its model dimension's value; else the measure it falls back on,
-/// and failing that too, why the first is skipped.
-fn place(s: &mut Session, staged: &mut Drawing, view: u64, mut measure: Measure) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
+/// and failing that too, why the first is skipped. It shows the tolerance and role of `follows`.
+fn place(
+    s: &mut Session,
+    staged: &mut Drawing,
+    view: u64,
+    mut measure: Measure,
+    follows: Option<&ModelDimension>,
+) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
     let fallback = measure.or.take();
-    let first = place_one(s, staged, view, measure)?;
+    let first = place_one(s, staged, view, measure, follows)?;
     match (first, fallback) {
-        (Err(why), Some(other)) => Ok(place(s, staged, view, *other)?.map_err(|_| why)),
+        (Err(why), Some(other)) => Ok(place(s, staged, view, *other, follows)?.map_err(|_| why)),
         (first, _) => Ok(first),
     }
 }
 
 /// `measure` alone placed on `view`, as [`place`] places it.
-fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
+fn place_one(
+    s: &mut Session,
+    staged: &mut Drawing,
+    view: u64,
+    measure: Measure,
+    follows: Option<&ModelDimension>,
+) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
     let fit_sheet = matches!(measure.kind, DimensionKind::Radial { .. });
     let true_size = measure.true_size;
     let new = NewDimension {
@@ -188,6 +205,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         second_end: None,
         tolerance: None,
         role: None,
+        tolerance_from: follows.cloned(),
         choose_diameter: false,
         fit_sheet,
         clear_face_ends: false,
