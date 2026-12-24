@@ -454,6 +454,7 @@ impl Harness {
             // The face names the pointer's or a pick's light waits for.
             || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
+            || self.app.step_pmi_preview.busy()
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
             // The Form's workers: an answer (the source curves' "Updating preview…" line, a tool's
             // preview) moves the card's rows under a click.
