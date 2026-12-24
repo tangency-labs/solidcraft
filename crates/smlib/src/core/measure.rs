@@ -12,7 +12,7 @@ use solidcore_ops::PointLocation;
 use solidcore_ops::check::ValidityScope;
 
 use super::Body;
-use super::call::{ops_as, ops_on};
+use super::call::{ops_as, ops_on, ops_once};
 use crate::check::{CheckLevel, CheckReport};
 use crate::measure::{MassProperties, PointClass};
 use crate::{Error, Result};
@@ -39,6 +39,11 @@ pub(crate) fn mass_properties(body: &Body, relative_accuracy: f64) -> Result<Mas
     let accuracy = accuracy(relative_accuracy)?;
     let m = ops_as("mass_properties", &[("brep", body)], measure_error, || body.mass_properties(accuracy))?;
     Ok(MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products })
+}
+
+/// Whether the body surely encloses a positive volume ([`Body::clearly_encloses_volume`]).
+pub(crate) fn clearly_encloses_volume(body: &Body) -> Result<bool> {
+    ops_as("clearly_encloses_volume", &[("brep", body)], measure_error, || body.clearly_encloses_volume())
 }
 
 /// `smlib_brep_area`: every face counted once ([`Body::area`]).
@@ -209,7 +214,7 @@ pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> 
         CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
         CheckLevel::All => solidcore_ops::check::CheckLevel::All,
     };
-    let c = ops_as("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
+    let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 
