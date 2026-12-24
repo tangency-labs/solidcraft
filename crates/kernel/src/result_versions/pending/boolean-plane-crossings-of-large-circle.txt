@@ -1,1 +1,0 @@
-boolean: a plane that crosses a large torus just inside its top, the two crossings within 1e-4 of the tube's circle of each other but the tube farther than the intersection tolerance off the plane between them, cuts it in both circles, where one was lost and the result refused (#31834)
