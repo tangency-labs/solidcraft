@@ -1299,7 +1299,7 @@ pub(crate) fn point_to_point(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec2
 
 /// The Move window's Point to Point with more than one To point, which copies the entities to each
 /// (#36933). The 3D window has no From and To.
-fn several_destinations(inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
+pub(crate) fn several_destinations(inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
     !crate::sketch_move_ui::enabled(extra) && !items(inputs, 2).is_empty() && items(inputs, 3).len() > 1
 }
 
