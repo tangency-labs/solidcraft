@@ -714,6 +714,28 @@ pub fn tangent_reach(k: &Kernel, operands: &[&Brep], tol: f64) -> Result<f64> {
     })
 }
 
+/// Fourteen points round `at`, half of `within` from it: along the axes and along the diagonals.
+#[must_use]
+pub fn points_around(at: [f64; 3], within: f64) -> Vec<[f64; 3]> {
+    let [x, y, z] = at;
+    let by = 0.5 * within;
+    let diagonal = by / 3.0_f64.sqrt();
+    let mut points = Vec::new();
+    for side in [-1.0, 1.0] {
+        points.extend([
+            [x + side * by, y, z],
+            [x, y + side * by, z],
+            [x, y, z + side * by],
+        ]);
+        for up in [-diagonal, diagonal] {
+            for out in [-diagonal, diagonal] {
+                points.push([x + side * diagonal, y + up, z + out]);
+            }
+        }
+    }
+    points
+}
+
 /// `a` and `b`, the operands of a boolean of a part smaller than [`NORMAL_SIZE`] across, read
 /// at the zone tolerance SMLib gives a model of that size (tangency-labs/solidcore#3528). A
 /// fixed 1e-5 would make one of faces a hundredth of a 0.0015 part apart, and lose the slivers

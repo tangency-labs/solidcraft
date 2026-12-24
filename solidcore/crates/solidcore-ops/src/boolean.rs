@@ -20,7 +20,7 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, tangent_reach, CarriedTolerance,
+    matched_tolerances, points_around, sized_tolerances, tangent_reach, CarriedTolerance,
 };
 use solidcore::curve::curve::CurveKind;
 use solidcore::error::boolean::BooleanFailure;
@@ -876,6 +876,8 @@ impl Held {
             let points: Vec<([f64; 3], f64)> = held.iter().map(|&(p, tol, _)| (p, tol)).collect();
             located_in_void(k, &result, &points)
         };
+        let edge_lost =
+            |at, tol, of| self.outside_others(k, at, tol, of) && empty_around(k, &result, at, tol);
         let lost = self
             .points
             .iter()
@@ -885,7 +887,7 @@ impl Held {
                 self.on_edges
                     .iter()
                     .zip(in_void(&self.on_edges))
-                    .find(|&(&(at, tol, of), void)| void && self.outside_others(k, at, tol, of))
+                    .find(|&(&(at, tol, of), void)| void && edge_lost(at, tol, of))
             });
         match lost {
             Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
@@ -909,6 +911,19 @@ fn located_in_void(k: &Kernel, b: &Brep, points: &[([f64; 3], f64)]) -> Vec<bool
             )
         })
         .collect()
+}
+
+/// Whether the void of `b` goes on round the point `at`, which was located in it clear of the
+/// boundary by `tol`. If it is clear by that much, every point nearer than `tol` is in the void as
+/// well. One in the material or on the boundary shows that `at` was placed wrongly: a point on a
+/// ring's crest, where a flat face runs into the ring, was told to lie outside (#38554).
+fn empty_around(k: &Kernel, b: &Brep, at: [f64; 3], tol: f64) -> bool {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let near: Vec<([f64; 3], f64)> = points_around(at, tol)
+        .into_iter()
+        .map(|p| (p, body_tol))
+        .collect();
+    located_in_void(k, b, &near).iter().all(|&void| void)
 }
 
 /// Points inside the curved edges of `b`, each with its 3D zone tolerance: the middle of an edge
