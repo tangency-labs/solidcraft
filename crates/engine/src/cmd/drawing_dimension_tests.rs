@@ -224,6 +224,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         choose_diameter: false,
         fit_sheet: false,
         clear_face_ends: false,
+        clear_of_others: true,
     };
     let (dimension, read) = placed(&mut s, &mut record, ADD, new).unwrap().unwrap_or_else(|e| panic!("{}", e.error()));
     assert!(!before.contains(&dimension.id) && read.is_some_and(|r| r.status == Status::Ok));
@@ -391,8 +392,9 @@ fn offset_of(s: &mut Session, view: u64, kind: Value, more: Value) -> f64 {
 }
 
 /// A new linear, length or chain dimension sits on the side of its line away from the box: below
-/// the bottom edge, above the top one, left of the left one and right of the right one. Radial and
-/// angle dimensions keep +10.
+/// the bottom edge, above the top one, left of the left one and right of the right one. The right
+/// corners' dimension measures what the right edge's does, so it stands one set's spacing past
+/// that one's line (#29387). Radial and angle dimensions keep +10.
 #[test]
 fn a_new_dimension_sits_away_from_what_it_measures() {
     let (mut s, view) = front_view();
@@ -401,12 +403,17 @@ fn a_new_dimension_sits_away_from_what_it_measures() {
     assert_eq!(offset(json!({"length": {"edge": [40, 0, 30]}})), 10.0, "above the top edge");
     assert_eq!(offset(json!({"length": {"edge": [0, 0, 15]}})), 10.0, "left of the left edge");
     assert_eq!(offset(json!({"length": {"edge": [80, 0, 15]}})), -10.0, "right of the right edge");
-    assert_eq!(offset(json!({"linear": {"a": [80, 0, 0], "b": [80, 0, 30], "direction": "vertical"}})), -10.0, "the right corners");
+    assert_eq!(
+        offset(json!({"linear": {"a": [80, 0, 0], "b": [80, 0, 30], "direction": "vertical"}})),
+        -17.0,
+        "the right corners, past the right edge's line"
+    );
     assert_eq!(offset(json!({"angle": {"a": [40, 0, 0], "b": [0, 0, 15]}})), 10.0, "an angle keeps +10");
 }
 
 /// An L-shape's view isn't centred on its outline's middle, so the material decides: right of the
-/// step's upright edge (on the middle's own upright line) and above its flat one. A line with
+/// step's upright edge (on the middle's own upright line) and above its flat one, whose line stands two
+/// set spacings farther out, off the upright one's text (#29387). A line with
 /// material on both sides goes away from the middle of the view's box.
 #[test]
 fn an_l_shapes_inner_edges_take_the_open_side() {
@@ -416,7 +423,7 @@ fn an_l_shapes_inner_edges_take_the_open_side() {
     let (mut s, view) = drawn_from_the_front(s);
     let mut offset = |kind: Value| offset_of(&mut s, view, kind, json!({}));
     assert_eq!(offset(json!({"length": {"edge": [40, 0, 45]}})), -10.0, "right of the upright inner edge");
-    assert_eq!(offset(json!({"length": {"edge": [60, 0, 30]}})), 10.0, "above the flat inner edge");
+    assert_eq!(offset(json!({"length": {"edge": [60, 0, 30]}})), 24.0, "above the flat inner edge, past the upright one's text");
     let across = json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 30], "direction": "horizontal"}});
     assert_eq!(offset(across), -10.0, "inside the part, away from the box's middle (40, 30)");
     let bottom = json!({"chain": {"points": [[0, 0, 0], [40, 0, 30], [80, 0, 0]], "direction": "horizontal"}});
@@ -425,7 +432,8 @@ fn an_l_shapes_inner_edges_take_the_open_side() {
 
 /// A slot's floor and walls have their material on the side the middle of the view's box would
 /// send them, so only the material puts them in the open: above the floor, into the slot from
-/// each wall.
+/// each wall. The 20 mm slot puts both walls' lines 10 mm in on one line down its middle, so the
+/// second stands one set's spacing past the first one's line, still in the slot (#29387).
 #[test]
 fn a_slots_floor_and_walls_take_the_open_side() {
     let mut s = Session::default();
@@ -435,7 +443,23 @@ fn a_slots_floor_and_walls_take_the_open_side() {
     let mut offset = |kind: Value| offset_of(&mut s, view, kind, json!({}));
     assert_eq!(offset(json!({"length": {"edge": [30, 0, 10]}})), 10.0, "above the floor, below the box's middle (30, 20)");
     assert_eq!(offset(json!({"length": {"edge": [20, 0, 25]}})), -10.0, "right of the left wall");
-    assert_eq!(offset(json!({"length": {"edge": [40, 0, 25]}})), 10.0, "left of the right wall");
+    assert_eq!(offset(json!({"length": {"edge": [40, 0, 25]}})), 17.0, "left of the right wall, past the left wall's line");
+}
+
+/// The slot's walls, then its floor, with no offset (#29387): at the usual 10 mm the floor's line
+/// crosses both walls' texts at right angles. Two set spacings on it is clear of them, and Check
+/// Drawing lists nothing.
+#[test]
+fn a_slots_floor_added_after_its_walls_steps_off_their_texts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 50, "height": 35, "corner": [20, -5, 10], "operation": "cut", "targets": ["Block"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let offsets = [[20, 0, 25], [40, 0, 25], [30, 0, 10]].map(|edge| offset_of(&mut s, view, json!({"length": {"edge": edge}}), json!({})));
+    let reply = run_check(&mut s);
+    let listed: Vec<&Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "overlapping_annotations").collect();
+    assert!(listed.is_empty(), "{offsets:?} {listed:?}");
+    assert_eq!(offsets, [-10.0, 17.0, 24.0]);
 }
 
 /// A line through the middle of the view's box with material on both sides (a symmetric pair of
@@ -453,6 +477,145 @@ fn an_offset_given_keeps_its_sign() {
     let (mut s, view) = front_view();
     assert_eq!(offset_of(&mut s, view, json!({"length": {"edge": [40, 0, 0]}}), json!({"offset_mm": 10})), 10.0, "into the box");
     assert_eq!(offset_of(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}), json!({"offset_mm": -5})), -5.0, "into the box");
+}
+
+/// A block 50 x 40 x 30 mm with a 10 x 10 mm notch cut across its front bottom edge from x 20 to
+/// 30, drawn from the front at 1:1: corners along its bottom at x 0, 20, 30 and 50.
+fn notched_front_view() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 10, "corner": [20, 0, 0], "operation": "cut", "targets": ["Block"]}));
+    drawn_from_the_front(s)
+}
+
+/// Each text box and dimension line of an added dimension's layout, each as the box round it.
+fn laid_out(added: &Value) -> (Vec<Aabb2>, Vec<Aabb2>) {
+    let boxed = |points: &Value| {
+        let mut round = Aabb2::EMPTY;
+        points.as_array().unwrap().iter().for_each(|p| round.add(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap())));
+        round
+    };
+    let layout = &added["layout"];
+    let all = |key: &str| layout[key].as_array().unwrap_or_else(|| panic!("no {key}: {added}")).iter().map(boxed).collect::<Vec<_>>();
+    (all("text_boxes"), all("dimension_lines"))
+}
+
+/// Whether two boxes share area or, as a horizontal or vertical line's flat box, lie along each
+/// other for more than a point.
+fn collide(a: &Aabb2, b: &Aabb2) -> bool {
+    let shared = a.intersection(b).size();
+    let (across, along) = (shared.x.min(shared.y), shared.x.max(shared.y));
+    across > -1e-6 && along > 1e-3
+}
+
+/// The issue's case (#29387): a chain and a baseline set added one after the other along the
+/// block's bottom, with no offset, put the second on the first one's dimension line, its texts on
+/// top of the chain's. The second now stands one set's spacing (7 mm at 3.5 mm text) farther out,
+/// and a length dimension of the bottom's first edge goes past both sets' lines. Nothing any of
+/// them draws lies on another's line or text. An offset given is kept as given.
+#[test]
+fn a_default_dimension_stands_clear_of_the_dimensions_already_on_its_side() {
+    let (mut s, view) = notched_front_view();
+    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [20, 0, 0], [30, 0, 0], [50, 0, 0]], "direction": "horizontal"}}));
+    let baseline = add(&mut s, view, json!({"baseline": {"origin": [0, 0, 0], "targets": [[20, 0, 0], [50, 0, 0]], "direction": "horizontal"}}));
+    let length = add(&mut s, view, json!({"length": {"edge": [10, 0, 0]}}));
+    let offsets: Vec<f64> = [&chain, &baseline, &length].iter().map(|added| added["record"]["offset_mm"].as_f64().unwrap()).collect();
+    assert_eq!(offsets, [-10.0, -17.0, -31.0], "below the block, each past the lines already there");
+    let all = [&chain, &baseline, &length].map(laid_out);
+    for (i, (texts, lines)) in all.iter().enumerate() {
+        for (other_texts, other_lines) in all.iter().skip(i + 1) {
+            let clash = texts.iter().any(|t| other_texts.iter().any(|o| collide(t, o)));
+            assert!(!clash, "texts share area: {chain} {baseline} {length}");
+            let clash = lines.iter().any(|l| other_lines.iter().any(|o| collide(l, o)));
+            assert!(!clash, "dimension lines lie along each other: {chain} {baseline} {length}");
+        }
+    }
+    let given = offset_of(
+        &mut s,
+        view,
+        json!({"baseline": {"origin": [0, 0, 0], "targets": [[20, 0, 0], [50, 0, 0]], "direction": "horizontal"}}),
+        json!({"offset_mm": -10}),
+    );
+    assert_eq!(given, -10.0, "an offset given is kept, on another's line or not");
+    let above = add(&mut s, view, json!({"length": {"edge": [25, 0, 30]}}));
+    assert_eq!(above["record"]["offset_mm"], json!(10.0), "nothing above the block: the usual offset");
+}
+
+/// A tester's case on #29387, a stand-in for a general arrangement's 3500 mm beam at 1:20 with
+/// 2.5 mm texts: two lugs on top, their holes' centres 4 mm above its top edge on paper. With no
+/// offset given, a chain along the top (y 164.25), the overall width (169.25) and then a baseline set
+/// from the same end to the hole centres. The set's nearest line starts from the hole centres, so its
+/// default place (168.25) is 1 mm under the overall's line, which runs along the foot of its text,
+/// though no line of one lies along the other's. It steps out to 173.25. Given that default place as
+/// its offset, Check Drawing lists the text the overall's line runs on.
+#[test]
+fn a_default_baseline_set_keeps_its_distance_from_an_overall_dimensions_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 3500, "width": 100, "height": 300, "body_name": "Beam"}));
+    for x in [400, 2900] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 200, "width": 20, "height": 160, "corner": [x, 40, 300], "operation": "join", "targets": ["Beam"]}),
+        );
+    }
+    for x in [500, 3000] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 30, "height": 20, "base": [x, 40, 380], "axis": "Y", "operation": "cut", "targets": ["Beam"]}),
+        );
+    }
+    run(&mut s, "drawing.create", json!({"text_height": 2.5}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:20", "position_mm": [210, 150.75]}))["view"].clone();
+    let add = |s: &mut Session, kind: Value, more: Value| {
+        let mut p = json!({"view": view, "kind": kind});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(s, ADD, p)
+    };
+    // The heights of a dimension's level dimension lines on the sheet, lowest first.
+    let heights = |added: &Value| {
+        let lines = added["layout"]["dimension_lines"].as_array().unwrap().iter();
+        let mut heights: Vec<f64> = lines.map(|line| (line[0][1].as_f64().unwrap() * 100.0).round() / 100.0).collect();
+        heights.sort_by(f64::total_cmp);
+        heights.dedup();
+        heights
+    };
+    let chain = add(
+        &mut s,
+        json!({"chain": {"points": [[0, 0, 300], [400, 40, 300], [3100, 40, 300], [3500, 0, 300]], "direction": "horizontal"}}),
+        json!({}),
+    );
+    let overall = add(&mut s, json!({"overall": {"body": "Beam"}}), json!({}));
+    let set =
+        json!({"baseline": {"origin": [0, 0, 300], "targets": [{"centre": [530, 40, 380]}, {"centre": [3030, 40, 380]}], "direction": "horizontal"}});
+    let baseline = add(&mut s, set.clone(), json!({}));
+    assert_eq!((heights(&chain), heights(&overall)), (vec![164.25], vec![169.25]), "{chain} {overall}");
+    assert_eq!(heights(&baseline), [173.25, 178.25], "{baseline}");
+    let listed = |s: &mut Session| {
+        let reply = run_check(s);
+        let findings = reply["findings"].as_array().unwrap().iter();
+        findings.filter(|f| f["kind"] == "overlapping_annotations").map(|f| (f["object"]["id"].clone(), f["why"].clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&mut s), [], "the placed set is clear");
+    // An ordinate set added after them steps its numbers past their lines too.
+    let ordinate =
+        json!({"ordinate": {"origin": [0, 0, 300], "targets": [{"centre": [530, 40, 380]}, {"centre": [3030, 40, 380]}], "direction": "horizontal"}});
+    let ordinate = add(&mut s, ordinate, json!({}));
+    assert!(ordinate["record"]["offset_mm"].as_f64().unwrap() > 10.0, "{ordinate}");
+    assert_eq!(listed(&mut s), [], "the ordinate set is clear");
+    run(&mut s, "edit.undo", json!({}));
+    // The set where it would stand by default, under the overall's line.
+    run(&mut s, "edit.undo", json!({}));
+    let tight = add(&mut s, set, json!({"offset_mm": 10}));
+    assert_eq!(heights(&tight), [168.25, 173.25], "{tight}");
+    let why = format!("a dimension line of dimensions: {} runs over its text", overall["dimension"].as_str().unwrap());
+    assert_eq!(listed(&mut s), [(tight["dimension"].clone(), json!(why))]);
+}
+
+fn run_check(s: &mut Session) -> Value {
+    s.execute("drawing.check", &json!({})).unwrap()
 }
 
 /// At the upper-right sheet edge the unbroken 80 mm span extends 20 mm past the drawing space.
@@ -2136,9 +2299,11 @@ fn new_face_dimensions_clear_the_farther_end_on_either_side() {
             let (a, b) = if reverse { (b, a) } else { (a, b) };
             json!({"faces":{"a":a, "b":b}})
         };
-        // Sharing the boss face must not put either line inside the plate. Separating colliding
-        // texts is a different layout decision; this correction does not stagger the lines.
+        // Sharing the boss face must not put either line inside the plate. Each default add is on a
+        // view of its own: a second one on the same view steps out past the first (#29387), which
+        // is not what this checks.
         for z in [0, 8] {
+            let (mut s, view) = unequal_width_faces(scale, 40.0);
             let added = add(&mut s, view, kind(z, false));
             let value = (22 - z) as f64;
             reads(&added, value, &format!("{value:.2}"));
@@ -2160,15 +2325,42 @@ fn new_face_dimensions_clear_the_farther_end_on_either_side() {
                 );
             }
         }
+        let (mut s, view) = unequal_width_faces(scale, 40.0);
         let equal = add(&mut s, view, json!({"faces":{"a":[5,5,0], "b":[5,5,8]}}));
         reads(&equal, 8.0, "8.00");
         dimension_line_at_x(&equal, 200.0 - 40.0 * factor - 10.0);
         assert_eq!(equal["record"]["offset_mm"], json!(10.0), "equal ends need no conversion");
+        let (mut s, view) = unequal_width_faces(scale, 40.0);
         let overall = add(&mut s, view, json!({"overall":{"body":"Plate", "direction":"vertical"}}));
         reads(&overall, 22.0, "22.00");
         assert!(overall["record"]["kind"]["faces"].is_object());
         dimension_line_at_x(&overall, 200.0 - 40.0 * factor - 10.0);
     }
+}
+
+/// A second default overall dimension, on a view with room for one line on its left: the left side has no
+/// place left that fits, so it turns to the right, and keeps the clearance the right side needs
+/// (#29387). At 2:1 the plate runs 80 mm each way of the view's centre and the boss's top face from -44
+/// to +4. Left, the line stands from the midpoint of the ends at -80 and -44 (-62), so 10 past the plate's
+/// end is offset 28; right, the midpoint of the ends at 80 and 4 is 42, so 10 past the plate's end
+/// (x 90) is offset 48. The stored left offset 28, mirrored, would put the line at 42 + 28 = 70 from the
+/// centre, 10 mm inside the plate's right end.
+#[test]
+fn a_second_overall_face_dimension_turns_to_the_right_with_the_right_sides_clearance() {
+    let (mut s, view) = unequal_width_faces("2:1", 30.0);
+    let room = s.drawing("test").unwrap().sheets[0].drawing_space().unwrap();
+    // The first line, 90 left of the centre, is 8 from the room's edge: its text and extension lines fit
+    // there, and one step (7 mm) further out does not.
+    let centre_x = room.min.x + 98.0;
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(view),"set":{"place":{"at":[centre_x,150.0]}}}));
+    let overall_kind = json!({"overall":{"body":"Plate","direction":"vertical"}});
+    let first = add(&mut s, view, overall_kind.clone());
+    dimension_line_at_x(&first, centre_x - 90.0);
+    assert!((first["record"]["offset_mm"].as_f64().unwrap() - (28.0)).abs() < 1e-6, "{first}");
+    let second = add(&mut s, view, overall_kind);
+    reads(&second, 22.0, "22.00");
+    dimension_line_at_x(&second, centre_x + 90.0);
+    assert!((second["record"]["offset_mm"].as_f64().unwrap() - (-48.0)).abs() < 1e-6, "{second}");
 }
 
 #[test]

@@ -453,6 +453,132 @@ fn overlapping_views_exclude_contact_and_report_each_view_once_in_order() {
     assert_eq!(of_kind(&checked(&mut s, json!({})), "overlapping_views").len(), 3);
 }
 
+/// Two dimensions of one view whose texts are drawn over each other (#29387): a chain and a
+/// baseline set along a notched block's bottom, both given the same offset, print 20.00 twice in
+/// one place. Each is listed as overlapping annotations, naming the other. A third dimension above
+/// the block, clear of both, isn't; nor is anything before the second set is added.
+#[test]
+fn dimension_texts_drawn_over_each_other_in_one_view_are_listed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 10, "corner": [20, 0, 0], "operation": "cut", "targets": ["Block"]}));
+    let (sheet, view) = drawn(&mut s);
+    let view = ids::encode(view);
+    let add = |s: &mut Session, kind: Value, offset: f64| {
+        run(s, "drawing.dimension.add", json!({"view": view, "kind": kind, "offset_mm": offset}))["dimension"].clone()
+    };
+    let chain = add(&mut s, json!({"chain": {"points": [[0, 0, 0], [20, 0, 0], [30, 0, 0], [50, 0, 0]], "direction": "horizontal"}}), -10.0);
+    let top = add(&mut s, json!({"length": {"edge": [25, 0, 30]}}), 10.0);
+    assert!(of_kind(&checked(&mut s, json!({})), "overlapping_annotations").is_empty());
+    let baseline = add(&mut s, json!({"baseline": {"origin": [0, 0, 0], "targets": [[20, 0, 0], [50, 0, 0]], "direction": "horizontal"}}), -10.0);
+    let reply = checked(&mut s, json!({}));
+    let listed: Vec<&Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "overlapping_annotations").collect();
+    let mut pair = [chain.clone(), baseline.clone()];
+    pair.sort_by_key(id);
+    let expected: Vec<Value> = pair
+        .iter()
+        .map(|one| {
+            let other = pair.iter().find(|other| *other != one).unwrap();
+            json!({"kind": "overlapping_annotations", "sheet": ids::encode(sheet), "object": {"kind": "dimension", "id": one},
+                "why": format!("its text is drawn over the text of dimensions: {}", other.as_str().unwrap())})
+        })
+        .collect();
+    assert_eq!(listed, expected.iter().collect::<Vec<_>>(), "{reply}");
+    assert!(!of_kind(&reply, "overlapping_annotations").contains(&named("dimension", &top)), "{reply}");
+    assert!(reply["counts"].as_array().unwrap().contains(&json!({"kind": "overlapping_annotations", "count": 2})), "{reply}");
+}
+
+/// The issue's first case (#29387): a shaft's front view and its section A-A, a Ø40 and a Ø20
+/// cylinder dimension added with no offset, one in each view. Placement doesn't look at other views,
+/// so both stand 10 mm past their own ends and their texts, a little over 6 mm apart, are drawn over
+/// each other across the two views. Each is listed as overlapping annotations, naming the other. The
+/// shaft is a stand-in from the issue's prose: Ø40 and Ø20 steps of 60 mm along Z, the front view
+/// at 1:2, the section of the top view at 1:4 beside it.
+#[test]
+fn texts_of_two_views_drawn_over_each_other_are_listed_naming_each_other() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": "Z", "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 60, "base": [0, 0, 60], "axis": "Z", "operation": "join", "targets": ["Shaft"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let base = |s: &mut Session, view: &str, scale: &str, at: [f64; 2]| {
+        run(s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": view, "scale": scale, "position_mm": at}))["view"].clone()
+    };
+    let top = base(&mut s, "top", "1:4", [100.0, 250.0]);
+    let front = base(&mut s, "front", "1:2", [100.0, 150.0]);
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": top, "line": {"kind": "full", "points": [[-30.0, 0.0], [30.0, 0.0]], "arrows": "left"}, "place": {"at": [118.0, 135.0]}}),
+    )["view"]
+        .clone();
+    // A point on each step's side facing the front view, 30 degrees round from the front.
+    let (on_wide, on_narrow) = ([0.0, -17.32, 30.0], [0.0, -8.66, 90.0]);
+    let wide = run(&mut s, "drawing.dimension.add", json!({"view": front, "kind": {"cylinder": {"face": on_wide}}}));
+    let narrow = run(&mut s, "drawing.dimension.add", json!({"view": section, "kind": {"cylinder": {"face": on_narrow}}}));
+    assert_eq!((wide["text"].as_str(), narrow["text"].as_str()), (Some("Ø40.00"), Some("Ø20.00")), "{wide} {narrow}");
+    let reply = checked(&mut s, json!({}));
+    let listed: Vec<&Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "overlapping_annotations").collect();
+    let mut pair = [wide["dimension"].clone(), narrow["dimension"].clone()];
+    pair.sort_by_key(id);
+    let expected: Vec<Value> = pair
+        .iter()
+        .map(|one| {
+            let other = pair.iter().find(|other| *other != one).unwrap();
+            json!({"kind": "overlapping_annotations", "sheet": ids::encode(sheet), "object": {"kind": "dimension", "id": one},
+                "why": format!("its text is drawn over the text of dimensions: {}", other.as_str().unwrap())})
+        })
+        .collect();
+    assert_eq!(listed, expected.iter().collect::<Vec<_>>(), "{reply}");
+}
+
+/// Texts on a slant are compared along their baselines: two dimensions of a 45° chamfer's edge,
+/// the second stood a set's spacing past the first by add, aren't drawn over each other, though the
+/// upright boxes round their texts would share area.
+#[test]
+fn stacked_dimensions_on_a_slant_are_not_listed_as_overlapping() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Block", "edges": [[50, 20, 30]], "distance": 10}));
+    let (_, view) = drawn(&mut s);
+    let first = length(&mut s, view, [45.0, 0.0, 25.0]);
+    let second = length(&mut s, view, [45.0, 0.0, 25.0]);
+    let offset = |dimension: &Value| {
+        let id = ids::decode(dimension.as_str().unwrap()).unwrap();
+        s.drawing("test").unwrap().dimension(id).unwrap().offset_mm
+    };
+    assert_eq!((offset(&first).abs(), offset(&second).abs()), (10.0, 17.0), "the second stands past the first");
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_annotations").is_empty(), "{reply}");
+}
+
+/// A dimension line run along another's text is listed on the dimension whose text it is. An
+/// extension line crossing another's text, and a dimension's own lines by its text, aren't: a stepped
+/// block's overall width, then its step's length with its line farther out, whose extension line runs
+/// up through the width's text, list nothing; a second length, its line 1 mm above the width's, at
+/// the foot of the width's text, does.
+#[test]
+fn a_dimension_line_over_anothers_text_is_listed_and_an_extension_line_over_it_is_not() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 10], "operation": "join", "targets": ["Block"]}));
+    let (_, view) = drawn(&mut s);
+    let level = |s: &mut Session, a: [f64; 3], b: [f64; 3], offset: f64| {
+        let kind = json!({"linear": {"a": a, "b": b, "direction": "horizontal"}});
+        run(s, "drawing.dimension.add", json!({"view": ids::encode(view), "kind": kind, "offset_mm": offset}))["dimension"].clone()
+    };
+    // The width's line is 25 above the middle of its corners, z = 15; the others stand above z = 20.
+    let width = level(&mut s, [0.0, 0.0, 20.0], [100.0, 0.0, 10.0], 25.0);
+    level(&mut s, [0.0, 0.0, 20.0], [50.0, 0.0, 20.0], 40.0);
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_annotations").is_empty(), "{reply}");
+    let along = level(&mut s, [0.0, 0.0, 20.0], [50.0, 0.0, 20.0], 21.0);
+    let reply = checked(&mut s, json!({}));
+    let why = format!("a dimension line of dimensions: {} runs over its text", along.as_str().unwrap());
+    let expected = ("dimension".to_string(), width.as_str().unwrap().to_string(), why);
+    assert_eq!(whys(&reply, "overlapping_annotations"), [expected], "{reply}");
+}
+
 /// A held drawing still shows the separated views until Update draws the larger plate.
 #[test]
 fn overlapping_views_are_checked_as_the_deferred_sheet_shows_them() {

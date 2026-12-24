@@ -191,6 +191,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         choose_diameter: false,
         fit_sheet,
         clear_face_ends: false,
+        clear_of_others: false,
     };
     let (dimension, read) = match placed(s, staged, FROM_MODEL, new)? {
         Ok(placed) => placed,
