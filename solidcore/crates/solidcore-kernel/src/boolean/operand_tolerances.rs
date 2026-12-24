@@ -179,7 +179,6 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
 /// that could meet inside the box leave nothing of that and do not count, whatever their angle.
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
-    let widest = a.tolerance().max(b.tolerance());
     let mut a_box = None;
     for fa in a.faces().ids() {
         k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
@@ -205,12 +204,17 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
             // gamma(12) also covers normal length and the final subtraction.
             let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
             let mut separation = gap - round;
-            if n.cross(m).length() != 0.0 {
-                // The box is only worth taking for a gap that asks for a finer zone.
+            // An offset inside either face's declared coincidence reach is
+            // already one place, not a feature to resolve more finely. In
+            // particular, tightening to a fraction of such an offset would
+            // invalidate the absorbed vertex balls used at curved seams.
+            let size = ap.origin().length().max(bp.origin().length());
+            let coincidence =
+                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
+            // What a lean adds only narrows the gap.
+            if separation > coincidence && n.cross(m).length() != 0.0 {
                 let m_len = m.length();
-                if !(m_len.is_finite() && m_len > 0.0)
-                    || zone_tolerance(FEATURE_MARGIN * separation) >= widest
-                {
+                if !(m_len.is_finite() && m_len > 0.0) {
                     continue;
                 }
                 let a_box = match a_box {
@@ -223,13 +227,6 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
                 let lean = (m - n).length().min((m + n).length()) + gamma(12);
                 separation -= lean * a_box.max_distance_to_point(bp.origin());
             }
-            // An offset inside either face's declared coincidence reach is
-            // already one place, not a feature to resolve more finely. In
-            // particular, tightening to a fraction of such an offset would
-            // invalidate the absorbed vertex balls used at curved seams.
-            let size = ap.origin().length().max(bp.origin().length());
-            let coincidence =
-                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
             if separation > coincidence {
                 smallest = smallest.min(separation);
             }
@@ -909,9 +906,10 @@ mod tests {
 
     /// #32094: a block and the same block lifted to overlap it by `gap`, turned together. Their
     /// normals lean by a rounding, and the gap between the first one's top and the other's
-    /// bottom is still found, less at most what that lean adds across the block. Lifted by a
-    /// plane that really leans, by `lean` about an edge of the top, the two meet there and
-    /// bound no gap.
+    /// bottom is still found, less at most what that lean adds across the block. A block whose
+    /// bottom really leans, and meets the top inside it, bounds no gap. One whose bottom lies
+    /// 1.2e-4 deep at one end of the top and 8e-5 at the other does, though 1.2e-4 alone, eight
+    /// times the default zone and more, would ask for no finer one.
     #[test]
     fn supports_leaning_by_a_rounding_bound_the_gap_between_them() {
         use crate::geom::axis2_placement::Axis2Placement;
@@ -932,24 +930,35 @@ mod tests {
                     transform(&mut k, &mut b, placement, None, false).unwrap();
                     b
                 };
+                // a block whose bottom is `deep` under the top at one end, and `rise` less at
+                // the other
+                let leaning = |deep: f64, rise: f64| {
+                    Axis2Placement::new(
+                        at + turn.transform_vector(Point3::new(0.0, 0.0, height - deep)),
+                        turn.transform_vector(Point3::new(1.0, 0.0, rise / size)),
+                        turn.transform_vector(Point3::Y),
+                    )
+                };
                 let gap = 2e-5;
                 let a = block(Point3::ZERO, &turn);
-                let b = block(Point3::new(0.0, 0.0, height - gap), &turn);
-                let lean = 2.0 * gap / size;
-                let leaning = Axis2Placement::new(
-                    at + turn.transform_vector(Point3::new(0.0, 0.0, height - gap)),
-                    turn.transform_vector(Point3::new(1.0, 0.0, lean)),
-                    turn.transform_vector(Point3::Y),
-                );
-                let wedge = block(Point3::ZERO, &leaning);
-                let found = distinct_parallel_planes(&k, &a, &b).unwrap();
+                let lifted = block(Point3::new(0.0, 0.0, height - gap), &turn);
+                let crossing = block(Point3::ZERO, &leaning(gap, 2.0 * gap));
+                let apart = block(Point3::ZERO, &leaning(1.2e-4, 4e-5));
+                let bound = |b: &Brep| distinct_parallel_planes(&k, &a, b).unwrap();
+                let found = bound(&lifted);
                 // Coordinates to 2.1e5 are held to 2.9e-11, a frame's axes to a few 1e-16.
                 assert!(
                     found <= gap + 1e-9 && found > gap - 1e-9,
                     "size {size} at {at:?}: {found:e}"
                 );
-                let met = distinct_parallel_planes(&k, &a, &wedge).unwrap();
+                let met = bound(&crossing);
                 assert!(met > 1e-3 * size, "size {size} at {at:?}: {met:e}");
+                // no more than the planes' least distance over the top, and past a contact
+                let least = bound(&apart);
+                assert!(
+                    least <= 8e-5 + 1e-9 && least > 2e-5,
+                    "size {size} at {at:?}: {least:e}"
+                );
             }
         }
     }

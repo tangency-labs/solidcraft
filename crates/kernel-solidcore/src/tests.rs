@@ -6598,10 +6598,10 @@ fn turned_blocks_overlapping_by_a_hair_keep_the_slab() {
                 let b = b.unwrap_or_else(|| panic!("{what} at scale {scale}, moved by {by:?}: nothing left"));
                 assert!(b.validity().is_empty(), "{what} at scale {scale}, moved by {by:?}: {:?}", b.validity());
                 let volume = measure(&b).unwrap().volume;
-                // Coordinates to 2.1e5 are held to 2.9e-11: a few 1e-6 of the slab, and the
-                // same length over the smallest block's 0.25 for the rest.
-                let within = if want == slab { 1e-4 } else { 1e-8 } * want;
-                assert!((volume - want).abs() < within, "{what} at scale {scale}, moved by {by:?}: {volume} vs {want}");
+                // Coordinates to 2.1e5 are held to 2.9e-11, which moves a face by a few 1e-6 of
+                // the overlap. Measured against the slab for every body, so that a block with
+                // the slab still on it, or without it where it belongs, doesn't pass.
+                assert!((volume - want).abs() < 1e-4 * slab, "{what} at scale {scale}, moved by {by:?}: {volume} vs {want}");
             };
             for (op, want) in [(BoolOp::Intersect, slab), (BoolOp::Cut, block - slab), (BoolOp::Union, 2.0 * block - slab)] {
                 let got = boolean(&a, &b, op).unwrap_or_else(|e| panic!("{op:?} at scale {scale}, moved by {by:?}: {e}"));
