@@ -893,6 +893,110 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert_eq!(r["intended"][0]["reason"], "a buffer it may press into", "{r}");
 }
 
+fn round_part(s: &mut Session, name: &str, base: [f64; 3], axis: [f64; 3], radius: f64, height: f64) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": name}));
+    run(s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": radius, "height": height}));
+}
+
+fn clearance_joint(s: &mut Session, moving: &str, kind: &str, axis: [f64; 3]) {
+    run(s, "joint.as_built", json!({"type": kind, "a": 0, "b": moving, "at": {"occurrence": 0, "point": [0, 0, 0], "z": axis}, "name": "Clearance"}));
+}
+
+fn clearance_sweep(s: &mut Session, report_gaps: bool) -> Value {
+    let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 40, "step": 5, "report_gaps": report_gaps}));
+    assert!(r["stopped_by"].is_null(), "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 9, "{r}");
+    assert_eq!(num(&samples[8]["value"]), 40.0, "{r}");
+    r
+}
+
+fn check_clearance_samples(r: &Value, distance: impl Fn(f64) -> f64) {
+    let accuracy = num(&r["gap_tolerance_mm"]);
+    for sample in r["samples"].as_array().unwrap() {
+        let expected = distance(num(&sample["value"]));
+        let measured = num(&sample["min_gap_mm"]);
+        assert!((measured - expected).abs() <= accuracy, "{sample}: expected {expected} mm within {accuracy} mm");
+    }
+}
+
+#[test]
+fn curved_clearance_sweep_between_parallel_cylinders() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0, 0.0, 0.0], axis, 10.0, 70.0);
+    round_part(&mut s, "Moving", [30.0, 3.0, 5.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 909_f64.sqrt() - 20.0);
+}
+
+#[test]
+fn curved_clearance_sweep_along_a_plate() {
+    let mut s = Session::default();
+    block(&mut s, "Plate", [-20.0, -20.0, 0.0], [20.0, 40.0, 70.0]);
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Moving", [13.0, 0.0, 5.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 3.0);
+}
+
+fn shaft_in_tube(bore: f64, shaft: f64) -> Session {
+    let mut s = Session::default();
+    let axis = [1.0, 0.0, 0.0];
+    round_part(&mut s, "Tube", [0.0, 0.0, 0.0], axis, 20.0, 60.0);
+    run(&mut s, "solid.cylinder", json!({"base": [-1, 0, 0], "axis": axis, "radius": bore, "height": 62, "operation": "cut"}));
+    round_part(&mut s, "Shaft", [5.0, 0.0, 0.0], axis, shaft, 20.0);
+    clearance_joint(&mut s, "Shaft", "slider", axis);
+    s
+}
+
+#[test]
+fn curved_clearance_sweep_reports_the_bolt_gap() {
+    let mut s = shaft_in_tube(5.5, 5.0);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 0.5);
+}
+
+#[test]
+fn curved_clearance_sweep_moves_the_bolt_without_reporting_gaps() {
+    let mut s = shaft_in_tube(5.5, 5.0);
+    clearance_sweep(&mut s, false);
+}
+
+#[test]
+fn curved_clearance_sweep_between_a_roller_and_an_eccentric_cam() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Roller", [30.0, 3.0, 0.0], axis, 10.0, 20.0);
+    round_part(&mut s, "Cam", [2.0, 0.0, 0.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Cam", "revolute", axis);
+    let r = clearance_sweep(&mut s, true);
+    check_clearance_samples(&r, |angle| {
+        let (sin, cos) = angle.to_radians().det_sin_cos();
+        (30.0 - 2.0 * cos).det_hypot(3.0 - 2.0 * sin) - 20.0
+    });
+}
+
+#[test]
+fn curved_clearance_sweep_moves_the_piston_without_reporting_gaps() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    clearance_sweep(&mut s, false);
+}
+
+#[test]
+fn curved_clearance_sweep_reports_the_piston_gap() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 0.1);
+}
+
+#[test]
+fn curved_clearance_sweep_finds_both_piston_limits_open() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
 fn bolt_on_block(side: f64) -> Session {
     let mut s = Session::default();
