@@ -3963,7 +3963,7 @@ pub fn fix_uv_trim_curves_notified(
             },
         ];
         if let Some([curr_trim, prev_trim]) =
-            meet_at_an_end(k, b, ends, &on_surface, uv_domain, vertex_point, tol_3d)?
+            meet_at_an_end(k, b, &ends, &on_surface, uv_domain, vertex_point, tol_3d)?
         {
             for (holder, trim) in [(curr_holder, curr_trim), (prev_holder, prev_trim)] {
                 let put = |c: &mut Curve| {
@@ -4021,13 +4021,13 @@ struct EndToMeet<'a> {
 fn meet_at_an_end(
     k: &Kernel,
     b: &mut Brep,
-    ends: [EndToMeet<'_>; 2],
+    ends: &[EndToMeet<'_>; 2],
     surface: &Surface,
     uv_domain: &Extent2d,
     vertex_point: Point3,
     tol_3d: f64,
 ) -> Result<Option<[Curve; 2]>> {
-    let [curr, prev] = &ends;
+    let [curr, prev] = ends;
     for (stays, moves, curr_stays) in [(curr, prev, true), (prev, curr, false)] {
         let end = stays.before.trim.evaluate_point(k, stays.t)?;
         let at = Point2::new(end.x, end.y);
