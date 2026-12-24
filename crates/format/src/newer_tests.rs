@@ -57,6 +57,39 @@ fn a_section_that_clashes_with_the_one_written_since_is_named() {
     }
 }
 
+/// Elements that repeat an id or a name share the first one as their partner. A design nobody edited
+/// gets the first element's fields back there and no later one's mixed in, and none is named as lost,
+/// whether the fields of the later ones go together with the first's or clash, one level down too.
+#[test]
+fn elements_that_repeat_an_id_are_not_mixed_into_the_first() {
+    let fields = [[json!({"a": 1}), json!({"b": 2}), json!({"c": 3})], [json!({"a": 1}), json!({"a": 2}), json!({"a": 2})]];
+    for (key, same) in [("id", json!(1)), ("name", json!("Bolt"))] {
+        for x in &fields {
+            for deep in [false, true] {
+                let element = |x: Option<&Value>| {
+                    let own = x.map_or_else(|| json!({}), |x| json!({ "x": x }));
+                    let mut element = if deep { json!({ "part": own }) } else { own };
+                    if deep && x.is_none() {
+                        element["part"]["y"] = json!(1);
+                    }
+                    element[key] = same.clone();
+                    element
+                };
+                let mut file: Vec<Value> = x.iter().map(|x| element(Some(x))).collect();
+                if deep {
+                    file.iter_mut().for_each(|element| element["part"]["y"] = json!(1));
+                }
+                let known = json!({"items": [element(None), element(None), element(None)]});
+                let mut said = NewerFile::new("App", &newer());
+                said.compare(&json!({ "items": file }), &known, "placeholder", &[]);
+                let mut saved = known.clone();
+                assert!(said.restore_into(&mut saved).is_empty(), "{key} {x:?} {deep}");
+                assert_eq!(saved, json!({"items": [file[0], element(None), element(None)]}), "{key} {x:?} {deep}");
+            }
+        }
+    }
+}
+
 /// A section that can't be read is left out, kept, and goes back while it is unchanged here.
 #[test]
 fn unreadable_sections_are_left_out_and_kept() {
