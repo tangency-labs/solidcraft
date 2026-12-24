@@ -17,10 +17,9 @@ use solidcraft_engine::snap::{SnapKind, snap_points_from};
 use solidcraft_ui_kit::BackingTooltipExt as _;
 use solidcraft_viewport::point_snap::{SnapPoint, snap_points};
 
-/// Most curves of the shown sketches read for points.
+/// Most curves of the shown sketches read for points, a curve counted once for each place its
+/// sketch is drawn at.
 const MAX_CURVES: usize = 4096;
-/// Most moving points tried: the anchor and the points that take the whole move.
-const MAX_MOVING: usize = 256;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -114,7 +113,9 @@ fn gather(app: &SolveApp, drag: &Drag, gizmo: bool, proj: &Proj) -> Targets {
     // not with a frozen point or a fixed rim handle in the selection.
     let frozen = app.forms_prototype.selected.iter().any(|id| form.frozen.contains(id) || fixed.contains(id));
     let anchor = (form.symmetry.is_none() && !(gizmo && app.forms_prototype.pivot.is_some()) && !frozen).then_some(drag.anchor);
-    let moving = anchor.into_iter().chain(whole).take(MAX_MOVING).map(point).collect();
+    // Every one of them: the pick looks at the targets within reach of each, so a moving point
+    // costs a search among them, not a pass over all of them.
+    let moving = anchor.into_iter().chain(whole).map(point).collect();
     let mut targets = Targets { moving, ..Targets::default() };
     let mut add = |at: Vec3, kind: SnapKind| {
         targets.fixed.push(point(at));
@@ -154,15 +155,27 @@ fn gather(app: &SolveApp, drag: &Drag, gizmo: bool, proj: &Proj) -> Targets {
             add(found.at, found.kind);
         }
     });
+    // The shown sketches' curves, as the view draws them: where each sketch is edited if it is
+    // shown there, and on every shown copy of its part; curves the view hides are no targets.
     let shown = crate::open_meshing::shown_world(app);
+    let own: BTreeSet<u64> = crate::viewport::visible_sketches(app).into_iter().collect();
     let mut curves_left = MAX_CURVES;
-    for sketch in crate::viewport::visible_sketches(app) {
-        let Some(solved) = shown.sketch(sketch) else { continue };
-        for curve in solved.sketch.curves.iter().take(curves_left) {
-            curves_left -= 1;
+    for solved in &shown.sketches {
+        let sketch = solved.feature;
+        let frames = crate::viewport::sketch_frames(app, &shown, sketch, own.contains(&sketch));
+        if frames.is_empty() {
+            continue;
+        }
+        let visible = solidcraft_engine::view::sketch_curves_visible(&solved.sketch);
+        for (curve, _) in solved.sketch.curves.iter().zip(visible).filter(|(_, visible)| *visible) {
+            // Each copy reads as many points as one more curve would.
+            let Some(left) = curves_left.checked_sub(frames.len()) else { break };
+            curves_left = left;
             let sel = Sel::SketchCurve { id: curve.id.clone(), sketch: Some(sketch) };
             for (found, _) in snap_points_from(&app.session, &sel) {
-                add(found.at, found.kind);
+                for frame in &frames {
+                    add(solidcraft_engine::doc::apply_point(frame, found.at), found.kind);
+                }
             }
         }
     }

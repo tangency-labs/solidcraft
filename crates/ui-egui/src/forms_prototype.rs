@@ -3003,6 +3003,103 @@ mod tests {
         assert!(landed.dist(target) < 1e-9, "the inner point from {inner_at:?} went to {landed:?}");
     }
     #[test]
+    fn point_snap_tries_every_point_of_a_large_selection() {
+        // A whole 32 mm sheet of 17 × 17 points (2 mm apart) dragged, seen from above: the point
+        // with the highest number, a corner, is past the first 256 the drag moves. A 4 mm box
+        // sits off that corner so that the corner alone can reach it: every other point of the
+        // sheet lands on the far side of the box's nearest corner.
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[32,32,1],"segments":[16,16,1],"levels":0})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let cage = form.control_positions();
+        assert_eq!(cage.len(), 289);
+        let corner = (0..cage.len()).rev().find(|&id| cage[id].x.abs() > 15.999 && cage[id].y.abs() > 15.999).unwrap();
+        let (sx, sy) = (cage[corner].x.signum(), cage[corner].y.signum());
+        // The box corner nearest the sheet's corner, 6 mm beyond it on both axes.
+        let target = Vec3::new(sx * 22.0, sy * 22.0, 0.0);
+        let low = |s: f64| if s > 0.0 { 22.0 } else { -26.0 };
+        let box_at = json!({"length":4,"width":4,"height":4,"corner":[low(sx),low(sy),0],"operation":"new","body_name":"Target"});
+        app.session.execute("solid.box", &box_at).unwrap();
+        fit(&mut app);
+        app.cam.fov = 0.0;
+        app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        app.cam.yaw = 0.0;
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.point_snap.enabled = true;
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let ids = 0..form.logical.points.len();
+        app.forms_prototype.elements = ids.map(Element::Vertex).collect();
+        selection::sync(&mut app);
+        let centre = sheet_point(&app, Vec3::ZERO);
+        let from = app.session.forms_prototype.as_ref().unwrap().surface.vertices[corner];
+        begin_drag(&mut app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        let drag = app.forms_prototype.drag.as_ref().unwrap();
+        assert_eq!(drag.indices.len(), 289);
+        assert!(drag.indices.contains(&centre));
+        assert!(drag.indices.iter().position(|&id| id == corner).unwrap() >= 256, "the corner is past the first 256 moving points");
+        pull(&mut app, proj.to_screen(target - from).unwrap() + egui::vec2(2.0, 1.0));
+        let landed = app.session.forms_prototype.as_ref().unwrap().surface.vertices[corner];
+        assert_eq!(point_snap::inspect(&app)["at"], json!([target.x, target.y, 0.0]), "the corner went to {landed:?}; {:?}", app.status);
+        assert!(landed.dist(target) < 1e-9, "{landed:?}");
+    }
+    #[test]
+    fn point_snap_lands_on_a_sketch_on_another_copy_of_its_part() {
+        // A component holding only a sketch line from (11, -2) to (14, -5) on XY, copied 8 mm up
+        // in Y: the copy's end (11, 6, 0) is drawn, so the sheet's middle lands on it.
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name":"B","grounded":false})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Target"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[11,-2],[14,-5]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let first = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[0,8,0]})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.forms_prototype.pick = Pick::Vertex;
+        h.app.forms_prototype.point_snap.enabled = true;
+        settle(&mut h);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let centre = sheet_point(&h.app, Vec3::ZERO);
+        begin_drag(&mut h.app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        pull(&mut h.app, proj.to_screen(Vec3::new(11.0, 6.0, 0.0)).unwrap() + egui::vec2(2.0, 1.0));
+        let landed = h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[centre];
+        assert_eq!(point_snap::inspect(&h.app)["at"], json!([11.0, 6.0, 0.0]), "the middle went to {landed:?}; {:?}", h.app.status);
+        assert!(landed.dist(Vec3::new(11.0, 6.0, 0.0)) < 1e-9, "{landed:?}");
+    }
+    #[test]
+    fn point_snap_leaves_curves_the_view_hides_out() {
+        // A construction line from (11, -2) to (14, -5): in a sketch that hides its construction
+        // geometry nothing is drawn there, so the sheet's middle pulled near (11, -2, 0) does not
+        // snap; in one that shows it, the middle lands there.
+        let pulled = |shown: bool| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"Target"})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[11,-2],[14,-5]],"construction":true})).unwrap();
+            h.app.run("sketch.options", json!({"show_construction":shown})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+            h.app.cam.fov = 0.0;
+            h.app.forms_prototype.pick = Pick::Vertex;
+            h.app.forms_prototype.point_snap.enabled = true;
+            settle(&mut h);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let centre = sheet_point(&h.app, Vec3::ZERO);
+            let near = proj.to_screen(Vec3::new(11.0, -2.0, 0.0)).unwrap() + egui::vec2(2.0, 1.0);
+            begin_drag(&mut h.app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+            pull(&mut h.app, near);
+            let at = h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[centre];
+            (point_snap::inspect(&h.app), at, proj.to_screen(at).unwrap().distance(near))
+        };
+        let (snapped, at, off) = pulled(false);
+        assert!(snapped.is_null(), "snapped to {snapped} with the middle at {at:?}");
+        assert!(off < 0.01, "the middle follows the pointer: {off} px off");
+        let (snapped, at, _) = pulled(true);
+        assert_eq!(snapped["at"], json!([11.0, -2.0, 0.0]), "the middle went to {at:?}");
+        assert!(at.dist(Vec3::new(11.0, -2.0, 0.0)) < 1e-9, "{at:?}");
+    }
+    #[test]
     fn point_snap_lands_on_a_shown_sketch_point() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY","name":"Target"})).unwrap();

@@ -62,7 +62,9 @@ and segments, or **CAD diagnostics** to run a CAD check.
    **Snap to points** lands a moving point exactly on another point once the
    pointer brings the two within a few pixels: another point of the Form, a
    corner, edge middle or centre of a shown body (the points Move and Measure
-   offer), or a point of a shown sketch. The point it landed on is marked as a
+   offer), or a point of a shown sketch, on every shown copy of its component
+   and only on curves the view draws (not hidden construction or projected
+   geometry). The point it landed on is marked as a
    snap point. The point that lands is the one shown on the surface; its cage
    point moves as far as the surface needs. It applies to drags in the view
    plane and to the gizmo's centre ball, and a point in reach wins over Snap
@@ -72,7 +74,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    Surface, points on a mirror plane, or a point moved together with its mirror
    image) and, unless the gizmo turns about a custom pivot or the Form is
    symmetric or a frozen point or fixed rim handle is selected, the middle of
-   the selection.
+   the selection; every such point is tried, however large the selection.
    The Form's points the move carries along are no targets: the moved points
    and those sharing a face with one (two faces out with a Match), and on a
    refined Form, whose coarser levels spread a move further, none of its points.
