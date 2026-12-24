@@ -65,6 +65,36 @@ fn a_small_angle_chamfer_on_a_cone_saved_by_0_69_0_says_it_came_out_differently(
     assert!((volume(&mut opened) - rebuilt).abs() < 1e-5, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
 }
 
+/// #38176: `chamfer-half-cone-flat-0.69.0.sc`, saved by SolidCraft 0.69.0, is a cone from radius 12
+/// to 11.9 over 30 cut in half through its axis, one long edge chamfered 1. 0.69.0 read the cone
+/// as a straight face and took 17.392 off, which left 6712.056591463746 mm3.
+///
+/// The half cone is `pi 30 (12^2 + 12 * 11.9 + 11.9^2) / 6`. Square to the edge the cone is a circle
+/// of radius `rho = 11.95` at the edge's middle, to 1e-5 of the section. The chamfer's foot on it is
+/// the chord 1 from the edge, a turn `a = 2 asin(1 / (2 rho))`, so it takes the triangle of the edge
+/// and the two feet, `sin(a) rho / 2`, and the circle's segment, `rho^2 (a - sin a) / 2`, along the
+/// edge's 30. (Along the edge, radius 12 to 11.9, that changes by 1e-5 of itself about its middle.)
+#[test]
+fn a_chamfer_between_a_cone_and_a_flat_saved_by_0_69_0_says_it_came_out_differently() {
+    let rho = 11.95_f64;
+    let a = 2.0 * cad_geom::det::asin(0.5 / rho);
+    let sin = cad_geom::det::sin(a);
+    let taken = 30.0 * (0.5 * rho * sin + 0.5 * rho * rho * (a - sin));
+    let rebuilt = std::f64::consts::PI * 5.0 * (144.0 + 12.0 * 11.9 + 11.9 * 11.9) - taken;
+    let saved = 6712.056591463746;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-half-cone-flat-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Cone came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-3, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// The design of `variable-round-on-an-arc-0.67.1.sc`: a cylinder of radius 5 and height 6 cut
 /// by a box to the part with x >= 2.5, whose top rim is then an arc of 120 degrees (a rational
 /// curve, whose parameter does not run with its angle), rounded with a variable radius from 0.5
@@ -102,6 +132,29 @@ fn a_variable_round_on_an_arc_saved_by_0_67_1_says_it_came_out_differently() {
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-9, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
     assert!((volume(&mut opened) - now).abs() < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+}
+
+/// #38536: `fillet-spline-end-knot-too-many-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 20
+/// x 10 box P with one 40 mm top edge rounded by a spline radius: control radii 3, 2, 2, 1 on the
+/// knots 0 0 0 1 1 1, so degree 1, which needs each end knot twice. With three of each, the 3 and
+/// the 1 have no effect, and the radius is 2 all along: the round takes (1 - pi/4) 2^2 of each
+/// section, 160 - 40 pi mm3 of the 8000. 0.69.0 read the radius as running from 3 to 1, and saved
+/// 7962.832987241531 mm3. The design opens as saved, the note says P came out differently, and
+/// Undo shows the round its law describes.
+#[test]
+fn a_spline_radius_with_an_end_knot_too_many_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved = 7962.832987241531;
+    let rebuilt = 8000.0 - 160.0 + 40.0 * std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-spline-end-knot-too-many-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-6, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
 }
 
 /// `chamfers-run-on-past-a-step-refused-0.69.0.sc`, saved by the 0.69.0 release CLI (#12979): an
@@ -308,24 +361,27 @@ fn a_root_round_on_one_of_two_conic_walls_is_one_valid_shell() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
-/// #38536: `fillet-spline-end-knot-too-many-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 20
-/// x 10 box P with one 40 mm top edge rounded by a spline radius: control radii 3, 2, 2, 1 on the
-/// knots 0 0 0 1 1 1, so degree 1, which needs each end knot twice. With three of each, the 3 and
-/// the 1 have no effect, and the radius is 2 all along: the round takes (1 - pi/4) 2^2 of each
-/// section, 160 - 40 pi mm3 of the 8000. 0.69.0 read the radius as running from 3 to 1, and saved
-/// 7962.832987241531 mm3. The design opens as saved, the note says P came out differently, and
-/// Undo shows the round its law describes.
+/// #38112: `chamfer-past-an-earlier-chamfer-0.69.0.sc`, saved by SolidCraft 0.69.0, is a block 40 x
+/// 30 x 10 whose back half stands 15 higher (21000), the step's upright edge at x = 40 chamfered
+/// 2, then in a second Chamfer the step's foot and the front half's top edge at x = 40, 2 each.
+///
+/// The upright's takes 2 * 15 = 30, and its flat is the plane x - y = 23. The other two end on that
+/// plane: the foot's fill, a section of 2 with its centroid at y = 14 1/3, runs 37 1/3 to it and
+/// adds 74 2/3, and the front's, its centroid at x = 39 1/3, runs 16 1/3 and takes 32 2/3. That was
+/// 0.69.0's 21012, with a notch in the floor beside the fill's end: the tetrahedron (36, 13, 10),
+/// (38, 13, 10), (38, 15, 10) and (37, 14, 11), where the three flats meet, 2/3. The corner closes
+/// now, as it does with the three edges in one Chamfer. The design opens as saved, the note says
+/// that Base came out differently, and Undo shows the closed corner.
 #[test]
-fn a_spline_radius_with_an_end_knot_too_many_saved_by_0_69_0_says_it_came_out_differently() {
-    let saved = 7962.832987241531;
-    let rebuilt = 8000.0 - 160.0 + 40.0 * std::f64::consts::PI;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-spline-end-knot-too-many-0.69.0.sc");
+fn a_chamfer_past_an_earlier_chamfer_saved_by_0_69_0_says_it_came_out_differently() {
+    let (saved, rebuilt) = (21012.0, 21012.0 + 2.0 / 3.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-an-earlier-chamfer-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("P came out differently"), "{said}");
-    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    assert!(said.contains("Base came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
     run(&mut opened, "edit.undo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert!((volume(&mut opened) - rebuilt).abs() < 1e-6, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
