@@ -139,6 +139,27 @@ cap. Bridge also requires a Form without retired cap faces. Scripts can use
 `fill_mode: "new_cap"` or `tool: "delete_faces"` with the cap face ID in
 `form.prototype.topology`.
 
+**Add face** builds one face between points the Form already has, to close a
+gap or join two sheets. Click 3 points for a triangle or 4 for a quad, in order
+around the new face. Lines join them in that order, and once three are
+picked the preview shows the face. Click a picked point again to drop it, or
+press Backspace or the Undo key or choose **Take back last point** to take back
+the last one. The face runs the way the faces beside it do, whichever way round
+its points were clicked. It must share at least one edge with the Form. It is
+refused, with the reason, where its points lie on one line, where it would give
+an edge a third face, lie on a face that is there already or fold back over one
+(two of its sides on the same face), touch the Form at a point without sharing
+an edge there, or run with one neighbour and against another (its points not
+picked in order around it, or neighbours that face opposite ways). With
+symmetry on, its mirror image, or
+with circular symmetry its turned copies, are added in the same step; a face
+that is its own mirror image is added once, and when a copy cannot be added
+the whole edit is refused. Every point keeps its number, so frozen points stay
+frozen, though the surface at them changes. Add face takes a Form without local
+refinement, dissolved seams, Match or Form Surface. Apply keeps one Undo step.
+Scripts use `form.prototype.topology` with `tool: "add_face"` and the points,
+in order, as `vertices`.
+
 On a refined Form, select the faces of one four-sided interior region and
 choose **Erase and Fill**. Apply replaces that region with a new cap over the
 exposed rim in one Undo step. Other openings and caps keep their state.
@@ -437,11 +458,12 @@ A tool that would move or remove a frozen point, such as Delete of its face, a
 Weld that merges it, Make symmetric or Make circular where it has to move it or
 a dimension change, is refused and names the point. Tools that leave it in place
 keep it frozen, also when they renumber the points: Delete of another face,
-Extrude, Insert Edge and Bridge. Thicken cannot move a frozen point, because it
-leaves the points of the sheet where they are and builds the second skin from
-new ones. Make symmetric also freezes the mirror partners of the frozen points,
-and Make circular all their turned copies. Unweld keeps each frozen point in the
-part it lands in, and a point on the cut stays frozen on both sides. Weld
+Extrude, Insert Edge, Bridge and Add face. Thicken cannot move a frozen point,
+because it leaves the points of the sheet where they are and builds the second
+skin from new ones. Make symmetric also freezes the mirror partners of the
+frozen points, and Make circular all their turned copies. Unweld keeps each
+frozen point in the part it lands in, and a point on the cut stays frozen on
+both sides. Weld
 refuses another Form that has frozen points; unfreeze them there first. Refine
 adds a finer level; the frozen points keep their place on the coarser level, and
 the surface does not change.
@@ -647,6 +669,11 @@ an active Form for export does not finish or mutate the live editor.
   Extrusion retains the matched opening; a candidate that fails the requested
   continuity checks leaves the previous Form intact. Unsupported combinations
   report an error instead of changing the source.
+- Add face joins only points the Form has: it does not place new points in
+  space, and it builds triangles and quads, not faces of more sides. The points
+  are picked in the order they run around the face. A crossed order is refused
+  where two opposite sides of the face are existing edges; elsewhere it gives a
+  crossed face, which the preview shows before Apply.
 - Mixed-depth whole-loop insertion follows stations on the subdivision grid.
   Off-grid cuts, some chart-corner transitions, dissolved seams and trim walls
   require additional topology support. Mirrored strips must use compatible

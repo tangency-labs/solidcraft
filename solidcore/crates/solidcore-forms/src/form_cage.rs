@@ -521,6 +521,34 @@ pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> 
         .collect()
 }
 
+/// Whether the corners of a face lie on one line, so that the face has no area: every corner
+/// within a millionth of the face's size (the distance between the first corner and the one
+/// farthest from it) of the line through the first corner and the one farthest from it. One
+/// pass to find that corner and one to measure, so the work grows with the number of corners.
+/// Corners that all coincide lie on one line too; so does a face with a corner that is not
+/// finite, as nothing can be built on it.
+pub fn on_one_line(corners: &[Vec3]) -> bool {
+    if !corners.iter().all(|&p| finite(p)) {
+        return true;
+    }
+    let Some(&a) = corners.first() else {
+        return true;
+    };
+    let Some(&b) = corners
+        .iter()
+        .max_by(|p, q| a.distance(**p).total_cmp(&a.distance(**q)))
+    else {
+        return true;
+    };
+    let size = a.distance(b);
+    let Some(along) = unit(b - a) else {
+        return true;
+    };
+    corners
+        .iter()
+        .all(|&p| (p - a).cross(along).length() <= 1e-6 * size)
+}
+
 /// Construct the two homogeneous rows of a regular ruled strip on an oriented seam.
 /// Positive weights and strictly increasing projected controls certify transversality.
 pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
@@ -572,6 +600,33 @@ pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corners_on_one_line_are_told_within_a_millionth_of_the_face_size() {
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        // Three and four corners in a row, in any order along it.
+        assert!(on_one_line(&[at(0.0, 0.0), at(10.0, 0.0), at(20.0, 0.0)]));
+        let row = [at(10.0, 0.0), at(30.0, 0.0), at(0.0, 0.0), at(20.0, 0.0)];
+        assert!(on_one_line(&row));
+        // A slanted row, out of the XY plane: (1, 2, 3) steps.
+        let step = Vec3::new(1.0, 2.0, 3.0);
+        assert!(on_one_line(&[step, step * 2.0, step * 5.0]));
+        // The corner farthest from the first is 20 away, so a millionth of it is 2e-5: the
+        // middle corner 1e-5 off the line is on it, 1e-4 off is not.
+        assert!(on_one_line(&[at(0.0, 0.0), at(10.0, 1e-5), at(20.0, 0.0)]));
+        assert!(!on_one_line(&[at(0.0, 0.0), at(10.0, 1e-4), at(20.0, 0.0)]));
+        // A triangle, a square and a crossed square span an area.
+        assert!(!on_one_line(&[at(0.0, 0.0), at(10.0, 0.0), at(0.0, 10.0)]));
+        let square = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)];
+        let crossed = [at(0.0, 0.0), at(10.0, 10.0), at(10.0, 0.0), at(0.0, 10.0)];
+        assert!(!on_one_line(&square));
+        assert!(!on_one_line(&crossed));
+        // Coinciding, missing and unfinite corners give no face either.
+        assert!(on_one_line(&[at(5.0, 5.0); 3]));
+        assert!(on_one_line(&[]));
+        let unfinite = [at(0.0, 0.0), at(f64::NAN, 0.0), at(0.0, 10.0)];
+        assert!(on_one_line(&unfinite));
+    }
 
     #[test]
     fn radial_box_reuses_canonical_cube_ids_and_preserves_its_radius() {
