@@ -248,6 +248,7 @@ const ANSWERING: &[&str] = &[
     "classify_point",
     "classify_points",
     "refuting_point",
+    "holds_every_piece",
     "mass_properties",
     "clearly_encloses_volume",
     "bounds",
@@ -456,6 +457,7 @@ fn every_entry_point_answers() {
         "refuting_point",
         a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]]),
     );
+    says("holds_every_piece", a.holds_every_piece(&[&a, &t]));
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());
     says("bounds", a.bounds());

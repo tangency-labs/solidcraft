@@ -430,6 +430,32 @@ pub(crate) fn latitude_from_axis() -> bool {
     LATITUDE_FROM_AXIS.with(Cell::get)
 }
 
+thread_local! {
+    /// Whether a union of two on this thread is given back whatever it holds
+    /// ([`whatever_a_pair_holds`]).
+    static PAIRS_UNMEASURED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `run`, in which a union of two bodies ([`crate::boolean::union_copies`]) is given back even
+/// where it holds less than the larger of them: a list's union made one body at a time, where
+/// the next body can still put it right. Only for a list whose whole union is then held to all
+/// its bodies ([`crate::boolean::holds_every_piece`]; tangency-labs/solidcraft#38366).
+pub fn whatever_a_pair_holds<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAIRS_UNMEASURED.with(|p| p.set(self.0));
+        }
+    }
+    let _restore = Restore(PAIRS_UNMEASURED.with(|p| p.replace(true)));
+    run()
+}
+
+/// Whether this thread's unions of two are held to the larger of them.
+pub(crate) fn pairs_measured() -> bool {
+    !PAIRS_UNMEASURED.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {

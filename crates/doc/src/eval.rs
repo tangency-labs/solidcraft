@@ -17421,7 +17421,23 @@ fn join_union_batch(base: &Traced, others: &[Traced], try_apart: bool) -> Result
             cost_tests::count(|c| c.join_unions += 1);
             let acc = match union_all(&operands) {
                 Ok(acc) => acc,
-                Err(e) => others.iter().try_fold(base.clone(), |acc, other| union(&acc, other)).map_err(|_| e)?,
+                Err(e) => {
+                    let one_at_a_time = || others.iter().try_fold(base.clone(), |acc, other| union(&acc, other)).ok();
+                    if let Some(acc) = one_at_a_time() {
+                        acc
+                    } else {
+                        // Two pieces of a ball can join to a body that says nothing of what it
+                        // holds, and the next piece still puts it right (#38366): once more
+                        // whatever each two hold, kept only where the whole holds every piece.
+                        let pieces: Vec<&Body> = operands.iter().map(|t| &t.body).collect();
+                        let whole = if let DocError::Kernel(refused) = &e {
+                            kernel::ops::joined_whole(&pieces, refused, one_at_a_time, |t| &t.body)
+                        } else {
+                            None
+                        };
+                        whole.ok_or(e)?
+                    }
+                }
             };
             Ok((acc, false))
         }

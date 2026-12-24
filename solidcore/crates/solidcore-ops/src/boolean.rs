@@ -34,18 +34,15 @@ use solidcore::mass::integrator::properties::{
 };
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
-use solidcore::query::brep::BrepQuery;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::api_files::rebuild_native;
-use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
-use solidcore::topology::brep::p5::find_and_set_infinite_region;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -361,7 +358,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
 /// operands. The inputs and the attributes that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
-    union_copies_measured(a, b, true)
+    union_copies_measured(a, b, crate::session::pairs_measured())
 }
 
 /// [`union_copies`] of two bodies on the way to a list's union, given back even where it holds
@@ -371,12 +368,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
 /// # Errors
 /// As [`union_copies`], but never [`Error::UnionHoldsLess`].
 pub fn union_copies_unmeasured(a: &Body, b: &Body) -> Result<Option<Body>> {
-    let made = union_copies_measured(a, b, false);
-    match &made {
-        Ok(body) => eprintln!("probe one by one: made {}", body.is_some()),
-        Err(e) => eprintln!("probe one by one: {e:?}"),
-    }
-    made
+    union_copies_measured(a, b, false)
 }
 
 /// [`union_copies`], refused for holding less than its larger operand only where `measured`.
@@ -1098,34 +1090,6 @@ impl Largest {
     }
 }
 
-/// Prints what the kernel says of `b`: its regions, volume, and validity, as it is and with its
-/// infinite region found again.
-fn told(k: &mut Kernel, what: &str, b: &Brep) -> KernelResult<()> {
-    let mut copy = brep_copy(k, b)?;
-    for found_again in [false, true] {
-        if found_again {
-            let query = BrepQuery::of_brep(&copy);
-            let found = find_and_set_infinite_region(
-                k,
-                &mut copy,
-                &query,
-                None,
-                SetRegionVoidType::NestedSolid,
-                None,
-            );
-            eprintln!("probe {what}: infinite region found again: {found:?}");
-        }
-        let sure = no_unsure_region(&copy);
-        let volume = brep_volume_default(k, &mut copy, VOLUME_ACCURACY);
-        let faces = copy.face_list().len();
-        eprintln!("probe {what}: {faces} faces, regions {sure:?}, volume {volume:?}");
-    }
-    let mut copy = brep_copy(k, b)?;
-    let failure = validity_failure(k, &mut copy)?;
-    eprintln!("probe {what}: validity {failure:?}");
-    Ok(())
-}
-
 /// Whether a face of `b` lies on a sphere.
 fn has_ball_face(b: &Brep) -> bool {
     b.faces().iter().any(|(_, f)| {
@@ -1272,10 +1236,6 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         };
         let mut refused = None;
         let united = list.in_levels(k, breps, expect.solid(), &mut refused);
-        eprintln!(
-            "probe levels: refused {refused:?}, failed {:?}",
-            united.as_ref().err()
-        );
         let done = if let Some(why) = refused {
             // the union of solids is the same set in whichever order it is made
             let mut unions = REORDERED_UNIONS;
@@ -1355,19 +1315,10 @@ impl List<'_> {
             breps.push(brep_copy(k, b)?);
         }
         let done = match self.in_levels(k, breps, false, &mut None) {
-            Ok(Some(united)) => {
-                told(k, "levels unchecked", &united)?;
-                self.finished(k, united)
-            }
+            Ok(Some(united)) => self.finished(k, united),
             Ok(None) => return Ok(None),
             Err(e) => Err(e),
         };
-        match &done {
-            Ok(Done::Body(..)) => eprintln!("probe levels unchecked: a body"),
-            Ok(Done::Empty) => eprintln!("probe levels unchecked: empty"),
-            Ok(Done::Refused(e)) => eprintln!("probe levels unchecked: refused {e:?}"),
-            Err(e) => eprintln!("probe levels unchecked: failed {e:?}"),
-        }
         match done {
             Ok(Done::Body(union, outward)) if holds_all(k, &union, bodies)? => {
                 Ok(Some(Done::Body(union, outward)))
@@ -1512,10 +1463,7 @@ pub fn holds_every_piece(union: &Body, pieces: &[&Body]) -> Result<bool> {
         for piece in pieces {
             copies.push(read_locked(piece, |b| brep_copy(k, b))?);
         }
-        told(k, "one by one", &united)?;
-        let held = holds_all(k, &united, &copies.iter().collect::<Vec<_>>());
-        eprintln!("probe one by one: holds every piece {held:?}");
-        held
+        holds_all(k, &united, &copies.iter().collect::<Vec<_>>())
     })
 }
 

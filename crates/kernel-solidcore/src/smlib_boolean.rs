@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 pub(crate) use smlib::tries;
-pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, joined_whole, stopped, union_all as smlib_union_all};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -85,11 +85,25 @@ mod smlib {
         volume < largest * (1.0 - solidcore_ops::boolean::LOST_IN_UNION)
     }
 
+    /// What [`lost_material`] says.
+    const LOST_MATERIAL: &str = "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again";
+
     /// The refusal of a union that [`lost_a_piece`], or of a list's with a pair that did.
     fn lost_material() -> KernelError {
-        KernelError::Failed(
-            "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
-        )
+        KernelError::Failed(LOST_MATERIAL.into())
+    }
+
+    /// [`crate::ops::joined_whole`].
+    pub(crate) fn joined_whole<T>(pieces: &[&Body], refused: &KernelError, join: impl FnOnce() -> Option<T>, body: fn(&T) -> &Body) -> Option<T> {
+        if !matches!(refused, KernelError::Failed(why) if why == LOST_MATERIAL) {
+            return None;
+        }
+        let made = solidcore_ops::session::whatever_a_pair_holds(join)?;
+        let union = body(&made).smlib().ok()?;
+        let held = pieces.iter().map(|p| p.smlib()).collect::<Result<Vec<_>>>().ok()?;
+        let held: Vec<&solidcraft_smlib::Brep> = held.iter().map(|p| &**p).collect();
+        let whole = matches!(union.holds_every_piece(&held), Ok(true));
+        whole.then_some(made)
     }
 
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong

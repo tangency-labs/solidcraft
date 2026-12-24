@@ -312,6 +312,13 @@ impl Brep {
         core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
+    /// Whether `self` is shown to be the union of `pieces`, holding all of them and nothing else, as
+    /// [`solidcore_ops::boolean::holds_every_piece`] tells.
+    pub fn holds_every_piece(&self, pieces: &[&Brep]) -> Result<bool> {
+        let pieces: Vec<_> = pieces.iter().map(|p| p.core()).collect();
+        core::boolean::holds_every_piece(self.core(), &pieces)
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]

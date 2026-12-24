@@ -58,6 +58,13 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points))
 }
 
+/// Whether `union` is shown to be the union of `pieces` ([`ops::holds_every_piece`]).
+pub(crate) fn holds_every_piece(union: &Body, pieces: &[&Body]) -> Result<bool> {
+    usable("classify_points", &[union])?;
+    usable("classify_points", pieces)?;
+    call::ops_on("classify_points", &operands(pieces), || ops::holds_every_piece(union, pieces))
+}
+
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
 /// copies are the operation's to consume, so they are not copied again. A boolean of tagged
 /// copies made them and then copied them both, the larger operand's copy as dear as the
