@@ -1908,8 +1908,15 @@ const PATCH_SHARE: f64 = 0.05;
 
 /// Whether what `patch` covers is a small part of what `wall` covers, and no other part: of two
 /// competing flat pairs that share `area` mm².
-fn patch_on(patch: &Pair, wall: &Pair, area: f64) -> bool {
-    patch.draft == 0.0 && wall.draft == 0.0 && area >= patch.overlap_area * (1.0 - 1e-6) && patch.overlap_area <= wall.overlap_area * PATCH_SHARE
+fn patch_on(patch: &Pair, wall: &Pair, area: f64, sag: f64) -> bool {
+    // `area` is read on chords within `sag`: a round patch is measured the same way, or its exact
+    // area would always look larger than what it shares.
+    let own = if has_curves(patch) {
+        in_frame(patch, &patch.frame, sag).map_or(patch.overlap_area, |on| on.iter().map(|r| r.area()).sum())
+    } else {
+        patch.overlap_area
+    };
+    patch.draft == 0.0 && wall.draft == 0.0 && area >= own * (1.0 - 1e-6) && patch.overlap_area <= wall.overlap_area * PATCH_SHARE
 }
 
 /// A recess that is a patch on flat pair `wall` has its floor and sides between the wall's two
@@ -2065,7 +2072,7 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
                     continue;
                 }
                 for (patch, wall, under) in [(i, j, r), (j, i, p)] {
-                    if pairs.get(patch).is_some_and(|x| patch_on(x, under, area))
+                    if pairs.get(patch).is_some_and(|x| patch_on(x, under, area, finer))
                         && let Some(slot) = patches.get_mut(wall)
                     {
                         slot.push(patch);

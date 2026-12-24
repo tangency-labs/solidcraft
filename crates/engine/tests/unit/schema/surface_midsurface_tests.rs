@@ -292,12 +292,17 @@ fn joints_of(reply: &Value, kind: &str) -> Vec<Value> {
 }
 
 /// A 100 x 40 wall, 3 thick, stands on a 100 x 60 x 4 plate (its front at y = 31.5), with `change`
-/// made to it: the area of the default mid-surface and the reply's warning.
+/// made to it by a box: the area of the default mid-surface and the reply's warning.
 fn wall_on_a_plate(change: Value) -> (f64, String) {
+    wall_on_a_plate_with("solid.box", change)
+}
+
+/// [`wall_on_a_plate`] with `change` made by `command`.
+fn wall_on_a_plate_with(command: &str, change: Value) -> (f64, String) {
     let mut s = design(&[
         ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
         ("solid.box", json!({"corner": [0, 28.5, 4], "length": 100, "width": 3, "height": 40, "operation": "join", "targets": ["Part"]})),
-        ("solid.box", change),
+        (command, change),
     ]);
     let reply = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -316,6 +321,12 @@ fn a_small_pad_or_recess_leaves_the_wall_built() {
     for change in [pad(0.5), pad(1.0), pad(2.0), recess] {
         let (area, warning) = wall_on_a_plate(change.clone());
         assert!((area - 10_200.0).abs() < 1e-6, "{change}: {area}, {warning}");
+    }
+    // A round one of radius 5 covers 25 pi, 78.5 mm², a fiftieth.
+    for (y, height, operation) in [(31.0, 1.5, "join"), (31.0, 1.0, "join"), (30.5, 1.0, "cut")] {
+        let round = json!({"base": [50, y, 25], "axis": "Y", "radius": 5, "height": height, "operation": operation, "targets": ["Part"]});
+        let (area, warning) = wall_on_a_plate_with("solid.cylinder", round.clone());
+        assert!((area - 10_200.0).abs() < 1e-6, "{round}: {area}, {warning}");
     }
     // The pad whose pair is within the thickness limit is said to be left.
     let (_, warning) = wall_on_a_plate(pad(1.0));
