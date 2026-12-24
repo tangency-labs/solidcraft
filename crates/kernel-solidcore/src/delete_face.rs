@@ -1091,7 +1091,13 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
                 None => match guard("delete face", || heal_extending_curved(body, &rec, &del)) {
                     Ok(Some(healed)) => without_slits(body, healed)?.ok_or_else(|| corner_patch_refusal(&rec, by, f)),
                     Err(e) if stopped() => Err(e),
-                    _ => Err(corner_patch_refusal(&rec, by, f)),
+                    // Several rounds apart from each other, each in its own later round's
+                    // corner: one after the other, as they come off when picked one at a time.
+                    _ => match guard("delete face", || later_round::heal_round_by_round(body, &rec, &del)) {
+                        Ok(Some(healed)) => Ok(healed),
+                        Err(e) if stopped() => Err(e),
+                        _ => Err(corner_patch_refusal(&rec, by, f)),
+                    },
                 },
             },
             Err(e) => match guard("delete face", || heal_extending_curved(body, &rec, &del))? {
