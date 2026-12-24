@@ -3334,7 +3334,7 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
     let keep_world = s.world_cache.lock().ok().is_some_and(|cache| cache.as_ref().is_some_and(|cache| cache.matches(s, &model)));
     s.doc_mut().name = to.to_string();
     // An open sketch's entry finds its place in the history by these states' addresses
-    // (Finish folds the edit, Cancel checks the history): it follows the renamed copies.
+    // (Finish completes the edit's steps, Cancel checks the history): it follows the renamed copies.
     let mut renamed: Vec<(*const solidcraft_doc::Document, std::sync::Arc<solidcraft_doc::Document>)> = Vec::new();
     for snap in s.undo.iter_mut().chain(s.redo.iter_mut()) {
         if snap.doc.name == from {

@@ -7807,9 +7807,9 @@ fn undo_to_a_step_that_kept_a_deleted_view_as_shown_still_names_the_view_that_ma
     assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], b, "B still places the parts as shown");
 }
 
-/// Finishing the edit of a sketch that is not the last feature folds its steps into one that Undo
-/// takes back; the step keeps the view shown when the edit began, also when two views place
-/// alike, and does not fall back to the first of them.
+/// After the edit of a sketch that is not the last feature is finished, the step that Undo takes
+/// back keeps the view shown when the edit began, also when two views place alike, and does not
+/// fall back to the first of them.
 #[test]
 fn undo_of_an_edited_earlier_sketch_names_the_view_shown_when_the_edit_began() {
     let mut s = rail();

@@ -1991,7 +1991,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         s.active_occurrence_path = (!path.is_empty()).then_some(path);
     }
     // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
-    // boundary in that history, while Finish still compares against the model before the edit.
+    // boundary in that history, while Finish still compares its failures with the model before the edit.
     // An entry that follows a step has no place in an empty history either, whatever its length
     // says: the undo limit can have counted it down to nothing.
     let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
@@ -2048,8 +2048,6 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         edit_redo_len: None,
         restore_marker: None,
         pending_moves: s.pending_moves.clone(),
-        exploded: s.exploded.clone(),
-        exploded_view: s.exploded_view,
         pending_move_records: s.pending_move_records.clone(),
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
