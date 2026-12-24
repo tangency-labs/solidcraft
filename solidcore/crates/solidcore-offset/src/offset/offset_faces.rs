@@ -137,6 +137,7 @@ use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::blend::identify_fillet::{identify_fillet, FilletIdentification, IdentifyFilletOptions};
+use crate::blend::past_opening::same_implicit;
 use crate::boolean::api_brep::boolean_union;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::CurveKind;
@@ -170,6 +171,7 @@ use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
+use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -3086,11 +3088,14 @@ fn inner_outlines(b: &Brep) -> Result<usize> {
     Ok(inner)
 }
 
-/// The holes and pins of a body, read before a move: the walls beside its inner outlines (`None` for
-/// one that is no cylinder) and its Euler number (`V - E + 2F - L`), which a hole right through
-/// takes 2 from.
+/// The holes and pins of a body, read before a move: the walls beside its inner outlines and its
+/// Euler number (`V - E + 2F - L`), which a hole right through takes 2 from.
 struct Holes {
-    walls: Vec<Option<holes::Cylinder>>,
+    /// The walls that are cylinders, and the cylinders behind a rounded or chamfered rim, each with
+    /// how many faces of the body are on it.
+    cylinders: Vec<(holes::Cylinder, usize)>,
+    /// The other walls, `None` for one on no plane or cone.
+    others: Vec<Option<Implicit>>,
     euler: isize,
 }
 
@@ -3102,7 +3107,7 @@ impl Holes {
         for &f in moved {
             moving.extend(holes::cylinder_of(k, b, f, tol)?);
         }
-        let mut walls = Vec::new();
+        let (mut cylinders, mut others) = (Vec::new(), Vec::new());
         let mut seen: BTreeSet<FaceId> = moved.iter().copied().collect();
         for f in crate::topology::brep::p1::faces(b, None)? {
             let outer = crate::topology::face::p2::outer_loops(b, f)?;
@@ -3110,50 +3115,131 @@ impl Holes {
                 if outer.contains(&l) {
                     continue;
                 }
+                let mut walls = BTreeSet::new();
                 for e in crate::topology::loopuse::loop_edges(b, l)?
                     .into_iter()
                     .flatten()
                 {
-                    for wall in edge::faces(b, e, None)? {
-                        if wall == f || !seen.insert(wall) {
-                            continue;
-                        }
-                        let wall = holes::cylinder_of(k, b, wall, tol)?;
-                        if !wall.is_some_and(|w| {
-                            moving.iter().any(|m| holes::same_cylinder(&w, m, tol))
-                        }) {
-                            walls.push(wall);
-                        }
+                    walls.extend(edge::faces(b, e, None)?);
+                }
+                walls.remove(&f);
+                for &wall in &walls {
+                    if !seen.insert(wall) {
+                        continue;
+                    }
+                    let found = match holes::cylinder_of(k, b, wall, tol)? {
+                        Some(cylinder) => Some(cylinder),
+                        None => behind_rim(k, b, f, wall, &walls)?,
+                    };
+                    match found {
+                        Some(c) if moving.iter().any(|m| holes::same_cylinder(&c, m, tol)) => {}
+                        Some(c) => cylinders.push(c),
+                        None => others.push(flat_or_cone(k, b, wall)?),
                     }
                 }
             }
         }
+        let there = cylinders_of(k, b)?;
+        let cylinders = cylinders
+            .into_iter()
+            .map(|c| (c, faces_on(&c, &there, tol)))
+            .collect();
         let euler = euler_number(b)?;
-        Ok(Self { walls, euler })
+        Ok(Self {
+            cylinders,
+            others,
+            euler,
+        })
     }
 
-    /// Whether one of them is gone from `b`, the body after the move: it has another number of
-    /// handles, or no face on a wall that was a cylinder.
+    /// Whether one of them is gone from `b`, the body after the move: no face is on one of the
+    /// cylinders, or a hole right through is gone (the number is larger) and a wall has fewer faces
+    /// or is not found. A hole with all its wall there is no loss: a bore can come to open
+    /// through the side that moved, and a blind hole too, which makes the number smaller.
     fn lost_in(&self, k: &Kernel, b: &Brep) -> Result<bool> {
-        if euler_number(b)? != self.euler {
-            return Ok(true);
+        let tol = b.tolerance();
+        let fewer = euler_number(b)? > self.euler;
+        let there = cylinders_of(k, b)?;
+        let gone = self.cylinders.iter().any(|(wall, before)| {
+            let now = faces_on(wall, &there, tol);
+            now == 0 || (fewer && now < *before)
+        });
+        Ok(gone || (fewer && !self.others_in(k, b)?))
+    }
+
+    /// Whether the walls that are no cylinders are all in `b` where they were: then no hole is gone
+    /// that [`Self::lost_in`] does not tell of. One that moved, or that is on no plane or cone, is
+    /// not found.
+    fn others_in(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+        let mut there = Vec::new();
+        if !self.others.is_empty() {
+            for f in crate::topology::brep::p1::faces(b, None)? {
+                there.extend(flat_or_cone(k, b, f)?);
+            }
         }
         let tol = b.tolerance();
-        let mut there = Vec::new();
-        for f in crate::topology::brep::p1::faces(b, None)? {
-            there.extend(holes::cylinder_of(k, b, f, tol)?);
-        }
-        Ok(self
-            .walls
-            .iter()
-            .flatten()
-            .any(|wall| !there.iter().any(|now| holes::same_cylinder(wall, now, tol))))
+        Ok(self.others.iter().all(|wall| {
+            wall.is_some_and(|w| there.iter().any(|now| same_implicit(&w, now, tol, 1.0)))
+        }))
     }
+}
 
-    /// Whether every wall is a cylinder, so [`Self::lost_in`] tells of each of them.
-    fn all_told(&self) -> bool {
-        self.walls.iter().all(Option::is_some)
+/// The cylinder of each face of `b` that is on one.
+fn cylinders_of(k: &Kernel, b: &Brep) -> Result<Vec<holes::Cylinder>> {
+    let tol = b.tolerance();
+    let mut there = Vec::new();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        there.extend(holes::cylinder_of(k, b, f, tol)?);
     }
+    Ok(there)
+}
+
+/// How many of the faces' cylinders `there` are the cylinder `wall`.
+fn faces_on(wall: &holes::Cylinder, there: &[holes::Cylinder], tol: f64) -> usize {
+    there
+        .iter()
+        .filter(|now| holes::same_cylinder(wall, now, tol))
+        .count()
+}
+
+/// The plane or cone face `f` lies on exactly, or `None` for a face on another surface.
+fn flat_or_cone(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    Ok(analytic_of(k, surface, b.tolerance())?
+        .filter(|a| a.exact && matches!(a.implicit, Implicit::Plane { .. } | Implicit::Cone { .. }))
+        .map(|a| a.implicit))
+}
+
+/// The cylinder behind `rim`, one of the faces `walls` beside an inner outline of `f`: a hole's rim
+/// that is rounded or chamfered has the hole's own wall, and nothing else, behind it. `None` for a
+/// flat wall, or one with other faces behind it.
+fn behind_rim(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    rim: FaceId,
+    walls: &BTreeSet<FaceId>,
+) -> Result<Option<holes::Cylinder>> {
+    if matches!(flat_or_cone(k, b, rim)?, Some(Implicit::Plane { .. })) {
+        return Ok(None);
+    }
+    let tol = b.tolerance();
+    let mut found: Option<holes::Cylinder> = None;
+    for g in neighbours(b, rim)? {
+        if g == f || walls.contains(&g) {
+            continue;
+        }
+        let Some(wall) = holes::cylinder_of(k, b, g, tol)? else {
+            return Ok(None);
+        };
+        if found.is_some_and(|c| !holes::same_cylinder(&c, &wall, tol)) {
+            return Ok(None);
+        }
+        found = Some(wall);
+    }
+    Ok(found)
 }
 
 /// `V - E + 2F - L` of `b`'s vertices, edges, faces and loops.
@@ -5711,7 +5797,7 @@ impl OffsetFacesExecutive {
                     return Ok(false);
                 }
                 let lost = holes.lost_in(k, b)?;
-                sound = !lost && holes.all_told();
+                sound = !lost && holes.others_in(k, b)?;
                 Ok(lost || inner_outlines(b)? < outlines)
             },
             |r| matches!(r, Ok(false)),
