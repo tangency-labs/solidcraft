@@ -22655,6 +22655,31 @@ fn a_flat_moved_in_never_cuts_a_rod_whose_side_is_one_with_a_groove() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #33940: a rod in a block that shows only as a strip along its side, up to 0.5 wide, stands out
+/// of the side all the same. The strip reaches over the new top at z = 5, and the ends of its
+/// edges in the layer all lie on the side. The move keeps the whole strip.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_leaves_the_strip_of_a_rod_along_the_side() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    // (the rod's axis from the side, its height, its radius)
+    for (y, z, r) in [(2.5, 4.0, 3.0), (2.5, 6.0, 3.0), (1.0, 4.5, 1.5)] {
+        let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let rod = x_cylinder(7.0, y, z, r, 11.5);
+        let b = crate::boolean::boolean(block, rod, crate::BooleanOp::Union);
+        let (b, _) = Body::from_record(&b.unwrap().unwrap().to_record().unwrap().0, true).unwrap();
+        let want = 2000.0 + 11.5 * (r * r * (y / r).acos() - y * (r * r - y * y).sqrt());
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong.push(format!(
+                "axis {y}, {z}, radius {r}: {got:?}, expected {want}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #33705: the top of a 20 x 20 x 10 block, its edge at y = 20 chamfered 1.5, moved 6 in past
 /// closed cylindrical cavities. The layer from z = 4 up goes, so a cavity in it goes with it and
 /// 20 20 4 is left; one the new top cuts is left as a pocket below z = 4:

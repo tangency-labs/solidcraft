@@ -386,7 +386,8 @@ fn face_each_other(k: &Kernel, b: &Brep, m: &Moved<'_>, walls: &[FaceId]) -> Res
     Ok(planes.iter().any(|a| planes.iter().any(|z| facing(a, z))))
 }
 
-/// Points of the edges of `f` in the layer, seen on the old plane.
+/// Points of the edges of `f` in the layer, and where they pass the new plane, seen on the old
+/// plane.
 fn points_over(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64, f: FaceId) -> Result<Vec<Point3>> {
     let mut out: Vec<Point3> = Vec::new();
     for e in face4::edges(b, f, None, false, None)? {
@@ -396,8 +397,25 @@ fn points_over(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64, f: FaceId) -> Re
         let interval = edge::interval(b, e)?;
         let [low, high] = curve.directional_ends(k, &interval, m.way)?;
         let mut points = vec![low, high];
-        for t in [0.0, 0.25, 0.5, 0.75] {
-            points.push(curve.evaluate_point(k, interval.evaluate(t))?);
+        let mut last: Option<(f64, f64)> = None;
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let p = curve.evaluate_point(k, interval.evaluate(t))?;
+            points.push(p);
+            let past = (p - m.origin).dot(m.way) - depth;
+            if let Some((mut from, was)) = last.filter(|(_, was)| was * past < 0.0) {
+                let mut to = t;
+                for _ in 0..50 {
+                    let half = 0.5 * (from + to);
+                    let p = curve.evaluate_point(k, interval.evaluate(half))?;
+                    if ((p - m.origin).dot(m.way) - depth) * was > 0.0 {
+                        from = half;
+                    } else {
+                        to = half;
+                    }
+                }
+                points.push(curve.evaluate_point(k, interval.evaluate(to))?);
+            }
+            last = Some((t, past));
         }
         for p in points {
             let height = (p - m.origin).dot(m.way);
