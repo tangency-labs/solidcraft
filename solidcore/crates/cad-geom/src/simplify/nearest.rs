@@ -254,11 +254,13 @@ fn finite(b: &Aabb3) -> bool {
 ///
 /// Ericson takes the areas `va`, `vb` and `vc` as differences such as `d1 * d4 - d3 * d2`. On a
 /// thin triangle those cancel and the point slides along it, so they are taken here as the triple
-/// products they equal (Lagrange's identity). Where the triangle is so thin that its normal is
-/// itself rounding, no area can be trusted, so the nearest point of the edges is measured too:
-/// every candidate lies on the triangle, and the closest is the answer.
+/// products they equal (Lagrange's identity), each with an edge in it: two vectors to a far `p`
+/// are nearly parallel, and their cross product cancels. Where the triangle is so thin that its
+/// normal is itself rounding, no area can be trusted, so the nearest point of the edges is
+/// measured too: every candidate lies on the triangle, and the closest is the answer.
 pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (ab, ac, bc) = (b - a, c - a, c - b);
+    let ap = p - a;
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
         return a;
@@ -269,7 +271,7 @@ pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
         return b;
     }
     let n = ab.cross(ac);
-    let vc = n.dot(ap.cross(bp));
+    let vc = n.dot(ab.cross(ap));
     // `d1 - d3` is the squared length of `ab`: where a and b are one point, edge `ac` answers.
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
         return a + ab * (d1 / (d1 - d3));
@@ -279,16 +281,16 @@ pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     if d6 >= 0.0 && d5 <= d6 {
         return c;
     }
-    let vb = n.dot(cp.cross(ap));
+    let vb = n.dot(ap.cross(ac));
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let den = d2 - d6;
         return if den > 0.0 { a + ac * (d2 / den) } else { a };
     }
-    let va = n.dot(bp.cross(cp));
+    let va = n.dot(bc.cross(bp));
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let den = (d4 - d3) + (d5 - d6);
         return if den > 0.0 {
-            b + (c - b) * ((d4 - d3) / den)
+            b + bc * ((d4 - d3) / den)
         } else {
             b
         };
@@ -304,7 +306,9 @@ pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     };
     let mut best = on_edge(a, b);
     let mut try_point = |q: Vec3| {
-        if (q - p).len2() < (best - p).len2() {
+        // Whether `q` is closer, as the difference of the two squared distances in factors: far
+        // from the triangle the squares themselves round to one number.
+        if (q - best).dot((q - p) + (best - p)) < 0.0 {
             best = q;
         }
     };

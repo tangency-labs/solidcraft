@@ -598,3 +598,30 @@ fn the_nearest_point_of_a_triangle_holds_as_it_thins_to_a_line() {
         }
     }
 }
+
+/// Far from a triangle, the distances to all its points nearly agree, so it is the point that
+/// shows a mistake. Each `want` is exact: `p` less its part along the triangle's normal.
+#[test]
+fn the_nearest_point_of_a_triangle_holds_for_a_point_far_away() {
+    let v = Vec3::new;
+    let oblique = [Vec3::ZERO, v(1.0, -1.0, 0.0), v(1.0, 0.0, -1.0)];
+    let flat = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let far = v(67_108_864.5, 67_108_863.75, 67_108_863.75);
+    for (t, p, want) in [
+        (oblique, far, v(0.5, -0.25, -0.25)),
+        (flat, v(0.25, 0.25, 1e8), v(0.25, 0.25, 0.0)),
+        (flat, v(0.5, 0.25, -1e8), v(0.5, 0.25, 0.0)),
+    ] {
+        for [i, j, k] in [
+            [0, 1, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [0, 2, 1],
+            [2, 1, 0],
+            [1, 0, 2],
+        ] {
+            let q = closest_on_triangle(p, t[i], t[j], t[k]);
+            assert!(q.dist(want) < 1e-7, "{t:?} from {p:?}: {q:?}, not {want:?}");
+        }
+    }
+}
