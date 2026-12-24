@@ -166,6 +166,11 @@ impl Transfer<'_> {
 }
 
 impl Document {
+    /// Whether a command can carry a design appearance or imported colour.
+    pub fn has_transferable_appearance(&self, state: &ModelState) -> bool {
+        !self.appearances.is_empty() || state.bodies.iter().any(|b| b.imported.is_some() || b.body.paint().is_some() || b.body.color().is_some())
+    }
+
     /// New faces with a single source appearance, excluding existing face assignments.
     pub fn transferred_face_colors(&self, body: &ModelBody, feature: u64) -> Vec<(usize, Look)> {
         let Some(origin) = body.names.origin.as_deref().filter(|o| o.feature.id == feature) else { return Vec::new() };
@@ -173,9 +178,7 @@ impl Document {
         if body.body.is_mesh() || lineage.history.faces.len() != body.body.face_count() {
             return Vec::new();
         }
-        if self.appearances.is_empty()
-            && !origin.before.bodies.iter().any(|b| b.imported.is_some() || b.body.paint().is_some() || b.body.color().is_some())
-        {
+        if !self.has_transferable_appearance(&origin.before) {
             return Vec::new();
         }
         let output = body.definition_name();

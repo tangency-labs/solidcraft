@@ -1696,6 +1696,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 | Kind::OffsetFaces { .. }
                 | Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. } | crate::dialogs_surface::Surf::Offset { .. })
         )
+        && app.session.doc.has_transferable_appearance(&app.session.model.state())
     {
         let mut transfer = d.extra.get("transfer_appearance").and_then(Value::as_bool).unwrap_or(true);
         render(host, [Field::toggle("transfer_appearance", "ui.transfer_appearance", &mut transfer).with_help(tr!("ui.transfer_appearance_tip"))]);
