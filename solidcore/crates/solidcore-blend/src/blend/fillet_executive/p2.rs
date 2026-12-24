@@ -581,6 +581,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             trimming: true,
             classification: true,
             keep_in_fills: super::session::features_kept_in_fills(),
+            run_on_past_gaps: false,
         };
         // the fork's (WR-631): no cliff overflow, no open ends yet
         self.cliff_overflow = false;

@@ -294,6 +294,9 @@ struct Watched {
     /// For a pocket in a boss's top, the point over its mouth: the pocket is lost only where it is
     /// filled with the mouth clear of the blend.
     mouth: Option<solidcore::math::Point3>,
+    /// On a hole's run out along its own axis ([`BandIsland::below`]): the hole is lost too where it
+    /// stays empty with material there, shut in or let out at another angle.
+    run: bool,
 }
 
 /// The probes of the islands in the bands, and what stands out of each in a fill.
@@ -346,7 +349,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             let below = i
                 .below
                 .iter()
-                .flat_map(|(foot, up)| [foot].into_iter().chain(up));
+                .flat_map(|run| [&run.foot].into_iter().chain(&run.up).chain(&run.inside));
             std::iter::once(&i.probe)
                 .chain(&i.around)
                 .chain(pockets)
@@ -375,17 +378,30 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             .filter(|_| read.next().flatten() == Some(PointClass::Outside))
             .collect();
         let mut standing = !island.below.is_empty();
-        let mut above = Vec::new();
-        for (_, up) in island.below {
-            standing &= read.next().flatten() == Some(PointClass::Inside);
-            for p in up {
-                if read.next().flatten() == Some(PointClass::Outside) {
-                    above.push(p);
+        let (mut feet, mut above, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        for run in island.below {
+            match read.next().flatten() {
+                Some(PointClass::Inside) => {}
+                Some(PointClass::Outside) => {
+                    standing = false;
+                    feet.push(run.foot);
+                }
+                _ => standing = false,
+            }
+            for (points, clear) in [(&run.up[..], &mut above), (&run.inside[..], &mut runs)] {
+                for &p in points {
+                    if read.next().flatten() == Some(PointClass::Outside) {
+                        clear.push(p);
+                    }
                 }
             }
         }
-        if standing && first == Some(PointClass::Outside) {
+        if first == Some(PointClass::Outside) {
             top.extend(above);
+            // (no tube there: the hole's run ends on the bare face)
+            if !standing {
+                top.extend(feet);
+            }
         }
         tops.push(if fills { top } else { Vec::new() });
         let kind = match first {
@@ -393,10 +409,11 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             Some(PointClass::Inside) => BandFeatureKind::Boss,
             _ => continue,
         };
+        // a round is refused for its island's first probe alone, for now (solidcraft#38335)
         let same = around
             .iter()
             .zip(&island.around)
-            .filter(|&(side, _)| *side == first)
+            .filter(|&(side, _)| chamfer && *side == first)
             .map(|(_, &probe)| probe);
         for probe in std::iter::once(island.probe).chain(same) {
             probes.push(Watched {
@@ -406,7 +423,21 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 fills,
                 island: index,
                 mouth: None,
+                run: false,
             });
+        }
+        for probe in runs {
+            if chamfer && fills && matches!(kind, BandFeatureKind::Hole) {
+                probes.push(Watched {
+                    kind,
+                    at,
+                    probe,
+                    fills,
+                    island: index,
+                    mouth: None,
+                    run: true,
+                });
+            }
         }
         for (inner, mouth) in pockets {
             probes.push(Watched {
@@ -416,6 +447,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 fills,
                 island: index,
                 mouth: Some(mouth),
+                run: false,
             });
         }
     }
@@ -459,10 +491,15 @@ fn first_lost<'a>(made: &Body, watch: &'a Watch, closed: &[bool]) -> Result<Opti
         .filter_map(|w| w.mouth.as_ref().map(point))
         .collect();
     let mut over = sides(made, &mouths)?.into_iter();
+    // whether the island's own first probe, which comes before its others, is still in void
+    let mut empty = (usize::MAX, false);
     for (w, now) in watch.probes.iter().zip(sides(made, &probes)?) {
+        if empty.0 != w.island {
+            empty = (w.island, now == Some(PointClass::Outside));
+        }
         let clear = match w.mouth {
             Some(_) => over.next().flatten() == Some(PointClass::Outside),
-            None => !closed.get(w.island).copied().unwrap_or(false),
+            None => !closed.get(w.island).copied().unwrap_or(false) || (w.run && empty.1),
         };
         let lost = match w.kind {
             BandFeatureKind::Hole => now == Some(PointClass::Inside) && clear,

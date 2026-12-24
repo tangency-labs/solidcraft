@@ -281,13 +281,25 @@ pub struct BandIsland {
     /// the cut to the other face of the blend's edge: a little above that face, and those above
     /// it on the way back to the hole's mouth. All of the first in material mean that the cut
     /// comes out of a tube standing there, and this hole is where it nicked the face above.
-    pub below: Vec<(Point3, [Point3; 2])>,
+    pub below: Vec<RunOn>,
     /// Whether the band is a concave edge's, whose blend adds material.
     pub fills: bool,
     /// Its far face, which the probe was stepped off.
     far: FaceId,
     /// The step from the far face to the probe.
     off: Vec3,
+}
+
+/// One line of a hole's wall run on out of its mouth, along the cut, to the other face of the blend's
+/// edge ([`BandIsland::below`]).
+pub struct RunOn {
+    /// In the wall's material, a little short of that face.
+    pub foot: Point3,
+    /// There too, near the mouth and half-way.
+    pub up: [Point3; 2],
+    /// The same three on the hole's side of the wall: open wherever the hole comes out of the blend
+    /// along its own axis.
+    pub inside: [Point3; 3],
 }
 
 /// How far from its far face an island's probe lies: a twentieth of the far face's depth
@@ -389,7 +401,7 @@ fn below(
     rim: &[EdgeId],
     e: EdgeId,
     face: FaceId,
-) -> Result<Vec<(Point3, [Point3; 2])>> {
+) -> Result<Vec<RunOn>> {
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let Some(other) = edge::faces(b, e, None)?.into_iter().find(|f| *f != face) else {
         return Ok(Vec::new());
@@ -434,6 +446,7 @@ fn below(
                 continue;
             }
             let aside = ((p - island.at).length() * AROUND_STEP).max(2.0 * zone);
+            let within = void.value * (2.0 * aside);
             let p = p - void.value * aside;
             let far = (on_other - p).dot(normal) / fall;
             if far <= 8.0 * zone {
@@ -441,7 +454,12 @@ fn below(
             }
             let at = |share: f64| p + out * (far * share);
             let foot = p + out * (far - (far * FOOT_STEP).max(4.0 * zone));
-            points.push((foot, [at(PROBE_STEP), at(0.5)]));
+            let up = [at(PROBE_STEP), at(0.5)];
+            points.push(RunOn {
+                foot,
+                up,
+                inside: [up[0] + within, up[1] + within, foot + within],
+            });
         }
     }
     Ok(points)
