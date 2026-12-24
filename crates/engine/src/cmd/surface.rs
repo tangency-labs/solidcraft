@@ -7163,14 +7163,22 @@ mod tests {
                 (second, 0.0, 4998.929),
                 (second, 1.0, 4990.449),
             ];
+            let mut wrong = Vec::new();
             for (i, (at, distance, want)) in cases.into_iter().enumerate() {
                 let name = format!("O{i}");
-                run(&mut s, "surface.offset", json!({"body": "Part", "faces": [at], "distance": distance, "body_name": name}));
+                let offset = json!({"body": "Part", "faces": [at], "distance": distance, "body_name": name});
+                if let Err(e) = s.execute("surface.offset", &offset) {
+                    wrong.push(format!("{at:?} by {distance}: {e}"));
+                    continue;
+                }
                 let m = run(&mut s, "inspect.measure", json!({}));
                 let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name.as_str()).unwrap();
-                let got = body["area_mm2"].as_f64().unwrap_or_else(|| panic!("{at:?} by {distance}: not measured: {body}"));
-                assert!((got - want).abs() < 0.01, "{at:?} by {distance}: {got} against {want}");
+                match body["area_mm2"].as_f64() {
+                    Some(got) if (got - want).abs() < 0.01 => {}
+                    got => wrong.push(format!("{at:?} by {distance}: {got:?} against {want}")),
+                }
             }
+            assert!(wrong.is_empty(), "{wrong:#?}");
         });
     }
 
