@@ -103,3 +103,43 @@ fn a_shell_that_loses_the_corner_beside_a_hole_under_its_opening_is_refused() {
         assert!((got - 1569.890).abs() < 0.02, "hollow {got}");
     }
 }
+
+/// A 42.814 x 25.786 x 16.599 block with its upright edges rounded 9.269 and three turned slots, one
+/// of them blind, shelled 2.51 with a round and the top open. A bit of 13.254 mm3 too many was cut
+/// out beside a corner of the blind slot, 0.8 from it, without a word: the shell is right or refused.
+/// The volume is that of the block's inset less each slot grown by the wall, layer by layer.
+#[test]
+fn a_shell_does_not_come_nearer_than_its_wall_to_a_blind_slot() {
+    let mut commands = vec![
+        ("solid.box", json!({"corner":[-21.407,-12.893,0],"length":42.814,"width":25.786,"height":16.599,"operation":"new","body_name":"A"})),
+        (
+            "solid.fillet",
+            json!({"edges":[[21.407,12.893,8.2995],[21.407,-12.893,8.2995],[-21.407,12.893,8.2995],[-21.407,-12.893,8.2995]],"radius":9.269}),
+        ),
+    ];
+    for (i, (length, width, angle, at)) in [
+        (5.564, 5.136, 43.103, [6.293658, -6.162854, -1.0]),
+        (20.245, 7.06, 116.32, [-13.101084, -7.787372, -1.0]),
+        (5.451, 3.381, 122.679, [1.92663, -2.655958, 4.874]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("T{i}");
+        commands.push((
+            "solid.box",
+            json!({"corner":[-length / 2.0,-width / 2.0,0],"length":length,"width":width,"height":19.599,"operation":"new","body_name":name}),
+        ));
+        commands.push(("solid.move", json!({"bodies":[name],"origin":[0,0,0],"axis":[0,0,1],"angle":angle,"translate":at})));
+        commands.push(("solid.combine", json!({"target":"A","tools":[name],"operation":"cut"})));
+    }
+    let faces = json!([[18.69217275481811, -10.17817275481811, 8.2995], [15.845600000000001, -7.331600000000001, 16.599]]);
+    let mut s = Session::default();
+    for (name, params) in commands {
+        run(&mut s, name, params);
+    }
+    if s.execute("solid.shell", &json!({"body":"A","faces":faces,"thickness":2.51})).is_ok() {
+        let got = volume(&mut s);
+        assert!((got - 8010.653).abs() < 0.01, "{got}");
+    }
+}

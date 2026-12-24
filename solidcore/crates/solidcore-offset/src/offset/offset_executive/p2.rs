@@ -3343,6 +3343,12 @@ impl OffsetExecutive {
                             )?
                             .is_some();
                 }
+                // the cut can also leave a bit of the hollow too many, inside the wall
+                lost = lost
+                    || self.outer_loop_cut
+                        && !crate::offset::wall_room::wall_kept(
+                            kernel, original, &result, open, wall,
+                        )?;
                 if lost {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(
