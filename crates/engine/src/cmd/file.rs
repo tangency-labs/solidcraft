@@ -21,7 +21,7 @@ use std::io::Cursor;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions};
-use solidcraft_io::{DesignContainerReader, Format, StepAssemblyRoot};
+use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
 use super::print_face;
@@ -265,7 +265,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -1721,29 +1721,29 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
     }
-    add_import_check_warnings(s, &mut out);
+    if s.answers_import_checks() {
+        let stop = s.stop_token();
+        add_import_check_warnings(s, &stop, &mut out);
+    }
     Ok(out)
 }
 
-/// Warning added to a `file.insert_step` reply when the caller's stop interrupted waiting for
-/// SMLib's check of the imported parts while the check itself keeps running.
+/// Warning added to a `file.insert_step` or `doc.open` reply when the caller's stop interrupted
+/// waiting for SMLib's check of the imported parts while the check itself keeps running.
 const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
 
-/// Wait for SMLib's check of the parts the import that answered `out` read, which runs on after
-/// the read (#17697), when `s` answers with it ([`Session::answers_import_checks`]), and add each
-/// part it finds needs repair to the reply's warnings. Without this, such a part came in with only
-/// the reader's notes said: the fault showed first where the design was linked.
+/// Wait for SMLib's check of the parts the import that answered `out` read into `s`, which runs on
+/// after the read (#17697), take the parts it healed, and add each part it finds needs repair to
+/// the reply's warnings. Without this, such a part came in with only the reader's notes said: the
+/// fault showed first where the design was linked. For a caller whose session answers with the
+/// check ([`Session::answers_import_checks`]).
 ///
-/// The wait polls the caller's stop (the session's stop token, this thread's kernel stop token and
+/// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
 /// evaluation progress watch): on a stop it returns the import without the check's warnings, with
 /// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
-fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
-    if !s.answers_import_checks() {
-        return;
-    }
+fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
     let Some(feature) = out["feature"].as_u64() else { return };
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
-    let stop = s.stop_token();
     match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
         solidcraft_kernel::ImportCheckWait::Finished(_) => {}
         // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
@@ -1763,6 +1763,23 @@ fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
             warnings.push(Value::from(issue.detail.clone()));
         }
     }
+}
+
+/// Wait for SMLib's checks of the parts the imports of `opened` read, and take the parts they
+/// healed: a design whose file kept no model reads its STEP files again as it opens, and a command
+/// right after would otherwise work on the parts as read, where the next open, which finds the
+/// checked import kept, works on them healed (#38276). Whether the checks ended: a stop, polled as
+/// [`add_import_check_warnings`] does, leaves them running.
+fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
+    let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
+    let ended = running.iter().all(|checks| {
+        let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
+        !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
+    });
+    if ended {
+        opened.settle_import_checks();
+    }
+    ended
 }
 
 /// Add the envelope of an import that answered `out`: a box around every body it placed, in its
@@ -2600,7 +2617,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A new, unsaved design holding the file's bodies.
         let stem = import::file_stem_name(std::path::Path::new(path)).unwrap_or_else(|| "Untitled".into());
-        let (mut fresh, r) = if solidcraft_io::is_kicad_path(path) {
+        let (mut fresh, mut r) = if solidcraft_io::is_kicad_path(path) {
             // KiCad is read into a fresh design here, as a mesh file is.
             let mut fresh = Session::new(Document::new(&stem));
             fresh.set_validation(s.validation());
@@ -2624,6 +2641,12 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             };
             (fresh, r)
         };
+        // A script's next command works on the parts as their check left them, whether the file was
+        // read now or its import was kept (#38276). Before the design is replaced: that stops the
+        // session's token, which the wait polls.
+        if s.answers_import_checks() {
+            add_import_check_warnings(&mut fresh, &s.stop_token(), &mut r);
+        }
         // The design is the file: its component is the one being worked in.
         if let Some(c) = r["component"].as_u64() {
             fresh.active_component = c;
@@ -2703,7 +2726,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, Some(doc)),
     };
     let rebuild = leapt.is_some();
-    let opened = match (leapt, doc) {
+    let mut opened = match (leapt, doc) {
         (Some(session), _) => session,
         (None, Some(doc)) => {
             // Otherwise another build's model is shown view-only while this build evaluates the
@@ -2732,6 +2755,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let kept_taken = kept_current && opened.model.recomputed == 0;
     if !kept_taken {
         read_stale(&mut file.stale, &mut unread);
+    }
+    // As for a STEP file above, before the design is replaced, kept or compared.
+    if s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
+        linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
@@ -4413,6 +4440,12 @@ impl Session {
         if !self.keep_print_faces && !design.print_faces.is_empty() {
             design.to_mut().print_faces.clear();
         }
+        // The body behind a kept one, as it was before this session's edits, is in no file: what
+        // is on the saved faces is noted against it here.
+        let kept_faces = self.kept_faces_to_save();
+        if !kept_faces.is_empty() {
+            design.to_mut().kept_faces.extend(kept_faces);
+        }
         // A sketch edited with the timeline rolled to it: the file holds the position the edit
         // returns to, not the temporary rollback (#14010).
         if let Some(marker) = self.sketch_restore_marker() {
@@ -5173,10 +5206,9 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
 }
 
-fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, instance_suffix: bool) -> Result<Value> {
+fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, options: StepAssemblyOptions) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
-    let options = solidcraft_io::StepAssemblyOptions { instance_suffix };
     let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
     let (bytes, mut warnings) =
         solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
@@ -5213,7 +5245,8 @@ fn export_to_stamped(
     }
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     if format == Format::STEP && !s.doc.occurrences.is_empty() && bodies.is_empty() {
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, instance_suffix);
+        let options = StepAssemblyOptions { instance_suffix, ..Default::default() };
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
@@ -5864,6 +5897,16 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
+    let asked = crate::schema::file::step_edition(p.get("ap242_edition")).map_err(|e| bad(cmd, e))?;
+    let mut reply = export_step_edition(s, cmd, p, asked.unwrap_or_default())?;
+    if let Some(edition) = asked {
+        reply["ap242_edition"] = json!(edition.number());
+    }
+    Ok(reply)
+}
+
+/// [`export_step`], the file declaring `edition`.
+fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let bodies = export_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
@@ -5904,7 +5947,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, instance_suffix);
+            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, StepAssemblyOptions { instance_suffix, edition });
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
     };
@@ -5937,7 +5980,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
         let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
+            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
@@ -5957,9 +6000,9 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| EngineError::Other(e.to_string()))?;
         return Ok(reply);
     }
-    if !products && names.is_empty() && !persistent {
-        let quality = solidcraft_io::MeshQuality::default().into();
-        return export_to_stamped(s, cmd, path, Format::STEP, &bodies, &[], quality, true, stamp, instance_suffix);
+    // Nothing here needs a flat file: a design with components exports as a STEP assembly.
+    if !products && names.is_empty() && !persistent && bodies.is_empty() && !s.doc.occurrences.is_empty() {
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, StepAssemblyOptions { instance_suffix, edition });
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
@@ -5982,9 +6025,9 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &bodies)?;
     let (bytes, warnings) = if products {
-        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata)?
+        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata, edition)?
     } else {
-        solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
+        solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata, edition)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
     write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
@@ -9066,6 +9109,75 @@ Shape { geometry Box { size 2 2 2 } }",
         let opened = s.execute("doc.open", &json!({"path": sample})).unwrap();
         assert!(opened.get("pmi").is_none() && !s.doc.annotations.has_pmi(), "{opened}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #36562: `ap242_edition` is what the file says of itself. Left out it is Edition 1, byte for
+    /// byte the file `file.export` writes; 3 and 4 change the schema identifier and the protocol's
+    /// year alone, in every kind of STEP file the command writes, and each opens as the same model.
+    #[test]
+    fn step_export_declares_the_edition_asked_for_and_changes_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut flat = Session::default();
+        flat.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30, "body_name": "Block"})).unwrap();
+        flat.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [90, 0, 0], "body_name": "Pin"})).unwrap();
+        flat.execute("appearance.assign", &json!({"bodies": ["Pin"], "color": "#ff0000"})).unwrap();
+        let plane = flat.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        flat.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let mut placed = Session::default();
+        placed.execute("component.create", &json!({"name": "Arm"})).unwrap();
+        placed.execute("solid.box", &json!({"length": 10, "width": 4, "height": 4, "body_name": "Pin"})).unwrap();
+        for (assembly, params) in [
+            (false, json!({})),
+            (false, json!({"bodies": ["Pin"]})),
+            (false, json!({"persistent_face_names": true})),
+            (false, json!({"structure": "products"})),
+            (false, json!({"pmi": true})),
+            (true, json!({})),
+            (true, json!({"structure": "component"})),
+        ] {
+            let s = if assembly { &mut placed } else { &mut flat };
+            let mut write = |command: &str, edition: Value| {
+                let mut p = params.clone();
+                p["path"] = json!(path);
+                if !edition.is_null() {
+                    p["ap242_edition"] = edition.clone();
+                }
+                let reply = s.execute(command, &p).unwrap();
+                assert_eq!(reply.get("ap242_edition"), Some(&edition).filter(|e| !e.is_null()), "{p}: {reply}");
+                std::fs::read_to_string(&path).unwrap()
+            };
+            let default = write("file.export_step", Value::Null);
+            assert!(default.contains("{ 1 0 10303 442 1 1 4 }"), "{params}");
+            assert!(default == write("file.export_step", json!(1)), "{params}: Edition 1 is what is written unless asked otherwise");
+            if params.get("bodies").is_some() || params.as_object().unwrap().is_empty() {
+                assert!(default == write("file.export", Value::Null), "{params}: the file `file.export` writes");
+            }
+            let model = |text: &str| {
+                let read = solidcraft_kernel::step_import(text).unwrap();
+                assert!(read.warnings.is_empty(), "{params}: {:?}", read.warnings);
+                let bodies: Vec<_> =
+                    read.bodies.iter().map(|b| (b.name.clone(), b.color, solidcraft_kernel::measure(&b.body).unwrap().volume)).collect();
+                (bodies, solidcraft_kernel::step_read_pmi(text, &read.bodies).unwrap())
+            };
+            let first = model(&default);
+            assert_eq!(first.1.pmi.datums.len(), usize::from(params.get("pmi").is_some()), "{params}");
+            for (edition, version, year) in [(3, 4, 2022), (4, 7, 2025)] {
+                let text = write("file.export_step", json!(edition));
+                let changed: Vec<_> = default.lines().zip(text.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect();
+                assert_eq!((default.lines().count(), changed.len()), (text.lines().count(), 2), "{params}: {changed:?}");
+                assert!(changed[0].starts_with("FILE_SCHEMA(") && changed[0].contains(&format!("{{ 1 0 10303 442 {version} 1 4 }}")), "{changed:?}");
+                assert!(changed[1].contains("APPLICATION_PROTOCOL_DEFINITION(") && changed[1].contains(&format!(",{year},")), "{changed:?}");
+                assert_eq!(model(&text), first, "{params}: edition {edition}");
+            }
+        }
+        // Any other edition is refused and leaves the file there as it was.
+        let before = std::fs::read(&path).unwrap();
+        for edition in [json!(2), json!(5), json!("3"), json!(3.5), json!(true)] {
+            let error = flat.execute("file.export_step", &json!({"path": path, "ap242_edition": edition})).unwrap_err().to_string();
+            assert!(error.contains("`ap242_edition` must be 1, 3 or 4"), "{edition}: {error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import
@@ -13905,6 +14017,48 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("parameters.change", &json!({"name": "w", "expression": "14 mm"})).unwrap();
         let wider = volumes(&opened);
         assert!((wider[0].1 - 1730.541662).abs() < 1e-5, "the block follows w: {wider:?}");
+    }
+
+    /// `plate-under-doubled-side-0.70.0.sc`, saved by the 0.70.0 release with its model: a
+    /// 40 x 20 rectangle, a second line on its top side from (10, 20), and a circle of radius 4
+    /// at (10, 16.000003), with every region extruded 1 mm. 0.70.0 lost the disc's region and
+    /// built the plate with a hole; this version builds the whole plate. Opening it beside a window
+    /// shows the saved plate at once, says it came out differently, and Undo shows the rebuilt one.
+    #[test]
+    fn a_circle_touching_a_doubled_side_saved_by_0_70_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-under-doubled-side-0.70.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0, "shown as saved at once");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+        let plate = |s: &Session| volumes(s).into_iter().find(|(n, _)| n == "Plate").unwrap().1;
+        assert!((plate(&opened) - (800.0 - 16.0 * std::f64::consts::PI)).abs() < 1e-3, "kept 0.70.0's: {}", plate(&opened));
+
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((plate(&opened) - 800.0).abs() < 1e-3, "rebuilt: {}", plate(&opened));
+    }
+
+    /// `plate-beside-a-touch-0.70.0.sc`, saved by the 0.70.0 release with its model: a 6.711 x 2.2
+    /// rectangle, a line down from (5.900222482760112, 2.2), a second line on the top side from
+    /// (5.89954953470425, 2.2), and a circle of radius 0.3422 touching the side where the first
+    /// line starts, with every region extruded 1 mm. By hand: the rectangle less one half of the
+    /// disc, which 0.70.0 does not find, 14.7642 - pi x 0.3422^2 / 2 = 14.580258. The rebuild on
+    /// open finds the same regions, so nothing is said to come out differently, and 2 mm thick
+    /// the plate has twice the volume: no part of it is lost.
+    #[test]
+    fn a_plate_beside_a_touch_saved_by_0_70_0_keeps_all_its_regions() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-beside-a-touch-0.70.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
+        let expected = 6.711 * 2.2 - std::f64::consts::PI * 0.3422 * 0.3422 / 2.0;
+        let plate = |s: &Session| volumes(s).iter().map(|(_, volume)| volume).sum::<f64>();
+        assert!((plate(&opened) - expected).abs() < 1e-3, "as saved: {}", plate(&opened));
+
+        opened.execute("parameters.change", &json!({"name": "d1", "expression": "2 mm"})).unwrap();
+        assert!((plate(&opened) - 2.0 * expected).abs() < 1e-3, "2 mm thick: {}", plate(&opened));
     }
 
     /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum
