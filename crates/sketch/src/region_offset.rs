@@ -104,18 +104,22 @@ fn moved_loop(l: &Loop2, out: f64) -> Result<Area> {
     })
 }
 
-/// `regions` moved by `distance`: the new regions, and for each drawn region whether any of it is
-/// left. The regions are to be apart, as [`merge_regions`] leaves them.
-fn moved(regions: &[Region2], distance: f64) -> Result<(Vec<Region2>, Vec<bool>)> {
+/// `regions` moved by `distance`: the new regions, for each drawn region whether any of it is left,
+/// and how many of the drawn holes have nothing left open. The regions are to be apart, as
+/// [`merge_regions`] leaves them.
+fn moved(regions: &[Region2], distance: f64) -> Result<(Vec<Region2>, Vec<bool>, usize)> {
     let areas = regions.iter().map(|r| Moved::of(r, distance)).collect::<Result<Vec<_>>>()?;
+    let holes: Vec<&Area> = areas.iter().flat_map(|m| &m.holes).collect();
     if let Some(clear) = areas.iter().map(Moved::clear).collect::<Option<Vec<_>>>()
         && (clear.len() == 1 || regions_apart(&clear, CLEAR_GAP))
     {
-        return Ok((clear, vec![true; regions.len()]));
+        let closed = holes.iter().filter(|h| h.outers.is_empty()).count();
+        return Ok((clear, vec![true; regions.len()], closed));
     }
     let boundary: Vec<Seg2> =
         areas.iter().flat_map(|m| m.outline.loops().chain(m.holes.iter().flat_map(Area::loops))).flat_map(|l| l.segs.iter().copied()).collect();
     let mut left = vec![false; regions.len()];
+    let mut open = vec![false; holes.len()];
     let mut kept = Vec::new();
     for face in find_profiles(&outline_sketch(&boundary)?.0) {
         let at = face.region.interior_point();
@@ -127,15 +131,20 @@ fn moved(regions: &[Region2], distance: f64) -> Result<(Vec<Region2>, Vec<bool>)
         }
         if material {
             kept.push(face.region);
+        } else {
+            for (hole, open) in holes.iter().zip(&mut open) {
+                *open |= hole.contains(at);
+            }
         }
     }
-    Ok((merge_regions(&kept), left))
+    let closed = open.iter().filter(|open| !**open).count();
+    Ok((merge_regions(&kept), left, closed))
 }
 
 /// How far the region can shrink, up to `asked`, with something of it left (mm, rounded down to a
 /// thousandth).
 fn most_shrink(region: &Region2, asked: f64) -> f64 {
-    let fits = |by: f64| moved(std::slice::from_ref(region), -by).is_ok_and(|(_, left)| left.iter().all(|l| *l));
+    let fits = |by: f64| moved(std::slice::from_ref(region), -by).is_ok_and(|(_, left, _)| left.iter().all(|l| *l));
     let (mut most, mut too_much) = (0.0, asked);
     for _ in 0..FIT_STEPS {
         let by = 0.5 * (most + too_much);
@@ -158,7 +167,7 @@ pub fn offset_regions(regions: &[Region2], distance: f64) -> Result<OffsetRegion
     if distance.abs() <= LEAST {
         return Ok(OffsetRegions { regions: regions.to_vec(), ..OffsetRegions::default() });
     }
-    let (new, left) = moved(regions, distance)?;
+    let (new, left, closed) = moved(regions, distance)?;
     if let Some((gone, _)) = regions.iter().zip(&left).find(|(_, left)| !**left) {
         let at = gone.interior_point();
         return Err(SketchError::Invalid(format!(
@@ -177,9 +186,8 @@ pub fn offset_regions(regions: &[Region2], distance: f64) -> Result<OffsetRegion
     let sources = DrawnPieces::new(&pieces, distance);
     let sides = new.iter().flat_map(|r| r.loops()).flat_map(|l| &l.segs);
     let drawn = sides.flat_map(|s| sources.sources(s).into_iter().map(|piece| (*s, piece))).collect();
-    let holes = |regions: &[Region2]| regions.iter().map(|r| r.holes.len()).sum::<usize>();
-    // Only growing fills a hole in; shrinking can join two.
-    let filled_holes = if distance > 0.0 { holes(regions).saturating_sub(holes(&new)) } else { 0 };
+    // Only growing fills a hole in; shrinking can join two, or open one into the outside.
+    let filled_holes = if distance > 0.0 { closed } else { 0 };
     Ok(OffsetRegions { regions: new, drawn, filled_holes })
 }
 

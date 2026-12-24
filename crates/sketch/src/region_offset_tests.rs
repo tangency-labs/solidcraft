@@ -199,10 +199,9 @@ fn profiles_that_meet_join() {
     close(area(&closed), 20.4 * 20.4 - 9.6 * 9.6);
 }
 
-/// A neck thinner than twice the distance goes, and leaves the two ends it joined.
-#[test]
-fn a_thin_neck_parts() {
-    let ends = polygon(&[
+/// Two 10 mm squares joined by a neck 0.3 mm wide.
+fn squares_joined_by_a_neck() -> Loop2 {
+    polygon(&[
         [0.0, 0.0],
         [10.0, 0.0],
         [10.0, 4.85],
@@ -215,10 +214,26 @@ fn a_thin_neck_parts() {
         [10.0, 5.15],
         [10.0, 10.0],
         [0.0, 10.0],
-    ]);
-    let new = offset(&[region(ends, Vec::new())], -0.2);
+    ])
+}
+
+/// A neck thinner than twice the distance goes, and leaves the two ends it joined.
+#[test]
+fn a_thin_neck_parts() {
+    let new = offset(&[region(squares_joined_by_a_neck(), Vec::new())], -0.2);
     assert_eq!(new.regions.len(), 2);
     close(area(&new), 2.0 * 9.6 * 9.6);
+}
+
+/// A hole that closes is counted beside one that parts in two, which leaves as many holes as were
+/// drawn: the count is of the drawn holes with nothing left open, not of the holes before and after.
+#[test]
+fn a_closed_hole_is_counted_beside_one_that_parts() {
+    let plate = region(rectangle(-5.0, -5.0, 45.0, 20.0), vec![squares_joined_by_a_neck(), circle(32.0, 5.0, 0.15)]);
+    let new = offset(&[plate], 0.2);
+    assert_eq!((new.regions.len(), new.regions[0].holes.len()), (1, 2), "the two ends of the parted hole");
+    assert_eq!(new.filled_holes, 1);
+    close(area(&new), 45.4 * 20.4 - 2.0 * 9.6 * 9.6);
 }
 
 /// What is left of nothing is refused, naming the profile and how far it can shrink; a hole that

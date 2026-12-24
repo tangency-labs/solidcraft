@@ -568,19 +568,17 @@ pub(crate) struct ThinWallRoles {
     pub owners: Vec<(cad_values::Seg2, usize, bool)>,
     /// A profile moved by a Profile Offset (`solidcraft_sketch::offset_regions`): each piece of it
     /// with a piece of the drawn profile it was moved from, whose curve names its side. A piece
-    /// listed with none was added by the move and is unnamed. Empty for a profile left as drawn.
-    pub moved: Vec<(cad_values::Seg2, cad_values::Seg2)>,
+    /// not listed was added by the move and is unnamed. `None` for a profile left as drawn.
+    pub moved: Option<Vec<(cad_values::Seg2, cad_values::Seg2)>>,
 }
 
 impl ThinWallRoles {
     /// The drawn pieces whose curves name the side of `segment`, a piece of the profile extruded:
     /// itself, or the pieces it was moved from.
     pub fn drawn(&self, segment: &cad_values::Seg2) -> Vec<cad_values::Seg2> {
-        if self.moved.is_empty() {
-            return vec![*segment];
-        }
+        let Some(moved) = &self.moved else { return vec![*segment] };
         let back = segment.reversed();
-        self.moved.iter().filter(|(s, _)| s == segment || *s == back).map(|(_, drawn)| *drawn).collect()
+        moved.iter().filter(|(s, _)| s == segment || *s == back).map(|(_, drawn)| *drawn).collect()
     }
 
     /// [`Self::drawn`] for a profile that may have no such roles.

@@ -23427,15 +23427,15 @@ fn offset_profile(
         solidcraft_sketch::SketchError::Invalid(why) => DocError::Invalid(why),
         e => DocError::Invalid(format!("the profile offset: {e}")),
     })?;
-    // Less than the kernel tells apart.
-    if moved.drawn.is_empty() {
+    // Less than the kernel tells apart: the profile is as drawn.
+    if moved.regions == regions {
         return Ok(None);
     }
     if moved.filled_holes > 0 {
         let holes = if moved.filled_holes == 1 { "a hole".to_string() } else { format!("{} holes", moved.filled_holes) };
         append_warning(warning, format!("the profile offset of {} mm closes {holes} of the profile", show_mm(distance)));
     }
-    Ok(Some((moved.regions, crate::lineage::ThinWallRoles { moved: moved.drawn, ..Default::default() })))
+    Ok(Some((moved.regions, crate::lineage::ThinWallRoles { moved: Some(moved.drawn), ..Default::default() })))
 }
 
 /// How far a thin extrude's wall reaches either side of its curves: (inside, outside).
@@ -23850,7 +23850,7 @@ fn feature_tools_with_constructor(
                     } else {
                         Vec::new()
                     };
-                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners, moved: Vec::new() })
+                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners, moved: None })
                 }
                 None => moved_roles,
             };
