@@ -8147,3 +8147,36 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
+
+/// #38504: a ball of radius R intersected with a cylinder of radius bR, along z, that touches it from
+/// inside. Where the curve the two meet along was lost at one end or both, the cylinder came back
+/// with that end uncut, or whole: closed, and up to 3.6 times its volume. The answer is right or
+/// refused. Over the cylinder's disc, r <= 2 sqrt(b(1-b)) R at half-height sqrt(R² - r²):
+/// V = R³ (8/3 asin(sqrt b) - 8/9 sqrt(b(1-b)) (3 + 2b - 8b²)).
+#[test]
+fn a_ball_met_by_a_cylinder_touching_it_from_inside_is_never_left_uncut() {
+    let share = |b: f64| 8.0 / 3.0 * b.sqrt().asin() - 8.0 / 9.0 * (b * (1.0 - b)).sqrt() * (3.0 + 2.0 * b - 8.0 * b * b);
+    let far = [50000.0, 0.0, 50000.0];
+    let mut built = 0;
+    for (center, b, angle) in [
+        (far, 0.2, 0.5724569048110962),
+        (far, 0.2, 0.6204569048110963),
+        (far, 0.2, 0.2902373758939299),
+        ([0.0, -1000.0, 0.0], 0.1, 0.001585326167291549),
+        ([0.0; 3], 0.2, 0.62),
+    ] {
+        let mut s = crate::session();
+        s.execute("solid.sphere", &json!({"center": center, "radius": 1.0, "operation": "new", "body_name": "A"})).unwrap();
+        let base = [center[0] + (1.0 - b) * f64::cos(angle), center[1] + (1.0 - b) * f64::sin(angle), center[2] - 1.5];
+        let cylinder = json!({"radius": b, "height": 3.0, "base": base, "axis": [0, 0, 1], "operation": "intersect", "targets": ["A"]});
+        if s.execute("solid.cylinder", &cylinder).is_err() {
+            continue;
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{center:?} at {angle}");
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - share(b)).abs() < 1e-6, "{center:?} at {angle}: {volume}, not {}", share(b));
+        built += 1;
+    }
+    assert!(built > 0, "the one at the origin builds");
+}

@@ -615,10 +615,15 @@ fn finish_or_refute_empty(
     };
     after_boolean(k, &mut r, carried)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
-            Some(at) => Done::Refused(Error::ToolMissed { at }),
-            None => Done::Body(Box::new(b), outward),
-        }),
+        Ok((b, outward)) => {
+            if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
+                return Ok(Done::Refused(Error::ToolMissed { at }));
+            }
+            Ok(match witnesses.kept_outside(k, &b)? {
+                Some(at) => Done::Refused(Error::KeptOutside { at }),
+                None => Done::Body(Box::new(b), outward),
+            })
+        }
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
@@ -763,6 +768,74 @@ impl Witnesses {
                 )
             })
             .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38504): a vertex of an operand that `result` still has, though it lies where the
+    /// result can hold nothing: strictly inside the body a difference takes away, or strictly
+    /// outside a body of an intersection. A cylinder that touches a ball from inside, intersected
+    /// with it 50 m from the origin, came back whole or with one end uncut: closed, valid, and up
+    /// to 2.7 times its volume.
+    ///
+    /// The vertex is classified at twice its tolerance. A result's own vertex lies on or in both
+    /// operands to a tolerance, so one that only comes to lie within a tolerance of the operand's
+    /// vertex is none it kept. Only vertices the result has are classified, and for a difference
+    /// only those in the box of the body taken away, so a small cut in a large body pays for the
+    /// few beside it.
+    ///
+    /// # Errors
+    /// Cancellation.
+    fn kept_outside(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let mut has: Vec<[f64; 3]> = vertices(k, result)?.into_iter().map(|(p, _)| p).collect();
+        has.sort_by(|p, q| p[0].total_cmp(&q[0]));
+        for check in &self.0 {
+            let boxes = if check.material {
+                Vec::new()
+            } else {
+                face_boxes(k, &check.against, None, usize::MAX)?
+            };
+            // a face without a box may reach anywhere
+            let bounded = !check.material && boxes.len() == check.against.face_list().len();
+            let near = |p: [f64; 3], tol: f64| {
+                !bounded
+                    || boxes.iter().any(|b| {
+                        let (min, max) = (b.min, b.max);
+                        p[0] >= min.x - tol
+                            && p[0] <= max.x + tol
+                            && p[1] >= min.y - tol
+                            && p[1] <= max.y + tol
+                            && p[2] >= min.z - tol
+                            && p[2] <= max.z + tol
+                    })
+            };
+            let kept: Vec<([f64; 3], f64)> = check
+                .points
+                .iter()
+                .filter(|&&(p, tol)| {
+                    let from = has.partition_point(|q| q[0] < p[0] - tol);
+                    near(p, 2.0 * tol)
+                        && has
+                            .iter()
+                            .skip(from)
+                            .take_while(|q| q[0] <= p[0] + tol)
+                            .any(|q| (q[1] - p[1]).abs() <= tol && (q[2] - p[2]).abs() <= tol)
+                })
+                .map(|&(p, tol)| (p, 2.0 * tol))
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            // `material` is the side on which a vertex belongs to the result
+            let located = locate_points_with_tolerances(k, &check.against, &kept);
+            if let Some((&(at, _), _)) = kept.iter().zip(located).find(|(_, l)| {
+                matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m != check.material)
+            }) {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
     }
 
     fn refute(self, k: &Kernel) -> Done {
@@ -1984,6 +2057,41 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// solidcraft#38504: a result that still has an operand's vertex where it can hold nothing is
+    /// refuted: outside a body of an intersection, or inside the body a difference takes away. A
+    /// vertex on the other operand's boundary, or on its proper side, refutes nothing.
+    #[test]
+    fn a_result_with_a_vertex_the_other_operand_rules_out_is_refuted() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the vertex that refutes `block` op a box from `at` of side `side`, for a result that is
+        // the box (`tool`) or the block
+        let kept = |at: f64, side: f64, op: BooleanOp, tool: bool| {
+            let other = make_box([at; 3], [side; 3]).unwrap();
+            session::run("kept_outside", |k| {
+                let a = block.lock();
+                let b = other.lock();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.kept_outside(k, if tool { &b } else { &a })?))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        // the box sticks out of the block's corner at (4, 4, 4)
+        assert!(kept(3.0, 2.0, BooleanOp::Intersect, true).is_some());
+        assert_eq!(kept(3.0, 2.0, BooleanOp::Subtract, false), Some([4.0; 3]));
+        // it ends on the block's sides, or lies in it
+        assert_eq!(kept(3.0, 1.0, BooleanOp::Intersect, true), None);
+        assert_eq!(kept(3.0, 1.0, BooleanOp::Subtract, false), None);
+        assert_eq!(kept(1.0, 2.0, BooleanOp::Intersect, true), None);
+        assert_eq!(kept(1.0, 2.0, BooleanOp::Subtract, false), None);
+        // the block in the box: whole in an intersection, and nothing of it left by a difference
+        assert_eq!(kept(-1.0, 6.0, BooleanOp::Intersect, false), None);
+        assert!(kept(-1.0, 6.0, BooleanOp::Subtract, false).is_some());
+        // a union is not looked at
+        assert_eq!(kept(3.0, 2.0, BooleanOp::Union, false), None);
     }
 
     /// solidcraft#37976: a result that is the first operand whole is refuted by a vertex of the
