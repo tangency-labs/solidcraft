@@ -63,7 +63,8 @@ use solidcore::blend::chain_seams::{
     sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
-    faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
+    faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
+    wedge_at_middle,
 };
 use solidcore::blend::contact_crossings::{may_cross_seams, split_at_contact_crossings};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
@@ -8828,6 +8829,37 @@ pub fn chamfer_first_faces_ordered(
     edges: &[usize],
     facing: [f64; 3],
 ) -> Result<Vec<(usize, bool)>> {
+    chamfer_first_faces_by(body, order, edges, facing, faces_along)
+}
+
+/// [`chamfer_first_faces_ordered`] for a direction that was carried from one frame to another:
+/// leans that differ by rounding alone are a tie (the kernel's
+/// [`solidcore::blend::chamfer_side::faces_along_steady`]), so an edge whose two faces lean alike
+/// takes the same one whatever the direction's last digits.
+///
+/// # Errors
+/// As [`chamfer_first_faces_ordered`].
+pub fn chamfer_first_faces_steady_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+) -> Result<Vec<(usize, bool)>> {
+    chamfer_first_faces_by(body, order, edges, facing, faces_along_steady)
+}
+
+/// How far an edge's two faces lean along a direction, as [`faces_along`] gives it.
+type LeansOf = fn(&Kernel, &mut Brep, EdgeId, Vec3) -> solidcore::Result<[(FaceId, f64); 2]>;
+
+/// The first faces of [`chamfer_first_faces_ordered`], each edge's two leans as `leans_of` gives
+/// them.
+fn chamfer_first_faces_by(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+    leans_of: LeansOf,
+) -> Result<Vec<(usize, bool)>> {
     if edges.is_empty() || !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0)
     {
         return Err(Error::Argument);
@@ -8843,7 +8875,7 @@ pub fn chamfer_first_faces_ordered(
         }
         let mut leans = Vec::new();
         for &e in &picked {
-            leans.push(faces_along(
+            leans.push(leans_of(
                 k,
                 b,
                 e,
