@@ -1063,6 +1063,38 @@ fn a_query_finds_a_cut_bores_size_from_its_wall_and_a_height_from_the_faces_it_r
     assert_eq!(run(&mut s, "annotation.query", json!({"on": {"face": [80, 20, 10]}}))["total"], 0);
 }
 
+/// #36555: the depth of a step is no size, and is still the distance between its floor and the top: it
+/// is each face's, and belongs to the steps that made the two, not to those that made a wall at the
+/// corners it is taken from. The top is at z 30 and the floor at z 20.
+#[test]
+fn a_query_finds_the_depth_of_a_step_from_the_top_and_from_the_steps_floor() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box", "name": "Block"}));
+    for (name, corner, length, height) in [("End", [-1, -1, -1], 11, 32), ("Step", [50, -1, 20], 31, 11)] {
+        let cut = json!({"corner": corner, "length": length, "width": 42, "height": height, "operation": "cut", "targets": ["Box"], "name": name});
+        run(&mut s, "solid.box", cut);
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let corners = json!([{"vertex": [10, 0, 30], "body": "Box"}, {"vertex": [80, 0, 20], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": corners, "type": "vertical", "text_at": [100, 25]}));
+    let on = json!({"dimension": "k1"});
+    let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
+    assert_eq!(choices["shape"], "unknown", "no size: {choices}");
+    let depth = [format!("dimension/{plane}/k1")];
+    let all = run(&mut s, "annotation.query", json!({}));
+    assert_eq!((ids(&all), &all["items"][0]["nominal"]), (depth.to_vec(), &json!(10.0)), "{all}");
+    for at in [[30, 20, 30], [65, 20, 20]] {
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({"on": {"face": at}}))), depth, "{at:?}");
+    }
+    // The front and the two ends, which meet the corners, then the step's wall and the bottom.
+    for at in [[30, 0, 10], [10, 20, 15], [80, 20, 10], [50, 20, 25], [30, 20, 0]] {
+        assert_eq!(run(&mut s, "annotation.query", json!({"on": {"face": at}}))["total"], 0, "{at:?}");
+    }
+    for (step, found) in [("Block", 1), ("Step", 1), ("End", 0)] {
+        assert_eq!(run(&mut s, "annotation.query", json!({"feature": step}))["total"], found, "{step}");
+    }
+}
+
 /// #36555: a hole's diameter read off a face that was projected whole is the hole's, not the face's.
 #[test]
 fn a_query_finds_a_holes_diameter_when_its_whole_face_was_projected() {

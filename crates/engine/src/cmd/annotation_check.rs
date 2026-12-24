@@ -14,7 +14,7 @@ use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Attention;
-use solidcraft_sketch::ConstraintKind;
+use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
@@ -238,6 +238,18 @@ pub(super) fn other_component<'a>(s: &Session, plane: &AnnotationPlane, controls
     (owner != plane.component).then_some((body.as_str(), owner))
 }
 
+/// Whether dimension `kind` of `sketch` is taken from the centre of a circle, an arc or an ellipse.
+pub(super) fn from_a_centre(sketch: &Sketch, kind: &ConstraintKind) -> bool {
+    use solidcraft_sketch::CurveKind;
+    let centre = |p: &usize| {
+        sketch.curves.iter().any(
+            |cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } if at == *p),
+        )
+    };
+    let (points, _) = kind.indices();
+    points.iter().any(centre)
+}
+
 /// Why plane dimension `constraint` measures no feature of size, when that can be told: one end at
 /// the centre of a circle or arc (a location), a pattern's spacing, a length along an arc, or a
 /// distance between two faces that face the same way (a step). A diameter or radius is a size, and
@@ -245,20 +257,13 @@ pub(super) fn other_component<'a>(s: &Session, plane: &AnnotationPlane, controls
 /// distance that doesn't run between two model edges, faces or corners tells nothing, and nothing
 /// is listed.
 pub(super) fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<String> {
-    use solidcraft_sketch::CurveKind;
     let sketch = &now.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
-    let centre = |p: &usize| {
-        sketch.curves.iter().any(
-            |cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } if at == *p),
-        )
-    };
-    let (points, _) = c.kind.indices();
     match c.kind {
         ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => return None,
         ConstraintKind::PatternSpacing { .. } => return Some("it measures a pattern's spacing, a location and not a size".into()),
         ConstraintKind::ArcLength { .. } => return Some("it measures a length along an arc, not a size".into()),
-        _ if points.iter().any(centre) => {
+        _ if from_a_centre(sketch, &c.kind) => {
             return Some("one of its ends is the centre of a circle or arc: it locates that centre, and a location is not a size".into());
         }
         _ => {}

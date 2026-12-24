@@ -218,11 +218,11 @@ body.
 Asking for a hole's wall or its rim asks for the whole hole: its size on the rim, the
 tolerances on that size and on the wall, and every datum those name. A datum that comes in
 only because a tolerance names it says so in `through`. A flat face gives what is on that face
-and the distances to a flat face across from it, not the holes that open in it. A distance to a
-hole's centre is on the hole, also when the plane shows the whole face the hole opens in. Of a part
-placed more than once, ask for one placement with `path`: what is saved in the part is on each of
-them, and what an assembly's plane has on one is on that one only, also when the part was copied
-later or the face or edge is gone.
+and the distances from it to another flat face, such as a wall's thickness or a step's depth, not
+the holes that open in it. A distance to a hole's centre is on the hole, also when the plane shows
+the whole face the hole opens in. Of a part placed more than once, ask for one placement with
+`path`: what is saved in the part is on each of them, and what an assembly's plane has on one is on
+that one only, also when the part was copied later or the face or edge is gone.
 
 Each entry has an `id` that lasts:
 

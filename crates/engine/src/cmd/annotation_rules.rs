@@ -25,7 +25,7 @@ use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, Link, LinkKind, LinkSource, Sketch};
 
 use super::annotation::{PlaneNow, link_path, plane_now};
-use super::annotation_check::{not_a_size, other_component};
+use super::annotation_check::{from_a_centre, not_a_size, other_component};
 use crate::Session;
 use crate::schema::annotation::{CheckKind, ShapeWord};
 
@@ -463,12 +463,10 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
         }
         ConstraintKind::LinearDiameter { p, l, .. } => Some(Shape::Diameter(centre_line_axis(s, &shown, plane, sketch, &frame, p, l))),
         _ => {
-            let (along, ends) = width(s, &shown, plane, sketch, kind, &frame)?;
+            let (along, [(first, _), _]) = width(s, &shown, plane, sketch, kind, &frame)?;
             // Through the part, not straight from the plane: the faces and axes it is judged against are
             // where the design has the part, and it can be shown turned from there.
-            let [(first, _), _] = &ends;
-            let way = solidcraft_doc::apply_vector(&first.placed, solidcraft_doc::apply_vector(&first.own, along));
-            ends.iter().all(|(_, faces)| !faces.is_empty()).then_some(Shape::Width(way))
+            Some(Shape::Width(solidcraft_doc::apply_vector(&first.placed, solidcraft_doc::apply_vector(&first.own, along))))
         }
     }
 }
@@ -570,7 +568,7 @@ enum Taken {
 }
 
 /// The way the distance `kind` runs, in the frame [`Span`] gives it in, and each of its two ends with
-/// the flat faces square to that way there.
+/// the flat faces square to that way there. `None` when an end is on no such face.
 fn width<'a>(
     s: &Session,
     shown: &Document,
@@ -580,25 +578,24 @@ fn width<'a>(
     frame: &Plane,
 ) -> Option<(Vec3, [(End<'a>, Vec<usize>); 2])> {
     let Span { along, ends, .. } = span(s, shown, plane, sketch, kind, frame)?;
-    Some((
-        along,
-        ends.map(|end| {
-            let faces = flat_faces_at(s, &end, along);
-            (end, faces)
-        }),
-    ))
+    let ends = ends.map(|end| {
+        let faces = flat_faces_at(s, &end, along);
+        (end, faces)
+    });
+    ends.iter().all(|(_, faces)| !faces.is_empty()).then_some((along, ends))
 }
 
-/// The faces that plane dimension `constraint` measures between: none unless it is the distance
-/// between two flat faces.
+/// The flat faces that plane dimension `constraint` measures between, also two that face the same way,
+/// whose distance is a step and no size ([`not_a_size`]). None for a dimension that isn't found or that
+/// doesn't run from one flat face square to it to another.
 pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Vec<ModelFace> {
-    if !matches!(size(s, plane, now, constraint), Some(Shape::Width(_))) {
-        return Vec::new();
-    }
     let kind = now.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| &c.kind);
-    let ends = kind.zip(shown_on(s, plane)).and_then(|(kind, (shown, frame))| width(s, &shown, plane, &now.sketch, kind, &frame));
+    // A circle's centre is on no face, though the circle was picked on one.
+    let Some(kind) = kind.filter(|kind| !now.is_lost(constraint) && !from_a_centre(&now.sketch, kind)) else { return Vec::new() };
+    let measured = shown_on(s, plane).and_then(|(shown, frame)| width(s, &shown, plane, &now.sketch, kind, &frame));
+    let Some((_, ends)) = measured else { return Vec::new() };
     let mut out = Vec::new();
-    for (end, faces) in ends.into_iter().flat_map(|(_, ends)| ends) {
+    for (end, faces) in ends {
         let face = |index| s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok();
         out.extend(faces.into_iter().filter_map(face));
     }
