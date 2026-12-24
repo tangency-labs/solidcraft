@@ -1624,11 +1624,15 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
         frame.at(along, phi * neutral - bend.setback(t))
     };
     // The curve is smooth but where the face that keeps the metal off changes: there it turns a
-    // corner. Each smooth run is a cubic spline through it.
+    // corner. Check the end intervals [0, mid(0)] and [mid(last), theta] too so a flip within half
+    // a sample of either tangent line is split cleanly instead of stranding the spline.
     let mut breaks = vec![0.0];
-    let mid = |k: usize| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64;
-    for k in 1..TEAR_SAMPLES {
-        let (mut lo, mut hi) = (mid(k - 1), mid(k));
+    let mut samples = Vec::with_capacity(TEAR_SAMPLES + 2);
+    samples.push(0.0);
+    samples.extend((0..TEAR_SAMPLES).map(|k| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64));
+    samples.push(theta);
+    for w in samples.windows(2) {
+        let [mut lo, mut hi] = *w else { continue };
         if deep(lo) != deep(hi) {
             let side = deep(lo);
             for _ in 0..60 {
@@ -1639,7 +1643,10 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
                     hi = m;
                 }
             }
-            breaks.push((lo + hi) / 2.0);
+            let split = (lo + hi) / 2.0;
+            if split > 1e-12 && split < theta - 1e-12 {
+                breaks.push(split);
+            }
         }
     }
     breaks.push(theta);
