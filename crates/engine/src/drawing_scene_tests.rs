@@ -12550,3 +12550,55 @@ fn centre_mark_add_edit_and_remove_invalidate_cached_linear_dimensions() {
     assert!((left_ext_y(&s) - 1.0).abs() < 1e-4, "after remove: {}", left_ext_y(&s));
     assert_eq!(bytes(&after_remove.scene), bytes(&built(&s, sheet).scene));
 }
+
+/// A torus's straight outline lies along the rim where it runs into the face beside it, which a view
+/// hiding tangent edges doesn't draw: a press there names that edge (#37684). A round head of radius 8
+/// and height 10, its top filleted 1, in a front view at 2:1 round (100, 100): it spans x 84..116 and
+/// y 90..110, the flat top's rim of radius 8 - 1 = 7 lies on y = 110 from x 86 to 114, and the
+/// fillet's curved outline is a quarter circle of radius 2 about (114, 108) and about (86, 108).
+#[test]
+fn a_press_on_a_fillets_flat_outline_names_the_rim_under_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 10, "base": [0, 0, 0], "axis": "Z", "body_name": "Head"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[8, 0, 10]], "radius": 1}));
+    run(&mut s, "drawing.create", json!({"name": "D"}));
+    let at = json!({"sheet": "Sheet 1", "view": "front", "scale": "2:1", "position_mm": [100, 100]});
+    run(&mut s, "drawing.view.base", at);
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let edges = s.model.state().body("Head").unwrap().mesh().edges.clone();
+    for x in [95.0, 100.0, 108.0] {
+        let line = line_under(&mut s, sheet, [x, 110.0], 0.5);
+        assert_eq!(line["source"]["kind"], "edge", "{line}");
+        let edge = edges.get(line["source"]["edge"].as_u64().unwrap() as usize).unwrap();
+        assert!(edge.iter().all(|p| (p.z - 10.0).abs() < 1e-9), "the top rim: {line}");
+    }
+    // 45 degrees round each corner: 2 / sqrt(2) = 1.414214 from its centre each way.
+    for x in [115.414214, 84.585786] {
+        let line = line_under(&mut s, sheet, [x, 109.414214], 0.5);
+        assert_eq!(line["source"]["kind"], "silhouette", "{line}");
+    }
+}
+
+/// A view of another configuration is read from a copy that evaluates the design, which the
+/// pointer moving over it must not make: the hover keeps the outline and the click names the rim.
+/// The head is 12 high in that row, so at 2:1 round (100, 100) its flat top lies on y = 112.
+#[test]
+fn a_hover_over_another_rows_view_does_not_read_the_rim_under_its_outline() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": "L", "base": [0, 0, 0], "axis": "Z", "body_name": "Head"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[8, 0, 10]], "radius": 1}));
+    run(&mut s, "config.configure", json!({"params": ["L"]}));
+    let table = run(&mut s, "config.row", json!({"name": "Tall", "values": {"L": "12 mm"}}));
+    let tall = table["rows"].as_array().and_then(|rows| rows.iter().find(|row| row["name"] == "Tall")).and_then(|row| row["id"].as_u64()).unwrap();
+    run(&mut s, "drawing.create", json!({"name": "D"}));
+    let at = json!({"sheet": "Sheet 1", "view": "front", "scale": "2:1", "position_mm": [100, 100], "configuration": tall});
+    run(&mut s, "drawing.view.base", at);
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let point = Vec2::new(100.0, 112.0);
+    let clicked = line_at(&mut s, sheet, point, 0.5).unwrap().unwrap();
+    assert!(matches!(clicked.source, Source::Edge { .. }), "{:?}", clicked.source);
+    let hovered = line_shown_at(&mut s, sheet, point, 0.5).unwrap().unwrap();
+    assert!(matches!(hovered.source, Source::Silhouette { .. }), "{:?}", hovered.source);
+    assert_eq!(hovered.path, clicked.path);
+}
