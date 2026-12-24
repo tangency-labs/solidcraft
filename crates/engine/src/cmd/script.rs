@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
-         design does not have. Also listed in omitted, having no step: drawings, notes, model annotations, welds, \
+         design does not have. Also listed in omitted, having no step: drawings, notes, design notes, model annotations, welds, \
          weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
          named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
@@ -637,7 +637,7 @@ script_fields! {
     ],
     reported: [
         appearances, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
-        browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, annotations,
+        browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
         bend_notes, plugin_screens, file_materials,
@@ -648,14 +648,18 @@ script_fields! {
         container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
-        weld_bodies, weld_sequence, design_notes, markup_images,
+        weld_bodies, weld_sequence, markup_images,
     ],
 }
 script_fields! {
     solidcraft_doc::joints::Assembly,
     handled: [joints, origins, links],
     reported: [contact_sets, contact_enabled, contact_all, intended_contacts, studies, traces, exploded, item_numbers, mirrors],
-    other: [rigid_groups, poses],
+    other: [
+        // Grouped STEP imports and their clones contain nested components, which script export
+        // refuses before collecting omissions.
+        rigid_groups, poses,
+    ],
 }
 script_fields! {
     solidcraft_doc::Component,
@@ -703,6 +707,7 @@ fn timeline_steps(
         (doc.visibility.is_empty() && doc.hidden_sketch_copies.is_empty(), "hidden items and display opacity"),
         (doc.drawings.is_empty(), "drawings"),
         (doc.notes.is_empty(), "notes (note.add)"),
+        (doc.design_notes.is_empty(), "design notes (design_notes.record)"),
         (doc.annotations.is_empty(), "model annotations"),
         (doc.welds.is_empty() && doc.weld_execution_class.is_none(), "welds"),
         (doc.weld_standard.is_none(), "weld standard (weld.standard)"),
