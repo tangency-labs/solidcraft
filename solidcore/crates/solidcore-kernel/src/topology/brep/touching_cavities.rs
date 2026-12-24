@@ -98,7 +98,7 @@ fn outside_parts(b: &Brep) -> Result<Vec<Part>> {
             }
             order.push(f);
         }
-        // each face's part, named by a face of it (union-find over the edges)
+        // each face's part, named by its lowest face (union-find over the edges)
         let mut root: BTreeMap<FaceId, FaceId> = order.iter().map(|&f| (f, f)).collect();
         for e in edges(b, None)? {
             let mut first = None;
@@ -106,20 +106,19 @@ fn outside_parts(b: &Brep) -> Result<Vec<Part>> {
                 if !use_of.contains_key(&f) {
                     continue;
                 }
-                let r = find(&root, f);
-                root.insert(f, r);
-                match first {
-                    None => first = Some(r),
-                    Some(to) => {
-                        root.insert(r, to);
-                    }
+                let r = find(&mut root, f);
+                let to = first.map_or(r, |to| r.min(to));
+                root.insert(r, to);
+                if let Some(first) = first {
+                    root.insert(first, to);
                 }
+                first = Some(to);
             }
         }
         let mut at: BTreeMap<FaceId, Vec<(FaceId, FaceuseId)>> = BTreeMap::new();
         for f in order {
             if let Some(&fu) = use_of.get(&f) {
-                at.entry(find(&root, f)).or_default().push((f, fu));
+                at.entry(find(&mut root, f)).or_default().push((f, fu));
             }
         }
         parts.extend(at.into_values().map(|uses| Part { shell, uses }));
@@ -127,10 +126,16 @@ fn outside_parts(b: &Brep) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-/// The face that names `f`'s part.
-fn find(root: &BTreeMap<FaceId, FaceId>, mut f: FaceId) -> FaceId {
-    while let Some(&up) = root.get(&f).filter(|&&up| up != f) {
-        f = up;
+/// The face that names `f`'s part. Every face on the way is then named by it directly, so the
+/// walks of a large body stay short.
+fn find(root: &mut BTreeMap<FaceId, FaceId>, f: FaceId) -> FaceId {
+    let mut top = f;
+    while let Some(&up) = root.get(&top).filter(|&&up| up != top) {
+        top = up;
     }
-    f
+    let mut at = f;
+    while let Some(up) = root.insert(at, top).filter(|&up| up != top && up != at) {
+        at = up;
+    }
+    top
 }
