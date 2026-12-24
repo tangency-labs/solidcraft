@@ -1016,7 +1016,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         // (not upstream: one bound on the trace steps of all the start points, HANG-52)
         self.base.put_starts_on_knot_lines(k)?;
         prioritize_grazing_cylinder_starts(k, &mut self.base)?;
-        let mut starts = Vec::with_capacity(self.base.start_points.len());
+        let mut starts = Vec::new();
         for &id in &self.base.start_points {
             starts.push(self.base.point(id)?.crv_pos());
         }
