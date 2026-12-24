@@ -7886,6 +7886,71 @@ fn feature_body_selection_split_tool_body_features() {
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
 
+/// #35136: a tool whose corner C stands a hair above the part's top face z = 0, where the
+/// tool's end face cuts it. Toward +y the tool's top falls 1e-3 per unit from C; toward -y it
+/// is an arc of radius 9.9 that falls 2e-3 per unit there. With C 1e-7 up, the arc crosses the
+/// top face 5e-5 from C: more than the vertices' tolerance of 1e-5, less than the 1e-4 within
+/// which the boolean makes the two points one vertex, so the end face's line has no piece of
+/// its own between them. Kept as one, it made the cut refused. The heights go from just
+/// below the face to past the intersection tolerance of 2e-5. The volume is the closed
+/// form's within that tolerance over the cut's length times the part's width, on the two
+/// edges C's walls cross the top face in.
+#[test]
+fn a_cut_whose_tool_corner_is_a_hair_above_the_face_it_ends_in_builds() {
+    const LENGTH: f64 = 14.4;
+    const WIDTH: f64 = 0.301;
+    const HEIGHT: f64 = 3.0;
+    const CUT: f64 = 7.0;
+    const YC: f64 = 0.17003;
+    const STEEP: f64 = 2e-3;
+    const RADIUS: f64 = 9.9;
+    // the arc's centre from C, and its area under z = 0 from y = 0 to where it crosses it
+    let unit = 1.0_f64.det_hypot(STEEP);
+    let (cy, dz) = (YC + RADIUS * STEEP / unit, -RADIUS / unit);
+    let expected = |h: f64, fall: f64| {
+        let cz = h + dz;
+        let crossing = YC.min(cy - (RADIUS * RADIUS - cz * cz).sqrt());
+        let half_disc = |u: f64| (u * (RADIUS * RADIUS - u * u).sqrt() + RADIUS * RADIUS * (u / RADIUS).det_asin()) / 2.0;
+        let under_arc = -(cz * crossing + half_disc(crossing - cy) - half_disc(-cy));
+        let under_line = |y: f64| fall / 2.0 * (y - YC) * (y - YC) - h * (y - YC);
+        let line_crossing = YC.max(YC + h / fall);
+        let under_line = if line_crossing < WIDTH { under_line(WIDTH) - under_line(line_crossing) } else { 0.0 };
+        LENGTH * WIDTH * HEIGHT - CUT * (WIDTH * HEIGHT - under_arc - under_line)
+    };
+    assert!((expected(1e-7, 1e-3) - 6.683042).abs() < 1e-6, "{}", expected(1e-7, 1e-3));
+    let mut wrong = Vec::new();
+    let heights = [0.0, 1e-9, -1e-9, 1e-8, 5e-8, 1e-7, 2e-7, 3e-7, 5e-7, 1e-6, 3e-6, 1e-5, 1.5e-5, 1.9e-5, 3e-5, 1e-4];
+    // and the other wall's crossing 2.5e-5 past C
+    for (h, fall) in heights.map(|h| (h, 1e-3)).into_iter().chain([(5e-7, 2e-2)]) {
+        let mut s = crate::session();
+        // the section with C at 1e-7, moved to C at h
+        let at = |y: f64, z: f64| [y, z - 1e-7 + h];
+        let (corner, end) = (at(YC, 1e-7), at(-0.6238739848427551, -0.033476875030983066));
+        let mut built = Ok(());
+        for (command, params) in [
+            (
+                "solid.box",
+                json!({"corner": [0, 0, -HEIGHT], "length": LENGTH, "width": WIDTH, "height": HEIGHT, "operation": "new", "body_name": "A"}),
+            ),
+            ("sketch.create", json!({"plane": {"origin": [-13.6, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "T"})),
+            ("sketch.line", json!({"points": [end, [end[0], -3.5], [0.8, -3.5], at(0.8, 1e-7 - fall * (0.8 - YC)), corner]})),
+            ("sketch.arc.three_point", json!({"start": corner, "through": at(-0.2272580005204009, -0.008769980318987791), "end": end})),
+            ("solid.extrude", json!({"sketch": "T", "distance": 13.6 + CUT, "operation": "cut", "targets": ["A"]})),
+        ] {
+            built = built.and_then(|()| s.execute(command, &params).map(drop));
+        }
+        if let Err(e) = built {
+            wrong.push(format!("C at {h:e}, falling {fall}: {e}"));
+            continue;
+        }
+        let (got, want) = (volume(&s, "A"), expected(h, fall));
+        if (got - want).abs() > 2.0 * 2e-5 * WIDTH * CUT {
+            wrong.push(format!("C at {h:e}, falling {fall}: {got} mm³, the closed form gives {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// #29630: a cylinder along X whose lowest line passes within 0.0001 mm of a triangular prism's
 /// sloping bottom face. At Ø15.1 the slit it leaves there ends in a tip of radius
 /// 7.55 * 0.0002 / 4.7862 = 3.15e-4 mm, and the cut was refused ("Bad CurveCusp"); 0.01 mm either
