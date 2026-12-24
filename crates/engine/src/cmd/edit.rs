@@ -3214,6 +3214,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+        super::piece_names::touching_chosen(s.doc_mut(), &f);
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
@@ -6563,10 +6564,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.touching = new.touching;
         }
     }
-    // What an older build saved no longer says whether the join keeps one body: the user does.
-    if trial.doc.feature(id).is_some_and(|f| f.touching != old.touching) {
-        trial.doc_mut().joins_saved_as_one.remove(&id);
-    }
+    super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
     {

@@ -229,6 +229,14 @@ fn is_one_as_saved(doc: &Document, f: &Feature) -> bool {
     f.touching == Touching::OneBody && !f.suppressed && doc.joins_saved_as_one.contains(&f.id)
 }
 
+/// After an edit of join `old` of `doc`: with its Touching changed, the user says whether it keeps one
+/// body, no longer what an older build saved.
+pub(super) fn touching_chosen(doc: &mut Document, old: &Feature) {
+    if doc.joins_saved_as_one.contains(&old.id) && doc.feature(old.id).is_some_and(|f| f.touching != old.touching) {
+        doc.joins_saved_as_one.remove(&old.id);
+    }
+}
+
 /// The bodies the joins of the design keep as one because they were saved so, each with its joins.
 pub(super) fn kept_as_one(s: &Session) -> Vec<(u64, String)> {
     let mut out = Vec::new();
