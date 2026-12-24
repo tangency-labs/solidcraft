@@ -97,7 +97,7 @@ use crate::geom::object::{FaceKey, NotifyOperation, ObjectRef};
 use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch};
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
-use crate::heal::tolerance_defects::collapse_short_edge_onto;
+use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -519,9 +519,12 @@ fn make_shell_edges_exact(
 /// exact one. Where two of those curves meet at a small angle `a` (the corner of two block
 /// sides and a ball, near the wall at which the sides first meet), their crossing is known
 /// along them only to that tolerance over `a`, and the offset finds it twice, with an edge
-/// between the two points that the body check refuses. Only an edge certified to lie within its
-/// tolerance of the vertex that stays, with the edges of the other certified ending there, goes
-/// ([`collapse_short_edge_onto`]); any other stays as it is, for the check to judge.
+/// between the two points that the body check refuses. The two points are one place where they
+/// lie within the edge's tolerance of each other, or where the tolerances of the two vertices
+/// reach each other: an edge with exact trims has a tolerance that says how well they fit, not
+/// how well its ends are known, and can be tighter than it is short. Only an edge certified to
+/// lie that near the vertex that stays, with the edges of the other certified ending there, goes
+/// ([`collapse_short_edge_onto_within`]); any other stays as it is, for the check to judge.
 fn collapse_short_shell_edges(
     kernel: &mut Kernel,
     shell: &mut Brep,
@@ -550,11 +553,17 @@ fn collapse_short_shell_edges(
                     continue;
                 };
                 let apart = shell.vertex(v)?.point.distance(shell.vertex(w)?.point);
-                if v == w || apart > crate::topology::edge::tolerance(shell, e)? {
+                let reach = crate::topology::edge::tolerance(shell, e)?.max(
+                    crate::topology::vertex::tolerance(shell, v)?
+                        + crate::topology::vertex::tolerance(shell, w)?,
+                );
+                if v == w || apart > reach {
                     continue;
                 }
                 for survivor in [v, w] {
-                    if collapse_short_edge_onto(kernel, shell, &mut env, e, survivor)?.is_ok() {
+                    if collapse_short_edge_onto_within(kernel, shell, &mut env, e, survivor, reach)?
+                        .is_ok()
+                    {
                         break;
                     }
                 }

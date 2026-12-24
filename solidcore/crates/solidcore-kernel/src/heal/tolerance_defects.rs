@@ -1921,6 +1921,25 @@ pub fn collapse_short_edge_onto(
     e: EdgeId,
     survivor: VertexId,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let reach = edge::tolerance(b, e)?;
+    collapse_short_edge_onto_within(k, b, env, e, survivor, reach)
+}
+
+/// [`collapse_short_edge_onto`] for an edge certified to lie within `reach` of `survivor`, where
+/// the caller knows by more than the edge's own tolerance that its two ends are one place. The
+/// edges of the vertex that goes are certified as there.
+///
+/// # Errors
+///
+/// As [`collapse_short_edge_onto`].
+pub fn collapse_short_edge_onto_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+    reach: f64,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
     let Some((v, w)) = ends(b, e)? else {
         return Ok(Err(Refusal::Closed));
     };
@@ -1935,7 +1954,7 @@ pub fn collapse_short_edge_onto(
     let held = env.context.as_deref_mut().map(Context::open_candidate);
     // a squeeze that unwinds is refused too
     let out = catch_unwind(AssertUnwindSafe(|| {
-        collapse_short_edge_into(k, b, &mut *env, e, survivor, removed, p, false)
+        collapse_short_edge_into_within(k, b, &mut *env, e, survivor, removed, p, reach, false)
     }));
     if let (Some(held), Some(context)) = (held, env.context.as_deref_mut()) {
         context.close_candidate(held, matches!(out, Ok(Ok(Ok(_)))));
@@ -1969,11 +1988,37 @@ fn collapse_short_edge_into(
     p: Point3,
     defer_two_edge_faces: bool,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let reach = edge::tolerance(b, e)?;
+    collapse_short_edge_into_within(
+        k,
+        b,
+        env,
+        e,
+        survivor,
+        removed,
+        p,
+        reach,
+        defer_two_edge_faces,
+    )
+}
+
+/// [`collapse_short_edge_into`] for an edge certified to lie within `reach` of `p`.
+fn collapse_short_edge_into_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+    removed: VertexId,
+    p: Point3,
+    reach: f64,
+    defer_two_edge_faces: bool,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
     let bound = match short_edge_bound(b, e, Some(p))? {
         Ok(found) => found,
         Err(why) => return Ok(Err(why)),
     };
-    if !within(bound, edge::tolerance(b, e)?) {
+    if !within(bound, reach) {
         return Ok(Err(Refusal::TooLong(bound)));
     }
     let ps = vertex::point(b, survivor)?;
