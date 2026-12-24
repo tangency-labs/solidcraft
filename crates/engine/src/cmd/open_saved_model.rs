@@ -794,11 +794,9 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> BTreeSet
 
 /// The pieces a Split Body step of `doc` makes of the body `name` in `rebuilt` that `saved` does not
 /// have: a split refused when the design was saved, or one that gives more pieces now. The body kept
-/// as it was saved holds their material.
+/// as it was saved holds their material. The pieces of a body that `name` only cuts are not among them.
 fn split_by_a_step(doc: &Document, saved: &ModelState, rebuilt: &ModelState, name: &str) -> Vec<String> {
-    let of_it = |piece: &&ModelBody| {
-        doc.feature(piece.feature).is_some_and(|f| matches!(f.kind, FeatureKind::Split { .. }) && f.kind.input_bodies().iter().any(|b| b == name))
-    };
+    let of_it = |piece: &&ModelBody| doc.feature(piece.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Split { body, .. } if body.0 == name));
     rebuilt.bodies.iter().filter(|piece| saved.body(&piece.name).is_none()).filter(of_it).map(|piece| piece.name.clone()).collect()
 }
 
