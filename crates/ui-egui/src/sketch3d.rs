@@ -944,13 +944,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         // Beside the cursor: what the point snapped to, or the plane a dedicated 3D tool draws in.
         let shown = if label == "Plane" { drawing_plane(app, t.cmd, proj).map(|(_, name)| name) } else { Some(label) };
         if let Some(label) = shown.filter(|label| *label != "Plane") {
-            painter.text(
-                s + vec2(10.0, -14.0),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::proportional(solidcraft_theme::Tokens::get().font_micro),
-                tk.text,
-            );
+            let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(solidcraft_theme::Tokens::get().font_micro), tk.text);
+            let hint = egui::Align2::LEFT_BOTTOM.anchor_size(s + vec2(10.0, -14.0), galley.size());
+            let hint = crate::tool_cursor::clear_of_badge(app, painter, proj.rect, hint);
+            painter.galley(hint.min, galley, tk.text);
+            crate::scenario::publish_rect("viewport:snap_hint", hint);
         }
         painter.text(
             crate::tool_cursor::readout_at(painter, proj.rect, s),
