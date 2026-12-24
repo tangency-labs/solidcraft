@@ -4861,6 +4861,14 @@ impl FaceMotion {
     pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
         (self.translate, self.origin, self.unit, self.angle)
     }
+
+    /// How far the motion has gone at the fraction `t` of it: the translation's length (mm) and
+    /// the size of the turn (radians, not signed), each times `t`. For a refusal that says how
+    /// much of a move builds (DM-1.1 of tangency-labs/solidcraft#16449).
+    #[must_use]
+    pub fn reach(&self, t: f64) -> (f64, f64) {
+        (self.translate.length() * t, self.angle.abs() * t)
+    }
 }
 
 /// The selected face's support under `motion`. Returns `None` for an invariant
@@ -5706,6 +5714,21 @@ mod tests {
     use crate::geom::object::ObjectRef;
     use crate::kernel::UpstreamFixes;
     use crate::topology::topology::Topology;
+
+    /// DM-1.1 (tangency-labs/solidcraft#16449): a move of (0, 3, -4), length 5, turned by
+    /// -0.5 rad, has gone 3.75 mm and turned 0.375 rad (the size, not signed) at 0.75 of it.
+    #[test]
+    fn a_motion_s_reach_is_its_length_and_turn_times_the_fraction() {
+        let m = FaceMotion::new(
+            Vec3::new(0.0, 3.0, -4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            -0.5,
+        )
+        .unwrap();
+        assert_eq!(m.reach(0.75), (3.75, 0.375));
+        assert_eq!(m.reach(1.0), (5.0, 0.5));
+    }
 
     /// The removed volume is the cylinder less the frustum, independently of how
     /// the sheets are stitched. At the hinge the circular edge closes without a cap.

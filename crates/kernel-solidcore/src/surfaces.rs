@@ -1094,10 +1094,16 @@ pub fn sewn_seams(sewn: &Body) -> Result<Vec<Vec<usize>>> {
             seam_edges.push(e);
         }
     }
-    // Edges that share a vertex are one seam: union-find over the seam edges by their vertices.
-    let mut up: Vec<usize> = (0..seam_edges.len()).collect();
+    Ok(joined_at_vertices(r, &seam_edges))
+}
+
+/// `edges` of `r` in chains: edges that share a vertex, directly or through other such edges, are
+/// one, by a union-find over them; the chains in the order of their first edge, each in `edges`'
+/// order.
+pub(crate) fn joined_at_vertices(r: &Brep, edges: &[usize]) -> Vec<Vec<usize>> {
+    let mut up: Vec<usize> = (0..edges.len()).collect();
     let mut at_vertex: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
-    for (i, &e) in seam_edges.iter().enumerate() {
+    for (i, &e) in edges.iter().enumerate() {
         let Some(edge) = r.edges.get(e) else { continue };
         for v in edge.vertices {
             match at_vertex.get(&v).copied() {
@@ -1108,21 +1114,21 @@ pub fn sewn_seams(sewn: &Body) -> Result<Vec<Vec<usize>>> {
             }
         }
     }
-    // A seam's root is its smallest index (each union keeps the smaller root), so walking the
-    // edges in order meets each seam's first edge first.
-    let mut seams: Vec<Vec<usize>> = Vec::new();
-    let mut seam_of_root: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    for (i, &e) in seam_edges.iter().enumerate() {
+    // A chain's root is its smallest index (each union keeps the smaller root), so walking the
+    // edges in order meets each chain's first edge first.
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    let mut chain_of_root: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for (i, &e) in edges.iter().enumerate() {
         let k = root(&mut up, i);
-        match seam_of_root.get(&k).and_then(|&s| seams.get_mut(s)) {
-            Some(seam) => seam.push(e),
+        match chain_of_root.get(&k).and_then(|&s| chains.get_mut(s)) {
+            Some(chain) => chain.push(e),
             None => {
-                seam_of_root.insert(k, seams.len());
-                seams.push(vec![e]);
+                chain_of_root.insert(k, chains.len());
+                chains.push(vec![e]);
             }
         }
     }
-    Ok(seams)
+    chains
 }
 
 /// `rounds` (faces of `body`) in groups that share edges, each group in face order, the groups
@@ -6774,6 +6780,66 @@ mod tests {
         }
     }
 
+    /// Patches over slots whose tops a cylinder (axis along y, radius R) cut hollow, thickened to
+    /// either side (#38395). A round end is half a circle in the patch's own parameters; continued
+    /// past its ends to meet its neighbours it runs round that circle about ten times, and its
+    /// offset took its ends on two different turns: the other half of the circle, a wall of 6.03
+    /// for 9.19 with no message, or a refusal. Offset Surface did the same: on the third slot 0.2
+    /// to one side it made 76.2 mm² of 243.4.
+    ///
+    /// The walls to the two sides of a sheet of area A are `A t ± t² ∫H + t³/3 ∫K` (Steiner). The
+    /// patch bends with the cylinder, one way only: K = 0 and |H| = 1/(2 R), so each wall is within
+    /// `t / (2 R)` of `A t`, and the two together are `2 A t`. The offset sheets' areas are
+    /// `A ± 2 t ∫H + t² ∫K`: each within `t / R` of A, and together `2 A`. The patch is fitted, not
+    /// the cylinder itself: 1e-4 is left for that.
+    #[test]
+    fn thicken_and_offset_a_patch_over_a_slot_in_a_hollow_top_to_either_side() {
+        use std::f64::consts::PI;
+        // half the slot's width, half its straight length, the cylinder's radius
+        let slots = [(3.5, 3.8, 20.5), (3.1785433, 2.9218063, 20.50915), (5.126315738991209, 7.724663731574385, 21.892059637610437)];
+        for (w, l, r) in slots {
+            let high = r + 3.0;
+            let (a, b, c, d) = (Vec2::new(w, -l), Vec2::new(w, l), Vec2::new(-w, l), Vec2::new(-w, -l));
+            let segs = vec![
+                Seg2::Line { a, b },
+                Seg2::Arc { center: Vec2::new(0.0, l), radius: w, start: 0.0, sweep: PI },
+                Seg2::Line { a: c, b: d },
+                Seg2::Arc { center: Vec2::new(0.0, -l), radius: w, start: PI, sweep: PI },
+            ];
+            let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+            let block = crate::extrude(&Plane::XY, &[region], 0.0, high).unwrap().pop().unwrap();
+            let tool = cylinder(Vec3::new(0.0, -50.0, high), Vec3::Y, r, 100.0).unwrap();
+            let cup = crate::boolean(&block, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+            let side = high - (r * r - w * w).sqrt();
+            let rim = [Vec3::new(w, 0.0, side), Vec3::new(0.0, l + w, 3.0), Vec3::new(-w, 0.0, side), Vec3::new(0.0, -l - w, 3.0)];
+            let cover = patch_edges(&cup, &rim).unwrap();
+            let area = measure(&cover).unwrap().area;
+            for t in [0.02, 0.05, 0.1, 0.2, 0.3] {
+                let walls = [t, -t].map(|t| {
+                    let wall = thicken(&cover, t, false).unwrap_or_else(|e| panic!("slot {w} x {l}, {t}: {e}"));
+                    assert!(wall.validity().is_empty(), "slot {w} x {l}, {t}: {:?}", wall.validity());
+                    assert_eq!(wall.face_count(), 6, "slot {w} x {l}, {t}");
+                    measure(&wall).unwrap().volume
+                });
+                for v in walls {
+                    assert!(rel(v, area * t) < t / (2.0 * r) + 1e-4, "slot {w} x {l}, {t}: {v} against {}", area * t);
+                }
+                let both = walls[0] + walls[1];
+                assert!(rel(both, 2.0 * area * t) < 1e-4, "slot {w} x {l}, {t}: {both} against {}", 2.0 * area * t);
+                let sheets = [t, -t].map(|t| {
+                    let sheet = crate::offset_surface(&cover, &[0], t, 0.01).unwrap_or_else(|e| panic!("slot {w} x {l}, offset {t}: {e}"));
+                    assert_eq!((sheet.face_count(), sheet.edge_count()), (1, 4), "slot {w} x {l}, offset {t}");
+                    measure(&sheet).unwrap().area
+                });
+                for a in sheets {
+                    assert!(rel(a, area) < t / r + 1e-4, "slot {w} x {l}, offset {t}: {a} against {area}");
+                }
+                let both = sheets[0] + sheets[1];
+                assert!(rel(both, 2.0 * area) < 1e-4, "slot {w} x {l}, offset {t}: {both} against {}", 2.0 * area);
+            }
+        }
+    }
+
     /// A half-disc sector: radius 5, the arc of sweep pi from (5, 0) over (0, 5) to (-5, 0), closed by
     /// the diameter through the centre. Area A = 12.5 pi = 39.2699. Thickened by t (one side, either
     /// way, or half each way) the solid is the prism of the sector, volume t * A: 2 A = 78.5398 for 2
@@ -7320,6 +7386,25 @@ mod tests {
         let seam = vec![vec![Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)]];
         let err = crate::sewn_seam_changing_chamfer_side(&l, &seam, false).unwrap_err().to_string();
         assert!(err.contains("could not be told along a seam across several faces"), "{err}");
+    }
+
+    /// The one-reference check follows the chamfer's own direction (#38421): the box's top and
+    /// front, one surface, sewn to its right face along the two edges through (10, 5, 10) and
+    /// (10, 0, 5). Along +X the right face leans most at both; along (1, 1, 2) the top does at one
+    /// edge (2 to 1) and the right face at the other (1 to the front's -1), so the reference would
+    /// change along the seam, and along (1, -2, 2) the first surface leans most at both.
+    #[test]
+    fn a_seams_one_reference_is_asked_along_the_chamfers_own_direction() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (top, front, right) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0));
+        let sewn = stitch(&[&sewn_box_faces(&b, &[top, front]), &sewn_box_faces(&b, &[right])], 0.0).unwrap();
+        let seam = vec![vec![Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)]];
+        for (along, want) in [(Vec3::new(1.0, 0.0, 0.0), None), (Vec3::new(1.0, 1.0, 2.0), Some(0)), (Vec3::new(1.0, -2.0, 2.0), None)] {
+            for flip in [false, true] {
+                let first = solidcraft_kernel_api::FirstFace { along: Some(along), flip };
+                assert_eq!(crate::sewn_seam_changing_chamfer_side(&sewn, &seam, first).unwrap(), want, "{first:?}");
+            }
+        }
     }
 
     /// The parts of a body rounded between two surfaces of any number of faces (#32028): the box's

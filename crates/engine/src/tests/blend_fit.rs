@@ -3172,6 +3172,74 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
 
+/// #37602: a 24 × 24 × 18 block with a hole of radius 1.7 through it, 3 from the front, its back
+/// face taken off, and a round of 2.5 on the front bottom edge, which reaches into the hole
+/// (y from 1.3). Trimming that round took every face of the body. It is refused, and the sheet
+/// keeps its six faces: front, left and right 24 × 18 each, top and bottom 24 × 24 less the hole,
+/// and the hole's wall 2π·1.7 × 18, together 3·432 + 2·(576 − 2.89π) + 61.2π = 2448 + 55.42π.
+#[test]
+fn a_sheet_round_cutting_into_a_hole_keeps_the_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 24, "width": 24, "height": 18, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [12, 3, -1], "radius": 1.7, "height": 20, "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[12, 24, 9]]}));
+    assert!(s.execute("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 2.5, "body": "A"})).is_err());
+    let found = run(&mut s, "model.select", json!({"kind": "face"}));
+    let areas: Vec<f64> = found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 6, "{found}");
+    let total: f64 = areas.iter().sum();
+    assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
+}
+
+/// `sheet-round-into-a-hole-0.70.0.sc` was saved by SolidCraft 0.70.0 (`solidcraft-cli run
+/// --save`) from the sheet and the round above, `A` the sheet and `Body1` the face taken off it:
+/// the release built the round and kept nothing of the sheet but its two faces. Opened now (the
+/// blend family's pending result version), it is shown as saved, the rebuild says the sheet came
+/// out differently and keeps it, and Undo shows the round failed and the sheet's six faces,
+/// summed as above: 3 faces of 24 × 18 = 1296, 2 of 576 − π·1.7² = 1152 − 5.78π, and the hole's
+/// wall 61.2π, together 2448 + 55.42π.
+#[test]
+fn a_sheet_round_into_a_hole_saved_by_0_70_0_is_said_and_refused_when_rebuilt() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-round-into-a-hole-0.70.0.sc");
+    let areas = |s: &mut Session| -> Vec<f64> {
+        let found = run(s, "model.select", json!({"kind": "face"}));
+        found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect()
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = areas(&mut opened);
+    assert_eq!(saved.len(), 2, "shown as 0.70.0 saved it: {saved:?}");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(areas(&mut opened), saved, "kept as 0.70.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(feature_error(&opened, "Fillet1").is_some(), "{:?}", opened.model.results);
+    let rebuilt = areas(&mut opened);
+    assert_eq!(rebuilt.len(), 6, "{rebuilt:?}");
+    let total: f64 = rebuilt.iter().sum();
+    assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
+}
+
+/// #37602: a bar of radius 12 and height 24 with a blind hole of radius 0.24, 1.06 deep, in its
+/// bottom, 6.22 from the axis. Rounds of 12 on both rims make the bar a ball centred 12 up, whose
+/// surface is at least 1.9 above the bottom as far out as the hole reaches (6.46:
+/// 12 − √(144 − 6.46²)), so the hole goes with what the rounds take off. Every face of the bar is
+/// used up, rightly, and the solid left is the ball, 4/3·π·12³ = 2304π.
+#[test]
+fn rounds_that_make_a_bar_a_ball_take_a_blind_hole_with_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 12, "height": 24, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [3.431672368149989, 5.186705272574194, -1], "radius": 0.24, "height": 2.06, "operation": "cut", "targets": ["A"]}),
+    );
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[-12, 0, 0], [-12, 0, 24]], "radius": 12}));
+    let v = volume(&mut s);
+    assert!(rel(v, 2304.0 * PI) < 1e-6, "{v}");
+}
+
 /// The volume of a 60 x 30 x 10 block with a slot of `width` round the line `p0` to `p1` (x, z)
 /// cut through along y, its top front edge rounded or chamfered by `size` beside the slot. At
 /// height z the part is as long as the block less the slot's chord there, and as deep as the
@@ -3250,4 +3318,58 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
             assert!(rel(got, want) < 1e-7, "{command} {size} beside a slot {width} wide: {got}, expected {want}");
         }
     }
+}
+
+/// #36152: a wall 2 mm thick, from radius 20 to 22 about Y, over 80 degrees and 50 high, its top
+/// corners at the angles of `corners` (degrees) rounded by 10, then both edges of its upper rim
+/// rounded by 1, half the wall.
+fn full_round_past_rounded_corners(corners: &[f64]) -> f64 {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-22, 0], "p1": [-20, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Y", "angle": "80 deg", "operation": "new"}));
+    // on the middle of the wall, radius 21
+    let picks: Vec<[f64; 3]> = corners.iter().map(|a| [-21.0 * a.to_radians().det_cos(), 50.0, 21.0 * a.to_radians().det_sin()]).collect();
+    run(&mut s, "solid.fillet", json!({"edges": picks, "radius": 10}));
+    let (sin, cos) = (40f64.to_radians().det_sin(), 40f64.to_radians().det_cos());
+    run(&mut s, "solid.fillet", json!({"edges": [[-20.0 * cos, 50.0, 20.0 * sin], [-22.0 * cos, 50.0, 22.0 * sin]], "radius": 1}));
+    let state = s.model.state();
+    let body = &state.bodies.first().unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    volume(&mut s)
+}
+
+/// The wall is (80/360)·π·(22² − 20²)·50 = 2932.153.
+///
+/// A corner round, at distance s from the end face, takes h(s) = 10 − √(100 − (10 − s)²) off the
+/// height, across the wall's run along that face's radius, w(s) = √(484 − s²) − √(400 − s²):
+/// ∫₀¹⁰ h·w ds = 43.356.
+///
+/// The rim's full round takes two corners of radius 1 along the middle of the wall (r = 21).
+/// - Over the top arc the walls meet the top square: 2·(1 − π/4) = 0.42920 per mm (Pappus,
+///   centroid at r = 21).
+/// - Down an end face the walls are circles of 22 and 20: 0.23086 + 0.19910 = 0.42996 per mm,
+///   over 40.
+/// - Over a corner round the spine is (s, y) = (10 − 9 sin a, 40 + 9 cos a) on r = 21, 14.533
+///   long, and the walls meet the round's face at 90° ∓ asin(s/21 · sin a). A corner of angle θ
+///   loses cot(θ/2) − (π − θ)/2; the two summed along the spine are 6.369. The section's
+///   centroid is 0.2234 inside the face, so 0.777 further from the corner's axis than the
+///   spine: 0.777·π/2 more path at 0.44, 0.54.
+///
+/// The top arc runs from asin(10/21) = 28.437° off a rounded end: 21 mm of radius times that
+/// angle's rest.
+#[test]
+fn a_full_round_of_a_curved_rim_runs_past_its_rounded_corners() {
+    let wall = 80.0 / 360.0 * PI * 84.0 * 50.0;
+    let (corner, down_the_end, over_the_round) = (43.356, 40.0 * 0.429_96, 6.369 + 0.54);
+    // both corners: the arc left between them is 80 − 2 · 28.437 degrees, 8.476 mm
+    let both = wall - 2.0 * (corner + down_the_end + over_the_round) - 8.476 * 0.429_204;
+    let got = full_round_past_rounded_corners(&[0.0, 80.0]);
+    assert!((got - both).abs() < 0.3, "both corners: {got}, want {both}");
+    // one corner: the arc runs on to the square end at 80 degrees, 18.897 mm, and nothing is
+    // rounded down that end
+    let one = wall - (corner + down_the_end + over_the_round) - 18.897 * 0.429_204;
+    let got = full_round_past_rounded_corners(&[0.0]);
+    assert!((got - one).abs() < 0.3, "one corner: {got}, want {one}");
 }
