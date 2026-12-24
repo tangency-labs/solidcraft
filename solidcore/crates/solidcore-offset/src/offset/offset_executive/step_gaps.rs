@@ -1258,8 +1258,8 @@ impl OffsetExecutive {
         // (solidcraft#38166) the segment is the edge two of the four faces meet along, one of
         // them curved: a plane holds the chord, the other face does not, and closes its gap with
         // their section. Both take the section.
-        let straight = !original_vertex.is_some_and(|v| self.opened_corners.contains(&v))
-            && chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
+        let opened = original_vertex.is_some_and(|v| self.opened_corners.contains(&v));
+        let straight = !opened && chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
         // The segment, from the vertex to the gap end, joined at the gap end: straight
         // where that lies on the face's surface, else the face's section by the plane of
@@ -1344,8 +1344,12 @@ impl OffsetExecutive {
         output.vertex.ok_or_else(|| null("split without vertex"))?;
         // (#29124) the split keeps `e` for one part: where that is the segment (its end at the
         // vertex), the original edge uses `e`'s uses are the offset of go to the other part,
-        // the offset edge a sheet's side wall is built on (a thickened sheet only)
-        if let Some([kept, rest]) = output.edges.filter(|_| self.create_offset_solid()) {
+        // the offset edge a sheet's side wall is built on (a thickened sheet, and an opened
+        // corner: the edge's other end can be one too, found by the edge it is the offset of)
+        if let Some([kept, rest]) = output
+            .edges
+            .filter(|_| opened || self.create_offset_solid())
+        {
             let mut kept_is_segment = false;
             for x in edge::vertices(b, kept, None)?.into_iter().flatten() {
                 kept_is_segment |= b.vertex(x)?.point.distance(vertex_point) <= tol;
