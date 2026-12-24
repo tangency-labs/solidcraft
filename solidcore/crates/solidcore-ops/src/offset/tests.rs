@@ -11936,9 +11936,9 @@ mod drafts {
             ] {
                 let c = make_cylinder(at, r, h).unwrap();
                 let o = order(&c);
-                let angle = ((r - top) / h).atan();
+                let angle = det::atan((r - top) / h);
                 let made = draft(&c, &o, &[curved(&c, &o)], at, Z, Z, angle);
-                let faces = c.counts().unwrap()[2];
+                let faces = c.counts().unwrap()[0];
                 let failures = c.check(crate::CheckLevel::All).unwrap().failures;
                 let off = rel(volume(&c), PI * r * r * h / 3.0);
                 if made.is_err() || faces != 2 || failures != 0 || off > 1e-8 + 2.0 * top.abs() / r
@@ -11971,10 +11971,10 @@ mod drafts {
             [0.0, 0.0, 20.0],
             Z,
             Z,
-            (3.0_f64 / 12.0).atan(),
+            det::atan(3.0 / 12.0),
         )
         .unwrap();
-        assert_eq!(block.counts().unwrap()[2], 7);
+        assert_eq!(block.counts().unwrap()[0], 7);
         assert!(rel(volume(&block), 32_000.0 - PI * 9.0 * 12.0 / 3.0) < 1e-9);
 
         let pin = make_cylinder([0.0; 3], 3.0, 12.0).unwrap();
@@ -11986,18 +11986,18 @@ mod drafts {
             [0.0, 0.0, 12.0],
             Z,
             Z,
-            -(3.0_f64 / 12.0).atan(),
+            -det::atan(3.0 / 12.0),
         )
         .unwrap();
-        assert_eq!(pin.counts().unwrap()[2], 2);
+        assert_eq!(pin.counts().unwrap()[0], 2);
         assert!(rel(volume(&pin), PI * 9.0 * 12.0 / 3.0) < 1e-9);
 
         // r 10 at the base, 8 at the top, 20 tall: the generators turn from 1 in 10 to 1 in 2
         let cone = make_cone([0.0; 3], 10.0, 8.0, 20.0).unwrap();
         let o = order(&cone);
-        let turn = 0.5_f64.atan() - 0.1_f64.atan();
+        let turn = det::atan(0.5) - det::atan(0.1);
         draft(&cone, &o, &[curved(&cone, &o)], [0.0; 3], Z, Z, turn).unwrap();
-        assert_eq!(cone.counts().unwrap()[2], 2);
+        assert_eq!(cone.counts().unwrap()[0], 2);
         assert!(rel(volume(&cone), PI * 100.0 * 20.0 / 3.0) < 1e-9);
     }
 
