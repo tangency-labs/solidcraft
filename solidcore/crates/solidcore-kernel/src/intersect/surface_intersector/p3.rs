@@ -58,8 +58,8 @@
 //!   point is a local [`TsectPnt::zeroed`] value that gets its arena slot when it
 //!   becomes a start point.
 //! - **The nearest start point ends a trace** (not upstream, solidcraft#38419). `TestPoint`
-//!   ends a span on the first listed start point that its widened tolerance takes; here on
-//!   the first within the tolerance itself, or else on the nearest (`next_start_on_span`).
+//!   ends a span on the first listed start point that its span test takes; here on the
+//!   nearest, in list order where they are equally near (`next_start_on_span`).
 //! - **Touching points on a start point** (not upstream). `FindBoundaryStartPoints`
 //!   drops a touching point on a start point for good; here it is kept aside, and
 //!   `DoIntersection` adds it at the end when no curve found covers it
@@ -3992,16 +3992,18 @@ fn along_boundary_limit(size: f64) -> f64 {
 /// The start point of `starts`, in the order they are to be tried, that the span from `prev`
 /// to `next` has come to; `None` where it has come to none, or `prev` is the trace's own start.
 ///
-/// Not upstream (solidcraft#38419): the first one within the tolerance of the span, or else the
-/// nearest one the span test takes. Where the surfaces nearly touch, that test takes points up to
-/// 1000 times the tolerance off the span. Two branches that end side by side on a boundary there
-/// (a plane a hair inside a bore's wall, and the round of the bore's rim) both matched, and the
-/// first in the list ended the trace on the other branch, up to 0.006 mm away.
+/// Not upstream (solidcraft#38419): the nearest one the span test takes, where a later one is
+/// nearer only by more than the tolerance (the two points on a seam are equally near, and stay in
+/// list order). That test takes any point whose foot is inside the span up to half the chord off
+/// it. Two branches that end side by side on a boundary (a plane a hair inside a bore's wall, and
+/// the round of the bore's rim) both matched, and the first in the list ended the trace on the
+/// other branch, up to 0.006 mm away.
 ///
 /// # Errors
 ///
-/// Those of [`super::p1::distance_on_tsect_curve`]; an unknown point id, or starts and no `prev`,
-/// is [`SolidError::InvalidInput`].
+/// Those of [`super::p1::distance_on_tsect_curve`] until a start is found, and after that only a
+/// cancellation or spent fuel; an unknown point id, or starts and no `prev`, is
+/// [`SolidError::InvalidInput`].
 fn next_start_on_span(
     si: &SurfaceIntersector<'_>,
     k: &Kernel,
@@ -4033,14 +4035,23 @@ fn next_start_on_span(
         }
 
         // if StartTsp is on xsect curve segment
-        let off = super::p1::distance_on_tsect_curve(k, start_tsp, prev_tsp, next_tsp, tol)?;
+        let off = match super::p1::distance_on_tsect_curve(k, start_tsp, prev_tsp, next_tsp, tol) {
+            Ok(off) => off,
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            // a start is found: one that cannot be tested does not stop the trace
+            Err(_) if nearest.is_some() => None,
+            Err(e) => return Err(e),
+        };
         if let Some(off) = off {
-            if nearest.is_none_or(|(least, _)| off < least) {
+            if nearest.is_none_or(|(least, _)| off < least - tol) {
                 nearest = Some((off, start));
             }
-            if off <= tol {
-                break;
-            }
+        }
+        // none can be nearer by more than the tolerance
+        if nearest.is_some_and(|(least, _)| least <= tol) {
+            break;
         }
     }
     Ok(nearest.map(|(_, start)| start))

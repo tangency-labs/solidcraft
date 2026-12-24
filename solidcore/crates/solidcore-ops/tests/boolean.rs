@@ -1661,7 +1661,8 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
 /// cut line was left open, and the cut gave the whole tube back. The box shares with the tube,
 /// at each height, the part between the box's two sides of the ring from the bore to the
 /// outside; over the round, `size` high, the bore's radius is r + size (1 − sin θ) at
-/// size (1 − cos θ) above the foot.
+/// size (1 − cos θ) above the foot. Not covered: at gaps of 3e-7 and 5e-7 the cut still gives
+/// the whole tube back (19886.6520, not 11396.0776).
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form
 fn a_box_side_a_hair_inside_a_bore_with_rounded_rims_combines() {
