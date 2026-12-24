@@ -184,7 +184,7 @@ fn widest_free(samples: &[[f64; 2]], k: usize, radius: f64, tol: f64) -> Option<
 }
 
 /// An edge's interval in [`SAMPLES`] equal parts, whose pieces' hulls lie close to its curve.
-fn parts([lo, hi]: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
+pub(crate) fn parts([lo, hi]: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
     let at = move |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;
     (0..SAMPLES).map(move |k| [at(k), at(k + 1)])
 }

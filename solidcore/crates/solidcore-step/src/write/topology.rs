@@ -30,6 +30,7 @@
 
 use crate::vec::Vec3Geom as _;
 use std::borrow::Cow;
+use std::f64::consts::FRAC_PI_2;
 use std::sync::Arc;
 
 use solidcore::surface::face_surface::{analytic_label, wound_label};
@@ -38,7 +39,7 @@ use solidcore_record::brep::blend::BlendDefinition;
 use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, Shell, Surface as BSurface};
 
 use super::{GeomWriter, boolean, list, r, s};
-use crate::assembly::seams::{Blocked, Perpendicular};
+use crate::assembly::seams::{Blocked, Perpendicular, parts};
 use crate::geom::{
     Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Placement, PreferredRep, Surface, SurfaceCurveKind, SurfaceForm,
     cross, dot, norm, scale, sub,
@@ -887,7 +888,8 @@ impl BrepWriter<'_, '_, '_> {
     ///
     /// A reader puts a seam back from the pole, so it needs a meridian that meets no hole, with
     /// some room to either side ([`CLEAR_MERIDIAN`]), and the poles must be told from the rims: a
-    /// rim that comes near one leaves the face as it is. A rim that runs round the axis has a
+    /// rim so near to one that it runs more than a quarter turn round it between two of the points
+    /// a reader follows it by ([`parts`]) leaves the face as it is. A rim that runs round the axis has a
     /// pole on its other side, so there is one for each pole that is not on the face. A dome (one
     /// such rim and nothing else) is written with its seam, which readers find.
     fn sphere_rims<'u>(&self, surface: &Surface, loops: &'u [Loop]) -> Option<(u32, Vec<Vec<&'u OrientedEdge>>)> {
@@ -908,11 +910,19 @@ impl BrepWriter<'_, '_, '_> {
             for u in rim {
                 let edge = self.b.edges.get(u.edge as usize)?;
                 let on = solidcore_ops::label::edge_curve_interval(edge)?;
-                for piece in about.pieces(&edge.curve, on, edge.tolerance.max(self.b.tolerance)) {
+                let tol = edge.tolerance.max(self.b.tolerance);
+                for piece in about.pieces(&edge.curve, on, tol) {
                     if !piece.clear_of_axis() {
                         return None;
                     }
                     own.arcs.push(piece.blocked());
+                }
+                // A reader follows the rim from point to point, as ours does, and must see it turn.
+                for step in parts(on) {
+                    let turned: f64 = about.pieces(&edge.curve, step, tol).iter().map(|p| p.blocked()).map(|[a, b]| b - a).sum();
+                    if !(turned <= FRAC_PI_2) {
+                        return None;
+                    }
                 }
             }
             if own.widest_clear().is_some() {

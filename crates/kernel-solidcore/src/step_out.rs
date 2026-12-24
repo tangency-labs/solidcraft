@@ -255,7 +255,8 @@ mod tests {
     /// #36258: a sphere face whose seam is a boundary of its own beside others, or a dome's, is
     /// written to the byte as it was before whole spheres got a pole for theirs, which is how every
     /// edge is written when it is asked for: a ball drilled clear of its seam, one whose hole's rim
-    /// runs through a pole, and a ball on the end of a rod, its rim beside the seam. What does
+    /// runs through a pole or so close by it that a reader can miss it going round (18 of 900 such
+    /// balls came back open), and a ball on the end of a rod, its rim beside the seam. What does
     /// change shows the comparison can tell: a whole ball, and a ball drilled across its seam. The
     /// seam runs from the poles to one rim there, and Open CASCADE can lose its way on it (#38628):
     /// the pole and each rim are its boundaries now, and the seam's edges are gone.
@@ -264,9 +265,13 @@ mod tests {
         let ball = crate::sphere(Vec3::ZERO, 10.5).unwrap();
         let rod = |at: Vec3, along: Vec3, from: f64| crate::cylinder(at + along * from, along, 3.0, 40.0).unwrap();
         let with = |tool: &Body, op: crate::BoolOp| crate::boolean(&ball, tool, op).unwrap().unwrap();
+        // Its axis 0.03 mm less than its radius from the pole, at a slant so it misses the other.
+        let tilted = Vec3::new(0.5, 0.0, 1.0).normalized().unwrap();
+        let past = Vec3::Z * 10.5 + tilted.cross(Vec3::Y) * -2.97;
         let cases = [
             ("hole clear of the seam", with(&rod(Vec3::ZERO, Vec3::Y, -20.0), crate::BoolOp::Cut), true),
             ("hole through the poles", with(&rod(Vec3::Y * 3.0, Vec3::Z, -20.0), crate::BoolOp::Cut), true),
+            ("hole just past a pole", with(&rod(past, tilted, -30.0), crate::BoolOp::Cut), true),
             ("hole across the seam", with(&rod(Vec3::ZERO, Vec3::X, -20.0), crate::BoolOp::Cut), false),
             ("ball on a rod", with(&rod(Vec3::ZERO, Vec3::Y, 0.0), crate::BoolOp::Union), true),
             ("whole ball", ball.clone(), false),
