@@ -350,6 +350,7 @@ fn the_visibility_reply_type_matches_the_design_s() {
         hidden_occurrences: vec![vec![1, 2]],
         hidden_origin: vec!["X".into()],
         hidden_sketches: vec![4],
+        hidden_sketch_copies: [(5, [vec![3, 4]].into())].into(),
         shown_sketches: vec![5],
         hidden_joints: vec![6],
         hidden_weld_symbols: vec![10],

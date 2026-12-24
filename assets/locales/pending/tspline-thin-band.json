@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.surface.tspline.band": "Set T-spline Continuity Band",
+    "ui.tspline.band": "Continuity Band",
+    "ui.tspline.band_report": "Band: {width}, tightest bend {radius}",
+    "ui.tspline.band_report_flat": "Band: {width}, flat",
+    "ui.tspline.band_spread": "Spread",
+    "ui.tspline.band_thin_half": "Thin, Half a Cell",
+    "ui.tspline.band_thin_quarter": "Thin, a Quarter Cell",
+    "ui.tspline.band_thin_tenth": "Thin, a Tenth of a Cell"
+  },
+  "ja": {
+    "cmd.surface.tspline.band": "Tスプラインの連続性バンドを設定",
+    "ui.tspline.band": "連続性バンド",
+    "ui.tspline.band_report": "バンド: {width}、最小曲げ半径 {radius}",
+    "ui.tspline.band_report_flat": "バンド: {width}、平ら",
+    "ui.tspline.band_spread": "広げる",
+    "ui.tspline.band_thin_half": "細い (セルの半分)",
+    "ui.tspline.band_thin_quarter": "細い (セルの4分の1)",
+    "ui.tspline.band_thin_tenth": "細い (セルの10分の1)"
+  },
+  "zh": {
+    "cmd.surface.tspline.band": "设置 T 样条连续性带",
+    "ui.tspline.band": "连续性带",
+    "ui.tspline.band_report": "带：{width}，最紧弯曲 {radius}",
+    "ui.tspline.band_report_flat": "带：{width}，平直",
+    "ui.tspline.band_spread": "展开",
+    "ui.tspline.band_thin_half": "窄（半个单元）",
+    "ui.tspline.band_thin_quarter": "窄（四分之一单元）",
+    "ui.tspline.band_thin_tenth": "窄（十分之一单元）"
+  },
+  "de": {
+    "cmd.surface.tspline.band": "T-Spline-Stetigkeitsband festlegen",
+    "ui.tspline.band": "Stetigkeitsband",
+    "ui.tspline.band_report": "Band: {width}, engste Biegung {radius}",
+    "ui.tspline.band_report_flat": "Band: {width}, eben",
+    "ui.tspline.band_spread": "Verteilt",
+    "ui.tspline.band_thin_half": "Schmal, halbe Zelle",
+    "ui.tspline.band_thin_quarter": "Schmal, Viertelzelle",
+    "ui.tspline.band_thin_tenth": "Schmal, Zehntelzelle"
+  },
+  "ko": {
+    "cmd.surface.tspline.band": "T-스플라인 연속성 띠 설정",
+    "ui.tspline.band": "연속성 띠",
+    "ui.tspline.band_report": "띠: {width}, 가장 급한 굽힘 {radius}",
+    "ui.tspline.band_report_flat": "띠: {width}, 평평함",
+    "ui.tspline.band_spread": "넓게",
+    "ui.tspline.band_thin_half": "좁게, 셀의 절반",
+    "ui.tspline.band_thin_quarter": "좁게, 셀의 4분의 1",
+    "ui.tspline.band_thin_tenth": "좁게, 셀의 10분의 1"
+  },
+  "ar": {
+    "cmd.surface.tspline.band": "تعيين نطاق استمرارية T-spline",
+    "ui.tspline.band": "نطاق الاستمرارية",
+    "ui.tspline.band_report": "النطاق: {width}، أضيق انحناء {radius}",
+    "ui.tspline.band_report_flat": "النطاق: {width}، مستوٍ",
+    "ui.tspline.band_spread": "منتشر",
+    "ui.tspline.band_thin_half": "رفيع، نصف خلية",
+    "ui.tspline.band_thin_quarter": "رفيع، ربع خلية",
+    "ui.tspline.band_thin_tenth": "رفيع، عُشر خلية"
+  },
+  "he": {
+    "cmd.surface.tspline.band": "הגדרת רצועת רציפות של T-spline",
+    "ui.tspline.band": "רצועת רציפות",
+    "ui.tspline.band_report": "רצועה: {width}, הכיפוף ההדוק ביותר {radius}",
+    "ui.tspline.band_report_flat": "רצועה: {width}, שטוחה",
+    "ui.tspline.band_spread": "מפוזר",
+    "ui.tspline.band_thin_half": "צרה, חצי תא",
+    "ui.tspline.band_thin_quarter": "צרה, רבע תא",
+    "ui.tspline.band_thin_tenth": "צרה, עשירית תא"
+  },
+  "vi": {
+    "cmd.surface.tspline.band": "Đặt dải liên tục T-spline",
+    "ui.tspline.band": "Dải liên tục",
+    "ui.tspline.band_report": "Dải: {width}, chỗ uốn gắt nhất {radius}",
+    "ui.tspline.band_report_flat": "Dải: {width}, phẳng",
+    "ui.tspline.band_spread": "Trải rộng",
+    "ui.tspline.band_thin_half": "Hẹp, nửa ô",
+    "ui.tspline.band_thin_quarter": "Hẹp, một phần tư ô",
+    "ui.tspline.band_thin_tenth": "Hẹp, một phần mười ô"
+  }
+}
