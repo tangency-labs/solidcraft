@@ -36962,12 +36962,12 @@ mod pinched_floor {
     /// tangency-labs/solidcraft#36264: a post as wide as the bar, on its middle: a 1 mm round of a
     /// top rim and the post's foot with their tangent chain takes the whole foot, both its halves
     /// between the two points where the rims touch it, so the foot leaves the post's seam no gap to
-    /// be turned into. What rounding left between the ends of the foot's arcs was taken for one,
-    /// the seam was put on such a point, and at some turns (0 in the app) the round was refused.
-    /// The bodies are made as the app makes them (its Cylinder extrudes a circle that starts at
-    /// 0.6131 rad): made from [`make_cylinder`], turned there, the arcs' ends round otherwise.
-    /// It is one solid at every turn, 16262.357258 mm³, as 0.70.0 gives it turned 60
-    /// degrees.
+    /// be turned into, and the seam goes between those points. 0.70.0 refuses it at some turns (30
+    /// degrees); it is one solid at every turn, 16262.357258 mm³, as 0.70.0 gives it turned 60.
+    ///
+    /// In the app rounding left a gap between the ends of the foot's arcs at some turns (0 among
+    /// them), and the seam was put on one of the two points. It leaves none on these bodies: the
+    /// engine's test `a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn` holds that.
     ///
     /// The rounds of a ball rolling on these faces (the rims' first, then the foot's on what they
     /// left) would leave 16260.0480 mm³, by quadrature: the corner patches at the two points hold
