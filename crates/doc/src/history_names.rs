@@ -640,25 +640,31 @@ fn made_face(roles: &[Vec<String>], face: usize, fid: u64) -> Option<Named> {
 }
 
 /// `named`, the sheets of a Midsurface each named after one of the two walls it lies between
-/// (#39456): `F3:inner(F2:+x)`, the wall whose name sorts first. Which of the two faces comes first
-/// in the solid's face order can change with any edit, their names do not. The wall is the whole
-/// face: where the solid's face is in pieces (a rib across a floor), so are the sheets, and they
-/// are told apart as pieces of one face are, not by the faces around the solid's pieces, which
-/// say nothing about the sheet. The faces of any other feature are left as they are.
+/// (#39456): `F3:inner(F2:+x)`, the wall the later feature made, or of two that one feature made the
+/// one whose name sorts first. Which of the two faces comes first in the solid's face order can
+/// change with any edit, their names do not. The later feature's wall is the sheet's own where the
+/// other is shared: the sheets under two pockets share the plate's bottom, and named after it they
+/// were told apart by place alone, which trades when the pockets do. A wall that is a piece of a
+/// face (a floor a rib runs across, two pockets of one sketch) has a sheet of its own for each
+/// piece: the sheet is the same piece of the whole face's sheet (`F3:inner(F1:+z)#[F1:+x,F2:+x]`).
+/// The faces of any other feature are left as they are.
 fn sheets_by_walls(mut named: Vec<Named>, o: &NamingOrigin) -> Vec<Named> {
     if !matches!(o.feature.kind, crate::FeatureKind::SurfaceMidsurface { named_by_walls: true, .. }) {
         return named;
     }
     let made = format!("F{}:inner(", o.feature.id);
-    // The wall in a sheet's name, whole.
-    let wall = |name: &str| -> Option<String> {
+    // The wall in a sheet's name: the feature that made it (the latest sorts first), the whole
+    // face's name, and what tells the piece of it apart.
+    let wall = |name: &str| -> Option<(std::cmp::Reverse<Option<u64>>, String, String)> {
         let (core, instances) = instance_suffix(name.strip_prefix(made.as_str())?.strip_suffix(')')?);
-        Some(format!("{}{instances}", crate::naming::strip_piece(core)))
+        let whole = crate::naming::strip_piece(core);
+        let piece = core.get(whole.len()..).unwrap_or_default();
+        Some((std::cmp::Reverse(crate::persistent_name::made_by(core)), format!("{whole}{instances}"), piece.to_string()))
     };
     for sheet in &mut named {
         // A sheet's two origins are named as one face merged from two is: a name and an alias.
-        let Some(first) = std::iter::once(&sheet.name).chain(&sheet.aliases).filter_map(|name| wall(name)).min() else { continue };
-        sheet.name = format!("{made}{first})");
+        let Some((_, whole, piece)) = std::iter::once(&sheet.name).chain(&sheet.aliases).filter_map(|name| wall(name)).min() else { continue };
+        sheet.name = format!("{made}{whole}){piece}");
         sheet.aliases.clear();
     }
     named

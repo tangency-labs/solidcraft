@@ -1447,7 +1447,7 @@ fn an_offset_of_a_ribs_sheet_stays_on_the_rib_when_the_rib_gets_shorter() {
     ]);
     let check = |s: &Session, length: f64, x: f64| {
         let when = format!("the rib {length} long at {x}");
-        // The first of each sheet's two walls by name: the plate's top, the rib's +x side.
+        // Of each sheet's two walls, both of one box, the first by name: the plate's top, the rib's +x side.
         assert_eq!(sheet_names(s, "Mid"), ["F3:inner(F1:+z)", "F3:inner(F2:+x)"], "{when}");
         let (area, at) = one_face(s, "OffRib");
         assert!((area - length * 22.0).abs() < 1e-6, "{when}: OffRib is {area} mm²");
@@ -1489,6 +1489,50 @@ fn offsets_of_two_ribs_sheets_stay_on_their_ribs_when_these_trade_places() {
             assert!(((at.x - (x + 1.0)).abs() - 5.0).abs() < 1e-6, "{name} = {value}: {off} is at {at:?}");
         }
     }
+}
+
+/// #39456: the sheets under two pockets share the plate's bottom, so each is named after its own
+/// pocket's floor and keeps its Offset when the pockets trade places. The plate as above, a pocket
+/// 20 x 40 and 2 deep (its sheet at z = 1) and one 12 x 40 and 3 deep (z = 0.5), 40 apart, the
+/// first moved past the second. Told apart by place, each Offset went to the other pocket's sheet.
+#[test]
+fn offsets_of_the_sheets_under_two_pockets_stay_when_these_trade_places() {
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "XA", "value": "20"})),
+        ("parameters.add", json!({"name": "XB", "value": "60"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 4, "body_name": "P"})),
+        ("solid.box", json!({"corner": ["XA", 10, 2], "length": 20, "width": 40, "height": 2, "operation": "cut", "targets": ["P"]})),
+        ("solid.box", json!({"corner": ["XB", 10, 1], "length": 12, "width": 40, "height": 3, "operation": "cut", "targets": ["P"]})),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7, "include_review_pairs": true})),
+        ("surface.offset", json!({"faces": [[30, 30, 1]], "distance": 5, "body_name": "OffA"})),
+        ("surface.offset", json!({"faces": [[66, 30, 0.5]], "distance": 5, "body_name": "OffB"})),
+    ]);
+    let check = |s: &Session, xa: f64, xb: f64| {
+        assert_eq!(sheet_names(s, "Mid"), ["F4:inner(F1:+z)", "F4:inner(F2:-z)", "F4:inner(F3:-z)"], "{xa}, {xb}");
+        for (off, want, x, z) in [("OffA", 20.0 * 40.0, xa + 10.0, 1.0), ("OffB", 12.0 * 40.0, xb + 6.0, 0.5)] {
+            let (area, at) = one_face(s, off);
+            assert!((area - want).abs() < 1e-6, "{xa}, {xb}: {off} is {area} mm²");
+            assert!((at.x - x).abs() < 1e-6 && ((at.z - z).abs() - 5.0).abs() < 1e-6, "{xa}, {xb}: {off} is at {at:?}");
+        }
+    };
+    check(&s, 20.0, 60.0);
+    for (name, value, xa, xb) in [("XA", "80", 80.0, 60.0), ("XB", "20", 80.0, 20.0)] {
+        s.execute("parameters.change", &json!({"name": name, "value": value})).unwrap_or_else(|e| panic!("{e}"));
+        check(&s, xa, xb);
+    }
+}
+
+/// #39456: a rib right across the plate cuts its top in two, and its sheet with it: each piece of
+/// the sheet is told apart as its piece of the top is, by the end and the side of the rib it
+/// reaches, not by a number that another cut would shift.
+#[test]
+fn the_sheets_beside_a_rib_right_across_are_the_pieces_of_the_top_they_lie_under() {
+    let s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 4, "body_name": "P"})),
+        ("solid.box", json!({"corner": [30, 0, 4], "length": 2, "width": 60, "height": 20, "operation": "join", "targets": ["P"]})),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+    ]);
+    assert_eq!(sheet_names(&s, "Mid"), ["F3:inner(F1:+z)#[F1:+x,F2:+x]", "F3:inner(F1:+z)#[F1:-x,F2:-x]", "F3:inner(F2:+x)"]);
 }
 
 /// #39456: a design saved before sheets were named after their walls has no `named_by_walls`: its
