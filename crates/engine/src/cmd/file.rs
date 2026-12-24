@@ -3463,6 +3463,33 @@ fn write(
     {
         return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
     }
+    // Worked out once, for every part of the save.
+    let own_file = s.saves_own_file(path);
+    s.own_file_save = Some(own_file);
+    let saved = write_design(s, cmd, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
+    s.own_file_save = None;
+    if saved.is_ok() {
+        s.saved_to_another_file = !own_file;
+    }
+    saved
+}
+
+/// [`write`] once the path and the folder are fine and [`Session::own_file_save`] is set.
+#[allow(clippy::too_many_arguments)]
+fn write_design(
+    s: &mut Session,
+    cmd: &str,
+    path: &str,
+    format: &str,
+    compression: &str,
+    cache_level: Option<u8>,
+    preview: bool,
+    cache: bool,
+    linked_bodies: Option<bool>,
+    overwrite: bool,
+    sign: bool,
+    signing_key: Option<&str>,
+) -> Result<Value> {
     check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
@@ -4503,8 +4530,8 @@ impl Session {
                 self.refresh();
             }
         }
-        // Saved to another file: the drawing files stay the original's, as in the save itself.
-        if done.path.as_deref().is_some_and(|path| !self.writes_drawing_files(path)) {
+        // Saved to another file: the drawing files stay the original's, as the save itself had it.
+        if done.saved_to_another_file {
             self.drawing_files.clear();
         }
         self.path.clone_from(&done.path);

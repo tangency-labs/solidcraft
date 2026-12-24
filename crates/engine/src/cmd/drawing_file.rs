@@ -224,6 +224,13 @@ impl Session {
     /// only its own file, however it is spelt, is the one they draw. A copy saved to another file
     /// holds its drawings itself, and the drawing files stay the original's (#39388).
     pub(crate) fn writes_drawing_files(&self, path: &str) -> bool {
-        !self.drawing_files.is_empty() && self.path.as_deref().is_none_or(|own| solidcraft_io::vfs::same_file(own, path))
+        !self.drawing_files.is_empty() && self.own_file_save.unwrap_or_else(|| self.saves_own_file(path))
+    }
+
+    /// Whether `path` is the design's own file, or its first one. A running save keeps the answer
+    /// ([`Session::own_file_save`]): a link changed meanwhile could give another one, and a
+    /// drawing would then be in neither file.
+    pub(crate) fn saves_own_file(&self, path: &str) -> bool {
+        self.path.as_deref().is_none_or(|own| solidcraft_io::vfs::same_file(own, path))
     }
 }
