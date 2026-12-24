@@ -194,7 +194,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save); ",
-            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported) → print_faces_left_out as file.save",
+            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported); ",
+            "design_notes?: bool (default true; false: the design's saved notes, which hold the requests typed to the Assistant, are left out of the new file and, once it is written, out of the open design, which is then that file, and of its undo and redo steps and checkpoints; a save that fails leaves them; refused when `path` is the design's own file: design_notes.clear deletes them there) ",
+            "→ print_faces_left_out as file.save",
         )),
     CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
         .icon("save")
@@ -3295,12 +3297,7 @@ fn saved_name(name: &str, old_path: Option<&str>, path: &str, user_named: bool) 
 /// Rename the design, and the undo and redo states that still carry the old name, so undo
 /// does not bring the default name back and leave the design looking changed.
 fn rename_design(s: &mut Session, from: &str, to: &str) {
-    let token_current = s.design_token_is_current();
-    // A prepared world is keyed by the document's Arc. Changing only its name
-    // must not make an opted-in save lose warm geometry and display caches.
-    // Retag only a cache that already matches: cold or stale placements stay so.
-    let model = s.model.state();
-    let keep_world = s.world_cache.lock().ok().is_some_and(|cache| cache.as_ref().is_some_and(|cache| cache.matches(s, &model)));
+    let kept = KeptCaches::of(s);
     s.doc_mut().name = to.to_string();
     // An open sketch's entry finds its place in the history by these states' addresses
     // (Finish folds the edit, Cancel checks the history): it follows the renamed copies.
@@ -3334,15 +3331,92 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
             follow(top);
         }
     }
-    if keep_world
-        && let Ok(mut cache) = s.world_cache.lock()
-        && let Some(cache) = cache.as_mut()
-    {
-        cache.doc = std::sync::Arc::clone(&s.doc);
+    kept.put(s);
+}
+
+/// What still holds after a save changed only the design's name or notes, which build nothing.
+struct KeptCaches {
+    token: bool,
+    world: bool,
+}
+
+impl KeptCaches {
+    /// Before the change.
+    fn of(s: &Session) -> Self {
+        // A prepared world is keyed by the document's Arc. Changing only its name
+        // must not make an opted-in save lose warm geometry and display caches.
+        // Retag only a cache that already matches: cold or stale placements stay so.
+        let model = s.model.state();
+        let world = s.world_cache.lock().ok().is_some_and(|cache| cache.as_ref().is_some_and(|cache| cache.matches(s, &model)));
+        Self { token: s.design_token_is_current(), world }
     }
-    if token_current {
-        s.follow_design_token();
+
+    /// After it: they follow the design to its new address.
+    fn put(self, s: &mut Session) {
+        if self.world
+            && let Ok(mut cache) = s.world_cache.lock()
+            && let Some(cache) = cache.as_mut()
+        {
+            cache.doc = std::sync::Arc::clone(&s.doc);
+        }
+        if self.token {
+            s.follow_design_token();
+        }
     }
+}
+
+/// Take the saved notes out of the open design once a copy without them is its file (#33142), and
+/// out of every state undo, redo, a checkpoint, an open sketch or mode or a motion study goes back
+/// to: the design is the copy now, so going back must not put them in its file unnoticed. The file
+/// the design had before keeps what was saved in it. Entries in `keep` stay. Recording stays on or
+/// off as it was, as with `design_notes.clear`.
+fn leave_out_notes(s: &mut Session, keep: &[solidcraft_doc::design_notes::DesignNote]) {
+    use solidcraft_doc::Document;
+    use std::sync::Arc;
+    let kept = KeptCaches::of(s);
+    s.forget_document_caches();
+    // States that share a design share the changed one too: a sketch's or mode's entry finds its
+    // place in the history by its address. The old ones are held, so no address is used twice.
+    let mut made: std::collections::BTreeMap<*const Document, (Arc<Document>, Arc<Document>)> = Default::default();
+    let mut leave_out = |doc: &mut Arc<Document>| {
+        let at = Arc::as_ptr(doc);
+        if let Some((_, without)) = made.get(&at) {
+            *doc = without.clone();
+        } else if doc.design_notes.entries.iter().any(|note| !keep.contains(note)) {
+            let mut without = (**doc).clone();
+            without.design_notes.entries.retain(|note| keep.contains(note));
+            let without = Arc::new(without);
+            let old = std::mem::replace(doc, without.clone());
+            made.insert(at, (old, without));
+        }
+    };
+    leave_out(&mut s.doc);
+    let mut steps: Vec<_> = s.undo.iter_mut().chain(s.redo.iter_mut()).collect();
+    let mut sketches: Vec<_> = s.sketch_entry.iter_mut().collect();
+    let mut modes: Vec<_> = s.mode.iter_mut().collect();
+    for checkpoint in &mut s.checkpoints {
+        leave_out(&mut checkpoint.doc);
+        steps.extend(checkpoint.undo.iter_mut().chain(checkpoint.redo.iter_mut()));
+        sketches.extend(checkpoint.sketch_entry.as_mut());
+        modes.extend(checkpoint.mode.as_mut());
+    }
+    for step in steps {
+        leave_out(&mut step.doc);
+        sketches.extend(step.sketch_entry.as_mut());
+    }
+    for entry in sketches {
+        leave_out(&mut entry.doc);
+        entry.undo_top.iter_mut().for_each(&mut leave_out);
+    }
+    for entry in modes {
+        leave_out(&mut entry.doc);
+        entry.undo_top.iter_mut().for_each(&mut leave_out);
+    }
+    if let Some(study) = s.study_model_baseline.as_mut() {
+        leave_out(&mut study.base_doc);
+        leave_out(&mut study.after_doc);
+    }
+    kept.put(s);
 }
 
 /// The kind of file `doc.open` reads `path` as when that is not a design, by its extension. A
@@ -3393,6 +3467,32 @@ fn missing_save_folder(path: &str) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn write(
+    s: &mut Session,
+    cmd: &str,
+    path: &str,
+    format: &str,
+    compression: &str,
+    cache_level: Option<u8>,
+    preview: bool,
+    cache: bool,
+    linked_bodies: Option<bool>,
+    overwrite: bool,
+    sign: bool,
+    signing_key: Option<&str>,
+    design_notes: bool,
+) -> Result<Value> {
+    // Said for every save, so none follows the one before it.
+    s.leaves_out_notes = !design_notes;
+    let saved = write_checked(s, cmd, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
+    // Only a copy hands it on, to the session that takes its save up.
+    if saved.is_err() || !s.is_copy {
+        s.leaves_out_notes = false;
+    }
+    saved
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_checked(
     s: &mut Session,
     cmd: &str,
     path: &str,
@@ -3826,6 +3926,10 @@ fn write_bytes(
     }
     s.provenance_chain = reader.and_then(|mut r| r.provenance_chain());
     s.provenance = None;
+    // The file is written without them: only now do they leave the design.
+    if s.leaves_out_notes {
+        leave_out_notes(s, &[]);
+    }
     s.mark_saved();
     let mut out = SaveResult {
         path: path.to_string(),
@@ -4383,6 +4487,9 @@ impl Session {
         if design.kernel != kernel {
             design.to_mut().kernel = kernel;
         }
+        if self.leaves_out_notes && !design.design_notes.entries.is_empty() {
+            design.to_mut().design_notes.clear();
+        }
         design
     }
 
@@ -4406,6 +4513,13 @@ impl Session {
         if adopt_name && done.doc.name != self.doc.name {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());
             rename_design(self, &from, &to);
+        }
+        // The file is written without the saved notes: they leave this design now, except any added
+        // while it was written, which are in no file yet and stay as a change to save.
+        if done.leaves_out_notes {
+            let saved = done.scratch_doc.as_ref().map(|base| &base.design_notes.entries);
+            let added: Vec<_> = self.doc.design_notes.entries.iter().filter(|note| !saved.is_some_and(|s| s.contains(note))).cloned().collect();
+            leave_out_notes(self, &added);
         }
         // The save's copy may differ only by what the save normalized (pinned body and link
         // names): take that up so the design is not left unsaved (#29330). A rebuild still pending
@@ -4793,6 +4907,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
+        true,
     )?;
     Ok(also_export(s, &path, &also, saved))
 }
@@ -4833,6 +4948,13 @@ fn default_design_format(path: &str) -> &'static str {
 fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, "file.save_as")?.to_string();
     let also = super::also_export::formats("file.save_as", p, s)?;
+    let design_notes = bool_(p, "design_notes").unwrap_or(true);
+    if !design_notes && s.path.as_deref().is_some_and(|own| solidcraft_io::vfs::same_file(own, &path)) {
+        return Err(bad(
+            "file.save_as",
+            format!("`design_notes: false` is for a copy, and {path} is the design's own file: design_notes.clear deletes its saved notes"),
+        ));
+    }
     let saved = write(
         s,
         "file.save_as",
@@ -4846,6 +4968,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
+        design_notes,
     )?;
     Ok(also_export(s, &path, &also, saved))
 }
@@ -4891,7 +5014,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
     // the history. No links are left, so every imported body is in the file.
-    let saved = write(&mut package, cmd, &path, format, compression, None, false, false, Some(true), false, false, None)?;
+    let saved = write(&mut package, cmd, &path, format, compression, None, false, false, Some(true), false, false, None, true)?;
     let mut warnings = unlinked.warnings;
     warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     serde_json::to_value(PackageResult {

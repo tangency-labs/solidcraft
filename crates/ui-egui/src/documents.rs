@@ -4330,7 +4330,8 @@ fn check_noninteractive_idle(app: &SolveApp) -> Result<(), String> {
 /// sets every tick in a grouped prompt; `save_row` / `discard_row` answer one tab index;
 /// `save_prompt` lists the remaining rows and their current tab indices. `open_elsewhere`:
 /// read_only | anyway | cancel and `changed_on_disk`: save_copy | overwrite | cancel answer those
-/// questions (#5467).
+/// questions (#5467), and `saved_notes`: include | leave_out | cancel whether a design saved
+/// under a new name takes its notes along (#33142).
 pub fn control(app: &mut SolveApp, p: &Value) -> Value {
     let i = p.get("index").and_then(Value::as_u64).map(|x| x as usize);
     match p.get("action").and_then(Value::as_str) {
@@ -4395,6 +4396,12 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Value {
         Some("cancel") => answer_disk(app, DiskAnswer::Cancel),
         _ => {}
     }
+    match p.get("saved_notes").and_then(Value::as_str) {
+        Some("include") => crate::copy_notes::answer(app, crate::copy_notes::Answer::Include),
+        Some("leave_out") => crate::copy_notes::answer(app, crate::copy_notes::Answer::LeaveOut),
+        Some("cancel") => crate::copy_notes::answer(app, crate::copy_notes::Answer::Cancel),
+        _ => {}
+    }
     let tabs: Vec<Value> = tabs_info(app)
         .into_iter()
         .zip(tab_drawings(app))
@@ -4424,6 +4431,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Value {
         "read_only": app.session.read_only,
         "open_elsewhere": app.lock_prompts.len(),
         "changed_on_disk": app.disk_prompt,
+        "saved_notes": app.copy_notes.is_some(),
     })
 }
 

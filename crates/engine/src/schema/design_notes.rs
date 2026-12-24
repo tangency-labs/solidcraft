@@ -279,4 +279,165 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A session whose design, saved at `path`, holds a private note, as do steps to undo and redo.
+    fn saved_with_a_note(path: &std::path::Path) -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("design_notes.record", &json!({"on": true})).unwrap();
+        s.doc_mut().design_notes.push(private_note());
+        for diameter in [4, 6] {
+            s.execute("solid.sphere", &json!({"diameter": diameter, "operation": "new"})).unwrap();
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        s
+    }
+
+    /// Whether the design, or a state undo, redo or a checkpoint goes back to, holds [`WORDS`].
+    fn session_holds_the_words(s: &Session) -> bool {
+        let checkpoints = s.checkpoints.iter().flat_map(|c| std::iter::once(&c.doc).chain(c.undo.iter().chain(&c.redo).map(|step| &step.doc)));
+        std::iter::once(&s.doc)
+            .chain(s.undo.iter().chain(&s.redo).map(|step| &step.doc))
+            .chain(checkpoints)
+            .any(|doc| !doc.design_notes.entries.is_empty() || doc.to_json().contains(WORDS))
+    }
+
+    /// #33142: `file.save_as` with `design_notes: false` writes a copy without the notes, and only once
+    /// it is written takes them out of the open design, which is then the copy, and out of what undo,
+    /// redo and checkpoints bring back. The original file keeps them. The same however the save runs:
+    /// here, on a copy taken up afterwards (the desktop window) or through a host (the browser).
+    #[test]
+    fn a_copy_saved_without_the_notes_leaves_them_only_in_the_original() {
+        use crate::recovery::Autosaver;
+        let dir = std::env::temp_dir().join(format!("solidcraft-copy-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for how in ["here", "window", "host"] {
+            for ext in ["sc", "json"] {
+                let case = format!("{how} {ext}");
+                let (original, copy) = (dir.join(format!("{how}.{ext}")), dir.join(format!("{how} copy.{ext}")));
+                let mut s = saved_with_a_note(&original);
+                let before = std::fs::read(&original).unwrap();
+                let checkpoint = s.checkpoint();
+                let steps = (s.undo.len(), s.redo.len());
+                let params = json!({"path": copy, "preview": true, "design_notes": false});
+                match how {
+                    "here" => drop(s.execute("file.save_as", &params).unwrap()),
+                    "window" => {
+                        let mut worker = s.scratch();
+                        worker.path.clone_from(&s.path);
+                        worker.execute("file.save_as", &params).unwrap();
+                        assert!(session_holds_the_words(&s), "{case}: not before the save is taken up");
+                        s.adopt_save(&worker);
+                    }
+                    _ => {
+                        let mut worker = s.scratch();
+                        worker.path.clone_from(&s.path);
+                        let name = s.doc.name.clone();
+                        let (_, bytes) = worker.prepare_host_save("file.save_as", &params).unwrap();
+                        assert!(session_holds_the_words(&s), "{case}: not before the host has written it");
+                        std::fs::write(&copy, bytes).unwrap();
+                        s.adopt_host_save(&worker, &name);
+                    }
+                }
+                assert_eq!(parts_with_the_words(&copy), Vec::<String>::new(), "{case}");
+                assert_eq!(std::fs::read(&original).unwrap(), before, "{case}: the original is as it was");
+                assert!(!parts_with_the_words(&original).is_empty(), "{case}: with its notes");
+                assert_eq!(s.path.as_deref(), copy.to_str(), "{case}");
+                assert!(!s.is_dirty(), "{case}: nothing to save");
+                assert!(!session_holds_the_words(&s), "{case}");
+                assert!(s.doc.design_notes.record, "{case}: recording stays as it was");
+                assert_eq!((s.undo.len(), s.redo.len()), steps, "{case}: no step is lost");
+
+                // Every state undo and redo reach is without them, and so are its recovery copy and file.
+                let recovery = dir.join(format!("recovery {case}"));
+                let mut autosave = Autosaver::new(&recovery, std::time::Duration::from_secs(3600)).unwrap();
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(s.doc.features.len(), 3, "{case}: redo still redoes");
+                assert!(autosave.save(&s).unwrap(), "{case}");
+                let files = std::fs::read_dir(&recovery).unwrap().map(|e| e.unwrap().path());
+                let recovered: Vec<_> = files.filter(|p| p.extension().is_some_and(|x| x == "sc")).collect();
+                assert_eq!(recovered.len(), 1, "{case}");
+                assert_eq!(parts_with_the_words(&recovered[0]), Vec::<String>::new(), "{case}: the recovery copy");
+                s.execute("edit.undo", &json!({})).unwrap();
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc.features.len(), 1, "{case}: undo still undoes");
+                s.execute("file.save", &json!({"path": copy})).unwrap();
+                assert_eq!(parts_with_the_words(&copy), Vec::<String>::new(), "{case}: undone and saved");
+                s.restore_checkpoint(checkpoint).unwrap();
+                s.execute("file.save", &json!({"path": copy})).unwrap();
+                assert_eq!(parts_with_the_words(&copy), Vec::<String>::new(), "{case}: a checkpoint restored and saved");
+                assert_eq!(std::fs::read(&original).unwrap(), before, "{case}");
+                autosave.discard();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33142: a save without the notes that is refused or fails leaves them and every step as they
+    /// were; one without the parameter keeps them; one asked for the design's own file is refused.
+    #[test]
+    fn a_copy_that_is_not_written_leaves_the_notes_in_the_open_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-copy-notes-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("part.sc");
+        let mut s = saved_with_a_note(&original);
+        let docs = |s: &Session| -> Vec<solidcraft_doc::Document> {
+            std::iter::once(&s.doc).chain(s.undo.iter().chain(&s.redo).map(|step| &step.doc)).map(|doc| (**doc).clone()).collect()
+        };
+        let before = docs(&s);
+        let not_a_folder = dir.join("notes.txt");
+        std::fs::write(&not_a_folder, "a file").unwrap();
+        for (path, said) in [
+            (dir.join(".").join("part.sc"), "design_notes.clear"),
+            (dir.join("missing").join("copy.sc"), "no longer exists"),
+            (not_a_folder.join("copy.sc"), "notes.txt"),
+        ] {
+            let e = s.execute("file.save_as", &json!({"path": path, "design_notes": false})).unwrap_err().to_string();
+            assert!(e.contains(said), "{e}");
+            assert!(docs(&s) == before, "{e}: the design and its steps are as they were");
+            assert!(s.path.as_deref() == original.to_str() && !s.is_dirty(), "{e}");
+        }
+        // The next plain save is not taken for one without them.
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(!parts_with_the_words(&original).is_empty());
+        assert!(s.execute("file.save", &json!({"design_notes": false})).is_err(), "only a copy can leave them out");
+        assert!(s.execute("file.save_as", &json!({"path": dir.join("x.sc"), "design_notes": "no"})).is_err());
+        let copy = dir.join("with.sc");
+        s.execute("file.save_as", &json!({"path": copy})).unwrap();
+        assert!(!parts_with_the_words(&copy).is_empty() && session_holds_the_words(&s), "kept unless told otherwise");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33142: a note added while the copy was being written is in neither file: it stays in the open
+    /// design as a change to save, and only the ones the copy left out go. A sketch open during the
+    /// save can still be cancelled, without bringing them back.
+    #[test]
+    fn leaving_the_notes_out_keeps_a_newer_note_and_an_open_sketch() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-copy-notes-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = saved_with_a_note(&dir.join("part.sc"));
+        let mut worker = s.scratch();
+        worker.path.clone_from(&s.path);
+        worker.execute("file.save_as", &json!({"path": dir.join("copy.sc"), "design_notes": false})).unwrap();
+        s.doc_mut().design_notes.push(DesignNote { request: "newer".into(), ..DesignNote::default() });
+        let name = s.doc.name.clone();
+        s.adopt_host_save(&worker, &name);
+        let requests: Vec<_> = s.doc.design_notes.entries.iter().map(|note| note.request.as_str()).collect();
+        assert_eq!(requests, ["newer"]);
+        assert!(s.is_dirty(), "it is in no file yet");
+
+        let mut s = saved_with_a_note(&dir.join("sketched.sc"));
+        let features = s.doc.features.len();
+        s.execute("sketch.create", &json!({"plane": "xy"})).unwrap();
+        assert!(s.active_sketch.is_some());
+        s.execute("file.save_as", &json!({"path": dir.join("sketched copy.sc"), "design_notes": false})).unwrap();
+        s.execute("sketch.cancel", &json!({})).unwrap();
+        assert!(s.active_sketch.is_none() && s.doc.features.len() == features, "the sketch is gone, as before the save");
+        assert!(!session_holds_the_words(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

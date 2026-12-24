@@ -1126,7 +1126,7 @@ pub fn save(app: &mut SolveApp) {
         app.tree.capture_prompt = Some(crate::browser::SAVE.into());
         return;
     }
-    if app.disk_prompt {
+    if app.disk_prompt || app.copy_notes.is_some() {
         return;
     }
     if app.session.path.is_none() {
@@ -1222,7 +1222,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
     }
     let name = format!("{name}.{extension}");
     app.pick_save(&name, &solidcraft_engine::io::formats::DESIGN_SAVE_EXTS, |app, path| {
-        // A save under way answers a closing tab when it ends.
+        // A save under way, or a question it waits for, answers a closing tab when it ends.
         if let Some(path) = path
             && {
                 let mut params = provenance_params(app);
@@ -1234,7 +1234,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
                     params.remove("signing_key");
                 }
                 params["path"] = json!(path);
-                crate::save_job::start(app, "file.save_as", params)
+                crate::copy_notes::save_as(app, params)
             }
         {
             return;

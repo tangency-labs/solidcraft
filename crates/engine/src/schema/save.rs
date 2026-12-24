@@ -185,6 +185,13 @@ pub struct SaveAsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "also_export_schema")]
     pub also_export: Option<Vec<String>>,
+    /// Keep the design's saved notes (`design_notes.list`), which hold the requests typed to the
+    /// Assistant. false: the new file is written without them, and once it is written they leave
+    /// the open design too, which is then that file, with its undo and redo steps and checkpoints;
+    /// the file it had before keeps those saved in it. A save that fails leaves them. Refused when
+    /// `path` is the design's own file. Default: true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_notes: Option<bool>,
 }
 
 /// What a signed save put in the file.
