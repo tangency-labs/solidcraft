@@ -31,6 +31,10 @@
 //! turn would give it a corner inside, so that it ran in the parameter instead: another round
 //! than the one asked for. For the parabola 2 + 2 u (1 - u) the radius would be up to 0.0046 off.
 //!
+//! Open (#29647): the round of the turned rim does not build on every rim. It is refused on the
+//! rims of holes, on a half torus's inner rim and on a revolved spline wall's, and on some rims
+//! of cylinders and revolved arcs, though the same law started a quarter round on builds.
+//!
 //! Deviations: none (not a port). No recursion.
 
 use crate::blend::fillet_law::FilletLaw;

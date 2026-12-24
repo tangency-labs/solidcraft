@@ -10845,40 +10845,48 @@ fn fillet_variable_impl(
                 radii,
                 reversed,
             };
+            let mut own = None;
             let built = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
-                crate::attempts::run_nested("ops.fillet_variable.turning_the_rim", || {
-                    b.with_rollback(
-                        |b| {
-                            let expect = blend_expect(k, b, contract)?;
-                            let Some(rim) = turn_rim(k, b, e, radii_law)? else {
-                                return Ok(Err(None));
-                            };
-                            let p = Pass {
-                                edges: &[rim.edge],
-                                laws: vec![rim.law.clone().with_section(section)],
-                                ..base.clone()
-                            };
-                            if let Err(e) = pass_or_refuse(k, b, p)? {
-                                return Ok(Err(Some(e)));
-                            }
-                            rim.seams_back(k, b)?;
-                            b.refresh_cached_topology();
-                            Ok(done(k, b, expect, contract)?.map_err(Some))
-                        },
-                        |r| matches!(r, Ok(Ok(()))),
-                    )
-                })
+                let made =
+                    crate::attempts::run_nested("ops.fillet_variable.turning_the_rim", || {
+                        b.with_rollback(
+                            |b| {
+                                let expect = blend_expect(k, b, contract)?;
+                                let Some(rim) = turn_rim(k, b, e, radii_law)? else {
+                                    return Ok(Err(None));
+                                };
+                                let p = Pass {
+                                    edges: &[rim.edge],
+                                    laws: vec![rim.law.clone().with_section(section)],
+                                    ..base.clone()
+                                };
+                                if let Err(e) = pass_or_refuse(k, b, p)? {
+                                    return Ok(Err(Some(e)));
+                                }
+                                rim.seams_back(k, b)?;
+                                b.refresh_cached_topology();
+                                Ok(done(k, b, expect, contract)?.map_err(Some))
+                            },
+                            |r| matches!(r, Ok(Ok(()))),
+                        )
+                    })?;
+                if let Err(Some(e @ Error::BlendFailed { .. })) = &made {
+                    own = Some(e.clone());
+                }
+                Ok(made)
             })?;
             if built.is_some() {
                 return Ok(Ok(()));
             }
-            // neither builds: the first failure, kept as the corner's cause
+            // neither builds: the corner's cause is the turned round's failure where the kernel
+            // states one, as it has the law's corners inside the edge, else the first one. (Any
+            // other error of the turned round may name its entities in the turned body.)
             crate::session::note_back(left.0);
             k.blend_face_log = left.1;
             trim.note_back(left.2);
             Ok(Err(Error::LawCornerWhereItCloses {
                 edge: corner,
-                cause: Box::new(failed),
+                cause: Box::new(own.unwrap_or(failed)),
             }))
         })?
     })

@@ -1190,7 +1190,9 @@ Each cause is decided from its own geometry, before the construction that it wou
   is turned until the vertex lies where the law is smooth, the law is read on from there, the
   corner is built as any inside the edge, and the seam goes back to its ruling
   (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
-  before keeps its result. A law with no corner inside the edge is not turned: it runs along the
+  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
+  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
+  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
   rim's length, and with a corner inside it would run in the edge's parameter. It and any other
   closed edge keep the refusal
   (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.

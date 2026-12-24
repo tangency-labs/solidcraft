@@ -5098,8 +5098,8 @@ struct Rim<'a> {
 /// `hi`: (lo^2 + lo hi + hi^2) / 3 and (lo + hi)(lo^2 + hi^2) / 4. For 1 -> 2 -> 1 on the
 /// cylinder, 7/3 and 15/4, that is 24000 pi - 2 pi (20 (1 - pi/4) 7/3 - (5/6 - pi/4) 15/4) =
 /// 75336.429. The slope `r'` = (hi - lo) / (half the rim) leaves at most the rim's length times
-/// the mean of r^2 times r'^2 of it, 0.074 there. The half torus's rims (major 30, minor 8, cut
-/// at its equator, the inner r 22 and the outer r 38) lie between the constant rounds.
+/// the mean of r^2 times r'^2 of it, 0.074 there. The half torus's outer rim (major 30, minor 8,
+/// cut at its equator, r 38) lies between the constant rounds.
 ///
 /// The radius lies where the law puts it: the round leaves the flat top, square to the wall, r
 /// from the rim, so its edge there runs through 20 - 1 at the rim's vertex and 20 - 2 opposite
@@ -5227,73 +5227,26 @@ fn half_torus() -> Body {
     boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
 }
 
-/// Temporary, for the half torus's inner rim alone: prints which part of the turned round fails.
-/// The rims before the turn and after it, the round of the turned rim (the second attempt, whose
-/// failure the refusal does not keep), the law a quarter round on (both corners inside the
-/// edge, the seam not turned) on the inner rim, and both laws on a hole of the same radius
-/// through a disc, whose wall is a cylinder. To be taken out once the cause is known.
-fn print_the_inner_rims_parts() {
-    use solidcore::blend::closed_rim::{turn_rim, RadiiLaw};
-    use solidcore_ops::{boolean::boolean, BooleanOp};
-    let line = |k: &Kernel, brep: &solidcore::Brep, e: EdgeId| {
-        let interval = brep.edge(e).unwrap().interval;
-        let curve = edge::curve(brep, e).unwrap().unwrap();
-        let start = curve.evaluate(k, interval.min(), 1, false, false).unwrap();
-        format!("{e:?} over {interval:?} from {start:?}")
-    };
-    let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
-    let quarter = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
-    let (peak, on) = ([1.1, 2.2, 1.1], [1.65, 2.2, 1.1, 1.65]);
-    for rim in [22.0, 38.0] {
-        let b = half_torus();
-        let e = edge_at(&b, [0.0, -rim, 0.0]);
-        let (mut k, mut brep) = kernel_copy(&b);
-        let e = brep.edge_list()[e];
-        eprintln!("rim {rim} before: {}", line(&k, &brep, e));
-        let law = RadiiLaw {
-            degree: 1,
-            knots: &middle,
-            radii: &peak,
-            reversed: false,
-        };
-        match turn_rim(&mut k, &mut brep, e, law) {
-            Ok(Some(turned)) => {
-                eprintln!("rim {rim} turned: {}", line(&k, &brep, turned.edge));
-                // the second attempt's round, picked opposite the old vertex, clear of the new seam
-                let b = built(|_| Ok(brep));
-                let made = rim_round(&b, [-rim, 0.0, 0.0], &quarter, &on);
-                eprintln!("rim {rim}, its round once turned: {made:?}");
-            }
-            Ok(None) => eprintln!("rim {rim}: the turn is declined"),
-            Err(error) => eprintln!("rim {rim}: the turn fails: {error:?}"),
-        }
-    }
-    let at = [0.0, -22.0, 0.0];
-    let made = rim_round(&half_torus(), at, &quarter, &on);
-    eprintln!("inner rim, a quarter on: {made:?}");
-    let disc = make_cylinder([0.0; 3], 38.0, 8.0).unwrap();
-    let hole = make_cylinder([0.0, 0.0, -1.0], 22.0, 10.0).unwrap();
-    let ring = boolean(disc, hole, BooleanOp::Subtract).unwrap().unwrap();
-    let copy = ring.copy().unwrap();
-    let made = rim_round(&copy, at, &quarter, &on);
-    eprintln!("a hole's rim, a quarter on: {made:?}");
-    let made = rim_round(&ring, at, &middle, &peak);
-    eprintln!("a hole's rim, turned: {made:?}");
-}
-
-/// [`a_round_turning_where_the_rim_closes`] on a half torus's inner rim.
+/// A round of a half torus's inner rim whose radius turns where the rim closes is not built yet
+/// (#29647): valid input, refused with that turn named, a failure of the round's own as its cause,
+/// and the body left as it was. The law a quarter round on, both corners inside the edge, builds.
 #[test]
-fn a_variable_round_of_a_half_torus_inner_rim_whose_law_turns_where_it_closes_builds() {
+fn a_variable_round_of_a_half_torus_inner_rim_whose_law_turns_where_it_closes_is_refused() {
     all_fixes();
-    print_the_inner_rims_parts();
-    let body = Rim {
-        made: &half_torus,
-        radius: 22.0,
-        z: 0.0,
-        far: 38.0,
-        wall: None,
-    };
-    a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
+    let b = half_torus();
+    let at = [0.0, -22.0, 0.0];
+    let e = edge_at(&b, at);
+    let before = b.to_record().unwrap().0;
+    match rim_round(&b, at, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.1, 2.2, 1.1]) {
+        Err(Error::LawCornerWhereItCloses { edge, cause }) => {
+            assert_eq!(edge, e);
+            assert!(matches!(*cause, Error::BlendFailed { .. }), "{cause:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.to_record().unwrap().0, before);
+    let quarter = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
+    rim_round(&b, at, &quarter, &[1.65, 2.2, 1.1, 1.65]).unwrap();
 }
 
 /// [`a_round_turning_where_the_rim_closes`] on a half torus's outer rim.

@@ -583,8 +583,9 @@ pub enum Error {
     /// kernel's `closed_rim`, #29647); this is for an edge that does not build so either. Given
     /// in place of the round's own failure to build (a generic kernel failure,
     /// [`Error::BlendFailed`], or a result that is not a solid) because the law has that corner,
-    /// not as a proof that the corner caused it: the failure is kept as `cause`. A law with one
-    /// slope at both ends has no such corner.
+    /// not as a proof that the corner caused it: the failure is kept as `cause`, a circular rim's
+    /// second one where that is an [`Error::BlendFailed`]. A law with one slope at both ends has
+    /// no such corner.
     LawCornerWhereItCloses {
         /// The closed edge's index.
         edge: usize,
