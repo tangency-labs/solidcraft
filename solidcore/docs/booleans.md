@@ -1128,14 +1128,22 @@ What the port does today:
   change, #24065) a strip took no class, and near the intersection tolerance (1.99e-5) the
   radial sector at a crossing line, stepped off it within the tolerance of the other wall,
   read it outside; either way the union was not a closed solid. A face is merged as a strip
-  only where its distance from the other wall is proved within the intersection tolerance
-  over the whole face, from the definitions: its edges are rulings and cross sections of its
-  cylinder; on that cylinder the distance ρ from the other axis is
-  √(d² + r₁² − 2 d r₁ cos φ), increasing in |φ|, so no point lies nearer the other axis than
-  d − r₁ = r₂ − δ, and with every edge's ends and middle within r₂ + t of it (t the
-  intersection tolerance, read by `within_contact_tol`) in a window under a quarter turn, so
-  does every point of the face up to r₂ + t; its rulings lie on the other wall, and its
-  heights within the other face's. The strip then takes the class of the point a hundred
+  only where the other operand has a solid region (an open sheet wall has no interior material
+  for the witness point to classify into) and its distance from the other wall is proved within
+  twice the intersection tolerance
+  over the whole face, from the definitions (as `band_witness` reads a crossing band: the radial
+  sector steps off to the sum of the two edges' tolerances, so an overlap at or just past the
+  intersection tolerance — including a nominal intersection-tolerance overlap nudged past it by
+  coordinate rounding before the temporary origin shift, #34643 — still leaves the walls within
+  or barely past the step-off threshold): its edges are rulings and cross sections of its
+  cylinder, evaluated at the edge curves' own endpoints and midpoints (a shared seam vertex can
+  stand off the cylinder within its vertex tolerance); on that cylinder the distance ρ from the
+  other axis is √(d² + r₁² − 2 d r₁ cos φ), increasing in |φ|, so no point lies nearer the other
+  axis than d − r₁ = r₂ − δ, and with every edge curve's ends and middle within r₂ + t of it (t
+  the intersection tolerance, read by `within_contact_tol`) in a window under a quarter turn, so
+  does every point of the face up to r₂ + t; every cross-section arc's midpoint lies strictly
+  inside the other cylinder (ρ < r₂, excluding an outside sliver), at least one ruling lies on
+  the other wall, and its heights lie within the other face's. The strip then takes the class of the point a hundred
   intersection tolerances inside the other wall from its middle, classified with the boundary
   solve (`strip_region`, `merge/p4.rs`), at a common edge before the radial sector and among
   the remaining faces before the edge points. A union drops both strips and joins the walls
