@@ -2764,8 +2764,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A value the edit gives is checked as one given to the feature's own command (#37974). One the
     // feature was saved with stays as it is, so its other values can still be edited.
-    super::features::check_changed_values(&f.kind, &nf.kind, cmd)?;
-    let _saved = super::features::SavedValues::keep(f.kind.values().into_iter().map(|(_, value)| value));
+    super::features::check_changed_values(&s.doc, &f.kind, &nf.kind, cmd)?;
+    let _saved = super::features::SavedValues::keep(&s.doc, f.kind.values().into_iter().map(|(_, value)| value));
     super::features::normalize_pattern_exclusions(
         s,
         &mut nf.kind,
@@ -6161,7 +6161,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             .then(crate::frames::world_geometry);
         // A dialog sends every value of the feature, also those it was saved with and nobody
         // touched (#38118). The ones it changes are checked against them below.
-        let _saved = super::features::SavedValues::keep(old.kind.values().into_iter().map(|(_, value)| value));
+        let _saved = super::features::SavedValues::keep(&s.doc, old.kind.values().into_iter().map(|(_, value)| value));
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
@@ -6182,7 +6182,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(kept) = &kept_vectors {
         keep_saved_values(&old.kind, &mut new.kind, kept).map_err(|why| bad(cmd, why))?;
     }
-    super::features::check_changed_values(&old.kind, &new.kind, cmd)?;
+    super::features::check_changed_values(&s.doc, &old.kind, &new.kind, cmd)?;
     let shown_by_join = newly_shown_by_join(s, &trial, &model_before, idx);
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list. A component it copied from two of its

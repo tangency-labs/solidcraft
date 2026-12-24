@@ -1351,26 +1351,28 @@ pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> 
 /// product ([`solidcraft_doc::expr::thousands_separator`]). Only for a value being given: a saved
 /// one is read as it was built.
 pub(super) fn typed(e: &str) -> solidcraft_doc::Result<()> {
-    if SAVED_VALUES.with_borrow(|saved| saved.iter().any(|saved| restates(saved, e))) {
+    if SAVED_VALUES.with_borrow(|saved| saved.iter().any(|saved| saved == e.trim())) {
         return Ok(());
     }
     solidcraft_doc::expr::thousands_separator(e).map_or(Ok(()), |why| Err(solidcraft_doc::DocError::Expr(why)))
 }
 
-/// Whether `given` is the value `saved` again: its text, or [`in_design_unit`] of it.
-fn restates(saved: &str, given: &str) -> bool {
-    saved.trim() == given.trim() || in_design_unit(saved, given)
-}
-
-/// Whether `given` is what a dialog sends in an inch design for `saved`, a value without a unit:
-/// `(1 100) * 1 in`, the size `1 100` is built with there.
-fn in_design_unit(saved: &str, given: &str) -> bool {
-    let unit = || given.trim().strip_prefix('(')?.strip_prefix(saved.trim())?.strip_prefix(") * 1 ");
-    unit().is_some_and(|unit| solidcraft_doc::expr::unit_info(unit).is_some_and(|(kind, _)| kind == Kind::Length))
+/// The texts that give the saved value `saved` again: its own and, for one without a unit, what a
+/// dialog sends for it in an inch design, `(1 100) * 1 in`, the size `1 100` is built with there. A
+/// radius kept as half of a diameter, `(1 100) / 2`, is sent as that diameter.
+fn restatements(doc: &solidcraft_doc::Document, saved: &str) -> Vec<String> {
+    let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units);
+    let saved = saved.trim();
+    let mut texts = vec![saved.to_string(), format!("({saved}) * 1 {unit}")];
+    let diameter = saved.strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2"));
+    if let Some(diameter) = diameter.filter(|d| !d.contains(['(', ')'])) {
+        texts.push(format!("(({diameter}) * 1 {unit}) / 2"));
+    }
+    texts
 }
 
 thread_local! {
-    /// The values that [`typed`] takes as saved ones while a [`SavedValues`] lives.
+    /// The texts that [`typed`] takes as saved values while a [`SavedValues`] lives.
     static SAVED_VALUES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1380,8 +1382,8 @@ thread_local! {
 pub(super) struct SavedValues(Vec<String>);
 
 impl SavedValues {
-    pub(super) fn keep<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
-        Self(SAVED_VALUES.replace(values.into_iter().map(str::to_string).collect()))
+    pub(super) fn keep<'a>(doc: &solidcraft_doc::Document, values: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(SAVED_VALUES.replace(values.into_iter().flat_map(|value| restatements(doc, value)).collect()))
     }
 }
 
@@ -1393,10 +1395,10 @@ impl Drop for SavedValues {
 
 /// Refuses a value of `new` that isn't the one `old`, the same feature before the edit, has in its
 /// place, if it is a number with a thousands separator (#37974).
-pub(super) fn check_changed_values(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
+pub(super) fn check_changed_values(doc: &solidcraft_doc::Document, old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
     let saved = old.values();
     for (label, value) in new.values_changed_from(old) {
-        if saved.iter().any(|(at, saved)| *at == label && in_design_unit(saved, value)) {
+        if saved.iter().any(|(at, saved)| *at == label && restatements(doc, saved).iter().skip(1).any(|text| text == value.trim())) {
             continue;
         }
         typed(value).map_err(|why| bad(cmd, format!("{label}: {why}")))?;
@@ -8729,8 +8731,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
     }
+    // A seat's size; one with a thousands separator would be cut at another size (#38718).
     let get = |k: &str| -> Result<Expr> {
         let e = req_expr(cmd, p, k)?;
+        typed(&e).map_err(|why| bad(cmd, format!("{k}: {why}")))?;
         Ok(e)
     };
     // Given but unreadable (`true`, a list, an empty text): refused, never a plain counterbore.
@@ -8798,7 +8802,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             cs_angle: match p.get("cs_angle") {
                 None | Some(Value::Null) => "90 deg".into(),
                 Some(Value::String(t)) if t.trim().is_empty() => "90 deg".into(),
-                Some(_) => req_expr(cmd, p, "cs_angle")?,
+                Some(_) => get("cs_angle")?,
             },
             tip_angle,
             head_clearance: head_clearance.clone(),
