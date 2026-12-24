@@ -12774,10 +12774,14 @@ mod tests {
             );
             let limit = s.model.state().body("Sheet").unwrap().body.size() * 1e-3;
             let reply = run(&mut s, "surface.fair", json!({"body": "Sheet"}));
+            let fair = s.doc.feature(reply["feature"].as_u64().unwrap()).unwrap();
+            let FeatureKind::SurfaceFair { tolerance, .. } = &fair.kind else { panic!("{:?}", fair.kind) };
+            assert_eq!(tolerance.as_str(), format!("{limit:.6} mm"), "{units}");
             let warning = reply["warning"].as_str().unwrap();
             let by: f64 = warning.split("moved up to ").nth(1).and_then(|w| w.split(' ').next()).and_then(|w| w.parse().ok()).unwrap();
-            // The movement is said to four decimals.
-            assert!(by > 0.0 && by <= limit + 5e-5, "{units}: moved {by} mm, the limit is {limit} mm");
+            // The whole step would move them further, 0.95 mm: the limit stops them at it, said to
+            // four decimals.
+            assert!((by - limit).abs() < 6e-5, "{units}: moved {by} mm, the limit is {limit} mm");
             moved.push(by);
         }
         assert!(moved.iter().all(|by| (by - moved[0]).abs() < 1e-9), "{moved:?}");
