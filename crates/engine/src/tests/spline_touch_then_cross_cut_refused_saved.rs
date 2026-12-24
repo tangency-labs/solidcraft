@@ -41,27 +41,34 @@ fn a_cut_where_a_spline_touches_then_crosses_refused_by_0_70_0_builds_when_its_d
     holds(&mut s, "rebuilt", &[("Plate", 29.830212470)]);
 }
 
-/// #37636: `spline-touch-then-cross-intersect-0.70.0.sc`, saved by SolidCraft 0.70.0, holds the
-/// common part of a plate 8 high and a box whose flat top the plate's spline side touches and then
-/// crosses, which 0.70.0 did build. Here the same step comes out as another body of the same volume,
-/// 1.164580 (its area 78.942963 for 78.971702). The design opens as it was saved.
+/// #37636: `spline-touch-then-cross-sliver-0.70.0.sc`, saved by SolidCraft 0.70.0, holds the common
+/// part of a plate 0.5 high and a box whose flat top the plate's spline side touches and then crosses:
+/// the part under the crossing and a sliver beside the touch. 0.70.0 built the sliver with a fourth
+/// face, its first way to build it being refused; here that way stands, with three. The design opens
+/// as it was saved and the note says the sliver came out differently, and Undo shows it with three.
+///
+/// The side is the cubic Bezier of heights `Y` over `L = 29.14922832757453`, so what lies below
+/// y = 0 is `0.5 L` times the integral of `max(-y, 0)`: 0.258897408 in both.
 #[test]
-fn a_part_a_spline_touches_then_crosses_built_by_0_70_0_opens_as_saved() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-touch-then-cross-intersect-0.70.0.sc");
+fn a_sliver_beside_a_touch_built_by_0_70_0_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-touch-then-cross-sliver-0.70.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let shown = |s: &mut Session, when: &str| {
+    let faces = |s: &mut Session, when: &str| {
         let m = run(s, "inspect.measure", json!({}));
-        let b = &m["bodies"][0];
-        let (volume, area) = (b["volume_mm3"].as_f64().unwrap(), b["area_mm2"].as_f64().unwrap());
-        assert!(rel(volume, 1.164580088910) < 1e-9, "{when}: volume {volume}");
-        area
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 0.258897408).abs() < 1e-8, "{when}: {m}");
+        let mut faces: Vec<_> =
+            m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_owned(), b["faces"].as_u64().unwrap())).collect();
+        faces.sort();
+        faces
     };
-    let saved = 78.9717021844028;
-    let opened = shown(&mut s, "opened");
-    assert!(rel(opened, saved) < 1e-9, "shown as saved: {opened}");
+    let with = |sliver: u64| [("P".to_owned(), sliver), ("P (1)".to_owned(), 5)];
+    assert_eq!(faces(&mut s, "opened"), with(4));
     let said = s.settle_recheck(true).join(" ");
-    let kept = shown(&mut s, "rechecked");
     assert_eq!(refusal(&s), None);
-    assert!(rel(kept, saved) < 1e-9, "kept as saved: {kept}, said: {said}");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert_eq!(faces(&mut s, "kept as saved"), with(4), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(faces(&mut s, "rebuilt"), with(3));
 }
