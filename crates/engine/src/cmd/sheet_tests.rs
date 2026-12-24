@@ -3402,6 +3402,65 @@ fn a_flange_sketch_of_an_older_design_keeps_its_place_from_its_next_edit_on() {
     assert_hole_in_end_flange(&opened, 80.0);
 }
 
+/// The place of the bend that sketch `name` saves with its attachment, if any.
+fn saved_hold(design: &Value, name: &str) -> Option<Value> {
+    let sketch = design["features"].as_array()?.iter().find(|f| f["name"] == name)?;
+    sketch["plane"]["anchor"].get("held").cloned()
+}
+
+/// `flange-sketch-0.71.0.sc` is the plate with an end flange, a sketch `K` on the flange with its
+/// hole `H`, and an empty sketch `Q` on the plate, saved by the 0.71.0 release, which cannot read
+/// a sketch that saves its bend. Opening it and saving it, an edit and its undo, a sketch that is
+/// opened and closed or cancelled, and going back to a checkpoint each leave `K` as 0.71.0 wrote
+/// it; an edit of the design has `K` save its bend, and `Q` still nothing.
+#[test]
+fn a_flange_sketch_saved_by_0_71_0_is_saved_as_it_was_until_the_design_is_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flange-sketch.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/flange-sketch-0.71.0.sc")).unwrap();
+    let open = || {
+        let mut s = Session::default();
+        run(&mut s, "file.open", json!({"path": path}));
+        s
+    };
+    let copy = dir.path().join("copy.sc");
+    let saved = |s: &mut Session| -> Value {
+        run(s, "file.save_as", json!({"path": copy}));
+        let mut again = Session::default();
+        run(&mut again, "file.open", json!({"path": copy}));
+        serde_json::from_str(&again.doc.to_json()).unwrap()
+    };
+    let unheld = |s: &mut Session, what: &str| {
+        let design = saved(s);
+        assert_eq!((saved_hold(&design, "K"), saved_hold(&design, "Q")), (None, None), "{what}");
+    };
+    unheld(&mut open(), "opened");
+    let mut s = open();
+    set_length(&mut s, 120.0);
+    run(&mut s, "edit.undo", json!({}));
+    unheld(&mut s, "undone");
+    let mut s = open();
+    run(&mut s, "sketch.edit", json!({"sketch": "K"}));
+    run(&mut s, "sketch.finish", json!({}));
+    unheld(&mut s, "a sketch opened and closed");
+    let mut s = open();
+    run(&mut s, "sketch.edit", json!({"sketch": "K"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [105, 20], "diameter": 1}));
+    run(&mut s, "sketch.cancel", json!({}));
+    unheld(&mut s, "cancelled");
+    let mut s = open();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    set_length(&mut s, 120.0);
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    unheld(&mut s, "back at a checkpoint");
+
+    let mut s = open();
+    set_length(&mut s, 120.0);
+    assert_hole_in_end_flange(&s, 120.0);
+    let design = saved(&mut s);
+    assert!(saved_hold(&design, "K").is_some() && saved_hold(&design, "Q").is_none(), "{design}");
+}
+
 /// A sketch on a flange that stands on another flange keeps its place when the plate or the flange
 /// between them grows: the second flange runs on from the first one's lower edge.
 #[test]

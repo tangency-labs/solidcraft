@@ -673,7 +673,7 @@ impl Document {
                         anchor.coordinates = [at.x, at.y];
                         anchor.x_axis = [along.x, along.y];
                         anchor.old_kernel_frame = false;
-                        anchor.held = doc.and_then(|doc| doc.anchor_hold(&today, after()));
+                        anchor.held = doc.and_then(|doc| doc.anchor_hold(&today, after())).filter(|held| !held.is_flat_origin());
                         carried = true;
                     }
                 }
@@ -853,7 +853,7 @@ impl Document {
             let along = new_plane.to_local(new_plane.origin + x);
             anchor.coordinates = [at.x, at.y];
             anchor.x_axis = [along.x, along.y];
-            anchor.held = snapshot.anchor_hold(anchor, before_cloned);
+            anchor.held = snapshot.anchor_hold(anchor, before_cloned).filter(|held| !held.is_flat_origin());
             anchor.validate()?;
             rebound_face_name = Some(new_face_name);
             rebound = true;

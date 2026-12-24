@@ -299,7 +299,11 @@ fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
             .unwrap();
         s
     };
-    let (this_build, older) = (design(30), design(40));
+    saved_with_bodies_of(dir, &design(30), &design(40))
+}
+
+/// The design of `this_build` in a file another build saved with the bodies of `older`.
+fn saved_with_bodies_of(dir: &std::path::Path, this_build: &Session, older: &Session) -> std::path::PathBuf {
     let mut saved = this_build.model.saved(&this_build.doc).unwrap();
     saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
     // A build that makes other bodies of the same features numbers its results otherwise.
@@ -319,6 +323,42 @@ fn volume(s: &Session, body: &str) -> f64 {
 
 fn warnings(reply: &Value) -> String {
     reply["warnings"].as_array().map(|w| json!(w).to_string()).unwrap_or_default()
+}
+
+/// `timeline.use_rebuilt` moves the sketches on a kept sheet to the rebuilt one: the sketch on the
+/// flange saves its bend's place, and the one on the plate saves none, which 0.71.0 can't read.
+#[test]
+fn use_rebuilt_leaves_a_plate_sketch_as_0_71_0_reads_it() {
+    let design = |height: u32| {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "P"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+            ("sketch.finish", json!({})),
+            ("sheet.flange", json!({"sketch": "P", "body_name": "U"})),
+            ("sheet.flange", json!({"edges": [[100, 30, 0]], "height": height})),
+            ("sketch.create", json!({"plane": {"face": [100, 30, -10]}, "name": "K"})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": {"face": [50, 30, 0]}, "name": "Q"})),
+            ("sketch.finish", json!({})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        s
+    };
+    let held = |s: &Session, name: &str| {
+        let Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) = s.doc.find_feature(name).map(|f| &f.kind) else { panic!("no sketch {name}") };
+        solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap().held.is_some()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_bodies_of(dir.path(), &design(20), &design(25));
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let kept = volume(&s, "U");
+    assert!(!held(&s, "Q"));
+    s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+    assert!(volume(&s, "U") < kept - 100.0, "the 20 mm flange, not the saved one of 25 mm");
+    assert!(held(&s, "K") && !held(&s, "Q"));
 }
 
 /// A body kept as it was saved ignores edits of the features before it, and an edit that it ignores

@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/flange-sketch-0.71.0.sc | SolidCraft contributors | Original synthetic plate with one flange, a sketch and a hole on the flange and an empty sketch on the plate, saved by the SolidCraft 0.71.0 release CLI for issue #39066; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
