@@ -6184,11 +6184,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let model_before = trial.model.state();
     // The editor can send the original selection back after a spline cut.
     // The constructor takes the exact regions. A solid Extrude already handles
-    // a single whole-boundary selection, but cannot take a stored mixed list.
+    // a whole boundary, but cannot take stored curve loops or a mixed list.
     let original = match (cid, &old.kind) {
         ("solid.revolve", FeatureKind::Revolve { sketch, profiles, .. }) => Some((sketch, profiles)),
-        ("solid.extrude", FeatureKind::Extrude { sketch, profiles: profiles @ solidcraft_doc::ProfileSel::Mixed { .. }, thin: None, .. })
-            if !bool_(&params, "thin").unwrap_or(false) && params.get("faces").is_none() =>
+        ("solid.extrude", FeatureKind::Extrude { sketch, profiles, thin: None, .. })
+            if matches!(profiles, solidcraft_doc::ProfileSel::Mixed { .. } | solidcraft_doc::ProfileSel::Curves { .. })
+                && !bool_(&params, "thin").unwrap_or(false)
+                && params.get("faces").is_none() =>
         {
             Some((sketch, profiles))
         }

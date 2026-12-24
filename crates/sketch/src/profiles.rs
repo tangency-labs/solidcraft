@@ -92,6 +92,10 @@ pub struct Profile {
     // and to the hole it makes in the surrounding profile.
     #[serde(skip)]
     exact_loops: Vec<usize>,
+    // The half-edge for each outer ID of a spline face, before restore_exact
+    // joins adjacent spans. Only paired components need source edge counts.
+    #[serde(skip)]
+    outer_edges: Vec<(usize, usize)>,
     /// The search could not resolve the outer loop or a hole. A missing
     /// spline loop can leave a surrounding profile with no hole at all.
     #[serde(skip)]
@@ -122,6 +126,46 @@ impl Profile {
     /// can leave a piece bounded entirely by lines in that component.
     pub fn has_exact_outer(&self) -> bool {
         self.exact_loops.first() == Some(&0)
+    }
+
+    /// Directions along the drawn curves of a counterclockwise face.
+    /// A restored cubic can stand for several of these graph edges.
+    pub fn outer_directions(&self) -> Option<impl Iterator<Item = (&str, bool)>> {
+        if self.outer_edges.is_empty() || self.unresolved_boundary || !self.outer_alternates.iter().all(Vec::is_empty) {
+            return None;
+        }
+        Some(self.outer_curves.iter().zip(&self.outer_edges).map(|(id, (h, _))| (id.as_str(), h.is_multiple_of(2))))
+    }
+
+    /// Do these faces together use each edge of the two splines once,
+    /// in one direction? Each edge of a divider must occur on both faces,
+    /// in opposite directions. A shared point or curve ID is not enough.
+    pub fn covers_split_lens(pieces: &[&Self], boundary: &[String]) -> bool {
+        if boundary.len() != 2 || pieces.is_empty() {
+            return false;
+        }
+        let mut sides = [None, None];
+        let mut dividers = HashSet::new();
+        for piece in pieces {
+            if piece.outer_edges.len() != piece.outer_curves.len() || piece.source_holes().is_none() {
+                return false;
+            }
+            for (id, &(half, total)) in piece.outer_curves.iter().zip(&piece.outer_edges) {
+                let Some(slot) = boundary.iter().position(|curve| curve == id).and_then(|i| sides.get_mut(i)) else {
+                    if !dividers.remove(&(id, half ^ 1)) {
+                        dividers.insert((id, half));
+                    }
+                    continue;
+                };
+                let forward = half.is_multiple_of(2);
+                let (direction, left) = slot.get_or_insert((forward, total));
+                if *direction != forward || *left == 0 {
+                    return false;
+                }
+                *left -= 1;
+            }
+        }
+        dividers.is_empty() && sides.iter().all(|side| matches!(side, Some((_, 0))))
     }
 
     /// The current region must have a resolved spline on the outer loop.
@@ -1820,6 +1864,7 @@ struct IslandLoop {
     // boundary both when nesting holes and when picking a region.
     poly: Option<Ring<Vec2>>,
     ids: Vec<String>,
+    outer_edges: Vec<(usize, usize)>,
     /// For each piece of `ids`, the other curves lying on it ([`without_overlaps`]).
     alternates: Vec<Vec<String>>,
     /// Connected component within the island (loops of one component never nest).
@@ -1840,7 +1885,7 @@ impl IslandLoop {
             None => hull_box(&lp).unwrap_or(Aabb2 { min: Aabb2::EMPTY.max, max: Aabb2::EMPTY.min }),
         };
         let area = lp.signed_area().abs();
-        IslandLoop { lp, poly, ids, alternates: Vec::new(), comp, complete, key, bounds, area }
+        IslandLoop { lp, poly, ids, outer_edges: Vec::new(), alternates: Vec::new(), comp, complete, key, bounds, area }
     }
 
     fn encloses(&self, child: &Loop2, probe: Vec2) -> bool {
@@ -1864,7 +1909,12 @@ impl IslandLoop {
 
     /// Rough size, for bounding the cache.
     fn weight(&self) -> usize {
-        self.lp.segs.len() + self.poly.as_ref().map_or(0, |p| p.len()) + self.ids.len() + self.alternates.iter().map(Vec::len).sum::<usize>() + 1
+        self.lp.segs.len()
+            + self.poly.as_ref().map_or(0, |p| p.len())
+            + self.ids.len()
+            + self.outer_edges.len()
+            + self.alternates.iter().map(Vec::len).sum::<usize>()
+            + 1
     }
 }
 
@@ -3254,6 +3304,14 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
     }
     let mut short: Vec<usize> = (0..nodes.len()).collect();
     let edge_count = edges.len();
+    // Count before discarding short, overlapping or dangling edges. If a
+    // piece is missing we cannot certify a complete saved lens.
+    let mut edge_counts = std::collections::HashMap::<usize, usize>::new();
+    if !paired_curves.is_empty() {
+        for edge in &edges {
+            *edge_counts.entry(edge.curve).or_default() += 1;
+        }
+    }
     edges.retain(|e| {
         let length = match e.seg {
             Seg2::Line { a, b } => a.dist(b),
@@ -3570,8 +3628,24 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
                 let curve = edges.get(start / 2).map(|e| e.curve).unwrap_or(usize::MAX);
                 let complete = whole_graph_complete.then(|| complete_loop(&coverage_tags, &expected, sk)).flatten();
                 let paired = paired_components.contains(&c);
+                let mut face = IslandLoop::new(lp, ids, c, complete, (1, curve, start), paired).with_alternates(alts);
+                // A saved side still matters if a change to the tangents
+                // has taken the two splines out of the paired search.
+                if paired
+                    || hs
+                        .iter()
+                        .any(|h| edges.get(h / 2).and_then(|e| sk.curves.get(e.curve)).is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. })))
+                {
+                    face.outer_edges = hs
+                        .iter()
+                        .map(|&h| {
+                            let count = edges.get(h / 2).and_then(|e| edge_counts.get(&e.curve)).copied().unwrap_or_default();
+                            (h, count)
+                        })
+                        .collect();
+                }
                 traced.push((loops.len(), hs, 2.0 * area.abs() < LOBE_WIDTH * perimeter));
-                loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start), paired).with_alternates(alts));
+                loops.push(face);
             }
         }
         // A thin loop made only of the other sides of lobes another loop left out is that lobe
@@ -4000,6 +4074,7 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 region,
                 outer_curves: (*ids).clone(),
                 outer_alternates: all.get(i).map(|(_, l)| l.alternates.clone()).unwrap_or_default(),
+                outer_edges: all.get(i).map(|(_, l)| l.outer_edges.clone()).unwrap_or_default(),
                 hole_curves,
                 area,
                 centroid,
@@ -6268,6 +6343,7 @@ mod tests {
                     hull: OnceLock::new(),
                     outline: OnceLock::new(),
                     exact_loops: Vec::new(),
+                    outer_edges: Vec::new(),
                     unresolved_boundary: false,
                 }
             })

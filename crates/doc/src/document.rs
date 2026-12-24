@@ -309,9 +309,9 @@ pub enum ProfileSel {
     Curves {
         loops: Vec<Vec<String>>,
         /// For each loop, the side of each of its curves the profile lay on when it was picked
-        /// (inside or outside a circle, left or right of a line), or empty when that was not
-        /// saved (older designs, loops with free curves). Used only when the curves come to bound
-        /// several profiles after a change (#23291): the one that lies the same way is taken.
+        /// (inside or outside a circle, left or right of a line or spline), or empty when that was not
+        /// saved. A spline crossing can give a neighbour the span counts of an older pick.
+        /// The sides distinguish it from a new pick on the opposite side (#23291, #31524).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sides: Vec<Vec<SidedCurve>>,
     },

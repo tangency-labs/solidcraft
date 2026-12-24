@@ -169,10 +169,13 @@ the order of those curves round the loop, when exactly one profile has that orde
 with an offset's output, which only older versions saved span by span). The region
 across a free curve, bounded by the same curves the other way round, never stands for it.
 
-During a rebuild, `rebuilt_spans` can also find a profile that a spline crossing divides.
-The saved span counts must identify one loop before the extra cuts at paired splines.
-SolidCraft uses the connected pieces in that loop. Together, they must have the same
-holes as the loop before the cuts.
+Without recorded side data, `rebuilt_spans` can find the pieces of a profile after a spline
+intersection. The curve IDs must identify one profile before the cuts. If a curve ID occurs
+two or more times, the span counts must also agree. Together, the pieces must have the same
+holes as the initial profile.
+
+A different profile can have the same span counts. For paired splines, SolidCraft can
+record the side of each curve to distinguish the selected profile from its neighbour.
 
 Any other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
 after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is

@@ -278,9 +278,13 @@ whole-source reference, the full source curves must identify only one profile.
 
 During a rebuild, SolidCraft can recover a saved boundary if a spline crossing divides a curve.
 The saved IDs must identify the full outer loop and all its holes before the spline cuts.
-The outer loop must have at least three curves. The sequence of curve IDs in the outer loop
-must identify only one region after the cuts. Then SolidCraft compares the hole IDs.
-They must be the same as the saved hole IDs.
+For an outer loop with three or more curves, SolidCraft can use the sequence of curve IDs.
+After the cuts, this sequence must identify only one region. The hole IDs must agree with
+the recorded hole IDs.
+
+If a spline divides a profile between two full splines, SolidCraft can use the pieces together.
+The pieces must include the full length of each boundary spline and have the same holes as
+the initial profile.
 
 SolidCraft can also use saved span counts to find a profile that a spline crossing divides.
 For this method, the counts must identify one profile before the cuts.

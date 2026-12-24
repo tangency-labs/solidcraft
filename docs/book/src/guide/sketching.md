@@ -858,8 +858,8 @@ islands inside outlines. Extrude, revolve, sweep and loft pick profiles.
 You can use curve IDs to select a profile.
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
-other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes.
+other curves cut off. After a parameter change, SolidCraft uses the curve IDs to find the
+profile again. Islands inside the region are its holes.
 
 In a command, the curve IDs must identify one profile. During a rebuild, SolidCraft can
 use two or more pieces of a saved profile. If two profiles have the same curve IDs, SolidCraft

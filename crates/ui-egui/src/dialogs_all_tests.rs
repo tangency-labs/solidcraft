@@ -45,17 +45,29 @@ fn profile_refill_of_a_drawn_hole_excludes_both_pieces_above_a_projected_spline(
 
 #[test]
 fn profile_refill_of_a_saved_spline_corner_keeps_the_rebuilt_region() {
+    check_saved_spline_refill("corner", &[[1.0646233091702546, 0.728226890271929]]);
+}
+
+#[test]
+fn profile_refill_keeps_the_saved_spline_region_until_the_user_picks_again() {
+    check_saved_spline_refill("twins", &[[3.182220278, 2.122658871]]);
+    check_saved_spline_refill("whole-lens", &[[11.09943046, -0.31354346], [0.016, -0.0000796]]);
+}
+
+fn check_saved_spline_refill(name: &str, points: &[[f64; 2]]) {
     let mut h = Harness::new();
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spline-corner-0.69.0.sc");
+    let path = &format!("{}/../engine/src/tests/fixtures/spline-{name}-0.69.0.sc", env!("CARGO_MANIFEST_DIR"));
     let bytes = std::fs::read(path).unwrap();
     let (session, _) =
         solidcraft_engine::Session::opened_container_at(&bytes, path, solidcraft_engine::kernel::Validation::default(), false).unwrap();
     let solidcraft_engine::doc::FeatureKind::Extrude { profiles, .. } = &session.doc.features.last().unwrap().kind else { panic!("an extrude") };
     let state = session.world_state().unwrap();
     let ss = &state.sketches[0];
-    let point = cad_values::Vec2::new(1.0646233091702546, 0.728226890271929);
-    let expected = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, point).unwrap();
-    assert_eq!(profile_indices(ss, profiles), vec![expected]);
+    let expected = profile_indices(ss, profiles);
+    assert_eq!(expected.len(), points.len());
+    for &point in points {
+        assert!(expected.contains(&solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, point.into()).unwrap()));
+    }
     let saved = profiles.clone();
     let feature = session.doc.features.last().unwrap().id;
     h.app.session = session;
@@ -72,7 +84,7 @@ fn profile_refill_of_a_saved_spline_corner_keeps_the_rebuilt_region() {
     // A deliberate new pick uses the current region.
     d.profile_selection_changed = true;
     let commands = apply_commands(&h.app, &d).unwrap();
-    assert_eq!(commands[0].1["params"]["profiles"], json!([expected]));
+    assert_eq!(commands[0].1["params"]["profiles"], json!(expected));
 }
 
 /// Twins picked by their numbers are saved by the sides of their curves (#22548). After a change

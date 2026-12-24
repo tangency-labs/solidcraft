@@ -14203,21 +14203,22 @@ fn profile_indices_for_edit(ss: &solidcraft_engine::doc::SolvedSketch, sel: &Pro
             recovered = rebuilt;
             found
         }
-        ProfileSel::Curves { loops, sides } => loops
-            .iter()
-            .enumerate()
-            .flat_map(|(k, l)| {
-                // Each loop with its own saved sides, which pick its region when a change made a
-                // twin bounded by the same curves (#23291).
-                let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
-                // A loop no region has exactly any more shows what the feature builds from it (#29098).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
-                    Ok((found, notes)) if notes.is_empty() => found.into_iter().take(1).collect(),
-                    Ok((found, _)) => found,
-                    Err(_) => Vec::new(),
-                }
-            })
-            .collect(),
+        ProfileSel::Curves { loops, sides } => match solidcraft_engine::doc::profile_selection_for_edit(ss, sel) {
+            Ok((found, rebuilt)) => {
+                recovered = rebuilt;
+                found
+            }
+            // A broken feature can still show the loops the user can keep.
+            Err(_) => loops
+                .iter()
+                .enumerate()
+                .flat_map(|(k, l)| {
+                    let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
+                    let pick = ProfileSel::Curves { loops: vec![l.clone()], sides };
+                    solidcraft_engine::doc::profile_selection_indices_lenient(ss, &pick).map(|(found, _)| found).unwrap_or_default()
+                })
+                .collect(),
+        },
         ProfileSel::Points { points } => points.iter().filter_map(|q| solidcraft_engine::doc::sketch::profile_at_point(ps, *q)).collect(),
     };
     // Saved places or curve references can converge on one region after a sketch changes.
@@ -15362,7 +15363,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     set_thin(&mut d.inputs, true);
                 }
                 let (items, recovered) = st.sketch(sketch.0).map(|ss| profile_indices_for_edit(ss, profiles)).unwrap_or_default();
-                if recovered && thin.is_none() && matches!(profiles, ProfileSel::Mixed { .. }) {
+                if recovered && thin.is_none() && matches!(profiles, ProfileSel::Mixed { .. } | ProfileSel::Curves { .. }) {
                     d.recovered_profiles = Some(items.clone());
                 }
                 if let Some(inp) = d.inputs.first_mut() {

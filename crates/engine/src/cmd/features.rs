@@ -635,6 +635,7 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
             ps.get(*indices.first()?)?.interior_probe()?
         }
         selection @ (ProfileSel::Curves { .. }
+        | ProfileSel::Mixed { .. }
         | ProfileSel::OffsetBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
@@ -644,7 +645,7 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
             ps.get(*indices.first()?)?.region.interior_point()
         }
         // Where the feature builds, also after a change of the regions (#22548, #35262).
-        selection @ (ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }) => {
+        selection @ (ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. }) => {
             let (indices, _) = solidcraft_doc::profile_selection_indices_lenient(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
@@ -1063,17 +1064,15 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
+            let selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
-            if found.len() == count
-                && let ProfileSel::Curves { loops, sides } = &mut selection
-            {
-                *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
-            }
-            *sel = selection;
+            *sel = match selection {
+                ProfileSel::Curves { loops, .. } if found.len() == count => solidcraft_doc::capture_curve_loops(ss, &found, loops, &dynamic_loops)?,
+                other => other,
+            };
             return Ok(());
         }
         ProfileSel::OffsetBoundaries { .. }
@@ -2381,8 +2380,8 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
     // as a sliver the solver's tolerance leaves, with nothing to say so (#34691).
     if let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &feature.kind
         && s.model.state().sketch(sketch.0).is_some_and(|ss| {
-            solidcraft_doc::profile_selection_indices(ss, profiles)
-                .is_ok_and(|picked| picked.iter().any(|&i| ss.profiles.get(i).is_some_and(is_flat_profile)))
+            solidcraft_doc::profile_selection_indices_lenient(ss, profiles)
+                .is_ok_and(|(picked, _)| picked.iter().any(|&i| ss.profiles.get(i).is_some_and(is_flat_profile)))
         })
     {
         append_reply_warning(
