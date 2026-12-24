@@ -132,3 +132,55 @@ fn a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again() {
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
     assert!(matches!(refused[..], [e] if e.contains("the face can't be moved by this amount")), "{refused:?}");
 }
+
+/// The wall of #39008, 16 x 10 with sides 12 high and an arc of radius 9 on top: the area above
+/// the sides is `81 asin(8/9) - 8 sqrt(17)`.
+fn round_topped_wall(s: &mut Session) -> f64 {
+    let rise = 9.0 - 17f64.sqrt();
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Q"}));
+    run(s, "sketch.line", json!({"points": [[-8, 12], [-8, 0], [8, 0], [8, 12]]}));
+    run(s, "sketch.arc.three_point", json!({"start": [8, 12], "through": [0, 12.0 + rise], "end": [-8, 12]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Q", "distance": 10, "body_name": "Wall"}));
+    10.0 * (16.0 * 12.0 + 81.0 * (8.0_f64 / 9.0).det_asin() - 8.0 * 17f64.sqrt())
+}
+
+/// A round top moved up by more than `sqrt(17)`, the height of its ends over the arc's centre,
+/// stays between the walls (#39008): each step adds 160 mm³ a millimetre. It came out as most of a
+/// cylinder 18 wide on a wall 16 wide. A hole drilled into the moved top afterwards finds it.
+#[test]
+fn a_round_top_moved_far_up_stays_as_wide_as_its_wall() {
+    for up in [4.0, 5.0, 12.0, 40.0] {
+        let mut s = Session::default();
+        let before = round_topped_wall(&mut s);
+        let top = 21.0 - 17f64.sqrt();
+        run(&mut s, "solid.transform_face", json!({"body": "Wall", "face": [0, top, 5], "translate": [0, up, 0]}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{up}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), before + 160.0 * up) < 1e-9, "{up}: {} not {}", volume(&mut s), before + 160.0 * up);
+        // the moved face is still picked by a later feature: moved back down, the part is as before
+        run(&mut s, "solid.transform_face", json!({"body": "Wall", "face": [0, top + up, 5], "translate": [0, -up, 0]}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{up} and back: {} not {before}", volume(&mut s));
+    }
+}
+
+/// `transform-face-round-top-bulb-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run
+/// --save`): that wall with its top moved up 5, which 0.71.0 made 111.232 mm³ too large, the two
+/// parts of the cylinder outside the walls (#39008). It opens as saved, the rebuild says the wall
+/// came out differently, and Undo shows the right one.
+#[test]
+fn a_round_top_0_71_0_made_wider_than_its_wall_is_right_after_undo() {
+    let mut fresh = Session::default();
+    let right = round_topped_wall(&mut fresh) + 800.0;
+    // the circle's two parts beyond x = 8 and x = -8
+    let beyond = 20.0 * (81.0 * (8.0_f64 / 9.0).det_acos() - 8.0 * 17f64.sqrt());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-round-top-bulb-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), right + beyond) < 1e-6, "shown as 0.71.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Wall came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), right + beyond) < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), right) < 1e-9, "the rebuild: {} not {right}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}

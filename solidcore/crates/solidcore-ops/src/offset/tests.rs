@@ -7303,6 +7303,103 @@ fn moved_to(b: &Body, points: &[[f64; 3]], d: f64, expected: f64, counts: [usize
     assert_eq!(report.failures, 0, "{}", report.text);
 }
 
+/// The part of the cylinder of radius `r` about z between two sides at `x` = `±half`, from
+/// `y` = `floor` up, 10 deep: a wall with a round top, or, its floor above the axis, a cap on
+/// two sides.
+fn round_topped(r: f64, half: f64, floor: f64) -> Body {
+    let round = make_cylinder([0.0; 3], r, 10.0).unwrap();
+    let sides = make_box([-half, floor, -5.0], [2.0 * half, 3.0 * r, 20.0]).unwrap();
+    crate::boolean::boolean(round, sides, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#39008: a round top moved up past the height at which the walls' planes cut its
+/// cylinder's far side, `c = sqrt(r^2 - h^2)` below the axis: that cut came nearer to the old
+/// edge than the edge's own, and the top grew over both walls. Each step up adds the wall's
+/// section times the step, and the part stays as wide as it was. From 1.1 c to 5 c, for tops near
+/// a half circle (c well under h) and flat ones (c over h), and back down again.
+#[test]
+fn a_round_top_moves_up_past_its_own_axis() {
+    all_fixes();
+    for (r, h) in [(8.2_f64, 8.0_f64), (9.0, 8.0), (10.0, 8.0), (14.0, 8.0)] {
+        let c = (r * r - h * h).sqrt();
+        // the walls stand from below the arc's ends
+        let floor = 0.5 * c;
+        for step in [0.9, 1.1, 2.0, 5.0] {
+            let b = round_topped(r, h, floor);
+            let cap = r * r * det::asin(h / r) - h * c;
+            let section = 2.0 * h * (c - floor) + cap;
+            let mut top = r;
+            for (d, risen) in [(step * c, step * c), (-step * c, 0.0)] {
+                let o = order(&b);
+                let face = through(&b, &o, [0.0, top, 5.0]);
+                assert!(transform_face(
+                    &b,
+                    &o,
+                    face,
+                    [0.0, d, 0.0],
+                    [0.0; 3],
+                    [0.0, 0.0, 1.0],
+                    0.0
+                )
+                .unwrap());
+                top += d;
+                let want = 10.0 * (section + 2.0 * h * risen);
+                let got = volume(&b);
+                assert!(rel(got, want) < 1e-9, "r {r}, {step} c: {got} vs {want}");
+                assert_eq!(b.counts().unwrap(), [6, 12, 8], "r {r}, {step} c");
+                b.check_solid().unwrap();
+                // every corner is still on the two sides
+                let record = b.to_record().unwrap().0;
+                assert!(record
+                    .vertices
+                    .iter()
+                    .all(|v| (v.point[0].abs() - h).abs() < 1e-7));
+            }
+        }
+    }
+}
+
+/// solidcraft#39008, on a closed edge: a ball's cap on a round pin, moved up past the ball's
+/// centre. The pin's side meets the ball in two circles, and the lower was nearer.
+#[test]
+fn a_domed_pins_dome_moves_up_past_its_own_centre() {
+    all_fixes();
+    for (r, h) in [(8.2_f64, 8.0_f64), (9.0, 8.0), (14.0, 8.0)] {
+        let c = (r * r - h * h).sqrt();
+        let floor = 0.5 * c;
+        for step in [0.9, 1.1, 2.0, 5.0] {
+            let ball = make_sphere([0.0; 3], r).unwrap();
+            let pin = make_cylinder([0.0, 0.0, floor], h, 3.0 * r).unwrap();
+            let b = crate::boolean::boolean(ball, pin, crate::BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let counts = b.counts().unwrap();
+            let o = order(&b);
+            // (off the pole and off the seam)
+            let at = [3.0, 2.0, (r * r - 13.0).sqrt()];
+            let face = through(&b, &o, at);
+            assert!(transform_face(
+                &b,
+                &o,
+                face,
+                [0.0, 0.0, step * c],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                0.0
+            )
+            .unwrap());
+            let cap = PI * (r - c) * (r - c) * (2.0 * r + c) / 3.0;
+            let want = PI * h * h * (c - floor + step * c) + cap;
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "r {r}, {step} c: {got} vs {want}");
+            assert_eq!(b.counts().unwrap(), counts, "r {r}, {step} c");
+            b.check_solid().unwrap();
+        }
+    }
+}
+
 /// The upper half of a cylinder's side (r 50, z 0 to 100, split at z = 50) moved out 4:
 /// the cylinder r 54 beside the cylinder r 50 never meets it, and the annulus at z = 50
 /// closes the step. V = 2500 pi 100 + (54² - 50²) pi 50 = 850743.291. The step is one face

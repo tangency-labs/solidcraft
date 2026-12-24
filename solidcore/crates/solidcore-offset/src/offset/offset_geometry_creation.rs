@@ -1613,6 +1613,216 @@ fn bends_the_other_way<O: ClassObject + Copy>(
     Ok(false)
 }
 
+/// (not upstream, solidcraft#39008) The sign that turns the natural normal of `edgeuse`'s face
+/// into the normal on the side of the face the edge use lies on; `None` without a face use. An
+/// offset edge use lies on the side that corresponds to its original's
+/// (`OffsetExecutive::map_edgeuses`), so the two normals so turned correspond.
+fn dg_off(c: char) -> bool {
+    std::env::var("SC39008_OFF").is_ok_and(|v| v.contains(c))
+} // DIAG
+fn dg_log(m: &str) {
+    if std::env::var("SC39008_LOG").is_ok() {
+        eprintln!("SC39008 {m}");
+    }
+} // DIAG
+fn facing<O>(brep: &impl OffsetBrep<O>, edgeuse: O) -> Result<Option<f64>> {
+    let Some(faceuse) = brep.edgeuse_faceuse(edgeuse)? else {
+        return Ok(None);
+    };
+    Ok(match brep.faceuse_orientation(faceuse)? {
+        OrientType::Same => Some(1.0),
+        OrientType::Opposite => Some(-1.0),
+        OrientType::Unknown => None,
+    })
+}
+
+/// (not upstream, solidcraft#39008) The normal of `edgeuse`'s face, on the edge use's side
+/// ([`facing`]), at `at` of the edge use (0 to 1) or at `1 - at`, whichever lies nearer `point`:
+/// two uses of one edge may run opposite ways. `None` where there is no normal.
+fn normal_beside<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    edgeuse: O,
+    at: f64,
+    point: Point3,
+) -> Result<Option<Vec3>> {
+    let Some(sign) = facing(brep, edgeuse)? else {
+        return Ok(None);
+    };
+    let mut there = |t: f64| edgeuse_normalized_evaluate(k, brep, edgeuse, t, false, false, true);
+    let at = if distance(there(1.0 - at)?, point) < distance(there(at)?, point) {
+        1.0 - at
+    } else {
+        at
+    };
+    let uv = edgeuse_normalized_evaluate(k, brep, edgeuse, at, true, false, true)?;
+    let Some(face) = brep.edgeuse_face(edgeuse)? else {
+        return Ok(None);
+    };
+    let Some(surface) = brep.face_surface(face)? else {
+        return Ok(None);
+    };
+    let normal = surface_of(brep, surface)?.evaluate_normal(
+        k,
+        Point2::new(uv.x, uv.y),
+        Side::Right,
+        Side::Right,
+    );
+    Ok(ignore_soft(normal)?.map(|n| n * sign))
+}
+
+/// (not upstream, solidcraft#39008) Which way the faces of the original edge `uses` cross at
+/// `at` of its first use (0 to 1): `n1 x n2` of their normals there ([`normal_beside`]). It runs
+/// along the edge, one way at a ridge and the other in a groove, and vanishes where the faces
+/// are tangent. `None` where a normal is missing.
+fn crossing_beside<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    uses: [O; 2],
+    at: f64,
+) -> Result<Option<Vec3>> {
+    let point = edgeuse_normalized_evaluate(k, brep, uses[0], at, false, false, true)?;
+    let first = normal_beside(k, brep, uses[0], at, point)?;
+    let second = normal_beside(k, brep, uses[1], at, point)?;
+    Ok(first.zip(second).map(|(a, b)| a.cross(b)))
+}
+
+/// (not upstream, solidcraft#39008) [`crossing_beside`] of the new surfaces of the edge's two
+/// faces, at parameter `t` of a curve of their intersection whose UV curves on the extensions
+/// are `uvs`: with the normals on the sides that correspond.
+fn crossing_on<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    executive: &mut impl OffsetExecutive<O>,
+    uses: [O; 2],
+    uvs: [O; 2],
+    t: f64,
+) -> Result<Option<Vec3>> {
+    let mut normals = [Vec3::ZERO; 2];
+    for ((normal, eu), uv) in normals.iter_mut().zip(uses).zip(uvs) {
+        let Some(offset) = executive.offset_edgeuse(eu) else {
+            return Ok(None);
+        };
+        let (Some(sign), Some(face)) = (facing(brep, offset)?, brep.edgeuse_face(offset)?) else {
+            return Ok(None);
+        };
+        let Some(surface) = brep.face_surface(face)? else {
+            return Ok(None);
+        };
+        let (extended, _) = executive.get_create_extended_surface(k, brep, surface)?;
+        let at = curve_of(brep, uv)?.evaluate_point(k, t)?;
+        let n = surface_of(brep, extended)?.evaluate_normal(
+            k,
+            Point2::new(at.x, at.y),
+            Side::Right,
+            Side::Right,
+        );
+        let Some(n) = ignore_soft(n)? else {
+            return Ok(None);
+        };
+        *normal = n * sign;
+    }
+    Ok(Some(normals[0].cross(normals[1])))
+}
+
+/// (not upstream, solidcraft#39008) Whether two measures of one crossing, each the sine of an
+/// angle times a sign, are clearly of opposite signs: neither within `sine` of a contact.
+fn turned_over(was: f64, now: f64, sine: f64) -> bool {
+    was.abs() > sine && now.abs() > sine && (was < 0.0) != (now < 0.0)
+}
+
+/// Not upstream (solidcraft#39008): whether `curve` with its UV curves `uvs`, trimmed to
+/// `interval` and offered as the offset of the edge of `uses`, is where the two new surfaces
+/// cross the other way than the edge's faces do, taken in the same direction along the edge.
+///
+/// As the faces move, the edge moves with them, and the direction in which one passes through
+/// the other can change only where the two become tangent, where the edge ends (it meets
+/// another curve of the intersection there and both vanish). So a curve crossed the other way is
+/// never the edge moved, however near it lies: it is where the first surface comes out of the
+/// second again. Told at the middles; not told of an edge whose faces cross both ways along it,
+/// or nearly touch, nor where the curve's direction along the edge is not known.
+fn crosses_the_other_way<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    executive: &mut impl OffsetExecutive<O>,
+    uses: [O; 2],
+    curve: O,
+    uvs: [O; 2],
+    interval: &Extent1d,
+    sine: f64,
+) -> Result<bool> {
+    if brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
+        return Ok(false);
+    }
+    let edge = brep
+        .edgeuse_edge(uses[0])?
+        .ok_or(dangling("edge use without edge"))?;
+    let base = brep
+        .edge_curve(edge)?
+        .ok_or(dangling("edge without curve"))?;
+    let base_interval = brep.edge_interval(edge)?;
+    // (the edge's own curve runs against an edge use of the opposite orientation)
+    let along_use = if brep.edgeuse_orientation(uses[0])? == OrientType::Opposite {
+        -1.0
+    } else {
+        1.0
+    };
+    let mut was = 0.0_f64;
+    for at in [0.5, 0.25, 0.75] {
+        let Some(crossing) = crossing_beside(k, brep, uses, at)? else {
+            return Ok(false);
+        };
+        let own = if along_use < 0.0 { 1.0 - at } else { at };
+        let d = curve_of(brep, base)?.evaluate(k, base_interval.evaluate(own), 1, true, true)?;
+        let Some(Ok(tangent)) = d.get(1).map(|t| t.unitize()) else {
+            return Ok(false);
+        };
+        let here = crossing.dot(tangent) * along_use;
+        if here.abs() <= sine || here * was < 0.0 {
+            return Ok(false);
+        }
+        if was == 0.0 {
+            was = here;
+        }
+    }
+    let middle = interval.evaluate(0.5);
+    let tangent_at = |brep: &_, h: O, t: f64| -> Result<Option<Vec3>> {
+        let d = curve_of(brep, h)?.evaluate(k, t, 1, true, true)?;
+        Ok(d.get(1).and_then(|t| t.unitize().ok()))
+    };
+    let (Some(old), Some(new)) = (
+        tangent_at(brep, base, base_interval.evaluate(0.5))?,
+        tangent_at(brep, curve, middle)?,
+    ) else {
+        return Ok(false);
+    };
+    // the direction of the curve along the edge: round a closed edge, by the area it goes round
+    let along = if brep.edge_is_closed(edge)? {
+        let a = closed_curve_signed_area(k, curve_of(brep, base)?, &base_interval)?;
+        let b = closed_curve_signed_area(k, curve_of(brep, curve)?, interval)?;
+        match (a.unitize(), b.unitize()) {
+            (Ok(a), Ok(b)) => a.dot(b),
+            _ => return Ok(false),
+        }
+    } else {
+        old.dot(new)
+    };
+    if along.abs() <= sine {
+        return Ok(false);
+    }
+    let Some(crossing) = crossing_on(k, brep, executive, uses, uvs, middle)? else {
+        return Ok(false);
+    };
+    let now = crossing.dot(new) * along.signum() * along_use;
+    if turned_over(was, now, sine) {
+        dg_log(&format!("curve was {was:.4} now {now:.4}"));
+        if dg_off('a') {
+            return Ok(false);
+        }
+    } // DIAG
+    Ok(turned_over(was, now, sine))
+}
+
 /// `pEdgeuse->CreateUVTrimCurve(rdMaxDist, rpUVCurve, pdMaxDeviation = NULL,
 /// pOptDropCurveFail = NULL)`: the largest distance and the new UV curve (stored, not
 /// attached to the edge use: upstream's caller owns it).
@@ -4406,6 +4616,11 @@ impl OffsetGeometryCreation {
         self.tangency_tol_radians * 180.0 / PI
     }
 
+    /// The sine of [`Self::tangency_tol_radians`]: faces whose normals' sine is within it touch.
+    fn tangency_sine(&self) -> f64 {
+        det::sin(self.tangency_tol_radians.abs().min(PI / 2.0))
+    }
+
     /// `GetOffsetDistance`.
     #[must_use]
     pub const fn offset_distance(&self) -> f64 {
@@ -6450,6 +6665,7 @@ impl OffsetGeometryCreation {
         // locals
         let mut trim_ivl = Extent1d::new();
         let tan_tol_deg = self.tangency_tol_degrees();
+        let sine = self.tangency_sine();
         let base_edge = brep
             .edgeuse_edge(base_edgeuse)?
             .ok_or(dangling("edge use without edge"))?;
@@ -6534,7 +6750,8 @@ impl OffsetGeometryCreation {
             let mut solutions: SolutionArray<O> = SolutionArray::with_capacity(16);
 
             // Let's first try to take care of start vertex of pBaseEdgeuse
-            let mut off_adj_eus: Vec<O> = Vec::new(); // list of
+            // the neighbours' offset edge uses, each with its original where it lies at the corner
+            let mut off_adj_eus: Vec<(O, Option<O>)> = Vec::new();
             let mut collapsed_across: Vec<CollapsedAcross<O>> = Vec::new();
             let mut tan_eus: Vec<O> = Vec::new(); // list of NextEdgeuses between tangent faces
             let mut tan_uvs: Vec<Option<O>> = Vec::new(); // list of BaseCurve UVTrimCurves when NextEdgeuse is a tangent sector
@@ -7191,7 +7408,24 @@ impl OffsetGeometryCreation {
             // The adjacent faces' extended surfaces that cut the curve nowhere,
             // together with any span across a collapsed face to that neighbour.
             let mut uncut: Vec<(O, Extent2d, f64)> = Vec::new();
-            for &off_adj_eu in &off_adj_eus {
+            // (not upstream, #39008) which way the edge's two faces cross at this corner, and
+            // the curve's UV curves on their new surfaces
+            let mut corner = match (other_base_edgeuse, uv_curve_base, uv_curve_other_base) {
+                (Some(other), Some(uv), Some(other_uv))
+                    if !off_adj_eus.is_empty()
+                        && brep.edgeuse_radial(base_edgeuse)? == Some(other) =>
+                {
+                    let uses = [base_edgeuse, other];
+                    crossing_beside(k, brep, uses, i as f64)?
+                        .map(|crossing| (uses, [uv, other_uv], crossing))
+                }
+                _ => None,
+            };
+            // (a corner the edge's faces touch at tells nothing)
+            corner = corner.filter(|(_, _, crossing)| crossing.length() > sine);
+            // (not upstream, #39008) a cut was no candidate because it is another corner
+            let mut other_corner = false;
+            for &(off_adj_eu, adj_eu) in &off_adj_eus {
                 let f = brep
                     .edgeuse_face(off_adj_eu)?
                     .ok_or(dangling("edge use without face"))?;
@@ -7231,6 +7465,24 @@ impl OffsetGeometryCreation {
                     uncut.push((ext_surface, ext_domain, collapsed_span));
                     continue;
                 };
+
+                // Not upstream (#39008): the sign of the volume `n1 x n2 . n3` of the three
+                // faces' normals at the corner, on the sides of the faces the edge uses lie on.
+                // As the faces move, the corner moves with them, and the sign can change only
+                // where the edge becomes tangent to the third face: there the corner meets
+                // another cut of the same curve and both vanish. So a cut of the other sign is
+                // never the corner moved, however near the old vertex it lies: it is where the
+                // curve comes out of the third face again (the far side of a round top's
+                // cylinder, nearer than its near side once the top has moved past its axis).
+                let was = match (&corner, adj_eu) {
+                    (Some((_, _, crossing)), Some(adj)) => {
+                        let at = brep.vertex_point(base_vertex)?;
+                        normal_beside(k, brep, adj, 0.0, at)?.map(|n| crossing.dot(n))
+                    }
+                    _ => None,
+                };
+                let third_side = facing(brep, off_adj_eu)?;
+                let mut turned_away = false;
 
                 // Note that the adjacent surface intersection overrides tangent intersections
                 // Test the solutions to see if they are not nearly tangent.
@@ -7302,6 +7554,21 @@ impl OffsetGeometryCreation {
                                 tol_3d,
                             )?);
                     if angle_deg < 85.0 || angle_deg > 95.0 || crosses {
+                        if let (Some(was), Some(side), Some((uses, uvs, _))) =
+                            (was, third_side, &corner)
+                        {
+                            let t = sol.start.param(0)?;
+                            let now = crossing_on(k, brep, executive, *uses, *uvs, t)?
+                                .map(|crossing| crossing.dot(normal) * side);
+                            if now.is_some_and(|now| turned_over(was, now, sine)) {
+                                dg_log(&format!("corner {i} was {was:.4} now {now:?} t {t}"));
+                                if !dg_off('b') {
+                                    // DIAG
+                                    turned_away = true;
+                                    continue;
+                                } // DIAG
+                            }
+                        }
                         // save solution as possible trimPoint
                         solutions.add(sol);
                         if let Some(range) = face_solutions.last_mut() {
@@ -7311,7 +7578,10 @@ impl OffsetGeometryCreation {
                 }
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
-                        uncut.push((ext_surface, ext_domain, collapsed_span));
+                        other_corner |= turned_away;
+                        if !turned_away {
+                            uncut.push((ext_surface, ext_domain, collapsed_span));
+                        }
                     } else {
                         crossing_surfaces.push((lo..hi, (ext_surface, ext_domain)));
                     }
@@ -7334,6 +7604,12 @@ impl OffsetGeometryCreation {
                 solutions = ends;
                 face_solutions.clear();
                 crossing_surfaces.clear();
+            }
+
+            // Not upstream (#39008): a curve whose only cuts are other corners does not reach
+            // this one. The vertex's drop onto it is no end either.
+            if solutions.is_empty() && other_corner {
+                return Ok(None);
             }
 
             // Across a collapsed face whose rails are already mated, when the
@@ -7667,7 +7943,39 @@ impl OffsetGeometryCreation {
                 let other_arc = distance(out_mid, hi) > tol
                     || (other_len > seam_tol
                         && !open_edge_ends_apart(brep, base_edge, 10.0 * tol)?);
-                if other_arc && distance(out_mid, base_mid) < distance(in_mid, base_mid) {
+                // Not upstream (#39008): the edge leaves its start the way it did, against the
+                // direction its faces cross in ([`crosses_the_other_way`]), which names the arc
+                // however far the edge has moved. An edge found inverted runs against its order,
+                // and of an edge whose faces touch at its start nothing is told: there the arc
+                // whose middle is nearer the edge's is taken.
+                let onward = match (other_base_edgeuse, uv_curve_base, uv_curve_other_base) {
+                    (Some(other), Some(uv), Some(other_uv)) if !inverted => Self::runs_onward(
+                        k,
+                        brep,
+                        executive,
+                        [base_edgeuse, other],
+                        curve_3d,
+                        [uv, other_uv],
+                        ends[0],
+                        sine,
+                    )?,
+                    _ => None,
+                };
+                if onward.is_some_and(|o| {
+                    (o != (ends[0] <= ends[1]))
+                        != (distance(out_mid, base_mid) < distance(in_mid, base_mid))
+                }) {
+                    dg_log(&format!(
+                        "arc other_arc {other_arc} ends {ends:?} onward {onward:?} period {}",
+                        nat_ivl.length()
+                    ));
+                } // DIAG
+                let onward = if dg_off('c') { None } else { onward }; // DIAG
+                let outside = match onward {
+                    Some(onward) => onward != (ends[0] <= ends[1]),
+                    None => distance(out_mid, base_mid) < distance(in_mid, base_mid),
+                };
+                if other_arc && outside {
                     let seam = curve.evaluate_point(k, nat_ivl.min())?;
                     if distance(lo, seam) <= tol {
                         trim_ivl = Extent1d::from_raw(trim_ivl.max(), nat_ivl.max());
@@ -7705,6 +8013,63 @@ impl OffsetGeometryCreation {
         } else {
             Ok(None)
         }
+    }
+
+    /// (not upstream, #39008) Whether the edge of `uses` runs from its start, at `start` on
+    /// `curve` (with its UV curves `uvs`), towards the curve's larger parameters: its faces cross
+    /// in one direction, along the edge or against it, and keep it as they move
+    /// ([`crosses_the_other_way`]). `None` where the faces touch or a direction is missing.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations.
+    #[allow(clippy::too_many_arguments)]
+    fn runs_onward<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        uses: [O; 2],
+        curve: O,
+        uvs: [O; 2],
+        start: f64,
+        sine: f64,
+    ) -> Result<Option<bool>> {
+        if brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
+            return Ok(None);
+        }
+        let edge = brep
+            .edgeuse_edge(uses[0])?
+            .ok_or(dangling("edge use without edge"))?;
+        let base = brep
+            .edge_curve(edge)?
+            .ok_or(dangling("edge without curve"))?;
+        let interval = brep.edge_interval(edge)?;
+        // (the edge use's start on the edge's own curve, and which way it leaves it)
+        let (at, leaving) = if brep.edgeuse_orientation(uses[0])? == OrientType::Opposite {
+            (interval.max(), -1.0)
+        } else {
+            (interval.min(), 1.0)
+        };
+        let Some(was) = crossing_beside(k, brep, uses, 0.0)? else {
+            return Ok(None);
+        };
+        let Some(now) = crossing_on(k, brep, executive, uses, uvs, start)? else {
+            return Ok(None);
+        };
+        let along = |brep: &_, h: O, t: f64, left: bool, crossing: Vec3| -> Result<Option<f64>> {
+            let d = curve_of(brep, h)?.evaluate(k, t, 1, left, true)?;
+            Ok(d.get(1)
+                .and_then(|t| t.unitize().ok())
+                .map(|t| t.dot(crossing)))
+        };
+        let (Some(was), Some(now)) = (
+            along(brep, base, at, leaving < 0.0, was)?,
+            along(brep, curve, start, true, now)?,
+        ) else {
+            return Ok(None);
+        };
+        let was = was * leaving;
+        Ok((was.abs() > sine && now.abs() > sine).then_some((was < 0.0) == (now < 0.0)))
     }
 
     /// (not upstream, #24625) The natural interval of `curve_3d`, the offset of base edge use
@@ -8626,7 +8991,7 @@ impl OffsetGeometryCreation {
         curve_faces: [Option<O>; 2],
         tan_eus: &mut Vec<O>,
         tan_uvs: &mut Vec<Option<O>>,
-        off_adj_eus: &mut Vec<O>,
+        off_adj_eus: &mut Vec<(O, Option<O>)>,
         collapsed_across: &mut Vec<CollapsedAcross<O>>,
     ) -> Result<()> {
         // Not upstream (WR-346): across a collapsed face, trim to the extended surface
@@ -8638,7 +9003,7 @@ impl OffsetGeometryCreation {
             {
                 if let Some(off_across) = executive.offset_edgeuse(across) {
                     let span = Self::collapsed_across_span(brep, base_vertex, across)?;
-                    off_adj_eus.push(off_across);
+                    off_adj_eus.push((off_across, None));
                     collapsed_across.push(CollapsedAcross {
                         across,
                         off_across,
@@ -8674,7 +9039,7 @@ impl OffsetGeometryCreation {
                     .edgeuse_radial(neighbour)?
                     .ok_or(dangling("edge use without radial"))?;
                 if let Some(off_adj_eu) = executive.offset_edgeuse(adj_eu) {
-                    off_adj_eus.push(off_adj_eu);
+                    off_adj_eus.push((off_adj_eu, Some(adj_eu)));
                 }
             }
         }
@@ -9628,9 +9993,10 @@ impl OffsetGeometryCreation {
     /// pOtherOffsetEdgeuse, eMarkType)`: mates two offset edge uses by extending their
     /// faces' surfaces and intersecting them (at a quarter of the B-rep tolerance, 20
     /// degrees, using the surface edges); of the non-degenerate intersection curves
-    /// that `TrimExtendedEdge` can trim, the one whose trimmed midpoint is closest to
-    /// the original edge use's midpoint (the only one, when alone) is trimmed with its
-    /// UV curves and becomes the geometry of both offset edge uses
+    /// that `TrimExtendedEdge` can trim and along which the new surfaces cross the way the
+    /// edge's faces do ([`crosses_the_other_way`], not upstream), the one whose trimmed
+    /// midpoint is closest to the original edge use's midpoint (the only one, when alone) is
+    /// trimmed with its UV curves and becomes the geometry of both offset edge uses
     /// (`ReplaceEdgeCurves`, oriented by the original edge uses). Not upstream: at an edge
     /// whose faces were tangent in the input and whose new surfaces, a plane and a curved
     /// surface, cross in a local operation (`OffsetExecutive::crosses_at`), only the curves
@@ -10099,10 +10465,30 @@ impl OffsetGeometryCreation {
                                 [c3, uv1, uv2],
                                 [&s1, other],
                                 &t.interval,
-                                det::sin(self.tangency_tol_radians().abs().min(PI / 2.0)),
+                                self.tangency_sine(),
                             )?) =>
                 {
                     other_branch = true;
+                    None
+                }
+                t => t,
+            };
+
+            // (#39008) nor is a curve along which the new surfaces cross the other way than the
+            // edge's faces do
+            let my_trim = match my_trim {
+                Some(t)
+                    if crosses_the_other_way(
+                        k,
+                        brep,
+                        executive,
+                        [edgeuse, other_edgeuse],
+                        c3,
+                        [uv1, uv2],
+                        &t.interval,
+                        self.tangency_sine(),
+                    )? =>
+                {
                     None
                 }
                 t => t,
