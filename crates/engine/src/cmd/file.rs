@@ -2673,7 +2673,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
+    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed)
+        .map(|kept| kept.unless_doubled(&doc));
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2833,6 +2834,14 @@ impl OpenedEvaluation {
             _ => (None, false),
         };
         Some(OpenedEvaluation { cache, key, model, current })
+    }
+
+    /// This, without a model that shows a body of `doc` twice ([`super::kept_body::holds_both`]).
+    pub(super) fn unless_doubled(mut self, doc: &Document) -> Self {
+        if self.model.as_ref().is_some_and(|model| super::kept_body::holds_both(doc, model)) {
+            (self.model, self.current) = (None, false);
+        }
+        self
     }
 
     /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor
@@ -4258,6 +4267,9 @@ impl Session {
         let dropped = session.has_dropped_link_names();
         if unpinned || dropped || !std::sync::Arc::ptr_eq(&before, &session.doc) || session.needs_rolled_back_body_name_pinning() {
             session.pin_rolled_back_body_names();
+        }
+        if !std::sync::Arc::ptr_eq(&before, &session.doc) && session.kept_as_saved().iter().any(|k| k.remove.is_none()) {
+            session.names_in_file = Some((before, session.doc.clone()));
         }
         session.follow_design_token();
         session.saved = session.doc.clone();
