@@ -2518,18 +2518,18 @@ mod tests {
 
     /// Split Face names a piece by its side of the tool, and designs hold those names: the sheet
     /// x = 1 cut by the cone from radius 20 to 2 over 40 (tip at 44.44) keeps the sides it has
-    /// had. Drawn from its top corner, both pieces are on one side, the outer one judged at a
-    /// point past the tip; were that put right, a pick saved on it would find the inner piece.
+    /// had, `true` outside the tool. Drawn from its top corner, both pieces are named as inside, the
+    /// outer one judged at a point past the tip; were that put right, a pick saved on it would find
+    /// the inner piece.
     #[test]
     fn split_pieces_past_a_cones_tip_keep_the_sides_designs_name_them_by() {
         let tool = cone(20.0, 2.0, 40.0);
         let tool = SplitTool::Face { body: &tool, face: 0 };
-        for (down, same) in [(false, false), (true, true)] {
+        for (down, outer_named) in [(false, true), (true, false)] {
             let split = crate::split_faces(&upright(1.0, 60.0, -50.0, 100.0, down), &[0], &tool).unwrap();
             let at = |y: f64| split.face_at(Vec3::new(1.0, y, 0.0), 1e-6).unwrap();
             let sides = crate::split_piece_sides(&split, &[at(0.0), at(50.0)], &tool).unwrap().sides;
-            let (inner, outer) = (sides[0][0].unwrap(), sides[1][0].unwrap());
-            assert_eq!(inner == outer, same, "down {down}");
+            assert_eq!((sides[0][0], sides[1][0]), (Some(false), Some(outer_named)), "down {down}");
         }
     }
 
