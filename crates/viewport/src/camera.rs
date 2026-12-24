@@ -89,23 +89,11 @@ pub fn ease_in_out(t: f64) -> f64 {
 
 /// Whether any part of a pointer step reaches the dial's central circle.
 pub fn dial_enters_circle(centre: [f64; 2], from: [f64; 2], to: [f64; 2], radius: f64) -> bool {
-    let (ax, ay) = (from[0] - centre[0], from[1] - centre[1]);
-    let (bx, by) = (to[0] - centre[0], to[1] - centre[1]);
-    let zone = radius.max(0.0);
-    let near = |x: f64, y: f64| !(x.hypot(y) > zone);
-    if near(ax, ay) || near(bx, by) {
-        return true;
-    }
-    // The point of the step nearest the centre: the segment's parameter, clamped to its ends.
-    let (dx, dy) = (bx - ax, by - ay);
-    let length2 = dx * dx + dy * dy;
-    if length2 > 0.0 {
-        let t = (-(ax * dx + ay * dy) / length2).clamp(0.0, 1.0);
-        if near(ax + dx * t, ay + dy * t) {
-            return true;
-        }
-    }
-    false
+    let point = |p: [f64; 2]| Vec3::new(p[0], p[1], 0.0);
+    // By its path: imported, the trait's `dot`, `dist` and others would clash with `Vec3Ops`.
+    let distance = cad_geom::vec_geom::Vec3Geom::dist_to_segment(point(centre), point(from), point(to));
+    // Not `<=`: a point that isn't a number has to count as inside, so that `dial_turn` gives 0.
+    !(distance > radius.max(0.0))
 }
 
 /// How far a pointer moving from `from` to `to` turned around `centre`, as a dial turns: the
@@ -1614,6 +1602,12 @@ mod tests {
         assert!(dial_enters_circle(c, [10., 35.], [30., 35.], 5.));
         assert!(!dial_enters_circle(c, [10., 36.], [30., 36.], 5.));
         assert!(!dial_enters_circle(c, [10., 30.], [10., 30.], 5.));
+        // A step of no length counts by its point, inside or exactly on the rim.
+        assert!(dial_enters_circle(c, [22., 31.], [22., 31.], 5.));
+        assert!(dial_enters_circle(c, [25., 30.], [25., 30.], 5.));
+        // A point that isn't a number counts as inside.
+        assert!(dial_enters_circle(c, [f64::NAN, 30.], [30., 36.], 5.));
+        assert!(dial_enters_circle(c, [10., 36.], [30., f64::NAN], 5.));
     }
 
     #[test]
