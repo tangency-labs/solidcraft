@@ -749,7 +749,8 @@ for the area around it, and every sample measures its exact distance to the othe
 `deviation` gives the largest and the mean distance each way. (A mesh body's own triangles are its
 surface: they are sampled at their corners and at points at most `spacing` apart.) Samples further than `tolerance` (0.01 mm) form
 the **regions**: `only_in_a` where `a` has material and `b` has none, `only_in_b` the other way
-round. Each region gives its volume, the deviating surface area (estimated from its samples, so
+round. (An open surface body encloses nothing, so what deviates from it is material only the other
+body has.) Each region gives its volume, the deviating surface area (estimated from its samples, so
 less certain on a narrow face), the largest deviation and where
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
 as `model.faces` lists them), largest volume first. The volume, centre and box are exact
@@ -757,11 +758,14 @@ as `model.faces` lists them), largest volume first. The volume, centre and box a
 measured as `inspect.measure` measures a body. When the cut cannot be made, runs out of time or
 of its work budget, the region's volume and centre are estimated along lines through it, from
 where they cross the two bodies' faces (`measured_by: "sampled"`, with `resolution` naming the
-lines); where no estimate can be made either (a cancelled cut, a body that encloses no volume),
-they are not measured (`measured_by: "not measured"`, null values, `not_measured` says why), and
-the side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body with faces that could not be
-read (the comparison reads its surface without them), and a cut that could not be made. With
+lines), for at most 30 s for each of `only_in_a` and `only_in_b`. A mesh body cannot be cut, so
+volumes against one are always estimated. Where no estimate can be made either (a cancelled cut, a
+body that encloses no volume), they are not measured (`measured_by: "not measured"`, null values,
+`not_measured` says why), and the side's total is null. `identical` is true when nothing further
+apart than the tolerance is found, and `verdict` says it in one line. `warnings` lists what makes
+the result less certain: a body with faces that could not be read (the comparison reads its surface
+without them), points that could not be measured or whose side the kernel could not tell, and a cut
+that could not be made. With
 `color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
