@@ -1907,6 +1907,65 @@ fn a_corner_round_ending_just_past_w_builds_at_every_size() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Temporary, fails on purpose (#33644): what the check says of the rounds that
+/// [`a_corner_round_ending_just_past_w_builds_at_every_size`] asks for, built without the test
+/// for crossing rounds ([`Contract::Closed`]) and kept whatever the check says (the judge
+/// passes them), with the tolerances of the edges next to W and to the rail's end R.
+#[test]
+fn probe_corner_round_just_past_w() {
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore_ops::body::FinishJudge;
+    use std::fmt::Write as _;
+
+    // (it has the judge's signature, `fn(Body) -> Option<bool>`)
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn keeps(_: Body) -> Option<bool> {
+        Some(true)
+    }
+
+    let mut out = String::new();
+    for past in [1e-3, 1.5e-3, 3e-3, 1e-2, 2e-2, 3.4e-2, 3.5e-2, 5e-2] {
+        let r4 = CORNER_ROUND_REACHES_W + past;
+        let b = arm_boss_foot_only();
+        let before = b.volume(1e-9).unwrap();
+        let options = BlendOptions {
+            contract: Contract::Closed,
+            judge: Some(FinishJudge(keeps)),
+            ..BlendOptions::default()
+        };
+        let e = edge_at(&b, [-36.0, -65.0, 2.5]);
+        let made = blend_with(&b, Blend::Round, &[e], &[r4], &[], Corners::Filled, options);
+        if let Err(e) = made {
+            writeln!(out, "{past}: refused {e:?}").unwrap();
+            continue;
+        }
+        let expected = before + 5.0 * r4 * r4 * (1.0 - PI / 4.0);
+        let off = b.volume(1e-9).unwrap() - expected;
+        let report = b.check(CheckLevel::All).unwrap();
+        writeln!(out, "{past}: volume off by {off:e}, {report}").unwrap();
+        let (k, brep) = common::kernel_copy(&b);
+        for &e in brep.edge_list() {
+            let from = |y: f64| {
+                let p = solidcore::Vec3::new(-36.0, y, 5.0);
+                edge_closest_point(&k, &brep, e, p)
+                    .unwrap()
+                    .closest
+                    .distance
+            };
+            let (w, r) = (from(top_end_on_side()), from(-65.0 - r4));
+            if w.min(r) < 1e-3 {
+                let tolerance = brep.edge(e).unwrap().tolerance;
+                writeln!(
+                    out,
+                    "  {e:?}: {w:e} from W, {r:e} from R, tolerance {tolerance:e}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    panic!("{out}");
+}
+
 /// A real miss next to the accepted case: [`arm_boss_foot_only`] with a hole 1 x 1 through the
 /// side round R = (-36, -80, 5), from x = -37 to -30, so the rail of the corner round r4 = 15
 /// meets z = 5 past W but off the side (in the hole), and the hole's edges on the side cross
