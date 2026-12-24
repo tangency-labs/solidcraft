@@ -101,7 +101,7 @@ fn an_edge_split_on_both_sides_that_0_70_0_and_0_71_0_rounded_opens_as_saved() {
 #[test]
 fn both_edges_of_a_bevel_split_by_a_line_are_rounded() {
     // what a radius takes off a corner of 135°, for each mm of it
-    let corner = |r: f64| r * r * (f64::tan(std::f64::consts::FRAC_PI_8) - std::f64::consts::FRAC_PI_8);
+    let corner = |r: f64| r * r * (std::f64::consts::SQRT_2 - 1.0 - std::f64::consts::FRAC_PI_8);
     let whole = |r: f64| 24000.0 - 30.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
     for (radius, want) in [(2.0, 23625.0 - 60.0 * corner(2.0)), (14.0, whole(14.0))] {
         let mut s = Session::default();
