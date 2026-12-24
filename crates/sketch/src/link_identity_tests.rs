@@ -2646,6 +2646,88 @@ fn a_kept_dimension_reads_its_last_geometry_until_its_edges_are_projected_again(
     assert_eq!((sk.links.len(), sk.curves.len(), sk.points.len()), (1, 5, 6));
 }
 
+/// #36558: a kept dimension goes back to the end of its edge it was on, or stays lost. It runs 15 from
+/// the top of an upright edge 30 long down to the centre of a hole halfway up. When the hole is back
+/// at 15 and the edge moved up by 100, its top is at 130: 115, and its foot would give 85. An edge
+/// that went itself can come back read from its other end: only where it lies just as it did is that
+/// not a part turned half way round.
+#[test]
+fn a_kept_dimension_never_goes_to_the_other_end_of_its_edge() {
+    let line = |[x, y]: [f64; 2], [to_x, to_y]: [f64; 2]| LinkGeom::Line(Vec2::new(x, y), Vec2::new(to_x, to_y));
+    let post = line([0.0, 0.0], [0.0, 30.0]);
+    let hole = LinkGeom::Circle(Vec2::new(0.0, 15.0), 3.0);
+    let names = |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+    let read = |sk: &mut Sketch, link: &str, geom: &[LinkGeom], edges: &[&str]| {
+        sk.update_link_named(link, geom, &names(edges)).unwrap();
+    };
+    let length = |sk: &Sketch| sk.constraints.first().map(|c| crate::measure_dimension(sk, &c.kind).unwrap());
+    let reads = |sk: &Sketch, wanted: Option<f64>| match (length(sk), wanted) {
+        (Some(length), Some(wanted)) => (length - wanted).abs() < 1e-9,
+        (length, wanted) => length == wanted,
+    };
+    let dimensioned = |sk: &mut Sketch| {
+        let at = |y: f64| sk.points.iter().position(|p| p.link.is_some() && p.pos.dist(Vec2::new(0.0, y)) < 1e-9).unwrap();
+        let (p, q) = (at(30.0), at(15.0));
+        sk.add_constraint(ConstraintKind::Distance { p, q, value: 15.0 }, None).unwrap();
+        sk.constraints[0].driven = true;
+    };
+    // The plane read again: what the dimension measures is looked for, and kept while it isn't there.
+    let found = |sk: &mut Sketch, saved: &Sketch, wanted: Option<f64>, row: &str| {
+        sk.find_kept_dimensions();
+        assert!(reads(sk, wanted), "{row}: {:?}", length(sk));
+        sk.keep_dimensions(saved);
+        assert!(reads(sk, wanted.or(Some(15.0))), "{row}: {:?}", length(sk));
+    };
+
+    // The hole goes from its plate and comes back, while the edge of another part stays.
+    let plate: Vec<LinkGeom> = square(20.0).into_iter().chain([hole.clone()]).collect();
+    let sides = ["south", "east", "north", "west", "hole"];
+    for (from, to, wanted) in [
+        ([0.0, 100.0], [0.0, 130.0], Some(115.0)),
+        // Longer from its foot up: 70 less 15, where the foot is nearer to the old top.
+        ([0.0, 0.0], [0.0, 70.0], Some(55.0)),
+        // Lying down now, away from where it was: neither end says which it is.
+        ([100.0, 0.0], [130.0, 0.0], None),
+    ] {
+        let row = format!("the hole went, the edge runs from {from:?} to {to:?}");
+        let mut sk = Sketch::new();
+        let edge = sk.add_link(LinkKind::Project, LinkSource::Edge { body: "Post".into(), at: Vec3::ZERO }, std::slice::from_ref(&post)).unwrap();
+        read(&mut sk, &edge, std::slice::from_ref(&post), &["post"]);
+        let outline = sk.add_link(LinkKind::Project, face(), &plate).unwrap();
+        read(&mut sk, &outline, &plate, &sides);
+        dimensioned(&mut sk);
+        let saved = sk.clone();
+        read(&mut sk, &outline, &plate[..4], &sides[..4]);
+        found(&mut sk, &saved, None, &row);
+        let saved = sk.clone();
+        read(&mut sk, &edge, &[line(from, to)], &["post"]);
+        read(&mut sk, &outline, &plate, &sides);
+        found(&mut sk, &saved, wanted, &row);
+    }
+
+    // The edge goes itself, and comes back read from either end.
+    for (from, to, wanted) in [
+        ([0.0, 100.0], [0.0, 130.0], Some(115.0)),
+        ([0.0, 30.0], [0.0, 0.0], Some(15.0)),
+        ([0.0, 130.0], [0.0, 100.0], None),
+        // Moved by its own length, one of its ends is where the other was.
+        ([0.0, 60.0], [0.0, 30.0], None),
+    ] {
+        let row = format!("the edge went, and runs from {from:?} to {to:?}");
+        let mut sk = Sketch::new();
+        let both = [hole.clone(), post.clone()];
+        let body = sk.add_link(LinkKind::Project, LinkSource::Body { body: "Post".into() }, &both).unwrap();
+        read(&mut sk, &body, &both, &["hole", "post"]);
+        dimensioned(&mut sk);
+        let saved = sk.clone();
+        read(&mut sk, &body, &both[..1], &["hole"]);
+        found(&mut sk, &saved, None, &row);
+        let saved = sk.clone();
+        read(&mut sk, &body, &[hole.clone(), line(from, to)], &["hole", "post"]);
+        found(&mut sk, &saved, wanted, &row);
+    }
+}
+
 /// #37119: a ring (radii 5 and 3) with one slot. Its two edges were saved in three pieces each, cut
 /// where the circles' halves met, and are read as one arc each now, in another order.
 #[test]
