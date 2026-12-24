@@ -6611,3 +6611,134 @@ fn a_sliver_where_an_ellipse_crosses_a_side_does_not_take_the_regions_beside_it(
         assert!((total - 15300.0).abs() < 1.0, "out by {out}: {total}, {areas:?}");
     }
 }
+
+/// Two plates side by side whose lower sides, parabolas drawn as conics, cross each other twice
+/// within a few 1e-3 mm: `a` runs under the first plate (0 to 2.4), `b` and `c` under the second (2 to
+/// 2.2 to 4). The thin lens between the crossings has two corners. Each was taken for the other one
+/// met again and moved onto it, so the lens had no width; where a crossing lay just past the end of
+/// `b`, the two curves were left unjoined there. No body could be built from either (#36009).
+#[test]
+fn a_thin_lens_between_two_curves_that_cross_twice_keeps_both_corners() {
+    // The heights of the ends and apexes of the three, a: left, apex, right; b; c's apex and end.
+    let cases = [
+        ([0.0, 0.0026366700000000002, 0.00062592], [-0.00015366, 0.00273975, -0.00088456], [-0.00150917, 0.0]),
+        ([0.0, -0.00230841, 0.00032024], [0.00158132, -0.00188902, 0.00015086], [0.00023765999999999997, 0.0]),
+        ([0.0, 0.00064142, 0.00096373], [0.00069093, 0.00016249, 0.00089878], [0.0008247999999999999, 0.0]),
+    ];
+    for (a, b, c) in cases {
+        let mut sk = Sketch::new();
+        let mut conic = |x: [f64; 3], y: [f64; 3]| {
+            let [s, apex, e] = [0, 1, 2].map(|i| sk.add_point(v(x[i], y[i]), None).unwrap());
+            sk.add_curve(CurveKind::Conic { a: s, b: e, apex, rho: 0.5 }, None).unwrap();
+        };
+        let (ax, bx, cx, c) = ([0.0, 1.2, 2.4], [2.0, 2.1, 2.2], [2.2, 3.1, 4.0], [b[2], c[0], c[1]]);
+        conic(ax, a);
+        conic(bx, b);
+        conic(cx, c);
+        for path in [[v(2.4, a[2]), v(2.4, 0.6), v(0.0, 0.6), v(0.0, 0.0)], [v(4.0, 0.0), v(4.0, 0.61), v(2.0, 0.61), v(2.0, b[0])]] {
+            for ends in path.windows(2) {
+                sk.add_line(ends[0], ends[1], None, None, None).unwrap();
+            }
+        }
+        // The apexes are in the middle, so x runs evenly along each parabola.
+        let height = |x: [f64; 3], y: [f64; 3], at: f64| {
+            let t = (at - x[0]) / (x[2] - x[0]);
+            y[0] * (1.0 - t) * (1.0 - t) + 2.0 * y[1] * t * (1.0 - t) + y[2] * t * t
+        };
+        let under = |x: [f64; 3], y: [f64; 3]| (x[2] - x[0]) * (y[0] + y[1] + y[2]) / 3.0;
+        // The two overlap from 2 to 2.4, above whichever parabola is higher.
+        let n = 40_000;
+        let step = 0.4 / f64::from(n);
+        let higher = (0..n)
+            .map(|k| 2.0 + (f64::from(k) + 0.5) * step)
+            .map(|at| height(ax, a, at).max(if at < 2.2 { height(bx, b, at) } else { height(cx, c, at) }) * step)
+            .sum::<f64>();
+        let want = (2.4 * 0.6 - under(ax, a)) + (2.0 * 0.61 - under(bx, b) - under(cx, c)) - (0.4 * 0.6 - higher);
+        let profiles = find_profiles(&sk);
+        let total: f64 = profiles.iter().map(|p| p.area).sum();
+        assert!((total - want).abs() < 1e-5, "{a:?}: {total}, not {want}");
+        for p in &profiles {
+            let outer = &p.region.outer;
+            // With its two corners exchanged, the lens runs the other way round.
+            assert!(outer.signed_area() > 0.0, "{a:?}: {:?} runs clockwise", outer.segs);
+        }
+    }
+}
+
+/// Two splines leave one corner almost together, and cross again before the shorter one ends in the
+/// open. Ordered at the corner by their bend, as a line and a curve are that cross back unseen, the
+/// walk took the wrong one and the large region was lost: only the sliver between the two was left
+/// (#36009).
+#[test]
+fn a_region_beside_two_splines_that_leave_one_corner_together_is_found() {
+    let long = [v(-2.645, -7.731), v(-0.256, -8.079), v(3.856, -7.539), v(5.885, -6.253)];
+    let short = [v(-2.645, -7.731), v(-1.017, -7.969), v(1.424, -7.785), v(3.46, -7.246)];
+    let around = [v(5.885, -6.253), v(6.0, 0.0), v(-3.0, 0.0), v(-2.645, -7.731)];
+    // Green's theorem on a cubic: the cross products of its control points, weighted.
+    let cross = |i: usize, j: usize| long[i].x * long[j].y - long[i].y * long[j].x;
+    let below = (6.0 * cross(0, 1) + 3.0 * cross(0, 2) + cross(0, 3) + 3.0 * cross(1, 2) + 3.0 * cross(1, 3) + 6.0 * cross(2, 3)) / 20.0;
+    let lines: f64 = around.windows(2).map(|w| (w[0].x * w[1].y - w[0].y * w[1].x) / 2.0).sum();
+    let want = below + lines;
+    for order in [[long, short], [short, long]] {
+        let mut sk = Sketch::new();
+        for spline in order {
+            let pts = spline.map(|p| sk.add_point(p, None).unwrap()).to_vec();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        for ends in around.windows(2) {
+            sk.add_line(ends[0], ends[1], None, None, None).unwrap();
+        }
+        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        let total: f64 = areas.iter().sum();
+        assert!(areas.iter().any(|a| (a - want).abs() < 0.02) && (total - want).abs() < 1e-3, "{areas:?}, not {want}");
+    }
+}
+
+/// An arc whose top is 2.6e-6 mm through the top side of a rectangle, and a second line on that side that
+/// starts on the arc, 7e-4 mm from its top. One corner stands for that start and the point below it
+/// on the side; by its tangent there the arc went on under the side, and the region under the arc was
+/// lost (#36009).
+#[test]
+fn a_region_under_an_arc_just_through_a_side_is_found_beside_a_line_on_the_side() {
+    let (left, right, spring, top) = (1.1959, 3.0041, 6.2489, 7.153);
+    for start in [v(2.100741215199205, 7.152992907305174), v(2.100741215199205, 7.153)] {
+        let mut sk = Sketch::new();
+        for (a, b) in [
+            (v(0.0, 0.0), v(4.2, 0.0)),
+            (v(4.2, 0.0), v(4.2, top)),
+            (v(4.2, top), v(0.0, top)),
+            (v(0.0, top), v(0.0, 0.0)),
+            (v(left, spring), v(left, 0.0)),
+            (v(right, spring), v(right, 0.0)),
+            (start, v(4.2, top + 8.780303122e-6)),
+        ] {
+            sk.add_line(a, b, None, None, None).unwrap();
+        }
+        let (rise, half) = (top + 2.58527654e-6 - spring, (right - left) / 2.0);
+        let radius = (half * half + rise * rise) / (2.0 * rise);
+        sk.add_arc(v(2.1, spring + rise - radius), v(right, spring), v(left, spring), [None; 3], None).unwrap();
+        // The arc is a half circle but for 2e-6 mm.
+        let want = (right - left) * spring + std::f64::consts::PI * half * half / 2.0;
+        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        assert!(areas.iter().any(|a| (a - want).abs() < 1e-4), "from {start:?}: no {want} in {areas:?}");
+        assert!((areas.iter().sum::<f64>() - 4.2 * top).abs() < 1e-4, "from {start:?}: {areas:?}");
+    }
+}
+
+/// Two splines that leave one corner at a small angle, up to 1.9e-3 mm apart, and cross once further on,
+/// 5.2e-3 mm2 between them. The one that gave up a corner has a chord there, a line to the next step,
+/// and moved onto the outline's other corner that made a second region (#36009).
+#[test]
+fn two_splines_that_cross_once_past_their_corner_bound_one_region() {
+    let mut sk = Sketch::new();
+    for spline in [
+        [v(27.6099, 0.0), v(27.4955, 3.4831), v(25.8209, 7.5438), v(23.2821, 11.3865)],
+        [v(27.6099, 0.0), v(27.4724, 3.9138), v(25.4026, 8.5385), v(22.3356, 12.7584)],
+    ] {
+        let pts = spline.map(|p| sk.add_point(p, None).unwrap()).to_vec();
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+    }
+    let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    // Integrated between the two cubics themselves, from the corner to the crossing at y = 4.198.
+    assert!(matches!(areas[..], [a] if (a - 0.0051765).abs() < 2e-4), "{areas:?}");
+}

@@ -375,8 +375,10 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
         // So is one past an end of the exact segment: a line that runs almost along an ellipse at
         // the end of its quarter meets the ellipse again on the next one, and moved there the
         // line has no length and the loop is open (#36009).
+        // Two exact runs have no plain end to move, so there it stays the corner.
+        let curves = matches!((ra, rb), (Run::Exact { .. }, Run::Exact { .. }));
         let crossing = refine_crossing(ra, rb, p0)
-            .filter(|(p, ta, tb)| p.dist(p0) < 1e-2 && ra.holds(*ta) && rb.holds(*tb))
+            .filter(|(p, ta, tb)| p.dist(p0) < 1e-2 && (curves || ra.holds(*ta) && rb.holds(*tb)))
             .or_else(|| project_junction(ra, rb, p0));
         match crossing {
             Some((p, ta, tb)) if p.dist(p0) < 1e-2 => {
@@ -399,10 +401,12 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
         }
     }
     // Corners at a curve's own end: the crossing further on, where the two cross back.
+    // Of a line and a curve only: the chords of two curves may cross several times about one crossing,
+    // and a region that has another of those corners would not follow.
     for a in 0..m {
         let b = (a + 1) % m;
         let crossing = match (runs.get(a), runs.get(b)) {
-            (Some(ra), Some(rb)) if a != b && (matches!(ra, Run::Exact { .. }) || matches!(rb, Run::Exact { .. })) => crossing_back(ra, rb),
+            (Some(ra), Some(rb)) if matches!(ra, Run::Exact { .. }) != matches!(rb, Run::Exact { .. }) => crossing_back(ra, rb),
             _ => None,
         };
         let Some((p, ta, tb)) = crossing else { continue };
@@ -442,7 +446,11 @@ fn crossing_back(a: &Run, b: &Run) -> Option<(Vec2, f64, f64)> {
     }
     let length = 2.0 * (angle / dk).abs();
     let near = corner + on.start_tangent() * length;
-    refine_crossing(a, b, near).filter(|(p, ta, tb)| p.dist(near) < 0.5 * length && a.holds(*ta) && b.holds(*tb))
+    // The outline's next corner on either side is a crossing of its own: moved there, a thin lens
+    // has no width left. A curve that gave up a corner has a chord there, a line too.
+    let start = a.start_geom().map(|(s, t)| s.point_at(t));
+    let inside = |p: Vec2| start.is_none_or(|q| q.dist(p) > TANGENT_JOIN_TOL) && b.end().dist(p) > TANGENT_JOIN_TOL;
+    refine_crossing(a, b, near).filter(|(p, ta, tb)| p.dist(near) < 0.5 * length && a.holds(*ta) && b.holds(*tb) && inside(*p))
 }
 
 /// How a cut of a curve merges with the cuts next to it, in order of precedence.
@@ -1165,20 +1173,27 @@ fn curvature(s: &Seg2) -> f64 {
 /// equal: a solved tangency leaves them that far apart either way, and the turn the round-off
 /// picked lost every region at a corner where two arcs leave along one line. Two pieces that meet
 /// again at their other ends cross back there, at a corner of its own, and not before: their
-/// tangents order them at both. Of equal turns the first in `leaving` is taken.
-fn first_turn<T: Copy>(back: f64, kt: f64, arriving: &Seg2, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
+/// tangents order them at both. Nor do two pieces of free-form curves cross back unseen: where
+/// their chords run is all the cuts know of either, and the curves themselves may be the other way
+/// round all along. `sampled` says a piece is of such a curve. A piece that runs back to the
+/// arriving one's start, though it leaves the corner parting from it, is on the side of its middle
+/// ([`beside`]). Of equal turns the first in `leaving` is taken.
+fn first_turn<T: Copy>(back: f64, kt: f64, arriving: &Seg2, sampled: bool, leaving: impl IntoIterator<Item = (Seg2, bool, T)>) -> Option<T> {
     // How far two pieces may cross back unseen, by the ends they run to.
-    let unseen = |a: Vec2, b: Vec2| if a.dist(b) <= TANGENT_JOIN_TOL { 0.0 } else { SAMPLE_TOL };
-    let (reach, from) = (chord(arriving), arriving.start());
+    let unseen = |a: (Vec2, bool), b: (Vec2, bool)| if a.1 && b.1 || a.0.dist(b.0) <= TANGENT_JOIN_TOL { 0.0 } else { SAMPLE_TOL };
+    let (reach, from) = (chord(arriving), (arriving.start(), sampled));
+    let way_back = arriving.reversed();
     // (clockwise turn from the way back, curvature, chord, tag, far end)
-    let mut turns: Vec<(f64, f64, f64, T, Vec2)> = Vec::new();
-    for (os, o) in leaving {
-        let (k, length, to) = (curvature(&os), chord(&os), os.end());
+    let mut turns: Vec<(f64, f64, f64, T, (Vec2, bool))> = Vec::new();
+    for (os, sampled, o) in leaving {
+        let (k, length, to) = (curvature(&os), chord(&os), (os.end(), sampled));
         let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
         // Leaving along the way back: just clockwise of it when it bends away to the right of
         // it, a whole turn round otherwise.
         if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(length), unseen(from, to)) {
             raw = if kt - k > 1e-12 { 0.0 } else { TAU };
+        } else if let Some(left) = beside(&os, &way_back) {
+            raw = if left < 0.0 { 0.0 } else { TAU };
         }
         turns.push((raw, k, length, o, to));
     }
@@ -1190,6 +1205,28 @@ fn first_turn<T: Copy>(back: f64, kt: f64, arriving: &Seg2, leaving: impl IntoIt
         .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2), unseen(t.4, f.4))))
         .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
         .map(|t| t.3)
+}
+
+/// How far the middle of `a` lies to the left of the middle of `b`, a line and an arc or two arcs
+/// between the same two corners that by their tangents and their bends part for good: the gap at a
+/// corner has turned those tangents past each other. `None` for any other two. A corner stands for
+/// ends up to 1e-5 mm apart: an arc rising 2.6e-6 mm above a line, cut 1.4e-3 mm from where it comes
+/// back to it, leaves that corner by its tangent under the line it is above all along (#36009).
+fn beside(a: &Seg2, b: &Seg2) -> Option<f64> {
+    // The bend of a free-form curve at its start says nothing of the rest of it.
+    if ![a, b].iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })) {
+        return None;
+    }
+    let gap = MERGE_TOL * 10.0;
+    let along = b.end() - b.start();
+    let length = along.length();
+    if a.start().dist(b.start()) > gap || a.end().dist(b.end()) > gap || length <= gap {
+        return None;
+    }
+    let turn = (a.start_tangent().angle() - b.start_tangent().angle() + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+    let off = along.cross(a.point_at(0.5) - b.point_at(0.5)) / length;
+    let parting = turn * (curvature(a) - curvature(b)) > 0.0;
+    (parting && turn.abs() * length <= 2.0 * gap && off.abs() > CROSSING_TOL).then_some(off)
 }
 
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
@@ -2990,6 +3027,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         }
         courses.get(h).and_then(|c| *c.get_or_init(|| course_of(h)))
     };
+    let sampled = |h: usize| edges.get(h / 2).is_some_and(|e| !e.analytic);
     let curve_end_index = if alive.iter().any(|&a| a) { CurveEndIndex::new(&curve_ends, tol) } else { CurveEndIndex::new(&[], tol) };
     let mut pass = 0;
     let kept = loops.len();
@@ -3054,9 +3092,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 let back = (-course(h).unwrap_or(seg).end_tangent()).angle();
                 let twin = h ^ 1;
                 let kt = course(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
-                let leaving =
-                    outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| course(o).map(|os| (os, o)));
-                let Some(next) = first_turn(back, kt, &seg, leaving) else {
+                let leaving = outgoing
+                    .get(to)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|&&o| o != twin)
+                    .filter_map(|&o| course(o).map(|os| (os, sampled(o), o)));
+                let Some(next) = first_turn(back, kt, &seg, sampled(h), leaving) else {
                     ok = false;
                     break;
                 };
@@ -4434,8 +4477,8 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             let next_tol = (best_next_dist + MERGE_TOL).min(tol);
             nearby.retain(|&(_, dist)| dist <= next_tol);
             nearby.sort_by_key(|&(k, _)| k);
-            let leaving = nearby.iter().filter_map(|&(k, _)| rest.get(k).map(|s| (*s, k)));
-            match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), &seg, leaving) {
+            let leaving = nearby.iter().filter_map(|&(k, _)| rest.get(k).map(|s| (*s, false, k)));
+            match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), &seg, false, leaving) {
                 Some(k) => cur = k,
                 None => break,
             }
@@ -5458,8 +5501,8 @@ mod tests {
                 }
                 corner = Some(end);
                 let next_tol = (best_next_dist + MERGE_TOL).min(tol);
-                let leaving = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).map(|k| (rest[k], k));
-                match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), &seg, leaving) {
+                let leaving = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).map(|k| (rest[k], false, k));
+                match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), &seg, false, leaving) {
                     Some(k) => cur = k,
                     None => break,
                 }
