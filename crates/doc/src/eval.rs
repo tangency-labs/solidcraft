@@ -5570,6 +5570,16 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             // body-copying sources (#32727) rebuild once.
             "nested-body-copy-undo-32727".hash(&mut h);
         }
+        if matches!(
+            &f.kind,
+            FeatureKind::Pattern { pattern: PatternKind::Rectangular { distance1, distance2, .. }, .. }
+            if *distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal
+        ) && doc.features.iter().take_while(|g| g.id != f.id).any(|g| matches!(g.kind, FeatureKind::Move { copy: false, .. }))
+        {
+            // Saved Patterns of features by Total Length after a Move, spaced by their sources'
+            // width as drawn before #38966, rebuild once.
+            "total-length-of-moved-source-38966".hash(&mut h);
+        }
     }
     if matches!(f.kind, FeatureKind::Move { rotate_about: Some(_), .. }) {
         // Saved turns about an edge of a moved component, made with another component active,
@@ -30514,6 +30524,27 @@ fn copy_plan<'a>(
     Ok(out)
 }
 
+/// Whether `src`'s tools, rebuilt on the model now, already stand where the Moves between it and
+/// timeline index `within` took what it is built from: a hole placed by references finds them
+/// there, and a Combine or a sheet lofted along edges is built from bodies one of those Moves
+/// moved. The bodies `src` changes are not what it is built from.
+fn rebuilt_where_moved(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>) -> bool {
+    if matches!(src.kind, FeatureKind::Hole { .. }) && !hole_references(src).is_empty() {
+        return true;
+    }
+    let (Some(from), to) = (doc.feature_index(src.id), within.unwrap_or(doc.features.len())) else {
+        return false;
+    };
+    let (_, mut changed) = feature_op(src);
+    let mut read = src.kind.input_bodies();
+    if let FeatureKind::Combine { target, tool_features, .. } = &src.kind {
+        changed.push(target.0.clone());
+        read.extend(tool_features.iter().flat_map(|id| st.feature_body_names(id.0)).map(str::to_string));
+    }
+    read.retain(|n| !changed.contains(n));
+    st.moved.iter().any(|(id, r)| doc.feature_index(*id).is_some_and(|i| i > from && i < to) && r.bodies.iter().any(|b| read.contains(b)))
+}
+
 /// Resolve occupied length into travel at rebuild time, so seed edits remain parametric.
 /// Rotate the actual bodies before asking for tight bounds: projecting their original
 /// axis-aligned boxes would overestimate the width of curved or oblique seeds.
@@ -30535,7 +30566,7 @@ fn pattern_total_extent(
     if *distance1 != D::CountTotal && *distance2 != D::CountTotal {
         return Ok(resolved);
     }
-    let PatternSources { bodies, placements, features, seed, .. } = sources;
+    let PatternSources { bodies, placements, features, seed, copier } = sources;
     if seed.is_some() {
         return Err(DocError::Invalid("total length requires body or feature seeds".into()));
     }
@@ -30568,6 +30599,14 @@ fn pattern_total_extent(
                 return Err(DocError::Invalid(format!("total length has no replayed geometry for feature `{}`; use Quantity and Pitch", src.name)));
             }
             let frame = tools_component(doc, src).map_or(crate::IDENTITY, |c| component_in(doc, component, c).unwrap_or(crate::IDENTITY));
+            // As the Moves before the pattern carried it, which its copies follow: a source turned
+            // since it was drawn is as wide as it is now (#38966).
+            let carry = if rebuilt_where_moved(doc, st, src, *copier) {
+                None
+            } else {
+                carried_once(vals, st, src, moves_since(doc, st, src, component, *copier))
+            };
+            let frame = carry.map_or(frame, |c| crate::mat_mul(&c, &frame));
             seeds.extend(tools.into_iter().map(|tool| (tool.body, frame)));
         }
     }
