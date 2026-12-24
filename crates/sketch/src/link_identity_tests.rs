@@ -2548,3 +2548,31 @@ fn a_saved_slotted_ring_keeps_all_six_arc_ids_when_both_edges_are_read_whole() {
     assert_eq!(profiles.len(), 1);
     assert!((profiles[0].area - (area(5.0) - area(3.5))).abs() < 1e-9, "{}", profiles[0].area);
 }
+
+/// #38882: the slotted ring's outer edge saved in three pieces, beside a round hole saved as its two
+/// halves. Read as one arc and one circle now, both keep all their pieces.
+#[test]
+fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
+    let c = Vec2::new(0.0, 0.0);
+    let (hole, r) = (Vec2::new(-2.0, 0.0), 1.0);
+    let (from, to) = (Vec2::new(24f64.sqrt(), 1.0), Vec2::new(24f64.sqrt(), -1.0));
+    let (top, bottom) = (Vec2::new(0.0, 5.0), Vec2::new(0.0, -5.0));
+    let (left, right) = (hole - Vec2::new(r, 0.0), hole + Vec2::new(r, 0.0));
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let chord = LinkGeom::Line(to, from);
+    let saved = [arc(c, from, top), arc(c, top, bottom), arc(c, bottom, to), chord.clone(), arc(hole, right, left), arc(hole, left, right)];
+    let mut sketch = Sketch::new();
+    let link = sketch.add_link(LinkKind::Project, face(), &saved).unwrap();
+    let ids = |sketch: &Sketch| sketch.link_curves(&link).iter().map(|index| sketch.curves[*index].id.clone()).collect::<Vec<_>>();
+    let before = ids(&sketch);
+    assert_eq!(before.len(), 6);
+
+    sketch.update_link(&link, &[LinkGeom::Circle(hole, r), chord, arc(c, from, to)]).unwrap();
+    assert_eq!(ids(&sketch), before);
+    // The disc less what the chord cuts off, with the hole and without.
+    let whole = 25.0 * (std::f64::consts::PI - 0.2f64.det_asin()) + 24f64.sqrt();
+    let mut areas: Vec<f64> = crate::find_profiles(&sketch).iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
+}

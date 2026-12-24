@@ -2,8 +2,9 @@
 
 Forms edits a low-resolution quad cage and evaluates a smooth Catmull–Clark
 surface. The normal editing view shows selectable points, edges and faces on
-the evaluated surface; the control cage is an optional display aid. Finishing
-a Form fits CAD surfaces and retains the editable source in the timeline.
+the evaluated surface. Under the Selection filter, **Edit: Cage** draws, picks and
+moves the control cage itself instead; **Surface** is the default. Finishing a
+Form fits CAD surfaces and retains the editable source in the timeline.
 
 This implementation is experimental. It is not a claim of complete parity
 with other workbenches or of general downstream kernel robustness.
@@ -69,6 +70,23 @@ and segments, or **CAD diagnostics** to run a CAD check.
    **Show Form transform values while dragging** in Design preferences to hide it.
    Desktop drags on refined forms process the latest transform target in the
    background. Release accepts the final target and Escape cancels the gesture.
+   Set **Edit** to **Cage**, under the Selection filter, to work on the control cage
+   beside the surface, as in the T-spline Surface editor. Its points, lines and
+   faces can be hovered, clicked, Shift- or Ctrl-clicked and dragged, and the
+   surface follows. Points and lines behind the Form are drawn fainter. A
+   click takes one of those only where no nearer part is, or with the Points or
+   Edges filter. A box or lasso takes the cage points inside it, on both sides
+   of the Form; with the Edges or Faces filter it takes those. The selection stays when you change between
+   Surface and Cage; a custom pivot is cleared.
+   The handles, numeric transforms, soft selection, snapping, symmetry, frozen
+   points and Undo work the same way. A dragged control point goes exactly where
+   it is put, so the surface moves less than the pointer. Shift-drag extrudes by
+   moving the new cage points by the drag. On a refined Form, the cage is the
+   one at the finest level. In Edit Face it is the face's own control points.
+   The insertion tools still pick on the surface. Cage is greyed out, with the
+   reason on hover, on a Form Surface, whose points lie on the face already, and
+   on a Form with a cap, a collapsed edge or an extruded trim wall, which no
+   control point holds. The choice lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
    The panel shows the active insertion tool's options until you cancel it.
