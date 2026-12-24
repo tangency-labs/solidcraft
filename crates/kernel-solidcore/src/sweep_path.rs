@@ -285,10 +285,7 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
         let mut hits = Vec::with_capacity(rails.len());
         for (rail, cursor) in rails.iter().zip(cursors.iter_mut()) {
             let Some((q, at)) = rail_crossing(rail, *p, *t, *cursor, tol) else {
-                let done = 100.0 * i as f64 / pts.len().saturating_sub(1).max(1) as f64;
-                return Err(KernelError::Invalid(format!(
-                    "a guide rail does not reach the path's plane {done:.0}% of the way along it: the rail has to run the whole length of the path"
-                )));
+                return Err(rail_falls_short(rail, pts, tangents, i));
             };
             *cursor = at;
             hits.push(q);
@@ -329,13 +326,38 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
     Ok(out)
 }
 
+/// The refusal for a rail that does not meet the plane of station `i`: where the rail ends
+/// between the planes of stations `i - 1` and `i`, how far along the path (in mm) it stops short
+/// of the path's end and how much of the path it covers, never rounded up to the whole path
+/// (solidcraft#33928); otherwise the share of the path whose planes it did reach.
+fn rail_falls_short(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], i: usize) -> KernelError {
+    let end = rail.last().copied().unwrap_or_default();
+    let (total, ends_between, reached) =
+        if rail.is_empty() { (0.0, None, 0.0) } else { cad_geom::polyline::polyline_stop_between(pts, tangents, i, end) };
+    let tail = "the rail has to run the whole length of the path";
+    let percent = |s: f64| if total > 0.0 { (100.0 * s / total).clamp(0.0, 99.9) } else { 0.0 };
+    match ends_between {
+        Some(s) => {
+            // A shortfall under the last shown digit is said as such, never as 0 mm.
+            let rounded = format!("{:.3}", total - s);
+            let rounded = rounded.trim_end_matches('0').trim_end_matches('.');
+            let short = if rounded == "0" { "less than 0.001" } else { rounded };
+            KernelError::Invalid(format!(
+                "a guide rail stops {short} mm short of the path's end (it reaches the path's plane {:.1}% of the way along it): {tail}",
+                percent(s)
+            ))
+        }
+        None => KernelError::Invalid(format!("a guide rail reaches the path's plane only {:.1}% of the way along it: {tail}", percent(reached))),
+    }
+}
+
 /// How guide rails turn and size a section (by columns): the way `along` (unit) turns onto
 /// `along_to`, the way across to the rail `across` (unit, square to `along`) turns onto
 /// `across_to` and sizes by `k`; the third way follows, sized by `k` as well ([`RailFit::Scale`])
 /// or kept ([`RailFit::Stretch`]). A sweep's stations and a loft's share it.
 pub(crate) fn rail_frame(along: Vec3, across: Vec3, along_to: Vec3, across_to: Vec3, k: f64, fit: RailFit) -> [Vec3; 3] {
     let k_other = match fit {
-        RailFit::Scale => k,
+        RailFit::Scale | RailFit::LeaningWarp => k,
         RailFit::Stretch => 1.0,
     };
     let (w0, w1) = (along.cross(across), along_to.cross(across_to));

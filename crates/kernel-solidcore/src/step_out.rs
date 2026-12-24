@@ -31,7 +31,7 @@ fn product_header(h: &StepHeader) -> product::Header {
         author: h.author.clone(),
         organization: h.organization.clone(),
         description: if h.description.is_empty() { "SolidCraft model".into() } else { h.description.clone() },
-        preprocessor_version: "SolidCraft".into(),
+        preprocessor_version: product::PREPROCESSOR.into(),
         originating_system: "SolidCraft".into(),
     }
 }
@@ -102,12 +102,23 @@ pub fn step_export_bodies_with_face_names(
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
 ) -> Result<StepExport> {
+    export_bodies_keeping(bodies, header, face_name, |_, _| false)
+}
+
+/// [`step_export_bodies_with_face_names`], each edge `keep_edge` picks (by body and record edge
+/// index) written even where it is a whole sphere's seam ([`product::bodies_keeping_edges`]).
+fn export_bodies_keeping(
+    bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<StepExport> {
     let _span = solidcraft_profile::span("kernel", "step_export_bodies");
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    let written =
-        product::bodies_with_face_names(bodies.iter().map(export_body).collect(), &product_header(header), face_name).map_err(kernel_error)?;
+    let written = product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge)
+        .map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
     let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
@@ -124,9 +135,10 @@ pub fn step_export_bodies_with_pmi(
     face_name: impl Fn(usize, usize) -> String,
     pmi: &StepPmi,
 ) -> Result<StepExport> {
-    let written = step_export_bodies_with_face_names(bodies, header, face_name)?;
-    let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
+    let kept = pmi::edges_named(&records, pmi);
+    let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
+    let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
     Ok(StepExport { text, ..written })
 }
@@ -200,6 +212,94 @@ mod tests {
         assert_eq!(hollow.shell_count(), 2);
         let text = crate::step_export(&[&hollow], "test").unwrap();
         assert_eq!(text.matches("BREP_WITH_VOIDS").count(), 1, "{text}");
+    }
+
+    /// #36258: whole spheres are written with a pole for their boundary instead of the seam run
+    /// out and back, wherever they are: a ball, a hollow ball and a ball void in a box. Each reads
+    /// back with its faces, volume and area, closed. A sphere face with a hole in it keeps its
+    /// edges, whether the hole misses the seam (its rim is a loop of its own) or cuts it.
+    #[test]
+    fn whole_spheres_are_written_bounded_by_a_pole_and_read_back() {
+        use std::f64::consts::PI;
+        let ball = |r: f64| crate::sphere(Vec3::ZERO, r).unwrap();
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let (volume, area) = (|r: f64| 4.0 / 3.0 * PI * r * r * r, |r: f64| 4.0 * PI * r * r);
+        let cube = crate::box_solid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        // A hole of radius 3 through the centre of a ball of radius 10.5 leaves a ring h high
+        // each way: 4/3 π h³, its sphere 4πRh and its wall 4πrh.
+        let (radius, r) = (10.5_f64, 3.0_f64);
+        let h = (radius * radius - r * r).sqrt();
+        let ring = (volume(h), 4.0 * PI * h * (radius + r));
+        let drill = |along: Vec3| crate::cylinder(along * -20.0, along, r, 40.0).unwrap();
+        // Each body, its volume and area, its faces and how many of them have a pole for a bound.
+        let cases = [
+            ("ball", ball(12.5), (volume(12.5), area(12.5)), 1, 1),
+            ("hollow ball", cut(&ball(12.5), &ball(10.0)), (volume(12.5) - volume(10.0), area(12.5) + area(10.0)), 2, 2),
+            ("void in a box", cut(&cube, &ball(10.0)), (64_000.0 - volume(10.0), 9600.0 + area(10.0)), 7, 1),
+            ("hole clear of the seam", cut(&ball(radius), &drill(Vec3::Y)), ring, 2, 0),
+            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 0),
+        ];
+        for (case, body, (volume, area), faces, poles) in cases {
+            let text = crate::step_export(&[&body], "test").unwrap();
+            assert_eq!(text.matches("VERTEX_LOOP(").count(), poles, "{case}: {text}");
+            let read = crate::step_import(&text).unwrap();
+            assert_eq!(read.bodies.len(), 1, "{case}");
+            assert!(read.bodies[0].closed && read.bodies[0].refused.is_none(), "{case}: {:?}", read.warnings);
+            let m = crate::measure(&read.bodies[0].body).unwrap();
+            assert_eq!(m.faces, faces, "{case}");
+            assert!((m.volume - volume).abs() < 1e-6 * volume, "{case}: volume {} for {volume}", m.volume);
+            assert!((m.area - area).abs() < 1e-6 * area, "{case}: area {} for {area}", m.area);
+        }
+    }
+
+    /// #36258: a sphere face that has any boundary besides its seam is written to the byte as it
+    /// was before whole spheres got a pole for theirs, which is how every edge is written when it
+    /// is asked for: a ball drilled clear of its seam or across it, and a ball on the end of a rod,
+    /// its rim beside the seam. A whole ball, which does change, shows the comparison can tell.
+    #[test]
+    fn spheres_with_a_hole_are_written_as_they_were() {
+        let ball = crate::sphere(Vec3::ZERO, 10.5).unwrap();
+        let rod = |along: Vec3, from: f64| crate::cylinder(along * from, along, 3.0, 40.0).unwrap();
+        let with = |tool: &Body, op: crate::BoolOp| crate::boolean(&ball, tool, op).unwrap().unwrap();
+        let cases = [
+            ("hole clear of the seam", with(&rod(Vec3::Y, -20.0), crate::BoolOp::Cut), true),
+            ("hole across the seam", with(&rod(Vec3::X, -20.0), crate::BoolOp::Cut), true),
+            ("ball on a rod", with(&rod(Vec3::Y, 0.0), crate::BoolOp::Union), true),
+            ("whole ball", ball.clone(), false),
+        ];
+        for (case, body, same) in cases {
+            let bodies = [ExportBody { name: "Ball".into(), body: &body, color: None }];
+            let written = |keep: bool| export_bodies_keeping(&bodies, &StepHeader::default(), |_, _| String::new(), |_, _| keep).unwrap().text;
+            let (now, before) = (written(false), written(true));
+            assert_eq!(now == before, same, "{case}: {now}");
+            assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");
+        }
+    }
+
+    /// A ball face's name and colour are the face's, written on it whatever bounds it. PMI on the
+    /// seam or on one of its ends has that edge or vertex to refer to: the seam is written then.
+    #[test]
+    fn a_whole_spheres_name_colour_and_seam_pmi_are_kept() {
+        let red = crate::FacePaint { face: 0, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None };
+        let paint = crate::Paint { opacity: 1.0, faces: vec![red], name: None, layer: None };
+        let ball = crate::sphere(Vec3::ZERO, 5.0).unwrap().with_paint(Some(paint));
+        let bodies = [ExportBody { name: "Ball".into(), body: &ball, color: None }];
+        let export = |items: Vec<PmiItem>| {
+            let pmi = StepPmi { datums: if items.is_empty() { vec![] } else { vec![PmiDatum { label: "A".into(), items }] }, ..StepPmi::default() };
+            step_export_bodies_with_pmi(&bodies, &StepHeader::default(), |_, _| "bearing".into(), &pmi).unwrap()
+        };
+        let counts = |text: &str| ["VERTEX_LOOP(", "EDGE_CURVE("].map(|n| text.matches(n).count());
+        let edge = PmiItem::Edge(PmiEdge { body: 0, edge: 0 });
+        let vertex = PmiItem::Vertex(PmiVertex { body: 0, vertex: 1 });
+        let face = PmiItem::Face(PmiFace { body: 0, face: 0 });
+        for (items, want) in [(vec![], [1, 0]), (vec![face], [1, 0]), (vec![edge], [0, 1]), (vec![vertex], [0, 1])] {
+            let written = export(items.clone());
+            assert_eq!(counts(&written.text), want, "{items:?}: {}", written.text);
+            assert!(written.text.contains("ADVANCED_FACE('bearing',"), "{items:?}");
+            let read = crate::step_import(&written.text).unwrap();
+            let paint = read.bodies[0].body.paint().unwrap();
+            assert_eq!(paint.faces.iter().map(|f| (f.face, f.color)).collect::<Vec<_>>(), [(0, [1.0, 0.0, 0.0])], "{items:?}");
+        }
     }
 
     /// The uncertainty a file states covers every edge and vertex of its bodies (#11997): STEP
@@ -1196,6 +1296,82 @@ mod tests {
         for (what, edit) in refused {
             assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
+    }
+
+    /// A closed surface (a full turn of a profile from the axis back to the axis, as a surface:
+    /// a can's side and both lids with nothing inside) is written as a surface, a
+    /// SHELL_BASED_SURFACE_MODEL of its CLOSED_SHELL, and read back as a surface of the same area,
+    /// not as a solid of the volume it encloses (#35269): the reader knows the file is ours by
+    /// its FILE_NAME preprocessor version.
+    #[test]
+    fn a_closed_surface_is_written_and_read_back_as_a_surface() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let profile = vec![
+            Seg2::Line { a: p(0.0, 0.0), b: p(5.0, 0.0) },
+            Seg2::Line { a: p(5.0, 0.0), b: p(5.0, 10.0) },
+            Seg2::Line { a: p(5.0, 10.0), b: p(0.0, 10.0) },
+        ];
+        let can = crate::revolve_sheet(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU).unwrap();
+        let skin = crate::as_surface(&can).unwrap();
+        assert!(skin.is_surface());
+        let text = crate::step_export(&[&skin], "test").unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 0, "{text}");
+        assert_eq!(text.matches("SHELL_BASED_SURFACE_MODEL(").count(), 1, "{text}");
+        assert_eq!(text.matches("CLOSED_SHELL(").count(), 1, "{text}");
+        let read = crate::step_import(&text).unwrap();
+        assert_eq!(read.bodies.len(), 1, "{:?}", read.warnings);
+        assert!(read.bodies[0].body.is_surface(), "read back as a solid: {:?}", read.warnings);
+        // pi r^2 for each lid and 2 pi r h for the side
+        let want = std::f64::consts::PI * (2.0 * 25.0 + 2.0 * 5.0 * 10.0);
+        let area = crate::measure(&read.bodies[0].body).unwrap().area;
+        assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
+        // The same surface model in another system's file is the solid it encloses, as other
+        // systems read a closed shell: pi r^2 h.
+        assert_eq!(text.matches("'SolidCraft','SolidCraft'").count(), 1, "{text}");
+        let foreign = text.replacen("'SolidCraft','SolidCraft'", "'Other','Other'", 1);
+        let read = crate::step_import(&foreign).unwrap();
+        assert_eq!(read.bodies.len(), 1, "{:?}", read.warnings);
+        assert!(!read.bodies[0].body.is_surface(), "another system's closed shell is a solid");
+        let volume = crate::measure(&read.bodies[0].body).unwrap().volume;
+        let want = std::f64::consts::PI * 25.0 * 10.0;
+        assert!((volume - want).abs() < 1e-6 * want, "{volume} vs {want}");
+        // The solid it was made from is still written as a solid.
+        let text = crate::step_export(&[&can], "test").unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{text}");
+    }
+
+    /// #35269: a closed all-void surface body exports to STEP as a `SHELL_BASED_SURFACE_MODEL`
+    /// over a `CLOSED_SHELL` (never `MANIFOLD_SOLID_BREP`), reads back as a closed surface body
+    /// with zero warnings (no false `OpenBody` defect), and exports to IGES as a top-level
+    /// closed shell (Type 514 Form 1) without Type 186.
+    #[test]
+    fn a_closed_surface_body_round_trips_through_step_and_writes_iges_closed_shell() {
+        let solid = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let surface = solid.as_closed_surface().unwrap();
+        assert!(surface.is_surface(), "all-void closed shell must be a surface");
+
+        let step = step_export_bodies(&[ExportBody { name: "Hull".into(), body: &surface, color: None }], &StepHeader::default()).unwrap();
+        assert!(!step.contains("MANIFOLD_SOLID_BREP("), "closed surface must not write MANIFOLD_SOLID_BREP:\n{step}");
+        assert!(step.contains("SHELL_BASED_SURFACE_MODEL('Hull',"), "missing SHELL_BASED_SURFACE_MODEL:\n{step}");
+        assert!(step.contains("CLOSED_SHELL("), "missing CLOSED_SHELL:\n{step}");
+        assert!(step.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{step}");
+        assert!(!step.contains("OPEN_SHELL("), "closed surface must not write OPEN_SHELL:\n{step}");
+
+        let imp = crate::step_in::step_import(&step).unwrap();
+        assert!(imp.warnings.is_empty(), "closed surface round-trip must emit no OpenBody warning: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1);
+        let back = &imp.bodies[0];
+        assert!(!back.closed && back.body.is_surface(), "re-imported closed surface became a solid");
+        assert!(back.body.topology().open_face_shells().is_empty(), "re-imported closed surface must remain closed");
+        let area = crate::measure(&back.body).unwrap().area;
+        assert!((area - 3800.0).abs() < 1e-6, "area {area} vs 3800.0");
+
+        let iges =
+            crate::iges_out::iges_export_bodies(&[ExportBody { name: "Hull".into(), body: &surface, color: None }], &StepHeader::default()).unwrap();
+        assert!(!iges.contains("186,"), "closed surface must not write IGES 186 solid:\n{iges}");
+        assert!(iges.contains("514,"), "closed surface must write IGES 514 shell:\n{iges}");
+        assert!(iges.lines().any(|l| l.len() >= 73 && &l[72..73] == "D" && l.starts_with("     514")), "missing 514 directory entry");
     }
 }
 

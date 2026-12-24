@@ -650,7 +650,10 @@ fn cusp_sides(
 /// returned and the rolled-over edge(s) are taken out of `between`. For one closed blend meeting
 /// itself (`ids.len() == 1`) with no edge between its ends on a side whose rail rolled onto a
 /// face beyond, that rolled face is returned so the section's end there is classified on it
-/// instead of the rolled-off face. `None` on every other side.
+/// instead of the rolled-off face. Two pieces of an edge split at a tangent seam
+/// (`FilletSolver::seam_split`) with no edge between them on a side, one of them rolled there,
+/// whose faces there are one face or the two faces of an edge: the first blend's face there.
+/// `None` on every other side.
 ///
 /// # Errors
 /// A reviewed `Defect` (`SM_ERR_NULL_POINTER`) without a solver surface; those of the
@@ -687,8 +690,13 @@ fn rolled_sides(
     if ids.len() != 2 {
         return Ok(out);
     }
+    // both blends pieces of an edge split at a tangent seam (`FilletSolver::seam_split`)
+    let mut seam_split = true;
+    for &id in ids {
+        seam_split &= live(solvers, id)?.seam_split;
+    }
     for ((slot, own), between) in out.iter_mut().zip(side).zip(between.iter_mut()) {
-        if between.is_empty() || between.len() > 2 {
+        if between.len() > 2 || (between.is_empty() && !seam_split) {
             continue;
         }
         let mut rolled = [None, None];
@@ -715,7 +723,21 @@ fn rolled_sides(
             continue;
         };
         let [r0, r1] = rolled;
-        if e0 != e1 || (r0.is_none() && r1.is_none()) {
+        if r0.is_none() && r1.is_none() {
+            continue;
+        }
+        // no edge between the blends on this side: the chain runs on through the vertex, an
+        // edge split where its ball's contact crosses a tangent seam
+        // ([`crate::blend::contact_crossings`]). The two blends roll on one face there, or on
+        // the two faces of that seam, which the section's end touches (the faces' normals one
+        // there): it ends on the first blend's face
+        if between.is_empty() {
+            if e0 == e1 || faces_share_edge(target, e0, e1)? {
+                *slot = Some(e0);
+            }
+            continue;
+        }
+        if e0 != e1 {
             continue;
         }
         let onto = e0;
@@ -752,6 +774,19 @@ fn rolled_sides(
         }
     }
     Ok(out)
+}
+
+/// Whether faces `a` and `b` share an edge.
+///
+/// # Errors
+/// Those of the topology queries.
+fn faces_share_edge(target: &Brep, a: FaceId, b: FaceId) -> Result<bool> {
+    for e in crate::topology::face::p4::edges(target, a, None, false, None)? {
+        if crate::topology::edge::faces(target, e, None)?.contains(&b) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not the fork's (tangency-labs/solidcraft#21940): on the closed blend's side whose one edge
@@ -1063,6 +1098,35 @@ impl FilletCorner {
             join_sides(target, &solver_eus, &all_eus)?
         };
         let rolled = rolled_sides(target, solvers, &solver_eu_solvers, &side, &mut between)?;
+        // The original seam is now internal to the shared support.
+        // The other rail meets the seam from the far end of this link.
+        let mut crossed = [None; 2];
+        for (idx, id) in solver_eu_solvers.iter().enumerate() {
+            let fs = live(solvers, *id)?;
+            if let Some(seams) = fs.crossed_seams {
+                for (((slot, edges), own), shared) in
+                    crossed.iter_mut().zip(&mut between).zip(side).zip(rolled)
+                {
+                    if shared.is_some() {
+                        continue;
+                    }
+                    let rail =
+                        fs.find_index_of_rail_on_face(target, own.get(idx).copied().flatten())?;
+                    let dest = need(
+                        fs.rolled_faces.get(rail).copied().flatten(),
+                        "missing crossed support",
+                    )?;
+                    let seam = need(seams.get(rail).copied(), "missing seam index")?;
+                    let first = if idx == 0 { Some(dest) } else { own[0] };
+                    let eu = need(
+                        crate::topology::edge::edgeuse_of_face(target, seam, first)?,
+                        "missing crossed seam",
+                    )?;
+                    *edges = vec![eu];
+                    *slot = Some(eu);
+                }
+            }
+        }
         let cusp = cusp_sides(
             k,
             target,
@@ -1135,24 +1199,28 @@ impl FilletCorner {
         for (ee, &s) in [first, other].iter().enumerate() {
             let fv = new_corner_vertex(k, pseudo, corner)?;
             if on_edge.get(s).copied().unwrap_or(false) {
-                let side_eu = find_side_edgeuse(
-                    target,
-                    *solver_eus.first().ok_or_else(|| {
-                        defect(
-                            OP,
-                            "the Join has no blended edge use, though it was checked above to \
+                let side_eu = if let Some(c) = crossed.get(s).copied().flatten() {
+                    c
+                } else {
+                    find_side_edgeuse(
+                        target,
+                        *solver_eus.first().ok_or_else(|| {
+                            defect(
+                                OP,
+                                "the Join has no blended edge use, though it was checked above to \
                              have one or two",
-                        )
-                    })?,
-                    *between.get(s).and_then(|b| b.first()).ok_or_else(|| {
-                        defect(
-                            OP,
-                            "the side of the Join on an edge has no edge between the blends, \
+                            )
+                        })?,
+                        *between.get(s).and_then(|b| b.first()).ok_or_else(|| {
+                            defect(
+                                OP,
+                                "the side of the Join on an edge has no edge between the blends, \
                              though it is on an edge where it has exactly one",
-                        )
-                    })?,
-                )?
-                .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?;
+                            )
+                        })?,
+                    )?
+                    .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?
+                };
                 let v = pseudo.fillet_vertex_mut(fv)?;
                 v.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu)));
                 v.set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);
