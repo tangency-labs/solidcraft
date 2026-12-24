@@ -765,6 +765,29 @@ fn a_boundary_surface_beside_a_tight_bend_stitches_to_both_sheets() {
     }
 }
 
+/// `boundary-beside-a-bend-0.71.0.sc`: the two sheets of [`sheets_cut_along_a_bend`] and the G1
+/// surface `Mid` between them, saved by SolidCraft 0.71.0, whose surface turns back over itself
+/// beside `Right`. The design opens as saved, the note says Mid came out differently, and Undo
+/// shows the new surface, which Stitch takes.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_folded_boundary_surface_saved_by_0_71_0_opens_as_saved_and_rebuilds_without_the_fold() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-beside-a-bend-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let area = |s: &mut Session| run(s, "model.faces", json!({"body": "Mid"}))["faces"][0]["area"].as_f64().unwrap_or(f64::NAN);
+    let saved = 50_408.133_949_979_21;
+    let shown = area(&mut s);
+    assert!((shown - saved).abs() < 1e-6 * saved, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Mid came out differently"), "{said}");
+    let kept = area(&mut s);
+    assert!((kept - saved).abs() < 1e-6 * saved, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    run(&mut s, "surface.stitch", json!({"bodies": ["Left", "Right", "Mid"]}));
+}
+
 /// #37172: two lofted sheets through the same splines, each cut by its own slanted plane, joined
 /// with G1 on both cut edges. A surface here either measures, or is refused because an edge
 /// would need a tolerance past the kernel's limit; it is never made and then unusable.
