@@ -3306,7 +3306,6 @@ fn a_body_in_two_pieces_shelled_inward_keeps_its_cavities_empty() {
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_piece_the_wall_fills_stays_solid_beside_a_block_with_a_cavity() {
     all_fixes();
-    let pi = std::f64::consts::PI;
     let joined = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
     let hollow = || {
         joined(
@@ -3322,12 +3321,12 @@ fn a_piece_the_wall_fills_stays_solid_beside_a_block_with_a_cavity() {
         (
             "a pin",
             make_cylinder([35.0, 5.0, 0.0], 1.5, 10.0).unwrap(),
-            pi * 22.5,
+            PI * 22.5,
         ),
         (
             "a ball",
             make_sphere([35.0, 5.0, 5.0], 1.5).unwrap(),
-            pi * 4.5,
+            PI * 4.5,
         ),
     ] {
         let b = joined(hollow(), piece, crate::BooleanOp::Union);
