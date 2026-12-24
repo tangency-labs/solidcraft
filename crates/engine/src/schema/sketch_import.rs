@@ -146,8 +146,7 @@ pub struct InsertDrawingKeys {
     /// plane, when no sketch is being edited (an edited sketch keeps its text as before). With
     /// `three_d` this is also the only way text comes in: flat, at each label's X and Y, placed
     /// like the rest, from the `layers` read and not from inside blocks. That sketch lies at the
-    /// mean height of the file's points, else the middle of the placed heights, else (a drawing of
-    /// text alone) at `at_z`. Both sketches are finished. Default: false.
+    /// mean height of the file's points, else the middle of the placed heights. Both sketches are finished. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_sketch: Option<bool>,
     /// Read only when no sketch is being edited: the plane of the new sketch, as `sketch.create`
