@@ -1219,9 +1219,15 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
 }
 
 /// The joints Joint Limits can open: those that move, by id, named as the joint lists name them.
+/// A suppressed joint moves nothing, so it is one of them only while it is picked.
 pub(crate) fn limit_choices(app: &SolveApp) -> Vec<(u64, String)> {
-    let joints = &app.session.doc.assembly.joints;
-    joints.iter().filter(|j| !j.suppressed && j.kind != JointKind::Rigid).map(|j| (j.id, joint_choice(&j.name, j.kind))).collect()
+    let joints = app.session.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid);
+    joints.filter(|j| !j.suppressed || app.tree.picked_joints.contains(&j.id)).map(|j| (j.id, joint_choice(&j.name, j.kind))).collect()
+}
+
+/// Whether a joint lets a part move, so that Reach Point has something to drag.
+pub(crate) fn any_joint_moves(app: &SolveApp) -> bool {
+    app.session.doc.assembly.joints.iter().any(|j| !j.suppressed && j.kind != JointKind::Rigid)
 }
 
 /// Edit Joint with its Limits section open (Joint Limits and the browser's Edit Joint Limits).

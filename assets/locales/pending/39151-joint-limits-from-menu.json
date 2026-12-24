@@ -32,13 +32,13 @@
   "ko": {
     "ui.joints_none_move": "아직 움직일 수 있는 관절이 없습니다. 먼저 관절 명령으로 추가하세요.",
     "ui.reach_by_dragging": "뷰에서 부품을 원하는 위치로 드래그하세요. 관절이 제한 범위 안에서 따라 움직입니다.",
-    "ui.reach_enable_drag": "부품을 이동하려면 탐색 모음에서 드래그를 없음 이외의 옵션으로 변경하세요.",
+    "ui.reach_enable_drag": "부품을 이동하려면 탐색 막대에서 '끌기'를 '없음' 이외의 옵션으로 변경하세요.",
     "ui.reach_finish_edit": "부품을 드래그하기 전에 현재 편집을 완료하거나 취소하세요."
   },
   "vi": {
     "ui.joints_none_move": "Chưa có khớp nối nào chuyển động được. Trước tiên hãy thêm một khớp nối.",
     "ui.reach_by_dragging": "Kéo chi tiết trong khung nhìn đến vị trí mong muốn. Các khớp nối của nó chuyển động theo, trong giới hạn của chúng.",
-    "ui.reach_enable_drag": "Để di chuyển chi tiết, hãy đổi mục Kéo trên thanh điều hướng từ Không sang tùy chọn khác.",
+    "ui.reach_enable_drag": "Để di chuyển chi tiết, hãy đổi mục Kéo trên thanh điều hướng từ “Không gì” sang tùy chọn khác.",
     "ui.reach_finish_edit": "Hoàn tất hoặc hủy chỉnh sửa hiện tại trước khi kéo chi tiết."
   },
   "zh": {

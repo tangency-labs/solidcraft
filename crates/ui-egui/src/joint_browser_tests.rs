@@ -1155,6 +1155,23 @@ fn suppressed_joints_are_still_editable_but_not_offered_for_motion() {
         assert!(h.app.dialog.is_none());
         assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
     }
+
+    // Picking it gives Reach Point nothing to drag.
+    h.app.tree.picked_joints = vec![hinge];
+    h.app.status = None;
+    h.app.start("joint.reach");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
+
+    // Joint Limits opens it while it is picked, also beside a joint that moves.
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    let glue = id(&h, "Glue");
+    for (picked, opens) in [(vec![], glue), (vec![hinge], hinge)] {
+        h.app.tree.picked_joints = picked;
+        h.app.start("joint.limits");
+        h.frames(3);
+        assert_eq!(limits_form(&mut h).editing, Some(opens));
+        crate::dialogs::cancel(&mut h.app);
+    }
 }
 
 /// #39151: Joint Limits started from the ribbon has no joint to work on. It opens the limits of the
