@@ -1,12 +1,16 @@
-//! The Notes panel (`ui.notes`, Ctrl+Shift+N): write a note on what is selected, see the
+//! The Notes panel (`ui.notes`): write a note on what is selected, see the
 //! design's notes, tick them off, and copy the open ones for an agent to work off.
 //!
 //! The panel is thin: every change runs a note command (`note.add`, `note.update`,
 //! `note.delete`), so notes are saved and undone like any other design change, and an agent
 //! reads the same notes with `note.list` over MCP.
 
+use std::collections::HashMap;
+
 use egui::RichText;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::{Note, NoteTarget, face_numbers};
 use solidcraft_ui_text::{format as trf, tr};
 
 use crate::SolveApp;
@@ -17,24 +21,19 @@ use crate::SolveApp;
 pub(crate) struct State {
     document: String,
     draft: String,
-    focus_draft: bool,
-    editing: Option<(u64, String)>,
+    editing: Option<(ObjectId, String)>,
     show_done: bool,
     /// Text the header action copies on the next frame (it runs without the egui context).
     copy_pending: Option<String>,
+    /// How high each note's row was when it was last drawn, and the list's width then: a row out
+    /// of view only takes its place.
+    row_heights: HashMap<ObjectId, f32>,
+    row_width: f32,
 }
 
 /// Show or hide the panel (`ui.notes`).
 pub(crate) fn toggle(app: &mut SolveApp) {
-    if let Err(reason) = crate::panel_runtime::toggle_notes(app, false) {
-        app.set_status(solidcraft_engine::panels::commands::error_text(reason), true);
-    }
-}
-
-/// Show the panel with the new note's text field focused: Add Note started by the user.
-pub(crate) fn open_for_new_note(app: &mut SolveApp) {
-    app.notes.focus_draft = true;
-    if let Err(reason) = crate::panel_runtime::toggle_notes(app, true) {
+    if let Err(reason) = crate::panel_runtime::toggle_notes(app) {
         app.set_status(solidcraft_engine::panels::commands::error_text(reason), true);
     }
 }
@@ -49,10 +48,9 @@ pub(crate) fn copy_for_agent(app: &mut SolveApp) {
 /// The panel's content.
 pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.notes.document != app.session.document_id {
-        // Requests made before the first frame (Add Note focusing the draft, a copy) survive.
+        // A copy asked for before the first frame survives.
         let copy_pending = app.notes.copy_pending.take();
-        let focus_draft = app.notes.focus_draft;
-        app.notes = State { document: app.session.document_id.clone(), copy_pending, focus_draft, ..State::default() };
+        app.notes = State { document: app.session.document_id.clone(), copy_pending, ..State::default() };
     }
     if let Some(text) = app.notes.copy_pending.take() {
         ui.ctx().copy_text(text);
@@ -64,7 +62,8 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_6);
     ui.separator();
 
-    let notes = app.session.doc.notes.clone();
+    let doc = app.session.doc.clone();
+    let notes = &doc.notes;
     let open = notes.iter().filter(|note| !note.done).count();
     ui.horizontal(|ui| {
         ui.label(RichText::new(trf("ui.notes_open_count", &[("open", &open.to_string()), ("all", &notes.len().to_string())])).color(t.text_dim));
@@ -82,11 +81,7 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.label(RichText::new(tr(if notes.is_empty() { "ui.notes_empty" } else { "ui.notes_all_done" })).color(t.text_dim));
     }
     let max = ui.available_height().max(t.control_height * 3.0);
-    let scroll = egui::ScrollArea::vertical().id_salt("notes-list").min_scrolled_height(0.0).max_height(max).show(ui, |ui| {
-        for note in shown {
-            note_row(app, ui, &t, note);
-        }
-    });
+    let scroll = egui::ScrollArea::vertical().id_salt("notes-list").min_scrolled_height(0.0).max_height(max).show(ui, |ui| rows(app, ui, &t, &shown));
 
     ui.add_space(t.space_6);
     let copy = crate::ui_kit::button(ui, tr("ui.notes_copy_for_agent"), crate::ui_kit::Button::Enabled(open > 0));
@@ -114,9 +109,6 @@ fn new_note(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens)
     }
     let field = crate::ui_kit::text_area(ui, tr("ui.notes_title"), id, &mut draft, 3, solidcraft_engine::doc::notes::MAX_NOTE_CHARS);
     crate::panel_runtime::register_content_focus(ui.ctx(), &field);
-    if std::mem::take(&mut app.notes.focus_draft) {
-        field.request_focus();
-    }
     let submit_key = field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
     let add = crate::ui_kit::button(ui, tr("ui.notes_add"), crate::ui_kit::Button::Enabled(!draft.trim().is_empty()));
     crate::panel_runtime::register_content_focus(ui.ctx(), &add);
@@ -129,8 +121,31 @@ fn new_note(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens)
     app.notes.draft = draft;
 }
 
+/// The list's rows. Only those in view are laid out and drawn (a design may hold 1,000 notes); the
+/// others take the height they had when last drawn, or a usual one until they have been.
+fn rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens, shown: &[&Note]) {
+    let width = ui.available_width();
+    if (app.notes.row_width - width).abs() > 0.5 {
+        // Its text wraps otherwise now.
+        app.notes.row_heights.clear();
+        app.notes.row_width = width;
+    }
+    let usual = t.control_height * 3.0;
+    let view = ui.clip_rect();
+    for note in shown {
+        let top = ui.cursor().top();
+        let height = app.notes.row_heights.get(&note.id).copied().unwrap_or(usual);
+        if top + height < view.top() || top > view.bottom() {
+            ui.add_space(height);
+            continue;
+        }
+        ui.push_id(note.id, |ui| note_row(app, ui, t, note));
+        app.notes.row_heights.insert(note.id, ui.cursor().top() - top);
+    }
+}
+
 /// One note: done box, text, what it is on, and its actions.
-fn note_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens, note: &solidcraft_engine::doc::Note) {
+fn note_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens, note: &Note) {
     ui.add_space(t.space_4);
     let editing = app.notes.editing.as_ref().is_some_and(|(id, _)| *id == note.id);
     ui.horizontal_top(|ui| {
@@ -150,7 +165,7 @@ fn note_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens,
                 }
                 ui.add(egui::Label::new(text).wrap());
             }
-            ui.label(RichText::new(where_text(note)).color(t.text_dim).size(t.font_caption));
+            ui.label(RichText::new(where_text(app, note)).color(t.text_dim).size(t.font_caption));
             if !editing {
                 ui.horizontal_wrapped(|ui| {
                     let show = crate::ui_kit::button(ui, tr("ui.notes_show"), crate::ui_kit::Button::Small);
@@ -182,7 +197,7 @@ fn note_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens,
 }
 
 /// The text field of the note being edited, with Save and Cancel.
-fn edit_row(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) {
+fn edit_row(app: &mut SolveApp, ui: &mut egui::Ui, id: ObjectId) {
     let Some((_, mut text)) = app.notes.editing.take() else { return };
     let field = crate::ui_kit::text_area(
         ui,
@@ -223,7 +238,7 @@ fn run(app: &mut SolveApp, id: &str, params: Value) -> bool {
 }
 
 /// Select what the note is on, so it lights up in the viewport.
-fn show_note(app: &mut SolveApp, note: &solidcraft_engine::doc::Note) {
+fn show_note(app: &mut SolveApp, note: &Note) {
     let point = [note.anchor.x, note.anchor.y, note.anchor.z];
     let item = match &note.target {
         Some(target) if target.kind == "body" => json!({ "type": "body", "name": target.body }),
@@ -236,29 +251,54 @@ fn show_note(app: &mut SolveApp, note: &solidcraft_engine::doc::Note) {
     run(app, "select.set", json!({ "items": [item] }));
 }
 
-/// What a note is on and where, for the list and for an agent.
-fn where_text(note: &solidcraft_engine::doc::Note) -> String {
+/// What a note is on and where, for the list: in the design's unit, a face by the number people read.
+fn where_text(app: &SolveApp, note: &Note) -> String {
+    let length = |mm| crate::prefs::format_length(mm, &app.session.doc.units, app.preferences.length_decimals);
+    let at = format!("({}, {}, {})", length(note.anchor.x), length(note.anchor.y), length(note.anchor.z));
+    on_and_at(note.target.as_ref().map(target_text), &at)
+}
+
+/// The same for an agent: in millimetres and with a face's index too, as the commands take them.
+fn where_for_agent(note: &Note) -> String {
     let at = format!("({:.1}, {:.1}, {:.1}) mm", note.anchor.x, note.anchor.y, note.anchor.z);
-    match &note.target {
-        Some(target) => trf("ui.notes_where_target", &[("target", &target_text(&target.kind, &target.body, target.index)), ("at", &at)]),
-        None => trf("ui.notes_where_point", &[("at", &at)]),
+    let target = note.target.as_ref().map(|target| match (target.kind.as_str(), target.index) {
+        ("face", Some(index)) => named(target, &format!("{} (index {index})", face_numbers::number(index))),
+        _ => target_text(target),
+    });
+    on_and_at(target, &at)
+}
+
+fn on_and_at(target: Option<String>, at: &str) -> String {
+    match target {
+        Some(target) => trf("ui.notes_where_target", &[("target", &target), ("at", at)]),
+        None => trf("ui.notes_where_point", &[("at", at)]),
     }
 }
 
-fn target_text(kind: &str, body: &str, index: Option<usize>) -> String {
-    let key = match kind {
+/// What a note is on, as people read it.
+fn target_text(target: &NoteTarget) -> String {
+    let number = match (target.kind.as_str(), target.index) {
+        ("face", Some(index)) => face_numbers::number(index).to_string(),
+        (_, Some(index)) => index.to_string(),
+        (_, None) => String::new(),
+    };
+    named(target, &number)
+}
+
+fn named(target: &NoteTarget, number: &str) -> String {
+    let key = match target.kind.as_str() {
         "face" => "ui.notes_target_face",
         "edge" => "ui.notes_target_edge",
         "vertex" => "ui.notes_target_vertex",
         _ => "ui.notes_target_body",
     };
-    trf(key, &[("body", body), ("index", &index.map_or_else(String::new, |i| i.to_string()))])
+    trf(key, &[("body", &target.body), ("index", number)])
 }
 
 /// What a note made now would be on: the item the engine takes the anchor from.
 fn selection_target(app: &SolveApp) -> Option<String> {
     // The engine's rule, so the label names what `note.add` will save as the target.
-    solidcraft_engine::cmd::note_target_from_selection(&app.session).map(|t| target_text(&t.kind, &t.body, t.index))
+    solidcraft_engine::cmd::note_target_from_selection(&app.session).map(|t| target_text(&t))
 }
 
 /// The open notes, numbered, with what each is on, the design and how to tick them off.
@@ -271,7 +311,7 @@ fn agent_text(app: &SolveApp) -> String {
     }
     out.push('\n');
     for (n, note) in app.session.doc.notes.iter().filter(|note| !note.done).enumerate() {
-        out.push_str(&format!("{}. [note {}] {}\n", n + 1, note.id, where_text(note)));
+        out.push_str(&format!("{}. [note {}] {}\n", n + 1, note.id, where_for_agent(note)));
         for line in note.text.lines() {
             out.push_str(&format!("   {line}\n"));
         }
@@ -292,11 +332,70 @@ mod tests {
         h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Box"})).unwrap();
         h.app.run("select.set", json!({"items": [{"type": "face", "body": "Box", "point": [5.0, 10.0, 30.0]}]})).unwrap();
         h.app.run("note.add", json!({"text": "Bore this to 8.5"})).unwrap();
-        let done = h.app.run("note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "Already handled"})).unwrap()["note"].as_u64().unwrap();
+        let done = h.app.run("note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "Already handled"})).unwrap()["note"].clone();
         h.app.run("note.update", json!({"note": done, "done": true})).unwrap();
         let text = agent_text(&h.app);
         assert!(text.contains("Bore this to 8.5"));
         assert!(text.contains("Box"));
         assert!(!text.contains("Already handled"));
+    }
+
+    /// The list names a face by the number people read, counted from 1 (#34670); the copied text adds
+    /// the index the commands take.
+    #[test]
+    fn a_face_is_numbered_as_everywhere_else_and_the_agent_gets_its_index_too() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.run("select.set", json!({"items": [{"type": "face", "body": "Box", "point": [5.0, 10.0, 30.0]}]})).unwrap();
+        h.app.run("note.add", json!({"text": "Bore this"})).unwrap();
+        let index = h.app.session.doc.notes[0].target.as_ref().unwrap().index.unwrap();
+        assert_eq!(selection_target(&h.app).unwrap(), format!("face {} of \"Box\"", index + 1));
+        let note = h.app.session.doc.notes[0].clone();
+        assert!(where_text(&h.app, &note).starts_with(&format!("face {} of \"Box\" at ", index + 1)), "{}", where_text(&h.app, &note));
+        let copied = agent_text(&h.app);
+        assert!(copied.contains(&format!("face {} (index {index}) of \"Box\" at (5.0, 10.0, 30.0) mm", index + 1)), "{copied}");
+    }
+
+    /// The list reads in the design's unit; the copied text stays in millimetres, as commands read it.
+    #[test]
+    fn an_inch_design_lists_its_notes_in_inches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("note.add", json!({"anchor": [25.4, 50.8, -12.7], "text": "Here"})).unwrap();
+        h.app.session.doc_mut().units = "in".into();
+        h.app.preferences.length_decimals = 3;
+        let note = h.app.session.doc.notes[0].clone();
+        assert_eq!(where_text(&h.app, &note), "at (1.000 in, 2.000 in, -0.500 in)");
+        assert!(agent_text(&h.app).contains("at (25.4, 50.8, -12.7) mm"));
+    }
+
+    /// Of a long list only the rows in view are laid out, and scrolling reaches the last one.
+    #[test]
+    fn only_the_notes_in_view_are_drawn() {
+        let mut h = crate::scenario::Harness::new();
+        for k in 0..200 {
+            h.app.run("note.add", json!({"anchor": [k, 0, 0], "text": format!("Note number {k}.")})).unwrap();
+        }
+        let ctx = egui::Context::default();
+        solidcraft_theme::apply(&ctx);
+        let drawn = |h: &mut crate::scenario::Harness, scroll: f32| {
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0))), ..Default::default() };
+            h.app.notes.row_heights.clear();
+            let _ = ctx.run_ui(input, |ui| {
+                let notes = h.app.session.doc.clone();
+                let shown: Vec<&Note> = notes.notes.iter().collect();
+                let t = solidcraft_theme::Tokens::get();
+                egui::ScrollArea::vertical().vertical_scroll_offset(scroll).show(ui, |ui| rows(&mut h.app, ui, &t, &shown));
+            });
+            let mut seen: Vec<u64> =
+                h.app.session.doc.notes.iter().filter(|n| h.app.notes.row_heights.contains_key(&n.id)).map(|n| n.anchor.x as u64).collect();
+            seen.sort_unstable();
+            seen
+        };
+        let first = drawn(&mut h, 0.0);
+        assert!(first.first() == Some(&0) && first.len() < 30, "{first:?}");
+        // Rows not drawn yet take the usual height, so the last ones are here.
+        let last = drawn(&mut h, 200.0 * solidcraft_theme::Tokens::get().control_height * 3.0 - 300.0);
+        assert!(last.last() == Some(&199) && last.len() < 30, "{last:?}");
     }
 }

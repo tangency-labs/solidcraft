@@ -3728,14 +3728,8 @@ impl SolveApp {
             }
             return;
         }
-        // The Notes panel; Add Note started from the palette or ribbon opens it with the
-        // text field focused, since a note needs its text (programmatic calls pass it).
         if id == "ui.notes" {
             notes_panel::toggle(self);
-            return;
-        }
-        if id == "note.add" {
-            notes_panel::open_for_new_note(self);
             return;
         }
         if matches!(id, "form.blend.import" | "form.blend.export") {
@@ -7998,7 +7992,6 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "component.move_features",
     "component.relink",
     "drawing.sketch.create",
-    "note.add",
     "occurrence.properties",
     "select.filter",
     "select.mode",

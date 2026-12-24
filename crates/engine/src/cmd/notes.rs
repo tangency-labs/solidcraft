@@ -55,7 +55,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("ui.notes", "Toggle Notes", crate::checked!("ui.notes", notes_panel))
         .any_part()
         .icon("text")
-        .key("Ctrl+Shift+N")
         .noundo()
         .doc_only()
         .contract(&PANEL)

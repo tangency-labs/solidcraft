@@ -1220,9 +1220,9 @@ fn sync_bom(app: &mut crate::SolveApp) -> PanelResult<()> {
 
 /// Show the Notes panel and bring it to the front, or close it when it is already in front.
 /// A saved layout from before the panel existed gets it opened on its default side.
-pub(crate) fn toggle_notes(app: &mut crate::SolveApp, force_open: bool) -> PanelResult<()> {
+pub(crate) fn toggle_notes(app: &mut crate::SolveApp) -> PanelResult<()> {
     let Some(integration) = app.panel_runtime.as_ref() else {
-        app.ui.show_notes = force_open || !app.ui.show_notes;
+        app.ui.show_notes = !app.ui.show_notes;
         return Ok(());
     };
     let id = InstanceId::new(Product::Notes.id())?;
@@ -1230,8 +1230,7 @@ pub(crate) fn toggle_notes(app: &mut crate::SolveApp, force_open: bool) -> Panel
     let mutations = match layout.instance(&id) {
         Ok(panel) => {
             let section = layout.containing(&id).ok();
-            let reveal =
-                force_open || !app.ui.show_notes || !panel.requested_open || section.is_some_and(|section| section.collapsed || section.active != id);
+            let reveal = !app.ui.show_notes || !panel.requested_open || section.is_some_and(|section| section.collapsed || section.active != id);
             if reveal {
                 let section_id = section.map_or_else(|| panel.memory.section.clone(), |section| section.id.clone());
                 let mut mutations = Vec::new();
