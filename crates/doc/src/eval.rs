@@ -19857,8 +19857,8 @@ fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx
 /// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
 /// on body `mb` when its stored name finds nothing: the same edge on another copy of a pattern, where
 /// a cut through one copy cuts another now (see [`crate::name_lookup::edge_on_another_copy`]), else,
-/// although both its faces are still there, see [`crate::naming::successor_edge`]. Never an edge another of the blend's names still finds,
-/// nor one in `replaced`, which earlier lost names took.
+/// although both its faces are still there, see [`crate::naming::successor_edge`]. Never an edge
+/// another of the blend's names still finds, nor one in `replaced`, which earlier lost names took.
 fn replaced_blend_edge(
     doc: &Document,
     mb: &ModelBody,
@@ -19886,8 +19886,9 @@ fn replaced_blend_edge(
 
 /// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it
 /// does: the named edge, or, when the name finds nothing, the edge that took its place (on another
-/// copy of a pattern, or on one of its faces, both still there). An edit dialog shows that edge rather than whatever the
-/// stale pick now lies on (a corner where three edges meet, or another edge). `None`: not by name.
+/// copy of a pattern, or on one of its faces, both still there). An edit dialog shows that edge
+/// rather than whatever the stale pick now lies on (a corner where three edges meet, or another
+/// edge). `None`: not by name.
 pub fn blend_edge_by_name(doc: &Document, mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
