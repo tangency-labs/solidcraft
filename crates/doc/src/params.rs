@@ -17,6 +17,9 @@ use crate::sheet::rule_references;
 use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 
+/// Most rows a refused import names one by one.
+const MOST_ROWS_NAMED: usize = 10;
+
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
 /// keeps bare numbers in mm whatever the design's units.
@@ -109,6 +112,30 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// The feature's typed values, as (label, expression): its inputs and placement coordinates in
+    /// a fixed order, and a Tab and Slot's seed, which is no parameter.
+    pub fn values(&self) -> Vec<(&'static str, &str)> {
+        let mut v = Vec::new();
+        self.walk_exprs(&mut |(label, e, ..)| v.push((label, e.as_str())));
+        if let FeatureKind::TabSlot { seed: Some(seed), .. } = self {
+            v.push(("Seed", seed.as_str()));
+        }
+        v
+    }
+
+    /// The feature's values that `saved`, the same feature before an edit, does not hold in the same
+    /// place, as (label, expression): inputs and placement coordinates. Where the edit gave the
+    /// feature more or fewer values, one is held when `saved` has it under the same label.
+    pub fn values_changed_from(&self, saved: &FeatureKind) -> Vec<(&'static str, &str)> {
+        let (now, before) = (self.values(), saved.values());
+        let same_places = now.iter().map(|(label, _)| label).eq(before.iter().map(|(label, _)| label));
+        now.into_iter()
+            .enumerate()
+            .filter(|(i, value)| if same_places { before.get(*i) != Some(value) } else { !before.contains(value) })
+            .map(|(_, value)| value)
+            .collect()
     }
 
     /// Every expression the feature uses: its inputs, then a primitive's placement coordinates.
@@ -470,7 +497,7 @@ impl Document {
 
     /// Whether `n` names an actual parameter row (stored user/model parameter, text parameter,
     /// named feature input or driven dimension), excluding namespace folders.
-    pub(crate) fn has_parameter(&self, n: &str) -> bool {
+    pub fn has_parameter(&self, n: &str) -> bool {
         self.param(n).is_some()
             || self.text_param(n).is_some()
             || self.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
@@ -1078,10 +1105,11 @@ impl Document {
         out
     }
 
-    /// Import user parameters (CSV with a header, or JSON `[{name, expression, unit?, comment?}]`):
-    /// existing ones are updated, new ones added, all checked before anything changes.
+    /// Import user parameters (CSV with a header, or JSON `[{name, expression, unit?, comment?,
+    /// favorite?}]`): existing ones are updated, new ones added, all checked before anything
+    /// changes. A `favorite` column or field, which export writes, sets or clears the favourite mark.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
-        let rows: Vec<(String, String, Option<String>, Option<String>)> = if text.trim_start().starts_with('[') {
+        let rows: Vec<ImportRow> = if text.trim_start().starts_with('[') {
             let v: serde_json::Value = serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
             v.as_array()
                 .ok_or_else(|| DocError::Invalid("parameters JSON must be a list".into()))?
@@ -1093,35 +1121,50 @@ impl Document {
                         s("expression").or_else(|| s("value")).unwrap_or_default(),
                         s("unit"),
                         s("comment"),
+                        match r.get("favorite") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(serde_json::Value::Bool(b)) => Some(*b),
+                            Some(other) => Some(favorite_mark(other.as_str().unwrap_or_default())?),
+                        },
+                        r.get("value").and_then(serde_json::Value::as_f64),
                     ))
                 })
                 .collect::<Result<_>>()?
         } else {
             let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
-            let header = csv_fields(records.next().unwrap_or_default())?;
+            let header_line = records.next().unwrap_or_default();
+            let separator = crate::csv::separator(header_line);
+            let header = csv_fields(header_line, separator)?;
             let col = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
             let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
                 return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
             };
-            let (ui, ci) = (col("unit"), col("comment"));
+            let (ui, ci, fi, vi) = (col("unit"), col("comment"), col("favorite"), col("value"));
             records
                 .filter(|record| !record.trim().is_empty())
                 .take(MAX_PARAMS + 1)
                 .map(|record| {
-                    let c = csv_fields(record)?;
+                    let c = csv_fields(record, separator)?;
                     let get = |i: Option<usize>| i.and_then(|i| c.get(i)).map(|s| s.trim().to_string());
                     let comment = ci.and_then(|i| c.get(i)).cloned();
-                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment))
+                    let favorite = match get(fi).filter(|mark| !mark.is_empty()) {
+                        Some(mark) => Some(favorite_mark(&mark)?),
+                        None => None,
+                    };
+                    // A spreadsheet may write the number back with a decimal comma.
+                    let value = get(vi).and_then(|v| v.replace(',', ".").parse().ok());
+                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite, value))
                 })
                 .collect::<Result<_>>()?
         };
         if rows.len() > MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
+        let own_values: BTreeSet<&str> = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)).collect();
         let mut row_by_name: BTreeMap<&str, usize> = BTreeMap::new();
         let mut previous_row = vec![None; rows.len()];
         let mut text_rows = vec![false; rows.len()];
-        for (index, (name, expression, unit, _)) in rows.iter().enumerate() {
+        for (index, (name, expression, unit, ..)) in rows.iter().enumerate() {
             // Validate before reference extraction, which caches expressions independently
             // of the document transaction.
             if expression.len() > 4096 {
@@ -1129,10 +1172,39 @@ impl Document {
             }
             previous_row[index] = row_by_name.insert(name, index);
             let was_text = previous_row[index].map_or(self.text_param(name).is_some(), |previous| text_rows[previous]);
-            text_rows[index] = unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
+            // A feature's own value is a number, whatever unit its row gives (`import_row`).
+            text_rows[index] = !own_values.contains(name.as_str()) && unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
         }
+        let imported = self.with_imported_rows(&rows, &text_rows);
+        // A table is typed too: `2 500 mm` in it would come in as 1000 mm. Nothing is guessed, and
+        // every such row is named, so that the file can be put right in one go. A table exported from
+        // an older design that holds such a product has the product in its `value` column too, so
+        // that row is what it says.
+        let is_product = |name: &str, given: Option<f64>| {
+            let read = imported.as_ref().ok().and_then(|(next, vals)| next.param_display_value(vals, name));
+            given.zip(read).is_some_and(|(given, read)| (given - read).abs() <= 1e-9 * read.abs())
+        };
+        let mut separated = rows.iter().zip(&text_rows).filter(|(_, is_text)| !**is_text).filter_map(|((name, expression, .., value), _)| {
+            let why = expr::thousands_separator(expression)?;
+            (!is_product(name, *value)).then(|| format!("`{name}`: {why}"))
+        });
+        let named: Vec<String> = separated.by_ref().take(MOST_ROWS_NAMED).collect();
+        if !named.is_empty() {
+            let more = match separated.count() {
+                0 => String::new(),
+                n => format!("; and {n} more"),
+            };
+            return Err(DocError::Expr(format!("{}{more}. Nothing was imported", named.join("; "))));
+        }
+        let (next, _) = imported?;
+        *self = next;
+        Ok(rows.into_iter().map(|(name, ..)| name).collect())
+    }
+
+    /// The design with an imported table's rows in it, all checked, and its values.
+    fn with_imported_rows(&self, rows: &[ImportRow], text_rows: &[bool]) -> Result<(Self, BTreeMap<String, Value>)> {
         let graph: Vec<_> =
-            rows.iter().zip(&text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
+            rows.iter().zip(text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
         let ordered_rows =
             import_order::order(&graph, expr::references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
 
@@ -1141,8 +1213,13 @@ impl Document {
         let mut next = self.clone();
         let (mut vals, _) = next.param_values();
         for index in ordered_rows {
-            let (n, e, u, c) = &rows[index];
+            let (n, e, u, c, ..) = &rows[index];
             next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
+        }
+        for (name, .., favorite, _) in rows {
+            if let Some(on) = favorite {
+                next.set_favorite(name.trim(), *on)?;
+            }
         }
         let numeric_order: BTreeMap<String, usize> =
             self.params.iter().map(|p| p.name.clone()).chain(rows.iter().map(|(n, ..)| n.clone())).enumerate().fold(
@@ -1162,7 +1239,6 @@ impl Document {
                 },
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let names = rows.iter().map(|(name, ..)| name.clone()).collect();
         let (vals, errors) = next.param_values();
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
@@ -1173,8 +1249,7 @@ impl Document {
             return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
         }
         next.check_driven_timeline()?;
-        *self = next;
-        Ok(names)
+        Ok((next, vals))
     }
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
@@ -1489,10 +1564,12 @@ impl Document {
         if namespace && parent.is_none() && self.name_taken(&name) {
             return Err(DocError::Invalid(format!("the name `{name}` is already used")));
         }
+        // An explicit id takes at most half of the range, so what is made after it stays in it.
+        let limit = crate::MAX_FEATURE_ID / 2;
         let id = match explicit_id {
             Some(id) => {
-                if id == 0 || id > crate::MAX_FEATURE_ID || id.checked_add(2).is_none() {
-                    return Err(DocError::Invalid(format!("parameter group id {id} is out of range")));
+                if id == 0 || id > limit {
+                    return Err(DocError::Invalid(format!("parameter group id {id} is out of range (1 to {limit})")));
                 }
                 if id < self.next_id || self.item_id_used(id) {
                     return Err(DocError::Invalid(format!("parameter group id {id} is already used or retired")));
@@ -1501,6 +1578,10 @@ impl Document {
             }
             None => self.next_item_id()?,
         };
+        // Opening a design drops a group past the largest id.
+        if id > crate::MAX_FEATURE_ID {
+            return Err(DocError::Invalid("too many items in the design".into()));
+        }
         let mut groups = self.user_parameter_groups.clone();
         let group = UserParameterGroup { id, name, parent, namespace };
         groups.groups.push(group.clone());
@@ -2678,6 +2759,18 @@ impl Document {
                 *e = r;
                 n += 1;
             }
+            // A Coil's sizing record (#31021) keeps the height as typed; its parameter follows
+            // the rename, as the coil's own inputs do.
+            if let FeatureKind::Coil { sizing: Some(sizing), .. } = &mut f.kind
+                && let Some(h) = &mut sizing.height
+            {
+                let r = numeric(h);
+                check_rewritten_len(old, new, h, &r, &format!("feature `{}` coil height", f.name))?;
+                if r != *h {
+                    *h = r.into();
+                    n += 1;
+                }
+            }
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                 n += rename_param_in_sketch_with(sketch, plan)?;
             }
@@ -3003,6 +3096,19 @@ impl Document {
     }
 }
 
+/// One row of an imported parameter table: name, expression, unit, comment, favourite mark, and
+/// the number in the `value` column beside an expression.
+type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>, Option<f64>);
+
+/// The `favorite` cell export writes: `true` or `false`.
+fn favorite_mark(text: &str) -> Result<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(DocError::Invalid(format!("`favorite` must be true or false, not `{other}`"))),
+    }
+}
+
 /// Split records or fields only outside quotes. A doubled quote toggles twice
 /// before the next separator, leaving it inside the same field.
 fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
@@ -3015,8 +3121,8 @@ fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
     })
 }
 
-fn csv_fields(record: &str) -> Result<Vec<String>> {
-    split_csv(record, ',')
+fn csv_fields(record: &str, separator: char) -> Result<Vec<String>> {
+    split_csv(record, separator)
         .map(|raw| {
             // `unguard` takes off the `'` an export put before a value a spreadsheet would run.
             let field = raw.trim();
@@ -3322,6 +3428,8 @@ pub(crate) mod param_rows_tests {
         static RULES_READ: Cell<usize> = const { Cell::new(0) };
         static WORDS_READ: Cell<usize> = const { Cell::new(0) };
         static TEXT_SEARCHES: Cell<usize> = const { Cell::new(0) };
+        static TEXTS_INDEXED: Cell<usize> = const { Cell::new(0) };
+        static TEXT_SCANS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// A search of the parameter list by name on this thread ([`Document::param`]).
@@ -3332,6 +3440,18 @@ pub(crate) mod param_rows_tests {
     /// A search of the text parameter list by name on this thread ([`Document::text_param`]).
     pub(crate) fn count_text_search() {
         TEXT_SEARCHES.set(TEXT_SEARCHES.get() + 1);
+    }
+
+    /// Text parameters put into a name index on this thread
+    /// ([`crate::text_params::TextLookup`]).
+    pub(crate) fn count_texts_indexed(n: usize) {
+        TEXTS_INDEXED.set(TEXTS_INDEXED.get() + n);
+    }
+
+    /// A scan of the text list for one name by a lookup on this thread
+    /// ([`crate::text_params::TextLookup`]).
+    pub(crate) fn count_text_scan() {
+        TEXT_SCANS.set(TEXT_SCANS.get() + 1);
     }
 
     /// A rule's expression read for the names it uses on this thread
@@ -3750,10 +3870,14 @@ pub(crate) mod param_rows_tests {
         doc.text_params =
             (0..texts).map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true }).collect();
         TEXT_SEARCHES.set(0);
+        TEXT_SCANS.set(0);
         let rows = doc.param_rows();
         // Reading the words of the 2000 built texts used to search the list once per name per
         // text, 2000 × 2000 at least; the index makes it none.
         assert_eq!(TEXT_SEARCHES.get(), 0, "{}", TEXT_SEARCHES.get());
+        // One lookup serves the whole listing, so it scans the list for its first names only, a
+        // fixed number however many texts there are; a lookup per text would scan it for each.
+        assert!(TEXT_SCANS.get() <= crate::text_params::SCANNED_NAMES, "{}", TEXT_SCANS.get());
         // Every text reads the same words and comes to the same text.
         let built: Vec<&ParamRow> = rows.iter().filter(|r| r.text.is_some()).collect();
         assert_eq!(built.len(), texts);
@@ -3763,6 +3887,66 @@ pub(crate) mod param_rows_tests {
         assert_eq!(h.used_by.len(), texts);
         assert_eq!(h.used_by.first().map(String::as_str), Some("t0"));
         assert_eq!(h.used_by.last().map(String::as_str), Some("t999"));
+    }
+
+    /// What `parameters.add` asks the document for a new text parameter: add it, evaluate the
+    /// numbers, and read what it comes to. Reading it built an index of every text parameter, so
+    /// adding many cost the square of their number on top of the rest (#29895). One text that
+    /// reads a number asks for fewer names than are indexed for, however long the list is.
+    #[test]
+    fn adding_a_text_parameter_indexes_no_thing_like_the_number_of_text_parameters() {
+        for texts in [10, 2000] {
+            let mut doc = Document::new("many texts");
+            doc.params = vec![Param { name: "h".into(), expr: "5 mm".into(), unit: "mm".into(), comment: String::new(), model: false }];
+            doc.text_params = (0..texts)
+                .map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true })
+                .collect();
+            TEXTS_INDEXED.set(0);
+            doc.add_user_param("added", "'S' + number(h, 0)", Some("text"), None).unwrap();
+            let (vals, _) = doc.param_values();
+            assert_eq!(doc.text_value("added", &vals).unwrap(), "S5");
+            assert_eq!(TEXTS_INDEXED.get(), 0, "{texts} texts: {}", TEXTS_INDEXED.get());
+        }
+    }
+
+    /// The names read by a scan and those read through the index, which takes over after a few
+    /// ([`crate::text_params::TextLookup`]), give the same texts and the same refusals (#29895).
+    #[test]
+    fn texts_read_the_same_before_and_after_the_names_are_indexed() {
+        let mut doc = Document::new("mixed");
+        doc.add_user_param("h", "5 mm", None, None).unwrap();
+        doc.add_user_param("t0", "'S' + number(h, 0)", Some("text"), None).unwrap();
+        // A chain far longer than the names found by a scan: each text reads the one before.
+        for i in 1..20 {
+            doc.add_user_param(&format!("t{i}"), &format!("t{} + '-' + number(h, 0)", i - 1), Some("text"), None).unwrap();
+        }
+        let (vals, _) = doc.param_values();
+        let chained = format!("S5{}", "-5".repeat(19));
+        TEXTS_INDEXED.set(0);
+        assert_eq!(doc.text_value("t19", &vals).unwrap(), chained);
+        assert_eq!(TEXTS_INDEXED.get(), 20, "the chain is read through the index");
+        assert_eq!(doc.text_value("t1", &vals).unwrap(), "S5-5");
+        assert_eq!(doc.eval_words("t19 + '/' + t0", &vals).unwrap(), format!("{chained}/S5"));
+        // A duplicate name adds nothing.
+        let before = doc.clone();
+        for (name, unit) in [("t3", Some("text")), ("h", Some("text")), ("t3", None)] {
+            let refused = doc.add_user_param(name, "'x'", unit, None).unwrap_err().to_string();
+            assert!(refused.ends_with(&format!("there is already a parameter `{name}`")), "{refused}");
+        }
+        assert!(doc == before);
+        // A loop is refused when it is read, before and after the index takes over.
+        doc.set_text_param("t0", "t19 + ''", None).unwrap();
+        for name in ["t0", "t19"] {
+            let refused = doc.text_value(name, &vals).unwrap_err().to_string();
+            assert!(refused.contains(&format!("in a circle: {name} → ")) && refused.ends_with(&format!(" → {name}")), "{refused}");
+        }
+        // Of two texts that share a name, as a design file can hold, the first is read, whether
+        // the name is found by a scan or through the index.
+        let text = |name: &str, text: &str, built: bool| TextParam { name: name.into(), text: text.into(), comment: String::new(), built };
+        let mut twice = Document::new("twice");
+        twice.text_params = vec![text("a", "first", false), text("a", "second", false)];
+        assert_eq!(twice.text_value("a", &vals).unwrap(), "first");
+        assert_eq!(twice.eval_words("a + ".repeat(12).trim_end_matches(" + "), &vals).unwrap(), "first".repeat(12));
     }
 
     /// User parameter `p0`, `rules` sheet metal rules and `rules` plastic rules, and `features`

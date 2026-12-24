@@ -3,6 +3,7 @@
 //! translation.
 
 use crate::Refused;
+use crate::interval::{Interval, norm3_upper, round_up};
 use crate::vector;
 use cad_values::Vec2;
 
@@ -108,6 +109,40 @@ pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, Refused> {
         return Err(Refused);
     }
     Ok(both)
+}
+
+/// Place both frames relative to the first translation and bound the distance
+/// lost to rounding the second translation.
+///
+/// # Errors
+/// [`Refused`] when either frame is non-affine or the result has no finite bound.
+pub fn recenter_pair(a: &Matrix, b: &Matrix) -> Result<([Matrix; 2], f64), Refused> {
+    let affine_column = |m: &Matrix| [m[0][3], m[1][3], m[2][3], m[3][3]] == [0.0, 0.0, 0.0, 1.0];
+    if !affine_column(a) || !affine_column(b) {
+        return Err(Refused);
+    }
+    let [x, y, z, _] = a[3];
+    let local = translation_between([x, y, z], [0.0; 3])?;
+    let a_local = then(a, &local)?;
+    let b_local = then(b, &local)?;
+    let coordinate_error = |first: f64, second: f64, rounded: f64| {
+        if first == second || first == 0.0 || second == 0.0 {
+            return 0.0;
+        }
+        let exact = Interval::point(second).sub(Interval::point(first));
+        round_up((rounded - exact.lo).max(exact.hi - rounded))
+    };
+    let [bx, by, bz, _] = b[3];
+    let [lx, ly, lz, _] = b_local[3];
+    let error = norm3_upper([
+        coordinate_error(x, bx, lx),
+        coordinate_error(y, by, ly),
+        coordinate_error(z, bz, lz),
+    ]);
+    if !error.is_finite() {
+        return Err(Refused);
+    }
+    Ok(([a_local, b_local], error))
 }
 
 /// `p` under `m`: `t + x a + y b + z c` per coordinate, summed in that order (`a`, `b`, `c` the
@@ -225,6 +260,38 @@ pub fn about(fixed: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Matrix {
         [z[0], z[1], z[2], 0.0],
         [t[0], t[1], t[2], 1.0],
     ]
+}
+
+/// The scale by `factors` along X, Y and Z, or along the images of X, Y and Z under the rotation
+/// `turn`, that keeps `fixed` where it is. Along a direction `t` by the factor `k` it adds
+/// `(k - 1) t tᵀ` to the identity, so a direction with the factor 1 stays exactly as it was.
+#[must_use]
+pub fn scaling(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+    let [kx, ky, kz] = factors;
+    let Some(turn) = turn else {
+        return [
+            [kx, 0.0, 0.0, 0.0],
+            [0.0, ky, 0.0, 0.0],
+            [0.0, 0.0, kz, 0.0],
+            [
+                fixed[0] * (1.0 - kx),
+                fixed[1] * (1.0 - ky),
+                fixed[2] * (1.0 - kz),
+                1.0,
+            ],
+        ];
+    };
+    let [x, y, z, _] = rows(turn);
+    let mut out = IDENTITY;
+    for (t, k) in [(x, kx), (y, ky), (z, kz)] {
+        let shares = [t[0], t[1], t[2], -vector::dot(t, fixed)];
+        for (row, share) in out.iter_mut().zip(shares) {
+            row[0] += share * t[0] * (k - 1.0);
+            row[1] += share * t[1] * (k - 1.0);
+            row[2] += share * t[2] * (k - 1.0);
+        }
+    }
+    out
 }
 
 /// Why [`rotation`] refuses a turn.
@@ -474,6 +541,47 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 mod tests {
     use super::*;
 
+    /// A quarter turn about Z sends X to Y, so the factor 2 of X acts along Y: (1, 3, 5) about
+    /// (1, 1, 0) goes to (1, 1 + 2·2, 5). Turned by a, the direction u = (cos a, sin a, 0) is
+    /// doubled and the one square to it stays.
+    #[test]
+    fn a_turned_scale_acts_along_the_turned_axes_and_keeps_its_point() {
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(p, q)| (p - q).abs() < 1e-12);
+        let fixed = [1.0, 1.0, 0.0];
+        let quarter = rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap();
+        let m = scaling(fixed, [2.0, 1.0, 1.0], Some(&quarter));
+        assert!(near(apply_point(&m, [1.0, 3.0, 5.0]), [1.0, 5.0, 5.0]));
+        let m = scaling(fixed, [2.0, 1.0, 1.0], None);
+        assert!(near(apply_point(&m, [3.0, 3.0, 5.0]), [5.0, 3.0, 5.0]));
+
+        let angle = std::f64::consts::FRAC_PI_6;
+        let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], angle).unwrap();
+        let (s, c) = crate::det::sin_cos(angle);
+        let m = scaling(fixed, [2.0, 1.0, 1.0], Some(&turn));
+        assert!(near(apply_point(&m, fixed), fixed));
+        assert!(near(
+            apply_point(&m, [1.0 + c, 1.0 + s, 0.0]),
+            [1.0 + 2.0 * c, 1.0 + 2.0 * s, 0.0]
+        ));
+        assert!(near(
+            apply_point(&m, [1.0 - s, 1.0 + c, 4.0]),
+            [1.0 - s, 1.0 + c, 4.0]
+        ));
+        assert!((linear_determinant(&m) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn recentring_encloses_a_displacement_smaller_than_one_ulp() {
+        let far = 9e11;
+        let small = 2.5e-5;
+        let a = translation_of([far, 0.0, 0.0]);
+        let b = translation_of([-small, 0.0, 0.0]);
+        let ([a_local, b_local], error) = recenter_pair(&a, &b).unwrap();
+        assert_eq!(a_local, IDENTITY);
+        assert_eq!(b_local[3], [-far, 0.0, 0.0, 1.0]);
+        assert!(error >= small && error < 2e-4, "{error}");
+    }
+
     /// The preimage undoes the similarity at every scale and turn, far points included.
     #[test]
     fn a_similarity_preimage_gives_each_point_back() {
@@ -642,6 +750,61 @@ pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matri
         [c1[0], c1[1], c1[2], 0.0],
         [c2[0], c2[1], c2[2], 0.0],
         [sx, sy, sz, 1.0],
+    ]
+}
+
+/// Whether the axis-aligned bounding box `min..=max` straddles or touches the plane through
+/// `origin` with normal `normal` (within `tol` along `normal`).
+#[must_use]
+pub fn aabb_straddles_plane(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: [f64; 3],
+    normal: [f64; 3],
+    tol: f64,
+) -> bool {
+    let mut lo_d = f64::INFINITY;
+    let mut hi_d = f64::NEG_INFINITY;
+    for &x in &[min[0], max[0]] {
+        for &y in &[min[1], max[1]] {
+            for &z in &[min[2], max[2]] {
+                let d = vector::dot(vector::sub([x, y, z], origin), normal);
+                lo_d = lo_d.min(d);
+                hi_d = hi_d.max(d);
+            }
+        }
+    }
+    lo_d <= tol && hi_d >= -tol
+}
+
+/// Proper rigid-body 3×4 transform (`[[f64; 4]; 3]`, row-major `[R | t]` for `solid.move`) that
+/// translates the center of `min..=max` to `[0, 0, 0]` and permutes/signs axes so extents satisfy
+/// `Lx >= Ly >= Lz` with `det(R) = +1` (never a reflection). When `flip_z` is `true`, applies an
+/// additional 180° rotation about the new X axis (`Y -> -Y`, `Z -> -Z`).
+#[must_use]
+pub fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f64; 4]; 3] {
+    let ext = vector::sub(max, min);
+    let center = vector::scaled(vector::add(min, max), 0.5);
+    let mut axes = [
+        (0usize, ext[0], [1.0, 0.0, 0.0]),
+        (1usize, ext[1], [0.0, 1.0, 0.0]),
+        (2usize, ext[2], [0.0, 0.0, 1.0]),
+    ];
+    axes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let r0 = axes[0].2;
+    let mut r1 = axes[1].2;
+    let mut r2 = axes[2].2;
+    if vector::triple_product(r0, r1, r2) < 0.0 {
+        r2 = vector::scaled(r2, -1.0);
+    }
+    if flip_z {
+        r1 = vector::scaled(r1, -1.0);
+        r2 = vector::scaled(r2, -1.0);
+    }
+    [
+        [r0[0], r0[1], r0[2], -vector::dot(r0, center)],
+        [r1[0], r1[1], r1[2], -vector::dot(r1, center)],
+        [r2[0], r2[1], r2[2], -vector::dot(r2, center)],
     ]
 }
 

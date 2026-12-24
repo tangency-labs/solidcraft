@@ -145,6 +145,8 @@ impl Fixture {
             edges,
             centre: false,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         }
     }
@@ -166,12 +168,14 @@ impl Fixture {
             decimals: 2,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
         self.d.validate().unwrap();
         id
@@ -421,7 +425,7 @@ fn a_variable_fillets_end_arcs_read_their_radius_face_on() {
     // A centre mark on the R3 end, through the same reading.
     let mark = f.d.allocate_id(&mut f.ids).unwrap();
     let edge = f.edge([80.0, 0.0, 27.0], [80.0, 3.0, 30.0]);
-    f.d.add_centre_marks([Arc::new(CentreMark { id: mark, view: right, edge, overshoot_mm: 2.0 })]);
+    f.d.add_centre_marks([Arc::new(CentreMark { id: mark, view: right, edge, overshoot_mm: 2.0, end_overshoot_mm: None })]);
     f.d.validate().unwrap();
     let m = f.s.doc.resolve_centre_marks(&f.s.model, &f.d, &[mark]).unwrap().remove(0);
     assert_eq!(m.status, Status::Ok, "{m:?}");
@@ -470,6 +474,8 @@ fn one_piece_of_a_name_is_that_edge() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
@@ -608,6 +614,8 @@ fn a_holes_centre_is_found_through_its_rim() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre = |f: &mut Fixture, direction| {
@@ -644,6 +652,8 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
         edges: vec![rim.name.clone()],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre =

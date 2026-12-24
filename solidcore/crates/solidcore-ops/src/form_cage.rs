@@ -4,8 +4,12 @@ use solidcore::form_cage as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
+pub mod pull;
+
+pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
+pub use kernel::smooth::{SmoothLevel, Smoothing};
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 pub use solidcore::geom::regularized_fit::solve as fit_displacements;
 use solidcore::geom::spline_interpolation;
@@ -62,6 +66,40 @@ pub fn project(
     let points = checked_controls(points)?;
     kernel::projection::project(&points, projection, direction.map(vec3), origin.map(vec3))
         .map(|points| points.into_iter().map(record_vec3).collect())
+}
+
+/// Smooth or Even out: step the moving points of each level toward the average of their
+/// neighbours along its edges; on rims and creases they slide along the given edges. Returns the
+/// points that moved, each with where it ends.
+pub fn smooth_points(
+    points: &[Vec3],
+    levels: &[SmoothLevel<'_>],
+    mode: Smoothing,
+    strength: f64,
+    iterations: usize,
+) -> solidcore::Result<Vec<(usize, Vec3)>> {
+    let points = checked_controls(points)?;
+    let moved = kernel::smooth::smooth_points(&points, levels, mode, strength, iterations)?;
+    Ok(moved
+        .into_iter()
+        .map(|(id, point)| (id, record_vec3(point)))
+        .collect())
+}
+
+/// Bridge: the points of the rings between two openings that `strands` join with `segments`
+/// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
+/// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,
+/// by the share `blend` from 0 (straight strands) to 1.
+pub fn bridge_rings(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    strands: &[[usize; 2]],
+    segments: usize,
+    blend: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let rings = kernel::bridge::bridge_rings(&points, faces, strands, segments, blend)?;
+    Ok(rings.into_iter().map(record_vec3).collect())
 }
 
 fn checked_controls(points: &[Vec3]) -> solidcore::Result<Vec<solidcore::Vec3>> {

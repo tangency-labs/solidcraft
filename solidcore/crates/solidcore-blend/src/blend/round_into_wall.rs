@@ -31,20 +31,32 @@
 //! carried on through the face, the trim a blend that overflows a face gets
 //! ([`crate::blend::fillet_overflow`]), here across a concave edge.
 //!
+//! A wall standing on a sphere (a ball with a leg, its flat's rim rounded beside the leg) has no
+//! one direction to sweep its foot along, so [`plan_on_spheres`] plans it apart, as a
+//! [`SphereWall`]: a box round the wall's foot, and how far the wall is carried on into the ball.
+//! The application takes the part within the box less the ball as the wall's solid, moves that
+//! solid's faces on the sphere inwards (an offset, which extends the walls), and goes on as
+//! above. [`sphere_faces`] and [`on_feet`] tell it that the solid it has is the wall's alone.
+//!
 //! | Rust          | What                                                                 |
 //! |---------------|----------------------------------------------------------------------|
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
+//! | [`plan_on_spheres`] | each wall loop on a sphere a picked edge's round can run into  |
+//! | [`SphereWall`] | the box round the loop and how far the wall is carried on           |
+//! | [`sphere_faces`] | the faces of the wall's solid on the sphere, and their outline    |
+//! | [`on_feet`]   | whether points of that outline lie on the loop                       |
 
-use crate::blend::fill_past_rim::{exact_ruling, Ruling, SQUARE};
+use crate::blend::fill_past_rim::{exact_implicit_of, exact_ruling, Ruling, SQUARE};
 use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface::p1::BSplineSurface;
-use crate::query::api_queries::{brep_bounding_box, edge_closest_point};
+use crate::query::api_queries::{brep_bounding_box, edge_closest_point, face_normal_at_edge};
+use crate::surface::implicit::Implicit;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -120,6 +132,11 @@ pub struct WallColumn {
     /// The box below's outline in the face's plane, a rectangle around the loop grown by the
     /// blend's size, corner to corner.
     pub box_corners: [Point3; 4],
+    /// Not the fork's: for an open run of walls all square to the face, a second outline to
+    /// try where the first gives nothing: only [`BESIDE`] of the size past the walls' feet, so
+    /// that another opening close beside the walls lies outside it ([`Self::drawn_in`]).
+    /// `None` for any other column.
+    pub beside: Option<[Point3; 4]>,
     /// A point of the loop, for messages.
     pub at: Point3,
     /// How near an edge of the part without the walls is to a picked edge's middle point to be
@@ -130,6 +147,99 @@ pub struct WallColumn {
     /// edges lie within it. The box below then reaches over the whole body
     /// ([`Self::box_corners`]), and the column is the body's material outside the loop.
     pub outside: bool,
+    /// Not the fork's (T-7242): an open run of feet of walls that are planes, at any slope
+    /// (an overhang leaning over the face, a wall whose feet close no loop). Each wall is
+    /// carried on through the face along its own slope, as the half-space on its material side
+    /// of its plane. The column is the slab below the face within [`Self::box_corners`], cut to
+    /// all the run's half-spaces together (the walls of one solid). Empty for a loop.
+    pub half_spaces: Vec<HalfSpace>,
+    /// How [`Self::half_spaces`] make the walls' material: `true` where it is their common
+    /// part (the walls bound a convex piece of material, an overhang with its end), `false`
+    /// where it is their union (the run wraps round a gap in the material, a window's sides).
+    pub convex: bool,
+}
+
+/// How far from square to the face a wall's slope must be to lean over it (one minus the
+/// cosine of the angle between the slope and the face's inward normal): about 0.08 degrees.
+pub const LEANS: f64 = 1e-6;
+
+/// How far past the feet of walls square to their face the outline [`WallColumn::beside`]
+/// reaches, in blend sizes. A blend between such walls ends on them, so any reach past them
+/// will do; another opening nearer than this is not told apart.
+pub const BESIDE: f64 = 0.125;
+
+impl WallColumn {
+    /// The column with its nearer outline ([`Self::beside`]), where it has one.
+    pub fn drawn_in(&self) -> Option<WallColumn> {
+        self.beside.map(|box_corners| WallColumn {
+            box_corners,
+            beside: None,
+            ..self.clone()
+        })
+    }
+
+    /// Whether `p` lies within the column's outline grown by `by`, seen along [`Self::up`]. A
+    /// NaN counts as within.
+    fn covers(&self, p: Point3, by: f64) -> bool {
+        let [c0, c1, _, c3] = self.box_corners;
+        [c1 - c0, c3 - c0].iter().all(|side| {
+            let long = side.length();
+            let along = (p - c0).dot(*side) / long;
+            !(along < -by || along > long + by)
+        })
+    }
+
+    /// Whether the column of an open run of square walls holds part of an edge of `picked` that
+    /// is not on its face, within the blend's `size` of its outline: the body's material given
+    /// back in the column would undo that edge's blend.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edges.
+    pub fn holds_another(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        picked: &[EdgeId],
+        size: f64,
+    ) -> Result<bool> {
+        if self.half_spaces.is_empty() || self.leans() {
+            return Ok(false);
+        }
+        for &e in picked {
+            if edge::faces(b, e, None)?.contains(&self.face) {
+                continue;
+            }
+            for i in 0..=2 * SAMPLES {
+                let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
+                if self.covers(p, size) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// Whether a wall of the column leans over its face: a half-space whose slope is more than
+    /// [`LEANS`] off square to the face. A column of walls all square to the face (a boss, a
+    /// cavity's sides) does not.
+    pub fn leans(&self) -> bool {
+        self.half_spaces
+            .iter()
+            .any(|h| -h.slope.dot(self.up) < 1.0 - LEANS)
+    }
+}
+
+/// One planar wall of an open run carried on through the face ([`WallColumn::half_spaces`]): a
+/// rectangle square to [`Self::slope`], one side along the wall's foot (extended well past its
+/// ends) and the rest on the wall's material side, swept along the slope by [`Self::length`]
+/// from above the face to below the column. Its side through the foot lies in the wall's plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HalfSpace {
+    /// The rectangle's sides, end to end.
+    pub pieces: Vec<WallPiece>,
+    /// In the wall's plane, square to its foot, down through the face (unit).
+    pub slope: Vec3,
+    /// How far the rectangle is swept along [`Self::slope`].
+    pub length: f64,
 }
 
 /// How a wall stands on the face: its foot a line, an arc of the cylinder about `axis`, or a
@@ -567,13 +677,300 @@ fn loops(b: &Brep, feet: &[EdgeId]) -> Result<Option<Vec<Loop>>> {
     Ok(Some(out))
 }
 
+/// Not the fork's (T-7242): a wall's foot on the face, and the planar wall standing on it.
+type Foot = (EdgeId, FaceId);
+
+/// Not the fork's (T-7242): the open runs `feet` (each a foot and its planar wall) grouped
+/// into runs joined end to end at their vertices.
+fn runs(b: &Brep, feet: &[Foot]) -> Result<Vec<Vec<Foot>>> {
+    let mut groups: Vec<(Vec<VertexId>, Vec<Foot>)> = Vec::new();
+    for &(g, w) in feet {
+        let ends = ends(b, g)?.map_or_else(Vec::new, |e| e.to_vec());
+        // the groups sharing an end with this foot are merged into its group, in their order
+        let (joined, mut kept): (Vec<_>, Vec<_>) = groups
+            .into_iter()
+            .partition(|(vs, _)| ends.iter().any(|v| vs.contains(v)));
+        let mut merged = (ends, vec![(g, w)]);
+        for (vs, es) in joined.into_iter().rev() {
+            merged.0.extend(vs);
+            merged.1.extend(es);
+        }
+        kept.push(merged);
+        groups = kept;
+    }
+    Ok(groups.into_iter().map(|(_, es)| es).collect())
+}
+
+/// Whether a foot of `run` meets an edge of `picked` on face `f` at a vertex: the blend runs
+/// into the walls at its edge's end, where the walls are carried on to cut it off. A run of
+/// walls beside the edge only (the face narrowing along it) is a tapered blend's, not this.
+fn run_meets_picked(b: &Brep, run: &[Foot], f: FaceId, picked: &[EdgeId]) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        let Some(qs) = ends(b, q)? else {
+            continue;
+        };
+        for &(g, _) in run {
+            if let Some(gs) = ends(b, g)? {
+                if gs.iter().any(|v| qs.contains(v)) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every edge of `picked` on face `f` is straight: every control point of its curve
+/// over its interval on the chord between its ends, to 1e-9 of the chord. The curve lies in the
+/// hull of its control points, so none between them is further off; an edge that waves about
+/// its chord and crosses it in the middle is not straight.
+fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        let a = edge_point(k, b, q, 0.0)?;
+        let z = edge_point(k, b, q, 1.0)?;
+        let chord = (z - a).length();
+        let Ok(d) = (z - a).unitize() else {
+            return Ok(false);
+        };
+        let Some(WallPiece::Nurbs { points, .. }) = nurbs_of(k, b, q, false)? else {
+            return Ok(false);
+        };
+        let on_chord = points.iter().all(|&[x, y, z, w]| {
+            let v = Point3::new(x, y, z) - a;
+            w > 0.0 && (v - d * v.dot(d)).length() <= 1e-9 * chord.max(1.0)
+        });
+        if !on_chord {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not the fork's (T-7242): the column of an open run of planar walls standing on face `f`
+/// (outward normal `up`) at any slope, each carried on through `f` along its own slope: a
+/// [`WallColumn`] with [`WallColumn::half_spaces`]. The box cut above the face goes round the
+/// feet and far enough into the walls' side for the blend. `None` where no foot is within
+/// [`REACH`] sizes of a picked edge of `f`, a foot is not straight, or a wall lies along `f`
+/// (no slope through it).
+#[allow(clippy::too_many_arguments)]
+fn half_space_column(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    up: Vec3,
+    run: &[Foot],
+    picked: &[EdgeId],
+    size: f64,
+    below: f64,
+) -> Result<Option<WallColumn>> {
+    let width = 2.0 * (REACH + ABOVE) * size;
+    // each foot: its ends, direction, the slope and the wall's material side
+    let mut walls = Vec::new();
+    let mut near = f64::INFINITY;
+    let mut outline = Vec::new();
+    let mut feet = Vec::new();
+    for &(g, w) in run {
+        let Ok((_, out)) = outward_plane(k, b, w) else {
+            return Ok(None);
+        };
+        let a = edge_point(k, b, g, 0.0)?;
+        let z = edge_point(k, b, g, 1.0)?;
+        let Ok(d) = (z - a).unitize() else {
+            return Ok(None);
+        };
+        // straight: the foot's middle on the chord (a plane's foot on a plane is a line)
+        let mid = edge_point(k, b, g, 0.5)?;
+        let chord = (z - a).length();
+        if ((mid - a) - d * (mid - a).dot(d)).length() > 1e-9 * chord.max(1.0) {
+            return Ok(None);
+        }
+        for i in 0..=SAMPLES {
+            let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
+            for &q in picked {
+                if edge::faces(b, q, None)?.contains(&f) {
+                    near = near.min(edge_closest_point(k, b, q, p)?.closest.distance);
+                }
+            }
+        }
+        // the slope: in the wall's plane, square to the foot, down through the face
+        let Ok(mut s) = out.cross(d).unitize() else {
+            return Ok(None);
+        };
+        if s.dot(up) > 0.0 {
+            s = -s;
+        }
+        let through = -s.dot(up);
+        if through < 1e-3 {
+            return Ok(None);
+        }
+        // the wall's material lies against its outward normal
+        let into = -out;
+        outline.push(WallPiece::Line { a, b: z });
+        feet.push(WallPiece::Line { a, b: z });
+        outline.push(WallPiece::Line {
+            a: a + into * width,
+            b: z + into * width,
+        });
+        walls.push((a, z, d, s, through, into));
+    }
+    if near > REACH * size {
+        return Ok(None);
+    }
+    // the walls' material: where every foot lies on the material side of every other wall,
+    // their common part; where every foot lies outside every other wall, their union; a run
+    // that does both is not planned
+    let mut inside = false;
+    let mut outside = false;
+    for (i, &(a, z, _, _, _, into)) in walls.iter().enumerate() {
+        for (j, &(b0, b1, ..)) in walls.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let mid = b0 + (b1 - b0) * 0.5;
+            let side = (mid - a).dot(into);
+            let scale = (z - a).length().max((b1 - b0).length()).max(size);
+            if side > 1e-9 * scale {
+                inside = true;
+            } else if side < -1e-9 * scale {
+                outside = true;
+            }
+        }
+    }
+    if inside && outside {
+        return Ok(None);
+    }
+    let convex = !outside;
+    let Some(&(at, ..)) = walls.first() else {
+        return Ok(None);
+    };
+    let Some(box_corners) = box_around(&outline, at, up, size) else {
+        return Ok(None);
+    };
+    let square = walls
+        .iter()
+        .all(|&(_, _, _, _, through, _)| through >= 1.0 - LEANS);
+    let beside = if square {
+        box_around(&feet, at, up, BESIDE * size)
+    } else {
+        None
+    };
+    // every half-space reaches well past the box, so their common part within the slab is
+    // cut by the walls' planes alone
+    let reach = box_corners
+        .iter()
+        .map(|c| (*c - at).length())
+        .fold(0.0_f64, f64::max);
+    let wide = 4.0 * reach + width;
+    let mut half_spaces = Vec::new();
+    for (a, z, d, s, through, into) in walls {
+        // started back along the slope until every corner is above the face, swept past
+        // ABOVE sizes below it for every corner
+        let rise = wide * into.dot(up);
+        let back = (-rise).max(0.0) / through + size / through;
+        let length = back + (ABOVE * size + rise.max(0.0) + size) / through;
+        let a0 = a + d * -wide + s * -back;
+        let z0 = z + d * wide + s * -back;
+        half_spaces.push(HalfSpace {
+            pieces: vec![
+                WallPiece::Line { a: a0, b: z0 },
+                WallPiece::Line {
+                    a: z0,
+                    b: z0 + into * wide,
+                },
+                WallPiece::Line {
+                    a: z0 + into * wide,
+                    b: a0 + into * wide,
+                },
+                WallPiece::Line {
+                    a: a0 + into * wide,
+                    b: a0,
+                },
+            ],
+            slope: s,
+            length,
+        });
+    }
+    Ok(Some(WallColumn {
+        face: f,
+        pieces: Vec::new(),
+        up,
+        below,
+        above: ABOVE * size,
+        box_corners,
+        beside,
+        at,
+        tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
+        outside: false,
+        half_spaces,
+        convex,
+    }))
+}
+
+/// The end points of the edges `picked`.
+///
+/// # Errors
+/// The kernel's errors reading the vertices.
+pub fn end_points(b: &Brep, picked: &[EdgeId]) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for &e in picked {
+        for v in ends(b, e)?.into_iter().flatten() {
+            points.push(vertex::point(b, v)?);
+        }
+    }
+    Ok(points)
+}
+
+/// Whether `p` is one of the end points `ends` ([`end_points`]), within `tolerance`.
+#[must_use]
+pub fn is_an_end(p: Point3, ends: &[Point3], tolerance: f64) -> bool {
+    ends.iter().any(|&q| (p - q).length() <= tolerance)
+}
+
+/// Whether the edges `found` of the body without the walls of `columns` run no further than the
+/// picked edges did, whose end points are `picked` ([`end_points`]), but within the columns'
+/// outlines, where the body's material is given back: an end elsewhere is that of an edge that
+/// was not picked, joined to a picked one where the wall between them was taken away (the next
+/// window's, at the same height), and its blend would stay on the body.
+///
+/// # Errors
+/// The kernel's errors reading the vertices.
+pub fn run_no_further(
+    b: &Brep,
+    found: &[EdgeId],
+    columns: &[WallColumn],
+    picked: &[Point3],
+) -> Result<bool> {
+    let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
+    Ok(end_points(b, found)?.iter().all(|&p| {
+        columns.iter().any(|c| c.covers(p, tolerance)) || is_an_end(p, picked, tolerance)
+    }))
+}
+
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
 /// application sweeps from it (the module docs). Empty where there is none.
+///
+/// `square_runs`: also open runs of walls all square to the face that a straight picked edge
+/// runs into at its end; without it only open runs with a wall leaning over the face are
+/// planned. The
+/// application asks for those last, after its other answers to the refusal: they would take
+/// the place of a different result there (a tapered blend, the corners of later edges).
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for no edges or a size not finite and positive; the kernel's
 /// errors reading the faces, edges and surfaces.
-pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Vec<WallColumn>> {
+pub fn plan(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+    square_runs: bool,
+) -> Result<Vec<WallColumn>> {
     if picked.is_empty() || !(size.is_finite() && size > 0.0) {
         return Err(invalid("no edges, or a size not finite and positive"));
     }
@@ -591,9 +988,12 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
             let Ok((origin, up)) = outward_plane(k, b, f) else {
                 continue;
             };
-            // the concave edges of the face not picked whose walls are ruled along its normal
+            // the concave edges of the face not picked whose walls are ruled along its normal;
+            // and (T-7242) those whose wall is a plane at any slope, each with that wall
             let mut feet = Vec::new();
             let mut walls = Vec::new();
+            let mut planar: Vec<Foot> = Vec::new();
+            let mut slanted: Vec<Foot> = Vec::new();
             for g in face4::edges(b, f, None, false, None)? {
                 if picked.contains(&g) || !is_concave_edge(k, b, g)? {
                     continue;
@@ -606,16 +1006,34 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                     continue;
                 };
                 if let Some(wall) = wall_of(k, b, *w, up)? {
+                    if matches!(wall, Wall::Plane) {
+                        planar.push((g, *w));
+                    }
                     feet.push(g);
                     walls.push(wall);
+                } else if outward_plane(k, b, *w).is_ok() {
+                    slanted.push((g, *w));
                 }
             }
-            if feet.is_empty() {
+            if feet.is_empty() && slanted.is_empty() {
                 continue;
             }
-            let Some(found) = loops(b, &feet)? else {
-                continue;
+            let found = if feet.is_empty() {
+                Some(Vec::new())
+            } else {
+                loops(b, &feet)?
             };
+            // feet that close no loop: those on planes are carried on as half-spaces (open
+            // runs), the rest are not planned. A run of walls all square to the face is planned
+            // only for straight picked edges on it: a curved edge's blend there ends square to
+            // the edge, short of the walls (tangency-labs/solidcore#3763), so it keeps the
+            // executive's answer
+            let leaning = slanted.clone();
+            let square_runs = square_runs && picked_edges_straight(k, b, f, picked)?;
+            let mut open = slanted;
+            if found.is_none() {
+                open.extend(planar);
+            }
             let corners = match corners {
                 Some(c) => c,
                 None => *corners.insert(brep_bounding_box(k, b, false)?.corners()),
@@ -625,6 +1043,18 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 .map(|c| (*c - origin).dot(up))
                 .fold(0.0_f64, f64::max)
                 + size;
+            for run in runs(b, &open)? {
+                let leans = run.iter().any(|foot| leaning.contains(foot));
+                if !(leans || (square_runs && run_meets_picked(b, &run, f, picked)?)) {
+                    continue;
+                }
+                if let Some(column) = half_space_column(k, b, f, up, &run, picked, size, below)? {
+                    columns.push(column);
+                }
+            }
+            let Some(found) = found else {
+                continue;
+            };
             for chain in found {
                 // within the blend's reach of a picked edge of this face
                 let mut near = f64::INFINITY;
@@ -704,12 +1134,252 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                     below,
                     above,
                     box_corners,
+                    beside: None,
                     at,
                     tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
                     outside,
+                    half_spaces: Vec::new(),
+                    convex: true,
                 });
             }
         }
     }
     Ok(columns)
+}
+
+/// How far a wall on a sphere is carried on into the ball, in round sizes. The rolling ball of
+/// radius `r` touches the sphere from inside, so its centre is `r` under it, and its contact with
+/// the flat face lies `r (1 + cos a)` under the sphere at most, `a` the angle of the material at
+/// the picked edge (`0 < a < pi`): less than `2 r` for every edge. What the round takes off lies
+/// between the sphere, the flat face up to that contact and the ball, and is nowhere deeper: the
+/// distance from the sphere's centre has no least value inside that region, the ball's arc stays
+/// under the same bound, and along the flat face the depth grows from the edge to the contact.
+pub const SPHERE_DEPTH: f64 = 2.0;
+
+/// How far past the wall's foot the box of a [`SphereWall`] reaches, in round sizes: its sides
+/// lie on no wall near the sphere. The box is sized from points sampled on the feet and is a
+/// choice, not a bound on them: where a foot leaves it, a side of the box cuts the sphere's face
+/// within the feet, the outline of [`sphere_faces`] has an edge off the feet, [`on_feet`] says
+/// so and the wall is not carried on.
+const SPHERE_BOX: f64 = 2.0;
+
+/// A wall standing on a sphere beside a picked edge, for the application to carry on into the
+/// ball (the module docs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SphereWall {
+    /// The spherical face the wall stands on.
+    pub face: FaceId,
+    /// The sphere's centre.
+    pub center: Point3,
+    /// The sphere's radius.
+    pub radius: f64,
+    /// The closed loop of concave edges of [`Self::face`] the wall stands on.
+    pub feet: Vec<EdgeId>,
+    /// The bottom of the box round the feet, a rectangle square to [`Self::up`].
+    pub box_corners: [Point3; 4],
+    /// From the sphere's centre through the middle of the feet (unit).
+    pub up: Vec3,
+    /// The box's height along [`Self::up`]: past the sphere's top within the loop.
+    pub height: f64,
+    /// The move of the wall's faces on the sphere along their outward normals, which point into
+    /// the ball: [`SPHERE_DEPTH`] sizes.
+    pub depth: f64,
+    /// How near a point is to an edge to lie on it, as [`WallColumn::tolerance`].
+    pub tolerance: f64,
+}
+
+/// The sphere face `f` lies on exactly, its centre and radius, where the material beside the
+/// face's edge `e` lies inside it; `None` for another surface or a hollow.
+fn ball_of(k: &Kernel, b: &mut Brep, f: FaceId, e: EdgeId) -> Result<Option<(Point3, f64)>> {
+    let Some(Implicit::Sphere { centre, radius }) = exact_implicit_of(k, b, f)? else {
+        return Ok(None);
+    };
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let out = face_normal_at_edge(k, b, e, f, outer)?.normal.value;
+    let from = edge_point(k, b, e, 0.5)? - centre;
+    Ok((radius > 0.0 && out.dot(from) > 0.0).then_some((centre, radius)))
+}
+
+/// Each closed loop of wall feet on a sphere that a round of `size` on the convex edges `picked`
+/// can run into (within [`REACH`] sizes of a picked edge of that sphere). Only what
+/// [`SPHERE_DEPTH`] holds for: the material inside the sphere, a sphere of more than that radius,
+/// and a flat face on the other side of each picked edge of it. The loop lies on less than a half
+/// of the sphere, so the sphere within it projects within its outline. Empty where there is none.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for no edges or a size not finite and positive; the kernel's
+/// errors reading the faces, edges and surfaces.
+pub fn plan_on_spheres(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Vec<SphereWall>> {
+    if picked.is_empty() || !(size.is_finite() && size > 0.0) {
+        return Err(invalid("no edges, or a size not finite and positive"));
+    }
+    let depth = SPHERE_DEPTH * size;
+    let mut out = Vec::new();
+    let mut seen: Vec<FaceId> = Vec::new();
+    for &e in picked {
+        for f in edge::faces(b, e, None)? {
+            if seen.contains(&f) {
+                continue;
+            }
+            seen.push(f);
+            let Some((center, radius)) = ball_of(k, b, f, e)? else {
+                continue;
+            };
+            if radius <= depth {
+                continue;
+            }
+            // the picked edges of this sphere, each with a flat face on its other side
+            let mut rims = Vec::new();
+            let mut flat = true;
+            for &q in picked {
+                let faces = edge::faces(b, q, None)?;
+                if faces.contains(&f) {
+                    rims.push(q);
+                    let mut others = faces.into_iter().filter(|g| *g != f);
+                    flat &= others
+                        .next()
+                        .is_some_and(|g| outward_plane(k, b, g).is_ok())
+                        && others.next().is_none();
+                }
+            }
+            if !flat {
+                continue;
+            }
+            let mut feet = Vec::new();
+            for g in face4::edges(b, f, None, false, None)? {
+                if !picked.contains(&g) && is_concave_edge(k, b, g)? {
+                    feet.push(g);
+                }
+            }
+            if feet.is_empty() {
+                continue;
+            }
+            for chain in loops(b, &feet)?.unwrap_or_default() {
+                let feet: Vec<EdgeId> = chain.into_iter().map(|(g, _)| g).collect();
+                if let Some(wall) = sphere_wall(k, b, f, (center, radius), feet, &rims, size)? {
+                    out.push(wall);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The [`SphereWall`] of the loop `feet` of face `f`, on the sphere of centre and radius `ball`;
+/// `None` where it is past the reach of the picked edges `rims` or on no half of the sphere.
+fn sphere_wall(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    ball: (Point3, f64),
+    feet: Vec<EdgeId>,
+    rims: &[EdgeId],
+    size: f64,
+) -> Result<Option<SphereWall>> {
+    let (center, radius) = ball;
+    let mut near = f64::INFINITY;
+    // the longest step between samples, added to the box's margin ([`SPHERE_BOX`]: no bound)
+    let mut step = 0.0_f64;
+    let mut points = Vec::new();
+    for &g in &feet {
+        let mut last: Option<Point3> = None;
+        for i in 0..=SAMPLES {
+            let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
+            for &q in rims {
+                near = near.min(edge_closest_point(k, b, q, p)?.closest.distance);
+            }
+            if let Some(last) = last {
+                step = step.max((p - last).length());
+            }
+            last = Some(p);
+            points.push(p);
+        }
+    }
+    if near > REACH * size {
+        return Ok(None);
+    }
+    let sum = points
+        .iter()
+        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, p| sum + (*p - center));
+    let Ok(up) = sum.unitize() else {
+        return Ok(None);
+    };
+    let low = points
+        .iter()
+        .map(|p| (*p - center).dot(up))
+        .fold(f64::INFINITY, f64::min);
+    if !(low.is_finite() && low > step) {
+        return Ok(None);
+    }
+    let grow = SPHERE_BOX * size + step;
+    let outline: Vec<WallPiece> = points
+        .iter()
+        .map(|&p| WallPiece::Line { a: p, b: p })
+        .collect();
+    let bottom = center + up * (low - grow);
+    let Some(box_corners) = box_around(&outline, bottom, up, grow) else {
+        return Ok(None);
+    };
+    Ok(Some(SphereWall {
+        face: f,
+        center,
+        radius,
+        feet,
+        box_corners,
+        up,
+        height: radius + grow - (low - grow),
+        // the wall's solid lies outside the ball: its normals on the sphere point to the centre
+        depth: SPHERE_DEPTH * size,
+        tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
+    }))
+}
+
+/// The faces of `b` on `wall`'s sphere, and the middle of each edge between one of them and a
+/// face off the sphere: their outline.
+///
+/// # Errors
+/// The kernel's, reading the faces and edges.
+pub fn sphere_faces(k: &Kernel, b: &Brep, wall: &SphereWall) -> Result<(Vec<FaceId>, Vec<Point3>)> {
+    let mut on = Vec::new();
+    for f in b.face_list().to_vec() {
+        if let Some(Implicit::Sphere { centre, radius }) = exact_implicit_of(k, b, f)? {
+            if (centre - wall.center).length() <= wall.tolerance
+                && (radius - wall.radius).abs() <= wall.tolerance
+            {
+                on.push(f);
+            }
+        }
+    }
+    let mut outline = Vec::new();
+    for e in b.edge_list().to_vec() {
+        let faces = edge::faces(b, e, None)?;
+        if faces.iter().any(|f| on.contains(f)) && !faces.iter().all(|f| on.contains(f)) {
+            outline.push(edge_point(k, b, e, 0.5)?);
+        }
+    }
+    Ok((on, outline))
+}
+
+/// Whether every one of `points` lies on a foot of `wall`, whose body `b` is.
+///
+/// # Errors
+/// The kernel's, measuring the points from the feet.
+pub fn on_feet(k: &Kernel, b: &mut Brep, wall: &SphereWall, points: &[Point3]) -> Result<bool> {
+    for &p in points {
+        let mut on = false;
+        for &g in &wall.feet {
+            on = on || edge_closest_point(k, b, g, p)?.closest.distance <= wall.tolerance;
+        }
+        if !on {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

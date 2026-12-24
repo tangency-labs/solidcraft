@@ -18,6 +18,7 @@
 //! | [`distance_to_surface`]      | `sm_DistanceToSurface`       |
 //! | [`edge_on_surface`]          | `sm_EdgeOnSurface`           |
 //! | [`creases`]                  | `sm_Creases`                 |
+//! | [`shallow_bore_creases`]     | none (#32233)                |
 //! | [`pieces_in_face`]           | `sm_PiecesInFace`            |
 //! | [`pieces_along_edges`]       | none (WR-717)                |
 //! | [`in_material`]              | `sm_InMaterial`              |
@@ -47,6 +48,10 @@
 //!   stops when none joins; the way round the face keeps the fork's bound (its edge
 //!   count). There is no recursion.
 //! - **Refusals.** `rcWhy` is the returned [`ExtendOutcome::Refused`] comment.
+
+mod shallow_bore;
+
+pub use shallow_bore::shallow_bore_creases;
 
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CliffInput, OverflowDrop, OverflowInput};
@@ -405,7 +410,7 @@ pub fn edge_on_continued_wall(
 
 /// Continues a cylindrical or conical wall face `f` of `body` ([`ContinuedWall::Cone`]) along
 /// its axis so its analytic surface domain covers all `points` (plus a small axial margin) as
-/// well as the face itself.
+/// well as the face itself, a cone no further than its apex.
 ///
 /// # Errors
 /// Propagates surface continuation and evaluation errors.
@@ -434,8 +439,17 @@ pub fn continued_cone_covering(
         s_max = smos_max(s_max, s);
     }
     let margin = 0.05 * smos_max(s_max - s_min, 1.0) + 10.0 * tol;
+    let (mut s_lo, mut s_hi) = (s_min - margin, s_max + margin);
+    // A cone ends at its apex: past it lies the other nappe, which is not the wall continued
+    // (a conical pit whose apex the points' box reaches past). The extent stops there, on the
+    // face's side of the apex, where the radius `radius + tan_angle * s` is positive.
+    if tan_angle > 0.0 {
+        s_lo = smos_max(s_lo, -radius / tan_angle);
+    } else if tan_angle < 0.0 {
+        s_hi = smos_min(s_hi, -radius / tan_angle);
+    }
     let at = |s: f64| origin + axis * s + radial * (radius + tan_angle * s);
-    let targets = [at(s_min - margin), at(s_max + margin)];
+    let targets = [at(s_lo), at(s_hi)];
     let continued =
         crate::blend::fillet_cliff_overflow::continued_surface(k, body, f, &targets, tol)?;
     if !continued.gap.is_finite() || continued.gap > 10.0 * tol {
@@ -872,7 +886,8 @@ fn side_line_through(
         let Some(curve) = edge::curve(b, e)? else {
             continue;
         };
-        if !curve.is_linear(k, EFF_ZERO, false)?.linear {
+        // (its line is only run on past its end, so a narrow bend along the edge does not count)
+        if !curve.may_be_linear(k, EFF_ZERO)? {
             continue;
         }
         let (sv, ev) = ends_of(b, e)?;
@@ -1031,7 +1046,7 @@ fn edge_arcs(
     Ok(arcs)
 }
 
-/// Determines whether a curved extension's candidate loop `lp` is oriented anticlockwise with
+/// Determines whether an extension's candidate loop `lp` is oriented anticlockwise with
 /// respect to the parent face `f`'s natural surface normal (`OrientType::Same`), from exact
 /// boundary-edge topology and curve tangents (no sampled polygon).
 ///
@@ -1040,7 +1055,7 @@ fn edge_arcs(
 /// w.r.t. the surface normal) iff `lp` traverses each shared non-seam boundary edge opposite to
 /// `f`'s `OrientType::Same` edgeuse. Returns `None` if no non-seam boundary edge establishes the
 /// orientation or if two boundary pieces disagree.
-fn curved_loop_ccw(
+fn loop_ccw_outside_face(
     k: &Kernel,
     target: &Brep,
     same_fu_eus: &[EdgeuseId],
@@ -1239,6 +1254,10 @@ enum ExtendSurface {
         normal: Vec3,
         x: Vec3,
         y: Vec3,
+        /// Whether `normal` is the surface's own normal (not its reverse).
+        natural: bool,
+        /// The edge uses of the face's `OrientType::Same` face use.
+        same_fu_eus: Vec<EdgeuseId>,
     },
     Curved {
         surface: Box<Surface>,
@@ -1441,7 +1460,26 @@ pub fn extend(
     let ext_surf = match plane_of(k, surface)? {
         Some((at, normal)) => {
             let (x, y) = plane_axes(normal)?;
-            ExtendSurface::Planar { at, normal, x, y }
+            let mid = face::p2::uv_domain(target, f)?.evaluate(0.5, 0.5);
+            let own = surface.evaluate_normal(k, mid, Side::Left, Side::Left)?;
+            let (fu0, fu1) = face::p2::faceuses(target, f)?;
+            let same_fu = [fu0, fu1].into_iter().flatten().find(|&fu| {
+                target
+                    .faceuse(fu)
+                    .is_ok_and(|rec| rec.orientation == OrientType::Same)
+            });
+            let same_fu_eus = match same_fu {
+                Some(fu) => eu1::faceuse_edgeuses(target, fu, false, None)?,
+                None => Vec::new(),
+            };
+            ExtendSurface::Planar {
+                at,
+                normal,
+                x,
+                y,
+                natural: own.dot(normal) > 0.0,
+                same_fu_eus,
+            }
         }
         None if allow_curved => {
             let cloned = if fills_void {
@@ -1769,7 +1807,14 @@ pub fn extend(
                         from = to;
                     }
                     let accepted = match &ext_surf {
-                        ExtendSurface::Planar { at, normal, x, y } => takes_off(
+                        ExtendSurface::Planar {
+                            at,
+                            normal,
+                            x,
+                            y,
+                            natural,
+                            same_fu_eus,
+                        } => takes_off(
                             k,
                             target,
                             &ext,
@@ -1778,6 +1823,7 @@ pub fn extend(
                             (*at, *normal, *x, *y),
                             blended,
                             fills_void,
+                            (*natural, same_fu_eus, &boundary),
                         )?,
                         ExtendSurface::Curved {
                             surface,
@@ -1878,7 +1924,14 @@ pub fn extend(
                 }
             }
             let accepted = match &ext_surf {
-                ExtendSurface::Planar { at, normal, x, y } => takes_off(
+                ExtendSurface::Planar {
+                    at,
+                    normal,
+                    x,
+                    y,
+                    natural,
+                    same_fu_eus,
+                } => takes_off(
                     k,
                     target,
                     &ext,
@@ -1887,6 +1940,7 @@ pub fn extend(
                     (*at, *normal, *x, *y),
                     blended,
                     fills_void,
+                    (*natural, same_fu_eus, &boundary),
                 )?,
                 ExtendSurface::Curved {
                     surface,
@@ -1933,6 +1987,15 @@ pub fn extend(
 /// chain's middle, lies in the material, on the side of the chain the blend takes off
 /// (toward the blended edge's nearest point, seen in the plane: the material may lie on
 /// both sides, a lip over the end).
+///
+/// Not the fork's: a loop that fills a void and runs along edges of the face (`boundary`, each
+/// with its place in the loop) bounds the wall continued past those edges, its rim. Its inside
+/// lies in the void, and outside the face: it runs along the rim against the face's own way
+/// round it ([`loop_ccw_outside_face`], with the plane's own normal by `natural` and the face's
+/// `OrientType::Same` edge uses). The blended edge does not lie on a wall's plane, and seen in
+/// that plane it is on the far side of the crease from the rim wherever the wall leans over
+/// the edge (a ball cut flat beside a leg's foot), so it does not tell the side there. Of the
+/// two ways round a closed rim only one runs outside the face; the other holds the face itself.
 #[allow(clippy::too_many_arguments)]
 fn takes_off(
     k: &Kernel,
@@ -1943,6 +2006,7 @@ fn takes_off(
     (at, normal, x, y): (Point3, Vec3, Vec3, Vec3),
     blended: &[EdgeId],
     fills_void: bool,
+    (natural, same_fu_eus, boundary): (bool, &[EdgeuseId], &[(EdgeId, usize)]),
 ) -> Result<bool> {
     let mut uv = Vec::new();
     loop_polygon(k, &ext.lp, at, x, y, &mut uv)?;
@@ -1990,6 +2054,27 @@ fn takes_off(
     if width > 0.0 {
         step = step.min(0.5 * width);
     }
+    // That width is the furthest the loop reaches across the run, which is more than the
+    // loop is wide at `p` where the run and the rim it closes along bend toward each other
+    // and meet at both ends (a crease just past a round rim). The probe also stays within
+    // half the distance from `p` to the rest of the loop, as on a curved face
+    // ([`takes_off_on_surface`]).
+    if let Some(rest) = ext.lp.get(chain.len()..) {
+        for c in rest {
+            let dropped = c.curve.drop_point(
+                k,
+                &c.curve.natural_interval(),
+                p,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if dropped.success && dropped.distance > 0.0 {
+                step = step.min(0.5 * dropped.distance);
+            }
+        }
+    }
     let probe = p + inward * (side * step);
     let location = material_location(k, target, probe)?;
     let mut belongs = location
@@ -1998,6 +2083,10 @@ fn takes_off(
         } else {
             MaterialLocation::Inside
         };
+    if fills_void && !boundary.is_empty() {
+        let outside = loop_ccw_outside_face(k, target, same_fu_eus, boundary, &ext.lp)?;
+        return Ok(belongs && outside == Some((area > 0.0) == natural));
+    }
     let mut nearest = BIG_DOUBLE;
     let mut toward = Vec3::UNDEF;
     for &e in blended {
@@ -2032,8 +2121,256 @@ fn takes_off(
     Ok(belongs)
 }
 
+/// Certified azimuth change of `bs` over `ivl` about `(origin, axis)`, using the rational
+/// B-spline convex-hull property (`w_i > 0`): each sub-interval is accepted only when every
+/// control point's radial vector lies strictly inside the open half-plane `{r · u_ref > 0}`,
+/// proving `|Δθ| < π` (strictly less than half a period) before calling `atan2`. Sub-intervals
+/// failing that certificate are bisected iteratively up to `MAX_DEPTH`; if the bound cannot be
+/// established (for example, a curve passing through or within tolerance of a cone's apex),
+/// returns `Ok(None)` so callers fall back instead of refusing.
+fn certified_azimuth_delta(
+    bs: &BSplineCurve,
+    ivl: Extent1d,
+    origin: Vec3,
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<f64>> {
+    const MAX_DEPTH: u8 = 12;
+    let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
+    let mut total = 0.0_f64;
+    let nat = bs.natural_interval();
+    while let Some((sub_ivl, depth)) = stack.pop() {
+        let mut sub = bs.clone_exact();
+        if sub_ivl.min() > nat.min() + EFF_ZERO || sub_ivl.max() < nat.max() - EFF_ZERO {
+            let mut trim_ivl = sub_ivl;
+            sub.trim_with_zone_tol(&mut trim_ivl, TrimMode::Silent, tol)?;
+        }
+        let (pts, weights) = sub.control_polygon()?;
+        let weights_pos = weights.iter().all(|&w| w > 0.0 && w.is_finite());
+        let radial = |p: Point3| -> Vec3 {
+            let v = p - origin;
+            v - axis * v.dot(axis)
+        };
+        let certified = if weights_pos {
+            if let (Some(&p_first), Some(&p_last)) = (pts.first(), pts.last()) {
+                let r0 = radial(p_first);
+                let r1 = radial(p_last);
+                let l0 = r0.length();
+                let l1 = r1.length();
+                if l0 > tol && l1 > tol {
+                    let u_sum = r0 * (1.0 / l0) + r1 * (1.0 / l1);
+                    let ul = u_sum.length();
+                    if ul > EFF_ZERO_SQRT {
+                        let u_ref = u_sum * (1.0 / ul);
+                        if pts.iter().all(|&p| radial(p).dot(u_ref) > 0.0) {
+                            Some(crate::math::det::atan2(r0.cross(r1).dot(axis), r0.dot(r1)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(delta) = certified {
+            total += delta;
+        } else if depth < MAX_DEPTH {
+            let mid = sub_ivl.evaluate(0.5);
+            stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
+            stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(total))
+}
+
+/// Certified minor (poloidal) winding change of `bs` over `ivl` on a torus `(centre, axis, major)`:
+/// each sub-interval is accepted only when (a) its azimuth lies in a half-plane `{r · u_ref > 0}`
+/// and (b) the 2D bounding box `[min(r_i · u_ref) - major, max(||r_i||) - major] × [min h_i, max h_i]`
+/// (a certified superset of `(ρ(p) - major, h(p))` for all `p` in the convex hull) lies strictly in
+/// the open half-plane `{m · m_ref > 0}`, proving `|Δφ| < π`. Returns `Ok(None)` when a step
+/// cannot be certified after `MAX_DEPTH` bisections.
+fn certified_torus_minor_delta(
+    bs: &BSplineCurve,
+    ivl: Extent1d,
+    centre: Vec3,
+    axis: Vec3,
+    major: f64,
+    tol: f64,
+) -> Result<Option<f64>> {
+    const MAX_DEPTH: u8 = 12;
+    let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
+    let mut total = 0.0_f64;
+    let nat = bs.natural_interval();
+    while let Some((sub_ivl, depth)) = stack.pop() {
+        let mut sub = bs.clone_exact();
+        if sub_ivl.min() > nat.min() + EFF_ZERO || sub_ivl.max() < nat.max() - EFF_ZERO {
+            let mut trim_ivl = sub_ivl;
+            sub.trim_with_zone_tol(&mut trim_ivl, TrimMode::Silent, tol)?;
+        }
+        let (pts, weights) = sub.control_polygon()?;
+        let weights_pos = weights.iter().all(|&w| w > 0.0 && w.is_finite());
+        let mut certified = None;
+        if weights_pos {
+            if let (Some(&p_first), Some(&p_last)) = (pts.first(), pts.last()) {
+                let decomp = |p: Point3| -> (Vec3, f64) {
+                    let v = p - centre;
+                    let h = v.dot(axis);
+                    (v - axis * h, h)
+                };
+                let (r0, h0) = decomp(p_first);
+                let (r1, h1) = decomp(p_last);
+                let (l0, l1) = (r0.length(), r1.length());
+                if l0 > tol && l1 > tol {
+                    let u_sum = r0 * (1.0 / l0) + r1 * (1.0 / l1);
+                    let ul = u_sum.length();
+                    if ul > EFF_ZERO_SQRT {
+                        let u_ref = u_sum * (1.0 / ul);
+                        let mut min_rho = f64::INFINITY;
+                        let mut max_rho = f64::NEG_INFINITY;
+                        let mut min_h = f64::INFINITY;
+                        let mut max_h = f64::NEG_INFINITY;
+                        let mut az_ok = true;
+                        for &p in &pts {
+                            let (r, h) = decomp(p);
+                            let proj = r.dot(u_ref);
+                            if proj <= 0.0 {
+                                az_ok = false;
+                                break;
+                            }
+                            min_rho = min_rho.min(proj);
+                            max_rho = max_rho.max(r.length());
+                            min_h = min_h.min(h);
+                            max_h = max_h.max(h);
+                        }
+                        if az_ok {
+                            let m0 = Vec2::new(l0 - major, h0);
+                            let m1 = Vec2::new(l1 - major, h1);
+                            let (ml0, ml1) = (m0.length(), m1.length());
+                            if ml0 > tol && ml1 > tol {
+                                let m_sum = m0 * (1.0 / ml0) + m1 * (1.0 / ml1);
+                                let ml = m_sum.length();
+                                if ml > EFF_ZERO_SQRT {
+                                    let m_ref = m_sum * (1.0 / ml);
+                                    let corners = [
+                                        Vec2::new(min_rho - major, min_h),
+                                        Vec2::new(min_rho - major, max_h),
+                                        Vec2::new(max_rho - major, min_h),
+                                        Vec2::new(max_rho - major, max_h),
+                                    ];
+                                    if corners.iter().all(|c| c.dot(m_ref) > 0.0) {
+                                        certified = Some(crate::math::det::atan2(
+                                            m0.x * m1.y - m0.y * m1.x,
+                                            m0.dot(m1),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(delta) = certified {
+            total += delta;
+        } else if depth < MAX_DEPTH {
+            let mid = sub_ivl.evaluate(0.5);
+            stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
+            stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(total))
+}
+
+/// Whether a single closed loop `lp` is certified to wrap a full period around a periodic
+/// direction of `surface` (non-zero winding number on a cylinder, cone, or torus). A single
+/// non-contractible loop on a periodic surface does not bound a compact face on `surface`
+/// (#33398). Where winding cannot be certified (a curve without a B-spline part, or a step
+/// reaching a cone's apex), returns `Ok(false)` so the candidate falls back to `loop_ccw_outside_face`
+/// without refusing valid input.
+fn loop_wraps_periodic(
+    k: &Kernel,
+    surface: &Surface,
+    natural: &Extent2d,
+    lp: &[LoopCurve],
+    tol: f64,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let per_u = surface.is_periodic(k, natural, SurfParamType::U)?;
+    let per_v = surface.is_periodic(k, natural, SurfParamType::V)?;
+    if !per_u && !per_v {
+        return Ok(false);
+    }
+    let Some(rec) = crate::surface::recognise::analytic_of(k, surface, tol)? else {
+        return Ok(false);
+    };
+    match rec.implicit {
+        Implicit::Cone { origin, axis, .. } => {
+            let mut total = 0.0_f64;
+            for lc in lp {
+                let ivl = lc.curve.natural_interval();
+                let Some(bs) = lc.curve.bspline_part(k)? else {
+                    return Ok(false);
+                };
+                let Some(delta) = certified_azimuth_delta(&bs, ivl, origin, axis, tol)? else {
+                    return Ok(false);
+                };
+                total += if lc.orient == OrientType::Same {
+                    delta
+                } else {
+                    -delta
+                };
+            }
+            Ok(total.abs() > crate::math::PI)
+        }
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            ..
+        } => {
+            let mut total_az = 0.0_f64;
+            let mut total_minor = 0.0_f64;
+            for lc in lp {
+                let ivl = lc.curve.natural_interval();
+                let Some(bs) = lc.curve.bspline_part(k)? else {
+                    return Ok(false);
+                };
+                let sign = if lc.orient == OrientType::Same {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let Some(delta_az) = certified_azimuth_delta(&bs, ivl, centre, axis, tol)? else {
+                    return Ok(false);
+                };
+                let Some(delta_minor) =
+                    certified_torus_minor_delta(&bs, ivl, centre, axis, major, tol)?
+                else {
+                    return Ok(false);
+                };
+                total_az += sign * delta_az;
+                total_minor += sign * delta_minor;
+            }
+            Ok(total_az.abs() > crate::math::PI || total_minor.abs() > crate::math::PI)
+        }
+        // Simple closed loops on a plane or sphere are always contractible.
+        Implicit::Plane { .. } | Implicit::Sphere { .. } => Ok(false),
+    }
+}
+
 /// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
-/// parent face's `OrientType::Same` boundary edgeuses ([`curved_loop_ccw`]), steps onto `surface`
+/// parent face's `OrientType::Same` boundary edgeuses ([`loop_ccw_outside_face`]), steps onto `surface`
 /// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
 /// and checks that the step lies in the material and on the blended edge's side of the chain.
 ///
@@ -2053,10 +2390,25 @@ fn takes_off_on_surface(
     blended: &[EdgeId],
     fills_void: bool,
 ) -> Result<Option<bool>> {
-    let Some(ccw) = curved_loop_ccw(k, target, same_fu_eus, boundary, &ext.lp)? else {
+    if loop_wraps_periodic(k, surface, natural, &ext.lp, target.tolerance())? {
+        return Ok(None);
+    }
+    let Some(ccw) = loop_ccw_outside_face(k, target, same_fu_eus, boundary, &ext.lp)? else {
         return Ok(None);
     };
-    let &(r, rev) = chain.first().ok_or_else(|| null_defect(CHAIN_RUNS))?;
+    // Probe the chain's longest run so a short end-cap closing edge does not mask the main
+    // fillet crease when judging which side of the chain faces the blended edge (#33398).
+    let mut best: Option<(f64, usize, bool)> = None;
+    for &(idx, rv) in chain {
+        let run = runs.get(idx).ok_or_else(|| null_defect(CHAIN_RUNS))?;
+        let chord = run.ends[0].distance(run.ends[1]);
+        if best.is_none_or(|(len, _, _)| chord > len) {
+            best = Some((chord, idx, rv));
+        }
+    }
+    let Some((_, r, rev)) = best else {
+        return Err(null_defect(CHAIN_RUNS));
+    };
     let mid_run = runs.get(r).ok_or_else(|| null_defect(CHAIN_RUNS))?;
     let ivl = mid_run.curve.natural_interval();
     let d = mid_run
@@ -2321,6 +2673,86 @@ mod tests {
         assert_eq!(
             material_location(&kernel, &mut target, Point3::new(5.0, 5.0, 5.0))?,
             MaterialLocation::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cone_overflow_loop_through_apex_falls_back_instead_of_refusing() -> Result<()> {
+        use crate::curve::curve::p2::CurveKind;
+        use crate::primitive::api_primitives::create_cone;
+        use crate::surface::surface::SurfaceKind;
+
+        let mut kernel = Kernel::default();
+        let cone = create_cone(&mut kernel, Point3::ZERO, 10.0, 0.0, 10.0)?;
+        let cone_face = cone
+            .faces()
+            .ids()
+            .find(|&f| {
+                cone.face(f)
+                    .ok()
+                    .and_then(|rec| rec.surface.as_ref())
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+            })
+            .expect("conical face");
+        let surface = cone
+            .face(cone_face)?
+            .surface
+            .as_ref()
+            .expect("cone surface")
+            .clone_for_evaluation()?;
+        let natural = surface.natural_uv_domain_with_nurb(&kernel)?;
+        let tol = cone.tolerance();
+
+        let line = |a: Point3, b: Point3| -> Result<LoopCurve> {
+            let bs = BSplineCurve::create_line_segment(3, a, b)?;
+            Ok(LoopCurve {
+                curve: Curve::new(CurveKind::BSpline(bs)),
+                orient: OrientType::Same,
+            })
+        };
+
+        // 1. A closed loop on the cone passing directly through the apex (0, 0, 10): radial
+        // distance vanishes at the apex, so azimuth winding cannot be certified; must fall back
+        // to `Ok(false)` (never refuse with an error) so `takes_off_on_surface` reaches
+        // `loop_ccw_outside_face` as on main.
+        let apex = Point3::new(0.0, 0.0, 10.0);
+        let p0 = Point3::new(10.0, 0.0, 0.0);
+        let p1 = Point3::new(0.0, 10.0, 0.0);
+        let apex_loop = vec![line(p0, apex)?, line(apex, p1)?, line(p1, p0)?];
+        assert!(
+            !loop_wraps_periodic(&kernel, &surface, &natural, &apex_loop, tol)?,
+            "uncertain cone loop through apex must fall back as non-wrapping"
+        );
+
+        // 2. A full-circumference loop staying clear of the apex is still certified as wrapping.
+        let q = [
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(-10.0, 0.0, 0.0),
+            Point3::new(0.0, -10.0, 0.0),
+        ];
+        let wrap_loop = vec![
+            line(q[0], q[1])?,
+            line(q[1], q[2])?,
+            line(q[2], q[3])?,
+            line(q[3], q[0])?,
+        ];
+        assert!(
+            loop_wraps_periodic(&kernel, &surface, &natural, &wrap_loop, tol)?,
+            "full-period loop clear of the apex must remain certified as wrapping"
+        );
+
+        // 3. A contractible loop clear of the apex is certified as not wrapping.
+        let patch_loop = vec![
+            line(Point3::new(10.0, 0.0, 0.0), Point3::new(5.0, 0.0, 5.0))?,
+            line(Point3::new(5.0, 0.0, 5.0), Point3::new(0.0, 5.0, 5.0))?,
+            line(Point3::new(0.0, 5.0, 5.0), Point3::new(0.0, 10.0, 0.0))?,
+            line(Point3::new(0.0, 10.0, 0.0), Point3::new(10.0, 0.0, 0.0))?,
+        ];
+        assert!(
+            !loop_wraps_periodic(&kernel, &surface, &natural, &patch_loop, tol)?,
+            "contractible patch loop clear of the apex must not wrap"
         );
         Ok(())
     }
