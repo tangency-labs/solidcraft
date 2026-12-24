@@ -1121,8 +1121,8 @@ fn shared_edges(r: &brep::Brep, f: usize, g: usize) -> Vec<usize> {
 /// curves at the operands' edge boundaries. A side run on past a corner and back into another
 /// part of the face it stands on (the far arm of a U) meets it off the edges they share.
 fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize]) -> Result<bool> {
-    let met =
-        [crate::intersection::imprinted_edges(piece, None, body, Some(&[g]))?, crate::intersection::imprinted_edges(body, Some(&[g]), piece, None)?];
+    let [cut_piece, cut_body] = crate::intersection::imprinted_both_ways(piece, body, g);
+    let met = [cut_piece?, cut_body?];
     if met.iter().all(Option::is_none) {
         return Ok(false);
     }
@@ -1292,11 +1292,7 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     // those edges too (`edge_crosses_face_at_middle`).
     let mut on_piece = Vec::new();
     let mut refused = false;
-    for (i, got) in
-        [crate::intersection::imprinted_edges(piece, None, body, Some(&[0])), crate::intersection::imprinted_edges(body, Some(&[0]), piece, None)]
-            .into_iter()
-            .enumerate()
-    {
+    for (i, got) in crate::intersection::imprinted_both_ways(piece, body, 0).into_iter().enumerate() {
         match got {
             Ok(Some((cut, made))) => {
                 curve_points(&cut, made.clone(), &mut points)?;

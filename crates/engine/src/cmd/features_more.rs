@@ -159,6 +159,16 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         None => coil_expr(p, "turns", cmd)?,
     };
     let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
+    // Each one given is read here: with all three given, a height that can't be read would be
+    // dropped without a word.
+    for (value, kind, what) in [(&turns, Kind::Unitless, "revolutions"), (&height, Kind::Length, "height"), (&pitch, Kind::Length, "pitch")] {
+        if let Some(value) = value {
+            check_expr(s, value, kind, cmd, what)?;
+        }
+    }
+    // The height as typed and which of the three were given, kept with the feature so an edit
+    // reopens the coil as it was sized (#31021); the overall measure works the height out below.
+    let (typed_height, has_turns, has_pitch) = (height.clone(), turns.is_some(), pitch.is_some());
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
@@ -169,7 +179,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(n), Some(h), Some(pt)) = (&turns, &height, &pitch)
         && p.get("height_measure").and_then(Value::as_str).is_none_or(|m| matches!(m.to_ascii_lowercase().as_str(), "center_line" | "centre_line"))
         && let (Ok(n), Ok(h), Ok(pt)) = (
-            s.doc.eval(n, Kind::Unitless),
+            crate::cmd::features::typed_value(&s.doc, n, Kind::Unitless),
             built_length(s, &s.doc.with_design_unit(h, Kind::Length)),
             built_length(s, &s.doc.with_design_unit(pt, Kind::Length)),
         )
@@ -197,6 +207,20 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     check_expr(s, &turns, Kind::Unitless, cmd, "revolutions")?;
     check_expr(s, &pitch, Kind::Length, cmd, "pitch")?;
+    // The Size by mode, the height as typed and the measure, kept with the feature so editing
+    // reopens the coil as it was made (#31021); absent when revolutions and pitch sized it.
+    let size_by = match (typed_height.is_some(), has_turns, has_pitch) {
+        (true, false, true) => Some("height_pitch".to_owned()),
+        (true, true, false) => Some("height_revolutions".to_owned()),
+        _ => None,
+    };
+    let height_measure = str_(p, "height_measure").is_some_and(|m| m.eq_ignore_ascii_case("overall")).then(|| "overall".to_owned());
+    // A bare height means the design's units as it was typed, so it is stored with that unit
+    // written in: an edit's field reads a bare number as millimetres otherwise, and would
+    // re-derive the turns from a height ten times too small in a cm design.
+    let typed_height = typed_height.map(|h| s.doc.with_design_unit(h.as_ref(), Kind::Length).into());
+    let sizing =
+        (size_by.is_some() || height_measure.is_some()).then_some(solidcraft_doc::CoilSizing { size_by, height: typed_height, height_measure });
     let section_size = if profile_mode {
         None
     } else {
@@ -247,6 +271,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             start_angle,
             clockwise,
             end_cut,
+            sizing,
             operation,
             targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
             target_features,
@@ -531,7 +556,7 @@ impl EmbossPlacement {
     fn place(&self, s: &Session, regions: Vec<cad_values::Region2>) -> Result<Vec<cad_values::Region2>> {
         let cmd = "solid.emboss";
         let now = |e: &Option<Expr>, kind: Kind| match e {
-            Some(e) => s.doc.eval(&s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
+            Some(e) => crate::cmd::features::typed_value(&s.doc, &s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
             None => Ok(0.0),
         };
         let shift = cad_values::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
@@ -1617,6 +1642,43 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
     let [h, size, pitch, diameter] = length_operands(s, [(&h, &unit), (&size, &unit), (pitch, &unit), (&diameter, &unit)]);
     // The section's centre runs round a circle of diameter `diameter + position * depth`.
     Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}){depth})))^2)").into()))
+}
+
+/// Whether a Coil's sizing record (#31021) still describes the coil: the centre-line height its
+/// height and measure give equals the coil's turns times its pitch, as now evaluated. A diameter
+/// taken from the picked axis is read from the model as it is now. A record that cannot be checked
+/// does not hold. A coil without a record has nothing to hold.
+pub fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
+    use solidcraft_doc::{CoilEndCut, CoilSection};
+    let FeatureKind::Coil { sizing: Some(sizing), sketch, axis_ref, diameter, pitch, turns, section_size, section, position, end_cut, .. } = kind
+    else {
+        return true;
+    };
+    let Some(height) = &sizing.height else { return false };
+    let mut p = serde_json::json!({
+        "height_measure": sizing.height_measure,
+        "section_size": section_size,
+        "diameter": diameter,
+        "end_cut": if *end_cut == CoilEndCut::Square { "square" } else { "axial" },
+        "section": if *section == CoilSection::Triangle { "triangle" } else { "circular" },
+        "section_position": match position { -1 => "inside", 1 => "outside", _ => "center" },
+    });
+    if sketch.is_none()
+        && diameter.is_none()
+        && let Some(solidcraft_doc::AxisRef::Model { geo }) = axis_ref
+        && let Ok(Some(d)) = coil_picked_diameter(s, geo, "solid.coil")
+    {
+        p["diameter"] = serde_json::json!(format!("{d} mm"));
+    }
+    if let Some(object) = p.as_object_mut() {
+        object.retain(|_, v| !v.is_null());
+    }
+    let Ok(centre) = overall_height(s, &p, "solid.coil", sketch.is_some(), Some(height.clone()), Some(pitch)) else { return false };
+    let centre = centre.unwrap_or_else(|| height.clone());
+    let (Ok(h), Ok(pt), Ok(n)) = (built_length(s, &centre), built_length(s, pitch), s.doc.eval(turns, Kind::Unitless)) else {
+        return false;
+    };
+    (n * pt - h).abs() <= 1e-6 * h.abs().max(1.0)
 }
 
 /// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end

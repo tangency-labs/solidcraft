@@ -64,7 +64,7 @@ use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Ex
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
 use crate::session::{read_body, with_body, with_body_proof};
-use crate::trim::cut_edges;
+use crate::trim::{cut_edges, KernelCutAt};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
@@ -1445,8 +1445,11 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
             return Ok(Err(Error::Argument));
         }
         if by_joints {
-            let joints = rim_joints(k, b)?;
-            if !cut_edges(k, b, &joints)? {
+            let joints: Vec<_> = rim_joints(k, b)?
+                .into_iter()
+                .map(|(e, p)| (e, KernelCutAt::Point(p)))
+                .collect();
+            if !cut_edges(k, b, &joints)?.made {
                 return Ok(Err(Error::NoEffect));
             }
         }
