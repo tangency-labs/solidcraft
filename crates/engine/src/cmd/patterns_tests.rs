@@ -1476,6 +1476,115 @@ fn pattern_on_path_spacing_extent_and_flip() {
     assert!(rel(volume(&mut s), PLATE - HOLE) < 1e-4);
 }
 
+/// The box of a 2 x `deep` x `tall` block, centred `rel` from the start (20, 0, 0) of a half circle
+/// of radius 20, copied a third of the way round: turned 60 degrees from X toward the circle's
+/// other axis. `rel` and the result are (along X, along that other axis, across the circle).
+fn a_third_round(rel: [f64; 3], size: [f64; 3]) -> [[f64; 3]; 2] {
+    let (sin, cos) = (PI / 3.0).det_sin_cos();
+    let centre = [20.0 * cos + rel[0] * cos - rel[1] * sin, 20.0 * sin + rel[0] * sin + rel[1] * cos, rel[2]];
+    let size = [size[0] * cos + size[1] * sin, size[0] * sin + size[1] * cos, size[2]];
+    [[0, 1, 2].map(|k| centre[k] - size[k] / 2.0), [0, 1, 2].map(|k| centre[k] + size[k] / 2.0)]
+}
+
+/// Patterns Body1 once, a third of the half circle `arc` of the 3D sketch Rail, turning with it
+/// and measured from its start.
+fn pattern_a_third_round(s: &mut Session, arc: Value) {
+    let params = json!({"bodies": ["Body1"], "path_sketch": "Rail", "path": [arc], "count": 2, "distance": 20.0 * PI / 3.0, "orientation": "path", "start_fraction": "0"});
+    run(s, "solid.pattern.path", params);
+}
+
+/// Along a 3D sketch curve the copies stand on the curve and turn with its own tangent, as along
+/// the same curve drawn in 2D. They followed the chords between the curve's drawn points.
+#[test]
+fn a_pattern_along_a_3d_arc_turns_its_copies_with_the_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [0, 20, 0], "end": [-20, 0, 0]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [19, -1, 0], "length": 2, "width": 6, "height": 2}));
+    pattern_a_third_round(&mut s, arc);
+    let want = a_third_round([0.0, 2.0, 1.0], [2.0, 6.0, 2.0]);
+    let [min, max] = body_boxes(&mut s).into_iter().max_by(|a, b| a[1][1].total_cmp(&b[1][1])).unwrap_or([[f64::NAN; 3]; 2]);
+    for (have, want) in min.into_iter().chain(max).zip(want.into_iter().flatten()) {
+        assert!((have - want).abs() < 1e-4, "{min:?} {max:?}, want {want}");
+    }
+}
+
+/// A 3D arc drawn in XZ turns its copies in its own plane, not the 3D sketch's: in a pattern made
+/// now, and in one saved before the rotation-minimising frame, which turns by the tangent about
+/// the path's normal.
+#[test]
+fn a_pattern_along_a_3d_arc_off_the_sketch_plane_turns_in_the_arcs_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [0, 0, 20], "end": [-20, 0, 0]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [19, 0, -1], "length": 2, "width": 2, "height": 6}));
+    pattern_a_third_round(&mut s, arc);
+    let want = a_third_round([0.0, 2.0, 1.0], [2.0, 6.0, 2.0]).map(|[x, along, across]| [x, across, along]);
+    let check = |s: &mut Session, what: &str| {
+        let [min, max] = body_boxes(s).into_iter().max_by(|a, b| a[1][2].total_cmp(&b[1][2])).unwrap_or([[f64::NAN; 3]; 2]);
+        for (have, want) in min.into_iter().chain(max).zip(want.into_iter().flatten()) {
+            assert!((have - want).abs() < 1e-4, "{what}: {min:?} {max:?}, want {want}");
+        }
+    };
+    check(&mut s, "made now");
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { follow_frame, .. }, .. } = &mut f.kind {
+            *follow_frame = false;
+        }
+    }
+    s.doc = std::sync::Arc::new(doc);
+    s.refresh();
+    check(&mut s, "saved before the frame");
+}
+
+/// `arc3d-path-pattern-0.68.0.sc` was saved by the SolidCraft 0.68.0 release CLI: a box copied a
+/// third of the way along a 3D arc in XZ, on the chords between the arc's drawn points. Opened
+/// now, the rebuild says the copy came out differently and keeps it as saved; Undo shows it
+/// rebuilt, on the arc.
+#[test]
+fn a_3d_arc_path_pattern_saved_by_0_68_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/arc3d-path-pattern-0.68.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let copy_from = |s: &mut Session| body_boxes(s).into_iter().map(|b| b[0][0]).fold(f64::INFINITY, f64::min);
+    let saved = copy_from(&mut opened);
+    assert!((saved - 5.235_129_3).abs() < 1e-6, "shown as 0.68.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((copy_from(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = copy_from(&mut opened);
+    let want = a_third_round([0.0, 2.0, 1.0], [2.0, 6.0, 2.0])[0][0];
+    assert!((rebuilt - want).abs() < 1e-4, "{rebuilt}, want {want}");
+}
+
+/// A path pattern moves its copies, so no operation of the kernel tags it with the make family,
+/// and the saved tag of one made before copies followed a 3D curve itself names none. The model
+/// cache asks for the family (`required_family`), so such a pattern is made again once when it is
+/// opened; saved by this build it is kept as it is.
+#[test]
+fn a_path_pattern_saved_without_the_make_family_is_made_again_once() {
+    use solidcraft_doc::{FeatureKind, Model, SavedModel};
+    use solidcraft_kernel::result_versions::{Family, version};
+    let mut s = plate_with_hole();
+    run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3, "spacing": 20}));
+    let at = s.doc.features.iter().position(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap();
+    let saved = s.model.saved(&s.doc).expect("saved model");
+    assert_eq!(saved.records["features"][at]["results"]["make"], json!(version(Family::Make)));
+    let kept = saved.up_to_first_changed(&s.doc).expect("kept");
+    assert_eq!(Model::adopt(&s.doc, &kept).expect("taken").last_recomputed, 0, "saved by this build: kept");
+
+    let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+    older.records["features"][at]["results"] = json!({});
+    let kept = older.up_to_first_changed(&s.doc).expect("kept up to the pattern");
+    assert!(kept.records["features"][at].get("state").is_none(), "the pattern is not kept");
+    assert_eq!(Model::adopt(&s.doc, &kept).expect("taken").last_recomputed, 1, "only the pattern is made again");
+    assert!(Model::adopt(&s.doc, &older).is_err(), "not this build's own model");
+}
+
 /// The bounding boxes of the bodies, `[min, max]` each, in order of their lowest x, then y.
 fn body_boxes(s: &mut Session) -> Vec<[[f64; 3]; 2]> {
     let m = run(s, "inspect.measure", json!({}));

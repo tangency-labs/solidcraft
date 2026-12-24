@@ -27,7 +27,7 @@
 //! | `curve_ends` (private)       | `sm_CurveEnds`               |
 //! | `add_curve` (private)        | `sm_AddCurve`                |
 //! | [`edge_curve`]               | `sm_EdgeCurve`               |
-//! | `side_line_through` (private) | `sm_SideLineThrough`        |
+//! | `side_lines_through` (private) | `sm_SideLineThrough`       |
 //! | `OffRun` (private)           | `sm_OffRun`                  |
 //! | `edge_piece` (private)       | `sm_EdgePiece`               |
 //! | `edge_arcs` (private)        | `sm_EdgeArcs`                |
@@ -867,18 +867,22 @@ fn ends_of(b: &Brep, e: EdgeId) -> Result<(VertexId, VertexId)> {
 
 /// `sm_SideLineThrough`: the side edge of face `f` whose line holds `point` (a straight
 /// edge of the face that is not blended, `point` within `tol` of the line it lies on), and
-/// its end nearer `point`. `None` when none; [`BlendFailure::ExtensionEndOnTwoSideLines`]
-/// (`SM_ERR`) for two.
-fn side_line_through(
+/// its end nearer `point`. Empty when none. Edges that lie on one line, a side the face's
+/// boundary leaves and comes back to (round the opening of a boss flush with the side,
+/// SolidCraft #36045), give the nearest on each side of `point`: two when it lies in the gap
+/// between them. [`BlendFailure::ExtensionEndOnTwoSideLines`] (`SM_ERR`) for two lines.
+fn side_lines_through(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
     point: Point3,
     blended: &[EdgeId],
     tol: f64,
-) -> Result<Option<(EdgeId, VertexId)>> {
+) -> Result<Vec<(EdgeId, VertexId)>> {
     // the lines that hold the point, each with its distance from it
     let mut found: Vec<(f64, EdgeId, VertexId)> = Vec::new();
+    // the ends of each line's edge
+    let mut spans: Vec<[Point3; 2]> = Vec::new();
     for e in face::p4::edges(b, f, None, false, None)? {
         if blended.contains(&e) {
             continue;
@@ -909,6 +913,12 @@ fn side_line_through(
             ev
         };
         found.push((off.length(), e, foot));
+        spans.push([a, bb]);
+    }
+    if found.len() > 1 {
+        if let Some(sides) = sides_on_one_line(b, point, &found, &spans, tol)? {
+            return Ok(sides);
+        }
     }
     // Not the fork's (SolidCraft #27668): a point just past a vertex of the face on one
     // edge's line lies within `tol` of the line of the next edge there too. Two lines that
@@ -917,16 +927,61 @@ fn side_line_through(
     // hundredth of `tol`. Two lines as near as that are still two.
     found.sort_by(|x, y| x.0.total_cmp(&y.0));
     match found.as_slice() {
-        [] => Ok(None),
-        [(_, e, foot)] => Ok(Some((*e, *foot))),
+        [] => Ok(Vec::new()),
+        [(_, e, foot)] => Ok(vec![(*e, *foot)]),
         [(d0, e, foot), (d1, _, other), ..] if foot == other && d1 - d0 > 0.01 * tol => {
-            Ok(Some((*e, *foot)))
+            Ok(vec![(*e, *foot)])
         }
         _ => Err(SolidError::blend(
             OP,
             BlendFailure::ExtensionEndOnTwoSideLines,
         )),
     }
+}
+
+/// Of side edges `found` through `point` (`spans` their ends) that all lie within `tol` of
+/// one line, the one with the nearest foot on each side of `point` along it. `None` when
+/// they lie on different lines, or when two of them share a foot this picks.
+fn sides_on_one_line(
+    b: &Brep,
+    point: Point3,
+    found: &[(f64, EdgeId, VertexId)],
+    spans: &[[Point3; 2]],
+    tol: f64,
+) -> Result<Option<Vec<(EdgeId, VertexId)>>> {
+    // the line of the longest edge, the one its ends place best
+    let Some(&[a, bb]) = spans
+        .iter()
+        .max_by(|p, q| p[0].distance(p[1]).total_cmp(&q[0].distance(q[1])))
+    else {
+        return Ok(None);
+    };
+    let dir = (bb - a) / a.distance(bb); // longer than `tol`: shorter edges are not found
+    let off_line = |q: Point3| {
+        let to = q - a;
+        (to - dir * to.dot(dir)).length()
+    };
+    if spans.iter().flatten().any(|&q| off_line(q) > tol) {
+        return Ok(None);
+    }
+    let mut before: Option<(f64, EdgeId, VertexId)> = None;
+    let mut after: Option<(f64, EdgeId, VertexId)> = None;
+    for &(_, e, foot) in found {
+        let along = (vertex::point(b, foot)? - point).dot(dir);
+        let slot = if along < 0.0 { &mut before } else { &mut after };
+        if slot.is_none_or(|(nearest, ..)| along.abs() < nearest) {
+            *slot = Some((along.abs(), e, foot));
+        }
+    }
+    let sides: Vec<(EdgeId, VertexId)> = [before, after]
+        .into_iter()
+        .flatten()
+        .map(|(_, e, foot)| (e, foot))
+        .collect();
+    let shared = sides
+        .iter()
+        .any(|&(e, foot)| found.iter().any(|&(_, o, at)| o != e && at == foot));
+    Ok((!shared).then_some(sides))
 }
 
 /// `sm_OffRun`: a run of a kept rail off its support face, in the material: its curve, and
@@ -1153,6 +1208,9 @@ fn reverse_loop(lp: &mut [LoopCurve]) {
     }
 }
 
+/// The points [`loop_polygon`] takes on each curve of a loop, from its start.
+const LOOP_CURVE_POINTS: u32 = 16;
+
 /// `sm_LoopPolygon`: a loop's sampled polygon on the plane `(at, x, y)`, in order (16
 /// points per curve, its end left out).
 fn loop_polygon(
@@ -1165,11 +1223,11 @@ fn loop_polygon(
 ) -> Result<()> {
     for c in lp {
         let ivl = c.curve.natural_interval();
-        for i in 0..16_u32 {
+        for i in 0..LOOP_CURVE_POINTS {
             let t = if c.orient == OrientType::Same {
-                f64::from(i) / 16.0
+                f64::from(i) / f64::from(LOOP_CURVE_POINTS)
             } else {
-                1.0 - f64::from(i) / 16.0
+                1.0 - f64::from(i) / f64::from(LOOP_CURVE_POINTS)
             };
             let p = c.curve.evaluate_point(k, ivl.evaluate(t))?;
             let d = p - at;
@@ -1266,12 +1324,157 @@ enum ExtendSurface {
     },
 }
 
+/// The ways round a face's boundary (`face_edges`) from a chain's end to its start: from a
+/// foot vertex, or from a crossing to either end of the edge crossed, on along edges that are
+/// neither blended nor side edges, to the start's foot or crossed edge. `crosses` and
+/// `side_lines` hold the chain's start and end: the edge it crosses, or its side edge and foot.
+fn ways_round(
+    target: &Brep,
+    face_edges: &[EdgeId],
+    blended: &[EdgeId],
+    crosses: [Option<EdgeId>; 2],
+    side_lines: [Option<(EdgeId, VertexId)>; 2],
+) -> Result<Vec<Way>> {
+    let sides = side_lines.map(|side| side.map(|(e, _)| e));
+    let feet = side_lines.map(|side| side.map(|(_, foot)| foot));
+    let mut ways: Vec<Way> = Vec::new();
+    let mut starts: Vec<VertexId> = Vec::new();
+    match (feet[1], crosses[1]) {
+        (Some(foot), _) => starts.push(foot),
+        (None, Some(c)) => {
+            let (s, t) = ends_of(target, c)?;
+            starts.push(s);
+            starts.push(t);
+        }
+        (None, None) => {
+            return Err(null_defect(
+                "a chain's end neither crosses the face's boundary nor has a side line's \
+                 foot: an end that crosses no edge either finds its side line's foot or \
+                 the extension is refused before the ways are walked",
+            ))
+        }
+    }
+    let touches = |e: EdgeId, v: VertexId| -> Result<bool> {
+        let (s, t) = ends_of(target, e)?;
+        Ok(s == v || t == v)
+    };
+    for &start in &starts {
+        // a start edge's own direction, from a foot: each edge at it
+        let mut firsts: Vec<Option<EdgeId>> = Vec::new();
+        if feet[1].is_some() {
+            for &e in face_edges {
+                if Some(e) != sides[0]
+                    && Some(e) != sides[1]
+                    && !blended.contains(&e)
+                    && touches(e, start)?
+                {
+                    firsts.push(Some(e));
+                }
+            }
+        } else {
+            firsts.push(None); // leaving the crossed edge at `start`
+        }
+        for first_edge in firsts {
+            let mut way = Way {
+                edges: Vec::new(),
+                verts: vec![start],
+            };
+            let mut at_v = start;
+            let mut from = if first_edge.is_none() {
+                crosses[1]
+            } else {
+                None
+            };
+            let mut next = first_edge;
+            let mut done = false;
+            let mut steps = 0;
+            while steps <= face_edges.len() && !done {
+                steps += 1;
+                // arrived: at the start's foot, or at an end of the edge the start
+                // crosses
+                if next.is_none() {
+                    let at_foot = feet[0] == Some(at_v);
+                    let at_cross = match (crosses[0], from) {
+                        (Some(c0), Some(fr)) => fr != c0 && touches(c0, at_v)?,
+                        _ => false,
+                    };
+                    if at_foot || at_cross {
+                        done = true;
+                        break;
+                    }
+                }
+                if next.is_none() {
+                    for &e in face_edges {
+                        if Some(e) == from
+                            || Some(e) == sides[0]
+                            || Some(e) == sides[1]
+                            || blended.contains(&e)
+                            || Some(e) == crosses[1]
+                            || !touches(e, at_v)?
+                        {
+                            continue;
+                        }
+                        if next.is_some() {
+                            next = None; // a branch: no one way
+                            break;
+                        }
+                        next = Some(e);
+                    }
+                    if next.is_none() {
+                        break;
+                    }
+                }
+                let Some(e) = next else {
+                    break;
+                };
+                if crosses[0] == Some(e) {
+                    done = true; // the start's crossing lies on this edge
+                    break;
+                }
+                way.edges.push(e);
+                at_v = edge::other_vertex(target, e, Some(at_v))?
+                    .ok_or_else(|| input_missing(OverflowInput::EdgeOtherVertex))?;
+                way.verts.push(at_v);
+                from = Some(e);
+                next = None;
+            }
+            if done {
+                ways.push(way);
+            }
+        }
+    }
+
+    // Not the fork's (SolidCraft #27668): no way round, and one of the two side edges
+    // itself runs from one end's foot to the other's (an end rib of a blend left open
+    // at an end of mixed convexity, on the end face continued into the material: from
+    // its rail's end on the side edge's line continued, to its other rail's end on the
+    // line of the end face's edge with the blend's other face; the two edges meet at
+    // the blended edge's end): the way is back along that side edge
+    if ways.is_empty() {
+        if let (Some(f0), Some(f1)) = (feet[0], feet[1]) {
+            for side in sides.iter().flatten() {
+                let (s, t) = ends_of(target, *side)?;
+                if f0 != f1 && ((s == f1 && t == f0) || (s == f0 && t == f1)) {
+                    ways.push(Way {
+                        edges: vec![*side],
+                        verts: vec![f1, f0],
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    Ok(ways)
+}
+
 /// `sm_Extend`: the extension of the planar support face `f` of `target` to the kept
 /// rails on its plane that run off it into the material: a chamfer's leg past its wall's
 /// foot (the wall carries on down to the leg), an end rib under a lip standing on the end
 /// face (the end face carries on under the lip). Each chain of such runs ends where it
 /// crosses the face's boundary, or at a vertex of the sheet on the line of a side edge of
 /// the face (the walls beside it meet it there), joined to that edge's end along its line.
+/// Where a boss's opening splits that side into edges on one line and the end lies in the gap,
+/// either edge may be the one joined.
 /// The loop runs along the chain and back along the face's boundary, off the blended and
 /// side edges, the way round whose inside, beside the chain, lies in the material.
 ///
@@ -1613,156 +1816,31 @@ pub fn extend(
         }
         // where each end meets the face's boundary: its crossing, or its side line's end on
         // the face
-        let mut sides: [Option<EdgeId>; 2] = [None, None];
-        let mut feet: [Option<VertexId>; 2] = [None, None];
-        for ((cross, &end), (side, foot_slot)) in crosses
-            .iter()
-            .zip(ends.iter())
-            .zip(sides.iter_mut().zip(feet.iter_mut()))
-        {
+        let mut sides: [Vec<Option<(EdgeId, VertexId)>>; 2] = [vec![None], vec![None]];
+        for ((cross, &end), side) in crosses.iter().zip(ends.iter()).zip(sides.iter_mut()) {
             if cross.is_some() {
                 continue;
             }
-            match side_line_through(k, target, f, end, blended, 10.0 * tol)? {
-                Some((s, foot)) => {
-                    *side = Some(s);
-                    *foot_slot = Some(foot);
-                }
-                None => {
-                    return Ok(ExtendOutcome::Refused(
-                        "Fillet Error: a blend's rail past a face's boundary ends off the lines of the face's side edges",
-                    ));
-                }
+            let found = side_lines_through(k, target, f, end, blended, 10.0 * tol)?;
+            if found.is_empty() {
+                return Ok(ExtendOutcome::Refused(
+                    "Fillet Error: a blend's rail past a face's boundary ends off the lines of the face's side edges",
+                ));
             }
+            *side = found.into_iter().map(Some).collect();
         }
-        // The ways round the face's boundary from the chain's end to its start: from a foot
-        // vertex, or from a crossing to either end of the edge crossed, on along edges that
-        // are neither blended nor side edges, to the start's foot or crossed edge.
+        // an end in the gap between two side edges on one line may join either: the ways from
+        // each, of which the loop's inside picks the one below
         let mut ways: Vec<Way> = Vec::new();
-        let mut starts: Vec<VertexId> = Vec::new();
-        match (feet[1], crosses[1]) {
-            (Some(foot), _) => starts.push(foot),
-            (None, Some(c)) => {
-                let (s, t) = ends_of(target, c)?;
-                starts.push(s);
-                starts.push(t);
-            }
-            (None, None) => {
-                return Err(null_defect(
-                    "a chain's end neither crosses the face's boundary nor has a side line's \
-                     foot: an end that crosses no edge either finds its side line's foot or \
-                     the extension is refused before the ways are walked",
-                ))
-            }
-        }
-        let touches = |e: EdgeId, v: VertexId| -> Result<bool> {
-            let (s, t) = ends_of(target, e)?;
-            Ok(s == v || t == v)
-        };
-        for &start in &starts {
-            // a start edge's own direction, from a foot: each edge at it
-            let mut firsts: Vec<Option<EdgeId>> = Vec::new();
-            if feet[1].is_some() {
-                for &e in &face_edges {
-                    if Some(e) != sides[0]
-                        && Some(e) != sides[1]
-                        && !blended.contains(&e)
-                        && touches(e, start)?
-                    {
-                        firsts.push(Some(e));
-                    }
-                }
-            } else {
-                firsts.push(None); // leaving the crossed edge at `start`
-            }
-            for first_edge in firsts {
-                let mut way = Way {
-                    edges: Vec::new(),
-                    verts: vec![start],
-                };
-                let mut at_v = start;
-                let mut from = if first_edge.is_none() {
-                    crosses[1]
-                } else {
-                    None
-                };
-                let mut next = first_edge;
-                let mut done = false;
-                let mut steps = 0;
-                while steps <= face_edges.len() && !done {
-                    steps += 1;
-                    // arrived: at the start's foot, or at an end of the edge the start
-                    // crosses
-                    if next.is_none() {
-                        let at_foot = feet[0] == Some(at_v);
-                        let at_cross = match (crosses[0], from) {
-                            (Some(c0), Some(fr)) => fr != c0 && touches(c0, at_v)?,
-                            _ => false,
-                        };
-                        if at_foot || at_cross {
-                            done = true;
-                            break;
-                        }
-                    }
-                    if next.is_none() {
-                        for &e in &face_edges {
-                            if Some(e) == from
-                                || Some(e) == sides[0]
-                                || Some(e) == sides[1]
-                                || blended.contains(&e)
-                                || Some(e) == crosses[1]
-                                || !touches(e, at_v)?
-                            {
-                                continue;
-                            }
-                            if next.is_some() {
-                                next = None; // a branch: no one way
-                                break;
-                            }
-                            next = Some(e);
-                        }
-                        if next.is_none() {
-                            break;
-                        }
-                    }
-                    let Some(e) = next else {
-                        break;
-                    };
-                    if crosses[0] == Some(e) {
-                        done = true; // the start's crossing lies on this edge
-                        break;
-                    }
-                    way.edges.push(e);
-                    at_v = edge::other_vertex(target, e, Some(at_v))?
-                        .ok_or_else(|| input_missing(OverflowInput::EdgeOtherVertex))?;
-                    way.verts.push(at_v);
-                    from = Some(e);
-                    next = None;
-                }
-                if done {
-                    ways.push(way);
-                }
-            }
-        }
-
-        // Not the fork's (SolidCraft #27668): no way round, and one of the two side edges
-        // itself runs from one end's foot to the other's (an end rib of a blend left open
-        // at an end of mixed convexity, on the end face continued into the material: from
-        // its rail's end on the side edge's line continued, to its other rail's end on the
-        // line of the end face's edge with the blend's other face; the two edges meet at
-        // the blended edge's end): the way is back along that side edge
-        if ways.is_empty() {
-            if let (Some(f0), Some(f1)) = (feet[0], feet[1]) {
-                for side in sides.iter().flatten() {
-                    let (s, t) = ends_of(target, *side)?;
-                    if f0 != f1 && ((s == f1 && t == f0) || (s == f0 && t == f1)) {
-                        ways.push(Way {
-                            edges: vec![*side],
-                            verts: vec![f1, f0],
-                        });
-                        break;
-                    }
-                }
+        for &start in &sides[0] {
+            for &end in &sides[1] {
+                ways.extend(ways_round(
+                    target,
+                    &face_edges,
+                    blended,
+                    crosses,
+                    [start, end],
+                )?);
             }
         }
 
@@ -2053,6 +2131,27 @@ fn takes_off(
         .fold(0.0_f64, f64::max);
     if width > 0.0 {
         step = step.min(0.5 * width);
+    }
+    // a loop that tapers along the run is narrower beside its middle than at its widest (the
+    // sliver of a boss's top past a round's rail, SolidCraft #36045): within half the way
+    // straight across to the loop's far side too. The run is the loop's first curve, its
+    // points the polygon's first `LOOP_CURVE_POINTS`.
+    let across = |q: &Point2| {
+        let (du, dv) = (q.x - pu, q.y - pv);
+        (du * iu + dv * iv, dv * iu - du * iv)
+    };
+    for (q0, q1) in uv
+        .iter()
+        .zip(uv.iter().cycle().skip(1))
+        .skip(LOOP_CURVE_POINTS as usize)
+    {
+        let ((in0, along0), (in1, along1)) = (across(q0), across(q1));
+        if (along0 <= 0.0) != (along1 <= 0.0) {
+            let far = in0 + (in1 - in0) * (along0 / (along0 - along1));
+            if far > 0.0 {
+                step = step.min(0.5 * far);
+            }
+        }
     }
     // That width is the furthest the loop reaches across the run, which is more than the
     // loop is wide at `p` where the run and the rim it closes along bend toward each other
