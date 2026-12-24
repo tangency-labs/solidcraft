@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("align")
         .contract(&ALIGN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names]; from: [x,y,z] | \"origin\" | {snap: vertex|edge_mid|face_center|circle_center, at: [x,y,z]} | from_face: [x,y,z] | from_plane: XY|XZ|YZ|plane name or id|{origin, normal} | from_frame: a joint origin as joint.create takes one, or {sketch, point|curve}; to, to_face, to_plane, to_frame: the same (a plane or frame is found again when the design changes: the bodies follow it); a face or face_center faces along its normal, a circle_center along its axis out of its body, a plane or frame along its normal or z, a point, vertex or edge_mid no way; flip?: bool (two facing sides meet, or point the same way; one: flip turns the bodies half round about an axis square to its way; none: flip refused); axes?: [x, y, z] (two points only: the world axes the move keeps); angle?: expr (a turn about the target's direction); coaxial?: bool (two round sides, circle_center snaps or frames: the bodies come onto the target's axis, turning the least way, and keep their place along it)", feature_common_doc!())),
+        .params(concat!("bodies: [names]; from: [x,y,z] | \"origin\" | {snap: vertex|edge_mid|face_center|circle_center, at: [x,y,z]} | from_face: [x,y,z] | from_plane: XY|XZ|YZ|plane name or id|{origin, normal} | from_frame: a joint origin as joint.create takes one, or {sketch, point|curve}; to, to_face, to_plane, to_frame: the same (a plane or frame is found again when the design changes: the bodies follow it); a face or face_center faces along its normal, a circle_center along its axis out of its body, a plane or frame along its normal or z, a point, vertex or edge_mid no way; flip?: bool (two facing sides meet, or point the same way; one: flip turns the bodies half round about an axis square to its way; none: flip refused); match_axes?: [tx, ty, tz, rx, ry, rz] (six booleans to match both frames along selected local directions of the From frame); axes?: [x, y, z] (two points only: the world axes the move keeps); angle?: expr (a turn about the target's direction); coaxial?: bool (two round sides, circle_center snaps or frames: the bodies come onto the target's axis, turning the least way, and keep their place along it)", feature_common_doc!())),
     CommandSpec::new("solid.remove", "Remove", crate::checked!("solid.remove", remove)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("delete")
@@ -943,6 +943,7 @@ fn align_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     let (from_plane, to_plane) = (plane(s, "from_plane")?, plane(s, "to_plane")?);
     // Or a frame (#6257), found again when the feature is evaluated.
     let (from_frame, to_frame) = (align_frame(s, p, "from", &resolved)?, align_frame(s, p, "to", &resolved)?);
+    let match_axes = frame_axes_match(p, cmd)?;
     // A target on the bodies that move would move away with them: it must be found the same
     // without them.
     if let Some(fr @ AlignFrame::Origin { .. }) = &to_frame {
@@ -950,7 +951,12 @@ fn align_as_given(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rest = (*st).clone();
         rest.bodies.retain(|b| !resolved.contains(&b.name));
         let same = |(a, n): (Vec3, Vec3), (b, m): (Vec3, Vec3)| a.dist(b) <= 1e-9 * (1.0 + a.len()) && n.dot(m) > 1.0 - 1e-12;
-        if !matches!((fr.resolve(&s.doc, &st), fr.resolve(&s.doc, &rest)), (Ok(a), Ok(b)) if same(a, b)) {
+        let independent = if match_axes.is_some() {
+            matches!((fr.placement(&s.doc,&st),fr.placement(&s.doc,&rest)),(Ok(a),Ok(b)) if a==b)
+        } else {
+            matches!((fr.resolve(&s.doc, &st), fr.resolve(&s.doc, &rest)), (Ok(a), Ok(b)) if same(a, b))
+        };
+        if !independent {
             return Err(bad(cmd, on_moving("to_frame")));
         }
     }
@@ -1098,7 +1104,7 @@ fn align_as_given(s: &mut Session, p: &Value) -> Result<Value> {
             coaxial,
             from_plane,
             to_plane,
-            axes,
+            axes: match_axes.map(|match_axes| solidcraft_doc::AlignAxes::Frame { match_axes }).or_else(|| axes.map(solidcraft_doc::AlignAxes::World)),
             from_frame,
             to_frame,
             angle,
@@ -1251,6 +1257,22 @@ pub(crate) fn sketch_frame_id(v: &Value) -> Option<SketchFrameId> {
     }
 }
 
+/// An explicit local filter also requests matching the two frames' X directions.
+pub(crate) fn frame_axes_match(p: &Value, cmd: &str) -> Result<Option<[bool; 6]>> {
+    let Some(value) = p.get("match_axes") else { return Ok(None) };
+    let axes: [bool; 6] = serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`match_axes` needs six booleans for movement and rotation"))?;
+    if !axes.contains(&true) {
+        return Err(bad(cmd, "enable at least one local move or turn"));
+    }
+    if ["from_frame", "to_frame"].iter().any(|key| p.get(key).is_none_or(Value::is_null))
+        || ["from", "to", "from_face", "to_face", "from_plane", "to_plane", "axes"].iter().any(|key| p.get(key).is_some())
+        || bool_(p, "coaxial").unwrap_or(false)
+    {
+        return Err(bad(cmd, "`match_axes` needs only `from_frame` and `to_frame`, without point, plane or coaxial restrictions"));
+    }
+    Ok(Some(axes))
+}
+
 /// An Align side's frame (#6257), `<key>_frame`: a joint origin as `joint.create` takes one, or a
 /// sketch point or the centre of a sketch circle, arc or ellipse (`{sketch, point|curve}`), on the
 /// moved bodies' component (all of them on one, placed once). It takes the place of `<key>`,
@@ -1290,7 +1312,11 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
     if on != 0 && s.doc.occurrences.iter().filter(|o| o.component == on).count() != 1 {
         return Err(bad(cmd, format!("not supported yet: `{fk}` on a component placed more than once")));
     }
-    frame.resolve(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
+    if p.get("match_axes").is_some() {
+        frame.placement(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
+    } else {
+        frame.resolve(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
+    }
     Ok(Some(frame))
 }
 

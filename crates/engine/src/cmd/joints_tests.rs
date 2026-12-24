@@ -6994,6 +6994,31 @@ fn aligning_a_part_its_joints_hold_says_they_put_it_back() {
     assert!(near(place(&s, "Free", Vec3::new(50.0, 0.0, 0.0)), Vec3::new(50.0, 20.0, 0.0)));
 }
 
+#[test]
+fn occurrence_align_frame_match_reports_the_same_joint_warning_as_point_alignment() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    let b = occ(&s, "B");
+    let tip = Vec3::new(25.0, 5.0, 0.0);
+    let before = place(&s, "B", tip);
+    // Both commands request 20 mm along world Y, across the slider.
+    let points = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 25, 0]}));
+    assert_eq!(points["reverted"], true, "{points}");
+    assert!(points["warning"].as_str().is_some_and(|w| w.contains("Rail")), "{points}");
+    assert!(near(place(&s, "B", tip), before));
+
+    let frame = |y: i32| json!({"occurrence": 0, "frame": {"origin": [25, y, 0], "x": [1, 0, 0], "z": [0, 0, 1]}});
+    let frames = run(
+        &mut s,
+        "occurrence.align",
+        json!({"occurrence": b, "from_frame": frame(5), "to_frame": frame(25), "flip": true, "match_axes": [false, true, false, false, false, false]}),
+    );
+    assert_eq!(frames["reverted"], true, "{frames}");
+    assert_eq!(frames["warning"], points["warning"]);
+    assert!(near(place(&s, "B", tip), before));
+}
+
 /// An alignment that moves nothing still commits a placement an earlier `capture: false` alignment
 /// left pending, and the joints put that placement back: the reply says so (`reverted`), and an
 /// alignment that moves nothing with nothing pending says nothing.

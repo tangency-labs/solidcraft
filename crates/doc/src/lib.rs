@@ -143,6 +143,7 @@ pub use profile_refs::profile_selection_for_edit;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_curve_loops, capture_profile_selection, picked_sides};
+pub use profile_refs::{capture_patch_loops, patch_loops};
 pub use profile_refs::{checked_drawn_profiles, default_profile_selection, material_profiles};
 pub use saved_radii::SavedRadii;
 pub mod plastic;
@@ -374,7 +375,7 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt, tapped_wall_probe_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
