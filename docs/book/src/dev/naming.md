@@ -44,9 +44,11 @@ curve the profile segment lies on exactly; nothing is sampled.
   growing or shrinking. Pieces nothing around them tells apart are numbered (`#1`, `#2`): by what
   they came from when that differs (the two halves of a circle's wall), else by where they lie,
   along the axis they spread furthest along, and then unverified. Once a feature refers to such a
-  piece, the feature that numbered it keeps that direction (`piece_axes`, held against two flat
-  faces of the body so it turns with it), and the numbers stay when a dimension makes another axis
-  the longest. Where the body has no two flat faces for it, the axis is chosen anew.
+  piece (a picked face or edge, a plane or construction reference, a sketch link), the feature that
+  numbered it keeps that direction (`piece_axes`, with the way three flat faces of the body pointed,
+  so it turns with the body), and the numbers stay when a dimension makes another axis the longest.
+  The axis is chosen anew where the body has no two flat faces that are not parallel, where the
+  numbers follow no single axis, and where all of those faces turned but not together.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).
 - **Pushed faces.** Press Pull of a flat face, or an Extrude from a face that joins or cuts the

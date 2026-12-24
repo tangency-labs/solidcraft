@@ -244,10 +244,11 @@ the number. Test:
 
 Which way tie numbers count (#38805): builds up to 0.71 chose the axis at every rebuild, the one the
 faces spread furthest along, so a changed dimension could swap `#2` and `#3`. The feature that
-numbered the faces now keeps the direction (`piece_axes` in the file) for each such name a feature
-refers to. A design saved before has none: it is read from the numbers the faces have as the design
-opens, so nothing moves then, and later changes keep the numbers. A design an earlier build had
-already swapped opens as it was saved. Test:
+numbered the faces now keeps the direction (`piece_axes` in the file) for each such name in a
+feature's picked faces and edges, planes, construction references and sketch links. A design saved
+before has none: it is read from the numbers the faces have as the design opens, so nothing moves
+then, and later changes keep the numbers. A design an earlier build had already swapped opens as it
+was saved. Test:
 `numbered_pieces_keep_their_numbers_when_a_dimension_changes`
 (`crates/engine/tests/unit/naming_history_tests.rs`).
 
