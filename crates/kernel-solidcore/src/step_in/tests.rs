@@ -2087,6 +2087,44 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The ball written as a half circle turned about the line through its ends, with two flat cuts at
+/// a right angle to each other beside that line and no seam: it is the sphere less a cap at each
+/// cut, 4/3 π 6.5³ − 2 π 1.3² (3 · 6.5 − 1.3) / 3, whether the half circle starts at +x (the
+/// surface's normal then points into the ball, so its face is written `.F.`) or at −x. Read as the
+/// inside of its cuts, it had no volume.
+#[test]
+fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports_whole() {
+    use std::f64::consts::PI;
+    for (start, sense) in [("1.,0.,0.", "F"), ("-1.,0.,0.", "T")] {
+        let mut file = PoleLoopBall::bounded_by_rims([0.0; 3], 6.5);
+        file.cut([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 5.2);
+        file.cut([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 5.2);
+        let text = file.file();
+        let line = text.lines().find(|l| l.contains("=SPHERICAL_SURFACE(")).unwrap();
+        let ball = line.split_once('=').unwrap().0;
+        let turned = format!(
+            "#9001=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #9002=DIRECTION('',(0.,1.,0.));\n\
+             #9003=DIRECTION('',({start}));\n\
+             #9004=AXIS2_PLACEMENT_3D('',#9001,#9002,#9003);\n\
+             #9005=CIRCLE('',#9004,6.5);\n\
+             #9006=TRIMMED_CURVE('',#9005,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({PI:?})),.T.,.PARAMETER.);\n\
+             #9007=DIRECTION('',(1.,0.,0.));\n\
+             #9008=AXIS1_PLACEMENT('',#9001,#9007);\n\
+             {ball}=SURFACE_OF_REVOLUTION('',#9006,#9008);"
+        );
+        let text = text.replace(line, &turned).replace(&format!(",{ball},.T.)"), &format!(",{ball},.{sense}.)"));
+        assert!(text.contains(&format!(",{ball},.{sense}.)")), "from {start}: the ball's face");
+        let imp = step_import(&text).unwrap();
+        assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "from {start}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned") || w.contains("left out")), "from {start}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        let volume = 4.0 / 3.0 * PI * 274.625 - 2.0 * PI * 1.69 * 18.2 / 3.0;
+        assert_eq!(m.faces, 3, "from {start}: {:?}", imp.warnings);
+        assert!(rel(m.volume, volume) < 1e-6, "from {start}: volume {} against {volume}", m.volume);
+    }
+}
+
 /// #38757: a ball of radius 10 with a hole of radius 2.5 whose edge runs 0.00003 to 0.001 mm past its
 /// sphere's pole, so the pole is just inside the hole: straight down, past both poles, and at a slant,
 /// past one. The edge's angle about the axis turns by nearly half a turn within that distance, and the
@@ -2199,6 +2237,20 @@ fn a_ball_whose_own_seam_is_not_along_its_axis_imports_whole() {
         }
     }
     assert!(wrong.is_empty(), "{} of 40: {wrong:?}", wrong.len());
+}
+
+/// The same for a ball of radius 27.054 with two holes at a right angle, its sphere's axis passing
+/// 0.27 mm inside the edge of the smaller one: it came in as the walls of its holes. Each hole takes
+/// 2√(R² − ρ²) at each distance ρ from the parallel through the ball's centre, integrated over its
+/// disc; the two do not meet.
+#[test]
+fn a_ball_whose_axis_passes_just_inside_a_hole_beside_its_own_seam_imports_whole() {
+    let imp = step_import(include_str!("../../tests/fixtures/ball_two_holes_axis_inside_a_rim.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 76_969.100_380) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
 }
 
 /// Balls whose seams between rims are more than one edge each: one seam in two edges end to end and
@@ -14628,4 +14680,83 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
         let taken: Vec<u64> = reading.rd.plan.iter().take(MAX_WINDOW).map(|p| p.item).collect();
         assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
     });
+}
+
+/// Two free curves and the sets listing them: a trimmed line with no name of its own, in a
+/// set named "Guides", and a line named "Spine" that two sets list. The set also lists a point.
+const FREE_CURVES: &str = "#101=CARTESIAN_POINT('',(0.,0.,0.));\n\
+     #102=DIRECTION('',(1.,0.,0.));\n\
+     #103=VECTOR('',#102,1.);\n\
+     #104=LINE('',#101,#103);\n\
+     #105=TRIMMED_CURVE('',#104,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);\n\
+     #106=LINE('Spine',#101,#103);\n\
+     #107=GEOMETRIC_CURVE_SET('Guides',(#101,#105,#106));\n\
+     #108=GEOMETRIC_SET('',(#106));\n\
+     #109=SHAPE_REPRESENTATION('',(#107,#108),$);\n";
+
+#[test]
+fn a_file_of_free_curves_alone_is_refused_saying_so() {
+    // Two curves by hand: #105 (its basis #104 is not listed itself) and #106, listed twice and
+    // counted once. #101 is a point.
+    let text = format!("{HEAD}{FREE_CURVES}{TAIL}");
+    let error = step_import(&text).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (the file holds only free curves"), "{error}");
+    assert!(error.contains("2 free curve(s) (\"Guides\", \"Spine\")"), "{error}");
+}
+
+#[test]
+fn free_curves_beside_a_solid_are_warned_of_and_an_edges_curve_is_not_counted() {
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    // #13 is the circle the ball's one edge lies on: listed in a set, it is still the edge's.
+    let edges_only = "#110=GEOMETRIC_CURVE_SET('Seam',(#13));\n#111=SHAPE_REPRESENTATION('',(#110),$);\n";
+    let plain = step_import(&ball.replace(TAIL, &format!("{edges_only}{TAIL}"))).unwrap();
+    assert!(!plain.warnings.iter().any(|w| w.contains("free curve")), "{:?}", plain.warnings);
+
+    let imp = step_import(&ball.replace(TAIL, &format!("{edges_only}{FREE_CURVES}{TAIL}"))).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    // 4/3 pi 2^3
+    let volume = measure(&imp.bodies[0].body).unwrap().volume;
+    assert!(rel(volume, 32.0 * std::f64::consts::PI / 3.0) < 1e-6, "volume {volume}");
+    let said: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("free curve")).collect();
+    assert_eq!(said.len(), 1, "{:?}", imp.warnings);
+    assert!(said[0].starts_with("2 free curve(s) (\"Guides\", \"Spine\") not imported"), "{said:?}");
+}
+
+#[test]
+fn free_curves_in_a_complex_set_or_a_bounded_surface_curve_are_counted() {
+    // The set of a complex instance keeps its list in the GEOMETRIC_SET record. #121 is one
+    // more curve, made from #104, which no set lists itself: #105, #106 and #121 are three.
+    let more = "#120=(GEOMETRIC_CURVE_SET()GEOMETRIC_REPRESENTATION_ITEM()GEOMETRIC_SET((#105,#106,#121))REPRESENTATION_ITEM('Rails'));\n\
+                #121=BOUNDED_SURFACE_CURVE('',#104,(),.CURVE_3D.);\n\
+                #122=SHAPE_REPRESENTATION('',(#120),$);\n";
+    let lines = "#101=CARTESIAN_POINT('',(0.,0.,0.));\n#102=DIRECTION('',(1.,0.,0.));\n#103=VECTOR('',#102,1.);\n\
+                 #104=LINE('',#101,#103);\n#105=LINE('',#101,#103);\n#106=LINE('Spine',#101,#103);\n";
+    let error = step_import(&format!("{HEAD}{lines}{more}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("3 free curve(s) (\"Rails\", \"Spine\""), "{error}");
+}
+
+#[test]
+fn an_edges_curve_under_a_surface_and_a_trimmed_curve_is_not_free() {
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    assert!(ball.contains("#13,.T.);"), "{ball}");
+    let wrapped = "#120=SURFACE_CURVE('',#121,(),.CURVE_3D.);\n\
+                   #121=TRIMMED_CURVE('',#13,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(180.)),.T.,.PARAMETER.);\n\
+                   #122=GEOMETRIC_CURVE_SET('Seam',(#13,#121,#120));\n\
+                   #123=SHAPE_REPRESENTATION('',(#122),$);\n";
+    let text = ball.replace("#13,.T.);", "#120,.T.);").replace(TAIL, &format!("{wrapped}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("free curve")), "{:?}", imp.warnings);
+}
+
+#[test]
+fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
+    let plane = "#130=AXIS2_PLACEMENT_3D('',#101,$,$);\n#131=PLANE('',#130);\n#132=SHAPE_REPRESENTATION('',(#131),$);\n";
+    let error = step_import(&format!("{HEAD}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (the file has no solids)"), "{error}");
+
+    // An earlier cause, which sorts after the count, is still the one given.
+    let head = HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "HAND_MADE");
+    let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }
