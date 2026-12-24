@@ -142,7 +142,7 @@ fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: 
 
 /// `EditFace`: the face of `body` at the feature's pick displaced by its field.
 pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::EditFace { body, face, field, made_on, freeform } = &f.kind else {
+    let FeatureKind::EditFace { body, face, field, made_on, freeform, keeps_directions } = &f.kind else {
         return Err(DocError::Invalid("Edit Face: not an Edit Face".into()));
     };
     if let Some(why) = field_problem(field) {
@@ -169,7 +169,7 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
     }
     let as_counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
     let now = NetNow { degree: as_counts(net.degree), count: as_counts(net.count), knots: None, rational: net.rational };
-    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field)).map_err(|why| {
+    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field), *keeps_directions).map_err(|why| {
         // Only a changed net's message names the knots. A field that moves nothing is on the
         // face's net as it is now, its knots mapped as the saved field's were.
         let knots = match why {
@@ -312,6 +312,7 @@ mod tests {
             },
             made_on: EditFaceBase { degree: as_counts(face.degree), count: as_counts(face.count), same_sense: face.same_sense },
             freeform: false,
+            keeps_directions: true,
         };
         doc.add_feature(edit, Some("Edit")).unwrap();
         model.evaluate(&doc);

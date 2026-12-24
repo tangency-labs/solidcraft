@@ -67,7 +67,7 @@ pub(crate) fn refused(why: NetEditRefused) -> DocError {
 
 /// `SurfaceRebuild`: the faces of `body` at the feature's picks rebuilt in place.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity } = &f.kind else {
+    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity, keeps_directions } = &f.kind else {
         return Err(DocError::Invalid("Rebuild Surface: not a rebuild".into()));
     };
     let tol = val(vals, tolerance, Kind::Length)?;
@@ -94,7 +94,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
         return Err(DocError::Invalid("Rebuild Surface: pick the faces to rebuild".into()));
     }
     let edits = rebuild_edits(&picked, *degree, *spans);
-    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity) };
+    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity), keep_directions: *keeps_directions };
     let (rebuilt, report) = kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(refused)?;
     let points = |n: [usize; 2]| n[0].saturating_mul(n[1]);
     let larger = report.faces.iter().filter(|e| points(e.after.count) > points(e.before.count)).count();

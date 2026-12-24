@@ -118,6 +118,7 @@ fn edit_picked(
         },
         made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense },
         freeform,
+        keeps_directions: true,
     };
     let mut out = add_feature(s, p, kind)?;
     let after = s.model.state();

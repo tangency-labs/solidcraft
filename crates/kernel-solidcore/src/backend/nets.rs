@@ -1,7 +1,7 @@
 //! solidcore's control nets ([`ControlNets`]): `solidcore_ops::surface_cvs::face_surface_net` on
 //! the body's record, its answer copied into the interface's types; and the net edits
 //! (`surface_cvs::edit_faces`), the record they make taken back as a body whose faces and edges
-//! are the input's, each in its place.
+//! are the input's, each in its place ([`taken_back`]).
 
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSheetRefusal, Side as OpsSide};
@@ -201,6 +201,32 @@ fn limits(l: &EditLimits) -> OpsLimits {
     OpsLimits { tolerance: l.tolerance, keep }
 }
 
+/// The record a net edit of `body` made, as a body with the input's faces and edges, each in its
+/// place. SMLib uses every face of an open shell forward, so a record that uses a sheet's face
+/// backward comes back from it with that face turned over: its u and v swapped and its sense
+/// turned. With `keep_directions` such a record is the body as it is. Every other record, and
+/// every edit saved without it, goes through SMLib (`what` names the step in its errors).
+fn taken_back(body: &Body, record: &solidcore_record::brep::Brep, keep_directions: bool, what: &'static str) -> Result<Body, NetEditRefused> {
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
+        e => NetEditRefused::Failed(e.to_string()),
+    };
+    let (result, kept) = if keep_directions && !solidcore_ops::backward_sheet_faces(record).is_empty() {
+        (Body::from_record(record.clone()).map_err(failed)?, true)
+    } else {
+        let smlib = solidcraft_smlib::Brep::from_record(record, true).map_err(|e| failed(crate::smlib_error(what, e)))?;
+        let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+        let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
+        (result, kept)
+    };
+    // The topology is the body's own, so the order is the body's: anything else is a failure,
+    // not a result with no history.
+    if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+        return Err(NetEditRefused::Failed("the edited body's faces or edges are not the input's".into()));
+    }
+    Ok(result)
+}
+
 /// `body` with its faces `edits` edited: the record solidcore makes taken back as a body, its
 /// history the identity with each edited face, and each face its edges' pcurves were made again
 /// on, modified (the record's faces and edges keep their places).
@@ -224,14 +250,7 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
         crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
         e => NetEditRefused::Failed(e.to_string()),
     };
-    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("net edit: SMLib", e)))?;
-    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
-    // The topology is the body's own, so the order is the body's: anything else is a failure,
-    // not a result with no history.
-    let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
-    if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
-        return Err(NetEditRefused::Failed("the edited body's faces or edges are not the input's".into()));
-    }
+    let result = taken_back(body, &record, l.keep_directions, "net edit: SMLib")?;
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
     // the edited faces, and every face whose pcurves the edit made again: each face using an
     // edge that moved
@@ -310,7 +329,7 @@ fn sheet_body(net: &NetInput) -> Result<(Body, NetSheet), NetSheetRefused> {
 /// `body` with face `face` displaced by `field` (Edit Face): the record solidcore makes taken back
 /// as a body, its history the identity with the face, and every face across a side the field
 /// moves, modified.
-fn field_body(body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEditRefused> {
+fn field_body(body: &Body, face: usize, field: &FaceField, keep_directions: bool) -> Result<Body, NetEditRefused> {
     if body.is_mesh() {
         return Err(NetEditRefused::Net { face, why: NetRefused::NoRecord });
     }
@@ -323,12 +342,7 @@ fn field_body(body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEd
     let made = crate::guard("edit face", || Ok(crate::watch::under_stop(|| ops_field_face(body.record(), face, &kept))))
         .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
     let record = made.map_err(field_refused(body, face))?;
-    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("edit face: SMLib", e)))?;
-    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
-    let same = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
-    if !same || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
-        return Err(NetEditRefused::Failed("the edited body's faces or edges are not the input's".into()));
-    }
+    let result = taken_back(body, &record, keep_directions, "edit face: SMLib")?;
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
     // the face itself, and each face whose surface or trims the edit made again: the record's
     // own faces compared, so a held neighbour stays unmodified
@@ -395,8 +409,8 @@ impl ControlNets for Solidcore {
         sheet_body(net)
     }
 
-    fn field_face(&self, body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEditRefused> {
-        field_body(body, face, field)
+    fn field_face(&self, body: &Body, face: usize, field: &FaceField, keep_directions: bool) -> Result<Body, NetEditRefused> {
+        field_body(body, face, field, keep_directions)
     }
 
     fn face_field(&self, body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {

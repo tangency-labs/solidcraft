@@ -44,9 +44,8 @@ fn panel(s: &mut Session) {
 const ON_PANEL: [f64; 3] = [0.0, 0.0, 0.0];
 
 /// The panel's net: its counts and its points, row i holding u index i, read with the loft's
-/// sections along v. The body a feature makes can come back with its face's u and v the other
-/// way round (the kernel's body is rebuilt from its record), so a net read with the sections
-/// along u is turned over: the net is the same points either way.
+/// sections along v. The loft's face has its sections along u, so the net read is turned over: it
+/// is the same points either way.
 fn net(s: &mut Session) -> ((usize, usize), Vec<Vec<[f64; 3]>>) {
     let r = run(s, "model.control_net", json!({"body": "Panel", "face": {"index": 0}}));
     let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
@@ -447,4 +446,97 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
     let cylinder = PI * 225.0 * 20.0;
     let v = volume(&s, "Can");
     assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
+}
+
+/// A sheet lofted between two control-point cubics, `Skin`: the first at z = 0, the second at
+/// z = 30, so its net is the two splines' points as given, 2 (u, the sections) x 4 (v).
+fn skin(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    let a = cubic(s, "XY", "S1");
+    run(s, "sketch.create", json!({"plane": "Up", "name": "S2"}));
+    let b = run(s, "sketch.spline.control_point", json!({"points": [[0, 5], [10, -3], [20, 7], [30, 0]]}))["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": [a]}, {"sketch": "S2", "curves": [b]}], "body_name": "Skin"}));
+}
+
+/// `Skin`'s net is `want`, point for point and in that order, its face's sense `same_sense`.
+fn skin_is(s: &mut Session, want: &[Vec<[f64; 3]>], same_sense: bool) {
+    let r = run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    assert_eq!(rows.len(), want.len(), "{r}");
+    for (row, wanted) in rows.iter().zip(want) {
+        assert_eq!(row.len(), wanted.len(), "{r}");
+        assert!(row.iter().zip(wanted).all(|(&p, &w)| near(p, w)), "{row:?}, want {wanted:?}");
+    }
+    assert_eq!(r["same_sense"], json!(same_sense), "{r}");
+}
+
+/// #36719: an Edit Face leaves its face's u, v, and sense as they were, so a later one still
+/// follows its face with the earlier one suppressed. The loft's net is the two splines; First
+/// moves point (1, 1), (10, -3, 30), by 4 in y, Second point (0, 2), (20, -10, 0), by 1 in y.
+#[test]
+fn an_edit_face_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed() {
+    let mut s = Session::default();
+    skin(&mut s);
+    let mut low = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [20.0, -10.0, 0.0], [30.0, 0.0, 0.0]];
+    let mut high = vec![[0.0, 5.0, 30.0], [10.0, -3.0, 30.0], [20.0, 7.0, 30.0], [30.0, 0.0, 30.0]];
+    skin_is(&mut s, &[low.clone(), high.clone()], false);
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": [1, 1], "by": [0, 4, 0]}], "name": "First"}));
+    high[1] = [10.0, 1.0, 30.0];
+    skin_is(&mut s, &[low.clone(), high.clone()], false);
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": [0, 2], "by": [0, 1, 0]}], "name": "Second"}));
+    low[2] = [20.0, -9.0, 0.0];
+    skin_is(&mut s, &[low.clone(), high.clone()], false);
+    run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+    high[1] = [10.0, -3.0, 30.0];
+    skin_is(&mut s, &[low, high], false);
+}
+
+/// SolidCraft 0.69.0 saved `net-edits-lofted-0.69.0.sc` from [`skin`] with two Edit Faces and a
+/// Rebuild Surface, made as its edits were: the first Edit Face handed the face back with u along
+/// the splines, so the second moved point (2, 0), (20, -10, 0), by 1 in y, and the rebuild asked
+/// for 2 cubic spans along u, the splines. None says it keeps the directions, so each rebuilds as
+/// saved. One knot at 0.5 in a cubic with points P0..P3 makes P0, (P0 + P1) / 2, (P1 + P2) / 2,
+/// (P2 + P3) / 2, P3: of (0, 0), (10, 10), (20, -9), (30, 0) at z = 0, and of (0, 5), (10, 1),
+/// (20, 7), (30, 0) on the upper section.
+#[test]
+fn net_edits_saved_by_0_69_0_rebuild_in_the_directions_they_were_made_in() {
+    let at = |z: f64| {
+        [([0.0, 0.0], [0.0, 5.0]), ([5.0, 5.0], [5.0, 3.0]), ([15.0, 0.5], [15.0, 4.0]), ([25.0, -4.5], [25.0, 3.5]), ([30.0, 0.0], [30.0, 0.0])]
+            .iter()
+            .map(|(low, high)| vec![[low[0], low[1], 0.0], [high[0], high[1], z]])
+            .collect::<Vec<_>>()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/net-edits-lofted-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    skin_is(&mut s, &at(30.0), true);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // the upper section raised: the loft and the three edits are all built again
+    run(&mut s, "timeline.edit", json!({"feature": "Up", "set": {"plane.distance": "35"}}));
+    skin_is(&mut s, &at(35.0), true);
+}
+
+/// SolidCraft 0.69.0 saved `rebuild-then-edit-lofted-0.69.0.sc`: [`skin`], a Rebuild Surface to 2
+/// cubic spans along the splines, which handed the face back with u along them, and an Edit Face
+/// made on that face, moving point (2, 0), (15, 0, 0), by 1 in y. A redefine of the rebuild's
+/// tolerance keeps the way it hands the face back, so the Edit Face still follows it.
+/// One knot at 0.5 makes (0, 0), (5, 5), (15, 0), (25, -5), (30, 0) of the
+/// lower spline and (0, 5), (5, 1), (15, 2), (25, 3.5), (30, 0) of the upper.
+#[test]
+fn a_rebuild_saved_by_0_69_0_keeps_its_directions_when_it_is_redefined() {
+    let net: Vec<_> =
+        [([0.0, 0.0], [0.0, 5.0]), ([5.0, 5.0], [5.0, 1.0]), ([15.0, 1.0], [15.0, 2.0]), ([25.0, -5.0], [25.0, 3.5]), ([30.0, 0.0], [30.0, 0.0])]
+            .iter()
+            .map(|(low, high)| vec![[low[0], low[1], 0.0], [high[0], high[1], 30.0]])
+            .collect();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rebuild-then-edit-lofted-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    skin_is(&mut s, &net, true);
+    let rebuild = json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 2}, "tolerance": 0.02});
+    run(&mut s, "timeline.redefine", json!({"feature": "Rebuild", "command": "surface.rebuild", "params": rebuild}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    skin_is(&mut s, &net, true);
 }

@@ -192,6 +192,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
             RebuildContinuity::Keep => NetContinuity::Keep,
             RebuildContinuity::G0 => NetContinuity::G0,
         },
+        keeps_directions: true,
     };
     // The feature as it will be evaluated: its picks in the active component's frame, its bare
     // lengths in the design's unit.
