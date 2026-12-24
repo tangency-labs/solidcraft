@@ -3846,6 +3846,7 @@ mod tests {
             0.00346,
             999,
             Projection::AtTrim,
+            None,
             &|lo, _| lo > 0.00346,
         )
         .unwrap();
