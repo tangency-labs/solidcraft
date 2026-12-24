@@ -167,6 +167,30 @@ fn offset_on_a_spline_extrusion_is_the_profile_point_at_that_arc_length() {
     assert!((length(&r.curves[0]) - 30.0).abs() < 1e-5);
 }
 
+/// A point off the face's surface along its normal has its foot on the face; one past the end of
+/// the surface has none, however near. On the spline sheet at the cubic's middle: the point is
+/// (0 + 3·10 + 3·30 + 40)/8 = 20, (0 + 3·15 − 3·10 + 5)/8 = 2.5, the tangent along
+/// (40 − 0 + 30 − 10, 5 − 0 − 10 − 15) = (60, −20), so the normal is (1, 3)/√10.
+#[test]
+fn a_point_off_the_surface_is_over_the_face_but_one_past_its_end_is_not() {
+    let (body, _) = spline_sheet();
+    let trims = crate::iso::FaceTrims::new(&body, 0).unwrap();
+    let eps = trims.widths(1e-6);
+    let over = |p: Vec3, near: f64| trims.foot_of(p, near, 1e-6).is_some_and(|uv| trims.contains(uv, eps));
+    let off = Vec3::new(1.0, 3.0, 0.0) * (0.005 / 10f64.sqrt());
+    for z in [0.0, 15.0, 30.0] {
+        let on = Vec3::new(20.0, 2.5, z);
+        assert!(over(on, 0.01) && over(on + off, 0.01) && over(on - off, 0.01), "z {z}");
+        // Farther off than asked.
+        assert!(!over(on + off, 0.004), "z {z}");
+    }
+    // 0.005 past either end of the sheet, on the surface's continuation and off it.
+    for z in [-0.005, 30.005] {
+        let past = Vec3::new(20.0, 2.5, z);
+        assert!(!over(past, 0.01) && !over(past + off, 0.01), "z {z}");
+    }
+}
+
 #[test]
 fn offset_on_a_sphere_runs_down_the_meridians() {
     // A zone of the sphere of radius 20 about y, latitudes 0.2 to 1.2 rad, all the way round.
