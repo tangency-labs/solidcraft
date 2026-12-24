@@ -19205,8 +19205,10 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
 /// the rod's line and the axes of crossing rods miss each other by 1.7e-5. Two such rods 16
 /// apart have exactly parallel end discs, on planes 16 * 1.8045e-6 = 2.9e-5 apart though the
 /// discs are 4 apart; their join was made at a finer tolerance for that offset, and the rod that
-/// crosses both then did not join ("the check refuses the body"). Two apart rods keep their
-/// tolerance, and the three are one valid solid.
+/// crosses both then did not join ("the check refuses the body"). So the three are joined under
+/// [`session::settling_far_planes`], as the app joins: refused with those discs counted, they
+/// are joined with them left out, where two apart rods keep their tolerance and the three are
+/// one valid solid.
 ///
 /// The volume: a half is a polygon turned about its axis, a rod of radius 3 and length 36 and a
 /// head round its first 5: radius 6 for 3, then a cone from 6 down to 4 over 2. The head adds
@@ -19217,7 +19219,7 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
 /// apart and one sticks out of the other by a lune of 2 r times that: over z from -7 to 7,
 /// 4 r * 49 * 3.25e-6 = 0.0019 a rod more.
 #[test]
-fn rods_whose_far_end_discs_are_a_hair_out_of_line_keep_their_tolerance_and_join() {
+fn rods_whose_far_end_discs_are_a_hair_out_of_line_join_with_them_left_out() {
     type Turn = fn([f64; 3]) -> [f64; 3];
     all_fixes();
     let to_x: Turn = |[x, y, z]| [z, y, -x];
@@ -19266,17 +19268,23 @@ fn rods_whose_far_end_discs_are_a_hair_out_of_line_keep_their_tolerance_and_join
             "two halves",
         )
     };
-    let one = rod(to_x, [0.0, 0.0, 12.0], 1.0);
-    let other = rod(to_x, [0.0, 16.0, 12.0], 1.0);
-    let across = rod(to_y, [16.0, 0.0, 12.0], -1.0);
-
-    let kept = one.tolerance().unwrap().min(other.tolerance().unwrap());
-    let apart = join(one, other, "two rods apart");
-    assert_eq!(apart.solid_count().unwrap(), 2);
-    let after = apart.tolerance().unwrap();
-    assert!(after >= kept, "tolerance {after}, each rod's was {kept}");
-
-    let joined = join(apart, across, "the rod across both");
+    // the three joined, and whether the two apart rods kept their tolerance
+    let three = || -> Result<(Body, bool), Error> {
+        let one = rod(to_x, [0.0, 0.0, 12.0], 1.0);
+        let other = rod(to_x, [0.0, 16.0, 12.0], 1.0);
+        let across = rod(to_y, [16.0, 0.0, 12.0], -1.0);
+        let kept = one.tolerance()?.min(other.tolerance()?);
+        let apart = join(one, other, "two rods apart");
+        assert_eq!(apart.solid_count()?, 2);
+        let as_wide = apart.tolerance()? >= kept;
+        let all = boolean(apart, across, BooleanOp::Union)?;
+        Ok((all.unwrap(), as_wide))
+    };
+    let valid = |b: &Body| matches!(b.check(CheckLevel::All), Ok(report) if report.is_valid());
+    let (joined, as_wide) =
+        session::settling_far_planes(three, |r| r.as_ref().is_ok_and(|(b, _)| valid(b)))
+            .unwrap_or_else(|e| panic!("the rod across both: {e:?}"));
+    assert!(as_wide, "joined with the far discs counted");
     assert_eq!(joined.solid_count().unwrap(), 1);
     let report = joined.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);

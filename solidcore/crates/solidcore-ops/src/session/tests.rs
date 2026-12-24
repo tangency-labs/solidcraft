@@ -1271,26 +1271,26 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(50.0, &[1, 2]), 1);
 }
 
-/// An operation refused after planes of far faces were left out runs once more with them counted.
+/// An operation refused after planes of far faces were counted runs once more with them left out.
 /// The second answer is taken only where it stands, and nothing runs twice where the first stands,
-/// where no such planes were met, or inside an operation that counts them already.
+/// where no such planes were met, or inside an operation that leaves them out already.
 #[test]
-fn a_refusal_with_far_planes_left_out_is_tried_again_counting_them() {
+fn a_refusal_with_far_planes_counted_is_tried_again_leaving_them_out() {
     let run = |meets: bool, answers: [i32; 2]| {
-        let mut counted = Vec::new();
+        let mut left_out = Vec::new();
         let answer = settling_far_planes(
             || {
-                // (readings made anew for an attempt keep what is counted)
+                // (readings made anew for an attempt keep what is left out)
                 settling_contacts(
                     || {
                         CONTACTS.with(|c| {
                             let c = c.borrow();
                             let planes = c.far_planes();
-                            if meets && !planes.counted() {
-                                planes.note_left_out();
+                            if meets {
+                                planes.note_met();
                             }
-                            counted.push(planes.counted());
-                            answers[usize::from(planes.counted())]
+                            left_out.push(planes.left_out());
+                            answers[usize::from(planes.left_out())]
                         })
                     },
                     |_| true,
@@ -1298,13 +1298,13 @@ fn a_refusal_with_far_planes_left_out_is_tried_again_counting_them() {
             },
             |r| *r > 0,
         );
-        (answer, counted)
+        (answer, left_out)
     };
     assert_eq!(run(true, [-1, 2]), (2, vec![false, true]));
     assert_eq!(run(true, [-1, -2]), (-1, vec![false, true]));
     assert_eq!(run(true, [1, 2]), (1, vec![false]));
     assert_eq!(run(false, [-1, 2]), (-1, vec![false]));
-    let counting = ContactReadings::default().with_far_planes(&FarPlanes::counting());
-    let inside = reading_contacts(counting, || run(true, [-1, -2]));
+    let leaving_out = ContactReadings::default().with_far_planes(&FarPlanes::leaving_out());
+    let inside = reading_contacts(leaving_out, || run(true, [-1, -2]));
     assert_eq!(inside, (-2, vec![true]));
 }

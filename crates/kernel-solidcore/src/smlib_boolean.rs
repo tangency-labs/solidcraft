@@ -127,9 +127,10 @@ mod smlib {
 
     /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
     /// `operands` has a spherical face and the first answer fails `passes`
-    /// ([`solidcore_ops::session::settling_latitudes`], #37283), and all of that once more at the finer
-    /// tolerance parallel planes of far faces give where it still fails and some were left out
-    /// ([`solidcore_ops::session::settling_far_planes`], #39015).
+    /// ([`solidcore_ops::session::settling_latitudes`], #37283), and all of that once more at the
+    /// bodies' own tolerances where it still fails and parallel planes of far faces gave a finer one
+    /// ([`solidcore_ops::session::settling_far_planes`], #39015). Where that fails too, the first
+    /// answer is the one returned.
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
         let ball = operands.iter().any(|b| has_ball_face(b));

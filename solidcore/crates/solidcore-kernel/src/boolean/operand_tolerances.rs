@@ -203,15 +203,15 @@ impl<'a> FaceBoxes<'a> {
 /// at their declared tolerances. Resolving rounding alone would turn tolerated
 /// offsets at a curved seam into artificial sliver features.
 ///
-/// Only where the two faces themselves come near each other. A plane goes on past its face:
-/// the end caps of two parallel rods 16 mm apart, tilted 1.8e-6 rad, lie on planes 2.9e-5 mm
-/// apart, but no piece of either body is that thin. A thin piece or a short edge between the
-/// planes has a point of each face at its two ends (their boundaries included), so faces
-/// farther apart than the features the operands already resolve make none that needs a finer
-/// tolerance. Counted all the same, such rods were joined at a third of their tolerance, and
-/// rods whose axes miss by the tolerance they were made to then did not join (#39015). Other rods
-/// join only at that finer tolerance, so a pair left out here is noted, and an operation that is
-/// refused is done again with them counted ([`crate::kernel::FarPlanes`]).
+/// A plane goes on past its face: the end caps of two parallel rods 16 mm apart, tilted
+/// 1.8e-6 rad, lie on planes 2.9e-5 mm apart, but no piece of either body is that thin. A thin
+/// piece or a short edge between the planes has a point of each face at its two ends (their
+/// boundaries included), so faces farther apart than the features the operands already resolve
+/// make none that needs a finer tolerance. Counted all the same, such rods are joined at a third
+/// of their tolerance, and rods whose axes miss by the tolerance they were made to then do not
+/// join (#39015). Other bodies combine only at that finer tolerance. So such a pair counts at
+/// first and is noted, and an operation that is refused is done again with them left out
+/// ([`crate::kernel::FarPlanes`]).
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let far_planes = k.contact_readings().far_planes();
@@ -253,20 +253,23 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
             let size = ap.origin().length().max(bp.origin().length());
             let coincidence =
                 coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
-            if !(separation > coincidence && separation < smallest.min(resolved)) {
+            if !(separation > coincidence && separation < smallest) {
                 continue;
             }
             // (a face with no proved box is taken as near; asked both ways round, as each rounds
             // for itself and the operands' order must not decide)
-            let apart = matches!(
-                (a_boxes.of(k, fa)?, b_boxes.of(k, fb)?),
-                (Some(x), Some(y)) if x.are_disjoint(&y, resolved) || y.are_disjoint(&x, resolved)
-            );
-            if apart && !far_planes.counted() {
-                far_planes.note_left_out();
-            } else {
-                smallest = separation;
+            let apart = separation < resolved
+                && matches!(
+                    (a_boxes.of(k, fa)?, b_boxes.of(k, fb)?),
+                    (Some(x), Some(y)) if x.are_disjoint(&y, resolved) || y.are_disjoint(&x, resolved)
+                );
+            if apart {
+                far_planes.note_met();
+                if far_planes.left_out() {
+                    continue;
+                }
             }
+            smallest = separation;
         }
     }
     Ok(smallest)
@@ -960,48 +963,56 @@ mod tests {
     /// Two boxes, the second raised by 2e-5, more than the tolerance that makes two planes one.
     /// Side by side, their tops and bottoms make a step 2e-5 high, which the join must resolve.
     /// With 4.4 of air between them the planes are as near, but no face of one comes near a face
-    /// of the other: there is no such step, and both boxes keep their tolerances (#39015).
+    /// of the other. Both pairs count at first, and only the one with air between is noted. Where
+    /// far planes are left out, the step still counts and the boxes with air between them keep
+    /// their tolerances (#39015).
     #[test]
-    fn parallel_planes_of_faces_far_apart_are_no_feature() {
+    fn parallel_planes_of_faces_far_apart_are_noted_and_can_be_left_out() {
         let mut k = Kernel::default();
         let rise = 2e-5;
         for (x, near) in [(0.6, true), (5.0, false)] {
-            let mut a =
-                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 0.6, 0.4, 0.25)
-                    .unwrap();
-            let mut b = crate::primitive::api_primitives::create_box(
-                &mut k,
-                Point3::new(x, 0.0, rise),
-                0.6,
-                0.4,
-                0.25,
-            )
-            .unwrap();
-            let before = (a.tolerance(), b.tolerance());
-            // in both orders the same
-            let found = [
-                distinct_parallel_planes(&k, &a, &b).unwrap(),
-                distinct_parallel_planes(&k, &b, &a).unwrap(),
-            ];
-            matched_tolerances(&mut k, &mut a, &mut b).unwrap();
-            let after = (a.tolerance(), b.tolerance());
-            if near {
-                assert!(found.iter().all(|s| (s - rise).abs() < gamma(64)));
-                assert!(after.0 < before.0 && after.1 < before.1);
-            } else {
-                assert!(found.iter().all(|s| s.is_infinite()));
-                assert_eq!(after, before);
+            for leave_out in [false, true] {
+                let far_planes = if leave_out {
+                    FarPlanes::leaving_out()
+                } else {
+                    FarPlanes::default()
+                };
+                k.set_contact_readings(ContactReadings::default().with_far_planes(&far_planes));
+                let mut a = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::ZERO,
+                    0.6,
+                    0.4,
+                    0.25,
+                )
+                .unwrap();
+                let mut b = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::new(x, 0.0, rise),
+                    0.6,
+                    0.4,
+                    0.25,
+                )
+                .unwrap();
+                let before = (a.tolerance(), b.tolerance());
+                // in both orders the same
+                let found = [
+                    distinct_parallel_planes(&k, &a, &b).unwrap(),
+                    distinct_parallel_planes(&k, &b, &a).unwrap(),
+                ];
+                matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+                let after = (a.tolerance(), b.tolerance());
+                if near || !leave_out {
+                    assert!(found.iter().all(|s| (s - rise).abs() < gamma(64)));
+                    assert!(after.0 < before.0 && after.1 < before.1);
+                } else {
+                    assert!(found.iter().all(|s| s.is_infinite()));
+                    assert_eq!(after, before);
+                }
+                assert_eq!(far_planes.any_met(), !near);
             }
-            assert_eq!(k.contact_readings().far_planes().any_left_out(), !near);
-            // counted, they are resolved as the step is
-            k.set_contact_readings(
-                ContactReadings::default().with_far_planes(&FarPlanes::counting()),
-            );
-            matched_tolerances(&mut k, &mut a, &mut b).unwrap();
-            assert!(a.tolerance() < before.0 && b.tolerance() < before.1);
-            assert!(!k.contact_readings().far_planes().any_left_out());
-            k.set_contact_readings(ContactReadings::default());
         }
+        k.set_contact_readings(ContactReadings::default());
     }
 
     #[test]

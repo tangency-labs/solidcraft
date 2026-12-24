@@ -12855,7 +12855,8 @@ fn a_primitive_given_a_radius_and_a_diameter_that_disagree_is_refused() {
 /// into one body. A rod is two mirrored halves turned by 107.92 degrees where 107.92021 would
 /// stand it upright, so the axes of crossing rods miss each other by up to 5.5e-5 mm. The join was
 /// refused since 0.70.0: the end discs of rods 16 mm apart lie on parallel planes 2.9e-5 mm apart,
-/// and that offset was taken for a step to be resolved.
+/// and that offset was taken for a step to be resolved. Refused so, the join is tried again at the
+/// rods' own tolerance.
 ///
 /// The volume: a rod is a cylinder of radius 3, 58 long, with two heads, 2248 pi / 3 (the head
 /// adds pi (3 * 36 + 152 / 3 - 45)). Where three rods cross, 20 times, they share between them
@@ -12943,5 +12944,74 @@ fn three_crossing_rods_a_hair_out_of_line_that_need_the_finer_tolerance_join() {
     assert_eq!(m["bodies"][0]["closed"], true, "{m}");
     let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
     let expected = 3.0 * std::f64::consts::PI * r * r * length - 2.0 * 16.0 * r * r * r / 3.0;
+    assert!((volume - expected).abs() < 0.01, "{volume} mm3, expected {expected}");
+}
+
+/// Three rods a hair out of line that are joined and then shelled, open at one end. At the finer
+/// tolerance their far-apart end discs give, the joined body shells; at the rods' own tolerance
+/// the join passes and the shell of it is refused, so the join must not start with that one.
+///
+/// The volume: the rods are 47.88 long with a radius of 3.725 and one crosses the other two, and
+/// each crossing holds 16 r^3 / 3 twice. The hollow is the same with a radius of 2.975, 0.75
+/// shorter at each closed end.
+#[test]
+fn three_crossing_rods_a_hair_out_of_line_can_be_shelled_once_joined() {
+    let mut s = Session::default();
+    let (r, length, wall) = (3.725_f64, 47.88_f64, 0.75_f64);
+    for (name, base, axis, about, turn, origin) in [
+        ("X0", [-7.45, 0.0, 0.0], [1, 0, 0], [0, 1, 1], "0.0001710 deg", [23.94, 0.0, 0.0]),
+        ("X1", [-7.45, 16.49, 0.0], [1, 0, 0], [0, 1, 1], "0.0001710 deg", [23.94, 16.49, 0.0]),
+        ("Y0", [0.0, -7.45, 0.0], [0, 1, 0], [1, 0, 1], "-0.0001870 deg", [0.0, 23.94, 0.0]),
+    ] {
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": length, "base": base, "axis": axis, "operation": "new", "body_name": name}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "axis": about, "angle": turn, "origin": origin}));
+    }
+    run(&mut s, "solid.combine", json!({"target": "X0", "tools": ["X1", "Y0"], "operation": "join"}));
+    run(&mut s, "solid.shell", json!({"body": "X0", "faces": [[-7.45, 0, 0]], "thickness": wall}));
+    let m = measure(&mut s);
+    assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+    let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let rods = |r: f64, along: f64| std::f64::consts::PI * r * r * along - 2.0 * 16.0 * r * r * r / 3.0;
+    let expected = rods(r, 3.0 * length) - rods(r - wall, 3.0 * length - 5.0 * wall);
+    assert!((volume - expected).abs() < 0.01, "{volume} mm3, expected {expected}");
+}
+
+/// Eighteen rods with heads, nine each way on a 14 mm grid, join as one body at the finer tolerance
+/// their far-apart end discs give. They are refused at their own tolerance, so that one must not
+/// be the only one tried.
+///
+/// The volume: a rod is a cylinder of radius 2, 48 long, between two heads of radius 6, 3 long,
+/// each with a cone from 6 to 4 over 2: 1528 pi / 3. Each rod of one set crosses three of the
+/// other, 27 crossings in all, and each holds 16 r^3 / 3 twice.
+#[test]
+fn eighteen_rods_with_heads_a_hair_out_of_line_join_into_one_body() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[0, 0], [0, 6], [3, 6], [5, 4], [5, 2], [53, 2], [53, 4], [55, 6], [58, 6], [58, 0]], "closed": true, "infer": false}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "profiles": "all", "axis": "X", "angle": "360 deg", "operation": "new"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-14.0, 14.0, 29.0], "axis": [3, 4, -3], "angle": "111.1 deg"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": "3", "spacing1": "14", "dir2": [0, 1, 0], "count2": "3", "spacing2": "-14"}),
+    );
+    let mut rods = vec!["Body1".to_string()];
+    rods.extend((2..=9).map(|n| format!("Body1 ({n})")));
+    run(&mut s, "solid.pattern.circular", json!({"bodies": rods, "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "count": "2", "angle": "90"}));
+    let mut tools: Vec<String> = rods.iter().skip(1).cloned().collect();
+    tools.push("Body1 (10)".into());
+    tools.extend((2..=9).map(|n| format!("Body1 ({n}) (2)")));
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": tools, "operation": "join", "keep_tools": false}));
+    let m = measure(&mut s);
+    assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+    let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let expected = 18.0 * 1528.0 / 3.0 * std::f64::consts::PI - 27.0 * 16.0 * 8.0 / 3.0;
     assert!((volume - expected).abs() < 0.01, "{volume} mm3, expected {expected}");
 }

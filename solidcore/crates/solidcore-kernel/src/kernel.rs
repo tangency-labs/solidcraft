@@ -180,42 +180,42 @@ pub struct ContactReadings {
     far_planes: FarPlanes,
 }
 
-/// Whether two parallel planes a hair apart, of faces that are far from each other, count as a
-/// feature a boolean's tolerance is to resolve (`boolean::operand_tolerances`, not upstream), and
-/// whether some such pair was left out. They bound no thin piece, so they are left out at first; an
-/// operation refused then is done again with them counted, at the finer tolerance that gives. A
-/// clone notes into the same record.
+/// Whether two parallel planes a hair apart, of faces that are far from each other, are left out of
+/// the features a boolean's tolerance is to resolve (`boolean::operand_tolerances`, not upstream),
+/// and whether some such pair was met. They bound no thin piece, but most operations stand at the
+/// finer tolerance they give, so they count at first; an operation refused then is done again with
+/// them left out, at the operands' own tolerances. A clone notes into the same record.
 #[derive(Clone, Debug, Default)]
 pub struct FarPlanes {
-    counted: bool,
-    left_out: Arc<AtomicBool>,
+    left_out: bool,
+    met: Arc<AtomicBool>,
 }
 
 impl FarPlanes {
-    /// Such planes count.
+    /// Such planes are left out.
     #[must_use]
-    pub fn counting() -> Self {
+    pub fn leaving_out() -> Self {
         Self {
-            counted: true,
+            left_out: true,
             ..Self::default()
         }
     }
 
-    /// Whether such planes count.
+    /// Whether such planes are left out.
     #[must_use]
-    pub const fn counted(&self) -> bool {
-        self.counted
+    pub const fn left_out(&self) -> bool {
+        self.left_out
     }
 
-    /// Notes that some such pair was left out.
-    pub fn note_left_out(&self) {
-        self.left_out.store(true, Ordering::Relaxed);
+    /// Notes that some such pair was met.
+    pub fn note_met(&self) {
+        self.met.store(true, Ordering::Relaxed);
     }
 
-    /// Whether some such pair was left out.
+    /// Whether some such pair was met.
     #[must_use]
-    pub fn any_left_out(&self) -> bool {
-        self.left_out.load(Ordering::Relaxed)
+    pub fn any_met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
     }
 }
 
@@ -315,7 +315,7 @@ impl ContactReadings {
         }
     }
 
-    /// These readings, counting far planes as `far_planes` says and noting those left out there.
+    /// These readings, counting far planes or not as `far_planes` says and noting those met there.
     #[must_use]
     pub fn with_far_planes(self, far_planes: &FarPlanes) -> Self {
         Self {

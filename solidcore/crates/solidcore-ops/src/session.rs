@@ -434,35 +434,35 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     first
 }
 
-/// `attempt`, an operation whose booleans may need a finer tolerance than the bodies' own. Two
-/// parallel planes a hair apart whose faces are far from each other are no thin piece, and the
-/// booleans leave them out when they choose their tolerance. Most bodies join there and some only
-/// at the finer tolerance those planes would give, so where some were left out and the first
-/// answer does not stand (`stands`), the operation runs once more with them counted
+/// `attempt`, an operation whose booleans may be refused at a finer tolerance than the bodies' own.
+/// Two parallel planes a hair apart whose faces are far from each other are no thin piece, yet
+/// the booleans count them when they choose their tolerance. Most bodies combine there and some
+/// only at their own tolerance, so where such planes were met and the first answer does not stand
+/// (`stands`), the operation runs once more with them left out
 /// ([`solidcore::kernel::FarPlanes`]). The second answer is returned only where it stands, and
 /// else the first, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` is asked of an answer only where such planes were left out. It is to be `true` for
+/// `stands` is asked of an answer only where such planes were met. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_far_planes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
-    if own.far_planes().counted() {
+    if own.far_planes().left_out() {
         return attempt();
     }
     let watched = FarPlanes::default();
     let first = reading_contacts(own.clone().with_far_planes(&watched), &mut attempt);
-    if !watched.any_left_out() {
+    if !watched.any_met() {
         return first;
     }
-    // (an attempt this one is part of leaves them out too)
-    own.far_planes().note_left_out();
+    // (an attempt this one is part of met them too)
+    own.far_planes().note_met();
     if stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let counting = own.with_far_planes(&FarPlanes::counting());
-    let second = reading_contacts(counting, &mut attempt);
+    let leaving_out = own.with_far_planes(&FarPlanes::leaving_out());
+    let second = reading_contacts(leaving_out, &mut attempt);
     if stands(&second) {
         return second;
     }
