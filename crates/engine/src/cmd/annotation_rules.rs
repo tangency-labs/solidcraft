@@ -489,12 +489,22 @@ fn round_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Pla
             Some((_, ReferenceShape::FlatFace(_) | ReferenceShape::CylinderFace(_) | ReferenceShape::ConeFace(_)))
         ),
     };
-    // A model circle projects as a circle only where the plane is square to its axis.
-    if matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. }) && an_edge() {
+    // A model circle projects as a circle only where the plane is square to its axis. A frozen link
+    // isn't found again, and its circle stays when the edge or its placement goes: the model has to
+    // have the axis itself then, looked up below.
+    let circle = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. });
+    if circle && !link.frozen && an_edge() {
         return Some(placed(s, plane, frame.normal()));
     }
-    let edge = model_edge(s, sketch, link, body, c)?;
-    s.doc.exact_axis(&s.model, Reference::Edge(&edge)).map(|(_, axis)| axis)
+    let of_edge = model_edge(s, sketch, link, body, c).and_then(|edge| s.doc.exact_axis(&s.model, Reference::Edge(&edge)));
+    if let Some((_, axis)) = of_edge {
+        return Some(axis);
+    }
+    // Without a name for the edge, what is round in the outline of a cylinder or a cone is about its axis.
+    match s.doc.reference_shape(&s.model, Reference::Face(&model_face(s, link, body)?))? {
+        (_, ReferenceShape::CylinderFace(axis) | ReferenceShape::ConeFace(axis)) if circle => Some(axis),
+        _ => None,
+    }
 }
 
 /// The axis, in the design's frame, of the round face or edge that point `p` of `plane`'s sketch is

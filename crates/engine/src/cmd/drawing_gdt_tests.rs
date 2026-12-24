@@ -1445,6 +1445,54 @@ fn a_diameter_on_a_deleted_placement_is_lost_and_gives_no_datum_axis() {
     assert_eq!(listed["items"][0]["status"], "lost", "{listed}");
 }
 
+/// #36558: a frozen link isn't found again on the model: its circle stays, and the diameter on it is
+/// never lost, when the hole goes or the placement it was picked on does. It gives an axis that a
+/// runout is judged by only while the model has that rim there.
+#[test]
+fn a_diameter_on_a_frozen_link_gives_a_datum_axis_only_while_the_model_has_its_rim() {
+    // The rim (⌀ 16, along Z) on the copy of the plate at x 200, by itself and with the top it bounds.
+    for (picked, gone) in [
+        (json!({"edge": [248, 25, 12]}), "placement"),
+        (json!({"edge": [248, 25, 12]}), "hole"),
+        (json!({"face": [210, 5, 12]}), "placement"),
+        (json!({"face": [210, 5, 12]}), "hole"),
+    ] {
+        let row = format!("{picked}, without its {gone}");
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
+        let hole = json!({"base": [40, 25, -1], "axis": "Z", "radius": 8, "height": 14, "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+        run(&mut s, "solid.cylinder", hole);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [200, 0, 0]}))["occurrence"].clone();
+        run(&mut s, "solid.cylinder", json!({"base": [240, 25, 40], "axis": "Z", "radius": 10, "height": 30, "body_name": "Shaft"}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        let mut reference = picked.clone();
+        reference["body"] = json!("Plate");
+        reference["path"] = json!([copy]);
+        let link = run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [reference]}))["links"][0]["link"].clone();
+        let curves = &s.doc.annotations.planes[0].sketch.curves;
+        let rim = curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [rim], "type": "diameter", "text_at": [300, 60]}));
+        run(&mut s, "sketch.freeze_link", json!({"sketch": plane, "link": link}));
+        assert!(s.doc.annotations.planes[0].sketch.links[0].frozen, "{row}");
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [300, 80]}));
+        let runout = json!({"plane": plane, "controls": {"face": [250, 25, 55]}, "at": [260, -20], "characteristic": "circular_runout", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+        let frame = run(&mut s, "annotation.frame.add", runout)["id"].clone();
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!((&checked["findings"], checked.get("unchecked")), (&json!([]), None), "{row}: {checked}");
+
+        match gone {
+            "hole" => run(&mut s, "timeline.delete", json!({"feature": "Hole"})),
+            _ => run(&mut s, "selection.delete", json!({"occurrences": [copy]})),
+        };
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!(checked["findings"], json!([]), "{row}: {checked}");
+        let unchecked = checked["unchecked"].as_array().unwrap_or_else(|| panic!("{row}: {checked}"));
+        assert_eq!((unchecked.len(), &unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (1, &json!("no_datum_axis"), &frame), "{row}: {checked}");
+    }
+}
+
 /// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
 /// for a frame that fits and one that doesn't, and no finding.
 #[test]
