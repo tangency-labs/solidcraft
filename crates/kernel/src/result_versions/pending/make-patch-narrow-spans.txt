@@ -1,0 +1,1 @@
+make: a tangent or curvature-continuous patch on an edge with some narrow spans, such as a round hole in a curved sheet, is smoothed by its usual spans and no longer comes out wrinkled (#38491)

@@ -11,6 +11,8 @@ use cad_geom::det::DetMath;
 fn round_holes_in_a_curved_sheet_are_filled_tangent_to_it() {
     // (rise, the hole's centre along x, its half axes, continuity)
     let holes = [
+        // Filled before too, with a steep wrinkle and no message: 28 mm^2 too large (#38491).
+        (11.565, 0.0, [25.993; 2], "g1"),
         (3.555, -3.769, [16.581; 2], "g1"),
         (2.421, 0.0, [8.757, 3.027], "g1"),
         (2.084, 0.0, [9.323; 2], "g2"),
@@ -18,8 +20,6 @@ fn round_holes_in_a_curved_sheet_are_filled_tangent_to_it() {
         (1.886, 0.0, [17.885; 2], "g1"),
         (1.725, 0.0, [25.519, 10.991], "g1"),
         (1.935, -9.196, [14.496; 2], "g1"),
-        // Filled before too, with a steep wrinkle and no message: 28 mm^2 too large (#38491).
-        (11.565, 0.0, [25.993; 2], "g1"),
     ];
     for (rise, centre, [a, b], continuity) in holes {
         let name = format!("rise {rise}, half axes {a} and {b}, {continuity}");
