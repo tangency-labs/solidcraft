@@ -839,6 +839,22 @@ pub(crate) fn probe<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Not upstream: the largest tolerance of face `f`, its edges and its vertices.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(crate) fn widest_tolerance(b: &Brep, f: FaceId) -> Result<f64> {
+    let mut tol = fp2::tolerance(b, f)?;
+    for e in topology_traverser::face_edges(b, f)? {
+        tol = tol.max(edge::tolerance(b, e)?);
+    }
+    for v in super::p2::face_vertices(b, f, false, None)? {
+        tol = tol.max(vertex::tolerance(b, v)?);
+    }
+    Ok(tol)
+}
+
 /// Not upstream: a box that provably holds every point of the face within its zone
 /// tolerance, or `None` when none is known; for ruling out pairs of faces that cannot meet
 /// (the boolean's face pairs). [`calculate_bounding_box`]'s box of a curved face is its
@@ -928,28 +944,10 @@ pub fn proved_bounding_box(
     // were read (a trim made there can have raised its edge's tolerance to cover it)
     let mut tol: f64 = 0.0;
     for on in [b, trims_on] {
-        let Some(t) = probe(fp2::tolerance(on, f))? else {
+        let Some(t) = probe(widest_tolerance(on, f))? else {
             return Ok(None);
         };
         tol = tol.max(t);
-        let Some(edges) = probe(topology_traverser::face_edges(on, f))? else {
-            return Ok(None);
-        };
-        for e in edges {
-            let Some(t) = probe(edge::tolerance(on, e))? else {
-                return Ok(None);
-            };
-            tol = tol.max(t);
-        }
-        let Some(vertices) = probe(super::p2::face_vertices(on, f, false, None))? else {
-            return Ok(None);
-        };
-        for v in vertices {
-            let Some(t) = probe(vertex::tolerance(on, v))? else {
-                return Ok(None);
-            };
-            tol = tol.max(t);
-        }
     }
     // twice it: the trims the intersections make on `b` later, which may differ from those
     // made on the copy by up to their own raise of that tolerance, are covered too
