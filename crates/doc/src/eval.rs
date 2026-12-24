@@ -1653,6 +1653,49 @@ fn check_feature_body(body: &Body) -> kernel::Result<()> {
     kernel::check_kept(body)
 }
 
+thread_local! {
+    /// Whether a chamfer refused on this thread has its refusal thrown away ([`RefusalUnread`]).
+    static REFUSAL_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The searches for the largest chamfer that fits this thread's tests ran.
+    static CHAMFER_FIT_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, a chamfer that fails on this thread fails without the search for the largest
+/// size that fits: up to 22 more chamfers of the same edges, built only to word the refusal. For a
+/// try whose refusal nobody reads, because another way follows it.
+struct RefusalUnread(bool);
+
+impl RefusalUnread {
+    fn new() -> Self {
+        Self(REFUSAL_UNREAD.replace(true))
+    }
+}
+
+impl Drop for RefusalUnread {
+    fn drop(&mut self) {
+        REFUSAL_UNREAD.set(self.0);
+    }
+}
+
+/// Whether a chamfer that fails now looks for the largest size that fits, to name it in its
+/// refusal: not with validation off, nor where the refusal is thrown away ([`RefusalUnread`]).
+fn refusal_names_fit() -> bool {
+    EVAL_VALIDATION.get() != kernel::Validation::Off && !REFUSAL_UNREAD.get()
+}
+
+/// Runs a search for the largest chamfer that fits, counted for the tests.
+fn chamfer_fit_search(
+    search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
+) -> std::result::Result<kernel::FitSearch, kernel::KernelError> {
+    #[cfg(test)]
+    CHAMFER_FIT_SEARCHES.with(|c| c.set(c.get().saturating_add(1)));
+    search()
+}
+
 /// A blend's refusal as too large (`why`) with the largest `size` (radius, distance) that fits,
 /// as `search` finds it by building candidates ([`kernel::fillet_max_why`]). A size is named only
 /// when a candidate built at it: solidcore's own estimate (in `why`) is replaced by the size the
@@ -31843,7 +31886,11 @@ fn fillet_copies_together(
         // The other copies' edges, picked on that result.
         let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
         let apart = apart && copies_apart(&one.body, &pts, found.len());
-        let together = blend(&one, &pts).ok()??;
+        // Where this fails, the copies are blended one by one and its refusal is dropped.
+        let together = {
+            let _unread = RefusalUnread::new();
+            blend(&one, &pts).ok()??
+        };
         let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
         (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
             .then(|| one.remade(together))
@@ -36053,11 +36100,11 @@ fn chamfer_with(
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
             // read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
-                match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
+                match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
@@ -36073,8 +36120,8 @@ fn chamfer_with(
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
+            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && refusal_names_fit() => {
+                let why = match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
@@ -36100,19 +36147,19 @@ fn chamfer_with(
             other => other?,
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
-            Err(kernel::KernelError::TooLarge(why)) => {
+            Err(kernel::KernelError::TooLarge(why)) if !REFUSAL_UNREAD.get() => {
                 let hint = kernel::named_fit(&why);
-                return Err(with_largest_fit(why, "distance", || kernel::chamfer_max_why(b, edges, d, hint)).into());
+                return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
             }
             // As the two-sided chamfer above: an equal chamfer wider than a face beside its edge
             // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
             // naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
-            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
-                match kernel::chamfer_max_why(b, edges, d, None) {
+                match chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, None)) {
                     Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
                         let fits = kernel::largest_fit_note("distance", largest);
                         return Err(
