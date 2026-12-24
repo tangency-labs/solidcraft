@@ -2944,6 +2944,11 @@ pub enum FeatureKind {
         /// face or `depth`. Ribs saved before this option grow to one side (#22902).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         symmetric: bool,
+        /// A mirrored or patterned copy of a one-sided wall along the normal grows to the side
+        /// of the sketch the rib's own wall took, carried to the copy. Ribs saved before this
+        /// decide again at each copy (#37240).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        copies_keep_side: bool,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {
@@ -5813,6 +5818,13 @@ pub struct LoftSection {
     /// How the loft closes at `point`. Without a point it says nothing.
     #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
     pub tip: LoftTip,
+    /// A flat loop of a 3D sketch instead of a profile (#32026): the ids of the curves of its
+    /// outline, sorted, which find it among the sketch's planar 3D loops (`sketch.inspect`'s
+    /// `profiles_3d`, picked there by index) however they are numbered; its outline and holes
+    /// are the loop's exact curves in its own plane. `profiles` is then the empty index list.
+    /// Designs saved before it have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_3d: Vec<String>,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves

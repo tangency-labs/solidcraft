@@ -2,7 +2,7 @@ use super::*;
 use crate::body::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use crate::boolean::{boolean, BooleanOp};
 use crate::check::CheckLevel;
-use crate::surface_cvs::{face_edit_net, face_surface_net, FaceNet};
+use crate::surface_cvs::{face_edit_net, face_side, face_surface_net, side_in, FaceNet};
 use crate::sweep::{extrude, Curve as Profile, DraftCorner};
 use solidcore_record::brep::{Curve, Loop};
 use std::f64::consts::PI;
@@ -938,8 +938,9 @@ fn a_corner_line_is_held_to_its_edge_between_samples() {
     assert!(ask(3e-3).is_some());
 }
 
-/// `f` is its surface's whole box: its net reads as untrimmed, which every control point of each of its
-/// pcurves on one side of the box, bit for bit, makes it.
+/// `f` is its surface's whole box: its net reads as untrimmed, and every control point of each of its
+/// pcurves is on one side of the box, bit for bit (the net reads so with a pcurve a fit's accuracy off
+/// its side as well, [`face_side`]).
 fn whole(record: &Brep, f: usize, what: &str) -> FaceNet {
     let read = face_surface_net(record, f, 1 << 16).unwrap();
     let face = &record.faces[f];
@@ -948,6 +949,17 @@ fn whole(record: &Brep, f: usize, what: &str) -> FaceNet {
         "{what}: face {f} reads as trimmed: box {:?}, {:?}",
         face.domain, face.loops
     );
+    for l in &face.loops {
+        let Loop::Edges { edges } = l else { continue };
+        for u in edges {
+            assert!(
+                side_in(face.domain, &u.pcurve).is_some(),
+                "{what}: face {f} has a pcurve off its sides: box {:?}, {:?}",
+                face.domain,
+                u.pcurve
+            );
+        }
+    }
     read
 }
 
@@ -1202,4 +1214,94 @@ fn faces_edited_together_stay_their_whole_boxes() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// An edge fitted on its own lies a fit's accuracy off its face's side, which is no trim. An edit that
+/// does not move it keeps its pcurve as it is, bit for bit: the boundary under it is the same curve on
+/// the same parameters, and a line made again along the side would be on it exactly, here 1e-8 of the
+/// box off what the edge had. Each edge in turn of a 20 by 10 by 8 box's converted top is put that far
+/// inside its side (2e-7 mm at most), and the top takes a middle knot each way, a refit to one bicubic
+/// span, its inner point (1, 1) raised 0.1 mm by Edit Face's splice, and a middle knot each way on that.
+/// That point's weight over the unit box is (1/4)² (each cubic Bernstein polynomial's integral is 1/4),
+/// so the solid gains 0.1 · 200 / 16 = 1.25 mm³.
+#[test]
+fn a_fitted_edge_on_a_side_that_stays_keeps_its_pcurve() {
+    use crate::surface_cvs::{
+        edit_faces_with, move_face_cvs, Boundary, Direction, EditLimits, FaceMake, KnotTimes, Make,
+    };
+    let limits = EditLimits {
+        tolerance: 1e-6,
+        keep: None,
+    };
+    let (exact, top, _) = converted_prism(&outlines()[0].1, 0.0);
+    for at in 0..4 {
+        let mut fitted = exact.clone();
+        let f = &mut fitted.faces[top];
+        let domain = f.domain;
+        let Loop::Edges { edges } = &mut f.loops[0] else {
+            panic!("a loop of edges")
+        };
+        assert_eq!(edges.len(), 4);
+        let side = side_in(domain, &edges[at].pcurve).unwrap();
+        let (across, by) = match side {
+            Boundary::Left => (0, 1e-8),
+            Boundary::Right => (0, -1e-8),
+            Boundary::Bottom => (1, 1e-8),
+            Boundary::Top => (1, -1e-8),
+        };
+        let Curve2::Spline { points, .. } = &mut edges[at].pcurve else {
+            panic!("a spline pcurve")
+        };
+        for p in points {
+            p[across] += by * (domain[across][1] - domain[across][0]);
+        }
+        let face = &fitted.faces[top];
+        let Loop::Edges { edges } = &face.loops[0] else {
+            panic!("a loop of edges")
+        };
+        assert_eq!(side_in(domain, &edges[at].pcurve), None);
+        assert_eq!(face_side(face, &edges[at].pcurve), Some(side));
+
+        let middle = [Direction::U, Direction::V].map(|direction| {
+            let [lo, hi] = domain[usize::from(direction == Direction::V)];
+            KnotTimes {
+                direction,
+                value: lo + 0.5 * (hi - lo),
+                times: 1,
+            }
+        });
+        let knots = Make::InsertKnots(middle.to_vec());
+        let made = |record: &Brep, make: &Make, what: &str| {
+            let make = make.clone();
+            edit_faces_with(record, &[FaceMake { face: top, make }], &limits)
+                .unwrap_or_else(|e| panic!("{side:?}, {what}: {e:?}"))
+                .0
+        };
+        let same = |after: &Brep, volume: f64, what: &str| {
+            let what = format!("{side:?}, {what}");
+            assert_eq!(after.faces[top].domain, domain, "{what}");
+            assert_eq!(after.faces[top].loops, fitted.faces[top].loops, "{what}");
+            assert!(
+                !face_surface_net(after, top, 1 << 16).unwrap().trimmed,
+                "{what}"
+            );
+            let body = Body::from_record(after, true).unwrap().0;
+            solid_of(&body, volume, &what);
+        };
+        same(&made(&fitted, &knots, "knots"), 1600.0, "knots");
+        let one_span = Make::Refit {
+            degree: [3, 3],
+            spans: [1, 1],
+        };
+        let cubic = made(&fitted, &one_span, "refit");
+        same(&cubic, 1600.0, "refit");
+        let net = face_surface_net(&cubic, top, 1 << 16).unwrap().net;
+        assert_eq!((net.rows, net.cols), (4, 4));
+        let [x, y, z] = net.points[net.cols + 1];
+        let raised = move_face_cvs(&cubic, top, &[((1, 1), [x, y, z + 0.1])])
+            .unwrap_or_else(|e| panic!("{side:?}: {e:?}"));
+        same(&raised, 1601.25, "a point raised");
+        let refined = made(&raised, &knots, "knots on the raised net");
+        same(&refined, 1601.25, "knots on the raised net");
+    }
 }

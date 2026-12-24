@@ -1584,6 +1584,101 @@ fn rib_along_the_sketch_normal_stops_at_a_thin_plate() {
     assert!(rel(added, 32.0 * 3.8) < 1e-6, "{added}");
 }
 
+/// Two 100 x 40 x 5 plates, at z = -15…-10 and z = 10…15, and a 20 mm line from (10, 0) to
+/// (30, 0) on XY with a 2 mm `solid.rib` or `solid.web` along the normal, named `Wall`.
+fn normal_wall_between_plates(command: &str, more: &Value) -> Session {
+    let mut s = Session::default();
+    for (name, bottom) in [("Low", -15), ("High", 10)] {
+        let plate = json!({"length": 100, "width": 40, "height": 5, "corner": [-50, -20, bottom], "operation": "new", "body_name": name});
+        run(&mut s, "solid.box", plate);
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = json!({"sketch": "W", "curves": ["l1"], "thickness": 2, "direction": "normal", "name": "Wall"});
+    for (key, value) in more.as_object().unwrap() {
+        params[key.as_str()] = value.clone();
+    }
+    run(&mut s, command, params);
+    s
+}
+
+/// With a plate on each side of its sketch the wall goes along the sketch's normal, and its
+/// mirrored copy goes the same way as the mirror carries it (#37240): the copy's own sketch plane
+/// has its normal turned over. Each wall is 20 long, 2 thick and 10 from the sketch to a plate,
+/// 400 mm3; what reaches into the plate adds nothing. A plate is 20000.
+#[test]
+fn a_mirrored_wall_along_the_normal_goes_to_the_side_the_wall_took() {
+    for command in ["solid.rib", "solid.web"] {
+        for (flip, low, high) in [(false, 20000.0, 20800.0), (true, 20800.0, 20000.0)] {
+            let mut s = normal_wall_between_plates(command, &json!({"flip": flip}));
+            run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for s in [&s, &reopened] {
+                assert!(rel(body_volume(s, "Low"), low) < 1e-7, "{command} flip {flip}: {}", body_volume(s, "Low"));
+                assert!(rel(body_volume(s, "High"), high) < 1e-7, "{command} flip {flip}: {}", body_volume(s, "High"));
+            }
+        }
+        // Mirrored in the sketch plane itself the copy goes down, to the other plate, and the two
+        // walls join the plates into one body: 40000 + 2 x 400.
+        let mut s = normal_wall_between_plates(command, &json!({}));
+        run(&mut s, "solid.mirror", json!({"plane": "XY", "features": ["Wall"]}));
+        assert!(rel(volume(&mut s), 40800.0) < 1e-7, "{command}: {}", volume(&mut s));
+    }
+}
+
+/// Walls kept as separate bodies (#36492) are mirrored to the same side too: both walls stand on
+/// the sketch at z = 0 and end on the upper plate at z = 10, 400 mm3 each, and the plates keep
+/// their 20000.
+#[test]
+fn a_mirrored_separate_wall_along_the_normal_goes_to_the_side_the_wall_took() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = normal_wall_between_plates(command, &json!({"operation": "new"}));
+        run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+        let measured = measure(&mut s);
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 4, "{command}: {measured}");
+        let walls = bodies.iter().filter(|b| {
+            let z = |end: &str| b["bbox"][end][2].as_f64().unwrap_or(f64::NAN);
+            z("min").abs() < 1e-6 && (z("max") - 10.0).abs() < 1e-6
+        });
+        assert_eq!(walls.count(), 2, "{command}: {measured}");
+        assert!(rel(volume(&mut s), 40800.0) < 1e-7, "{command}: {}", volume(&mut s));
+    }
+}
+
+/// A copy with no plate on the side its wall took still grows to the plate it does have: here a
+/// 40 x 40 x 5 plate (8000) below the copy, 100 along.
+#[test]
+fn a_copied_wall_along_the_normal_with_nothing_on_its_side_reaches_the_other_way() {
+    let mut s = normal_wall_between_plates("solid.rib", &json!({}));
+    let under = json!({"length": 40, "width": 40, "height": 5, "corner": [100, -20, -15], "operation": "new", "body_name": "Under"});
+    run(&mut s, "solid.box", under);
+    run(&mut s, "solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 100, "features": ["Wall"]}));
+    assert!(rel(body_volume(&s, "High"), 20400.0) < 1e-7, "{}", body_volume(&s, "High"));
+    assert!(rel(body_volume(&s, "Under"), 8400.0) < 1e-7, "{}", body_volume(&s, "Under"));
+}
+
+/// `rib-mirrored-both-sides-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI from the
+/// rib above and its mirrored copy, which went to the lower plate. It keeps that result, also
+/// after the rib is edited.
+#[test]
+fn a_mirrored_wall_along_the_normal_saved_by_0_69_0_keeps_its_side() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-mirrored-both-sides-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Default::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    for name in ["Low", "High"] {
+        assert!(rel(body_volume(&opened, name), 20400.0) < 1e-7, "{name}: {}", body_volume(&opened, name));
+    }
+    run(&mut opened, "timeline.edit", json!({"feature": "Wall", "set": {"thickness": "4 mm"}}));
+    // The edited walls are 4 thick: 800 mm3, one on each plate.
+    for name in ["Low", "High"] {
+        assert!(rel(body_volume(&opened, name), 20800.0) < 1e-7, "{name}: {}", body_volume(&opened, name));
+    }
+}
+
 /// A rib whose line ends on a wall that is not square to it fills out to that wall (#31260): the
 /// wedge between its square end and the wall is part of the rib. The line runs from the top edge
 /// of a tall boss to the top edge of a short one, over a plate, and the rib is the whole 2 mm slab

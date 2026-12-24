@@ -6,6 +6,7 @@
 //! and so is which control points are one point and move together (a closed surface's seam, a
 //! pole). Ops checks the record and converts.
 
+use solidcore::eval::pcurve::near_side;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
@@ -206,8 +207,8 @@ pub struct FaceNet {
     /// holds a weight for each point.
     pub rational: bool,
     /// Whether the face is less than its surface's whole natural box (another domain, holes,
-    /// or a boundary off the box's sides, as [`untrimmed`] decides): a net edit
-    /// ([`move_face_cvs`]) refuses it, though its net reads.
+    /// or a boundary off the box's sides by more than a fit's accuracy, as [`untrimmed`]
+    /// decides): a net edit ([`move_face_cvs`]) refuses it, though its net reads.
     pub trimmed: bool,
     /// Whether the face's normal in its shell is its surface's natural normal (`∂S/∂u ×
     /// ∂S/∂v`): the first shell use's `forward`; `None` for a face no shell uses.
@@ -656,7 +657,27 @@ fn side_in(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
     }
 }
 
-/// The one edge loop of `face` with each use's side of the face's box ([`side_in`]).
+/// The side of `face`'s box `pcurve` lies on: exactly ([`side_in`]), or, on a polynomial spline
+/// face, to a fit's accuracy ([`near_side`]). An edge fitted on its own, as an offset sheet's
+/// boundary is, lies that far off its surface's side, which is no trim.
+fn face_side(face: &Face, pcurve: &Curve2) -> Option<Boundary> {
+    side_in(face.domain, pcurve).or_else(|| {
+        if face.nurbs.is_some() || !matches!(face.surface, Surface::Spline { .. }) {
+            return None;
+        }
+        let surface = solidcore_convert::surface(&face.surface).ok()?;
+        Some(
+            match near_side(&surface, &solidcore_convert::curve2(pcurve))? {
+                BoxSide::UMin => Boundary::Left,
+                BoxSide::UMax => Boundary::Right,
+                BoxSide::VMin => Boundary::Bottom,
+                BoxSide::VMax => Boundary::Top,
+            },
+        )
+    })
+}
+
+/// The one edge loop of `face` with each use's side of the face's box ([`face_side`]).
 ///
 /// # Errors
 /// [`Error::Unsupported`] for a face with holes or a use off its box's sides.
@@ -667,7 +688,7 @@ fn sided_loop(face: &Face) -> Result<Vec<(&OrientedEdge, Boundary)>> {
     edges
         .iter()
         .map(|e| {
-            side_in(face.domain, &e.pcurve)
+            face_side(face, &e.pcurve)
                 .map(|s| (e, s))
                 .ok_or(Error::Unsupported("a trimmed face"))
         })
@@ -1321,8 +1342,9 @@ fn splice_judged(
         }
     }
     // each edited face on its moved surface, its edges along the sides of its box they were on, bit
-    // for bit where that is known ([`OnSide`]), so a face that is its surface's whole box still
-    // reads as it; any other use is made again on the surface
+    // for bit where that is known ([`OnSide`]; an edge that did not move stays as far off its side as
+    // it was), so a face that is its surface's whole box still reads as it; any other use is made
+    // again on the surface
     let mut exact: Vec<Vec<(usize, usize)>> = Vec::new();
     for (x, edit) in edits.iter().enumerate() {
         let [new_face] = edit.moved.faces.as_slice() else {
@@ -1346,8 +1368,6 @@ fn splice_judged(
                 let sheet_use = new_loop.iter().find(|(_, s)| s == side).map(|(n, _)| *n);
                 let edge = out.edges.get(e).ok_or(Error::Argument)?;
                 let made = OnSide {
-                    side: *side,
-                    domain: new_face.domain,
                     on: on.as_ref(),
                     sheet_use,
                     row: match given {
@@ -1571,7 +1591,8 @@ enum Row {
     /// The face's own sheet gave the edge: it is that sheet's boundary.
     Given,
     /// Neither the edge nor the boundary under it moved, and the face is on the parameters it had: a
-    /// row held exactly, or one no moved point is on.
+    /// row held exactly, or one no moved point is on. The use's pcurve runs along the side still,
+    /// exactly or, an edge fitted on its own, to a fit's accuracy ([`face_side`]).
     Unmoved,
     /// Another face's sheet gave the edge, or the face is on new parameters.
     Other,
@@ -1579,8 +1600,6 @@ enum Row {
 
 /// A side of an edited face's box, for the pcurve of an edge that runs along it.
 struct OnSide<'a> {
-    side: Boundary,
-    domain: [[f64; 2]; 2],
     /// The face's new surface; `None` where the kernel bounds no pcurve on it.
     on: Option<&'a GapFace>,
     /// The use of the face's own sheet along the side.
@@ -1589,13 +1608,15 @@ struct OnSide<'a> {
 }
 
 impl OnSide<'_> {
-    /// The pcurve of `used`, a use of `edge` along this side, on the side bit for bit: the sheet's for
-    /// the edge it gave, the one the use has where nothing under it moved, and else the straight line
-    /// from corner to corner where that is proved to be the edge within the zone of `tolerance`
-    /// ([`GapFace::corner_line`]). `None` for an edge with a pace of its own along the side: the kernel
-    /// finds its pcurve, by projection, which can come out a rounding off the side.
+    /// The pcurve of `used`, a use of `edge` along this side: the one the use has where nothing under
+    /// it moved, also a fitted edge's a hair off the side (one made again need not run along it, the
+    /// edge running at its own pace); and on the side bit for bit, the sheet's for the edge it gave,
+    /// else the straight line from corner to corner where that is proved to be the edge within the
+    /// zone of `tolerance` ([`GapFace::corner_line`]). `None` for a moved edge with a pace of its own
+    /// along the side: the kernel finds its pcurve, by projection, which can come out a rounding off
+    /// the side.
     fn pcurve(&self, used: &OrientedEdge, edge: &Edge, tolerance: f64) -> Result<Option<Curve2>> {
-        if self.row == Row::Unmoved && side_in(self.domain, &used.pcurve) == Some(self.side) {
+        if self.row == Row::Unmoved {
             return Ok(Some(used.pcurve.clone()));
         }
         let Some(sheet_use) = self.sheet_use else {
@@ -2113,9 +2134,9 @@ pub fn match_plane(
     Ok((made, after))
 }
 
-/// The side of its face's box record edge `edge` of the one-face untrimmed `sheet` runs along:
-/// its use's pcurve all on `u = umin` (left), `u = umax` (right), `v = vmin` (bottom) or
-/// `v = vmax` (top).
+/// The side of its face's box record edge `edge` of the one-face untrimmed `sheet` runs along
+/// ([`face_side`]): `u = umin` (left), `u = umax` (right), `v = vmin` (bottom) or `v = vmax`
+/// (top).
 ///
 /// # Errors
 /// As [`untrimmed`]; [`Error::Argument`] for an edge the face does not use, or one not on a side.
@@ -2124,31 +2145,14 @@ fn side_of(sheet: &Brep, edge: usize) -> Result<Boundary> {
     let [face] = sheet.faces.as_slice() else {
         return Err(Error::Argument);
     };
-    let [[u0, u1], [v0, v1]] = face.domain;
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
         return Err(Error::Argument);
     };
-    let Some(used) = edges
+    edges
         .iter()
         .find(|e| usize::try_from(e.edge).is_ok_and(|i| i == edge))
-    else {
-        return Err(Error::Argument);
-    };
-    let Curve2::Spline { points: uv, .. } = &used.pcurve else {
-        return Err(Error::Argument);
-    };
-    let on = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));
-    if on(0, u0) {
-        Ok(Boundary::Left)
-    } else if on(0, u1) {
-        Ok(Boundary::Right)
-    } else if on(1, v0) {
-        Ok(Boundary::Bottom)
-    } else if on(1, v1) {
-        Ok(Boundary::Top)
-    } else {
-        Err(Error::Argument)
-    }
+        .and_then(|used| face_side(face, &used.pcurve))
+        .ok_or(Error::Argument)
 }
 
 /// Whether the first and last `degree + 1` of `knots` are each one value.
@@ -2221,7 +2225,7 @@ pub(crate) fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result
 /// B-spline surface, polynomial or rational (no separate NURBS form), its domain the surface's
 /// natural box, one loop, and every use's pcurve on a side of that box (a spline pcurve whose
 /// control points all share the side's u or v: by their convex hull, the whole pcurve lies on
-/// it).
+/// it), or, on a polynomial surface, within a fit's accuracy of one ([`face_side`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a record of more or fewer faces or another surface;
@@ -2278,14 +2282,11 @@ fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
         return trimmed;
     };
-    for used in edges {
-        let Curve2::Spline { points: uv, .. } = &used.pcurve else {
-            return trimmed;
-        };
-        let side = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));
-        if !(side(0, u0) || side(0, u1) || side(1, v0) || side(1, v1)) {
-            return trimmed;
-        }
+    if edges
+        .iter()
+        .any(|used| face_side(face, &used.pcurve).is_none())
+    {
+        return trimmed;
     }
     Ok(((u_knots, v_knots), net))
 }
@@ -2737,6 +2738,45 @@ mod tests {
             control_net(&smaller),
             Err(Error::Unsupported("a trimmed face"))
         );
+    }
+
+    /// [`sheet`] with the pcurve on one side of its box moved `by` into the box.
+    fn inside(by: f64) -> Brep {
+        let mut s = sheet();
+        let face = &mut s.faces[0];
+        let [[u0, _], [v0, _]] = face.domain;
+        let Loop::Edges { edges } = &mut face.loops[0] else {
+            panic!("a sheet's loop of edges")
+        };
+        let mut moved = 0;
+        for used in edges {
+            let Curve2::Spline { points, .. } = &mut used.pcurve else {
+                panic!("a spline pcurve")
+            };
+            for (k, at) in [(0, u0), (1, v0)] {
+                if moved == 0 && points.iter().all(|p| p.get(k) == Some(&at)) {
+                    for p in points.iter_mut() {
+                        p[k] += by;
+                    }
+                    moved += 1;
+                }
+            }
+        }
+        assert_eq!(moved, 1);
+        s
+    }
+
+    /// An edge fitted on its own lies a fit's accuracy off its surface's side, here 2 x 10⁻⁸ of
+    /// a box of [0, 1] on a patch a few mm across, which is no trim: the face reads as untrimmed
+    /// and its net as the exact sheet's. A boundary 10⁻³ inside is a trim.
+    #[test]
+    fn a_boundary_a_fit_off_a_side_is_no_trim() {
+        let fitted = inside(2e-8);
+        assert!(!face_surface_net(&fitted, 0, 1000).unwrap().trimmed);
+        assert_eq!(control_net(&fitted), control_net(&sheet()));
+        let cut = inside(1e-3);
+        assert!(face_surface_net(&cut, 0, 1000).unwrap().trimmed);
+        assert_eq!(control_net(&cut), Err(Error::Unsupported("a trimmed face")));
     }
 
     /// A ruled sheet between two cubic Béziers reads as a 4 by 2 net (or 2 by 4: the kernel
