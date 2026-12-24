@@ -1612,15 +1612,6 @@ impl SurfaceSheet {
                 };
                 return err(format!("the flange height{datum} must be at least {:.3} mm for this bend", from.before_leg(angle, radius, t)));
             }
-            // The bend's tangent line on the panel lies `start` in from the edge (its sharp `by`
-            // out from the edge, less `sharp`): the panel must reach that far behind the edge.
-            if let Some(deep) = behind
-                && deep < start - 1e-6
-            {
-                return err(format!(
-                    "the sheet must reach at least {start:.3} mm in from the edge for this bend to start on it: it reaches {deep:.3} mm"
-                ));
-            }
             let by = sharp - start;
             // The anchor runs where the edge's neighbours meet its line moved to the sharp (on a
             // slanted edge, not square across from its ends); at a junction, square across from
@@ -1762,6 +1753,16 @@ impl SurfaceSheet {
                 let lacks = ((start - room) * 1e3 - 1e-6).ceil() / 1e3;
                 return err(format!(
                     "the bend starts {start:.3} mm in from the edge, but the panel is flat for only {room:.3} mm past the bend before it, so the two bends would overlap: make the part between the two bends at least {lacks:.3} mm wider"
+                ));
+            }
+            // The bend's tangent line on the panel lies `start` in from the edge (its sharp `by`
+            // out from the edge, less `sharp`): the panel must reach that far behind the edge.
+            // Asked last: beside a bend, the overlap above says how much wider the part must be.
+            if let Some(deep) = behind
+                && deep < start - 1e-6
+            {
+                return err(format!(
+                    "the sheet must reach at least {start:.3} mm in from the edge for this bend to start on it: it reaches {deep:.3} mm"
                 ));
             }
             plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip });
