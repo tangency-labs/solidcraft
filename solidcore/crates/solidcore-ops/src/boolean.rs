@@ -1385,9 +1385,25 @@ const GRID: u32 = 8;
 
 /// Whether `union` is the union of `pieces`, as far as points tell: of the middles of the cells of
 /// each body's box, none inside a piece lies outside `union`, none inside `union` lies outside
-/// every piece, and in every piece one at least is found inside both. It is asked only of a
-/// union that would be refused otherwise, so a point missed can keep no more than was built before.
+/// every piece, and in every piece one at least is found inside both. A union as large as all the
+/// pieces together (to [`LOST_IN_UNION`]) holds them without that: pieces that only touch, the
+/// quarters of a ball, on whose shared planes and poles a point may not be read. It is asked only
+/// of a union that would be refused otherwise, so a point missed can keep no more than was built
+/// before.
 fn holds_all(k: &mut Kernel, union: &Brep, pieces: &[&Brep]) -> KernelResult<bool> {
+    let mut volumes = Vec::new();
+    for piece in pieces {
+        volumes.push(measured_volume(k, piece)?);
+    }
+    let together: Option<f64> = volumes.into_iter().sum();
+    if let (Some(holds), Some(together)) = (measured_volume(k, union)?, together) {
+        if holds > 0.0
+            && !falls_short(holds, together, LOST_IN_UNION)
+            && !falls_short(together, holds, LOST_IN_UNION)
+        {
+            return Ok(true);
+        }
+    }
     for piece in pieces {
         let points = grid_of(k, piece)?;
         let kept = materials(k, union, &points);
@@ -1415,6 +1431,23 @@ fn holds_all(k: &mut Kernel, union: &Brep, pieces: &[&Brep]) -> KernelResult<boo
         }
     }
     Ok(!extra.contains(&true))
+}
+
+/// Whether `union`, a union of `pieces` made with unions of two that may have lost material on the
+/// way, is shown to hold all of them and nothing else: a volume equal to theirs together, or the
+/// points of a grid over each body's box. `false` where neither shows it.
+///
+/// # Errors
+/// The kernel's, of the copies and the boxes; a cancellation.
+pub fn holds_every_piece(union: &Body, pieces: &[&Body]) -> Result<bool> {
+    run_on("union_all", &[("union", union)], |k| {
+        let united = read_locked(union, |b| brep_copy(k, b))?;
+        let mut copies = Vec::new();
+        for piece in pieces {
+            copies.push(read_locked(piece, |b| brep_copy(k, b))?);
+        }
+        holds_all(k, &united, &copies.iter().collect::<Vec<_>>())
+    })
 }
 
 /// The points of [`box_grid`] of `b`, each with the body's zone tolerance.
