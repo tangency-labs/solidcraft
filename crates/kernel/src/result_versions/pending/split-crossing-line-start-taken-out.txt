@@ -1,1 +1,0 @@
-split: where two surfaces nearly touch at the start of their crossing, or cross along the edge of one, the crossing line is traced as in 0.70.0 again (#38482; takes out #33340)

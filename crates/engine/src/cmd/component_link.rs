@@ -4084,20 +4084,27 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
     Ok(!remap.is_empty() || pruned)
 }
 
+/// What a `(linked N)` copy keeps of a long material name: its first 64 characters, in few enough
+/// bytes that the suffix still fits a material name.
+fn linked_base(name: &str) -> &str {
+    let characters = name.char_indices().nth(64).map_or(name.len(), |(i, _)| i);
+    name.get(..characters.min(name.floor_char_boundary(super::materials::NAME_BYTES - 16))).unwrap_or(name)
+}
+
 /// The material an inheriting link takes for `source` when the design already holds it, without
 /// changing the design: the source's own name when it has no definition, else an existing material
 /// with the same properties. `None` when a copy has to be made ([`inherit_material`]).
 fn reusable_material(doc: &Document, source: &SourceProperties, previous: Option<&str>) -> Option<String> {
     let Some(definition) = &source.definition else { return Some(source.material.clone()) };
     let stem = linked_stem(&definition.name);
-    let short: String = stem.chars().take(64).collect();
+    let short = linked_base(stem);
     // Equal density/optics do not make differently named materials interchangeable. Reuse the exact
     // source name first, then a matching `(linked N)` copy of the same stem, and finally any
     // previously assigned copy so updates converge rather than preserving duplicates (#21651).
     let exact = |m: &UserMaterial| m.name.eq_ignore_ascii_case(&definition.name);
     let copy = |m: &UserMaterial| {
         let ms = linked_stem(&m.name);
-        ms.eq_ignore_ascii_case(stem) || (is_linked_copy(&m.name) && ms.eq_ignore_ascii_case(&short))
+        ms.eq_ignore_ascii_case(stem) || (is_linked_copy(&m.name) && ms.eq_ignore_ascii_case(short))
     };
     let prev = |m: &UserMaterial| previous.is_some_and(|p| m.name.eq_ignore_ascii_case(p));
     for same_name in [&exact as &dyn Fn(&UserMaterial) -> bool, &copy, &prev] {
@@ -4132,7 +4139,7 @@ fn inherit_material(
     }
     let mut copy = definition.clone();
     if doc.material_name(&copy.name).is_some() {
-        let base: String = copy.name.chars().take(64).collect();
+        let base = linked_base(&copy.name).to_string();
         let name = (1..=solidcraft_doc::MAX_USER_MATERIALS + 1)
             .map(|i| format!("{base} (linked {i})"))
             .find(|name| doc.material_name(name).is_none())
@@ -6746,7 +6753,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         if let Some(paths) = failed[0].cycle.clone() {
             return Err(EngineError::LinkCycle { paths });
         }
-        return Err(bad(cmd, format!("{}: {}", failed[0].name, failed[0].error)));
+        // Every one is named: the window has only this error to show them from (#37785).
+        let each: Vec<String> = failed.iter().map(|f| format!("{}: {}", f.name, f.error)).collect();
+        return Err(bad(cmd, each.join("; ")));
     }
 
     // Phase 4: ONE refresh for all mutated links, then rebind faces and sync structured trees
@@ -10383,6 +10392,10 @@ mod tests {
         {
             assert!(a.execute("component.update_links", &bad).is_err(), "{bad}");
         }
+        // With none of several readable, the error names each (#37785).
+        std::fs::write(&plate, b"not a design").unwrap();
+        let err = a.execute("component.update_links", &json!({"components": [first, third]})).unwrap_err().to_string();
+        assert!(err.contains("plate: ") && err.contains("; block: "), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
