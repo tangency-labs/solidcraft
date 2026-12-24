@@ -3988,6 +3988,7 @@ impl Surface {
                     crate::surface::plane::p2::PlaneOwner::NoFace,
                     other_uv_domain,
                     approx_tol_3d,
+                    &mut Vec::new(),
                 )
                 .map(|x| {
                     (

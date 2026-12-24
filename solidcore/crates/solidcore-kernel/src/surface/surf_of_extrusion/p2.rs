@@ -536,6 +536,7 @@ impl SurfOfExtrusion {
                 PlaneOwner::of(other)?,
                 other_uv_domain,
                 approx_tol_3d,
+                &mut Vec::new(),
             )?),
             // (an SmCylinder is not SmCone_TYPE: the default branch)
             SurfaceKind::Cone(c) if c.type_code() == CONE_TYPE => {
@@ -628,18 +629,21 @@ impl SurfOfExtrusion {
             PlaneOwner::NoFace,
             other_uv_domain,
             approx_tol_3d,
+            &mut Vec::new(),
         )
     }
 
     /// [`Self::intersect_with_plane`] of the surface `this` holding this extrusion (the
     /// classification's surface), with the owner of `plane` (its face's zone tolerance
     /// expands the plane's boxes, as `GetFace()->GetTolerance()` upstream).
+    /// `places` receives the generator's parameter of each ruling built from a point
+    /// solution, in the order of the curves; patches and the other special cases add none.
     ///
     /// # Errors
     ///
     /// Those of [`Self::intersect_with_plane`].
     #[allow(clippy::too_many_lines)] // one upstream function
-    #[allow(clippy::too_many_arguments)] // upstream's arguments and the owners
+    #[allow(clippy::too_many_arguments)] // upstream's arguments, the owners and the places
     pub(crate) fn intersect_with_plane_on(
         &self,
         k: &Kernel,
@@ -649,6 +653,7 @@ impl SurfOfExtrusion {
         plane_owner: PlaneOwner,
         other_uv_domain: &Extent2d,
         approx_tol_3d: Option<f64>,
+        places: &mut Vec<f64>,
     ) -> Result<ExtrusionIntersection> {
         // init output
         let mut out = ExtrusionIntersection::default();
@@ -1244,6 +1249,7 @@ impl SurfOfExtrusion {
                             // replace the last saved solution with this solution
                             out.curves_3d.pop();
                             out.curve_types.pop();
+                            places.pop();
                         } else {
                             // don't save this solution
                             continue;
@@ -1261,6 +1267,7 @@ impl SurfOfExtrusion {
                             if !out.curve_types.is_empty() {
                                 out.curve_types.remove(0);
                             }
+                            *places = places.iter().skip(1).copied().collect();
                         } else {
                             // don't save this solution
                             continue;
@@ -1285,6 +1292,7 @@ impl SurfOfExtrusion {
                 };
                 out.curves_3d.push(Curve::from(crv));
                 out.curve_types.push(curve_type);
+                places.push(first_param(&sol.start.parameters));
             }
 
             // the coincident patches' boundaries (not upstream)

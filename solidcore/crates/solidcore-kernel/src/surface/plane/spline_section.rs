@@ -7,7 +7,9 @@
 //! straight line that runs along the plane, so the section is that line at each
 //! place the profile meets the plane.
 
-use super::p2::ClipPurpose;
+use std::f64::consts::PI;
+
+use super::p2::{ClipPurpose, PlaneOwner};
 use super::Plane;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
@@ -15,7 +17,7 @@ use crate::geom::expansion as exact;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
-use crate::math::EFF_ZERO;
+use crate::math::{det, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, IsoCurveOptions, SurfParamType};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -23,6 +25,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Direction;
 use crate::surface::surf_of_extrusion::{CurveOrientType, SurfOfExtrusion};
 use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
+use crate::surface::surface::Surface;
 
 fn height(plane: &Plane, p: CPoint) -> Option<Vec<f64>> {
     if (p.w != NOW && p.w != 1.0) || p.z == NOZ {
@@ -339,6 +342,123 @@ fn swept(spline: &BSplineSurface) -> Option<Swept<'_>> {
     })
 }
 
+/// A profile's height over a plane along its parameter: the spline of the control points'
+/// heights, held in the x coordinate.
+struct HeightProfile {
+    height: Curve,
+    degree: usize,
+    knots: Vec<f64>,
+    /// Two heights closer than this are not told apart.
+    noise: f64,
+}
+
+impl HeightProfile {
+    /// `None` when the heights are not finite or their evaluation has no error bound.
+    fn new(net: &Swept<'_>, plane: &Plane) -> Result<Option<Self>> {
+        let Some(heights) = net
+            .profile
+            .iter()
+            .map(|&p| {
+                let h = exact::to_f64(&height(plane, p)?);
+                h.is_finite().then_some(CPoint::new(h, 0.0, 0.0, NOW))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let knots = net.profile_knots.to_vec();
+        let height = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(heights, net.degree, knots.clone())?,
+            3,
+            false,
+        ));
+        // One evaluation's bound is over a hundred times the rounding of the control heights. A
+        // comparison has two evaluations.
+        let start = height.natural_interval().min();
+        Ok(height.point_error_bound(start).map(|error| Self {
+            height,
+            degree: net.degree,
+            knots,
+            noise: 4.0 * error,
+        }))
+    }
+
+    /// The distance from the plane at `t`.
+    fn gap(&self, k: &Kernel, t: f64) -> Result<f64> {
+        Ok(self.height.evaluate_point(k, t)?.x.abs())
+    }
+
+    /// Whether the profile leaves the plane between `from` and `to`: somewhere between them
+    /// it is farther from the plane than at either.
+    ///
+    /// On each knot span the height is a polynomial of degree `n`, read at the `2 n` Chebyshev
+    /// points. The largest of those readings is at least `cos(pi / 4)` of the polynomial's
+    /// largest value there (Ehlich and Zeller), so between two true contacts, where the
+    /// height is zero, no departure above the noise is missed by more than that factor.
+    fn leaves_between(&self, k: &Kernel, from: (f64, f64), to: (f64, f64)) -> Result<bool> {
+        let bar = from.1.max(to.1) + self.noise;
+        let (start, end) = (from.0.min(to.0), from.0.max(to.0));
+        let count = 2 * self.degree;
+        for span in self.knots.windows(2) {
+            let &[a, b] = span else {
+                continue;
+            };
+            let (a, b) = (a.max(start), b.min(end));
+            if a >= b {
+                continue;
+            }
+            for i in 0..count {
+                let angle = PI * (2 * i + 1) as f64 / (2 * count) as f64;
+                let t = 0.5 * (a + b) + 0.5 * (b - a) * det::cos(angle);
+                if self.gap(k, t)? > bar {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Which rulings of a section to keep: one for each place the profile meets the plane.
+///
+/// Where the profile lies almost flat on the plane, the solver stops at several parameters
+/// of one contact (a quartic touch gave five). Neighbouring tangent solutions are two places
+/// only when the profile leaves the plane between them. Otherwise the contact goes on from
+/// one to the other, and the solution nearer to the plane stands for both. A touch and a
+/// crossing further on always have such a departure between them: the height is zero at both
+/// and is not zero between.
+fn separate_places(
+    k: &Kernel,
+    profile: &HeightProfile,
+    places: &[f64],
+    types: &[TsectCurveType],
+) -> Result<Vec<usize>> {
+    let mut kept: Vec<usize> = Vec::new();
+    // the last kept solution, when it is tangent: its parameter and distance
+    let mut last: Option<(f64, f64)> = None;
+    for (i, (&t, &kind)) in places.iter().zip(types).enumerate() {
+        if kind != TsectCurveType::Tangent {
+            last = None;
+            kept.push(i);
+            continue;
+        }
+        let here = (t, profile.gap(k, t)?);
+        if let Some(before) = last {
+            if !profile.leaves_between(k, before, here)? {
+                if here.1 < before.1 {
+                    kept.pop();
+                    kept.push(i);
+                    last = Some(here);
+                }
+                continue;
+            }
+        }
+        kept.push(i);
+        last = Some(here);
+    }
+    Ok(kept)
+}
+
 /// The plane section of a spline wall that is one profile moved along a straight line (an
 /// extrusion kept as its net, as a body read from a record holds it), solved on the profile
 /// as the surface of extrusion's own section is. `None` leaves the pair to the general
@@ -347,6 +467,7 @@ fn swept(spline: &BSplineSurface) -> Option<Swept<'_>> {
 ///
 /// A plane within a few degrees of the wall is where the general march is weak: a profile
 /// that touches the plane and crosses it a little further on gave the touch alone (#38047).
+/// One contact gives one ruling ([`separate_places`]).
 pub(crate) fn rulings(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -378,6 +499,9 @@ pub(crate) fn rulings(
     if !(v0 >= 0.0 && v1 <= 1.0 && profile.min() >= start && profile.max() <= end) {
         return Ok(None);
     }
+    let Some(heights) = HeightProfile::new(&net, plane)? else {
+        return Ok(None);
+    };
     let knots = net.profile_knots.to_vec();
     let generator = Curve::from(BSplineCurve::from_nurb(
         NurbCurve::new(net.profile, net.degree, knots)?,
@@ -400,19 +524,102 @@ pub(crate) fn rulings(
         return Ok(None);
     }
     extrusion.make_nurb(k)?;
-    let section = extrusion.intersect_with_plane(
+    let this = Surface::from(extrusion.clone_exact());
+    let mut places = Vec::new();
+    let section = extrusion.intersect_with_plane_on(
         k,
+        &this,
         &Extent2d::from_bounds(profile.min(), v0, profile.max(), v1),
         plane,
+        PlaneOwner::NoFace,
         plane_domain,
         approx_tol_3d,
+        &mut places,
     )?;
     let tangent = section.curve_types.contains(&TsectCurveType::Tangent);
     let patch = section
         .curve_types
         .contains(&TsectCurveType::RegionBoundary);
-    if section.needs_more_intersections || patch || !tangent {
+    if section.needs_more_intersections
+        || patch
+        || !tangent
+        || places.len() != section.curves_3d.len()
+    {
         return Ok(None);
     }
-    Ok(Some(SurfaceIntersection::from(section)))
+    let kept = separate_places(k, &heights, &places, &section.curve_types)?;
+    let curves = section
+        .curves_3d
+        .into_iter()
+        .zip(section.curve_types)
+        .zip(section.deviations);
+    let mut result = SurfaceIntersection::default();
+    for (i, ((curve, kind), deviation)) in curves.enumerate() {
+        if kept.contains(&i) {
+            result.curves_3d.push(curve);
+            result.curve_types.push(kind);
+            result.deviations.push(deviation);
+            result.surface1_uv_curves.push(None);
+            result.surface2_uv_curves.push(None);
+        }
+    }
+    Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::vector3d::Vec3;
+
+    /// The places kept of tangent solutions at `places`, for one Bezier span with the control
+    /// `heights` over the plane z = 0.
+    fn kept(heights: &[f64], places: &[f64]) -> Vec<usize> {
+        let degree = heights.len() - 1;
+        let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+        let net = Swept {
+            along_u: false,
+            degree,
+            profile_knots: &knots,
+            rows_at: (0.0, 1.0),
+            profile: heights
+                .iter()
+                .enumerate()
+                .map(|(i, &h)| CPoint::new(i as f64 / degree as f64, 0.0, h, NOW))
+                .collect(),
+            by: Point3::new(0.0, 1.0, 0.0),
+        };
+        let plane = Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::Z);
+        let profile = HeightProfile::new(&net, &plane).unwrap().unwrap();
+        let types = vec![TsectCurveType::Tangent; places.len()];
+        separate_places(&Kernel::default(), &profile, places, &types).unwrap()
+    }
+
+    /// The distance `|t - 1/2|^4` is convex, so between two solutions it is never above the
+    /// larger of theirs: five solutions round 1/2 are one contact, and the one at 1/2 (height
+    /// 0) stands for it. The same holds for `(t - 1/2)^5`, which crosses the plane there once.
+    #[test]
+    fn solutions_along_one_flat_contact_are_one_place() {
+        let places = [0.48, 0.49, 0.5, 0.51, 0.52];
+        let quartic = [1.0, -1.0, 1.0, -1.0, 1.0].map(|c| c / 16.0);
+        assert_eq!(kept(&quartic, &places), [2]);
+        let quintic = [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0].map(|c| c / 32.0);
+        assert_eq!(kept(&quintic, &places), [2]);
+    }
+
+    /// #38047's side. Its height's derivative is zero at t = 0.5162652 (height under 1e-16, the
+    /// touch) and t = 0.5244860 (height 4.378e-7), and it falls through zero at t = 0.5286000,
+    /// where the plate's side crosses the flat. All of that is within 1e-6 of the plane. The
+    /// touch and the crossing stay two places, and a solution at the top between them is none.
+    #[test]
+    fn a_touch_and_the_crossing_past_it_stay_two_places() {
+        let side = [
+            0.222_057_139_112_311_42,
+            -0.204_720_421_558_179_3,
+            0.188_686_859_951_301_2,
+            -0.173_861_061_390_861_08,
+        ];
+        let (touch, top, crossing) = (0.516_265_2, 0.524_486, 0.528_6);
+        assert_eq!(kept(&side, &[touch, crossing]), [0, 1]);
+        assert_eq!(kept(&side, &[touch, top, crossing]), [0, 2]);
+    }
 }
