@@ -360,3 +360,281 @@ fn the_list_is_not_asked_again_while_nothing_changed() {
     h.frames(20);
     assert_eq!(h.app.review.listed_at, listed_at, "the set and the model did not change");
 }
+
+#[test]
+fn right_click_keeps_the_picks_while_composing_and_replays_them_together() {
+    let mut h = reviewed_box();
+    h.app.run("view.review", json!({"visible":false})).unwrap();
+    let st = h.app.session.world_state().unwrap();
+    let body = st.bodies.first().unwrap();
+    let bounds = body.body.exact_bounds().unwrap();
+    let c = bounds.center();
+    let picks = json!([
+        {"type":"face","body":body.name,"point":[c.x,c.y,bounds.max.z]},
+        {"type":"edge","body":body.name,"point":[c.x,bounds.min.y,bounds.max.z]},
+        {"type":"vertex","body":body.name,"point":[bounds.min.x,bounds.min.y,bounds.max.z]}
+    ]);
+    h.app.run("select.set", json!({"items":picks})).unwrap();
+    let initial = h.app.session.selection.clone();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let item = menu.iter().find(|m| m.id == "ui.reviewSelection").unwrap();
+    assert!(crate::context_menu_selection::run(&mut h.app, item, &json!({"primary":initial[1]}), &[], Pos2::ZERO));
+    h.frames(3);
+    assert!(h.app.review.open);
+    let frozen = h.app.review.draft.as_ref().unwrap().picks.clone();
+    assert_eq!(frozen, vec![initial[1].clone(), initial[0].clone(), initial[2].clone()]);
+    h.app.review.draft.as_mut().unwrap().text = "Check these".into();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    h.app.review.pins_hidden = true;
+    assert_eq!(highlights(&h.app).len(), 3, "a draft keeps its frozen picks");
+    h.app.review.pins_hidden = false;
+    crate::test_support::click(&mut h, "review:add");
+    h.frames(4);
+    assert_eq!(listed(&h).len(), 1);
+    assert_eq!(listed(&h)[0].targets.len(), 3);
+    assert!(h.app.session.selection.is_empty());
+    assert_eq!(highlights(&h.app).len(), 3);
+    crate::test_support::click(&mut h, "review:eye");
+    assert!(highlights(&h.app).is_empty());
+    crate::test_support::click(&mut h, "review:eye");
+    crate::test_support::click(&mut h, "review:select");
+    h.frames(3);
+    assert_eq!(h.app.session.selection, frozen);
+    mark_selection(&mut h.app, None);
+    h.app.review.draft.as_mut().unwrap().text = "Keep the draft".into();
+    h.app.run("select.set", json!({"items":[initial[0]]})).unwrap();
+    h.frames(3);
+    crate::test_support::click(&mut h, "review:use_selection");
+    h.frames(2);
+    let draft = h.app.review.draft.as_ref().unwrap();
+    assert_eq!(draft.text, "Keep the draft");
+    assert_eq!(draft.picks, h.app.session.selection);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.review.draft.is_none());
+    assert_eq!(listed(&h).len(), 1);
+    let original = listed(&h).remove(0);
+    let mut partial = original.clone();
+    for state in ["gone", "hidden"] {
+        partial.found.state = state.into();
+        partial.targets[0].found.state = state.into();
+        partial.targets[0].item = None;
+        assert_eq!(partial.look(), Look::Open);
+        assert_eq!(partial.place(), pick_point(&frozen[1]));
+    }
+    h.app.run("body.rename", json!({"body":body.name,"name":"Lid"})).unwrap();
+    h.frames(3);
+    select(&mut h.app, &original);
+    assert_eq!(h.app.session.selection.len(), 3);
+    assert!(matches!(h.app.session.selection.as_slice(), [
+        Sel::Edge {body: e, ..}, Sel::Face {body: f, ..}, Sel::Vertex {body: v, ..}
+    ] if e == "Lid" && f == e && v == e));
+}
+
+#[test]
+fn pin_history_compares_saved_steps_without_changing_the_selection() {
+    let mut h = reviewed_box();
+    let at = top_middle(&h);
+    mark(&mut h, at, "Chamfer");
+    let body = listed(&h)[0].text_of("body");
+    for x in [10, 30] {
+        h.app.run("markup.edit", json!({"markup":1,"by":"agent","targets":[{"type":"face","body":body,"point":[x,15,10]}]})).unwrap();
+    }
+    h.app.review.stale = true;
+    h.frames(5);
+    let before = h.app.session.selection.clone();
+    let row = &listed(&h)[0];
+    assert_eq!(row.after(0), vec![[10., 15., 10.]]);
+    assert_eq!(row.after(1), vec![[30., 15., 10.]]);
+    for (button, expected) in [
+        ("review:history", Some(1)),
+        ("review:next", Some(1)),
+        ("review:previous", Some(0)),
+        ("review:previous", Some(0)),
+        ("review:next", Some(1)),
+        ("review:exit_history", None),
+    ] {
+        crate::test_support::click(&mut h, button);
+        h.frames(4);
+        assert_eq!(h.app.review.history, expected);
+        assert_eq!(h.app.session.selection, before);
+    }
+    crate::test_support::click(&mut h, "review:select");
+    h.frames(3);
+    let picks = h.app.session.selection.clone();
+    assert!(!picks.is_empty());
+    crate::test_support::click(&mut h, "review:history");
+    h.frames(3);
+    h.app.review.pins_hidden = true;
+    assert!(highlights(&h.app).is_empty(), "hiding history cannot reveal the current picks");
+    h.app.review.pins_hidden = false;
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.review.history, None);
+    assert_eq!(h.app.session.selection, picks);
+}
+
+#[test]
+fn a_host_saves_review_edits_separately_from_the_pathless_design() {
+    let mut h = reviewed_box();
+    h.app.session.path = None;
+    let id = h.app.session.document_id.clone();
+    let empty = json!({"document_id":id,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
+    assert_eq!(h.call("review.import", empty.clone())["ok"], false, "only the editing embed accepts a host review");
+    h.app.embed_editor = true;
+    let design = h.call("document.export", json!({}))["result"].clone();
+    assert_eq!(h.call("review.import", empty.clone())["result"]["dirty"], false);
+    h.frames(4);
+    let at = top_middle(&h);
+    mark(&mut h, at, "From the browser");
+    let first = h.call("review.export", json!({}))["result"].clone();
+    assert_eq!(first["document_id"], id);
+    assert_eq!(first["dirty"], true);
+    assert_eq!(h.call("document.export", json!({}))["result"], design);
+    assert_eq!(h.call("document.import", design.clone())["ok"], false, "do not replace a design with a pending review");
+    h.app.run("markup.reply", json!({"markup":1,"text":"Newer reply"})).unwrap();
+    let latest = h.call("review.export", json!({}))["result"].clone();
+    assert_eq!(h.call("review.saved", first)["ok"], false, "an earlier save cannot acknowledge this reply");
+    assert_eq!(h.call("review.import", latest.clone())["ok"], false, "no refresh over local writes");
+    let mut wrong_tab = latest.clone();
+    wrong_tab["document_id"] = json!("other");
+    assert_eq!(h.call("review.saved", wrong_tab)["ok"], false);
+    assert_eq!(h.call("review.export", json!({}))["result"], latest);
+    assert_eq!(h.call("review.saved", latest.clone())["result"]["dirty"], false);
+    let mut invalid = latest.clone();
+    invalid["text"] = json!(r#"{"format":999}"#);
+    assert_eq!(h.call("review.import", invalid)["ok"], false);
+    assert_eq!(h.call("review.export", json!({}))["result"]["text"], latest["text"]);
+    assert_eq!(h.call("review.import", empty)["ok"], false, "a refresh needs the current revision");
+    assert_eq!(h.call("document.import", design)["ok"], true);
+    assert_eq!(h.call("review.export", json!({}))["ok"], false);
+    assert_eq!(h.call("review.import", latest.clone())["ok"], false, "a late response belongs to the old tab");
+    let new_id = h.app.session.document_id.clone();
+    assert_eq!(h.call("review.import", json!({"document_id":new_id,"text":latest["text"]}))["ok"], true);
+    let restored = h.app.run("markup.list", json!({})).unwrap();
+    assert_eq!(restored["markups"][0]["thread"][1]["text"], "Newer reply");
+}
+
+#[test]
+fn a_review_save_finishes_in_its_own_tab_after_a_switch() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    let edit = |h: &mut Harness, note: &str| {
+        let id = h.app.session.document_id.clone();
+        let empty = json!({"document_id":id,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
+        assert_eq!(h.call("review.import", empty)["ok"], true);
+        h.app.run("markup.add", json!({"at":[1,2,3],"text":note})).unwrap();
+        h.call_queued("review.export", json!({"document":id})).0["result"].clone()
+    };
+    h.app.run("parameters.add", json!({"name":"width","expression":"12 mm"})).unwrap();
+    let first = edit(&mut h, "First");
+    let id = &first["document_id"];
+    assert_eq!(first["dirty"], true);
+    assert_eq!(h.call("ui.documents", json!({"action":"new"}))["ok"], true);
+    let second = edit(&mut h, "Second");
+    assert_ne!(second["document_id"], *id);
+    assert_eq!(second["revision"], first["revision"]);
+    assert_eq!(second["dirty"], true);
+
+    // The host finishes writing the first review while the second design is shown.
+    let ack = json!({"document":id,"document_id":id,"revision":first["revision"]});
+    let wrong = json!({"document":id,"document_id":second["document_id"],"revision":second["revision"]});
+    assert_eq!(h.call_queued("review.saved", wrong).0["ok"], false, "matching revisions alone are insufficient");
+    assert_eq!(h.call_queued("review.export", json!({"document":id})).0["result"], first);
+    let saved = h.call_queued("review.saved", ack).0;
+    assert_eq!(saved["ok"], true, "{saved}");
+    let background = h.call_queued("review.export", json!({"document":id})).0;
+    assert_eq!(background["result"]["dirty"], false);
+    assert_eq!(background["result"]["text"], first["text"]);
+    assert_eq!(h.app.session.document_id, second["document_id"]);
+    assert_eq!(h.call("review.export", json!({}))["result"], second);
+    assert_eq!(h.call_queued("document.export", json!({"document":id})).0["result"]["dirty"], true);
+}
+
+#[test]
+fn a_pending_review_protects_a_clean_design_in_either_tab() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    let id = h.app.session.document_id.clone();
+    let empty = json!({"document_id":id,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
+    assert_eq!(h.call("review.import", empty)["ok"], true);
+    h.app.run("markup.add", json!({"at":[1,2,3],"text":"Waiting for the host"})).unwrap();
+    assert!(!h.app.session.is_dirty());
+    assert_eq!(h.call("document.close", json!({}))["ok"], false);
+    assert!(h.app.run("file.new", json!({})).is_err());
+    crate::documents::close(&mut h.app, 0, false);
+    assert_eq!(h.app.session.document_id, id);
+    let exported = h.call("review.export", json!({}))["result"].clone();
+    assert_eq!(exported["dirty"], true);
+    h.call("ui.documents", json!({"action":"new"}));
+    let active = h.app.session.document_id.clone();
+    assert_ne!(active, id);
+    assert_eq!(h.call_queued("document.close", json!({"document":id})).0["ok"], false);
+    h.call("ui.documents", json!({"action":"close_all"}));
+    assert_eq!(crate::documents::open_sessions(&h.app).len(), 2);
+    assert_eq!(h.call_queued("review.export", json!({"document":id})).0["result"], exported);
+    let ack = json!({"document":id,"document_id":id,"revision":exported["revision"]});
+    assert_eq!(h.call_queued("review.saved", ack).0["ok"], true);
+    assert_eq!(h.call_queued("document.close", json!({"document":id})).0["ok"], true);
+    assert_eq!(h.app.session.document_id, active);
+
+    let empty = json!({"document_id":active,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
+    assert_eq!(h.call("review.import", empty.clone())["ok"], true);
+    assert!(!crate::documents::active_is_blank(&h.app));
+    h.app.run("markup.add", json!({"at":[1,2,3],"text":"Drop this"})).unwrap();
+    h.app.review.reply = "An unfinished reply".into();
+    assert_eq!(h.call("document.close", json!({"discard":true}))["ok"], true);
+    assert!(h.app.session.hosted_review.is_none());
+    assert!(h.app.review.reply.is_empty());
+    let id = h.app.session.document_id.clone();
+    assert_eq!(h.call("review.import", json!({"document_id":id,"text":empty["text"]}))["ok"], true);
+}
+
+#[test]
+fn a_design_save_prompt_cannot_discard_a_later_review_edit() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("parameters.add", json!({"name":"width","expression":"12 mm"})).unwrap();
+    let id = h.app.session.document_id.clone();
+    let empty = json!({"document_id":id,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
+    assert_eq!(h.call("review.import", empty)["ok"], true);
+    crate::documents::close(&mut h.app, 0, false);
+    assert!(h.app.docs.save_prompt_busy());
+    h.app.run("markup.add", json!({"at":[1,2,3],"text":"Keep this edit"})).unwrap();
+    crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::DontSave);
+    assert!(!h.app.docs.save_prompt_busy());
+    assert_eq!(h.app.session.document_id, id);
+    assert!(h.app.session.review_dirty());
+    let exported = h.call("review.export", json!({}))["result"].clone();
+    assert_eq!(h.call("review.saved", exported)["ok"], true);
+    h.app.review.reply = "Unsent".into();
+    h.app.run("file.new", json!({})).unwrap();
+    assert!(h.app.review.reply.is_empty());
+}
+
+#[test]
+fn equal_review_revisions_do_not_share_a_card_or_reply_across_tabs() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    for text in ["First", "Second"] {
+        let id = h.app.session.document_id.clone();
+        let empty = json!({"document_id":id,"text":r#"{"format":1,"next_id":1,"markups":[]}"#});
+        assert_eq!(h.call("review.import", empty)["ok"], true);
+        h.app.run("markup.add", json!({"at":[1,2,3],"text":text})).unwrap();
+        h.app.run("view.review", json!({"visible":true})).unwrap();
+        h.frames(3);
+        assert_eq!(listed(&h)[0].note, text);
+        h.app.review.chosen = Some(1);
+        h.app.review.reply = format!("Reply to {text}");
+        if text == "First" {
+            h.call("ui.documents", json!({"action":"new"}));
+        }
+    }
+    for (i, text) in [(0, "First"), (1, "Second")] {
+        crate::documents::switch(&mut h.app, i);
+        h.frames(1);
+        assert_eq!(listed(&h)[0].note, text);
+        assert_eq!(h.app.review.reply, format!("Reply to {text}"));
+    }
+}

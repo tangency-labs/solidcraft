@@ -10984,7 +10984,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     } else {
         false.hash(&mut h);
     }
-    for (item, colour) in crate::dialogs_align::coloured_picks(app) {
+    for (item, colour) in crate::dialogs_align::coloured_picks(app).into_iter().chain(crate::review_pins::highlights(app)) {
         hash_sel(&item, &mut h);
         colour.to_array().hash(&mut h);
     }
@@ -11693,6 +11693,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         sel.retain(|x| !matches!(x, Sel::Face { body, index, .. } if kept_faces.iter().any(|(b, i)| b == body && i == index)));
     }
     // Align's From and To faces and edges, each in its own colour (drawn after the rest).
+    let review_picks = crate::review_pins::highlights(app);
+    sel.retain(|x| !review_picks.iter().any(|(y, _)| crate::selection::same_item(x, y)));
     let mut align_picks = crate::dialogs_align::coloured_picks(app);
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         align_picks.retain(|(x, _)| !crate::selection::same_item(x, item));
@@ -12365,7 +12367,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
     }
     let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
-    for (x, colour) in align_lit {
+    for (x, colour) in align_lit.iter().chain(&review_picks) {
         match x {
             Sel::Face { body, index, .. } => {
                 if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {

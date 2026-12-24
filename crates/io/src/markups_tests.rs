@@ -16,6 +16,8 @@ fn markup(id: u64, guid: &str, by: &str) -> Markup {
         guid: guid.into(),
         status: Status::Open,
         thread: vec![Message { by: by.into(), at: 1, text: "Make this wall 2 mm thicker.".into() }],
+        additional: Vec::new(),
+        history: Vec::new(),
         anchor: Anchor::Point { at: [1.0, 2.0, 3.0] },
         view: None,
         images: Vec::new(),
@@ -46,7 +48,7 @@ fn a_format_1_set_reads_as_it_is_and_writes_back_the_same() {
 fn a_newer_set_is_refused_and_left_as_it_was() {
     let dir = scratch("newer");
     let set = dir.join("part.sc.markups.json").to_string_lossy().to_string();
-    let newer = FORMAT_1.replacen("\"format\":1", "\"format\":2", 1);
+    let newer = FORMAT_1.replacen("\"format\":1", "\"format\":5", 1);
     std::fs::write(&set, &newer).unwrap();
     let e = read(&set).unwrap_err();
     assert!(e.contains("newer SolidCraft"), "{e}");
@@ -103,6 +105,41 @@ fn the_check_refuses_what_a_set_must_not_hold() {
 fn a_reply_too_long_says_the_limit_its_length_and_how_far_over() {
     let e = check_text(&"x".repeat(658), MAX_REPLY).unwrap_err();
     assert!(e.contains("280") && e.contains("658") && e.contains("378 over"), "{e}");
+}
+
+#[test]
+fn a_browser_review_never_writes_to_the_design_handle() {
+    assert_eq!(browser_set("/opfs/a.sc").as_deref(), Some("/opfs/a.sc.markups.json"));
+    assert_eq!(browser_set("/disk/18f-2a/a.sc").as_deref(), Some("/opfs/disk-18f-2a.markups.json"));
+    assert_ne!(browser_set("/disk/1/a.sc"), browser_set("/disk/2/a.sc"));
+    let local = browser_set("/opfs/disk-18f-2a").unwrap();
+    assert_ne!(Some(local.clone()), browser_set("/disk/18f-2a/a.sc"));
+    assert_ne!(Some(local), browser_set("/opfs/disk--18f-2a"));
+    assert_eq!(browser_set("/upload/a.sc"), None);
+    assert_eq!(browser_set("/disk/1/sub/a.sc"), None);
+}
+
+#[test]
+fn a_hosted_edit_must_fit_back_through_review_import() {
+    let mut review = Hosted::import(FORMAT_1, 1).unwrap();
+    let result = review.update(|set| {
+        // Quotes need escaping both in the file and again in the request.
+        let mut message = set.markups[0].thread[0].clone();
+        message.text = "\"".repeat(MAX_NOTE);
+        for id in 3..=9 {
+            let mut note = set.markups[0].clone();
+            note.id = id;
+            note.guid = format!("{id:032x}");
+            note.thread = vec![message.clone(); MAX_MESSAGES];
+            set.markups.push(note);
+        }
+        set.next_id = 10;
+        Ok(())
+    });
+    assert!(result.unwrap_err().contains("16 MiB"));
+    assert_eq!(review.text(), FORMAT_1);
+    assert!(!review.dirty);
+    assert_eq!(review.revision, 1);
 }
 
 #[test]
@@ -174,4 +211,47 @@ fn a_refused_change_leaves_the_file_as_it_was() {
         .is_err()
     );
     assert_eq!(std::fs::read(&set).unwrap(), before);
+}
+
+#[test]
+fn history_requires_format_three_and_validates_each_previous_group() {
+    let mut set = parse(FORMAT_1).unwrap();
+    let prior = set.markups[1].anchor.clone();
+    set.markups[0].additional.push(prior.clone());
+    set.format = 2;
+    let mut set = parse(&serde_json::to_string(&set).unwrap()).unwrap();
+    set.markups[0].history.push(Reattachment { by: "agent".into(), at: 10, previous: vec![prior], reason: None });
+    assert!(set.check().is_err());
+    set.format = 3;
+    set.check().unwrap();
+    if let Anchor::Edge { geometry, .. } = &mut set.markups[0].history[0].previous[0] {
+        *geometry = Some(Geometry::Circle { center: [0.; 3], axis: [0.; 3], radius: 4., full: true });
+    }
+    assert!(set.check().is_err());
+    set.markups[0].history[0].previous.clear();
+    assert!(set.check().is_err());
+}
+
+#[test]
+fn sampled_edge_history_is_bounded_and_requires_format_four() {
+    let mut set = parse(FORMAT_1).unwrap();
+    let mut edge = set.markups[1].anchor.clone();
+    let Anchor::Edge { samples, .. } = &mut edge else { panic!("expected edge") };
+    *samples = vec![[0., 0., 0.], [5., 1., 0.], [10., 0., 0.]];
+    set.markups[0].history.push(Reattachment { by: "reviewer".into(), at: 10, previous: vec![edge], reason: None });
+    set.format = 3;
+    assert!(set.check().is_err());
+    set.format = 4;
+    assert_eq!(parse(&to_text(&set).unwrap()).unwrap(), set);
+    for invalid in [vec![[0.; 3]], vec![[1.; 3]; MAX_EDGE_SAMPLES + 1], vec![[0.; 3], [f64::INFINITY, 0., 0.]]] {
+        if let Anchor::Edge { samples, .. } = &mut set.markups[0].history[0].previous[0] {
+            *samples = invalid;
+        }
+        assert!(set.check().is_err());
+    }
+    let arc = |sweep| Geometry::Arc { center: [0.; 3], axis: [0., 0., 1.], start: [1., 0., 0.], sweep };
+    assert!(arc(std::f64::consts::FRAC_PI_2).check(false).is_ok());
+    for bad in [-1., 0., std::f64::consts::TAU, f64::NAN] {
+        assert!(arc(bad).check(false).is_err());
+    }
 }

@@ -2558,6 +2558,9 @@ impl SolveApp {
         if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
             return documents::run_in_new_tab(self, id, params);
         }
+        if matches!(id, "file.new" | "doc.open" | "doc.recover" | "file.revert_saved") && self.session.review_dirty() {
+            return Err(tr!(self, "review.save_before_close").to_string());
+        }
         // The editor's own marker moves come through here, so only Undo, Redo and Play close it.
         if matches!(id, "edit.undo" | "edit.redo" | "timeline.play") {
             self.close_editor_for_history()?;
@@ -3319,6 +3322,7 @@ impl SolveApp {
                     // Commands can replace the document inside this tab without switching
                     // tabs. Its feature ids must not inherit views from the old design.
                     documents::forget_sketch_views(self);
+                    self.review.reset_document();
                     documents::reset_chat(self);
                     // The design in the tab now reads its links by itself within the folders of
                     // whoever replaced it, when that is a model that reaches files only through the

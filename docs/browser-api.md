@@ -53,13 +53,55 @@ designs itself and moves them with three [control methods](control-protocol.md):
 const app = frame.contentWindow.solidcraft;
 const kept = await app.request("document.export"); // {document_id, name, revision, dirty, format: "json", text}
 // ...the page stores kept.text, and says so:
-await app.request("document.saved", {revision: kept.revision});
+await app.request("document.saved", {document: kept.document_id, revision: kept.revision});
 // ...and later puts it back, timeline and parameters as saved:
 await app.request("document.import", {text: kept.text, name: "Bracket"});
 ```
 
 The 16 MiB limit on parameters applies to `document.import`'s `text`. A design that links other
 design files keeps those links as paths; the files themselves are not in `text`.
+
+### Keeping review comments with a design
+
+An editing embed can also use the host's `.sc.markups.json` [review file](review-markups.md).
+Once the design has opened, load its review separately. For a new set use
+`{"format":1,"next_id":1,"markups":[]}`. The host chooses the file using the design it opened.
+
+```js
+const {document_id} = await app.request("document.revision");
+const loaded = await app.request("review.import", {document_id, text});
+// On a "solidcraft-review-changed" event from frame.contentWindow:
+const review = await app.request("review.export", {document: document_id});
+// ...write review.text to the host, then acknowledge that exact version:
+await app.request("review.saved", {
+  document: document_id, document_id: review.document_id, revision: review.revision
+});
+```
+
+Keep the document ID with the file you opened. Passing it as `document` lets a save
+finish in the original tab if the user switches tabs. The `document_id` and `revision`
+from the export must still match that tab's review. Import only into the active tab.
+
+The event covers background tabs too. It carries no review data and may cover several
+edits together. On each event, export the reviews for the documents the host manages
+and save the ones marked `dirty`. Serialize writes and use the host's own file version
+(for example an HTTP ETag) to detect other writers. The review revision belongs to this
+editor session only. If a newer edit arrives during a write, the acknowledgement fails.
+Export again and save the newer version. On a conflict keep the local edits available.
+To refresh a clean review, pass its last known `revision` to `review.import` with the new text.
+The editor refuses to replace unsaved changes or an unfinished comment. A pending review
+also blocks closing the tab or restoring a checkpoint from a different design until
+the host acknowledges the save. The editor requests the browser's leave-page warning
+while a review is pending in any tab. Browsers can suppress that warning, so the host
+should save on the change event. An explicit
+`document.close` with `discard: true` drops the pending changes.
+
+The browser limits a request to 16 MiB. The editor checks the review as an escaped JSON
+string and reserves 512 bytes for the other fields. It refuses an oversized edit before
+changing the review, so the saved text can be imported again.
+
+Review edits leave the design's revision and undo history alone. Saving the design does
+not save the review. Adding pictures or deleting a comment with pictures is unavailable here because the design holds their bytes.
 
 ## Verify a browser build
 

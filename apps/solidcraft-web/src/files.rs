@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
+use sha2::{Digest, Sha256};
 use solidcraft_engine::io::vfs;
 
 use crate::disk::{self, LEGACY_RECOVERY, RECOVERY, RECOVERY_META};
@@ -59,6 +60,8 @@ pub struct Entry {
 #[derive(Default)]
 pub struct Files {
     pub entries: RefCell<Vec<Entry>>,
+    /// Last review loaded or successfully written by this page. Missing means a new set.
+    review_versions: RefCell<std::collections::HashMap<String, [u8; 32]>>,
     /// Files read from the computer: (name, bytes, what to do).
     pub incoming: RefCell<Vec<(String, Vec<u8>, Intent)>>,
     /// Designs opened from the computer's disk: their paths in the engine's files.
@@ -426,7 +429,9 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                         *files.recovery.borrow_mut() = Some((n, meta["path"].as_str().map(str::to_string)));
                         continue;
                     }
-                    if name != RECOVERY && keep::parse_name(&name).is_none() {
+                    if disk::is_review(&name, &bytes) {
+                        files.review_versions.borrow_mut().insert(name.clone(), Sha256::digest(&bytes).into());
+                    } else if name != RECOVERY && keep::parse_name(&name).is_none() {
                         entries.push(Entry { name: name.clone(), size: bytes.len() as u64, modified });
                     }
                     vfs::insert(&format!("{OPFS}{name}"), bytes);
@@ -631,7 +636,47 @@ fn format_write_error(shown: &str, error: &str) -> String {
     if error.strip_prefix(shown).is_some_and(|rest| rest.starts_with(": ")) { error.to_string() } else { format!("{shown}: {error}") }
 }
 
+/// Two pages can reopen the same Recent entry. Compare and write under one origin-wide
+/// lock so a stale page cannot replace a newer conversation, even on simultaneous saves.
+async fn store_review(name: &str, bytes: &[u8], expected: Option<[u8; 32]>) -> SaveOutcome {
+    let locks = web_locks().ok_or("saving shared reviews requires Web Locks")?;
+    let request: Function = Reflect::get(&locks, &"request".into()).map_err(err)?.dyn_into().map_err(|_| "no lock request")?;
+    let key = crate::channel::key(&format!("review-{name}"));
+    let name = name.to_owned();
+    let bytes = bytes.to_vec();
+    let save = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::once(move |_| {
+        wasm_bindgen_futures::future_to_promise(async move {
+            let current = if local_only() {
+                let key = crate::channel::key(&format!("{LOCAL_PREFIX}{name}"));
+                local()?.get_item(&key).map_err(err)?.map(|s| decode(&s))
+            } else if stored(format!("{OPFS}{name}")).await? {
+                Some(read_handle(&file_handle(&root().await?, &name, false).await?).await?)
+            } else {
+                None
+            };
+            if current.map(|v| <[u8; 32]>::from(Sha256::digest(v))) != expected {
+                return Err("another page changed this review".into());
+            }
+            write_file(&name, &bytes).await?;
+            Ok(JsValue::UNDEFINED)
+        })
+    });
+    let result = request.call2(&locks, &key.into(), save.as_ref().unchecked_ref()).map_err(err)?;
+    JsFuture::from(js_sys::Promise::resolve(&result)).await.map_err(err)?;
+    Ok(())
+}
+
 async fn store_opfs(files: &Files, name: &str, bytes: &[u8]) -> SaveOutcome {
+    if disk::is_review(name, bytes) {
+        let expected = files.review_versions.borrow().get(name).copied();
+        if let Err(e) = store_review(name, bytes, expected).await {
+            let copy = format!("unsaved-{name}");
+            download(&copy, bytes).map_err(|why| format!("{e}. Could not download a copy: {why}"))?;
+            return Err(format!("{e}. Review not saved. Check Downloads for {copy} before reloading."));
+        }
+        files.review_versions.borrow_mut().insert(name.to_owned(), Sha256::digest(bytes).into());
+        return Ok(());
+    }
     write_file(name, bytes).await?;
     if name != RECOVERY && name != RECOVERY_META && keep::parse_name(name).is_none() {
         let mut entries = files.entries.borrow_mut();

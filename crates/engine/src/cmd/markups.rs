@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, persistent_name};
 use solidcraft_geom::prelude::*;
-use solidcraft_io::markups::{self as set, Anchor, Image, Markup, Message, Outcome, Set, Status, View};
+use solidcraft_io::markups::{self as set, Anchor, Geometry, Image, Markup, Message, Outcome, Reattachment, Set, Status, View};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
@@ -53,19 +53,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MarkupList>)
         .noundo()
         .read_only()
-        .params("set?: path (default: beside the design); status?: open|resolved|rejected → set, counts, markups: [{id, guid, status, note, thread, anchor, found: {state: anchored|moved|gone|hidden|unchecked, at?, was?, moved_by?, why?}, view?, images, by, made, changed, outcome?}]"),
+        .params("set?: path (default: beside the design); status?: open|resolved|rejected; include_samples?: include freeform edge outlines (default false) → set, counts, markups: [{id, guid, status, note, thread, anchor, target_revision, history?, targets?: [{anchor, found, item?}], found: {state: anchored|moved|gone|hidden|uncertain|unchecked, at?, was?, moved_by?, why?}, view?, images, by, made, changed, outcome?}]"),
     CommandSpec::new("markup.add", "Add Markup", crate::checked!("markup.add", markup_add))
         .icon("text")
         .contract(&ADD)
         .output(output_schema_for::<MarkupMade>)
         .noundo()
-        .params("text; face?: name (+ body?); edge?: name (+ body?); body?; at?: [x,y,z] (a point on a face, or in space); feature?; occurrence?: [ids]; view?: {target, yaw, pitch, distance, fov}; by?; set? → markup, guid, anchor, found"),
+        .params("text; targets?: face/edge/vertex items as in select.set (first places the pin); face?: name (+ body?); edge?: name (+ body?); body?; at?: [x,y,z] (a point on a face, or in space); feature?; occurrence?: [ids]; view?: {target, yaw, pitch, distance, fov}; by?; set? → markup, guid, anchor, found"),
     CommandSpec::new("markup.edit", "Edit Markup", crate::checked!("markup.edit", markup_edit))
         .icon("edit")
         .contract(&EDIT)
         .output(output_schema_for::<MarkupChanged>)
         .noundo()
-        .params("markup: id or guid; text? (the note, its maker only); face?/edge?/body?/at?/feature?/occurrence? (pin it again); view?; by?; set? → markup, status"),
+        .params("markup: id or guid; text? (the note, its maker only); targets? as in markup.add; if_target_revision?: from markup.list; reason?: why the targets changed; face?/edge?/body?/at?/feature?/occurrence? (pin it again); view?; by?; set? → markup, status"),
     CommandSpec::new("markup.reply", "Reply to Markup", crate::checked!("markup.reply", markup_reply))
         .icon("text")
         .contract(&REPLY)
@@ -108,20 +108,40 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("markup: id or guid; set? → deleted: id (its pictures leave the design too)"),
 ];
 
-/// The set a call works on: `set`, or the one beside the design's file.
+impl Session {
+    /// A hosted set has a logical name only. It never goes through a filesystem.
+    pub fn review_set(&self) -> Option<String> {
+        if self.hosted_review.is_some() {
+            return Some("review.markups.json".into());
+        }
+        self.path.as_deref().and_then(set::for_design)
+    }
+}
+
+fn update<T>(s: &mut Session, path: &str, step: impl FnOnce(&mut Set) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
+    match &mut s.hosted_review {
+        Some(hosted) => hosted.update(step),
+        None => set::update(path, step),
+    }
+}
+
 fn set_path(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     if let Some(v) = p.get("set").filter(|v| !v.is_null()) {
         let path = v.as_str().filter(|t| !t.trim().is_empty()).ok_or_else(|| bad(cmd, "`set` must be a path"))?;
+        if s.hosted_review.is_some() && s.review_set().as_deref() != Some(path) {
+            return Err(bad(cmd, "this review is managed by the host"));
+        }
         set::folder(path).map_err(|e| bad(cmd, e))?;
         if path.chars().count() > set::MAX_NAME || path.contains('\0') {
             return Err(bad(cmd, "`set` is too long a path"));
         }
+        #[cfg(target_arch = "wasm32")]
+        if path.starts_with("/disk/") {
+            return Err(bad(cmd, "a review needs its own file in browser storage"));
+        }
         return Ok(path.to_string());
     }
-    match s.path.as_deref() {
-        Some(design) if !design.is_empty() => Ok(set::beside(design)),
-        _ => Err(bad(cmd, "the design has no file yet: save it first, or give `set`")),
-    }
+    s.review_set().ok_or_else(|| bad(cmd, "the design has no file yet: save it first, or give `set`"))
 }
 
 /// Who a call writes as: `by`, or [`AGENT`].
@@ -341,6 +361,87 @@ fn near_edge(b: &ModelBody, edge: usize, p: Vec3) -> Option<Vec3> {
     Some(q)
 }
 
+fn imported(s: &Session, maker: u64) -> bool {
+    s.doc.feature(maker).is_some_and(|f| matches!(f.kind, FeatureKind::Import { .. }))
+}
+
+/// A cylinder's surface origin may slide along its axis on re-export. Use the trimmed
+/// face's centre and area instead. Also distinguish the inside of a bore from a boss.
+fn face_geometry(b: &ModelBody, index: usize, at: Vec3) -> Option<Geometry> {
+    use solidcraft_kernel::FaceSurface;
+    match solidcraft_kernel::face_surface(&b.body, index)? {
+        FaceSurface::Cylinder { origin, axis, radius } => {
+            let (area, center) = b.body.face_centroid(index).ok()??;
+            let normal = b.body.face_normal_at(index, at).ok()??;
+            let inward = cad_geom::cylinder::inward_normal(point(at), point(origin), point(axis.vec()), point(normal));
+            Some(Geometry::Cylinder { center: point(center), axis: point(axis.vec()), radius, area, inward })
+        }
+        FaceSurface::Plane { normal, .. } => Some(Geometry::Plane { normal: point(normal.vec()) }),
+        FaceSurface::Cone { apex, axis, half_angle } => Some(Geometry::Cone { apex: point(apex), axis: point(axis.vec()), angle: half_angle }),
+        _ => None,
+    }
+}
+
+fn edge_geometry(b: &ModelBody, index: usize) -> Option<Geometry> {
+    if let Some(line) = b.body.edge_line(index) {
+        return Some(Geometry::Line { start: point(line.start), end: point(line.end) });
+    }
+    let c = solidcraft_kernel::edge_circle(&b.body, index)?;
+    let (center, axis) = (point(c.center), point(c.axis.vec()));
+    if (c.angle - std::f64::consts::TAU).abs() < 1e-6 {
+        Some(Geometry::Circle { center, axis, radius: c.radius, full: true })
+    } else if c.angle > 0. && c.angle < std::f64::consts::TAU {
+        Some(Geometry::Arc { center, axis, start: point(c.start), sweep: c.angle })
+    } else {
+        None
+    }
+}
+
+/// A display trace taken before an edit can remove the curve. Keep the kernel's
+/// adaptive spacing, including both ends. Never use these rounded points to resolve a pick.
+fn edge_samples(b: &ModelBody, index: usize) -> Option<Vec<[f64; 3]>> {
+    let curve = b.body.edge_curve(index)?;
+    let [a, z] = curve.interval();
+    // Probe the whole interval, including both lobes of S curves whose midpoint
+    // lies on the chord. Bound the work independently of the size of the model.
+    const STEPS: usize = 4 * set::MAX_EDGE_SAMPLES;
+    let points = (0..=STEPS)
+        .map(|i| {
+            let t = if i == STEPS { z } else { a + (z - a) * (i as f64 / STEPS as f64) };
+            curve.point(t).filter(|p| p.is_finite())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut tolerance = 0.005;
+    for _ in 0..12 {
+        let outline = solidcraft_kernel::points::simplify_polyline(&points, tolerance, 0.);
+        if outline.len() <= set::MAX_EDGE_SAMPLES {
+            let mut samples: Vec<_> = outline.into_iter().map(|p| point(p).map(|x| (x * 1000.).round() / 1000.)).collect();
+            samples.dedup();
+            return (samples.len() >= 2).then_some(samples);
+        }
+        tolerance *= 2.;
+    }
+    None
+}
+
+/// A viewport pick may lie slightly off the curve. Store the point on this exact
+/// edge so the tighter tolerance on a later STEP import does not reject it.
+fn edge_pick(b: &ModelBody, index: usize, at: Vec3) -> Option<Vec3> {
+    let q = solidcraft_kernel::edge_closest_point(&b.body, index, at).ok()??;
+    (q.dist(at) <= reach(b)).then_some(q)
+}
+
+fn edge_anchor(b: &ModelBody, index: usize, edge: String, at: Vec3, config: Option<String>) -> Anchor {
+    let geometry = edge_geometry(b, index);
+    let samples = if geometry.is_none() { edge_samples(b, index).unwrap_or_default() } else { Vec::new() };
+    Anchor::Edge { body: b.name.clone(), maker: b.feature, edge, at: point(at), config, geometry, samples }
+}
+
+fn face_anchor(s: &Session, b: &ModelBody, index: usize, face: String, at: Vec3) -> Anchor {
+    let geometry = if imported(s, b.feature) { face_geometry(b, index, at) } else { None };
+    Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(at), config: s.doc.configs.active.clone(), geometry }
+}
+
 /// A point on face `face` of `b`: the one nearest the middle of the body.
 fn point_on(b: &ModelBody, face: usize) -> Option<Vec3> {
     let middle = b.body.exact_bounds().ok()?.center();
@@ -411,14 +512,16 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
             [one] => one.clone(),
             _ => return Err(bad(cmd, format!("`{face}` names faces of several bodies: give `body`"))),
         };
-        let on = match at {
+        let (index, on) = match at {
             Some(a) => faces
                 .iter()
-                .find_map(|f| b.body.point_lies_on_face(*f, a, reach(b)).ok().flatten())
+                .find_map(|f| b.body.point_lies_on_face(*f, a, reach(b)).ok().flatten().map(|q| (*f, q)))
                 .ok_or_else(|| bad(cmd, format!("`at` does not lie on face `{face}` of `{}`", b.name)))?,
-            None => faces.iter().find_map(|f| point_on(b, *f)).ok_or_else(|| bad(cmd, format!("face `{face}` has no point to mark")))?,
+            None => {
+                faces.iter().find_map(|f| point_on(b, *f).map(|q| (*f, q))).ok_or_else(|| bad(cmd, format!("face `{face}` has no point to mark")))?
+            }
         };
-        return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(on), config }));
+        return Ok(Some(face_anchor(s, b, index, face, on)));
     }
     if let Some(edge) = edge {
         let bodies: Vec<&ModelBody> = match body_ref {
@@ -440,13 +543,11 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
         }
         // Of several edges between the same faces, the one the point lies on.
         let pick = match at {
-            Some(a) => {
-                found.iter().copied().find(|(b, i)| solidcraft_kernel::edge_distance(&b.body, *i, a).ok().flatten().is_some_and(|d| d <= reach(b)))
-            }
-            None if found.len() == 1 => found.first().copied(),
+            Some(a) => one(found.iter().filter_map(|&(b, i)| Some((b, i, Some(edge_pick(b, i, a)?))))),
+            None if found.len() == 1 => found.first().map(|&(b, i)| (b, i, None)),
             None => return Err(bad(cmd, format!("`{edge}` names {} edges: give `at`, a point on the one you mean", found.len()))),
         };
-        let Some((b, index)) = pick else {
+        let Some((b, index, at)) = pick else {
             return Err(bad(
                 cmd,
                 format!("no edge is named `{edge}`{} (`model.edges` lists the names)", if at.is_some() { " through `at`" } else { "" }),
@@ -463,7 +564,7 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
                     .ok_or_else(|| bad(cmd, format!("`{edge}` could not be measured: give `at`, a point on it")))?
             }
         };
-        return Ok(Some(Anchor::Edge { body: b.name.clone(), maker: b.feature, edge, at: point(at), config }));
+        return Ok(Some(edge_anchor(b, index, edge, at, config)));
     }
     if let Some(feature) = p.get("feature").filter(|v| !v.is_null()) {
         let f = match feature {
@@ -493,7 +594,7 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
         if let Some(a) = at {
             let (b, f, q) = face_at(&st, Some(b), a).ok_or_else(|| bad(cmd, format!("`at` does not lie on `{}`", b.name)))?;
             if let Some(face) = solidcraft_doc::naming::face_names(b).get(f).filter(|n| !n.is_empty()) {
-                return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face: face.clone(), at: point(q), config }));
+                return Ok(Some(face_anchor(s, b, f, face.clone(), q)));
             }
             return Ok(Some(Anchor::Body { body: b.name.clone(), maker: b.feature, at: Some(point(q)), config }));
         }
@@ -504,29 +605,75 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
         if let Some((b, f, q)) = face_at(&st, None, a)
             && let Some(face) = solidcraft_doc::naming::face_names(b).get(f).filter(|n| !n.is_empty())
         {
-            return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face: face.clone(), at: point(q), config }));
+            return Ok(Some(face_anchor(s, b, f, face.clone(), q)));
         }
         return Ok(Some(Anchor::Point { at: point(a) }));
     }
     Ok(None)
 }
 
-/// The anchor of the one thing selected, as `markup.add` takes it when it is given no anchor and no view.
-fn from_selection(s: &Session) -> Option<Anchor> {
-    let [one] = s.selection.as_slice() else { return None };
-    let st = s.world_state().ok()?;
+/// Capture the whole set or refuse it. An invalid pick must not silently shrink a review.
+fn targets(s: &Session, p: &Value, cmd: &str, use_selection: bool) -> Result<Option<(Anchor, Vec<Anchor>)>> {
+    let picks;
+    let targets = p.get("targets").filter(|v| !v.is_null());
+    let items = if let Some(raw) = targets {
+        if ANCHOR_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give targets or one anchor, not both"));
+        }
+        let values = raw.as_array().ok_or_else(|| bad(cmd, "targets must be a list of picks"))?;
+        if !(1..=set::MAX_TARGETS).contains(&values.len()) {
+            return Err(bad(cmd, format!("give 1 to {} targets", set::MAX_TARGETS)));
+        }
+        picks = values.iter().map(|v| super::edit::selection_item(s, v.clone())).collect::<Result<Vec<_>>>()?;
+        picks.as_slice()
+    } else if let Some(anchor) = capture(s, p, cmd)? {
+        return Ok(Some((anchor, Vec::new())));
+    } else if use_selection && !s.selection.is_empty() {
+        s.selection.as_slice()
+    } else {
+        return Ok(None);
+    };
+    if items.len() > set::MAX_TARGETS {
+        return Err(bad(cmd, format!("select at most {} targets", set::MAX_TARGETS)));
+    }
+    let st = s.world_state()?;
+    let mut anchors = Vec::with_capacity(items.len());
+    for (i, sel) in items.iter().enumerate() {
+        if (items.len() > 1 || targets.is_some()) && !matches!(sel, crate::Sel::Face { .. } | crate::Sel::Edge { .. } | crate::Sel::Vertex { .. }) {
+            return Err(bad(cmd, "select only faces, edges and vertices"));
+        }
+        let anchor = from_pick(s, &st, sel).ok_or_else(|| bad(cmd, format!("cannot mark target {}", i + 1)))?;
+        // Several points within the click tolerance can name the same vertex.
+        if items[..i].iter().any(|other| crate::selection_context::same_item(sel, other))
+            || (matches!(anchor, Anchor::Vertex { .. }) && anchors.contains(&anchor))
+        {
+            return Err(bad(cmd, "each target must be distinct"));
+        }
+        anchors.push(anchor);
+    }
+    Ok(Some((anchors.remove(0), anchors)))
+}
+
+fn from_pick(s: &Session, st: &ModelState, one: &crate::Sel) -> Option<Anchor> {
     let config = s.doc.configs.active.clone();
     match one {
         crate::Sel::Face { body, index, point: at } => {
             let b = st.body(body).filter(|b| !b.body.is_mesh())?;
             let face = solidcraft_doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty())?.clone();
-            let q = b.body.point_lies_on_face(*index, *at, reach(b)).ok().flatten().unwrap_or(*at);
-            Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(q), config })
+            let q = b.body.point_lies_on_face(*index, *at, reach(b)).ok()??;
+            Some(face_anchor(s, b, *index, face, q))
         }
         crate::Sel::Edge { body, index, point: at } => {
             let b = st.body(body).filter(|b| !b.body.is_mesh())?;
             let edge = edge_face_names(b).get(*index).filter(|n| !n.is_empty())?.clone();
-            Some(Anchor::Edge { body: b.name.clone(), maker: b.feature, edge, at: point(*at), config })
+            let q = edge_pick(b, *index, *at)?;
+            Some(edge_anchor(b, *index, edge, q, config))
+        }
+        crate::Sel::Vertex { body, point: at } => {
+            let b = st.body(body)?;
+            let index = solidcraft_doc::naming::vertex_index_at(b, *at)?;
+            let vertex = solidcraft_doc::naming::vertex_names(b).get(index).filter(|n| !n.is_empty())?.clone();
+            Some(Anchor::Vertex { body: b.name.clone(), maker: b.feature, vertex, at: point(b.body.vertex_point(index)?), config })
         }
         crate::Sel::Body { name } => {
             let b = st.body(name)?;
@@ -576,6 +723,8 @@ pub(crate) enum Found {
     Hidden { why: String, was: Option<[f64; 3]> },
     /// Gone from the design, or never given.
     Gone { why: String, was: Option<[f64; 3]> },
+    /// The original pick cannot be identified uniquely. Never offer a selection.
+    Uncertain { why: String, was: [f64; 3] },
     /// Could not be checked.
     Unchecked { why: String },
 }
@@ -587,6 +736,7 @@ impl Found {
             Found::Moved { .. } => "moved",
             Found::Hidden { .. } => "hidden",
             Found::Gone { .. } => "gone",
+            Found::Uncertain { .. } => "uncertain",
             Found::Unchecked { .. } => "unchecked",
         }
     }
@@ -609,6 +759,10 @@ impl Found {
                 if let Some(w) = was {
                     v["was"] = json!(w);
                 }
+            }
+            Found::Uncertain { why, was } => {
+                v["why"] = json!(why);
+                v["was"] = json!(was);
             }
             Found::Unchecked { why } => v["why"] = json!(why),
         }
@@ -646,10 +800,16 @@ fn face_features(name: &str) -> Vec<u64> {
     persistent_name::FaceName::parse(name).map(|f| f.features().into_iter().map(|id| id.0).collect()).unwrap_or_default()
 }
 
+/// An edge or vertex is named by its incident faces, including faces made
+/// by features applied after the body was imported.
+fn target_features(name: &str, maker: u64) -> Vec<u64> {
+    edge_stem(name).split('|').flat_map(face_features).chain(std::iter::once(maker)).collect()
+}
+
 /// Where `anchor` stands in the session's model now.
 pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
     match anchor {
-        Anchor::Face { body, maker, face, at, config } => {
+        Anchor::Face { body, maker, face, at, config, .. } => {
             let gone_or_hidden = |what: &str| {
                 let mut features = face_features(face);
                 features.push(*maker);
@@ -681,10 +841,9 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
                 None => Found::Unchecked { why: format!("the face of `{}` could not be measured", b.name) },
             }
         }
-        Anchor::Edge { body, maker, edge, at, config } => {
+        Anchor::Edge { body, maker, edge, at, config, .. } => {
             let gone_or_hidden = |what: &str| {
-                let mut features: Vec<u64> = edge_stem(edge).split('|').flat_map(face_features).collect();
-                features.push(*maker);
+                let features = target_features(edge, *maker);
                 let was = Some(*at);
                 match hidden_why(s, &features, config.as_deref(), what) {
                     Some(why) => Found::Hidden { why, was },
@@ -732,6 +891,21 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
             Some(_) => Found::Anchored { at: *at },
             None => Found::Gone { why: format!("the component `{name}` was removed from the assembly"), was: *at },
         },
+        Anchor::Vertex { body, maker, vertex, at, config } => {
+            let hit = find_body(&s.doc, st, body, *maker).and_then(|b| solidcraft_doc::naming::locate_vertex(b, vertex, vec(*at)).ok());
+            match hit {
+                Some(h) if h.on_point => Found::Anchored { at: Some(point(h.point)) },
+                Some(h) if h.verified => Found::Moved { at: point(h.point), was: *at, moved_by: h.point.dist(vec(*at)) },
+                Some(_) => uncertain(*at),
+                None => {
+                    let features = target_features(vertex, *maker);
+                    match hidden_why(s, &features, config.as_deref(), "the vertex") {
+                        Some(why) => Found::Hidden { why, was: Some(*at) },
+                        None => Found::Gone { why: format!("the vertex on {body} was removed"), was: Some(*at) },
+                    }
+                }
+            }
+        }
         Anchor::Point { at } => Found::Anchored { at: Some(*at) },
         Anchor::View {} => Found::Anchored { at: None },
         Anchor::Unanchored { why, .. } => Found::Gone { why: why.clone(), was: None },
@@ -759,6 +933,183 @@ fn named_now(s: &Session, anchor: &Anchor) -> Anchor {
     now
 }
 
+/// Use the same named topology and point as the status check. Never replay old indices.
+fn replay(s: &Session, st: &ModelState, a: &Anchor, location: &Found) -> Option<crate::Sel> {
+    let p = match location {
+        Found::Anchored { at: Some(at) } | Found::Moved { at, .. } => vec(*at),
+        _ => return None,
+    };
+    match a {
+        Anchor::Face { body, maker, face, at, .. } => {
+            let (b, indices) = find_face(&s.doc, st, body, *maker, face, vec(*at))?;
+            let mut matches = indices.into_iter().filter(|i| b.body.point_lies_on_face(*i, p, reach(b)).ok().flatten().is_some());
+            let index = matches.next()?;
+            matches.next().is_none().then(|| crate::Sel::Face { body: b.name.clone(), index, point: p })
+        }
+        Anchor::Edge { body, maker, edge, at, .. } => {
+            let (b, indices) = find_edge(&s.doc, st, body, *maker, edge, vec(*at))?;
+            let mut matches =
+                indices.into_iter().filter(|i| solidcraft_kernel::edge_distance(&b.body, *i, p).ok().flatten().is_some_and(|d| d <= reach(b)));
+            let index = matches.next()?;
+            matches.next().is_none().then(|| crate::Sel::Edge { body: b.name.clone(), index, point: p })
+        }
+        Anchor::Vertex { body, maker, .. } => {
+            let b = find_body(&s.doc, st, body, *maker)?;
+            Some(crate::Sel::Vertex { body: b.name.clone(), point: p })
+        }
+        _ => None,
+    }
+}
+
+/// Unlike pick tolerance this must not grow to several mm on a large imported assembly.
+const MATCH_MM: f64 = 1e-5;
+fn uncertain(was: [f64; 3]) -> Found {
+    Found::Uncertain { why: "No unique geometric match for the saved pick. Check the original location before reattaching.".into(), was }
+}
+
+fn one<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// Imported names such as F3:face:14 are ordinals. Only a unique exact match on this
+/// body can restore a pick. Even if the name still exists, do not prefer it in a tie.
+fn imported_pick(b: &ModelBody, a: &Anchor, p: Vec3) -> Option<crate::Sel> {
+    use solidcraft_kernel::FaceSurface;
+    let aligned = |v: Vec3, axis: [f64; 3], unsigned| cad_geom::vector::directions_aligned(point(v), axis, 1. - 1e-9, unsigned);
+    match a {
+        Anchor::Face { geometry, face, .. } => {
+            let names = geometry.is_none().then(|| solidcraft_doc::naming::face_names(b));
+            one((0..b.body.face_count()).filter_map(|index| {
+                let q = match geometry {
+                    Some(Geometry::Cylinder { center, axis, radius, area, inward }) => {
+                        let FaceSurface::Cylinder { origin, axis: dir, radius: r } = solidcraft_kernel::face_surface(&b.body, index)? else {
+                            return None;
+                        };
+                        // Same axis, axial span, trimmed centroid and wall side. Only the
+                        // radius may change. Large jumps need an explicit reattachment.
+                        let resized = (r - radius).abs() > MATCH_MM;
+                        if !aligned(dir.vec(), *axis, true)
+                            || (resized && cad_geom::vec_geom::line_point_distance(origin, dir.vec(), vec(*center)) > MATCH_MM)
+                            || (r - radius).abs() > radius * 0.25 + MATCH_MM
+                        {
+                            return None;
+                        }
+                        let (size, c) = b.body.face_centroid(index).ok()??;
+                        if c.dist(vec(*center)) > MATCH_MM || (size / r - area / radius).abs() > MATCH_MM {
+                            return None;
+                        }
+                        let (q, d) = nearest_on_face(b, index, p)?;
+                        let normal = b.body.face_normal_at(index, q).ok()??;
+                        if (d - (r - radius).abs()).abs() > MATCH_MM
+                            || cad_geom::cylinder::inward_normal(point(q), point(origin), point(dir.vec()), point(normal)) != *inward
+                        {
+                            return None;
+                        }
+                        q
+                    }
+                    Some(Geometry::Plane { normal }) => {
+                        let FaceSurface::Plane { normal: n, .. } = solidcraft_kernel::face_surface(&b.body, index)? else { return None };
+                        if !aligned(n.vec(), *normal, false) {
+                            return None;
+                        }
+                        b.body.point_lies_on_face(index, p, MATCH_MM).ok()??
+                    }
+                    Some(Geometry::Cone { apex, axis, angle }) => {
+                        let FaceSurface::Cone { apex: q, axis: n, half_angle } = solidcraft_kernel::face_surface(&b.body, index)? else {
+                            return None;
+                        };
+                        if q.dist(vec(*apex)) > MATCH_MM || !aligned(n.vec(), *axis, false) || (half_angle - angle).abs() > 1e-9 {
+                            return None;
+                        }
+                        b.body.point_lies_on_face(index, p, MATCH_MM).ok()??
+                    }
+                    None if persistent_name::same_face(names.as_ref()?.get(index)?, face) => b.body.point_lies_on_face(index, p, MATCH_MM).ok()??,
+                    _ => return None,
+                };
+                Some(crate::Sel::Face { body: b.name.clone(), index, point: q })
+            }))
+        }
+        Anchor::Edge { geometry, edge, .. } => {
+            let names = geometry.is_none().then(|| edge_face_names(b));
+            one((0..b.body.edge_count()).filter_map(|index| {
+                match geometry {
+                    Some(Geometry::Circle { center, axis, radius, full }) => {
+                        let c = solidcraft_kernel::edge_circle(&b.body, index)?;
+                        if c.center.dist(vec(*center)) > MATCH_MM
+                            || (c.radius - radius).abs() > MATCH_MM
+                            || !aligned(c.axis.vec(), *axis, true)
+                            || *full != ((c.angle - std::f64::consts::TAU).abs() < 1e-6)
+                        {
+                            return None;
+                        }
+                    }
+                    Some(Geometry::Arc { center, axis, start, sweep }) => {
+                        let c = solidcraft_kernel::edge_circle(&b.body, index)?;
+                        // Re-exporting an arc can reverse both the axis and the ends.
+                        let first = if aligned(c.axis.vec(), *axis, false) { c.start } else { c.end };
+                        if c.center.dist(vec(*center)) > MATCH_MM
+                            || !aligned(c.axis.vec(), *axis, true)
+                            || first.dist(vec(*start)) > MATCH_MM
+                            || (c.angle - sweep).abs() * c.radius > MATCH_MM
+                        {
+                            return None;
+                        }
+                    }
+                    Some(Geometry::Line { start, end }) => {
+                        let line = b.body.edge_line(index)?;
+                        let (u, v) = (vec(*start), vec(*end));
+                        if !(line.start.dist(u) <= MATCH_MM && line.end.dist(v) <= MATCH_MM
+                            || line.start.dist(v) <= MATCH_MM && line.end.dist(u) <= MATCH_MM)
+                        {
+                            return None;
+                        }
+                    }
+                    None if same_edge_faces(names.as_ref()?.get(index)?, edge) => {}
+                    _ => return None,
+                }
+                let q = solidcraft_kernel::edge_closest_point(&b.body, index, p).ok()??;
+                (q.dist(p) <= MATCH_MM).then(|| crate::Sel::Edge { body: b.name.clone(), index, point: q })
+            }))
+        }
+        Anchor::Vertex { .. } => {
+            let q = one((0..b.body.topology().vertex_count()).filter_map(|i| b.body.vertex_point(i)).filter(|v| v.dist(p) <= MATCH_MM))?;
+            Some(crate::Sel::Vertex { body: b.name.clone(), point: q })
+        }
+        _ => None,
+    }
+}
+
+/// Status and selection are one decision. In particular, a successful geometric match
+/// must not be followed by an independent lookup using the stale ordinal.
+fn resolve_target(s: &Session, st: &ModelState, a: &Anchor) -> (Found, Option<crate::Sel>) {
+    let (body, maker, at, config, name) = match a {
+        Anchor::Face { body, maker, at, config, face: name, .. }
+        | Anchor::Edge { body, maker, at, config, edge: name, .. }
+        | Anchor::Vertex { body, maker, at, config, vertex: name } => (body, *maker, *at, config, name),
+        _ => return (found(s, st, a), None),
+    };
+    if imported(s, maker) {
+        if let Some(why) = hidden_why(s, &target_features(name, maker), config.as_deref(), "the imported target") {
+            return (Found::Hidden { why, was: Some(at) }, None);
+        }
+        let item = find_body(&s.doc, st, body, maker).and_then(|b| imported_pick(b, a, vec(at)));
+        let p = match &item {
+            Some(crate::Sel::Face { point, .. } | crate::Sel::Edge { point, .. } | crate::Sel::Vertex { point, .. }) => *point,
+            _ => return (uncertain(at), None),
+        };
+        let d = p.dist(vec(at));
+        let location = if d <= MATCH_MM { Found::Anchored { at: Some(point(p)) } } else { Found::Moved { at: point(p), was: at, moved_by: d } };
+        return (location, item);
+    }
+    let location = found(s, st, a);
+    let item = replay(s, st, a, &location);
+    if item.is_none() && matches!(location, Found::Anchored { .. } | Found::Moved { .. }) {
+        return (uncertain(at), None);
+    }
+    (location, item)
+}
+
 /// One markup as `markup.list` gives it.
 fn row(s: &Session, st: &ModelState, m: &Markup) -> Value {
     let thread: Vec<Value> = m.thread.iter().map(|t| json!({"by": t.by, "at": t.at, "text": t.text, "reviewer": t.by == m.by})).collect();
@@ -773,13 +1124,42 @@ fn row(s: &Session, st: &ModelState, m: &Markup) -> Value {
         "status": m.status.word(),
         "note": m.note(),
         "thread": thread,
+        "target_revision": m.history.len(),
         "anchor": serde_json::to_value(named_now(s, &m.anchor)).unwrap_or(Value::Null),
-        "found": found(s, st, &m.anchor).to_value(),
         "images": images,
         "by": m.by,
         "made": m.made,
         "changed": m.changed,
     });
+    if matches!(m.anchor, Anchor::Face { .. } | Anchor::Edge { .. } | Anchor::Vertex { .. }) {
+        let resolved: Vec<_> = m.anchors().map(|a| resolve_target(s, st, a)).collect();
+        let mut targets = Vec::with_capacity(resolved.len());
+        for (i, (a, (location, item))) in m.anchors().zip(&resolved).enumerate() {
+            let duplicate = item.as_ref().is_some_and(|pick| {
+                resolved
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (_, other))| i != j && other.as_ref().is_some_and(|x| crate::selection_context::same_item(x, pick)))
+            });
+            let status = if duplicate { uncertain(a.at().unwrap_or_default()).to_value() } else { location.to_value() };
+            if i == 0 {
+                v["found"] = status.clone();
+            }
+            let mut target = json!({"anchor":a,"found":status});
+            if let Some(pick) = item
+                && !duplicate
+            {
+                target["item"] = json!(pick);
+            }
+            targets.push(target);
+        }
+        v["targets"] = Value::Array(targets);
+    } else {
+        v["found"] = found(s, st, &m.anchor).to_value();
+    }
+    if !m.history.is_empty() {
+        v["history"] = json!(m.history);
+    }
     if let Some(view) = &m.view {
         v["view"] = serde_json::to_value(view).unwrap_or(Value::Null);
     }
@@ -796,7 +1176,22 @@ fn markup_list(s: &mut Session, p: &Value) -> Result<Value> {
         Some(w) => Some(Status::from_word(w).ok_or_else(|| bad(CMD, "`status` is open, resolved or rejected"))?),
         None => None,
     };
-    let the_set = set::read(&path).map_err(|e| bad(CMD, e))?;
+    let mut the_set = match &s.hosted_review {
+        Some(hosted) => set::parse(hosted.text()),
+        None => set::read(&path),
+    }
+    .map_err(|e| bad(CMD, e))?;
+    // Omit potentially large display data before building the response. This is
+    // the read-only copy, so listing the set never drops samples from disk.
+    if !p.get("include_samples").and_then(Value::as_bool).unwrap_or(false) {
+        for m in &mut the_set.markups {
+            for a in std::iter::once(&mut m.anchor).chain(&mut m.additional).chain(m.history.iter_mut().flat_map(|h| &mut h.previous)) {
+                if let Anchor::Edge { samples, .. } = a {
+                    samples.clear();
+                }
+            }
+        }
+    }
     let st = s.world_state()?;
     let count = |w: Status| the_set.markups.iter().filter(|m| m.status == w).count();
     let counts = json!({"open": count(Status::Open), "resolved": count(Status::Resolved), "rejected": count(Status::Rejected)});
@@ -813,18 +1208,10 @@ fn markup_add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = view_of(p, CMD)?;
     // A view given with nothing else named is the markup's place: Mark this on empty space means
     // the view, whatever happens to be selected.
-    let anchor = match capture(s, p, CMD)? {
-        Some(a) => a,
-        None if view.is_some() => Anchor::View {},
-        None => match from_selection(s) {
-            Some(a) => a,
-            None => {
-                return Err(bad(
-                    CMD,
-                    "say what the markup is on: `face`, `edge`, `body`, `at`, `feature`, `occurrence` or `view` (or select one thing)",
-                ));
-            }
-        },
+    let (mut anchor, additional) = match targets(s, p, CMD, view.is_none())? {
+        Some(group) => group,
+        None if view.is_some() => (Anchor::View {}, Vec::new()),
+        None => return Err(bad(CMD, "say what the markup is on, give targets or select geometry")),
     };
     let guid = new_guid();
     let at = now();
@@ -834,6 +1221,8 @@ fn markup_add(s: &mut Session, p: &Value) -> Result<Value> {
         status: Status::Open,
         thread: vec![Message { by: by.clone(), at, text }],
         anchor: anchor.clone(),
+        additional,
+        history: Vec::new(),
         view,
         images: Vec::new(),
         by,
@@ -841,7 +1230,7 @@ fn markup_add(s: &mut Session, p: &Value) -> Result<Value> {
         changed: at,
         outcome: None,
     };
-    let id = set::update(&path, move |the_set| {
+    let id = update(s, &path, move |the_set| {
         if the_set.markups.len() >= set::MAX_MARKUPS {
             return Err(format!("a set holds at most {} markups", set::MAX_MARKUPS));
         }
@@ -852,20 +1241,23 @@ fn markup_add(s: &mut Session, p: &Value) -> Result<Value> {
     })
     .map_err(|e| bad(CMD, e))?;
     let st = s.world_state()?;
+    if let Anchor::Edge { samples, .. } = &mut anchor {
+        samples.clear();
+    }
     Ok(json!({
         "markup": id,
         "guid": guid,
         "set": path,
         "anchor": serde_json::to_value(&anchor).unwrap_or(Value::Null),
-        "found": found(s, &st, &anchor).to_value(),
+        "found": resolve_target(s, &st, &anchor).0.to_value(),
     }))
 }
 
 /// One change to markup `markup`, under the set's lock: `step` gets it and the time.
-fn change(s: &Session, p: &Value, cmd: &str, step: impl FnOnce(&mut Markup, u64) -> std::result::Result<Value, String>) -> Result<Value> {
+fn change(s: &mut Session, p: &Value, cmd: &str, step: impl FnOnce(&mut Markup, u64) -> std::result::Result<Value, String>) -> Result<Value> {
     let path = set_path(s, p, cmd)?;
     let at = now();
-    let (id, status, extra) = set::update(&path, |the_set| {
+    let (id, status, extra) = update(s, &path, |the_set| {
         let id = which(the_set, p)?;
         let m = the_set.get_mut(id).ok_or_else(|| format!("no markup {id}"))?;
         let extra = step(m, at)?;
@@ -892,6 +1284,22 @@ fn say(m: &mut Markup, by: &str, text: &str, at: u64) -> std::result::Result<(),
     Ok(())
 }
 
+/// Projecting a saved pick back onto the same surface can perturb the last digits.
+/// Ignore that drift only when every other part of the anchor still agrees.
+fn same_pick(saved: &Anchor, picked: &Anchor) -> bool {
+    if saved == picked {
+        return true;
+    }
+    let mut candidate = picked.clone();
+    if let Some(was) = saved.at()
+        && let Anchor::Face { at, .. } | Anchor::Edge { at, .. } | Anchor::Vertex { at, .. } = &mut candidate
+        && vec(was).dist(vec(*at)) <= MATCH_MM
+    {
+        *at = was;
+    }
+    *saved == candidate
+}
+
 fn markup_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "markup.edit";
     let by = who(p, CMD)?;
@@ -899,12 +1307,28 @@ fn markup_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(t) = &text {
         set::check_text(t, set::MAX_NOTE).map_err(|e| bad(CMD, e))?;
     }
-    let anchor = capture(s, p, CMD)?;
+    let anchor = targets(s, p, CMD, false)?;
     let view = view_of(p, CMD)?;
     if text.is_none() && anchor.is_none() && view.is_none() {
         return Err(bad(CMD, "give the note's new `text`, what it is on now, or its `view`"));
     }
-    change(s, p, CMD, |m, _| {
+    let reason =
+        p.get("reason").filter(|v| !v.is_null()).map(|v| v.as_str().map(str::to_owned).ok_or_else(|| bad(CMD, "reason must be text"))).transpose()?;
+    let expected = p
+        .get("if_target_revision")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_u64().ok_or_else(|| bad(CMD, "if_target_revision must be a nonnegative integer")))
+        .transpose()?;
+    if anchor.is_none() && (reason.is_some() || expected.is_some()) {
+        return Err(bad(CMD, "reason and if_target_revision require replacement targets"));
+    }
+    if let Some(why) = &reason {
+        set::check_text(why, set::MAX_REPLY).map_err(|e| bad(CMD, e))?;
+    }
+    change(s, p, CMD, |m, at| {
+        if expected.is_some_and(|rev| rev != m.history.len() as u64) {
+            return Err("the targets changed. Read markup.list again before reattaching".into());
+        }
         if let Some(t) = text {
             if by != m.by {
                 return Err(format!("only the markup's maker ({}) changes its note: reply instead", m.by));
@@ -913,8 +1337,14 @@ fn markup_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 first.text = t;
             }
         }
-        if let Some(a) = anchor {
+        if let Some((a, additional)) = anchor
+            && (m.additional.len() != additional.len()
+                || !m.anchors().zip(std::iter::once(&a).chain(&additional)).all(|(old, new)| same_pick(old, new)))
+        {
+            let previous = m.anchors().cloned().collect();
+            m.history.push(Reattachment { by, at, previous, reason });
             m.anchor = a;
+            m.additional = additional;
         }
         if let Some(v) = view {
             m.view = Some(v);
@@ -974,6 +1404,9 @@ fn markup_reopen(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn markup_image(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "markup.image";
+    if s.hosted_review.is_some() {
+        return Err(bad(CMD, "pictures require saving the design file"));
+    }
     set_path(s, p, CMD)?;
     let by = who(p, CMD)?;
     let given = ["file", "remove"].iter().filter(|k| p.get(**k).is_some_and(|v| !v.is_null())).count();
@@ -1031,9 +1464,13 @@ fn markup_image(s: &mut Session, p: &Value) -> Result<Value> {
 fn markup_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "markup.delete";
     let path = set_path(s, p, CMD)?;
-    let (id, files) = set::update(&path, |the_set| {
+    let hosted = s.hosted_review.is_some();
+    let (id, files) = update(s, &path, |the_set| {
         let id = which(the_set, p)?;
         let i = the_set.markups.iter().position(|m| m.id == id).ok_or_else(|| format!("no markup {id}"))?;
+        if hosted && !the_set.markups[i].images.is_empty() {
+            return Err("deleting a markup with pictures requires saving the design file".into());
+        }
         let m = the_set.markups.remove(i);
         Ok((id, m.images.into_iter().map(|i| i.file).collect::<Vec<_>>()))
     })

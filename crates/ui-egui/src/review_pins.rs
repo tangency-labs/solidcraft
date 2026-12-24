@@ -22,12 +22,15 @@
 //! sends the body and the point under the pointer, never a mesh triangle's face.
 
 use cad_geom::det::DetMath;
+use solidcraft_viewport::vec::Vec3Ops;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Align, Color32, ColorImage, Id, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use solidcraft_engine::io::markups::{Anchor, Geometry, Reattachment};
+use solidcraft_engine::{Sel, Session};
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_theme::Tokens;
 
@@ -129,17 +132,28 @@ pub(crate) struct Ended {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Row {
+    pub guid: String,
+    pub history: Vec<Reattachment>,
+    pub target_revision: u64,
     pub id: u64,
     pub status: String,
     pub note: String,
     pub thread: Vec<Said>,
     pub anchor: Value,
+    pub targets: Vec<Target>,
     pub found: Found,
     pub view: Option<Seen>,
     pub images: Vec<Picture>,
     pub by: String,
     pub made: u64,
     pub outcome: Option<Ended>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Target {
+    pub anchor: Anchor,
+    pub found: Found,
+    pub item: Option<Sel>,
 }
 
 /// How a pin looks.
@@ -155,19 +169,44 @@ pub(crate) enum Look {
 impl Row {
     /// Where its pin stands: where its anchor is now, else where it was.
     pub(crate) fn place(&self) -> Option<Vec3> {
+        if self.targets.len() > 1 || self.uncertain() {
+            return self.targets.iter().find_map(|t| t.item.as_ref().and_then(pick_point));
+        }
         let at = self.found.at.or(self.found.was).or_else(|| point(self.anchor.get("at")?))?;
         let p = Vec3::new(at[0], at[1], at[2]);
         p.is_finite().then_some(p)
     }
 
+    // A group stays on its first selectable target even if the original pick disappeared.
+    fn pin_state(&self) -> &str {
+        let found = self.targets.iter().find(|t| t.item.is_some()).map_or(&self.found, |t| &t.found);
+        &found.state
+    }
+
     pub(crate) fn look(&self) -> Look {
-        match (self.status.as_str(), self.found.state.as_str()) {
+        match (self.status.as_str(), self.pin_state()) {
             (_, "hidden") => Look::Hidden,
             ("resolved", _) => Look::Done,
             ("rejected", _) => Look::Rejected,
             (_, "gone") => Look::Gone,
             _ => Look::Open,
         }
+    }
+
+    // Each change stores the group it replaced. The final replacement is the saved group,
+    // independent of which targets can still be found in today's model.
+    fn after(&self, i: usize) -> Vec<[f64; 3]> {
+        if let Some(next) = self.history.get(i + 1) {
+            next.previous.iter().filter_map(Anchor::at).collect()
+        } else if self.targets.is_empty() {
+            self.anchor.get("at").and_then(point).into_iter().collect()
+        } else {
+            self.targets.iter().filter_map(|t| t.anchor.at()).collect()
+        }
+    }
+
+    fn uncertain(&self) -> bool {
+        self.targets.iter().any(|t| t.found.state == "uncertain")
     }
 
     fn kind(&self) -> &str {
@@ -217,6 +256,8 @@ pub(crate) struct Listing {
 /// What the list was made from: when any of it changes, the set is listed again.
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
+    document: u64,
+    hosted_revision: Option<u64>,
     set: String,
     stamp: Option<(u64, u128)>,
     revision: u64,
@@ -232,6 +273,10 @@ pub(crate) struct Draft {
     pub body: Option<String>,
     /// The edge of `body` marked, by its lasting name (as `model.edges` lists it).
     pub edge: Option<String>,
+    /// Frozen until the reviewer explicitly replaces the picks.
+    pub picks: Vec<Sel>,
+    pub revision: u64,
+    pub document: u64,
     pub view: Value,
     pub text: String,
 }
@@ -276,6 +321,8 @@ pub(crate) struct State {
     pub pins_hidden: bool,
     pub filter: Filter,
     pub chosen: Option<u64>,
+    history: Option<usize>,
+    hovered: Option<u64>,
     pub listing: Option<Listing>,
     /// Why the set could not be listed.
     pub error: Option<String>,
@@ -300,6 +347,19 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn reset_document(&mut self) {
+        *self = Self { open: self.open, stale: true, ..Self::default() };
+    }
+
+    pub(crate) fn exit_history(&mut self) -> bool {
+        self.open && self.history.take().is_some()
+    }
+
+    fn focused_row(&self) -> Option<&Row> {
+        let id = self.hovered.or(self.chosen)?;
+        self.rows().iter().find(|m| m.id == id)
+    }
+
     pub(crate) fn chosen_row(&self) -> Option<&Row> {
         let id = self.chosen?;
         self.listing.as_ref()?.markups.iter().find(|m| m.id == id)
@@ -321,6 +381,7 @@ impl State {
 pub(crate) fn set_open(app: &mut SolveApp, visible: Option<bool>) {
     let open = visible.unwrap_or(!app.review.open);
     app.review.open = open;
+    app.review.history = None;
     if open {
         app.review.stale = true;
     } else {
@@ -341,9 +402,57 @@ pub(crate) fn me() -> String {
         .unwrap_or_else(|| "reviewer".to_owned())
 }
 
-/// The set's file, beside the design, while the design has one.
+/// Review revisions can coincide in different tabs. Check the ID even for a named tab.
+fn check_document(session: &Session, p: &Value) -> Result<(), String> {
+    if p.get("document_id").and_then(Value::as_str) != Some(session.document_id.as_str()) {
+        return Err("the review must name the selected document_id".into());
+    }
+    Ok(())
+}
+
+/// Import a complete companion file. A late refresh must never discard local edits.
+pub(crate) fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+    if !app.embed_editor {
+        return Err("hosted reviews require an editing embed".into());
+    }
+    check_document(&app.session, p)?;
+    if app.file_load.busy() || app.review.draft.is_some() || !app.review.reply.is_empty() || app.review.ask.is_some() {
+        return Err("finish opening the design or editing the review first".into());
+    }
+    let revision = match &app.session.hosted_review {
+        Some(current) => {
+            if current.dirty || p.get("revision").and_then(Value::as_u64) != Some(current.revision) {
+                return Err("the review has changed since it was loaded".into());
+            }
+            current.revision + 1
+        }
+        None => 1,
+    };
+    let text = p.get("text").and_then(Value::as_str).ok_or("missing review text")?;
+    let review = solidcraft_engine::io::markups::Hosted::import(text, revision)?;
+    app.session.hosted_review = Some(Box::new(review));
+    app.review.reset_document();
+    Ok(json!({"document_id":app.session.document_id, "revision":revision, "dirty":false}))
+}
+
+pub(crate) fn export(session: &Session) -> Result<Value, String> {
+    let review = session.hosted_review.as_ref().ok_or("import the review for this design first")?;
+    Ok(json!({"document_id":session.document_id, "revision":review.revision, "dirty":review.dirty, "text":review.text()}))
+}
+
+/// Acknowledge exactly the export that reached the host, independently of document.saved.
+pub(crate) fn saved(session: &mut Session, p: &Value) -> Result<Value, String> {
+    check_document(session, p)?;
+    let review = session.hosted_review.as_mut().ok_or("import the review for this design first")?;
+    if p.get("revision").and_then(Value::as_u64) != Some(review.revision) {
+        return Err("the review changed since export".into());
+    }
+    review.dirty = false;
+    Ok(json!({"revision":review.revision, "dirty":false}))
+}
+
 fn set_of(app: &SolveApp) -> Option<String> {
-    app.session.path.as_deref().filter(|p| !p.trim().is_empty()).map(solidcraft_engine::io::markups::beside)
+    app.session.review_set()
 }
 
 /// The file's length and change time, where there is a file system to ask.
@@ -388,9 +497,11 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         app.review.stamped_at = now;
     }
     let key = Key {
+        document: app.session.uid,
+        hosted_revision: app.session.hosted_review.as_ref().map(|r| r.revision),
         set,
         stamp: app.review.stamp,
-        revision: app.session.revision,
+        revision: app.session.model_revision(),
         marker: app.session.doc.marker,
         config: app.session.doc.configs.active.clone(),
     };
@@ -414,12 +525,18 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
 /// List the set. A read: it goes straight to the engine, so a refusal is said in the list, not as a
 /// message each time it is asked.
 fn list(app: &mut SolveApp) {
-    match app.session.execute("markup.list", &json!({})) {
+    match app.session.execute("markup.list", &json!({"include_samples":true})) {
         Ok(v) => match serde_json::from_value::<Listing>(v) {
             Ok(mut l) => {
                 l.markups.sort_by_key(|m| std::cmp::Reverse(m.id));
                 if app.review.chosen.is_some_and(|id| !l.markups.iter().any(|m| m.id == id)) {
                     app.review.chosen = None;
+                    app.review.history = None;
+                }
+                if let Some(i) = app.review.history
+                    && !l.markups.iter().any(|m| Some(m.id) == app.review.chosen && i < m.history.len())
+                {
+                    app.review.history = None;
                 }
                 app.review.listing = Some(l);
                 app.review.error = None;
@@ -442,6 +559,9 @@ fn write(app: &mut SolveApp, id: &str, mut params: Value) -> Option<Value> {
 
 /// M while Review is on: mark what the pointer is on. Returns whether it took the key.
 pub(crate) fn take_key(app: &mut SolveApp, key: &str) -> bool {
+    if key == "M" && app.review.draft.is_some() {
+        return true;
+    }
     if key != "M" || !app.review.open || set_of(app).is_none() || crate::render_workspace::active(app) {
         return false;
     }
@@ -457,22 +577,105 @@ pub(crate) fn take_key(app: &mut SolveApp, key: &str) -> bool {
 /// A new markup's draft on what is under `at` (a face or an edge of a solid; else the view).
 pub(crate) fn mark_at(app: &mut SolveApp, rect: Rect, at: Pos2) {
     let proj = crate::viewport::projection(app, rect);
-    let hit = crate::viewport::pick(app, &proj, at).into_iter().find_map(|h| match h {
-        crate::viewport::Hit::Face { body, point, .. } | crate::viewport::Hit::Vertex { body, point } => Some((body, None, point)),
-        crate::viewport::Hit::Edge { body, index, point, .. } => Some((body, Some(index), point)),
-        _ => None,
+    let (body, edge, at, picks) = crate::viewport::pick(app, &proj, at)
+        .into_iter()
+        .find_map(|h| match h {
+            crate::viewport::Hit::Vertex { body, point } => {
+                let solid = app.session.world_state().ok()?.body(&body).is_some_and(|b| !b.body.is_mesh());
+                let picks = if solid { vec![Sel::Vertex { body, point }] } else { Vec::new() };
+                Some((None, None, Some(point), picks))
+            }
+            crate::viewport::Hit::Face { body, point, .. } => Some((Some(body), None, Some(point), Vec::new())),
+            crate::viewport::Hit::Edge { body, index, point, .. } => {
+                let edge = edge_name(app, &body, index);
+                Some((Some(body), edge, Some(point), Vec::new()))
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    app.review.draft = Some(Draft {
+        at,
+        body,
+        edge,
+        view: view_now(app),
+        text: String::new(),
+        document: app.session.uid,
+        revision: app.session.model_revision(),
+        picks,
     });
-    let (body, edge, at) = match hit {
-        Some((b, e, p)) => {
-            let edge = e.and_then(|i| edge_name(app, &b, i));
-            (Some(b), edge, Some(p))
-        }
-        None => (None, None, None),
-    };
-    app.review.draft = Some(Draft { at, body, edge, view: view_now(app), text: String::new() });
     app.review.chosen = None;
+    app.review.history = None;
     app.review.placing = false;
     app.review.ask = None;
+}
+
+fn pick_point(sel: &Sel) -> Option<Vec3> {
+    match sel {
+        Sel::Face { point, .. } | Sel::Edge { point, .. } | Sel::Vertex { point, .. } => Some(*point),
+        _ => None,
+    }
+}
+
+pub(crate) fn can_mark_selection(app: &SolveApp) -> bool {
+    let sel = &app.session.selection;
+    app.session.active_sketch.is_none()
+        && set_of(app).is_some()
+        && (1..=solidcraft_engine::io::markups::MAX_TARGETS).contains(&sel.len())
+        && app.session.world_state().is_ok_and(|st| {
+            sel.iter().all(|p| match p {
+                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => st.body(body).is_some_and(|b| !b.body.is_mesh()),
+                _ => false,
+            })
+        })
+}
+
+pub(crate) fn mark_selection(app: &mut SolveApp, primary: Option<Sel>) {
+    if !can_mark_selection(app) {
+        return;
+    }
+    let mut picks = app.session.selection.clone();
+    if let Some(pick) = primary
+        && let Some(index) = picks.iter().position(|s| crate::selection::same_item(s, &pick))
+    {
+        picks.remove(index);
+        picks.insert(0, pick);
+    }
+    let text = app.review.draft.take().map(|d| d.text).unwrap_or_default();
+    if !app.review.open {
+        let _ = app.run("view.review", json!({"visible":true}));
+    }
+    app.review.draft = Some(Draft {
+        at: picks.first().and_then(pick_point),
+        body: None,
+        edge: None,
+        view: view_now(app),
+        text,
+        picks,
+        revision: app.session.model_revision(),
+        document: app.session.uid,
+    });
+    app.review.chosen = None;
+    app.review.history = None;
+    app.review.placing = false;
+    app.review.ask = None;
+}
+
+/// Review overlays never change selection, even while the reviewer measures another feature.
+pub(crate) fn highlights(app: &SolveApp) -> Vec<(Sel, Color32)> {
+    if !app.review.open {
+        return Vec::new();
+    }
+    let colour = Tokens::get().sel_face_kept;
+    if let Some(d) = &app.review.draft {
+        if d.document != app.session.uid || d.revision != app.session.model_revision() {
+            return Vec::new();
+        }
+        return d.picks.iter().cloned().map(|p| (p, colour)).collect();
+    }
+    if app.review.history.is_some() || app.review.pins_hidden {
+        return Vec::new();
+    }
+    app.review.focused_row().into_iter().flat_map(|r| &r.targets).filter_map(|t| t.item.clone().map(|p| (p, colour))).collect()
 }
 
 /// The lasting name of edge `index` of the body `body`, as `markup.add` takes it.
@@ -526,6 +729,15 @@ fn go_to(app: &mut SolveApp, view: Option<Seen>, place: Option<Vec3>) {
 /// Select what the markup is on: the body found as `markup.list` finds it, so a renamed body
 /// still selects.
 fn select(app: &mut SolveApp, row: &Row) {
+    // A card may predate a rename or rebuild. Use the picks from the latest listing.
+    let Some(row) = app.review.rows().iter().find(|r| r.id == row.id) else { return };
+    if !row.targets.is_empty() {
+        let items: Vec<_> = row.targets.iter().filter_map(|t| t.item.as_ref()).collect();
+        if !items.is_empty() {
+            let _ = app.run("select.set", json!({"items":items}));
+        }
+        return;
+    }
     let at = row.place().map_or(json!(null), |p| json!([p.x, p.y, p.z]));
     let item = match row.kind() {
         kind @ ("face" | "edge" | "body") => {
@@ -552,13 +764,54 @@ fn select(app: &mut SolveApp, row: &Row) {
     let _ = app.run("select.set", json!({"items": [item]}));
 }
 
+fn describe_picks<'a>(items: impl Iterator<Item = &'a Sel>) -> String {
+    let mut counts = [0; 3];
+    for item in items {
+        match item {
+            Sel::Face { .. } => counts[0] += 1,
+            Sel::Edge { .. } => counts[1] += 1,
+            Sel::Vertex { .. } => counts[2] += 1,
+            _ => {}
+        }
+    }
+    let [faces, edges, vertices] = counts;
+    let words = [
+        match faces {
+            0 => None,
+            1 => Some(tr!("review.one_face").to_owned()),
+            n => Some(tr!("review.faces", count = &n.to_string())),
+        },
+        match edges {
+            0 => None,
+            1 => Some(tr!("review.one_edge").to_owned()),
+            n => Some(tr!("review.edges", count = &n.to_string())),
+        },
+        match vertices {
+            0 => None,
+            1 => Some(tr!("review.one_vertex").to_owned()),
+            n => Some(tr!("review.vertices", count = &n.to_string())),
+        },
+    ];
+    words.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
 /// Words for what a markup is on.
 pub(crate) fn on_words(app: &SolveApp, row: &Row) -> String {
+    if row.targets.len() > 1 {
+        let count = row.targets.len();
+        let available = row.targets.iter().filter(|t| t.item.is_some()).count();
+        return if count == available {
+            describe_picks(row.targets.iter().filter_map(|t| t.item.as_ref()))
+        } else {
+            tr!(app, "review.available", available = &available.to_string(), count = &count.to_string())
+        };
+    }
     let feature = row.maker().and_then(|id| app.session.doc.feature(id)).map(|f| f.name.clone());
     let body = row.text_of("body");
     match (row.kind(), feature) {
         ("face", Some(f)) => fmt("review.on_face_by", &[("feature", &f), ("body", &body)]),
         ("face", None) => fmt("review.on_face", &[("body", &body)]),
+        ("vertex", _) => tr!(app, "review.on_vertex", body = &body),
         ("edge", _) => fmt("review.on_edge", &[("body", &body)]),
         ("body", _) => body,
         ("feature", f) => fmt("review.on_feature", &[("name", &f.unwrap_or_else(|| row.text_of("name")))]),
@@ -590,6 +843,9 @@ fn ago(at: u64) -> String {
 
 /// A row's second line in the list.
 fn row_line(app: &SolveApp, row: &Row) -> (String, bool) {
+    if row.uncertain() {
+        return (format!("{} · {}", tr!(app, "review.uncertain"), on_words(app, row)), true);
+    }
     match (row.look(), &row.outcome) {
         (Look::Done, Some(o)) => (fmt("review.done_by", &[("by", &o.by), ("reason", &o.reason)]), false),
         (Look::Rejected, Some(o)) => (fmt("review.rejected_why", &[("reason", &o.reason)]), false),
@@ -721,7 +977,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let shooting = app.review.shot.is_some();
     let proj = crate::viewport::projection(app, rect);
-    let spots = pins(app, ui, &proj, rect);
+    let (spots, history) = pins(app, ui, &proj, rect);
     if app.review.placing {
         let r = ui.interact(rect, Id::unique("sc_review_place"), Sense::click());
         if r.clicked()
@@ -736,7 +992,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         app.review.drawn = drawn;
         return;
     }
-    drawn.mark = mark_button(app, ui, rect);
+    if app.review.draft.is_none() {
+        drawn.mark = mark_button(app, ui, rect);
+    }
     drawn.list = review_list(app, &ctx, rect);
     let spot = match (&app.review.draft, app.review.chosen) {
         (Some(d), _) => d.at.and_then(|p| proj.to_screen(p)).filter(|p| rect.contains(*p)),
@@ -744,16 +1002,114 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         _ => None,
     };
     if app.review.draft.is_some() || app.review.chosen_row().is_some() {
-        drawn.card = card(app, &ctx, rect, drawn.list, spot);
+        drawn.card = card(app, &ctx, rect, drawn.list, spot, history);
     }
     app.review.drawn = drawn;
 }
 
-/// The pins on the model, and the one clicked chosen. Returns each drawn pin's tip on the screen.
-fn pins(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::viewport::Proj, rect: Rect) -> Vec<(u64, Pos2)> {
+fn target_count(painter: &egui::Painter, tip: Pos2, r: f32, count: usize) {
+    if count < 2 {
+        return;
+    }
+    let t = Tokens::get();
+    let text = painter.layout_no_wrap(format!("×{count}"), ui_kit::type_face::bold(t.font_small), t.on_accent);
+    let rect = Rect::from_min_size(head(tip, r) + vec2(r * 0.7, -r), text.size() + vec2(9.0, 4.0));
+    painter.rect_filled(rect, f32::from(t.control_radius), t.accent);
+    painter.galley(rect.min + vec2(4.5, 2.0), text, t.on_accent);
+}
+
+/// Old positions stay in model space. The overlay never enters picking or the selection.
+fn paint_history(painter: &egui::Painter, proj: &crate::viewport::Proj, change: &Reattachment, after: Vec<[f64; 3]>) -> Rect {
+    let t = Tokens::get();
+    let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let mut bounds = Rect::NOTHING;
+    // Space the dots in screen coordinates, independently of the curve's
+    // sampling density. Cap the work per edge even at extreme zoom.
+    let dotted = |points: &[Vec3], bounds: &mut Rect| {
+        let screen: Vec<_> = points.iter().map(|&p| proj.to_screen(p)).collect();
+        // A projection gap breaks a path, so the line cannot cross the camera.
+        for run in screen.split(Option::is_none) {
+            let path: Vec<_> = run.iter().flatten().copied().collect();
+            let length: f32 = path.array_windows().map(|&[a, b]| (b - a).length()).sum();
+            if !length.is_finite() || length <= 0. {
+                continue;
+            }
+            for shape in egui::Shape::dotted_line(&path, t.warning, (length / 256.).max(6.), 1.9) {
+                if let egui::Shape::Circle(mut dot) = shape
+                    && painter.clip_rect().contains(dot.center)
+                {
+                    bounds.extend_with(dot.center);
+                    dot.stroke = Stroke::new(0.8, t.text);
+                    painter.add(dot);
+                }
+            }
+        }
+    };
+    for old in &change.previous {
+        let Anchor::Edge { geometry, samples, .. } = old else { continue };
+        let round = match geometry {
+            Some(Geometry::Line { start, end }) => {
+                dotted(&[vec(*start), vec(*end)], &mut bounds);
+                continue;
+            }
+            Some(Geometry::Circle { center, axis, radius, full: true }) => {
+                (vec(*center), vec(*axis), vec(*axis).any_perp() * *radius, std::f64::consts::TAU)
+            }
+            Some(Geometry::Arc { center, axis, start, sweep }) => (vec(*center), vec(*axis), vec(*start) - vec(*center), *sweep),
+            _ => {
+                dotted(&samples.iter().copied().map(vec).collect::<Vec<_>>(), &mut bounds);
+                continue;
+            }
+        };
+        let (center, axis, u, sweep) = round;
+        let start = center + u;
+        let steps = (sweep * 32.).ceil().clamp(2., 202.) as usize;
+        let path: Vec<_> = (0..=steps)
+            .map(|i| {
+                let angle = sweep * i as f64 / steps as f64;
+                cad_geom::path::rotate_about(start, center, axis, angle)
+            })
+            .collect();
+        dotted(&path, &mut bounds);
+    }
+    // Join only mutual, unique nearest neighbours. A reordered group must not yield crossed
+    // leaders, and a split or merge has no known one-to-one correspondence.
+    let before: Vec<_> = change.previous.iter().filter_map(Anchor::at).map(vec).collect();
+    let after: Vec<_> = after.into_iter().map(vec).collect();
+    if before.len() == after.len() {
+        for &a in &before {
+            if let Some(&b) = after.iter().min_by(|x, y| a.dist(**x).total_cmp(&a.dist(**y))) {
+                let d = a.dist(b);
+                if after.iter().filter(|&&x| a.dist(x) <= d).count() == 1 && before.iter().filter(|&&x| b.dist(x) <= d).count() == 1 {
+                    dotted(&[a, b], &mut bounds);
+                }
+            }
+        }
+    }
+    for p in before.into_iter().filter_map(|p| proj.to_screen(p)).filter(|p| painter.clip_rect().contains(*p)) {
+        bounds.extend_with(p);
+        painter.circle_stroke(p, 7., Stroke::new(4., t.text));
+        painter.circle_stroke(p, 7., Stroke::new(2., t.warning));
+    }
+    for p in after.into_iter().filter_map(|p| proj.to_screen(p)).filter(|p| painter.clip_rect().contains(*p)) {
+        bounds.extend_with(p);
+        painter.circle(p, 4., t.form_success, Stroke::new(1.5, t.text));
+    }
+    bounds
+}
+
+/// The pins on the model, and the one clicked chosen. Returns each drawn tip and any visible history overlay.
+fn pins(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::viewport::Proj, rect: Rect) -> (Vec<(u64, Pos2)>, Rect) {
+    let mut history = Rect::NOTHING;
     let painter = ui.painter_at(rect);
     let r = 11.0;
     let mut spots = Vec::new();
+    for (item, colour) in highlights(app) {
+        if let Some(at) = pick_point(&item).and_then(|p| proj.to_screen(p)) {
+            let radius = if matches!(item, Sel::Vertex { .. }) { 6.0 } else { 3.0 };
+            painter.circle(at, radius, colour, Stroke::new(1.5, Tokens::get().on_accent));
+        }
+    }
     let mut clicked = None;
     if !app.review.pins_hidden {
         let filter = app.review.filter;
@@ -762,10 +1118,18 @@ fn pins(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::viewport::Proj, rec
         // Oldest first, the chosen last: newer pins and the chosen one stand in front.
         rows.sort_by_key(|m| (Some(m.id) == chosen, m.id));
         for m in rows {
+            if Some(m.id) == chosen
+                && let Some(i) = app.review.history
+                && let Some(change) = m.history.get(i)
+            {
+                history = paint_history(&painter, proj, change, m.after(i));
+                continue;
+            }
             let Some(tip) = m.place().and_then(|p| proj.to_screen(p)).filter(|p| rect.contains(*p)) else { continue };
             let on = Some(m.id) == chosen;
             let size = if on { r * 1.25 } else { r };
             paint_pin(&painter, tip, size, colour(m.look(), on), m.look(), Some(m.id), on);
+            target_count(&painter, tip, size, m.targets.len());
             let hit = Rect::from_center_size(head(tip, size), Vec2::splat(size * 2.4));
             solidcraft_ui_registry::publish_handle(&format!("review:pin:{}", m.id), head(tip, size));
             let resp = ui.interact(hit, Id::unique(("sc_review_pin", m.id)), Sense::click());
@@ -777,18 +1141,25 @@ fn pins(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::viewport::Proj, rec
         }
     }
     if let Some(d) = &app.review.draft
+        && d.document == app.session.uid
+        && d.revision == app.session.model_revision()
         && let Some(tip) = d.at.and_then(|p| proj.to_screen(p)).filter(|p| rect.contains(*p))
     {
         paint_pin(&painter, tip, r * 1.25, Tokens::get().accent, Look::Open, None, true);
+        target_count(&painter, tip, r * 1.25, d.picks.len());
     }
     if let Some(id) = clicked {
         choose(app, id);
     }
-    spots
+    (spots, history)
 }
 
 fn choose(app: &mut SolveApp, id: u64) {
+    if app.review.draft.is_some() {
+        return;
+    }
     if app.review.chosen != Some(id) {
+        app.review.history = None;
         app.review.reply.clear();
         app.review.ask = None;
     }
@@ -849,6 +1220,7 @@ fn start_placing(app: &mut SolveApp) {
     app.review.placing = true;
     app.review.draft = None;
     app.review.chosen = None;
+    app.review.history = None;
     let hint = app.tr("review.placing").to_owned();
     app.set_status(hint, false);
 }
@@ -893,6 +1265,7 @@ fn review_list(app: &mut SolveApp, ctx: &egui::Context, rect: Rect) -> Option<Re
     if let Some(id) = chose {
         if app.review.chosen == Some(id) {
             app.review.chosen = None;
+            app.review.history = None;
         } else {
             choose(app, id);
         }
@@ -911,6 +1284,10 @@ fn list_head(app: &mut SolveApp, ui: &mut egui::Ui, close: &mut bool) {
         let (words, bad) = match (&app.review.error, set_of(app)) {
             (Some(_), _) => (app.tr("review.not_read").to_owned(), true),
             (None, None) => (app.tr("review.no_file").to_owned(), false),
+            (None, Some(_)) if let Some(review) = &app.session.hosted_review => {
+                let words = if review.dirty { tr!(app, "document.tab_unsaved_changes").to_owned() } else { String::new() };
+                (words, false)
+            }
             (None, Some(_)) if cfg!(target_arch = "wasm32") => (app.tr("review.in_browser").to_owned(), false),
             (None, Some(_)) => (app.tr("review.saved").to_owned(), false),
         };
@@ -960,6 +1337,7 @@ fn list_filters(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn list_rows(app: &mut SolveApp, ui: &mut egui::Ui) -> Option<u64> {
     let t = Tokens::get();
     let filter = app.review.filter;
+    app.review.hovered = None;
     let rows: Vec<Row> = app.review.rows().iter().filter(|m| filter.keeps(m)).cloned().collect();
     if rows.is_empty() {
         ui.add(egui::Label::new(RichText::new(app.tr("review.empty")).color(t.text_dim).size(t.font_small)).wrap());
@@ -975,6 +1353,9 @@ fn list_rows(app: &mut SolveApp, ui: &mut egui::Ui) -> Option<u64> {
             let height = 48.0;
             let (row, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
             solidcraft_ui_registry::publish_handle(&format!("review:row:{}", m.id), row.center());
+            if resp.hovered() {
+                app.review.hovered = Some(m.id);
+            }
             let p = ui.painter();
             if on {
                 p.rect(row, f32::from(t.control_radius), t.accent_soft, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
@@ -1000,10 +1381,45 @@ fn list_rows(app: &mut SolveApp, ui: &mut egui::Ui) -> Option<u64> {
 }
 
 /// The card beside the chosen pin, or the new markup's card.
-fn card(app: &mut SolveApp, ctx: &egui::Context, view: Rect, list: Option<Rect>, spot: Option<Pos2>) -> Option<Rect> {
+fn card(app: &mut SolveApp, ctx: &egui::Context, view: Rect, list: Option<Rect>, spot: Option<Pos2>, history: Rect) -> Option<Rect> {
     let t = Tokens::get();
     let size = app.review.drawn.card.map_or(vec2(CARD_WIDTH, 380.0), |r| r.size());
-    let at = card_place(view, list, size, spot);
+    let mut at = card_place(view, list, size, spot);
+    // Keep the card off the other marked places if it fits beside the whole group.
+    let picks = app.review.draft.as_ref().map_or_else(|| app.review.chosen_row().map_or(0, |r| r.targets.len()), |d| d.picks.len());
+    if history.is_finite() {
+        // An earlier change may be far from today's pin. Leave the dotted outline in view.
+        let right = list.map_or(view.right(), |r| r.left());
+        at = card_place(view, list, size, Some(history.left_center()));
+        if history.left() - view.left() < size.x + 18. {
+            at.x =
+                if right - history.right() > history.left() - view.left() { (right - size.x - 12.).max(view.left() + 4.) } else { view.left() + 4. };
+        }
+    } else if picks > 1 || app.review.chosen_row().is_some_and(Row::uncertain) {
+        let proj = crate::viewport::projection(app, view);
+        let left = app
+            .review
+            .draft
+            .iter()
+            .flat_map(|d| &d.picks)
+            .filter_map(pick_point)
+            .chain(
+                app.review
+                    .chosen_row()
+                    .into_iter()
+                    .flat_map(|r| &r.targets)
+                    .filter_map(|t| t.item.as_ref().and_then(pick_point).or_else(|| t.anchor.at().map(|[x, y, z]| Vec3::new(x, y, z)))),
+            )
+            .filter_map(|p| proj.to_screen(p))
+            .filter(|p| view.contains(*p))
+            .map(|p| p.x)
+            .reduce(f32::min);
+        if let Some(x) = left
+            && x - size.x - 48.0 >= view.left()
+        {
+            at.x = x - size.x - 48.0;
+        }
+    }
     let container = Container::new(ctx, Surface::Canvas);
     let bounds = view;
     let mut out = None;
@@ -1028,17 +1444,23 @@ fn card(app: &mut SolveApp, ctx: &egui::Context, view: Rect, list: Option<Rect>,
     match out {
         Some(Do::Close) => {
             app.review.chosen = None;
+            app.review.history = None;
             app.review.draft = None;
         }
         Some(Do::Add) => add(app),
         Some(Do::Run(id, params)) => {
-            write(app, &id, params);
-            app.review.ask = None;
-            app.review.reply.clear();
+            if write(app, &id, params).is_some() {
+                if id == "markup.edit" {
+                    app.review.history = None;
+                }
+                app.review.ask = None;
+                app.review.reply.clear();
+            }
         }
         Some(Do::Delete(id)) => {
             if write(app, "markup.delete", json!({"markup": id})).is_some() {
                 app.review.chosen = None;
+                app.review.history = None;
             }
             app.review.ask = None;
         }
@@ -1120,7 +1542,9 @@ fn new_card(app: &mut SolveApp, ui: &mut egui::Ui) -> Option<Do> {
     let t = Tokens::get();
     let mut out = None;
     let mut draft = app.review.draft.clone()?;
+    let stale = draft.document != app.session.uid || draft.revision != app.session.model_revision();
     let on = match (&draft.body, draft.at) {
+        _ if !draft.picks.is_empty() => describe_picks(draft.picks.iter()),
         (Some(b), _) if draft.edge.is_some() => fmt("review.on_edge", &[("body", b)]),
         (Some(b), _) => b.clone(),
         (None, Some(_)) => app.tr("review.on_point").to_owned(),
@@ -1128,7 +1552,19 @@ fn new_card(app: &mut SolveApp, ui: &mut egui::Ui) -> Option<Do> {
     };
     card_head(ui, app.tr("review.new"), t.accent, &on, &mut out);
     ui.add_space(t.space_4);
+    if stale {
+        ui.label(RichText::new(tr!(app, "review.changed_targets")).color(t.error));
+    }
+    if !draft.picks.is_empty() || can_mark_selection(app) {
+        let replace =
+            ui.add_enabled_ui(can_mark_selection(app), |ui| ui_kit::button(ui, tr!(app, "review.use_selection"), ui_kit::Button::Small)).inner;
+        solidcraft_ui_registry::publish_handle("review:use_selection", replace.rect.center());
+        if replace.clicked() {
+            mark_selection(app, None);
+        }
+    }
     let id = Id::unique("sc_review_note");
+    let submit = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
     let field = note_box(ui, id, &mut draft.text, app.tr("review.note_hint"));
     solidcraft_ui_registry::publish_handle("review:note", field.rect.center());
     if !field.has_focus() && draft.text.is_empty() && !ui.memory(|m| m.has_focus(id)) {
@@ -1136,10 +1572,10 @@ fn new_card(app: &mut SolveApp, ui: &mut egui::Ui) -> Option<Do> {
     }
     ui.add_space(t.space_4);
     ui.horizontal(|ui| {
-        let can = !draft.text.trim().is_empty();
+        let can = !stale && !draft.text.trim().is_empty();
         let add = ui.add_enabled_ui(can, |ui| ui_kit::button(ui, app.tr("review.add"), ui_kit::Button::Primary)).inner;
         solidcraft_ui_registry::publish_handle("review:add", add.rect.center());
-        if add.clicked() {
+        if add.clicked() || (can && submit) {
             out = Some(Do::Add);
         }
         let cancel = ui_kit::button(ui, app.tr("review.cancel"), ui_kit::Button::Normal);
@@ -1156,8 +1592,13 @@ fn new_card(app: &mut SolveApp, ui: &mut egui::Ui) -> Option<Do> {
 
 fn add(app: &mut SolveApp) {
     let Some(d) = app.review.draft.clone() else { return };
+    if d.document != app.session.uid || d.revision != app.session.model_revision() {
+        return;
+    }
     let mut p = json!({"text": d.text.trim(), "view": d.view});
-    if let Some(at) = d.at {
+    if !d.picks.is_empty() {
+        p["targets"] = json!(d.picks);
+    } else if let Some(at) = d.at {
         p["at"] = json!([at.x, at.y, at.z]);
     }
     if let Some(b) = &d.body {
@@ -1180,6 +1621,72 @@ fn add(app: &mut SolveApp) {
     }
 }
 
+/// Show one target change at a time, starting from the latest.
+fn history_controls(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) {
+    let n = row.history.len();
+    if n == 0 {
+        return;
+    }
+    let t = Tokens::get();
+    if app.review.history.is_some() {
+        ui.label(RichText::new(tr!(app, "review.history_overlay")).strong().color(t.warning));
+    }
+    ui.horizontal_wrapped(|ui| {
+        let show = if app.review.history.is_some() {
+            let exit = ui_kit::button(ui, tr!(app, "review.exit_history"), ui_kit::Button::Primary);
+            solidcraft_ui_registry::publish_handle("review:exit_history", exit.rect.center());
+            exit
+        } else {
+            ui_kit::button(ui, format!("{} ({n})", tr!(app, "review.history")), ui_kit::Button::Small)
+        };
+        solidcraft_ui_registry::publish_handle("review:history", show.rect.center());
+        if show.clicked() && !app.review.exit_history() {
+            app.review.history = Some(n - 1);
+        }
+        if let Some(i) = app.review.history
+            && n > 1
+        {
+            const STEP_ICON: &str = "chevron_right";
+            let step_rect = |ui: &mut egui::Ui| ui.allocate_exact_size(Vec2::splat(t.control_height), Sense::hover()).0;
+            let prev = ui
+                .add_enabled_ui(i > 0, |ui| {
+                    let rect = step_rect(ui);
+                    ui_kit::mirrored_icon_button_at(ui, rect, STEP_ICON, tr!(app, "review.previous_change"))
+                })
+                .inner;
+            solidcraft_ui_registry::publish_handle("review:previous", prev.rect.center());
+            if prev.clicked() {
+                app.review.history = i.checked_sub(1);
+            }
+            ui.label(format!("{} / {n}", i + 1));
+            let next = ui
+                .add_enabled_ui(i + 1 < n, |ui| {
+                    let rect = step_rect(ui);
+                    ui_kit::icon_button_at(ui, rect, STEP_ICON, tr!(app, "review.next_change"))
+                })
+                .inner;
+            solidcraft_ui_registry::publish_handle("review:next", next.rect.center());
+            if next.clicked() {
+                app.review.history = Some(i + 1);
+            }
+        }
+    });
+    if let Some(i) = app.review.history
+        && let Some(change) = row.history.get(i)
+    {
+        ui.label(RichText::new(format!("{} · {}", change.by, ago(change.at))).size(t.font_small).color(t.text_dim));
+        let n_after = row.history.get(i + 1).map_or_else(|| row.targets.len().max(1), |h| h.previous.len());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("○ {} ×{}", tr!(app, "review.previous_targets"), change.previous.len())).color(t.warning));
+            ui.label("→");
+            ui.label(RichText::new(format!("● {} ×{n_after}", tr!(app, "review.new_targets"))).color(t.form_success));
+        });
+        if let Some(reason) = &change.reason {
+            ui.add(egui::Label::new(RichText::new(reason).size(t.font_small).color(t.text)).wrap());
+        }
+    }
+}
+
 fn read_card(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) -> Option<Do> {
     let t = Tokens::get();
     let mut out = None;
@@ -1195,12 +1702,14 @@ fn read_card(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) -> Option<Do> {
     card_head(ui, status, tone, &title, &mut out);
     ui.label(RichText::new(fmt("review.marked", &[("by", &row.by), ("ago", &ago(row.made))])).size(t.font_small).color(t.text_dim));
     match look {
+        _ if row.uncertain() => drop(ui.add(egui::Label::new(RichText::new(tr!(app, "review.uncertain")).size(t.font_small).color(t.error)).wrap())),
         Look::Gone => drop(ui.label(RichText::new(app.tr("review.gone_line")).size(t.font_small).color(t.error))),
         Look::Hidden => drop(ui.label(RichText::new(app.tr("review.hidden_line")).size(t.font_small).color(t.text_dim))),
-        _ if row.found.state == "moved" => drop(ui.label(RichText::new(app.tr("review.moved_line")).size(t.font_small).color(t.text_dim))),
+        _ if row.pin_state() == "moved" => drop(ui.label(RichText::new(tr!(app, "review.moved_line")).size(t.font_small).color(t.text_dim))),
         _ => {}
     }
     ui.add_space(t.space_4);
+    history_controls(app, ui, row);
     let thread_height = (ui.max_rect().height() * 0.45).max(90.0);
     egui::ScrollArea::vertical().id_salt("sc_review_thread").max_height(thread_height).auto_shrink([false, true]).stick_to_bottom(true).show(
         ui,
@@ -1265,14 +1774,29 @@ fn tools(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do>)
         if go.clicked() {
             *out = Some(Do::GoThere(Box::new(row.clone())));
         }
-        if matches!(row.kind(), "face" | "edge" | "body" | "feature") && row.look() != Look::Gone && row.look() != Look::Hidden {
+        if row.targets.iter().any(|t| t.item.is_none()) && can_mark_selection(app) {
+            let replace = ui_kit::button(ui, tr!(app, "review.reattach"), ui_kit::Button::Small);
+            solidcraft_ui_registry::publish_handle("review:reattach", replace.rect.center());
+            if replace.clicked() {
+                *out = Some(Do::Run(
+                    "markup.edit".into(),
+                    json!({"markup":row.guid,"if_target_revision":row.target_revision,"targets":app.session.selection}),
+                ));
+            }
+        }
+        if row.targets.iter().any(|t| t.item.is_some())
+            || (row.targets.is_empty() && matches!(row.kind(), "body" | "feature") && row.look() != Look::Gone && row.look() != Look::Hidden)
+        {
             let s = ui_kit::button(ui, app.tr("review.select"), ui_kit::Button::Small);
             solidcraft_ui_registry::publish_handle("review:select", s.rect.center());
             if s.clicked() {
                 *out = Some(Do::Select(Box::new(row.clone())));
             }
         }
-        if let Some((id, name)) = row.maker().and_then(|id| app.session.doc.feature(id)).map(|f| (f.id, f.name.clone())) {
+        if row.targets.len() <= 1
+            && !row.uncertain()
+            && let Some((id, name)) = row.maker().and_then(|id| app.session.doc.feature(id)).map(|f| (f.id, f.name.clone()))
+        {
             let e = ui_kit::button(ui, fmt("review.edit_feature", &[("name", &name)]), ui_kit::Button::Small);
             solidcraft_ui_registry::publish_handle("review:edit", e.rect.center());
             if e.clicked() {
@@ -1280,6 +1804,9 @@ fn tools(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do>)
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if app.session.hosted_review.is_some() && !row.images.is_empty() {
+                return;
+            }
             let d = ui_kit::button(ui, app.tr("review.delete"), ui_kit::Button::Ghost);
             solidcraft_ui_registry::publish_handle("review:delete", d.rect.center());
             if d.clicked() {
@@ -1371,7 +1898,7 @@ fn pictures(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<D
             solidcraft_ui_registry::publish_handle(&format!("review:picture:{n}"), rect.center());
             resp.backing_on_hover_text(&p.name);
         }
-        if row.images.len() < solidcraft_engine::io::markups::MAX_IMAGES {
+        if app.session.hosted_review.is_none() && row.images.len() < solidcraft_engine::io::markups::MAX_IMAGES {
             let s = ui_kit::button(ui, app.tr("review.screenshot"), ui_kit::Button::Small).backing_on_hover_text(app.tr("review.screenshot_tip"));
             solidcraft_ui_registry::publish_handle("review:screenshot", s.rect.center());
             if s.clicked() {

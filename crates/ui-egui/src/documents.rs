@@ -39,6 +39,8 @@ pub const MAX_OPEN: usize = 32;
 /// A design that is not the active one: everything that belongs to it alone.
 pub struct DocSlot {
     pub(crate) session: Session,
+    // The list, focused thread and unfinished replies belong to this tab.
+    review: Box<crate::review_pins::State>,
     pub(crate) autosave: Option<solidcraft_engine::recovery::Autosaver>,
     pub(crate) big_operation: bool,
     pub(crate) cam: Camera,
@@ -253,6 +255,7 @@ impl DocSlot {
         let cam = Camera { frame: session.doc.view_frame, ..Camera::default() };
         DocSlot {
             session,
+            review: Box::default(),
             autosave: None,
             big_operation: false,
             cam,
@@ -499,6 +502,10 @@ fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
 
 /// Remove an answered tab and adjust every remaining target after the tab strip shifts.
 fn close_group_row(app: &mut SolveApp, i: usize) {
+    if review_blocks_close(app, std::iter::once(i)) {
+        answer_prompt(app, Answer::Cancel);
+        return;
+    }
     let Some(mut group) = app.docs.group.take() else { return };
     let mut batch = app.docs.batch.clone();
     let mut quitting = app.docs.quitting.clone();
@@ -831,8 +838,11 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     };
     let _ = app.docs.active_tab();
     let out_rev = app.session.revision;
+    slot.review.open = app.review.open;
+    std::mem::swap(&mut app.review, &mut *slot.review);
     let mut out = DocSlot {
         session: std::mem::replace(&mut app.session, slot.session),
+        review: slot.review,
         autosave: app.autosave.as_mut().and_then(|a| std::mem::replace(&mut a.active, slot.autosave)),
         big_operation: std::mem::replace(&mut app.big_operation, slot.big_operation),
         cam: std::mem::replace(&mut app.cam, slot.cam),
@@ -2503,6 +2513,7 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
             | "ui.panel_fixture"
             | "ui.icon_audit"
             | "document.import"
+            | "review.import"
     ) {
         return true;
     }
@@ -2850,7 +2861,12 @@ pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Resul
 /// Is the active design an untouched new one (it can be replaced instead of opening a tab)?
 pub fn active_is_blank(app: &SolveApp) -> bool {
     let s = &app.session;
-    s.path.is_none() && s.doc.features.is_empty() && s.doc.params.is_empty() && s.doc.components.is_empty() && !s.is_dirty()
+    s.path.is_none()
+        && s.doc.features.is_empty()
+        && s.doc.params.is_empty()
+        && s.doc.components.is_empty()
+        && !s.is_dirty()
+        && s.hosted_review.is_none()
 }
 
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
@@ -3226,6 +3242,9 @@ pub fn export(session: &mut Session) -> Result<Value, String> {
 /// in the active design's place: as a design opened in a tab of its own, with that tab closed
 /// without asking. A text that does not read changes nothing.
 pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+    if app.session.review_dirty() {
+        return Err("save the current review before replacing the design".into());
+    }
     if app.file_picker_busy() || app.file_load.busy() || app.docs.save_prompt_busy() {
         return Err("a file is being opened or saved, or designs are being closed: try again".into());
     }
@@ -3411,6 +3430,9 @@ pub(crate) fn close_clean_tab(
         return Err("finish the file operation or save prompt before closing a document".into());
     }
     let discard = request.discard.unwrap_or(false);
+    if !discard && slot.session.review_dirty() {
+        return Err("save the review before document.close, or pass discard: true to drop it".into());
+    }
     if !discard && dirty(app, at) {
         return Err(dirty_close_error(slot.session.read_only));
     }
@@ -3486,6 +3508,9 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         return Err("no open design to close".into());
     }
     let discard = request.discard.unwrap_or(false);
+    if !discard && app.session.review_dirty() {
+        return Err("save the review before document.close, or pass discard: true to drop it".into());
+    }
     if !discard && dirty(app, app.docs.active) {
         return Err(dirty_close_error(app.session.read_only));
     }
@@ -3548,6 +3573,17 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
     chat.is_some_and(|chat| chat.state() == crate::agent_chat::State::Busy || chat.has_active_turn()) || app.agent_chat.is_busy_on_tab(tab_id)
 }
 
+// Saving a design cannot acknowledge its separate, host-owned review.
+fn review_blocks_close(app: &mut SolveApp, tabs: impl Iterator<Item = usize>) -> bool {
+    for i in tabs {
+        if app.docs.slot(i).map_or(&app.session, |slot| &slot.session).review_dirty() {
+            app.set_status(tr!(app, "review.save_before_close"), true);
+            return true;
+        }
+    }
+    false
+}
+
 /// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
@@ -3562,6 +3598,14 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     }
     let n = app.docs.count();
     if i >= n {
+        return;
+    }
+    // A design save prompt can outlive a review edit. Only an explicit document.close
+    // discard may drop the review, never a forced close after answering that prompt.
+    if (force || !discard) && review_blocks_close(app, std::iter::once(i)) {
+        app.docs.closing = None;
+        app.docs.busy_close_confirmed = None;
+        app.docs.batch = None;
         return;
     }
     let tab_id = tab_id_mut(app, i);
@@ -3621,6 +3665,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.bom = None;
         let mut old = app.session.replace_design_keeping_old(Session::default());
         old.release_for_close();
+        app.review.reset_document();
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
@@ -3871,6 +3916,9 @@ pub fn close_many(app: &mut SolveApp, mut tabs: Vec<usize>) {
     tabs.sort_unstable();
     tabs.dedup();
     tabs.retain(|i| *i < app.docs.count());
+    if review_blocks_close(app, tabs.iter().copied()) {
+        return;
+    }
     app.docs.batch = Some(tabs.clone());
     if !start_group(app, &tabs) {
         batch_step(app);
@@ -3904,7 +3952,7 @@ fn batch_step(app: &mut SolveApp) {
 /// Quit this window: confirm its unsaved designs, then set `app.quit_requested` for the host.
 /// Cancel, or a Save that didn't save, stays open.
 pub fn request_quit(app: &mut SolveApp) {
-    if app.file_picker_busy() || app.docs.closing_busy.is_some() {
+    if app.file_picker_busy() || app.docs.closing_busy.is_some() || review_blocks_close(app, 0..app.docs.count()) {
         return;
     }
     if app.docs.quitting.is_none() {
@@ -3930,6 +3978,10 @@ fn quit_step(app: &mut SolveApp) {
         return;
     };
     if app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
+        return;
+    }
+    if review_blocks_close(app, 0..app.docs.count()) {
+        app.docs.quitting = None;
         return;
     }
     match (0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {

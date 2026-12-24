@@ -26,6 +26,12 @@ pub const RECOVERY: &str = "recovery.sc";
 pub const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
 pub const RECOVERY_META: &str = "recovery.json";
 
+/// A design may itself be named e.g. Bracket.markups.json. Hide only actual reviews.
+pub fn is_review(name: &str, bytes: &[u8]) -> bool {
+    use solidcraft_engine::io::markups;
+    name.ends_with(markups::SUFFIX) && bytes.len() <= markups::MAX_FILE && std::str::from_utf8(bytes).is_ok_and(|text| markups::parse(text).is_ok())
+}
+
 /// Where what a command wrote to an engine path goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteTo {
@@ -74,6 +80,12 @@ pub fn path(id: &str, name: &str) -> String {
 pub fn parse(path: &str) -> Option<(&str, &str)> {
     let (id, name) = path.strip_prefix(PREFIX)?.split_once('/')?;
     (!id.is_empty() && !name.is_empty() && !name.contains('/')).then_some((id, name))
+}
+
+/// A browser handle grants access to one file. A companion path can have
+/// the same id but must never write through the design's handle.
+fn check_write_name(requested: &str, actual: &str) -> Result<(), &'static str> {
+    if requested == actual { Ok(()) } else { Err("the selected file has a different name. Use Save As to choose the file again") }
 }
 
 /// The pairs of recent designs on the computer that may be one file: the browser hands out a new
@@ -602,6 +614,7 @@ mod web {
     pub async fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
         let (id, name) = parse(path).ok_or("not a file on the computer")?;
         let handle = handle_for(id).await.map_err(|e| format!("{name}: {e}"))?;
+        super::check_write_name(name, &handle.name()).map_err(|e| format!("{name}: {e}"))?;
         write_handle(&handle, bytes).await.map_err(|e| format!("{name}: {e}"))
     }
 
@@ -986,6 +999,25 @@ mod tests {
         let p = path("18f-2a", "Bracket v2.solidcraft");
         assert_eq!(p, "/disk/18f-2a/Bracket v2.solidcraft");
         assert_eq!(parse(&p), Some(("18f-2a", "Bracket v2.solidcraft")));
+    }
+
+    #[test]
+    fn a_design_named_like_a_review_stays_visible() {
+        let name = "Bracket.markups.json";
+        let review = br#"{"format":1,"next_id":1,"markups":[]}"#;
+        assert!(is_review(name, review));
+        assert!(!is_review("Bracket.sc", review));
+        assert!(!is_review(name, br#"{"name":"Bracket","features":[]}"#));
+        assert!(!is_review(name, b"PK\x03\x04"));
+    }
+
+    #[test]
+    fn a_review_file_cannot_overwrite_the_design_through_its_disk_handle() {
+        let design = "Plate.sc";
+        let p = path("18f-2a", design);
+        let side = format!("{p}.markups.json");
+        assert!(check_write_name(parse(&p).unwrap().1, design).is_ok());
+        assert!(check_write_name(parse(&side).unwrap().1, design).is_err());
     }
 
     #[test]

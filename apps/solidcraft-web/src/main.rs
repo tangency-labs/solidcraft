@@ -592,6 +592,7 @@ mod web {
         meshes: crate::mesh_loader::Loader,
         full_url: Option<String>,
         api: Api,
+        notified_reviews: Vec<(String, u64)>,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
         ahead_worker: Rc<crate::ahead_worker::AheadWorker>,
         files: Rc<Files>,
@@ -1485,6 +1486,9 @@ mod web {
 
         /// Whether leaving the page asks through the browser's own box (`keep::asks_before_unload`).
         fn asks_before_unload(&self) -> bool {
+            if self.launch.editor && solidcraft_ui_egui::documents::open_sessions(&self.app).iter().any(|s| s.review_dirty()) {
+                return true;
+            }
             let any = solidcraft_ui_egui::documents::any_dirty(&self.app);
             let prefs = &self.app.preferences;
             keep::asks_before_unload(self.launch.persists(), prefs.keep_unsaved_in_browser, prefs.keep_unsaved_also_asks, any, self.all_kept)
@@ -1655,6 +1659,23 @@ mod web {
             self.form_check_worker.poll(ctx);
             self.ahead_worker.poll();
             self.api.poll();
+            // The embedding page pulls the file through review.export. Keep review data out of events.
+            if self.launch.editor {
+                let pending: Vec<_> = solidcraft_ui_egui::documents::open_sessions(&self.app)
+                    .into_iter()
+                    .filter_map(|s| {
+                        let review = s.hosted_review.as_ref().filter(|review| review.dirty)?;
+                        Some((s.document_id.clone(), review.revision))
+                    })
+                    .collect();
+                if pending.iter().any(|entry| !self.notified_reviews.contains(entry))
+                    && let Some(window) = web_sys::window()
+                    && let Ok(event) = web_sys::Event::new("solidcraft-review-changed")
+                {
+                    let _ = window.dispatch_event(&event);
+                }
+                self.notified_reviews = pending;
+            }
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
             self.store_view_memory();
@@ -1804,7 +1825,7 @@ mod web {
         wasm_bindgen_futures::spawn_local(async {
             let Some(window) = web_sys::window() else { return };
             let launch = crate::Launch::parse(&query());
-            if launch.persists() {
+            if launch.persists() || launch.editor {
                 ask_before_unload(&window);
             }
             leave_browser_keys_to_the_browser(&window);
@@ -1988,6 +2009,7 @@ mod web {
                             meshes: Default::default(),
                             full_url,
                             api,
+                            notified_reviews: Vec::new(),
                             form_check_worker,
                             ahead_worker,
                             files,
