@@ -5669,10 +5669,13 @@ pub fn shell_brep_simple_reporting(
             {
                 return Ok(made);
             }
-            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            // not a refusal for a thin feature: nothing is taken off the part to try again
             return Err(SolidError::offset(
                 OP_EXTENDED,
-                OffsetFailure::Unsound { what },
+                OffsetFailure::Failed(
+                    "beside a short side that is left out, the hollow is lost behind an open \
+                     face, or is not proved to keep the wall asked for everywhere",
+                ),
             ));
         }
         Err(e) if met && !e.is_cancelled() => e,
