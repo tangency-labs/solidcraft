@@ -555,8 +555,13 @@ pub(super) fn blend_into_walls(
         // a blend refused for no room on its face is built here only where a planned wall
         // leaves none at any size: one leaning over that face (T-7242), or one whose foot is
         // left open, ending on the picked edge where the face narrows to a point (SolidCraft
-        // #18424). A refusal beside walls square to the face on closed loops stands
-        if no_room && !columns.iter().any(WallColumn::leaves_no_room) {
+        // #18424). A refusal beside walls square to the face on closed loops, or
+        // beside round ones along it, stands
+        let round = |c: &WallColumn| {
+            let mut pieces = c.half_spaces.iter().flat_map(|h| &h.pieces);
+            pieces.any(|p| matches!(p, WallPiece::Arc { .. }))
+        };
+        if no_room && !columns.iter().any(|c| c.leaves_no_room() && !round(c)) {
             return Ok(Ok(None));
         }
         // (SolidCraft #18424) the order: the picked edges of the planned faces first, on
