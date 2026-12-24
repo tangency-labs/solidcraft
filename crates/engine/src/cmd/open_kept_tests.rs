@@ -972,6 +972,83 @@ fn a_base_body_from_remove_history_is_not_a_kept_one() {
     assert!(s.kept_as_saved().is_empty());
 }
 
+/// A 10 x 20 x 30 `Block` with 5 mm `cubes` on its side, saved as a Join made one `Block` of them.
+/// The design has the Join suppressed, and the `Block` step too unless `block`. Its path.
+fn joined_when_saved(dir: &std::path::Path, cubes: &[&str], block: bool) -> std::path::PathBuf {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]})).unwrap();
+    for (i, cube) in cubes.iter().enumerate() {
+        let corner = [10, 2 + 10 * i, 5];
+        s.execute("solid.box", &json!({"body_name": cube, "length": 5, "width": 5, "height": 5, "corner": corner, "operation": "new"})).unwrap();
+    }
+    s.execute("solid.combine", &json!({"target": "Block", "tools": cubes, "operation": "join"})).unwrap();
+    assert_eq!(volumes(&s).len(), 1, "{:?}", volumes(&s));
+    let saved = s.model.saved(&s.doc).unwrap();
+    let (first, join) = (s.doc.features[0].id, s.doc.features.last().unwrap().id);
+    for id in [Some(join), (!block).then_some(first)].into_iter().flatten() {
+        s.execute("timeline.suppress", &json!({"feature": id, "suppressed": true})).unwrap();
+    }
+    with_stale_model(dir, "joined.sc", &s.doc, &saved)
+}
+
+/// A body the saved one contains, taken away before the rebuild ended, does not come back inside
+/// it: the saved body is shown as edited too (#35653).
+#[test]
+fn a_body_taken_away_before_the_rebuild_ended_is_not_back_in_the_kept_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = joined_when_saved(dir.path(), &["Other"], true);
+    let mut s = windowed();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.settle_recheck(true);
+    assert_eq!(volumes(&s).len(), 1, "{:?}", volumes(&s));
+    assert!((volume(&s, "Block") - 6125.0).abs() < 1e-6, "not edited, it is kept as saved");
+    for command in ["timeline.suppress", "timeline.delete"] {
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let other = s.doc.features.iter().find(|f| f.body_names == ["Other"]).unwrap().id;
+        s.execute(command, &json!({"feature": other})).unwrap();
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Block came out differently") && said.contains("edited before that was known"), "{command}: {said}");
+        assert_eq!(volumes(&s).len(), 1, "{command}: {:?}", volumes(&s));
+        assert!((volume(&s, "Block") - 6000.0).abs() < 1e-6, "{command}: {:?}", volumes(&s));
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Bodies the saved one contains are not taken for its rebuilt one when it no longer builds: the
+/// switch brings them back under their own names, and an edit that builds it again hides it with
+/// them (#35653).
+#[test]
+fn a_body_in_a_kept_one_that_no_longer_builds_keeps_its_own_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for cubes in [&["Other"][..], &["Other", "Peg"]] {
+        let path = joined_when_saved(dir.path(), cubes, false);
+        let whole = 6000.0 + 125.0 * cubes.len() as f64;
+        let open = || {
+            let mut s = Session::default();
+            s.execute("doc.open", &json!({"path": path})).unwrap();
+            assert_eq!(volumes(&s).len(), 1, "{:?}", volumes(&s));
+            assert!((volume(&s, "Block") - whole).abs() < 1e-6, "kept as saved: {:?}", volumes(&s));
+            s
+        };
+        let mut s = open();
+        let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), cubes.len(), "{:?}", volumes(&s));
+        assert!(cubes.iter().all(|cube| (volume(&s, cube) - 125.0).abs() < 1e-6), "{:?}", volumes(&s));
+        assert_eq!((&reply["bodies"], &reply["no_longer_built"]), (&json!([]), &json!(["Block"])), "{reply}");
+
+        let mut s = open();
+        let first = s.doc.features[0].id;
+        s.execute("timeline.suppress", &json!({"feature": first, "suppressed": false})).unwrap();
+        assert_eq!(volumes(&s).len(), 1, "{:?}", volumes(&s));
+        assert!((volume(&s, "Block") - whole).abs() < 1e-6, "{:?}", volumes(&s));
+        s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 1 + cubes.len(), "{:?}", volumes(&s));
+        assert!((volume(&s, "Block") - 6000.0).abs() < 1e-6, "{:?}", volumes(&s));
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A body the saved model lacks because its feature failed there, and that builds now, stays beside
 /// the body kept as saved: only one the kept body already contains goes with it (#35653).
 #[test]

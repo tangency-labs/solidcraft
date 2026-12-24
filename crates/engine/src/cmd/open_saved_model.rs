@@ -759,7 +759,8 @@ fn free_name(doc: &Document, name: String) -> String {
 struct Early {
     saved: Arc<SavedModel>,
     opened: Arc<Document>,
-    /// The model as rebuilt before the edit.
+    /// The model as rebuilt before the edit: every step, and what it ends with.
+    model: solidcraft_doc::Model,
     rebuilt: Arc<ModelState>,
     /// The bodies of it that came out differently: name and how.
     bodies: Vec<(String, String)>,
@@ -818,7 +819,7 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     // What the features the design opened with build now, against what they built before.
     let now = s.model.state();
     let edit_changed = |name: &str| {
-        let was = stands_for(&s.model, &original, &early.rebuilt, name);
+        let was = stands_for(&early.model, &original, &early.rebuilt, name);
         let is = stands_for(&s.model, &saved, &now, &now_called(name));
         let new_piece = is.iter().any(|n| !was.iter().any(|w| now_called(w) == *n));
         new_piece
@@ -988,12 +989,14 @@ fn keep_bodies(
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay.
             let mut removed = stood_for.clone();
+            // Of a body that is not built any more, only others it contains are left to take away.
+            let others = !*still_built && *stood_for != with_pieces(saved_state, &rebuilt, &body.name);
             removed.retain(|name| !gone.contains(name));
             if !*still_built {
                 removed.remove(&body.name);
             }
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
-            match keep_body(&mut doc, &before.doc, body, &removed, frozen) {
+            match keep_body(&mut doc, &before.doc, body, (&removed, others), frozen) {
                 Ok(k) => {
                     kept.push(Kept { index: i, why: why.clone(), ..k });
                     gone.extend(removed.into_iter().map(|b| b.0));
@@ -1194,12 +1197,23 @@ fn contains(model: &solidcraft_doc::Model, saved: &ModelBody, again: Option<&Mod
     made.iter().any(|n| had.contains(n) && !has.contains(n))
 }
 
+/// What the Remove feature in front of a saved body is called, before that body's name, when it
+/// takes away only other bodies the saved one contains: the body itself is not built (#35653).
+pub(super) const REMOVE_OTHERS: &str = "Remove Bodies in ";
+
 /// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
 /// does: a Remove feature for the rebuilt body and the new bodies that go with it, and a base
 /// feature with its B-rep. A body that had no material of its own took its copy seed's in
 /// `opened` (the design as it opened); the base feature makes it no copy any more, so that
-/// material becomes its own. All or nothing: on an error `doc` is as it was.
-fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &[BodyName], frozen: &Frozen) -> crate::Result<Kept> {
+/// material becomes its own. With `others`, the rebuilt body is not among the `removed`, and the
+/// Remove feature is called so ([`REMOVE_OTHERS`]). All or nothing: on an error `doc` is as it was.
+fn keep_body(
+    doc: &mut Document,
+    opened: &Document,
+    body: &ModelBody,
+    (removed, others): (&[BodyName], bool),
+    frozen: &Frozen,
+) -> crate::Result<Kept> {
     let (step, records) = match &frozen.payload {
         FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
         FrozenPayload::Step(st) => (st.clone(), None),
@@ -1207,7 +1221,7 @@ fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &
     let mut next = doc.clone();
     let mut added = Vec::new();
     if !removed.is_empty() {
-        let name = free_name(&next, format!("Remove {}", body.name));
+        let name = free_name(&next, format!("{}{}", if others { REMOVE_OTHERS } else { "Remove " }, body.name));
         added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec(), body_features: Vec::new() }, Some(&name))?);
     }
     let base_name = free_name(&next, format!("{} Saved Model", body.name));
@@ -1655,7 +1669,7 @@ impl Session {
             let early = recheck.early.clone().or_else(|| {
                 let (saved, state) = (recheck.saved.clone().filter(|_| !differs.is_empty() || !refused.is_empty())?, rebuilt.state());
                 let bodies = differs.iter().map(|(name, _, why)| (name.clone(), why.clone())).collect();
-                Some(Arc::new(Early { saved, opened: recheck.doc.clone(), rebuilt: state, bodies, refused }))
+                Some(Arc::new(Early { saved, opened: recheck.doc.clone(), model: rebuilt.clone(), rebuilt: state, bodies, refused }))
             });
             if early.is_some() {
                 self.recheck = Recheck::start_after(self.doc.clone(), None, early, self.model.state(), self.validation());

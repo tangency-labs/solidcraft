@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody};
 
 use super::CommandSpec;
-use super::open_saved_model::{difference, lies_in, same_faces};
+use super::open_saved_model::{REMOVE_OTHERS, difference, lies_in, same_faces};
 use crate::params::bad;
 use crate::schema::edit::{TimelineUseRebuiltParams, TimelineUseRebuiltResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -35,7 +35,8 @@ pub struct KeptBody {
     /// The base feature that brings the saved body in.
     pub base: u64,
     /// The Remove feature that takes the rebuilt body away; `None` when the design no longer
-    /// built the body, so there is no rebuilt one to use.
+    /// built the body, so there is no rebuilt one to use. It may take only other bodies away, which
+    /// the saved one contains, and `rebuilt` is not built then.
     pub remove: Option<u64>,
     /// The body's name now.
     pub body: String,
@@ -63,7 +64,9 @@ pub fn kept_as_saved(doc: &Document) -> Vec<KeptBody> {
             let names = || bodies.iter().map(|b| b.0.as_str());
             // The rebuilt body may have been renamed since, with the history rolled back to it.
             let only = || names().next().filter(|_| called && bodies.len() == 1);
-            let name = names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)?;
+            // Only others the saved body contains: none of them is the rebuilt one (#35653).
+            let others = || g.name.strip_prefix(REMOVE_OTHERS).filter(|rest| rest.starts_with(file.as_str())).map(|_| file.as_str());
+            let name = names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(others).or_else(only)?;
             Some((g.id, name.to_string(), g.name.strip_prefix("Remove ").is_some_and(|rest| rest.starts_with(file.as_str()))))
         };
         let remove = i.checked_sub(1).and_then(removed).filter(|(_, _, named)| called || *named);
@@ -192,6 +195,10 @@ impl Session {
                 continue;
             }
             let mut now: Vec<BodyName> = listed.iter().filter(|b| state.body(&b.0).is_some()).cloned().collect();
+            // Built again, where only others were taken away.
+            if !now.iter().any(|b| b.0 == k.rebuilt) {
+                now.push(BodyName(k.rebuilt.clone()));
+            }
             loop {
                 let split = state.bodies.iter().find(|b| {
                     !seen.names.contains(&b.name)
@@ -550,7 +557,11 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let kept = s.kept_as_saved();
-    let (chosen, dropped) = chosen_bodies(&kept, p.get("bodies").filter(|v| !v.is_null()), &model)?;
+    let (chosen, mut dropped) = chosen_bodies(&kept, p.get("bodies").filter(|v| !v.is_null()), &model)?;
+    // One whose Remove takes only others away goes, and those come back.
+    let is_built = |k: &KeptBody| k.remove.is_some_and(|remove| model.state_before(remove).body(&k.rebuilt).is_some());
+    let (chosen, unbuilt): (Vec<_>, Vec<_>) = chosen.into_iter().partition(is_built);
+    dropped.extend(unbuilt);
     let gone: BTreeSet<u64> = chosen.iter().chain(&dropped).flat_map(|k| [Some(k.base), k.remove]).flatten().collect();
     let staying: Vec<String> = kept.iter().filter(|k| !gone.contains(&k.base)).map(|k| shown_name(&kept, k).to_string()).collect();
     s.pin_body_names();
