@@ -2399,6 +2399,23 @@ fn a_strip_round_beside_a_slot_saved_by_0_70_0_stays_as_saved() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
 }
 
+/// #39329: a boss of 30 on a disc of 40, 12 high, its top edge rounded 9 and then its foot 10.5, a
+/// little wider than the ledge, saved by 0.71.0. The foot's round touches the top's and rests on the
+/// ledge: 134161.263353 by the integral of `a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`
+/// in the kernel's tests. The design opens and rebuilds as saved.
+#[test]
+fn a_boss_foot_round_beside_a_rounded_top_saved_by_0_71_0_stays_as_saved() {
+    let want = 134_161.263_353;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boss-foot-round-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "rebuilt: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
+}
+
 /// A corner cut 3 x 3 with a slot across one edge, both edges chamfered 2.6 with every piece picked,
 /// then a hole drilled clear of them, saved by 0.70.0. 0.70.0 cut the interrupted edge's chamfer on
 /// through the material beside the slot (the strip chamfered whole, then slotted: 7670.252043944).
