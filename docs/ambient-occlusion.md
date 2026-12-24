@@ -1,18 +1,26 @@
 # Ambient occlusion
 
-Enable **Ambient occlusion** in the viewport's **View settings** menu or in
-**Preferences → Graphics**. It adds soft contact shading at corners, recesses and
-nearby opaque surfaces. It is off by default, applies immediately, and is saved
-between runs. It also shades contacts with the viewport's virtual ground, independently
+**Ambient occlusion** adds soft contact shading at corners, recesses and nearby
+opaque surfaces. It is on by default; turn it off in the viewport's **View settings**
+menu or in **Preferences → Graphics**. The setting applies immediately and is saved
+between runs. While the view moves, a design whose frames take longer than 50 ms several times in a
+row is drawn without it until the view rests; that stays decided while the design is open. The same
+goes for a still view that is slow to draw again while the pointer moves over it or drags a part: the
+shading comes back once the pointer has rested for 0.25 s. There only redraws for a new highlight or
+a dragged part count, as other frames show the last picture again. Only the time frames take decides, not
+the kind of graphics hardware. It also shades contacts with the viewport's virtual ground, independently
 of the Ground shadow setting. Turning Ground shadow off leaves AO contacts enabled.
 The shared **Graphics Preset** selector in both settings surfaces
 combines AO with the display-quality and supersampling controls from #1319 and #1321:
 
 | Preset | Ambient occlusion | Display quality | Supersampling |
 |---|---|---|---|
-| Performance (default) | Off | Normal | Off (1×) |
+| Performance | Off | Normal | Off (1×) |
 | Quality | On | Fine | 2×, only while the view is still |
 | Custom | Your manual combination | Your manual combination | Your manual combination |
+
+A new installation starts between the two: ambient occlusion on, Normal quality, supersampling
+off. The selector shows it as Custom.
 
 Custom is derived from the current settings, not a third preset that overwrites them.
 Individual controls remain editable. Selecting a preset applies all three settings
@@ -27,7 +35,7 @@ The control channel and connected MCP clients can use the same command as the UI
 {"command":"view.ambient_occlusion","params":{"enabled":true}}
 ```
 
-`view.graphics_preset {"preset":"quality"}` (or `"performance"`) selects the preset.
+`view.graphics_preset {"preset":"quality"}` (or `"default"`, `"performance"`) selects the preset.
 
 `ui.prefs {"ambient_occlusion": true}` also sets the preference. The command changes
 only display preferences, without adding a modelling undo step or moving the camera.

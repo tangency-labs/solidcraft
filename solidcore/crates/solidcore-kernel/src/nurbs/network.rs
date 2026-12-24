@@ -338,6 +338,13 @@ const G2_END_FLOOR: f64 = 1e-4;
 /// Halving reaches a width below 4e-5, where a lean with `|d1| sin θ` up to 0.75 fits at 1e-5; a
 /// larger one is refused.
 const G2_LEAN_FLOOR: f64 = 2e-5;
+/// A span of a cross-boundary field is refused as not fitted only when its half width (in the
+/// network parameter) is below this, the width an end span with two derivatives is split to
+/// ([`G2_END_FLOOR`]). A field has no tangent whose kink the length rule of a curve could
+/// judge: it is made of the face's derivatives, which have a kink where the edge crosses a knot
+/// line of the face, and the misfit there falls with the span's width. A field that jumps never
+/// fits, and is refused at this width.
+const FIELD_FLOOR: f64 = 1e-4;
 /// Fewest spans the fitting starts with in one direction.
 const MIN_SPANS: usize = 8;
 /// Samples of a curve's arc-length table (its joints are added to them).
@@ -2029,7 +2036,9 @@ fn lean_responses(fit: &EndFit, tg: &Target) -> Step<Vec<Vec<Vec3>>> {
 ///   fit a kink above [`TANGENT_TOL`] there. Inside a span, on graded spans and near the
 ///   network's end a kink leaves less, so an undeclared kink up to about 1.3 times
 ///   `TANGENT_TOL`, and larger ones in the first spans from an end, can be fitted past `K`. The
-///   polyline, not the chord, so that a hairpin is split;
+///   polyline, not the chord, so that a hairpin is split. This length is a curve's; a
+///   cross-boundary field whose polyline is that short is refused only where its half width is
+///   below [`FIELD_FLOOR`] too;
 /// - it is an end span at an end where a target gives two derivatives and its half width is
 ///   below [`G2_END_FLOOR`] ([`G2_LEAN_FLOOR`] for a miss the leans account for; the mesh is
 ///   shared, so a miss of any target there counts, and grading leaves an end span below the
@@ -2322,7 +2331,12 @@ fn fit_direction(
                 }
                 prev = Some(p);
             }
-            if !gt(length / 2.0 * kink, tg.tol) || floor {
+            let short = !gt(length / 2.0 * kink, tg.tol)
+                && match tg.what {
+                    Fitted::Curve(_) => true,
+                    Fitted::CrossTangent(_) => h / 2.0 < FIELD_FLOOR,
+                };
+            if short || floor {
                 return refuse(refusal);
             }
         }
@@ -9982,6 +9996,56 @@ mod tests {
         assert!(
             first.as_ref().is_ok_and(|k| *k >= G2_END_FLOOR),
             "{first:?}"
+        );
+    }
+
+    /// A cross-boundary field with a kink, as the face's second derivatives have where the edge
+    /// crosses a knot line of the face (#37172): `f(x) = (0, max(0, x − 1/3), 0)` on one base
+    /// interval, at a tolerance of 6e-5. A cubic spline is off a kink whose slope jumps by `J`
+    /// by about `0.0766 J h` in spans `h` wide ([`KINK_QUARTER`]): 1.5e-4 on the last equal
+    /// level (`h` = 1/512), so it is split past that level, to widths near 1/2048. Half the
+    /// field's change over such a span, `h / 2`, times `2 × 0.0766 sin(TANGENT_TOL / 2)` is
+    /// 1.3e-6, far below the tolerance: a curve's length rule would refuse it there. A field
+    /// that jumps by 0.01 at the same place is off by a share of the jump in every width, far
+    /// past the tolerance, and is refused.
+    #[test]
+    fn a_field_with_a_kink_is_split_past_the_last_equal_level() {
+        let tol = 6e-5;
+        let at = 1.0 / 3.0;
+        let target = |value: Box<dyn FnMut(f64) -> Step<Vec3>>| Target {
+            what: Fitted::CrossTangent(u_id(0)),
+            value,
+            ders: [Vec::new(), Vec::new()],
+            tol,
+            joint: None,
+            joints: Vec::new(),
+            lean: [None, None],
+        };
+        let fit =
+            |t: Target| fit_direction(&Kernel::default(), &[0.0, 1.0], [0, 0], &mut [t], false);
+        let kink = move |x: f64| v(0.0, (x - at).max(0.0), 0.0);
+        let (space, ctrls) = match fit(target(Box::new(move |x| Ok(kink(x))))) {
+            Ok(fitted) => fitted,
+            Err(e) => panic!("refused: {e:?}"),
+        };
+        let off = space.eval(&ctrls[0], at, 0).unwrap().distance(kink(at));
+        assert!(off <= 2.0 * tol, "off by {off:e} at the kink");
+        let mut knots = space.knots().to_vec();
+        knots.dedup();
+        let narrowest = knots.windows(2).map(|w| w[1] - w[0]).fold(1.0, f64::min);
+        assert!(narrowest < 1.0 / 512.0, "narrowest span {narrowest:e}");
+        let jump = move |x: f64| v(0.0, if x < at { 0.0 } else { 0.01 }, 0.0);
+        let r = fit(target(Box::new(move |x| Ok(jump(x)))));
+        assert!(
+            matches!(
+                r,
+                Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
+                    what: Fitted::CrossTangent(_),
+                    ..
+                }))
+            ),
+            "{:?}",
+            r.map(|_| "fitted")
         );
     }
 
