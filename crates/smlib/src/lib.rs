@@ -203,12 +203,44 @@ impl Error {
     pub(crate) fn is_radial_sector_failure(&self) -> bool {
         matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
     }
+
+    /// Whether `holds` is true of the solidcore-ops error this one stands for: the refusal it
+    /// carries, or a status passed on, as solidcore-ops' own. What a status means is
+    /// solidcore-ops' to say; nothing here reads the number (RFC 0024 §7.3).
+    #[allow(deprecated)] // solidcore-ops' bare status: goes with this crate's own (#25055)
+    fn stands_for(&self, holds: impl Fn(&solidcore_ops::Error) -> bool) -> bool {
+        use solidcore_ops::Error as Ops;
+        match self {
+            Error::Status(status) => holds(&Ops::Status(*status)),
+            Error::Refused(refusal) | Error::RefusedWithDiagnostic { refusal, .. } => holds(refusal),
+            _ => false,
+        }
+    }
+
+    /// A kernel failure with no type yet ([`solidcore_ops::Error::is_generic_kernel_failure`]).
+    pub fn is_generic_kernel_failure(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_generic_kernel_failure)
+    }
+
+    /// A profile that reaches across the axis it is turned about
+    /// ([`solidcore_ops::Error::is_axis_inside_face`]).
+    pub fn is_axis_inside_face(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_axis_inside_face)
+    }
+
+    /// An operation the kernel failed naming no size or input to change
+    /// ([`solidcore_ops::Error::is_failed_operation`]).
+    pub fn is_failed_operation(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_failed_operation)
+    }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Status(1007) => write!(f, "SMLib rejected the input (SM_ERR_INVALID_INPUT)"),
+            Error::Status(_) if self.stands_for(solidcore_ops::Error::is_input_rejected_without_reason) => {
+                write!(f, "SMLib rejected the input (SM_ERR_INVALID_INPUT)")
+            }
             Error::Status(s) => write!(f, "SMLib failed (status {s})"),
             Error::Argument => write!(f, "invalid argument for SMLib"),
             Error::Empty => write!(f, "SMLib returned an empty body"),
