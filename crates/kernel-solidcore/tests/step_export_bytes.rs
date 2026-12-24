@@ -181,18 +181,20 @@ const NO_READ_BACK: &[&str] = &[];
 /// point, curve, surface and face is the same text.
 /// A circle or ellipse edge now keeps the Y axis the body holds when it is read and written, where
 /// it was made again from the axis and X (#29354). Measured as the exports' text just before and
-/// just after, eight rows move, in `DIRECTION` lines alone and by at most 3.4e-16 a number:
+/// just after, nine rows move, in `DIRECTION` lines alone and by at most 3.4e-16 a number:
 /// `discord-2026-10-30-fillet.step` (9 lines), `curve_warnings_block.step` (1),
 /// `hole_round_revolved.step` (6), `swept_tube_last_wall.step` (3), `torus_patch_and_rest.step` (6),
-/// `torus_patch_and_rest_revolved.step` (2) and both `rod_doubled_edge.step` exports (3, by at most
-/// 6.7e-16). In the last, a circle's axis is (0.9999999999999999, 0, 0) where it was exactly
-/// (1, 0, 0), a direction the writer had shared, so the text has one `DIRECTION` more and later
-/// entities move up by one. Every other line is the same text after that renumbering.
+/// `torus_patch_and_rest_revolved.step` (2), `ball_through_hole_and_flat_axes_turned.step` (5) and
+/// both `rod_doubled_edge.step` exports (3, by at most 6.7e-16). In the last, a circle's axis is
+/// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
+/// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
+/// same text after that renumbering.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "a163efa94dec6023"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f6a05adbd46d2d49"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "f62a5527aa22d610"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
@@ -232,6 +234,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/torus_ring_nurbs.step", "07abc558d865feb7"),
     ("tests/step-conformance/washer.step", "3c03e85536ca0fb7"),
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
+    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "4e6b84db7b3a8dc4"),
+    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "7614453f81959c23"),
