@@ -15146,8 +15146,21 @@ fn issue_34987_leaning_cone_apex_under_a_block_face_keeps_both_arcs() {
                                 continue;
                             }
                             let counts = res.counts().unwrap();
-                            if counts[0] != want_faces {
+                            // the ellipse and the cone's seam, whose crossing is the ellipse's
+                            // start or a vertex of its own beside it; in the join with the block
+                            let (edges, vertices) = if op == BooleanOp::Union {
+                                (15, 10)
+                            } else {
+                                (2, 2)
+                            };
+                            let split = counts[1].saturating_sub(edges);
+                            if counts != [want_faces, edges + split, vertices + split] || split > 1
+                            {
                                 failures.push(format!("{label}: counts {counts:?}"));
+                            }
+                            let shells = res.to_record().unwrap().0.shells.len();
+                            if shells != 1 {
+                                failures.push(format!("{label}: {shells} shells"));
                             }
                             let (_, brep) = common::kernel_copy(&res);
                             let widest = brep

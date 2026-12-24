@@ -138,6 +138,8 @@ fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_joins_on_open() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let (counts, _) = notch(&mut opened);
     assert_eq!(counts[0], json!(8), "the block's 6 faces, the cone's base and side: {counts:?}");
+    let shells = &run(&mut opened, "inspect.measure", json!({}))["bodies"][0]["kernel"]["shells"];
+    assert_eq!(*shells, json!(1), "one connected solid");
     let joined = 60_000.0 + cone;
     assert!(rel(volume(&mut opened), joined) < 1e-9, "{} vs {joined}", volume(&mut opened));
 }
