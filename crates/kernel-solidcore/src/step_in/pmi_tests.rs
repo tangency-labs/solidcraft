@@ -307,7 +307,7 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
     let with = |records: &str| format!("#225=(FLATNESS_TOLERANCE()GEOMETRIC_TOLERANCE('F1','',#224,#222){records});");
     let after = |records: &str| format!("{records}\n{END}");
     let (one, two) = ("SolidCraft can't keep this condition yet: ", "SolidCraft can't keep these conditions yet: ");
-    let cases: [(&str, String, &str, &str); 19] = [
+    let cases: [(&str, String, &str, &str); 20] = [
         (FLATNESS, with("GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.FREE_STATE.))"), "F1", &format!("{one}free state")),
         (FLATNESS, with("GEOMETRIC_TOLERANCE_WITH_MODIFIERS(.TANGENT_PLANE.)"), "F1", &format!("{one}tangent plane")),
         (
@@ -340,6 +340,7 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
         (RUNOUT, RUNOUT.replace('$', "#300"), "F4", &format!("{one}an angle it is measured at")),
         (END, after("#300=PROJECTED_ZONE_DEFINITION(#240,(),#98,#228);"), "F3", &format!("{one}a projected zone")),
         (END, after("#300=NON_UNIFORM_ZONE_DEFINITION(#240,());"), "F3", &format!("{one}a zone of changing width")),
+        (END, after("#300=TOLERANCE_ZONE_DEFINITION(#240,(#222));"), "F3", &format!("{one}a zone with its own boundaries")),
         (END, after("#300=(RUNOUT_ZONE_DEFINITION(#301)TOLERANCE_ZONE_DEFINITION(#240,()));"), "F3", &format!("{one}a zone with a direction")),
         (
             "#240=TOLERANCE_ZONE('','',#17,.F.,(#238),#239);",
@@ -365,6 +366,8 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
         let [listed] = read.not_read.as_slice() else { panic!("one line for `{by}`: {:?}", read.not_read) };
         assert!(listed.starts_with(&format!("tolerance `{name}` (#")) && listed.ends_with(&format!("): {why}")), "{by}: {listed}");
     }
+    // A zone's definition with no boundaries is no condition.
+    assert_eq!(edited(&[(END, &after("#300=TOLERANCE_ZONE_DEFINITION(#240,());"))]), sample);
     // Both rows of a composite frame: either alone is another frame.
     let rows = edited(&[(END, &after("#300=GEOMETRIC_TOLERANCE_RELATIONSHIP('composite','',#225,#231);"))]);
     assert_eq!(tolerance_names(&rows), ["F3", "F4"]);
@@ -418,6 +421,11 @@ fn a_datum_feature_in_a_combined_record_is_read_or_listed_by_its_letter() {
 
     let faceless = edited(&[(feature, combined), ("#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);", "")]);
     assert_eq!(faceless.not_read, ["datum A: #214 names no face, edge or vertex"]);
+    // As one record with a size: the datum reads, and the size has a line of its own.
+    let sized = "#214=(DATUM_FEATURE()DIMENSIONAL_SIZE(#214,'diameter')DIMENSIONAL_SIZE_WITH_DATUM_FEATURE()SHAPE_ASPECT('A','',#17,.T.));";
+    let sized = edited(&[(feature, sized)]);
+    assert_eq!((sized.pmi.datums, sized.pmi.tolerances), (read.pmi.datums, read.pmi.tolerances));
+    assert_eq!(sized.not_read, ["dimension #214 (datum A): a dimension of this kind is not read yet"]);
     let unnamed = edited(&[(feature, "#214=DATUM_FEATURE('','',#17,.T.);"), ("#217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#216);", "")]);
     assert_eq!(unnamed.not_read, ["datum feature #214: it has no datum letters"]);
 }
@@ -448,8 +456,11 @@ fn what_the_reader_has_no_kind_for_is_listed() {
         "#318=DRAUGHTING_CALLOUT('Roughness',());",
         END,
     ];
-    let read = edited(&[(END, &records.join("\n"))]);
+    let records = records.join("\n");
+    let read = edited(&[(END, &records)]);
     assert_eq!(read.pmi, edited(&[]).pmi);
+    // The same with each link on the annotation in the callout, not on the callout.
+    assert_eq!(edited(&[(END, &records.replace("#319,#312)", "#319,#313)").replace("#319,#315)", "#319,#316)"))]), read);
     assert_eq!(
         read.not_read,
         [
