@@ -238,6 +238,14 @@ pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
 /// [`directions_parallel`].
 pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
 
+/// How far (mm) a point may lie from a body of size `size` (mm) and still be on it: a billionth of
+/// that size, but at least a millionth of a millimetre. An app that asks what is at a point it has
+/// from the body itself, such as a corner or an edge's end, takes this as the distance to accept.
+#[must_use]
+pub fn on_body_tolerance(size: f64) -> f64 {
+    (size * 1e-9).max(1e-6)
+}
+
 /// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
 /// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
 /// direction of no length, or one with numbers that are not finite, is parallel to nothing.
@@ -601,6 +609,16 @@ mod tests {
             line_plane_angle_deg([1.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0]),
             None
         );
+    }
+
+    /// A billionth of 1000 mm is the least distance, a millionth of a millimetre: up to that size it
+    /// stays there, also for a body with no size to tell, and above it grows with the body.
+    #[test]
+    fn a_point_is_on_a_body_within_a_billionth_of_its_size() {
+        for size in [0.0, 90.0, 1e3, f64::NAN] {
+            assert!((on_body_tolerance(size) - 1e-6).abs() < 1e-18, "{size}");
+        }
+        assert!((on_body_tolerance(5e3) - 5e-6).abs() < 1e-18);
     }
 
     /// A quarter turn about Z sends X to Y, so the factor 2 of X acts along Y: (1, 3, 5) about
