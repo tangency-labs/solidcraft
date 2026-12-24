@@ -2275,6 +2275,65 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// SolidCraft #36045: a round on a block's upright edge, wide enough to reach over a boss that
+/// stands on the block's end face across its front edge. The boss's opening splits that front
+/// edge into edges on one line, and the round's rail ends on the line in the gap between them,
+/// past the boss's near side: refused before as an end on the lines of two side edges. Just past
+/// that side the strip of the boss's top the round lays bare is a thin sliver, tapering along
+/// the rail (0.1 wide at most here for 2.6).
+///
+/// The block is 12.5 x 15 x 40 and the boss 15 high under it, so the round takes the corner's
+/// `(1 - pi / 4) r^2` over the block's 40 and nothing off the boss, whichever boss: a pin of
+/// radius 2.5 (as the issue has it, and off the front's plane), a square one, or two square ones
+/// side by side (three edges on the one line).
+#[test]
+fn a_round_reaching_over_a_boss_across_the_front_edge_builds() {
+    use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
+    type Case = (&'static str, Vec<Body>, f64, Vec<f64>);
+    all_fixes();
+    let pin = |x: f64, y: f64| make_cylinder([x, y, -15.0], 2.5, 15.0).unwrap();
+    let square = |x: f64, w: f64| make_box([x, -2.5, -15.0], [w, 5.0, 15.0]).unwrap();
+    let pin_volume = PI * 2.5 * 2.5 * 15.0;
+    let cases: [Case; 5] = [
+        ("pin", vec![pin(5.0, 0.0)], pin_volume, vec![2.6, 3.0, 5.0]),
+        ("pin nearer", vec![pin(4.0, 0.0)], pin_volume, vec![3.0]),
+        ("pin inside", vec![pin(5.0, 0.5)], pin_volume, vec![3.0]),
+        (
+            "square",
+            vec![square(2.5, 5.0)],
+            375.0,
+            vec![2.6, 3.0, 5.0, 7.0],
+        ),
+        (
+            "two squares",
+            vec![square(2.5, 4.0), square(8.0, 3.0)],
+            525.0,
+            vec![3.0, 5.0],
+        ),
+    ];
+    for (name, bosses, added, radii) in cases {
+        let mut part = make_box([0.0; 3], [12.5, 15.0, 40.0]).unwrap();
+        for boss in bosses {
+            part = boolean(part, boss, BooleanOp::Union).unwrap().unwrap();
+        }
+        for r in radii {
+            let b = part.copy().unwrap();
+            let e = edge_at(&b, [0.0, 0.0, 20.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{name}, round {r}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{name}, round {r}: {report}");
+            let want = 7500.0 + added - (1.0 - PI / 4.0) * r * r * 40.0;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{name}, round {r}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// #36291: a 0.4 x 0.4 pin on a step 0.2 high, 0.5 to 0.9 from the step's top edge, inside the
 /// strip a round of 1 rolled past the step's foot takes off, and a 0.5 x 2 block on a step 0.5
 /// high, 0.75 to 1.25 from the edge, inside the strip a chamfer of 2 keeping the foot takes off.
