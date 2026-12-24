@@ -1963,6 +1963,21 @@ fn a_ball_with_a_through_hole_and_a_flat_whose_axes_are_turned_imports_whole() {
     }
 }
 
+/// #39255: a ball of radius 10 with two holes of radius 2 side by side, one touching the sphere's
+/// seam and one across it. The seam runs from pole to pole, so it is the sphere's own; taken for a
+/// seam between rims, it was left out, and the ball came in as the two hole walls alone. A hole
+/// whose axis lies w from the centre takes 2√(R² − ρ²) at each distance ρ from the parallel through
+/// it, integrated over its disc: w = √20 and w = 4.
+#[test]
+fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
 /// Balls whose seams between rims are more than one edge each: one seam in two edges end to end and
 /// one in three (a hole of radius 8.863 through a ball of radius 12.5, cut flat too), and one running on
 /// from the second rim to a dead end at the pole the sphere was drawn about (two flats facing each
