@@ -11457,7 +11457,7 @@ mod tests {
         let feature = run(&mut s, "file.insert_step", json!({"path": step}))["feature"].as_u64().unwrap();
         std::fs::write(&step, faces_in_order(&text, &[5, 4, 3, 2, 1, 0])).unwrap();
         run(&mut s, "component.update_links", json!({}));
-        let names = |s: &Session| solidcraft_doc::naming::face_names(&s.model.state().bodies[0]);
+        let names = |s: &Session| solidcraft_doc::naming::face_names(&s.model.state().bodies[0]).to_vec();
         let by_place: Vec<String> = (0..6).map(|k| format!("F{feature}:face:{k}")).collect();
         assert_ne!(names(&s), by_place);
         assert!(!s.doc.feature(feature).unwrap().link_face_numbers.is_empty());

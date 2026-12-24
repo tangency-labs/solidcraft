@@ -317,7 +317,7 @@ mod tests {
     /// A block of 20 x 10 x 5 mm whose third wall is a freeform bulge, each outline point through
     /// `to`.
     fn bulged(to: impl Fn(f64, f64) -> cad_values::Vec2) -> Body {
-        use solidcraft_kernel::{Loop2, Region2, Seg2};
+        use cad_values::{Loop2, Plane, Region2, Seg2};
         let segs = vec![
             Seg2::Line { a: to(0.0, 0.0), b: to(20.0, 0.0) },
             Seg2::Line { a: to(20.0, 0.0), b: to(20.0, 10.0) },
@@ -325,7 +325,7 @@ mod tests {
             Seg2::Line { a: to(0.0, 10.0), b: to(0.0, 0.0) },
         ];
         let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
-        solidcraft_kernel::extrude(&solidcraft_kernel::Plane::XY, &[region], 0.0, 5.0).unwrap().remove(0)
+        solidcraft_kernel::extrude(&Plane::XY, &[region], 0.0, 5.0).unwrap().remove(0)
     }
 
     /// A freeform wall that moved is followed by its place only where the face there faces the
