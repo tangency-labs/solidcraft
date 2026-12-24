@@ -3017,10 +3017,23 @@ fn read_surfaces(
     let open: Vec<_> = development.loops.iter().filter(|m| !ring_closes(m.distance, m.angle, tol)).collect();
     if !open.is_empty() {
         let names: Vec<String> = open.iter().filter_map(|m| edges.get(m.joint)).map(|p| at(*p)).collect();
-        return err(format!(
-            "the edge at {} closes a ring of bends and seams: leave one of the ring's edges out of the bends to cut it open",
-            names.join(" and the one at ")
-        ));
+        let ring = format!("the edge at {} closes a ring of bends and seams", names.join(" and the one at "));
+        // A ring may close round bends modelled with their radius alone, as round an opening with
+        // rounded corners whose walls are panels too: no edge of it was picked, so there is none
+        // to leave out. A whole body that is sheet metal already is Recognize's; of another, one
+        // of the faces such a bend joins is skipped.
+        if open.iter().all(|m| modelled_radii.iter().any(|(j, _)| *j == m.joint)) {
+            if matches!(faces, SheetFaces::AllBut(_))
+                && let Ok(m) = measure_sheet_body(mb, None, &[], to_world)
+            {
+                return err(format!("{ring}. The body is sheet metal {:.3} mm thick already: Recognize it instead", m.thickness));
+            }
+            let joined: BTreeSet<usize> = open.iter().filter_map(|m| model.joints.get(m.joint)).flat_map(|j| [j.a.panel, j.b.panel]).collect();
+            let names = faces_of(&joined.into_iter().collect::<Vec<_>>()).join(", ");
+            let names = if names.is_empty() { names } else { format!(" ({names})") };
+            return err(format!("{ring}: skip one of the faces its bend joins{names} to cut it open"));
+        }
+        return err(format!("{ring}: leave one of the ring's edges out of the bends to cut it open"));
     }
     // A panel its rips leave no material (#6748): each rip cuts it back from its edge by the
     // rule's mitre, and where those cuts pass each other (a face narrower than the rule's

@@ -2250,6 +2250,50 @@ fn recognize_reads_the_body_from_the_face_given() {
     assert!(rim.as_ref().is_err_and(|e| e.contains("no face behind it")), "{rim:?}");
 }
 
+/// A finished cover, 1.5 mm thick with a rounded window, picked under Convert: the window says it
+/// is sheet metal already and Convert stays Convert, refusing it. Recognize, one click away,
+/// keeps the body picked and starts on the active rule; its own thickness is picked as a new rule.
+#[test]
+fn a_body_that_is_sheet_metal_already_is_one_click_from_recognize() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "Test", "thickness": 2.5, "bend_radius": 2.5, "k_factor": 0.44, "active": true})),
+        ("solid.box", json!({"length": 60, "width": 40, "height": 1.5, "body_name": "Cover"})),
+        ("solid.box", json!({"corner": [20, 15, -1], "length": 20, "width": 10, "height": 4, "operation": "cut"})),
+        ("solid.fillet", json!({"edges": [[20, 15, 0.75], [40, 15, 0.75], [40, 25, 0.75], [20, 25, 0.75]], "radius": 3})),
+        ("select.clear", json!({})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.app.start("sheet.convert");
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Cover".into() }];
+    h.settle();
+    let kind = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Sheet(k) => k.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(kind(&h), Sm::Convert { thin: Some((_, Some(t))), .. } if (t - 1.5).abs() < 1e-9), "{:?}", kind(&h));
+    let previewed = |h: &crate::scenario::Harness| h.app.session.preview(&apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap());
+    let refused = previewed(&h).map(|_| ()).unwrap_err().to_string();
+    assert!(refused.contains("Recognize it instead"), "{refused}");
+
+    h.step(&json!({"click": {"handle": "dialog:sheet_from:recognize"}})).unwrap();
+    h.settle();
+    assert_eq!(picked_body(&h.app.dialog.as_ref().unwrap().inputs).as_deref(), Some("Cover"));
+    assert!(matches!(kind(&h), Sm::Recognize { rule: 0, new_rule: false, measured: Some((_, Ok(_))), .. }), "{:?}", kind(&h));
+    let thickness = |h: &crate::scenario::Harness| {
+        let b = previewed(h).unwrap().after.body("Cover").unwrap().mesh().bounds();
+        b.max.z - b.min.z
+    };
+    assert!((thickness(&h) - 2.5).abs() < 1e-6, "the active rule's: {}", thickness(&h));
+    if let Kind::Sheet(Sm::Recognize { new_rule, name, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+        (*new_rule, *name) = (true, "Cover stock".into());
+    }
+    h.settle();
+    assert!((thickness(&h) - 1.5).abs() < 1e-6, "its own: {}", thickness(&h));
+}
+
 /// Flip Side makes the sheet from the body's other side. A 100 x 60 x 30 tray shelled 3 thick and
 /// recognized with a 2 mm rule keeps its outside, 100 x 60 x 30. Flipped, it keeps its inside,
 /// 94 x 54 and 27 deep: 2 mm of sheet round that is 98 x 58 x 29, the bottom at z = 1. The same

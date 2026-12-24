@@ -1796,7 +1796,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 *thin = Some((name, own));
             }
             if let Some((_, Some(t))) = thin.as_ref() {
-                let hint = tr!("sheet.convert_thin_hint", thickness = &format!("{t:.3}"));
+                let hint = tr!("sheet.convert.already_sheet_hint", thickness = &format!("{t:.3}"));
                 render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }

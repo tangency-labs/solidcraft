@@ -1,5 +1,6 @@
 {
   "ar": {
+    "sheet.convert.already_sheet_hint": "صفائح معدنية بالفعل بسماكة {thickness} مم. استخدم «التعرف» أعلاه.",
     "sheet.convert.bend_edges_tip": "الحواف الحادة المراد ثنيها. تُقطع البقية مفتوحة.",
     "sheet.convert.faces_of_one_body": "اختر أوجه جسم واحد: يُثخَّن كل جسم على حدة",
     "sheet.convert.mode_convert": "تحويل",
@@ -14,6 +15,7 @@
     "sheet.recognize.rule_name": "اسم القاعدة"
   },
   "en": {
+    "sheet.convert.already_sheet_hint": "Already sheet metal, {thickness} mm thick. Use Recognize above.",
     "sheet.convert.bend_edges_tip": "Sharp edges to bend. The rest are cut open.",
     "sheet.convert.faces_of_one_body": "Pick faces of one body: each body is thickened on its own",
     "sheet.convert.mode_convert": "Convert",
@@ -28,6 +30,7 @@
     "sheet.recognize.rule_name": "Rule Name"
   },
   "he": {
+    "sheet.convert.already_sheet_hint": "כבר פח, בעובי {thickness} מ״מ. השתמשו ב'זיהוי' למעלה.",
     "sheet.convert.bend_edges_tip": "מקצועות חדים לכיפוף. השאר נחתכים ונשארים פתוחים.",
     "sheet.convert.faces_of_one_body": "יש לבחור פאות של גוף אחד: כל גוף עובר עיבוי בנפרד",
     "sheet.convert.mode_convert": "המרה",
@@ -42,6 +45,7 @@
     "sheet.recognize.rule_name": "שם הכלל"
   },
   "ja": {
+    "sheet.convert.already_sheet_hint": "すでに板金です (厚さ {thickness} mm)。上の「認識」を使ってください。",
     "sheet.convert.bend_edges_tip": "曲げる鋭角エッジ。残りは切り開かれます。",
     "sheet.convert.faces_of_one_body": "1 つのボディの面を選択してください。厚み付けはボディごとに行います",
     "sheet.convert.mode_convert": "変換",
@@ -56,6 +60,7 @@
     "sheet.recognize.rule_name": "ルール名"
   },
   "vi": {
+    "sheet.convert.already_sheet_hint": "Vốn đã là kim loại tấm, dày {thickness} mm. Hãy dùng Nhận dạng ở trên.",
     "sheet.convert.bend_edges_tip": "Các cạnh sắc cần chấn. Các cạnh còn lại được cắt hở.",
     "sheet.convert.faces_of_one_body": "Chọn các bề mặt của một thân khối: mỗi thân khối được tạo độ dày riêng",
     "sheet.convert.mode_convert": "Chuyển",
@@ -70,6 +75,7 @@
     "sheet.recognize.rule_name": "Tên quy tắc"
   },
   "zh": {
+    "sheet.convert.already_sheet_hint": "已是钣金，厚 {thickness} mm。请使用上方的“识别”。",
     "sheet.convert.bend_edges_tip": "要折弯的锐边。其余的边会切开。",
     "sheet.convert.faces_of_one_body": "请选择同一实体的面：每个实体需单独加厚",
     "sheet.convert.mode_convert": "转换",
