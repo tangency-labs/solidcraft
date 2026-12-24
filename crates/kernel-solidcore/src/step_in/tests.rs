@@ -1921,6 +1921,38 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// #38757: a ball of radius 10 with a hole of radius 2.5 whose edge runs 0.00003 to 0.001 mm past its
+/// sphere's pole, so the pole is just inside the hole: straight down, past both poles, and at a slant,
+/// past one. The edge's angle about the axis turns by nearly half a turn within that distance, and the
+/// ball came back from its file open, or closed with a part of its volume. The hole takes 2√(R² − ρ²)
+/// at each distance ρ from the parallel through the ball's centre: the volumes are the ball's less
+/// that, integrated over the hole's disc.
+#[test]
+fn a_ball_with_a_hole_edge_just_past_its_pole_reads_back_whole() {
+    let ball = sphere(Vec3::ZERO, 10.0).unwrap();
+    for (tilt, past, volume) in [
+        (0.0, 0.00003, 3815.196994),
+        (0.0, 0.0001, 3815.196258),
+        (0.0, 0.001, 3815.186796),
+        (0.3, 0.00003, 3833.022445),
+        (0.3, 0.0001, 3833.021669),
+        (0.3, 0.001, 3833.011691),
+    ] {
+        let along = Vec3::new(tilt, 0.0, 1.0).normalized().unwrap();
+        let axis_at = Vec3::new(0.0, 2.5 - past, 10.0);
+        let hole = cylinder(axis_at - along * 40.0, along, 2.5, 60.0).unwrap();
+        let body = boolean(&ball, &hole, BoolOp::Cut).unwrap().unwrap();
+        let text = step_export(&[&body], "test").unwrap();
+        assert!(!text.contains("VERTEX_LOOP("), "{tilt} {past}: the face is bounded by its seam and the hole's edges");
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{tilt} {past}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("repair")), "{tilt} {past}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-6, "{tilt} {past}: {} vs {volume}", m.volume);
+        assert_eq!(m.faces, 2, "{tilt} {past}");
+    }
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the

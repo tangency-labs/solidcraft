@@ -203,8 +203,8 @@ fn rims(face: &super::FaceB) -> Option<Vec<Vec<(u32, bool)>>> {
 /// face from ring to ring, and those edges. What the loop runs between a seam's two uses is a
 /// ring, or several, and it goes on after them with the ring the seam left. A seam can be several
 /// edges end to end, with no ring where they meet, and can go on from a ring to a dead end and
-/// back, as a sphere's own does to its pole. `None` for a loop of one ring, and for one whose
-/// seams cross.
+/// back, as a sphere's own does to its pole. `None` for a loop with no such edge or of them alone,
+/// and for one whose seams cross.
 fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)> {
     let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
     let (mut rings, mut seams) = (Vec::new(), Vec::new());
@@ -224,7 +224,7 @@ fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)>
     }
     rings.push(ring);
     rings.retain(|r| !r.is_empty());
-    (left.is_empty() && rings.len() > 1).then_some((rings, seams))
+    (left.is_empty() && !seams.is_empty() && !rings.is_empty()).then_some((rings, seams))
 }
 
 /// The path a slit runs out along: a loop that runs out along a chain of edges and straight back
@@ -2498,9 +2498,13 @@ impl Assembly<'_> {
     /// seam could take, and the loop, winding round the axis at one rim and back at the other,
     /// was taken for a patch the file has the wrong way round.
     ///
-    /// Left as read where the seams are the sphere's own already: they run along its meridians,
-    /// and a ring goes round its axis, or the seams reach both its poles (#39255). Returns whether the face was completed; it keeps its loops
-    /// as they were if not.
+    /// Left as read where the seams join no two rings, or are the sphere's own already: they run
+    /// along its meridians, and a ring goes round its axis or the seams reach both its poles
+    /// (#39255). Not where a rim runs just beside a pole ([`Self::beside_a_pole`], #38757): there its
+    /// angle about the axis turns by up to half a turn within a few micrometres, which no (u, v)
+    /// curve fitted to it follows. Those seams are left out too, and the sphere is seated anew, its
+    /// pole well inside the hole. Returns whether the face was completed; it keeps its loops as they
+    /// were if not.
     fn complete_sphere_between_rings(
         &mut self,
         fi: usize,
@@ -2511,9 +2515,12 @@ impl Assembly<'_> {
         sides: &HashMap<usize, bool>,
     ) -> R<bool> {
         let (mut rings, mut seams) = (Vec::new(), Vec::new());
+        // Whether a seam joins two rings.
+        let mut apart = false;
         for l in loops {
             match rings_joined(l) {
                 Some((of_loop, joined)) => {
+                    apart |= of_loop.len() > 1;
                     rings.extend(of_loop);
                     seams.extend(joined);
                 }
@@ -2533,11 +2540,14 @@ impl Assembly<'_> {
         }
         let Some(ax) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
         let about = Perpendicular::new(&ax);
-        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0)) || self.reach_both_poles(&seams, &ax)?;
-        for &e in &seams {
-            own = own && self.along_a_meridian(e, &ax)?;
+        let round = |r: &Vec<(u32, bool)>| self.sweep(r, &about).is_some_and(|s| s.turns != 0);
+        let mut own = !apart || rings.iter().any(round) || self.reach_both_poles(&seams, &ax)?;
+        if apart {
+            for &e in &seams {
+                own = own && self.along_a_meridian(e, &ax)?;
+            }
         }
-        if own {
+        if own && !self.beside_a_pole(&rings, &about)? {
             return Ok(false);
         }
         let patches = rings.iter().map(|r| self.loop_samples(r)).collect::<R<Vec<_>>>()?;
@@ -2567,6 +2577,24 @@ impl Assembly<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a rim among `rings` runs so near the axis `about` that it turns more than a quarter
+    /// turn round it over one of the [`parts`] of an edge, and none meets it: one that does is split
+    /// there ([`Self::split_at_poles`]).
+    fn beside_a_pole(&self, rings: &[Vec<(u32, bool)>], about: &Perpendicular) -> R<bool> {
+        let mut beside = false;
+        for &(e, _) in rings.iter().flatten() {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            for part in parts(edge.interval) {
+                let pieces = about.pieces(&edge.curve, part, self.tol);
+                if !pieces.iter().all(Piece::clear_of_axis) {
+                    return Ok(false);
+                }
+                beside |= pieces.iter().map(Piece::blocked).map(|[a, b]| b - a).sum::<f64>() > FRAC_PI_2;
+            }
+        }
+        Ok(beside)
     }
 
     /// Edge `e` runs along one meridian about `ax`, within the tolerance.
@@ -4728,6 +4756,11 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
+    /// Its control points were found to lie clear of the axis: it comes near no pole there.
+    pub(crate) fn clear_of_axis(&self) -> bool {
+        !self.points.is_empty()
+    }
+
     /// The arc the piece blocks: its own, widened by its pad.
     pub(crate) fn blocked(&self) -> [f64; 2] {
         padded(self.arc, self.pad)
