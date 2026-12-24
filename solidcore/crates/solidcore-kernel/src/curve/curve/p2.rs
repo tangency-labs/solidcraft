@@ -664,6 +664,23 @@ impl CurveKind {
 #[derive(Debug)]
 pub(crate) struct GeometryMark(CurveMemo);
 
+/// Not upstream: a curve's certified control points, piece by piece ([`Curve::pieces`]).
+#[derive(Clone, Copy)]
+pub(crate) enum CurvePieces<'c> {
+    Line(&'c Line),
+    Spline(crate::nurbs::nurbs_crv::CrvPieces<'c>),
+}
+
+impl CurvePieces<'_> {
+    /// [`Curve::piece_hull_points`] of the piece over `interval`.
+    pub(crate) fn hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
+        match self {
+            Self::Line(l) => l.segment_over(interval).map(Vec::from),
+            Self::Spline(s) => s.hull_points(interval),
+        }
+    }
+}
+
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:
 /// an edge, edge use, face or another curve).
 #[derive(Debug)]
@@ -1107,22 +1124,31 @@ impl Curve {
         }
     }
 
-    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose
-    /// first and last are the curve's points at `interval`'s ends, each with the error bound
-    /// of its coordinates: a line's two ends, the control points of the piece over
-    /// `interval` of a B-spline or of the B-spline an ellipse, hyperbola or parabola
-    /// evaluates ([`BSplineCurve::piece_hull_points`]). `None` for the other kinds and when
-    /// no such piece is certain.
+    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose first
+    /// and last are the curve's points at `interval`'s ends, each with the error bound of its
+    /// coordinates: a line's two ends, the control points of the piece over `interval` of a
+    /// B-spline or of the B-spline an ellipse, hyperbola or parabola evaluates
+    /// ([`CrvPieces::hull_points`](crate::nurbs::nurbs_crv::CrvPieces::hull_points)). `None`
+    /// for the other kinds and when no such piece is certain.
     #[must_use]
     pub fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
-        match &self.kind {
-            CurveKind::Line(l) => l.segment_over(interval).map(Vec::from),
-            CurveKind::BSpline(b) => b.piece_hull_points(interval),
-            CurveKind::Ellipse(e) => e.base().piece_hull_points(interval),
-            CurveKind::Hyperbola(h) => h.base().piece_hull_points(interval),
-            CurveKind::Parabola(p) => p.base().piece_hull_points(interval),
-            _ => None,
-        }
+        self.pieces()?.hull_points(interval)
+    }
+
+    /// Not upstream: [`Self::piece_hull_points`] for many pieces of one curve, what each
+    /// needs of the whole curve found once (#27212). `None` where no piece of the curve is
+    /// certain.
+    #[must_use]
+    pub(crate) fn pieces(&self) -> Option<CurvePieces<'_>> {
+        let spline = match &self.kind {
+            CurveKind::Line(l) => return Some(CurvePieces::Line(l)),
+            CurveKind::BSpline(b) => b,
+            CurveKind::Ellipse(e) => e.base(),
+            CurveKind::Hyperbola(h) => h.base(),
+            CurveKind::Parabola(p) => p.base(),
+            _ => return None,
+        };
+        spline.pieces().map(CurvePieces::Spline)
     }
 
     /// The B-spline (base) of the kinds derived from `SmBSplineCurve` (`SM_CAST_PTR`):

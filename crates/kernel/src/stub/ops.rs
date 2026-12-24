@@ -1291,6 +1291,15 @@ pub fn curves3d_tool(_body: &Body, _faces: &[usize], _wires: Vec<Vec<PathSeg>>, 
     refused("curves3d tool")
 }
 
+/// `tool` with each closed 3D curve that lies on the faces `faces` of `body` cutting them along
+/// itself only, not where its sweep meets them again; `None` where that changes no curve.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curves3d_on_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool<'static>) -> Result<Option<SplitTool<'static>>> {
+    refused("curves3d on faces")
+}
+
 /// `tool`, a prism run on past the surface of `face` of `target`, cut at that surface carried on
 /// past the face's edges (a plane without end, a cylinder, cone, sphere or torus along its
 /// surface), keeping the pieces that start at `start`: no on-face test, as the whole profile ends
@@ -1785,6 +1794,14 @@ pub fn untrim(
     _in_place: bool,
 ) -> Result<Body> {
     refused("untrim")
+}
+
+/// Face `face` trimmed back from its edges by `distance` along it, keeping the regions `keep` picks.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn inset_face(_body: &Body, _face: usize, _distance: f64, _keep: &[Vec3], _tolerance: f64) -> Result<Body> {
+    refused("inset surface")
 }
 
 /// An offset of an edge or curves along face `face`, `distance` toward `toward`.
