@@ -405,9 +405,8 @@ native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
 For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
-window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
-window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
-closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
+window's graphics device lost on the next frame, as a driver reset is reported. The app makes a
+new device and keeps the designs as they are. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
 devices replaced this session), `software` (the session now draws on the software renderer),
 `preparing` (the 3D view's pipelines are still being built) and `drawing` (the view built its model
 scene and the pipelines took it).
@@ -472,15 +471,23 @@ channel changes neither for a normal launch.
 
 ### Finding the port
 
-Each app that opens its channel writes the port to a discovery file beside the token files,
-`control/current.port` (same folders and permissions as below), and removes it at exit if no later
-app has replaced it: it names another port, or another app now holds that port's token file (two
-Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
-the port, never the token. `solidcraft-cli mcp` with no
-arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
-other arguments still decide first. With several windows open, the most recently started one is
-the one found; use `--connect` for another.
+Each app's own files decide which app a program finds. Each app that opens its channel writes
+`<port>.token` and `<port>.pid` ([Token](#token)), and its `<port>.pid` ends with the word
+`control`. `solidcraft-cli mcp` with no arguments reads these files. It keeps the apps whose
+process still runs and whose port listens, and bridges to the one whose token file is newest: the
+app started last. Files that end without `control` (the agent chat's own endpoint) are never
+taken. With no app running, or with `--headless`, it runs a session of its own.
+`--connect HOST:PORT` (only an address on this machine: loopback or `localhost`) and the other
+arguments still decide first. With several windows open, use `--connect` for another one than the
+one started last.
+
+Each app also writes its port to a discovery file beside the token files,
+`control/current.port` (same folders and permissions as below), for programs that read it. It
+removes the file at exit if no later app has replaced it: the file names another port, or another
+app now holds that port's token file (two Flatpak windows, each with its own loopback, can listen
+on the same port number). It holds only the port, never the token. `solidcraft-cli mcp` reads it
+only when it finds no running app from the files that end with `control`, as with an app from
+before that word was written. It then checks that something listens on that port.
 
 Requests are one line `{"id": …, "method": "…", "params": {…}}`; replies are described below. Each request is one line `{"id": …, "method": "…", "params": {…}}`; each reply is one
 line `{"id": …, "ok": true, "result": …}` or `{"id": …, "ok": false, "error": "…"}`. Requests are
@@ -508,7 +515,8 @@ keeps it, but a custom folder gets no token file, and clients then need
 removed when the app exits, unless another launch has written its own token there since, and the
 next launch writes a new token. The token file's path is
 printed to stderr at start-up. Beside it, `<port>.pid` holds the app's process id (and, on Linux,
-its start time).
+its start time). For the app's control channel the line ends with the word `control`; a reader
+ignores fields it does not know.
 
 An app that is force-quit can't remove its files, so a later client may send that launch's token.
 When the app refuses it, `solidcraft-cli mcp` names the token file it read and when it was
