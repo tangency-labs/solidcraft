@@ -6668,7 +6668,7 @@ fn arc_wall_37809(end: f64, turn: f64, scale: f64) -> Region2 {
 /// arc from the corner to the contact and back along the round to the wall (the wall, on y = 0,
 /// adds nothing).
 fn taken_37809(r: f64) -> (f64, f64) {
-    let (cx, cy) = (12.894_725_080_699_686, 3.0);
+    let (cx, cy) = (12.894_725_080_699_686_f64, 3.0_f64);
     let (dx, dy) = (14.0 - cx, -cy);
     let (radius, start) = ((dx * dx + dy * dy).sqrt(), dy.det_atan2(dx));
     let sin = (r - cy) / (radius - r);
