@@ -169,6 +169,13 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
     Some((view_at(objects, pointer, at)?, pointer))
 }
 
+// As in navigation::handle, a latched tool takes precedence over a mapped left
+// drag. Orbit can stay latched after leaving Design and permits sheet edits.
+fn camera_drag(app: &SolveApp) -> bool {
+    use crate::viewport::NavMode;
+    matches!(app.viewport.nav.or(app.viewport.primary_nav), Some(NavMode::Pan | NavMode::Zoom))
+}
+
 pub(super) fn owns_drag(
     app: &SolveApp,
     response: &egui::Response,
@@ -182,7 +189,7 @@ pub(super) fn owns_drag(
     // With the Dimension tool in hand what is placed on the sheet still drags, as a sketch's
     // dimension text does; a view does not.
     let tool = drawing_workspace::placing_dimension(app);
-    !matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom))
+    !camera_drag(app)
         && !drawing_workspace::placing_view(app)
         && !drawing_workspace::placing_note(app)
         && !drawing_workspace::placing_balloon(app)
@@ -536,7 +543,7 @@ impl Canvas<'_> {
             crate::tool_modifiers::selection_click(crate::tool_modifiers::Held::from_modifiers(mods), app.preferences.selection_shift_add_only);
         // The Dimension tool leaves what is placed on the sheet draggable, as the sketch's does.
         let tool = placing && drawing_workspace::placing_dimension(app);
-        let navigating = matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom));
+        let navigating = camera_drag(app);
         if navigating {
             state.drag = None;
             state.region = None;
@@ -623,8 +630,16 @@ impl Canvas<'_> {
                 crate::viewport::select(app, Some(pick(self.drawing.id, view)), false, false);
             }
             state.drag = Some(Drag { view, from, pointer, revision: app.session.revision });
+        } else if self.response.clicked()
+            && let Some(mark) = self.auto_mark_clicked(app)
+        {
+            // An automatic centre mark or line inside its view is picked on its own (#34859).
+            super::auto_marks::pick(app, mark);
         } else if self.response.clicked() {
             // The model's click: replace, or add and toggle with Shift and Ctrl; nothing clears.
+            if !add {
+                super::auto_marks::clear(app);
+            }
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             let only = sole_selected_balloon(app, self.drawing);
             let hit = hover
@@ -720,6 +735,20 @@ impl Canvas<'_> {
         app.drawing_workspace.page.view_tools = state;
     }
 
+    /// The automatic centre mark or line a click lands on: one under the pointer inside its view,
+    /// with no balloon tip or object placed on the view over it.
+    fn auto_mark_clicked(&self, app: &SolveApp) -> Option<drawing_scene::AutoMarkState> {
+        let point = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point))?;
+        if balloon_tip_at(self.balloons, sole_selected_balloon(app, self.drawing), point, self.at).is_some() {
+            return None;
+        }
+        let paper = self.at.paper(point);
+        if drawing_scene::hit(self.objects, paper, HOVER_BAND / self.at.scale).is_some_and(|hit| hit.kind != ObjectKind::View) {
+            return None;
+        }
+        super::auto_marks::at(app, paper, self.at)
+    }
+
     /// The selection as the shared drag moves it: each selected thing of the drawing, each moving its
     /// own place by `drawing.object.move`, which takes what sits on a selected view along with it once.
     fn group(&self, app: &SolveApp) -> Vec<(crate::dim_view::Dragged, Vec2)> {
@@ -760,16 +789,14 @@ impl Canvas<'_> {
         let groups = preview_moves(self.drawing, self.objects, &owners, way);
         if let Some(marks) = &page.marks {
             let ppp = self.painter.ctx().pixels_per_point();
+            let gpu = app.mesh_pictures.as_ref();
             for (slot, (went, group)) in groups.iter().enumerate() {
                 let shifted = OnScreen { target: self.at.target - *went, ..self.at };
                 let visible = shifted.visible(self.painter.clip_rect());
                 // The first group goes the whole way, with a label dragged by itself; the others go as
                 // their views went.
-                if slot == 0 {
-                    marks.paint_dragged(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, &labels, t.accent);
-                } else {
-                    marks.paint_dragged_group(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, &[], t.accent, slot);
-                }
+                let labels: &[u64] = if slot == 0 { &labels } else { &[] };
+                marks.paint_dragged_group(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, labels, t.accent, slot, gpu);
             }
             marks.keep_dragged_groups(groups.len());
         }
