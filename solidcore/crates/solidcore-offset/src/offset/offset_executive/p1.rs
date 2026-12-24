@@ -2089,11 +2089,26 @@ impl OffsetExecutive {
         apex: crate::math::Point3,
         notifications: Option<&mut NotifyState<'_>>,
     ) -> Result<()> {
-        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
-        use crate::offset::construction::mitres::edges::{collapsed_rail, curve_to_bspline_rail};
         let curve = present(edge::curve(original_brep, edge)?, NO_OFFSET)?.clone();
         let interval = edge::interval(original_brep, edge)?;
-        let rail = curve_to_bspline_rail(kernel, &curve, interval)?;
+        self.build_wall_to_point(kernel, &curve, interval, apex, notifications)
+    }
+
+    /// Not upstream: the closing face ruled from `curve` over `interval` to the one point
+    /// `apex`, added to the offset B-rep. The rail collapsed onto the point keeps the
+    /// curve's degree, knots and weights, so the face is the exact ruled surface between
+    /// them.
+    pub(super) fn build_wall_to_point(
+        &mut self,
+        kernel: &mut Kernel,
+        curve: &Curve,
+        interval: Extent1d,
+        apex: crate::math::Point3,
+        notifications: Option<&mut NotifyState<'_>>,
+    ) -> Result<()> {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::offset::construction::mitres::edges::{collapsed_rail, curve_to_bspline_rail};
+        let rail = curve_to_bspline_rail(kernel, curve, interval)?;
         let to_apex = collapsed_rail(&rail, apex)?;
         let ruled = BSplineSurface::create_ruled_surface(&rail, &to_apex, SurfParamType::U)?;
         let new_surface = Surface::from(ruled);
