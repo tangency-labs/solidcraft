@@ -467,6 +467,23 @@ fn transform_face_tracks_the_retrimmed_cap_and_the_stationary_floor() {
     }
 }
 
+/// DM-1.1 (tangency-labs/solidcraft#16449): the top of the 40 x 30 x 20 block moved down 25 is
+/// refused, and the words say where: the 20 long side edges close at 20 / 25 = 80 % of the
+/// move, 20 mm of the 25 mm, at a corner of the block halfway up (z = 10).
+#[test]
+fn transform_face_refusal_names_the_edge_that_closes_and_how_far_the_move_gets() {
+    let b = cube();
+    let top = Vec3::new(20.0, 15.0, 20.0);
+    let e = crate::transform_face(&b, top, Vec3::Z * -25.0, top, Vec3::Z, 0.0).unwrap_err().to_string();
+    // the enclosure's low end is within 25 * 1e-9 below 20, so the bound reads 19.999999 or 20
+    assert!(
+        e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 19.999999 mm keeps it)")
+            || e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 20 mm keeps it)"),
+        "{e}"
+    );
+    assert!(e.contains(", 10), between faces "), "{e}");
+}
+
 #[test]
 fn transform_face_noop_records_identity_over_the_rounded_input() {
     let b = cube();
@@ -1352,8 +1369,11 @@ mod smlib {
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::NotCertified { distance: -0.5 }), "the kernel could not tell whether a face moved in that far would fold over itself"),
-            (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
-            (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes }), "an edge of the wall closes to nothing"),
+            (typed(Why::EdgeVanishes { closes: None }), "an edge of the wall closes to nothing"),
+            (
+                SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes { closes: None } }),
+                "an edge of the wall closes to nothing",
+            ),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
             (
                 typed(Why::LoopGapUncertified),
@@ -1486,8 +1506,9 @@ mod smlib {
         };
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
         let refusal = closed_shell_refusal(&b, 3.0);
-        let vanishes =
-            |r: &solidcore_ops::Error| matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes, .. });
+        let vanishes = |r: &solidcore_ops::Error| {
+            matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
+        };
         assert!(
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"

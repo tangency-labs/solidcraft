@@ -253,6 +253,7 @@ const ANSWERING: &[&str] = &[
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
+    "curve_face_side_gap_bound",
     "area",
     "is_manifold_solid",
     "tagged",
@@ -462,6 +463,7 @@ fn every_entry_point_answers() {
     says("edge_face_distance", a.edge_face_distance(0, 0));
     let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
     says("curve_face_gap_bound", a.curve_face_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
+    says("curve_face_side_gap_bound", a.curve_face_side_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
     says("area", a.area(1e-6));
     says("is_manifold_solid", a.is_manifold_solid());
     says("history", says("tagged", a.tagged(0)).unwrap().history());
