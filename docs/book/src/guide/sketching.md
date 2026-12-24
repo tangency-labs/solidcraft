@@ -9,6 +9,7 @@ plane the sketch will lie on before you click.
 **Finish Sketch** returns to the model. **Cancel Sketch** (`sketch.cancel`) returns without
 keeping what changed since the sketch was created or opened for editing: a new sketch is removed,
 an edited one goes back to how it was, as one step that Undo brings back.
+After Finish Sketch, Undo takes back what you did in the sketch one change at a time.
 
 ## Step by step
 

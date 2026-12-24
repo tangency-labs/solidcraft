@@ -2721,7 +2721,9 @@ fn finishing_a_sketch_opened_on_a_worker_reports_failures_and_keeps_the_undo_bou
     let finish = run(&mut s, "sketch.finish", json!({}));
     assert_eq!(finish["failing"][0]["feature"], "Extrude1");
     assert_eq!(s.doc.marker, None);
-    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(s.undo.len(), steps + 2, "the deletion and the line, one step each");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 3, "only the line is taken back");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc, before);
 }
@@ -2764,11 +2766,16 @@ fn finishing_a_temporary_sketch_edit_at_the_undo_limit_keeps_the_original_design
     }
     run(&mut s, "sketch.finish", json!({}));
     assert!(s.undo.len() <= crate::MAX_UNDO);
-    run(&mut s, "edit.undo", json!({}));
+    for curves in [5, 4] {
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.sketch(id).unwrap().curves.len(), curves);
+        assert_eq!((s.active_sketch, s.doc.marker), (None, None));
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
     assert_eq!(s.doc.to_json(), before);
-    assert_eq!(s.active_sketch, None);
-    assert_eq!(s.model.state().bodies.len(), 1);
-    run(&mut s, "edit.redo", json!({}));
+    for _ in 0..2 {
+        run(&mut s, "edit.redo", json!({}));
+    }
     assert_eq!(s.doc.marker, None);
     assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
 }
@@ -2879,6 +2886,48 @@ fn undo_after_another_edit_finished_the_sketch_takes_back_one_change() {
     assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 4, "the other change is taken back too");
 }
 
+/// #30861: Undo after Finish Sketch takes back one change of the edit, so drawing something new
+/// then loses that change alone, not all that was drawn since Edit Sketch. The design is whole
+/// after every step (#10691): the sketch closed, the solid built.
+#[test]
+fn undo_after_finish_sketch_takes_back_one_change_of_the_edit() {
+    // As the app opens the sketch, and as a script does.
+    for params in [json!({"restore_marker": null}), json!({})] {
+        let (mut s, id) = sketch_below_a_solid();
+        let curves = |s: &Session| s.doc.sketch(id).unwrap().curves.len();
+        let edit = |s: &mut Session| {
+            let mut params = params.clone();
+            params["sketch"] = json!(id);
+            run(s, "sketch.edit", params);
+        };
+        let line = |s: &mut Session, y: i32| run(s, "sketch.line", json!({"points": [[0, y], [10, y]]}));
+        edit(&mut s);
+        for y in [20, 30, 40] {
+            line(&mut s, y);
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(curves(&s), 7);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(curves(&s), 6, "one line is taken back");
+        assert_eq!((s.active_sketch, s.doc.marker), (None, None));
+        assert_eq!(s.model.state().bodies.len(), 1);
+        // Something new ends Redo, as always: only the line undone is gone.
+        edit(&mut s);
+        line(&mut s, 50);
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(s.execute("edit.redo", &json!({})).is_err());
+        assert_eq!(curves(&s), 7, "the first two lines are still there");
+
+        for left in [6, 5, 4] {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(curves(&s), left);
+            assert_eq!((s.active_sketch, s.doc.marker), (None, None));
+            assert_eq!(s.model.state().bodies.len(), 1);
+        }
+    }
+}
+
 /// #14010: a sketch with features after it, opened by `sketch.edit` without `restore_marker`
 /// (as MCP calls it), is edited with the timeline rolled to it: each sketch command evaluates up
 /// to the sketch only, and the later features are rebuilt once, at Finish. A save made during the
@@ -2918,18 +2967,20 @@ fn editing_a_mid_timeline_sketch_rebuilds_later_features_once_at_finish() {
     assert_eq!(s.doc.marker, None);
     assert_eq!(s.model.state().bodies.len(), bodies);
     assert!(s.model.results.iter().all(|r| !r.stale && !r.skipped));
-    let undone = run(&mut s, "edit.undo", json!({}));
-    assert_eq!(undone["undone"], "Edit Sketch");
-    assert_eq!(undone["undone_steps"], 2);
-    assert!(unchanged(&s), "the edit is one Undo step");
-    assert_eq!(s.active_sketch, None);
-    assert_eq!(s.model.state().bodies.len(), bodies);
-    let redone = run(&mut s, "edit.redo", json!({}));
-    assert_eq!(redone["redone"], "Edit Sketch");
-    assert_eq!(redone["redone_steps"], 2);
-    let undone_again = run(&mut s, "edit.undo", json!({}));
-    assert_eq!(undone_again["undone"], "Edit Sketch");
-    assert_eq!(undone_again["undone_steps"], 2);
+    // Each line is a step of its own, and every step shows the whole design (#30861).
+    let steps = |s: &mut Session, command: &str, curves: [usize; 2]| {
+        for curves in curves {
+            let reply = run(s, command, json!({}));
+            assert!(reply.get("undone_steps").is_none() && reply.get("redone_steps").is_none(), "{reply}");
+            assert_eq!(s.doc.sketch(id).unwrap().curves.len(), curves, "{command}");
+            assert_eq!((s.active_sketch, s.doc.marker), (None, None), "{command}");
+            assert_eq!(s.model.state().bodies.len(), bodies, "{command}");
+        }
+    };
+    steps(&mut s, "edit.undo", [5, 4]);
+    assert!(unchanged(&s), "the edit is taken back");
+    steps(&mut s, "edit.redo", [5, 6]);
+    steps(&mut s, "edit.undo", [5, 4]);
 
     // Cancel puts the timeline back as well, a save during the edit included.
     run(&mut s, "sketch.edit", json!({"sketch": id}));
@@ -3470,12 +3521,16 @@ fn failed_save_keeps_temporary_sketch_history(finish: bool) {
                 assert_eq!((s.active_sketch, s.doc.marker), (None, None));
                 assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
                 run(&mut s, "edit.undo", json!({}));
+                assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 5, "{command}/{writer_error}: one line is taken back");
+                assert_eq!((s.active_sketch, s.doc.marker), (None, None));
+                run(&mut s, "edit.undo", json!({}));
                 assert_eq!(
                     s.doc.to_json(),
                     entry_document,
-                    "{command}/{writer_error}: one Undo takes back the complete edit (anchor survived: {same_anchor})"
+                    "{command}/{writer_error}: Undo takes back the complete edit (anchor survived: {same_anchor})"
                 );
                 assert_eq!(s.active_sketch, None);
+                run(&mut s, "edit.redo", json!({}));
                 run(&mut s, "edit.redo", json!({}));
                 assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
             } else {

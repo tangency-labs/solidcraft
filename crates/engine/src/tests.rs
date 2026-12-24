@@ -5372,8 +5372,8 @@ fn section_changes_undo_and_redo() {
     assert_eq!(s.section_state(), cut);
 }
 
-/// A section changed while Edit Sketch is open stays undoable once the sketch is finished: the
-/// one Edit Sketch step brings it back, alone or with the sketch's own changes.
+/// A section changed while Edit Sketch is open stays undoable once the sketch is finished: its
+/// step brings it back, alone or before one of the sketch's own changes.
 #[test]
 fn a_section_changed_inside_edit_sketch_is_undone_with_its_step() {
     for drawn in [false, true] {
@@ -5391,10 +5391,17 @@ fn a_section_changed_inside_edit_sketch_is_undone_with_its_step() {
         run(&mut s, "sketch.finish", json!({}));
         let cut = s.section_state();
         assert_ne!(cut, before, "drawn={drawn}");
-        assert_eq!(s.undo.len(), steps + 1, "drawn={drawn}: one Edit Sketch step");
+        let made = 1 + usize::from(drawn);
+        assert_eq!(s.undo.len(), steps + made, "drawn={drawn}: one step each");
+        if drawn {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((s.section_state(), s.doc.to_json()), (cut.clone(), doc.clone()), "only the line is taken back");
+        }
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((s.section_state(), s.doc.to_json()), (before, doc), "drawn={drawn}: the section is back");
-        run(&mut s, "edit.redo", json!({}));
+        for _ in 0..made {
+            run(&mut s, "edit.redo", json!({}));
+        }
         assert_eq!(s.section_state(), cut, "drawn={drawn}");
     }
 }
