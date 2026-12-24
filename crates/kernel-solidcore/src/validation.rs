@@ -408,14 +408,19 @@ const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
 /// it kept is trimmed back to its face before the check (`solidcore_ops::boolean`), so it never
 /// comes here. Any other refusal is `detail` as it is.
 pub(crate) fn with_fold_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
-    let operand_folds = checks.iter().any(|c| c.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST)));
-    if !(detail.contains(FOLD_TEST) && operand_folds) {
+    if !(detail.contains(FOLD_TEST) && checks.iter().any(folds)) {
         return detail.to_string();
     }
     format!(
         "{}\nAn operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.",
         detail.trim_end()
     )
+}
+
+/// Whether `check`, of an operand, fails the test of a surface that folds back on itself
+/// ([`FOLD_TEST`]).
+pub(crate) fn folds(check: &solidcraft_smlib::Result<solidcraft_smlib::CheckReport>) -> bool {
+    check.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST))
 }
 
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where

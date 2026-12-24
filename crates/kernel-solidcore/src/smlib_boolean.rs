@@ -61,7 +61,28 @@ mod smlib {
         let contacts =
             || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r));
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| with_fold_named(e, &[a, b])) }
+    }
+
+    /// `e`, the refusal of a union of `operands`, with what to change where the union lost material
+    /// (`solidcore_ops::Error::UnionLostMaterial`) and one of them folds through itself: a sweep
+    /// round a bend tighter than its profile does, and the union then drops what lies past the
+    /// fold (#38554). Any other refusal is `e` as it is, and no operand is checked for it.
+    fn with_fold_named(e: KernelError, operands: &[&Body]) -> KernelError {
+        match e {
+            KernelError::Wrapper { call, mut error, note } if error.words.contains("the union lost material") => {
+                let folded = operands.iter().any(|b| {
+                    smlib_operand_ordered(b).is_ok_and(|(s, _)| crate::validation::folds(&s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))))
+                });
+                if folded {
+                    error.words.push_str(
+                        ". One of the bodies folds through itself (a sweep whose profile reaches past the tightest bend of its path does): make the profile smaller than that bend",
+                    );
+                }
+                KernelError::Wrapper { call, error, note }
+            }
+            e => e,
+        }
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -277,7 +298,7 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| with_fold_named(e, bodies)) }
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
