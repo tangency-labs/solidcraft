@@ -1833,8 +1833,9 @@ mod tests {
 
     /// #38598: `extend-two-trimmed-ends-follow-the-bend-0.70.0.sc`, saved by 0.70.0, is the sheet above
     /// with both ends 3 further in tangent mode. 0.70.0 carried them on round the bends, to
-    /// 45° + 3 / 5 rad about (±12.928932, -5). It opens as saved, says that it came out differently, and
-    /// Undo shows both ends flat: from (±16.464466, -1.464466) 3 further at 45° down. The area is the
+    /// 45° + 3 / 5 rad about (±12.928932, -5). It opens as saved. Once checked, it says that it came out
+    /// differently and shows both ends flat: from (±16.464466, -1.464466) 3 further at 45° down. A body
+    /// from a linked STEP file, as this one, is not kept as saved: it follows its file. The area is the
     /// same either way.
     #[test]
     fn two_trimmed_ends_0_70_0_carried_on_round_the_bends_run_off_flat_when_rebuilt() {
@@ -1854,9 +1855,7 @@ mod tests {
         run(&mut opened, "doc.open", json!({"path": path}));
         is(&mut opened, round, "shown as it was saved at first");
         let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("W came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
-        is(&mut opened, round, "kept as saved");
-        run(&mut opened, "edit.undo", json!({}));
+        assert!(said.contains("W came out differently") && said.contains("shown as rebuilt"), "{said}");
         is(&mut opened, flat, "rebuilt");
     }
 
