@@ -861,6 +861,43 @@ pub fn loop_without_short_pieces(segs: &[Seg2], reach: f64) -> Vec<Seg2> {
     out
 }
 
+/// `segs`, a closed loop, each starting where the one before ends: where two stand more than `met`
+/// apart and no more than `reach`, the next one's start moves to the end before it, or, where that
+/// one is an arc, which would leave its circle, the one before runs to its start. Two arcs stay.
+/// Planar booleans that take points `reach` apart for one join two outlines there and leave their
+/// curves as they are (#37189).
+pub fn loop_with_ends_met(segs: &[Seg2], met: f64, reach: f64) -> Vec<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    let mut out = segs.to_vec();
+    let n = out.len();
+    if n < 2 {
+        return out;
+    }
+    let arc = |s: &Seg2| matches!(s, Seg2::Arc { .. });
+    for k in 0..n {
+        let next = (k + 1) % n;
+        let (Some(before), Some(after)) = (out.get(k).copied(), out.get(next).copied()) else {
+            continue;
+        };
+        let (end, start) = (seg_end(&before), seg_start(&after));
+        let gap = end.dist(start);
+        if !(gap > met && gap <= reach) {
+            continue;
+        }
+        let (at, joined) = if !arc(&after) {
+            (next, seg_with_end_at(&after, end, true))
+        } else if !arc(&before) {
+            (k, seg_with_end_at(&before, start, false))
+        } else {
+            continue;
+        };
+        if let Some(slot) = out.get_mut(at) {
+            *slot = joined;
+        }
+    }
+    out
+}
+
 /// `segs`, a closed loop, with the junction at each segment's end where `moves` has it, until no
 /// segment ends more than `near` from where it should by `off` (given the junction's place and the
 /// segment's end), turns back or shrinks to nothing: a segment that would leaves the junctions at
@@ -1386,6 +1423,40 @@ mod tests {
         assert!((b.x - (1e6 + half)).abs() < 1e-9 && b.y == 0.0, "{b:?}");
         let [a, b] = line_meets_circle(o, Vec2::new(0.0, 1.0), Vec2::new(0.0, 5.0), 2.0).unwrap();
         assert_eq!((a, b), (Vec2::new(0.0, 3.0), Vec2::new(0.0, 7.0)));
+    }
+
+    /// A square whose third side starts 5e-6 past the second's end starts there instead, and
+    /// nothing else moves. A gap of 5e-8 (met) and one of 5e-5 (no joint) stay. A line before an
+    /// arc runs on to the arc's start; two arcs stay as they are.
+    #[test]
+    fn a_loops_ends_meet_where_a_hair_parts_them() {
+        let v = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let square = |gap: f64| {
+            vec![
+                line(v(0.0, 0.0), v(4.0, 0.0)),
+                line(v(4.0, 0.0), v(4.0, 4.0)),
+                line(v(4.0 - gap, 4.0), v(0.0, 4.0)),
+                line(v(0.0, 4.0), v(0.0, 0.0)),
+            ]
+        };
+        let met = |segs: &[Seg2]| loop_with_ends_met(segs, 1e-7, 2e-5);
+        assert_eq!(met(&square(5e-6)), square(0.0));
+        for gap in [0.0, 5e-8, 5e-5] {
+            assert_eq!(met(&square(gap)), square(gap));
+        }
+        let half = |start: f64, y: f64| Seg2::Arc {
+            center: v(0.0, y),
+            radius: 2.0,
+            start,
+            sweep: std::f64::consts::PI,
+        };
+        let disc = [line(v(-2.0, 0.0), v(2.0 - 5e-6, 0.0)), half(0.0, 0.0)];
+        let got = met(&disc);
+        assert_eq!(got[1], disc[1]);
+        assert_eq!(seg_end(&got[0]), seg_start(&disc[1]));
+        let arcs = [half(0.0, 0.0), half(std::f64::consts::PI, 5e-6)];
+        assert_eq!(met(&arcs), arcs);
     }
 
     /// A square with an edge 6e-7 long in a side loses it, the side before running on, wherever the

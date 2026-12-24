@@ -2775,6 +2775,22 @@ fn a_slanted_drill_through_a_bend_is_cut_as_before() {
     }
 }
 
+/// Two holes of radius 1.01 that overlap inside a bend of radius 6, at x 30 and 31.89: where their
+/// outlines cross, each has a corner, a millionth of a millimeter from the other's. The joined
+/// outline is closed there. The volume is the strips' of the hole nearer in x, summed over x.
+#[test]
+fn two_holes_that_overlap_inside_a_bend_are_cut() {
+    let mut s = session();
+    rule(&mut s, "Wide", T, 0.33, 6.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30, "angle": "90 deg"}));
+    for x in [30.0, 31.89] {
+        run(&mut s, "solid.cylinder", json!({"radius": 1.01, "height": 28, "base": [x, 4.391, -10], "axis": "Z", "operation": "cut"}));
+    }
+    assert!((exact_volume(&s) - 16973.2651).abs() < 0.01, "{}", exact_volume(&s));
+}
+
 /// A cone through a bend of 45 degrees, whose wall turns from widening the hole to narrowing it
 /// along two folds 2 mm long: it is cut, to the volume worked out as the slanted drills' above. A
 /// curve through the three points such a fold was followed at ran wide of the cone's own edge, and
@@ -2945,15 +2961,17 @@ fn a_cut_that_lands_on_a_6_mm_wall_keeps_that_wall() {
     assert!((max_z - 6.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
 }
 
-/// A slanted hole through the bend of [`bent_wall`]. SolidCraft 0.69.0 and main both build it and
-/// measure 17287.6487 mm³. A region step that cannot work the shadow out keeps the shadow, so
-/// this cut still builds.
+/// A slanted hole through the bend of [`bent_wall`] still builds: a region step that cannot work
+/// the shadow out keeps the shadow. Its volume is worked out apart from the kernel: each point of
+/// the flat goes where the hole meets the sheet's thickness anywhere over it, summed over squares.
+/// That takes 54.8382 mm³ of the part's 16400 + 300π = 17342.4778 (SolidCraft 0.69.0 took
+/// 0.009 less, its curves farther from the hole's edge).
 #[test]
 fn a_slanted_hole_through_the_bend_builds_as_before() {
     let mut s = bent_wall();
     run(&mut s, "solid.cylinder", json!({"base": [60, 46, 8], "radius": 1.5, "height": 60, "axis": [-0.8660254, 0, -0.5], "operation": "cut"}));
     let got = exact_volume(&s);
-    let want = 17287.6487;
+    let want = 17287.6396;
     assert!((got - want).abs() < 1e-3, "the slanted hole builds: {got} vs {want}");
     let (_, max_y, max_z, _) = plate_bounds(&s);
     assert!((max_z - 40.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");

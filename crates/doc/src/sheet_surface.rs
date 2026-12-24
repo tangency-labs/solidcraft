@@ -462,6 +462,18 @@ fn halved(mut pieces: Pieces, work: &mut FlatWork) -> Pieces {
     Regions { geometry, origins }
 }
 
+/// Closes the outlines of `regions` where a boolean left them open by more than the sew joins
+/// ([`CLEAR`]): where two cuts' outlines cross at a corner of each, a hair apart, it takes the
+/// corners for one and leaves the curves short of each other, and the folded faces would not close
+/// there (#37189).
+fn ends_met(regions: &mut [Region2]) {
+    let met = |l: &mut Loop2| l.segs = cad_geom::sketch::loop_with_ends_met(&l.segs, CLEAR, ON_LINE);
+    for r in regions {
+        met(&mut r.outer);
+        r.holes.iter_mut().for_each(met);
+    }
+}
+
 /// `pieces` less `cuts`, joined first: what each piece leaves, each a piece of the same kind.
 fn cut_from(mut pieces: Pieces, cuts: &[&Region2], work: &mut FlatWork) -> Result<Pieces> {
     if !charge_sources(work, pieces.origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 1, false) {
@@ -470,12 +482,14 @@ fn cut_from(mut pieces: Pieces, cuts: &[&Region2], work: &mut FlatWork) -> Resul
     if cuts.is_empty() {
         return Ok(pieces);
     }
-    let cuts = stage("joining what is cut from the flat", planar_union(Regions::unknown(cuts.iter().map(|c| (*c).clone()).collect()), work))?;
+    let mut cuts = stage("joining what is cut from the flat", planar_union(Regions::unknown(cuts.iter().map(|c| (*c).clone()).collect()), work))?;
+    ends_met(&mut cuts.geometry);
     let mut out = Vec::with_capacity(pieces.geometry.len());
     let mut origins = Vec::new();
     for (k, (piece, region)) in pieces.geometry.into_iter().enumerate() {
         let source = pieces.origins.get(k).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
-        let cut = stage("cutting the flat", boolean_past_holes(&[region], &cuts.geometry, BoolOp::Cut, &[source], &cuts.origins, work))?;
+        let mut cut = stage("cutting the flat", boolean_past_holes(&[region], &cuts.geometry, BoolOp::Cut, &[source], &cuts.origins, work))?;
+        ends_met(&mut cut.geometry);
         out.extend(cut.geometry.into_iter().map(|r| (piece, r)));
         origins.extend(cut.origins);
     }
