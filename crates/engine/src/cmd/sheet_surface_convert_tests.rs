@@ -38,7 +38,7 @@ fn recognize(s: &Session, name: &str, rule: ConvertRule, bends: &[[f64; 3]], ski
     let Some(mb) = state.bodies.iter().find(|b| b.name == name) else { panic!("no body {name}") };
     let v = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
     let skip: Vec<Vec3> = skip.iter().map(v).collect();
-    let faces = SheetFaces::Sheet { face: None, skip: &skip };
+    let faces = SheetFaces::Sheet { face: None, skip: &skip, keep_radii: false };
     convert_surfaces(mb, &fixed(rule), &bends.iter().map(v).collect::<Vec<_>>(), faces, &[], false, &solidcraft_doc::IDENTITY)
 }
 

@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "sheet.recognize.keep_radii": "الإبقاء على أنصاف الأقطار المنمذجة",
+    "sheet.recognize.keep_radii_hint": "تحتفظ كل ثنية بنصف القطر الداخلي الذي نُمذجت به. وإلا تأخذ كل الثنيات نصف قطر القاعدة."
+  },
+  "en": {
+    "sheet.recognize.keep_radii": "Keep Modeled Radii",
+    "sheet.recognize.keep_radii_hint": "Each bend keeps the inside radius it was modeled with. Otherwise every bend takes the rule's radius."
+  },
+  "he": {
+    "sheet.recognize.keep_radii": "שמירת הרדיוסים הממודלים",
+    "sheet.recognize.keep_radii_hint": "כל כיפוף שומר על הרדיוס הפנימי שבו מודל. אחרת כל הכיפופים מקבלים את הרדיוס של הכלל."
+  },
+  "ja": {
+    "sheet.recognize.keep_radii": "モデリングされた半径を保持",
+    "sheet.recognize.keep_radii_hint": "各曲げは、モデリングされた内側半径を保ちます。オフの場合、すべての曲げがルールの半径になります。"
+  },
+  "vi": {
+    "sheet.recognize.keep_radii": "Giữ bán kính đã dựng",
+    "sheet.recognize.keep_radii_hint": "Mỗi chỗ uốn giữ bán kính trong đã dựng. Nếu không, mọi chỗ uốn dùng bán kính của quy tắc."
+  },
+  "zh": {
+    "sheet.recognize.keep_radii": "保留建模的半径",
+    "sheet.recognize.keep_radii_hint": "每个折弯保留其建模时的内侧半径。否则所有折弯都采用规则的半径。"
+  }
+}
