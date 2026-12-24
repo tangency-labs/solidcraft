@@ -159,7 +159,11 @@ fn a_chamfer_over_part_of_a_low_tube_leaves_no_space_over_it() {
             let t = (f64::from(i) + 0.5) * wide;
             // (past the chamfer's own foot at 3 the tube does not reach: 1.8 + 0.9 = 2.7)
             let y = 2.5 + t;
-            if y >= 2.7 { 0.0 } else { 2.0 * (0.81 - (y - 1.8) * (y - 1.8)).max(0.0).sqrt() * t * wide }
+            if y >= 2.7 {
+                0.0
+            } else {
+                2.0 * (0.81 - (y - 1.8) * (y - 1.8)).max(0.0).sqrt() * t * wide
+            }
         })
         .sum();
     let bore = PI * 0.16;
@@ -257,4 +261,29 @@ fn a_chamfer_over_a_blind_hole_up_into_the_wall_leaves_no_space() {
     };
     let (built, expected) = (part(true), part(false));
     assert!((built - expected).abs() < 1e-6, "{built} against {expected}");
+}
+
+/// A hole 4 deep in the floor, 0.4 from the foot of a wall that leans over it at 70 degrees, whose cut
+/// goes on 1 above the floor and nicks the wall. It lies wholly under a chamfer of 2 and runs on up
+/// through it: the chamfer adds its triangle less what of that lies over the hole, below the wall and
+/// below the chamfer. Covering the hole, as one that ends at the floor is, would fill it.
+#[test]
+fn a_chamfer_over_a_hole_down_from_a_leaning_wall_keeps_it() {
+    let mut s = Session::default();
+    leaning(&mut s, 70.0);
+    run(&mut s, "solid.cylinder", json!({"radius": 0.3, "height": 5, "base": [12, -0.4, -4], "axis": [0, 0, 1], "operation": "cut"}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 2}));
+    let (sin, cos) = (70_f64.to_radians().det_sin(), 70_f64.to_radians().det_cos());
+    let strips = 20_000_u32;
+    let over_hole: f64 = (0..strips)
+        .map(|i| {
+            let across = 0.3 * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+            let y = 0.4 + across;
+            let height = (y * sin / cos).min((2.0 - y) * sin / (1.0 - cos));
+            height * 2.0 * (0.09 - across * across).sqrt() * 0.6 / f64::from(strips)
+        })
+        .sum();
+    let (built, expected) = (volume(&mut s), before + 30.0 * 2.0 * sin - over_hole);
+    assert!((built - expected).abs() < 1e-5, "{built} against {expected}");
 }

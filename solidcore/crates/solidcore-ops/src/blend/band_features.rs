@@ -351,6 +351,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                     .into_iter()
                     .chain(&run.up)
                     .chain(run.inside.iter().flatten())
+                    .chain(&run.past)
             });
             std::iter::once(&i.probe)
                 .chain(&i.around)
@@ -382,6 +383,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             .filter(|_| read.next().flatten() == Some(PointClass::Outside))
             .collect();
         let mut standing = !island.below.is_empty();
+        let mut ends = true;
         let (mut feet, mut above, mut runs) = (Vec::new(), Vec::new(), Vec::new());
         for run in island.below {
             match read.next().flatten() {
@@ -400,10 +402,13 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                     }
                 }
             }
+            if run.past.is_some() {
+                ends &= read.next().flatten() == Some(PointClass::Inside);
+            }
         }
-        if first == Some(PointClass::Outside) && (standing || bare) {
+        if first == Some(PointClass::Outside) && (standing || (bare && ends)) {
             top.extend(above);
-            // (no tube there: the hole's run ends on the bare face)
+            // (no tube there: the hole ends on the bare face)
             if !standing {
                 top.extend(feet);
             }

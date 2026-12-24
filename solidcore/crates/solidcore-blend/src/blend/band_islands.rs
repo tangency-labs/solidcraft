@@ -300,6 +300,9 @@ pub struct RunOn {
     /// The same three on the hole's side of the wall: open wherever the hole comes out of the blend
     /// along its own axis. `None` on a wall that faces away from the rim's middle: a boss's side.
     pub inside: Option<[Point3; 3]>,
+    /// Beside those, just behind that face: material there means that the hole ends on the face,
+    /// void that it runs on through it.
+    pub past: Option<Point3>,
 }
 
 /// How far from its far face an island's probe lies: a twentieth of the far face's depth
@@ -454,12 +457,14 @@ fn below(
                 continue;
             }
             let at = |share: f64| p + out * (far * share);
-            let foot = p + out * (far - (far * FOOT_STEP).max(4.0 * zone));
+            let short = (far * FOOT_STEP).max(4.0 * zone);
+            let foot = p + out * (far - short);
             let up = [at(PROBE_STEP), at(0.5)];
             points.push(RunOn {
                 foot,
                 up,
                 inside: faces_in.then(|| [up[0] + within, up[1] + within, foot + within]),
+                past: faces_in.then(|| p + out * (far + short) + within),
             });
         }
     }
