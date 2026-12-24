@@ -1,0 +1,84 @@
+# Throwaway: Native Linux tests of one engine change on 32 and on 16 vCPU, with memory and CPU use as notices.
+# Only on this branch; never merged.
+name: Trial of runner sizes
+on:
+  push:
+    branches: [ci/trial-16vcpu]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: Trial tests (${{ matrix.cpu }} vCPU)
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [32, 16]
+    runs-on: blacksmith-${{ matrix.cpu }}vcpu-ubuntu-2404
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      SOLIDCRAFT_GPU: software
+      SOLIDCRAFT_REQUIRE_GPU: "1"
+      VIEWPORT_TEST_GPU: software
+      VIEWPORT_TEST_REQUIRE_GPU: "1"
+      RUST_MIN_STACK: "8388608"
+      ACTION_MATRIX_JOBS: "12"
+      CARGO_INCREMENTAL: "0"
+      PACKAGES: solidcraft solidcraft-cli solidcraft-engine solidcraft-engine-app solidcraft-engine-cam solidcraft-gpu solidcraft-mcp solidcraft-ui-egui solidcraft-web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Size parallel compiles to the job's memory
+        run: scripts/ci/build-jobs.sh
+      - uses: dtolnay/rust-toolchain@1.99.1
+      # Never written back: this branch is not main.
+      - uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        with:
+          key: ${{ github.repository }}-target-v1-tests
+          path: ${{ github.workspace }}/target
+          commit: 'false'
+      - id: target
+        run: python3 -I scripts/ci/warm_target.py prepare --target target
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target/not-cached"
+          key: native-tests
+          cache-targets: "false"
+          save-if: "false"
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      - name: Sample memory and CPU
+        run: |
+          cat > "$RUNNER_TEMP/sample.sh" <<'S'
+          read -r _ u n s i w q sq st _ < /proc/stat; pb=$((u+n+s+q+sq+st)); pt=$((pb+i+w))
+          while sleep 5; do
+            read -r _ u n s i w q sq st _ < /proc/stat; b=$((u+n+s+q+sq+st)); t=$((b+i+w))
+            awk -v b=$((b-pb)) -v t=$((t-pt)) -v c="$(nproc)" '/MemTotal/{m=$2} /MemAvailable/{a=$2} END{printf "%.1f %.2f\n", b/t*c, (m-a)/1048576}' /proc/meminfo
+            pb=$b; pt=$t
+          done
+          S
+          cat > "$RUNNER_TEMP/report.sh" <<'S'
+          awk -v p="$1" -v c="$(nproc)" -v m="$(awk '/MemTotal/{printf "%.0f",$2/1048576}' /proc/meminfo)" '{x+=$1; if($2>g)g=$2; if($1<c/4)l++; if($1>c*0.9)h++} END{if(NR) printf "::notice title=%s on %d vCPU::%.1f min, mean %.1f of %d cores busy, %d%% of the time under a quarter busy, %d%% over 90%% busy, peak memory %.1f of %s GB\n", p, c, NR*5/60, x/NR, c, 100*l/NR, 100*h/NR, g, m}' "$RUNNER_TEMP/s.txt"
+          S
+          echo "::notice title=Disk::warm=${{ steps.target.outputs.warm }}"
+      - name: Build tests
+        run: |
+          bash "$RUNNER_TEMP/sample.sh" > "$RUNNER_TEMP/s.txt" & p=$!
+          rc=0; cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run || rc=$?
+          kill $p; bash "$RUNNER_TEMP/report.sh" Build; exit $rc
+      - name: Run tests
+        run: |
+          picked=; for p in $PACKAGES; do picked="${picked:+$picked | }package(=$p)"; done
+          excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
+          base="(default() & not (binary(action_matrix) & test(=action_matrix_sample))) & ($picked)"
+          bash "$RUNNER_TEMP/sample.sh" > "$RUNNER_TEMP/s.txt" & p=$!
+          rc=0; cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --profile ci --no-tests=pass --ignore-default-filter -E "($base) & not ($excluded)" || rc=$?
+          kill $p; bash "$RUNNER_TEMP/report.sh" Tests
+          if [ "$rc" != 0 ] && [ "$rc" != 100 ]; then exit "$rc"; fi
+          cargo xtask known-failing --junit target/nextest/ci/junit.xml --nextest-exit "$rc"
