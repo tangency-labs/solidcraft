@@ -2337,9 +2337,12 @@ fn joined(quilt: &Quilt, moved: &mut std::collections::BTreeMap<usize, Vec3>, fa
     let rise: Vec<Vec3> = moved.values().copied().collect();
     // Each row on the rise and its change together: the change takes what the rise misses.
     change.set(&rise);
-    let on = |t: &Term| change.patches.get(t.patch).map_or(Vec3::ZERO, |p| p.at(t.i, t.j));
+    let term = |t: &Term| {
+        let p = change.patches.get(t.patch).map_or(Vec3::ZERO, |p| p.at(t.i, t.j));
+        ([t.along.x, t.along.y, t.along.z], [p.x, p.y, p.z])
+    };
     for r in &mut rows {
-        r.value -= r.terms.iter().map(|t| t.along.dot(on(t))).sum::<f64>();
+        r.value -= solidcore_nurbs::form_fill::row_value(r.terms.iter().map(term));
     }
     for &(p, i, j) in &quilt.inner {
         on_each_axis(&mut rows, &[(p, vec![(i, j, 1.0)])], Vec3::ZERO, 1.0);
