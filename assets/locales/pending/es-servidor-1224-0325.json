@@ -64,7 +64,7 @@
     "ui.tspline.rim_marker_tip": "Arrastra por el borde para mover dónde gira la malla. Clic derecho: Esquina / Recto / Quitar.",
     "ui.tspline.rim_marks_hint": "Haz clic en el borde para marcar dónde gira la malla y arrastra un marcador para moverlo. Ctrl o Mayús+clic en una arista elegida para quitarla de la selección.",
     "ui.tspline.rim_marks_reset": "El relleno se ha vuelto a trazar desde su borde, así que los puntos que habías movido vuelven a su posición inicial. Deshacer los recupera.",
-    "ui.tspline.rim_tip": "Haz clic en una arista abierta de una chapa o de un agujero para tomar todo su lazo, o elige una a una las aristas de un sólido alrededor de un vaciado hasta que se cierren",
+    "ui.tspline.rim_tip": "Haz clic en una arista abierta de un cuerpo de superficie o de un agujero para tomar todo su bucle, o elige una a una las aristas de un sólido alrededor de un vaciado hasta que se cierren",
     "ui.tspline.sides": "Lados",
     "ui.tspline.split_crosswise": "Dividir a lo ancho",
     "ui.tspline.split_lengthwise": "Dividir a lo largo",
