@@ -1592,9 +1592,11 @@ fn sketch_on_a_flat_wall_of_a_cornered_sweep() {
     let world = s.world_state().unwrap();
     let body = world.body("Tube").unwrap();
     let wall = body.body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(-Vec3::Y) > 0.999)).unwrap();
-    let pick = json!({"body": "Tube", "index": wall.index, "face": [wall.centroid.x, wall.centroid.y, wall.centroid.z]});
+    let pick =
+        |fixed: bool| json!({"body": "Tube", "index": wall.index, "face": [wall.centroid.x, wall.centroid.y, wall.centroid.z], "fixed": fixed});
+    let (fixed, exact) = (pick(true), pick(false));
     drop(world);
-    run(&mut s, "sketch.create", json!({"plane": pick.clone(), "fixed": true}));
+    assert_eq!(run(&mut s, "sketch.create", json!({"plane": fixed}))["attachment"], "fixed");
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sketch.create", json!({"plane": pick}));
+    assert_eq!(run(&mut s, "sketch.create", json!({"plane": exact}))["attachment"], "exact_face");
 }
