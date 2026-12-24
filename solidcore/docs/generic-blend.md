@@ -75,6 +75,10 @@ or a law r(t).
   place, #25530; on an open chain at the edges' middles), moved up as far
   as unequal sizes need so that no station folds at the widest wedge, enclosed along each edge.
   Where the wedge varies, those sizes hold at the reference wedge.
+  Beside a curved face each distance is the straight line from the edge to its foot in the plane
+  square to the edge: on the faces' circles where that section is the same all along the edge, and
+  between a cone and a flat on the cone's own section at the edge's middle, from where the distances
+  drift to the ends as the cone narrows (`blend::chamfer_section`, #38176).
   A smooth chain can also connect planar edges with different wedges. Each planar strip keeps
   its requested setbacks. For equal setbacks the curved strips solve for the rolling radius
   at each pair of support feet. The local tangent planes give the radius from their wedge and

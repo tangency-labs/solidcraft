@@ -17606,6 +17606,149 @@ fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
     );
 }
 
+/// The cone of radius 12 at z = 0 and `top` at z = 30 without what lies past the plane
+/// y = `flat`, and the volume an equal chamfer of `d` takes off it along the edge at `side` x
+/// (1 or -1), picked at half the height.
+fn cone_with_a_flat_chamfered(top: f64, flat: f64, side: f64, d: f64) -> f64 {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let b = boolean(
+        make_cone([0.0; 3], 12.0, top, 30.0).unwrap(),
+        make_box([-60.0, flat, -1.0], [120.0, 60.0, 32.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let whole = volume(&b);
+    let middle = 0.5 * (12.0 + top);
+    let x = side * (middle * middle - flat * flat).sqrt();
+    let edge = edge_at(&b, [x, flat, 15.0]);
+    blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{top} {flat} {side} {d}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    whole - volume(&b)
+}
+
+/// What an equal chamfer of `d` takes off the half cone of [`cone_with_a_flat_chamfered`] (its flat
+/// through the axis), each foot `d` from the edge in a straight line all along it. With
+/// `t = (12 - top) / 30` and `c = 1 / sqrt(1 + t^2)`, the section square to the edge where the
+/// cone's radius is `rho` is the conic `Y^2 = 2 p X - (1 - t^2) X^2`, `X` along the flat and `Y`
+/// under it, `p = rho / c`. The foot on it has `X = d^2 / (p + sqrt(p^2 + t^2 d^2))` and
+/// `Y = sqrt(d^2 - X^2)`. The chamfer takes the conic's area up to `X` and the triangle past it to
+/// the flat's foot, `(d - X) Y / 2`, over the edge's length `30 / c`. Of the material round a
+/// conical hole (`hole`) it takes the triangle from the foot on the flat, `d` the other way,
+/// less the conic's area: `(d + X) Y / 2` less that. The conic's area is summed with `X` as a
+/// square, where the integrand is smooth, and both sums by Simpson's rule.
+fn half_cone_chamfer_takes(top: f64, d: f64, hole: bool) -> f64 {
+    let t = (12.0 - top) / 30.0;
+    let stretch = (1.0 + t * t).sqrt();
+    let simpson = |f: &dyn Fn(f64) -> f64, to: f64| {
+        let n = 200;
+        let h = to / f64::from(n);
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let weight = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                weight * f(h * f64::from(i))
+            })
+            .sum();
+        sum * h / 3.0
+    };
+    let section = |z: f64| {
+        let p = (12.0 - t * z) * stretch;
+        let x = d * d / (p + (p * p + t * t * d * d).sqrt());
+        // Y dX with X = s^2: s sqrt(2 p - (1 - t^2) s^2) 2 s ds
+        let under = simpson(
+            &|s| 2.0 * s * s * (2.0 * p - (1.0 - t * t) * s * s).sqrt(),
+            x.sqrt(),
+        );
+        let y = (d * d - x * x).sqrt();
+        if hole {
+            0.5 * (d + x) * y - under
+        } else {
+            under + 0.5 * (d - x) * y
+        }
+    };
+    stretch * simpson(&section, 30.0)
+}
+
+/// #38176: an equal chamfer between a cone and a flat through its axis has its distances as the
+/// straight lines from the edge to its feet, as beside a cylinder. Before, it took the
+/// offsets of two straight faces, whose feet lie 1.056 along the flat and 1.111 round the cone
+/// for 1: 18.128 of the part narrowing from 12 to 8, where 15.367 is asked, and 17.392 of the
+/// one narrowing to 11.9, where 15.196 is.
+///
+/// The chamfer keeps the offsets of the edge's middle, so the feet drift to the ends as the cone
+/// narrows. That is nothing beside a cone that hardly narrows (the second part, to 1e-5 of what is
+/// taken), and for the first the offsets asked at the ends, 0.881 at radius 8 and 0.920 at 12,
+/// are within 2.6% of the middle's 0.904: to first order the drift of one half takes back the
+/// other's, and what is left is under half a percent.
+#[test]
+fn an_equal_chamfer_between_a_cone_and_a_flat_is_measured_on_the_cone() {
+    for (top, d, within) in [
+        (11.9, 1.0, 1e-5),
+        (8.0, 0.5, 5e-3),
+        (8.0, 1.0, 5e-3),
+        (8.0, 2.0, 1e-2),
+    ] {
+        let want = half_cone_chamfer_takes(top, d, false);
+        for side in [1.0, -1.0] {
+            let got = cone_with_a_flat_chamfered(top, 0.0, side, d);
+            assert!(
+                rel(got, want) < within,
+                "12 to {top}, {d} at {side}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// #38176: the same edge of a conical hole, 12 to 8 across the front of a block 30 deep, cut
+/// through its axis by the block's front face. There the offsets of two straight faces took too
+/// little: 12.936 for 1 in 0.70.0. The chamfer asked is larger, and still builds.
+#[test]
+fn an_equal_chamfer_between_a_conical_hole_and_a_flat_is_measured_on_the_cone() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let want = half_cone_chamfer_takes(8.0, 1.0, true);
+    for side in [1.0, -1.0] {
+        let b = boolean(
+            make_box([-30.0, -30.0, 0.0], [60.0, 30.0, 30.0]).unwrap(),
+            make_cone([0.0; 3], 12.0, 8.0, 30.0).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let whole = volume(&b);
+        let edge = edge_at(&b, [10.0 * side, 0.0, 15.0]);
+        blend(&b, Blend::Chamfer, &[edge], &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{side}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = whole - volume(&b);
+        assert!(rel(got, want) < 5e-3, "{side}: {got} against {want}");
+    }
+}
+
+/// #38176: the flat 9 beside the axis of a cone from 12 to 10, whose two edges are mirror images,
+/// chamfered 1: 9.375 each by the section square to the edge with both feet 1 from it in a
+/// straight line, integrated along the edge. Its wedge changes along the edge, so
+/// the chamfer is held at every station; where that solve does not build it (the edge at +x,
+/// with the cone's seam there), it keeps one pair of offsets. Those were read on two straight
+/// faces and took 13.786. On the cone's own section they are as asked at the edge's middle.
+#[test]
+fn both_edges_of_a_flat_beside_a_cone_s_axis_take_the_chamfer_asked() {
+    for side in [1.0, -1.0] {
+        let got = cone_with_a_flat_chamfered(10.0, 9.0, side, 1.0);
+        assert!(rel(got, 9.374_779) < 0.02, "{side}: {got}");
+    }
+}
+
 /// The closed-form volume of a cylinder of radius 12.5 and height 50 on the origin, joined
 /// to a box 50 x 25 x 25 high that runs from the cylinder's axis along x, its side at
 /// y = 12.5 in the cylinder's tangent plane and its other side `d` inside the tangent plane
