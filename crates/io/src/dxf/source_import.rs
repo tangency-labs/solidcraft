@@ -103,6 +103,24 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
     Ok(file)
 }
 
+/// The text records of `pairs`, an ENTITIES section that starts at its first pair, with `k`
+/// millimetres to a file unit ([`super::read_dxf_labels`]).
+pub(super) fn labels(pairs: &[(i32, String)], k: f64, input_bytes: usize) -> Result<Vec<DxfLabel>> {
+    let mut budget = SourceBudget::new(pairs.len(), input_bytes)?;
+    let mut file = DxfFile::for_sketch_import()?;
+    let entities = records(section(pairs, 0)?, k, &mut file, &mut budget)?;
+    let mut work = budget.work;
+    let mut out = Vec::new();
+    for entity in &entities {
+        let mut geometry = Vec::new();
+        project_records(&file, std::slice::from_ref(entity), 0, &mut geometry, &mut work, true)?;
+        if let (Some(source), Some(text)) = (entity.source_text(), geometry.pop()) {
+            out.push(DxfLabel { kind: source.kind(), layer: file.source_layer_name(entity.layer())?.to_string(), text });
+        }
+    }
+    Ok(out)
+}
+
 /// A text's angle in degrees. TEXT holds it in group 50, in degrees; MTEXT's group 50 is in
 /// radians (DXF reference, MTEXT). MTEXT holds the direction its lines run
 /// in as the vector 11/21, which is how a rotated one is written; with a group 50 as well, the
