@@ -17,11 +17,14 @@ pub mod bom;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
+pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
 pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
+pub use clipboard::FaceMap;
+pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
 pub use clipboard::plane_expressions;
 pub use clipboard::remap_plane_clone;
@@ -34,6 +37,7 @@ mod component_start;
 pub mod config;
 pub mod construct;
 pub mod csv;
+pub mod design_notes;
 pub mod display_opacity;
 pub mod display_quality;
 pub mod display_units;
@@ -173,6 +177,7 @@ mod sheet_surface_junction;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_split;
 mod sheet_surface_tab;
 pub mod sketch_equation;
 pub use sheet_plain_threads::plain_threaded_holes;
@@ -199,6 +204,7 @@ pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use surface_sheets::SurfaceSheets;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
+mod tangent_draft;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
@@ -238,6 +244,7 @@ pub use assembly::capture_sketch_plane_placement;
 pub use assembly::eval_captured_joint;
 pub use assembly::exact_placement;
 pub use assembly::is_composed_placement;
+pub use assembly::is_direction;
 pub use assembly::is_identity;
 pub use assembly::is_placement;
 pub use assembly::map_dir_expr;
@@ -320,6 +327,7 @@ pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
+pub use eval::pattern_row_shown;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resolve_sketch_pattern_rows;
@@ -459,6 +467,11 @@ pub struct RefusedFaces {
 pub enum RefusedHead {
     /// Draft faces by `degrees`.
     Draft { degrees: f64 },
+    /// Draft the walls by `degrees` with Enlarge (Parting Draft).
+    Enlarge { degrees: f64 },
+    /// Keep the faces undrafted (Parting Draft: every face listed was picked in Keep undrafted
+    /// and can't stay as drawn).
+    Keep,
 }
 
 /// The faces refused for one reason ([`RefusedFaces`]).
@@ -467,6 +480,18 @@ pub struct RefusedGroup {
     /// Why: a dialog says it, and what to do, in its own words.
     pub why: RefusedWhy,
     pub faces: Vec<RefusedFace>,
+    /// The features the refusing feature could be moved before in the History, so that these
+    /// faces come after it (Parting Draft: the later features that made them); empty where
+    /// moving it isn't the advice.
+    pub move_before: Vec<String>,
+    /// The features whose corners these faces round and that can draw them square instead, to
+    /// round them after the refusing feature (Parting Draft: the body's own feature or a join,
+    /// for corner rounds that aren't full rounds); empty where that isn't the advice.
+    pub draw_square: Vec<String>,
+    /// Where some of these faces can't be helped yet (Parting Draft: full rounds of the body's
+    /// own feature or a join, which must get smaller to follow the drafted walls): the features
+    /// that made them, empty when none is known; `None` where every face has advice.
+    pub cannot_follow: Option<Vec<String>>,
 }
 
 /// Why faces were refused ([`RefusedGroup`]).
@@ -487,6 +512,32 @@ pub enum RefusedWhy {
     NotManifold,
     /// The kernel refused the face for a reason it doesn't name.
     Other,
+    /// Part of the face has negative draft: it leans back toward the parting plane (an undercut).
+    Undercut,
+    /// Kept undrafted, but tangent to a drafted wall: it can't stay as drawn.
+    KeptTangent,
+    /// A hole or inside round whose axis runs across the pull.
+    HoleAcross,
+    /// Already leans away from the parting plane, but by less than the angle.
+    DraftedLess,
+    /// A wall almost square to the pull, but not exactly.
+    NearlySquare,
+    /// A freeform face (a spline: a loft's, a sweep's or a Form's side) with less than the angle
+    /// somewhere: Parting Draft tilts only planes, cylinders and cones.
+    FreeformLess,
+    /// A round with less than the angle somewhere that can't follow the drafted walls.
+    TooLittle,
+    /// Its draft can't be checked (a surface the kernel can't bound).
+    Unproved,
+    /// Enlarged walls would run into each other: the face whose moved outline crossed, one
+    /// involved (the kernel doesn't name the other).
+    GrowsInto,
+    /// As [`RefusedWhy::GrowsInto`], where that face is a floor (a top or a bottom) the
+    /// features that would grow into each other stand on.
+    GrowsIntoOnFloor,
+    /// As [`RefusedWhy::GrowsInto`], where the kernel names no face of the body: the group lists
+    /// none.
+    GrowsIntoUnlisted,
 }
 
 /// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:
