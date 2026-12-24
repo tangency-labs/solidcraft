@@ -484,13 +484,13 @@ fn opposite_a_straight_rim_a_rounded_jog_leans_only_the_pairs_near_it() {
     // Near the jog the spine follows the stepped rim, so a chord square to it can run nearer along
     // the straight rim than across it, to a partner far past the jog. Kept, such partners lean the
     // pairs 16.6 along x at x = 70, 30 past the jog. A chord leaning more than 45 degrees off
-    // square to either rim pairs nothing: then the pairs lean at most 5.6, beside the jog.
+    // square to either rim pairs nothing: then the pairs lean at most 6.6, beside the jog.
     pairs_clear_of_the_step_meet_straight_across(false);
 }
 
 #[test]
 fn opposite_a_straight_rim_a_rounded_climb_leans_only_the_pairs_near_it() {
     // The same step climbing: the far partners lean the pairs 18.8 along x at x = 70; without
-    // them the pairs lean at most 6.0, beside the climb.
+    // them the pairs lean at most 7.4, beside the climb.
     pairs_clear_of_the_step_meet_straight_across(true);
 }

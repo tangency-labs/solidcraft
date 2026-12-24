@@ -62,6 +62,9 @@ const AXIAL_NEAR: f64 = 1e-6;
 /// Sample intervals along a curved edge when classifying its dihedral turn.
 const SHARP_EDGE_SAMPLES: usize = 16;
 
+/// Grid steps to a knot span when looking for a fold ([`Query::face_folds`]).
+const FOLD_STEPS: u32 = 4;
+
 /// Manifold setup for an edge whose two adjacent faces' dihedral turn is read.
 struct SharpEdgePair {
     face0: (usize, bool, bool),
@@ -458,6 +461,43 @@ impl Query {
         let uv = self.face_uv(f, p, accept)?;
         let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
         su.cross(sv).normalized()
+    }
+
+    /// Whether face `f`'s surface folds back on itself: whether its natural normal turns by more
+    /// than a right angle between neighbours of a grid with [`FOLD_STEPS`] steps to each knot
+    /// span of the modelled rectangle. A point where the partials run parallel has no normal and
+    /// is passed over. A surface without knots does not fold. `None` where the surface could not
+    /// be read.
+    #[must_use]
+    pub fn face_folds(&self, f: usize) -> Option<bool> {
+        let s = self.surfaces.get(f)?.as_ref()?;
+        let face = self.record.faces.get(f)?;
+        let (Surface::Spline {
+            u_knots, v_knots, ..
+        }
+        | Surface::RationalSpline {
+            u_knots, v_knots, ..
+        }) = face.parameters.as_ref()?
+        else {
+            return Some(false);
+        };
+        let [us, vs] = face.domain;
+        let (us, vs) = (span_grid(u_knots, us), span_grid(v_knots, vs));
+        let mut across: Vec<Option<Vec3>> = vec![None; vs.len()];
+        for &u in &us {
+            let mut along: Option<Vec3> = None;
+            for (&v, before) in vs.iter().zip(&mut across) {
+                let (_, su, sv) = s.derivs(u, v)?;
+                let Some(n) = su.cross(sv).normalized() else {
+                    continue;
+                };
+                if [along, *before].iter().flatten().any(|m| m.dot(n) < 0.0) {
+                    return Some(true);
+                }
+                (along, *before) = (Some(n), Some(n));
+            }
+        }
+        Some(false)
     }
 
     /// The foot of `p` on face `f`'s parameter surface, sought from `near`: its parameters and
@@ -1866,6 +1906,21 @@ fn point_of(h: Hom) -> Option<Vec3> {
     (h[3].abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
 }
 
+/// The parameters from `a` to `b` with [`FOLD_STEPS`] even steps to each span of `knots`.
+fn span_grid(knots: &[f64], [a, b]: [f64; 2]) -> Vec<f64> {
+    let mut ends = vec![a];
+    ends.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
+    ends.push(b);
+    ends.dedup();
+    let mut grid = vec![a];
+    for (lo, hi) in ends.iter().zip(ends.iter().skip(1)) {
+        for k in 1..=FOLD_STEPS {
+            grid.push(lo + (hi - lo) * f64::from(k) / f64::from(FOLD_STEPS));
+        }
+    }
+    grid
+}
+
 /// Height of `p` along unit `axis` from `origin`, when finite.
 fn axial_height(p: Vec3, origin: Vec3, axis: Vec3) -> Option<f64> {
     if !p.is_finite() {
@@ -2621,6 +2676,55 @@ mod tests {
             assert_eq!(ray_crossings(&ctrl, Vec2::new(0.5, 3.0)), Some(0));
             assert_eq!(ray_crossings(&ctrl, Vec2::new(1.0, 1.0)), None);
         }
+    }
+
+    /// A bilinear sheet over [0, 3] x [0, 1] with a knot at each of its columns' x. In order (0, 1,
+    /// 2, 3) it lies flat. With the middle two swapped (0, 2, 1, 3) its middle span runs back over
+    /// the others, in the same plane. Standing upright from the third column on, it turns by a
+    /// right angle, which is no fold. A plane has no knots and does not fold.
+    #[test]
+    fn a_sheet_that_runs_back_over_itself_folds() {
+        let sheet = |columns: [[f64; 2]; 4]| {
+            let points = columns
+                .iter()
+                .map(|[x, z]| vec![[*x, 0., *z], [*x, 1., *z]])
+                .collect();
+            let face = |parameters: Surface, domain: [[f64; 2]; 2]| Face {
+                deviation: None,
+                parameters: Some(parameters.clone()),
+                surface: Some(parameters),
+                domain,
+                forward: Some(true),
+                loops: Vec::new(),
+            };
+            let plane = Surface::Plane {
+                origin: [0.; 3],
+                u_axis: [1., 0., 0.],
+                v_axis: [0., 1., 0.],
+            };
+            Query::new(Record {
+                edges: Vec::new(),
+                faces: vec![
+                    face(
+                        Surface::Spline {
+                            u_knots: vec![0., 0., 1., 2., 3., 3.],
+                            v_knots: vec![0., 0., 1., 1.],
+                            points,
+                        },
+                        [[0., 3.], [0., 1.]],
+                    ),
+                    face(plane, [[0., 1.], [0., 1.]]),
+                ],
+            })
+        };
+        let flat = sheet([[0., 0.], [1., 0.], [2., 0.], [3., 0.]]);
+        assert_eq!(flat.face_folds(0), Some(false));
+        assert_eq!(flat.face_folds(1), Some(false), "a plane");
+        assert_eq!(flat.face_folds(2), None, "no such face");
+        let back = sheet([[0., 0.], [2., 0.], [1., 0.], [3., 0.]]);
+        assert_eq!(back.face_folds(0), Some(true));
+        let upright = sheet([[0., 0.], [1., 0.], [2., 0.], [2., 1.]]);
+        assert_eq!(upright.face_folds(0), Some(false));
     }
 
     /// A spline's box is its control points', a NURBS surface's its points dropped from their

@@ -1395,14 +1395,15 @@ const PAIRING_SAMPLES: usize = 2049;
 /// spine that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end,
 /// unless `align` leans them; each side of such a station leaves its face within the plane square
 /// to that spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one
-/// plane, and through a bend the cross-sections turn as a fan. The blend kept is the first of
-/// these fits that builds and passes SMLib's check (`first_passing`; a fan can fold its control
-/// net): the square-paired one, the one at even stations, and the one at `samples` even stations
-/// from the faces holding the most of each leave direction ([`FaceChoice::Holding`]). Two closed
-/// chains blend station to station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
-/// that keeps the blend from twisting; a closed chain does not blend to an open one.
-/// `align` sets the direction each side leaves in instead (points in world space, projected into
-/// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
+/// plane, and through a bend the cross-sections turn as a fan. A fan can fold the blend, or its
+/// control net, so the blend kept is the first of these fits that builds, does not fold and
+/// passes SMLib's check (`first_passing`): the square-paired one, the one at even stations, and
+/// the one at `samples` even stations from the faces holding the most of each leave direction
+/// ([`FaceChoice::Holding`]). Two closed chains blend station to station from their seams — `seam`
+/// (a point on each chain) when given, otherwise the pairing that keeps the blend from twisting; a
+/// closed chain does not blend to an open one. `align` sets the direction each side leaves in
+/// instead (points in world space, projected into the face); `crown` how full each side is;
+/// `stitch` sews the blend to its two bodies where their
 /// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
 /// boundaries to the input chains. A blend whose boundary strays more than [`BLEND_FIT`] from its
 /// chains at `samples` even stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`]: between
@@ -1522,10 +1523,22 @@ pub fn blend_between(
         let sides_b = support_faces(record_b, &chain_b, leave_b, b.size(), FaceChoice::Holding)?;
         build(&even(samples), &[], false, (&sides_a, &sides_b))
     };
-    let fails_check = |(made, _): &(Body, f64)| -> Result<bool> { Ok(matches!(crate::validation::failing_check(made)?, crate::Checked::Failed(_))) };
+    // SMLib's check passes a sheet that folds back on itself; Thicken refuses it. It fails the sheet
+    // of any closed blend, by its seam.
+    let judge = |(made, gap): &(Body, f64)| -> Result<Fit> {
+        Ok(if Query::new(made.record()).face_folds(0) == Some(true) {
+            Fit::Poor
+        } else if !matches!(crate::validation::failing_check(made)?, crate::Checked::Failed(_)) {
+            Fit::Passes
+        } else if *gap <= BLEND_FIT {
+            Fit::OnItsChains
+        } else {
+            Fit::Poor
+        })
+    };
     let (square, spread) = (|| fit(true), || fit(false));
     let fits: Vec<&dyn Fn() -> Result<(Body, f64)>> = if pairing.is_some() { vec![&square, &spread, &holding] } else { vec![&spread, &holding] };
-    let (made, gap) = first_passing(&fits, fails_check)?;
+    let (made, gap) = first_passing(&fits, judge)?;
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;
     if !stitch {
@@ -1568,26 +1581,36 @@ fn refine<T>(first: (T, f64), samples: usize, placed: bool, build: impl Fn(usize
     Ok((made, gap))
 }
 
-/// The fit a blend keeps: the first of `fits` that builds and passes SMLib's check (`fails`),
-/// which Stitch runs on what it sews; where none passes, the first that builds; where none
-/// builds, the first one's refusal. A cancelled build is not built again.
-fn first_passing<T>(fits: &[&dyn Fn() -> Result<T>], fails: impl Fn(&T) -> Result<bool>) -> Result<T> {
-    let (mut kept, mut refusal) = (None, None);
+/// How good a fit of a blend is.
+enum Fit {
+    /// It does not fold and passes SMLib's check, which Stitch runs on what it sews.
+    Passes,
+    /// It fails that check, but does not fold and lies on its chains to [`BLEND_FIT`].
+    OnItsChains,
+    Poor,
+}
+
+/// The fit a blend keeps: the first of `fits` that passes; where none does, the first on its
+/// chains; else the last that builds, the plainest; where none builds, the first one's refusal. A
+/// cancelled build is not built again.
+fn first_passing<T>(fits: &[&dyn Fn() -> Result<T>], judge: impl Fn(&T) -> Result<Fit>) -> Result<T> {
+    let (mut on_its_chains, mut last, mut refusal) = (None, None, None);
     for fit in fits {
         match fit() {
-            Ok(made) if !fails(&made)? => return Ok(made),
-            Ok(made) => {
-                if kept.is_none() {
-                    kept = Some(made);
+            Ok(made) => match judge(&made)? {
+                Fit::Passes => return Ok(made),
+                Fit::OnItsChains => {
+                    on_its_chains.get_or_insert(made);
                 }
-            }
+                Fit::Poor => last = Some(made),
+            },
             Err(e) if solidcore_ops::cancel::is_cancelled() => return Err(e),
             Err(e) => {
                 refusal.get_or_insert(e);
             }
         }
     }
-    kept.ok_or_else(|| refusal.unwrap_or_else(|| KernelError::Failed("bridge: no fit to build".into())))
+    on_its_chains.or(last).ok_or_else(|| refusal.unwrap_or_else(|| KernelError::Failed("bridge: no fit to build".into())))
 }
 
 #[cfg(test)]

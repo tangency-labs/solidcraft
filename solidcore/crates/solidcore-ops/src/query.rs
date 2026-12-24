@@ -211,6 +211,12 @@ impl<'a> Query<'a> {
         self.inner.face_holding(e, t, vec3(dir), accept)
     }
 
+    /// Whether face `f`'s surface folds back on itself ([`k::Query::face_folds`]).
+    #[must_use]
+    pub fn face_folds(&self, f: usize) -> Option<bool> {
+        self.inner.face_folds(f)
+    }
+
     /// The foot of `p` on face `f`'s surface sought from `near`, and how far `p` lies from it
     /// (the kernel's projection, however far `p` lies); `None` where it does not settle.
     #[must_use]
