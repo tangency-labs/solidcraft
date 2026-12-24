@@ -6829,4 +6829,126 @@ mod tests {
             "crossing u = 1 while touching v = 1 must keep the 2x UV speed jump corner at (1, 1); knots={knots:?}"
         );
     }
+
+    /// #38296: two lines nearer each other than the parameter zero (3.6e-8 here) are two lines.
+    /// The trace stops on the second of a pair with that line's own two sides, and does not take
+    /// the end of the long span between the pairs from beyond the first, where the sheet is three
+    /// times slower: that trim was `4/27 (6/2 - 1) 6 = 1.8` off its curve.
+    ///
+    /// Flat sheet `x = u`, `y = y(v)`, with `C0` knot lines at `v = 1`, `1 + gap`, `2`, `2 + gap`.
+    /// The plane meets it in a straight line from `(0, 2 - ds)` to `(10, 8 + rise + ds)`.
+    #[test]
+    fn trim_between_two_pairs_of_near_knot_lines_follows_its_curve() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::plane::Plane;
+
+        let k = Kernel::default();
+        let mut bad = Vec::new();
+        for gap in [1e-8, 2e-8, 2.5e-8, 3e-8, 4e-8, 6e-8, 1e-7, 1e-6] {
+            for speed in [1.0, 6.0, 10.0, 30.0] {
+                for ds in [3e-8, 1e-7, 5e-7, 2e-6, 5e-6] {
+                    let rise = gap * speed;
+                    let (v2, y2, v4, y4) = (1.0 + gap, 2.0 + rise, 2.0 + gap, 8.0 + rise);
+                    let ys = [
+                        0.0,
+                        1.0,
+                        2.0,
+                        2.0 + 0.5 * rise,
+                        y2,
+                        0.5 * (y2 + 8.0),
+                        8.0,
+                        8.0 + 0.5 * rise,
+                        y4,
+                        y4 + 1.0,
+                        y4 + 2.0,
+                    ];
+                    let rows: Vec<Vec<CPoint>> = [0.0, 5.0, 10.0]
+                        .iter()
+                        .map(|&x| ys.iter().map(|&y| CPoint::new(x, y, 0.0, 1.0)).collect())
+                        .collect();
+                    let us = vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
+                    let vs = vec![
+                        0.0, 0.0, 0.0, 1.0, 1.0, v2, v2, 2.0, 2.0, v4, v4, 3.0, 3.0, 3.0,
+                    ];
+                    let net = NlSurface::new(rows, 2, 2, us, vs).expect("net");
+                    let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+                    let (y0, slope) = (2.0 - ds, (y4 + ds - (2.0 - ds)) / 10.0);
+                    let plane = Surface::from(Plane::new(
+                        Point3::new(0.0, y0, 0.0),
+                        Vec3::new(1.0, slope, 0.0).unitize().expect("u"),
+                        Vec3::new(0.0, 0.0, 1.0),
+                        Vec2::new(1.0, 1.0),
+                        &Extent2d::from_bounds(-2.0, -5.0, 20.0, 5.0),
+                    ));
+                    let d0 = sheet.natural_uv_domain_with_nurb(&k).expect("d0");
+                    let d1 = plane.natural_uv_domain_with_nurb(&k).expect("d1");
+                    let sols = sheet
+                        .global_surface_intersect(
+                            &k,
+                            &d0,
+                            &plane,
+                            &d1,
+                            [true, true],
+                            Some(1e-5),
+                            None,
+                        )
+                        .expect("intersect");
+                    assert_eq!(sols.curves_3d.len(), 1);
+                    let CurveKind::BSpline(curve) = sols.curves_3d[0].kind() else {
+                        panic!("expected a B-spline curve");
+                    };
+                    let CurveKind::BSpline(trim) =
+                        sols.surface1_uv_curves[0].as_ref().expect("trim").kind()
+                    else {
+                        panic!("expected a B-spline trim");
+                    };
+                    let ivl = trim.natural_interval();
+                    // how far the trim's image is from the curve, and the curve from the plane
+                    let (mut trim_off, mut worst_x, mut curve_off) = (0.0_f64, 0.0, 0.0_f64);
+                    for i in 0..=4000 {
+                        let t = ivl.min() + f64::from(i) / 4000.0 * ivl.length();
+                        let uv = trim.evaluate_point(t).expect("uv");
+                        let at = curve.evaluate_point(t).expect("at");
+                        let on = sheet
+                            .evaluate_point(&k, Point2::new(uv.x, uv.y))
+                            .expect("on");
+                        let (apart, residual) = (on.distance(at), at.y - (y0 + slope * at.x));
+                        // `max` and `>` would pass over a NaN
+                        assert!(
+                            apart.is_finite() && residual.is_finite(),
+                            "gap {gap:e} speed {speed} ds {ds:e}: not finite at {t}"
+                        );
+                        if apart > trim_off {
+                            (trim_off, worst_x) = (apart, at.x);
+                        }
+                        curve_off = curve_off.max(residual.abs());
+                    }
+                    // the plane crosses the whole width, so the trace ends at x = 0 and x = 10
+                    let [a, b] = [ivl.min(), ivl.max()].map(|t| {
+                        let uv = trim.evaluate_point(t).expect("uv");
+                        sheet
+                            .evaluate_point(&k, Point2::new(uv.x, uv.y))
+                            .expect("on")
+                            .x
+                    });
+                    let at_ends = |a: f64, b: f64| a.abs() <= 1e-5 && (b - 10.0).abs() <= 1e-5;
+                    let whole = at_ends(a, b) || at_ends(b, a);
+                    if !whole || trim_off.max(curve_off) > 2e-5 {
+                        bad.push(format!(
+                            "gap {gap:e} speed {speed} ds {ds:e}: trim {trim_off:.1e} at x {worst_x:.2}, curve {curve_off:.1e}, ends at x {a} and {b}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} of 160 wrong:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
+    }
 }
