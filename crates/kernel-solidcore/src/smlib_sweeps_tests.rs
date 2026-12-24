@@ -671,7 +671,9 @@ fn a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes() {
     let rect = |lo: f64, hi: f64| region(Loop2::polygon(&[Vec2::new(lo, -2.0), Vec2::new(hi, -2.0), Vec2::new(hi, 2.0), Vec2::new(lo, 2.0)]));
     let disc = |r: f64| region(Loop2::circle(Vec2::ZERO, r));
     for profile in [disc(6.0), rect(-2.0, 6.0)] {
-        let e = smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap_err().to_string();
+        // As an evaluation runs it: the check is left to the feature's end.
+        let (swept, _) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false));
+        let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
         assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
     }
     // The length is 10 (sqrt 5 + asinh(2) / 2) = 29.578857151. A disc 0.01 inside the bend's
