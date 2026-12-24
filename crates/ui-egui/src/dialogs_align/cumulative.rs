@@ -656,6 +656,7 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         if draft.kept.last().is_some_and(|m| turns_over(&pairs, &m.pose)) {
             render(host, [Field::segments("flip_about", tr!("align.flip_about"), &mut about, &["U", "V"], &[])]);
         }
+        let other_axis = about != draft.about;
         let mut replacement = None;
         for (i, m) in draft.kept.iter().enumerate() {
             if matches!(m.pair.0, Reference::Point(_)) {
@@ -676,8 +677,11 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
                 draft.kept = kept;
             }
         }
-        if let Some(draft) = d.align_matches.as_deref_mut() {
-            draft.about = about;
+        if other_axis {
+            crate::dialog_drag_undo::before_change(d);
+            if let Some(draft) = d.align_matches.as_deref_mut() {
+                draft.about = about;
+            }
         }
     }
     let draft = d.align_matches.as_deref()?;

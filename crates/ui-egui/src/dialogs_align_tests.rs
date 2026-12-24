@@ -588,6 +588,32 @@ fn a_part_turns_over_about_u_or_v() {
     assert_box(placed(&h, TAB), [20., 0., 8.], [24., 10., 10.]);
 }
 
+/// Flip about is a step of its own: Ctrl+Z took back the step before it as well (review of #39559).
+#[test]
+fn undo_takes_back_flip_about_and_leaves_the_step_before_it() {
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 2., 0.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    type_free(&mut h, "U", "20");
+    let state = |h: &Harness| format!("{:?}", h.app.dialog.as_ref().unwrap().align_matches);
+    let slid = state(&h);
+    align_click(&mut h, "Flip about:V");
+    let about_v = state(&h);
+    assert_ne!(about_v, slid);
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), slid, "only the axis goes back, the slide stays");
+    undo_key(&mut h, "Y");
+    assert_eq!(state(&h), about_v);
+    // The axis already chosen, clicked again, is no step.
+    align_click(&mut h, "Flip about:V");
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), slid);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), [0., 0., 10.], [10., 4., 12.]);
+}
+
 /// Undo goes back through a drag, a typed value, a flip and the match, one by one, and reaches the
 /// design only after them. All that is typed into a field in one go is one step.
 #[test]
