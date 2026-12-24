@@ -1266,7 +1266,7 @@ fn rib_tool_normal(
     let half = t / 2.0;
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
-    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
+    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new(), secondary: Vec::new() };
     if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.

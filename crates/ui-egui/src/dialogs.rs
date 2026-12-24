@@ -11904,7 +11904,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 });
                 let has_all = |id: u64| curves.iter().all(|c| st.sketch(id).is_some_and(|ss| ss.sketch.curve_index(c).is_some()));
                 let sketch = if curves.is_empty() && !curve_features.is_empty() {
-                    curve_features[0]
+                    edited.map(u64::from).unwrap_or(curve_features[0])
                 } else {
                     match sketch.or(edited.map(u64::from)) {
                         Some(id) if has_all(id) => id,
@@ -12689,8 +12689,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let curve_features = sel_feature_ids(sels(d, 0));
+            let edited_sketch = d.editing.and_then(|(id, _)| s.doc.feature(id)).and_then(|f| match f.kind {
+                FeatureKind::Rib { sketch, .. } => Some(sketch.0),
+                _ => None,
+            });
             let sketch = if curves.is_empty() && !curve_features.is_empty() {
-                curve_features[0]
+                edited_sketch.unwrap_or(curve_features[0])
             } else {
                 picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?
             };

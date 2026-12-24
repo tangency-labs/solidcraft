@@ -564,6 +564,9 @@ pub(crate) struct ThinWallRoles {
     /// `wall:<curve>:left` or `:right` as a line's or an arc's offset is. Empty for walls that
     /// keep a face per piece (saved before whole curves), whose pieces stay unnamed.
     pub owners: Vec<(cad_values::Seg2, usize, bool)>,
+    /// Mapped curves from secondary `curve_features` sketches so analytic line/arc offsets
+    /// keep their `wall:<role>:left/right` face roles.
+    pub secondary: Vec<(String, Vec<cad_values::Seg2>)>,
 }
 
 impl<'a> ProfileRoles<'a> {
@@ -577,7 +580,12 @@ impl<'a> ProfileRoles<'a> {
         }
         let segments: Vec<&cad_values::Seg2> =
             self.region.map(|r| std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).collect()).unwrap_or_default();
-        let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
+        let mut curves = self.sketch.map(crate::config::ExactSketchCurves::new);
+        if let (Some(c), Some(thin)) = (curves.as_mut(), self.thin)
+            && !thin.secondary.is_empty()
+        {
+            c.extend_secondary(&thin.secondary);
+        }
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
         let curve = |segment: usize| -> Vec<String> {
             let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };

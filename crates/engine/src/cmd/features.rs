@@ -607,15 +607,34 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
     if let Some(fp) = p.get("face").or_else(|| p.get("faces").and_then(Value::as_array).and_then(|faces| faces.first())).and_then(vec3) {
         return Some((fp, super::face::face_normal_in(s, fp, str_(p, "face_body"))?));
     }
-    let sid = feature_sketch(s, p, "Extrude").ok()?;
+    let curve_features = if bool_(p, "thin").unwrap_or(false) { curve_feature_refs(s, p, "solid.extrude").ok()? } else { Vec::new() };
+    let sid = if p.get("sketch").is_none_or(Value::is_null) && !curve_features.is_empty() {
+        curve_features[0].0
+    } else {
+        feature_sketch(s, p, "Extrude").ok()?
+    };
     let st = s.model.state();
-    let ss = st.sketch(sid)?;
     if bool_(p, "thin").unwrap_or(false) {
         let outline = thin_outline(s, p, sid, "solid.extrude").ok()?;
         let thin = thin_param(s, p, sid, "solid.extrude", outline.as_ref()).ok()?;
-        let q = thin_regions(s, ss, &thin, outline.as_ref().unwrap_or(&ProfileSel::All)).ok()?.first()?.interior_point();
-        return Some((ss.plane.to_world(q), ss.plane.normal()));
+        let (plane, regions) = if !thin.outline && !thin.curve_features.is_empty() {
+            let length = |e: &str| built_length(s, &s.doc.with_design_unit(e, Kind::Length)).ok();
+            let t = length(&thin.thickness)?;
+            let (inside, outside) = match thin.side {
+                ThinSide::Center => (t / 2.0, t / 2.0),
+                ThinSide::Inside => (t, 0.0),
+                ThinSide::Outside => (0.0, t),
+                ThinSide::TwoSides => (t, length(thin.thickness2.as_deref()?)?),
+            };
+            solidcraft_doc::thin_wall_probe(&st, sid, &thin, inside, outside).ok()?
+        } else {
+            let ss = st.sketch(sid)?;
+            (ss.plane, thin_regions(s, ss, &thin, outline.as_ref().unwrap_or(&ProfileSel::All)).ok()?)
+        };
+        let q = regions.first()?.interior_point();
+        return Some((plane.to_world(q), plane.normal()));
     }
+    let ss = st.sketch(sid)?;
     let ps = &ss.profiles;
     let q = match sketch_profiles(s, p, sid, "Extrude").ok()? {
         ProfileSel::All => ps.first()?.region.interior_point(),
@@ -2920,12 +2939,18 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
     } else if curves.is_empty() && curve_features.is_empty() {
         curves = solidcraft_doc::sketch_curve_feature_ids(&ss.sketch, solidcraft_doc::CurveFilter::DRAWN);
     }
-    let dyn_count: usize = curve_features
-        .iter()
-        .filter_map(|id| st.sketch(id.0))
-        .map(|sk| solidcraft_doc::sketch_curve_feature_ids(&sk.sketch, solidcraft_doc::CurveFilter::DRAWN).len())
-        .sum();
-    let total = curves.len() + dyn_count;
+    let mut unique_curves = std::collections::BTreeSet::new();
+    for cid in &curves {
+        unique_curves.insert((sketch, cid.clone()));
+    }
+    for id in &curve_features {
+        if let Some(sk) = st.sketch(id.0) {
+            for cid in solidcraft_doc::sketch_curve_feature_ids(&sk.sketch, solidcraft_doc::CurveFilter::DRAWN) {
+                unique_curves.insert((id.0, cid));
+            }
+        }
+    }
+    let total = unique_curves.len();
     if total == 0 || total > 1000 {
         return Err(bad(cmd, "a thin extrude needs 1…1000 sketch curves (`curves` or `curve_features`)"));
     }

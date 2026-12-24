@@ -313,12 +313,18 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         if let Some(c) = curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
             return Err(bad(cmd, format!("no curve `{c}` in the sketch")));
         }
-        let dyn_count: usize = curve_features
-            .iter()
-            .filter_map(|id| st.sketch(id.0))
-            .map(|sk| solidcraft_doc::sketch_curve_feature_ids(&sk.sketch, solidcraft_doc::CurveFilter::DRAWN).len())
-            .sum();
-        let total = curves.len() + dyn_count;
+        let mut unique_curves = std::collections::BTreeSet::new();
+        for cid in &curves {
+            unique_curves.insert((sketch, cid.clone()));
+        }
+        for id in &curve_features {
+            if let Some(sk) = st.sketch(id.0) {
+                for cid in solidcraft_doc::sketch_curve_feature_ids(&sk.sketch, solidcraft_doc::CurveFilter::DRAWN) {
+                    unique_curves.insert((id.0, cid));
+                }
+            }
+        }
+        let total = unique_curves.len();
         if total == 0 || total > 1000 {
             return Err(bad(cmd, "`curves` or `curve_features` must resolve to 1…1000 sketch curves"));
         }

@@ -513,7 +513,18 @@ impl<'a> ExactSketchCurves<'a> {
     }
 }
 
-impl ExactSketchCurves<'_> {
+impl<'a> ExactSketchCurves<'a> {
+    /// Include mapped secondary curves from `curve_features` in exact face-role lookup.
+    pub(crate) fn extend_secondary(&mut self, extra: &'a [(String, Vec<Seg2>)]) {
+        for (id, segs) in extra {
+            if segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })) {
+                self.segments.push((id.as_str(), false, segs.clone()));
+            } else {
+                self.free_form.push((id.as_str(), segs.clone()));
+            }
+        }
+    }
+
     /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
     pub(crate) fn has_analytic_candidates(&self) -> bool {
         !self.segments.is_empty()
