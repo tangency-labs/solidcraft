@@ -17759,6 +17759,85 @@ fn an_equal_chamfer_where_two_rings_meet_is_its_size_wherever_their_seams_are() 
     }
 }
 
+/// #38856: an equal chamfer past the middle of a thin lens, where the ring 20 / 3 at z = 0 is
+/// intersected with a ring 24.2 / 2 or 24.8 / 3 there. The rings' offsets for a chamfer meet
+/// twice, and the one built was that of the meeting nearer the edge, a smaller chamfer: 87.706 for
+/// 116.2255 at 1.5, and 28.1175 for 386.093 at 3.06 between the equal tubes. Such a size is refused
+/// as too large and leaves the body as it was, or is built at its size; one short of the middle
+/// is built as before. The volumes are by hand ([`rings_chamfer_changes`]), at the corner
+/// `(9 - r^2 + g^2) / 2g` out from the first centre, `g` between the centres.
+#[test]
+fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{make_torus, BooleanOp};
+
+    all_fixes();
+    for (x, r, d, by_hand, builds) in [
+        (24.2, 2.0, 0.7, 30.3079, true),
+        (24.2, 2.0, 1.31, 93.6451, true),
+        (24.2, 2.0, 1.5, 116.2255, false),
+        (24.2, 2.0, 1.844, 155.3975, false),
+        (24.8, 3.0, 1.62, 158.5591, true),
+        (24.8, 3.0, 3.06, 386.093, false),
+    ] {
+        let gap: f64 = x - 20.0;
+        let along: f64 = (9.0 - r * r + gap * gap) / (2.0 * gap);
+        let corner = [20.0 + along, (9.0 - along * along).sqrt()];
+        let rings = [([20.0, 0.0], 3.0), ([x, 0.0], r)];
+        let want = rings_chamfer_changes(rings, corner, BooleanOp::Intersect, d);
+        assert!((want - by_hand).abs() < 1e-4, "{x} {d}: {want}");
+        for made in ["a torus", "a revolved circle"] {
+            let case = format!("{made} {x} / {r}, {d}");
+            let second = if made == "a torus" {
+                make_torus([0.0; 3], x, r).unwrap()
+            } else {
+                let circle = Curve::Arc {
+                    center: [x, 0.0, 0.0],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: 0.0,
+                    end: 2.0 * PI,
+                };
+                revolve(&[circle], [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+            };
+            second.transform(&turn_about(2, 35.1)).unwrap();
+            let first = make_torus([0.0; 3], 20.0, 3.0).unwrap();
+            let body = boolean(first, second, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let order = body.own_order();
+            let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            let circle: Vec<usize> = (0..samples.len())
+                .filter(|&i| {
+                    samples[i].iter().all(|p| {
+                        (p[2] - corner[1]).abs() < 1e-5
+                            && (p[0].hypot(p[1]) - corner[0]).abs() < 1e-5
+                    })
+                })
+                .collect();
+            assert!(!circle.is_empty(), "{case}: the circle's arcs");
+            let before = body.volume(1e-12).unwrap();
+            let made = blend(&body, Blend::Chamfer, &circle, &[d], &[], Corners::Filled);
+            let after = body.volume(1e-12).unwrap();
+            match made {
+                Ok(_) => {
+                    let report = body.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{case}: {report}");
+                    let got = before - after;
+                    assert!(rel(got, want) < 1e-6, "{case}: {got} against {want}");
+                }
+                Err(Error::TooLarge { size, .. }) if !builds => {
+                    assert!(size < d, "{case}: {size} is said to fit");
+                    assert_eq!(after.to_bits(), before.to_bits(), "{case}");
+                }
+                Err(e) => panic!("{case}: {e:?}"),
+            }
+        }
+    }
+}
+
 /// The cone of radius 12 at z = 0 and `top` at z = 30 without what lies past the plane
 /// y = `flat`, and the volume an equal chamfer of `d` takes off it along the edge at `side` x
 /// (1 or -1), picked at half the height.
