@@ -4725,6 +4725,24 @@ mod tests {
         assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "the top, on which the point lies");
     }
 
+    /// #37105: `surface-sweep-corner-0.69.0.sc`, a circle of radius 1 swept by SolidCraft 0.69.0
+    /// along 20 up y, a sharp corner, 10 along x, a half turn of radius 10 and 6 back, lost the
+    /// walls past the plane halving the corner. It opens showing what it saved; the rebuild
+    /// beside the window has every wall, says so, and Undo shows it: 2π × (20 + 10 + 10π + 6).
+    #[test]
+    fn a_surface_sweep_saved_by_0_69_without_its_far_walls_rebuilds_once() {
+        let mut s = opened_0_62_0("surface-sweep-corner-0.69.0.sc");
+        let saved = area(&s, "Tube");
+        let whole = std::f64::consts::TAU * (36.0 + 10.0 * std::f64::consts::PI);
+        assert!(saved < 0.8 * whole, "shown as saved: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Tube came out differently"), "{said}");
+        assert!((area(&s, "Tube") - saved).abs() < 1e-9 * whole, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        let got = area(&s, "Tube");
+        assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
+    }
+
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.
     #[test]
     fn stitch_does_not_count_a_periodic_seam_as_open() {
@@ -12031,6 +12049,70 @@ mod tests {
         run(&mut s, "surface.unstitch", json!({"body": "Tube", "faces": [[0, 0, 30]]}));
         let rim: Vec<Value> = (0..8).map(|k| f64::from(k) * 0.785).map(|a| json!([10.0 * a.det_cos(), 10.0 * a.det_sin(), 30.0])).collect();
         (s, json!(rim))
+    }
+
+    /// A four-sided hole in a domed loft with two sides leaning (#37171): opposite edges of the
+    /// patch break 2·10⁻⁵ of their length apart, which left its equations singular. The cut is
+    /// straight down, so the patch's edges lie over the drawn lines: x within ±53.975 (47.625 plus
+    /// the lean of 6.35) and y within ±31.75, and a G1 patch over this dome stays inside them.
+    #[test]
+    fn a_g1_patch_fills_a_leaning_four_sided_hole_in_a_dome() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XZ", "offset": -127, "name": "Floor Section 1"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"points": [[-127, -60.033418], [-63.5, -33.048077], [0, -25.4], [63.5, -27.276923], [127, -28.866582]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": "XZ", "offset": -63.5, "name": "Floor Section 2"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"points": [[-127, -72.733418], [-63.5, -48.923077], [0, -44.45], [63.5, -49.501923], [127, -54.266582]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": "XZ", "offset": 0, "name": "Floor Section 3"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"points": [[-127, -72.733418], [-63.5, -52.098077], [0, -50.8], [63.5, -59.026923], [127, -66.966582]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": "XZ", "offset": 63.5, "name": "Floor Section 4"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"points": [[-127, -60.033418], [-63.5, -42.573077], [0, -44.45], [63.5, -55.851923], [127, -66.966582]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": "XZ", "offset": 127, "name": "Floor Section 5"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"points": [[-127, -34.633418], [-63.5, -20.348077], [0, -25.4], [63.5, -39.976923], [127, -54.266582]]}),
+            ),
+            ("sketch.finish", json!({})),
+            (
+                "surface.loft",
+                json!({"sections": [{"sketch": "Floor Section 1", "curves": ["s1"]}, {"sketch": "Floor Section 2", "curves": ["s1"]}, {"sketch": "Floor Section 3", "curves": ["s1"]}, {"sketch": "Floor Section 4", "curves": ["s1"]}, {"sketch": "Floor Section 5", "curves": ["s1"]}], "name": "Floor Surface", "body_name": "Floor"}),
+            ),
+            ("sketch.create", json!({"plane": "XY", "name": "Hole"})),
+            ("sketch.line", json!({"points": [[-53.975, -31.75], [47.625, -31.75], [53.975, 31.75], [-47.625, 31.75]], "closed": true})),
+            ("sketch.finish", json!({})),
+            (
+                "surface.trim",
+                json!({"body": "Floor", "curves": {"sketch": "Hole"}, "keep": [[114.3, 114.3, 54.257497], [-114.3, -114.3, 57.629503]]}),
+            ),
+        ] {
+            run(&mut s, command, params);
+        }
+        run(
+            &mut s,
+            "surface.patch",
+            json!({"body": "Floor", "edges": [[-50.792595, 0.074049, 50.355431], [3.417078, 31.75, 49.603123], [50.791837, -0.081634, 57.216169], [-3.101994, -31.75, 49.010022]], "continuity": "g1", "body_name": "Fill"}),
+        );
+        let mesh = s.world_state().unwrap().body("Fill").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).unwrap();
+        let bounds = mesh.bounds();
+        for (got, want) in [(bounds.min.x, -53.975), (bounds.max.x, 53.975), (bounds.min.y, -31.75), (bounds.max.y, 31.75)] {
+            assert!((got - want).abs() < 0.1, "{got}, want {want}");
+        }
     }
 
     /// `surface.patch continuity` and `points`: the tube's open end capped G1, per-edge

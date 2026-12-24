@@ -1,0 +1,1 @@
+boolean: a solid difference keeps one copy of two coincident faces no common edge paired, not both (#38338)

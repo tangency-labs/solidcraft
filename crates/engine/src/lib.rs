@@ -1710,8 +1710,8 @@ pub struct Session {
     pub selection_all_bodies: bool,
     pub path: Option<String>,
     /// The file of the design this session is a scratch copy of ([`Session::scratch`]): the copy's
-    /// own `path` stays `None` so nothing run on it saves over that file. Read only by `doc.info`;
-    /// never saved, never adopted. `None` in a session that is not a copy.
+    /// own `path` stays `None` so nothing run on it saves over that file. Read by `doc.info` and
+    /// Break Link ([`Session::design_path`]); never saved, never adopted. `None` in a session that is not a copy.
     pub(crate) source_path: Option<String>,
     /// Where the drawing commands' object ids come from: one source for the session, kept across
     /// a file change, so a session seeded alike and run alike gives the same ids
@@ -6935,6 +6935,12 @@ impl Session {
         self.checkpoints.retain(|c| c.id != id);
     }
 
+    /// The file of this design, or of the design this scratch copy was taken from (read-only).
+    /// `Session::path` stays `None` on a scratch copy so nothing run on it can write over that file.
+    pub(crate) fn design_path(&self) -> Option<&str> {
+        self.path.as_deref().or(self.source_path.as_deref())
+    }
+
     /// This design opened as another of its own, with the model already evaluated: a sample shown
     /// in a tab from the one the start page keeps. Unlike a [`Session::scratch`], closing it stops
     /// its own work only, and work goes on in it when this session or another copy closes (#37271).
@@ -7537,6 +7543,10 @@ impl Session {
     ) -> Result<ComputedCommands> {
         let editor_original = original.as_ref().map(|session| session.doc.clone());
         let mut computed = self.scratch();
+        // Preserve an explicit path placed on the scratch source (e.g. off-thread
+        // `component.break_link` resolving relative links against the owning design's folder).
+        // Normal scratch callers leave `self.path` as `None`.
+        computed.path.clone_from(&self.path);
         computed.plugin_state.defer_user_settings();
         // UI consent travels to the worker invocation, never to the source identity that is
         // compared with the live session when accepting its result.
@@ -8205,6 +8215,7 @@ impl Session {
         self.design_state = computed.design_state;
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
+        self.issued_ids = self.issued_ids.max(computed.issued_ids).max(self.doc.next_id);
         self.model = computed.model;
         self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild

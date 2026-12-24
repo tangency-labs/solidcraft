@@ -3316,7 +3316,7 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     h.app.session.selection = vec![Sel::Face { body: target.clone(), index, point }];
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
     d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
-    d.kind = Kind::Draft { angle: "5 deg".into() };
+    d.kind = Kind::Draft { angle: "5 deg".into(), tangent: false };
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
     let (command, params) = &commands[0];
@@ -3333,6 +3333,38 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
         &h.app.session.doc.features.last().unwrap().kind,
         FeatureKind::Draft { body: Some(body), .. } if *body == target
     ));
+}
+
+#[test]
+fn tangent_draft_is_optional_in_preview_and_when_editing() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Roll"})).unwrap();
+    h.app.session.selection = vec![face_pick(&h, "Roll", Vec3::new(0.0, 10.0, 10.0))];
+    h.app.start("solid.draft");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    let Kind::Draft { angle, .. } = &mut d.kind else { panic!("expected Draft") };
+    *angle = "15 deg".into();
+    h.frames(4);
+    let ordinary = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(ordinary[0].1.get("tangent").is_none());
+
+    let toggle = json!({"click": {"handle": "dialog:ui.continuity_tangent"}});
+    h.step(&toggle).unwrap();
+    let d = h.app.dialog.take().unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+    let (command, params) = &commands[0];
+    assert_eq!(params["tangent"], true);
+    let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+
+    h.app.edit_feature(id);
+    h.frames(4);
+    let edited = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(edited[0].1["params"]["tangent"], true);
+    h.step(&toggle).unwrap();
+    let cleared = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(cleared[0].1["params"].get("tangent").is_none());
 }
 
 /// Reopening a Parting Draft keeps what it was made with: a plane given by its origin and normal
@@ -5979,7 +6011,7 @@ fn stored_bare_numbers_edit_with_their_units() {
             Kind::Fillet { radius, distance2, ctype: 1, .. } => vec![radius.clone(), distance2.clone()],
             Kind::Fillet { radius, angle, ctype: 2, .. } => vec![radius.clone(), angle.clone()],
             Kind::Shell { thickness } => vec![thickness.clone()],
-            Kind::Draft { angle } => vec![angle.clone()],
+            Kind::Draft { angle, .. } => vec![angle.clone()],
             Kind::OffsetFaces { distance } => vec![distance.clone()],
             Kind::Stock { margin } => vec![margin.clone()],
             Kind::OffsetPlane { offset } => vec![offset.clone()],
