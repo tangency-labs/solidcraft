@@ -50,7 +50,9 @@ and segments, or **CAD diagnostics** to run a CAD check.
    Whole unpartitioned Surfaces, merged faces and singular or conflicting
    charts may have no Selection orientation. The axes stay fixed until the
    drag ends.
-   Shift-drag a face or free boundary edge to extrude.
+   Shift-drag a face or free boundary edge to extrude. On the gizmo, Shift
+   chooses that until the pointer leaves where it pressed; after that the drag
+   stays the move or scale it began as, also while a snap still holds it in place.
    On a refined Form, the cap keeps its face identity and the new walls can
    be refined. A mirrored face moves with its partner. If they share a seam,
    the drag follows the mirror plane to keep the seam joined.

@@ -83,6 +83,9 @@ struct Drag {
     axis: Axis,
     constraint_axes: [Vec3; 3],
     moved: bool,
+    /// A gizmo drag's pointer has left where it pressed, though a snap may still hold its
+    /// change at none (`moved` is false until a change is applied).
+    pulled: bool,
     authored: bool,
     source: TransformSource,
     job_source: Option<FormTransformStamp>,
@@ -1146,6 +1149,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         axis: app.forms_prototype.axis,
         constraint_axes,
         moved: false,
+        pulled: false,
         authored: false,
         source,
         job_source: transform_job::source(app),
@@ -1287,6 +1291,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             axis: Axis::View,
             constraint_axes: WORLD_AXES,
             moved: false,
+            pulled: false,
             authored: false,
             source,
             job_source: transform_job::source(app),
@@ -1302,7 +1307,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             scale_step,
         });
     }
-    if shift_extrude && app.forms_prototype.gizmo_drag.as_ref().is_some_and(|d| !d.moved && !d.extrude) {
+    if shift_extrude && app.forms_prototype.gizmo_drag.as_ref().is_some_and(|d| !d.moved && !d.pulled && !d.extrude) {
         let snap = match translation_snap::gizmo(app, proj, t.center, dirs, event.handle, matches!(event.change, crate::gizmo::Change::Translate(_)))
         {
             Ok(snap) => snap,
@@ -1316,6 +1321,12 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             d.scale = false;
             d.snap = snap;
         }
+    }
+    if let Some(d) = app.forms_prototype.gizmo_drag.as_mut() {
+        d.pulled |= match event.change {
+            crate::gizmo::Change::Translate(delta) => delta != Vec3::ZERO,
+            crate::gizmo::Change::Rotate { angle, .. } => angle != 0.0,
+        };
     }
     if let Some(d) = &app.forms_prototype.gizmo_drag {
         let free = crate::prefs::manipulator_free_held(app, ui.input(|i| i.modifiers));
@@ -2818,6 +2829,85 @@ mod tests {
         for (v, p) in before {
             // Scaled by 1.25 along X about the pivot (not the 1.3 asked for); Y and Z unchanged.
             let want = Vec3::new(middle.x + (p.x - middle.x) * 1.25, p.y, p.z);
+            assert!(form.surface.vertices[v].dist(want) < 1e-9, "{:?} from {p:?}, want {want:?}: {:?}", form.surface.vertices[v], h.app.status);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+    }
+    /// A flat sheet with a corner face selected and the gizmo drawn to scale or to move, `snap`
+    /// set from the arrow's length, and a drag of the gizmo's X handle that goes 0.08, 0.15 and 0.2
+    /// arrow lengths, then takes Shift and ends at 0.6. Returns the harness after the release, the
+    /// face's points before, the arrow's length, and the Form's face and Undo counts before.
+    fn late_shift_on_the_gizmo_x_handle(
+        scale: bool,
+        snap: impl Fn(&mut SolveApp, f64),
+    ) -> (crate::scenario::Harness, Vec<(usize, Vec3)>, f64, usize, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let corner = |&v: &usize| form.logical.points[v].x <= -5.0 + 1e-9 && form.logical.points[v].y <= -5.0 + 1e-9;
+        let face = form.logical.faces.iter().position(|f| f.len() == 4 && f.iter().all(corner)).unwrap();
+        let (faces, undo) = (form.cage.faces.len(), form.inspect()["undo"].as_u64().unwrap());
+        h.app.forms_prototype.elements.insert(Element::Face(face));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.app.forms_prototype.scale = scale;
+        settle(&mut h);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let before: Vec<(usize, Vec3)> = h.app.forms_prototype.selected.iter().map(|&v| (v, form.surface.vertices[v])).collect();
+        assert_eq!(before.len(), 4, "{before:?}");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let ball = crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap();
+        let x = crate::gizmo::handle_point("x", Vec3::ZERO, 0.0).unwrap();
+        // The X handle's point sits at 0.75 of an arrow length.
+        let length = (x.x - ball.x) / 0.75;
+        snap(&mut h.app, length);
+        let at = |lengths: f64| proj.to_screen(x + Vec3::X * (length * lengths)).unwrap();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let primary = egui::PointerButton::Primary;
+        h.app.synthetic.extend([
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::PointerMoved(at(0.0)),
+            egui::Event::PointerButton { pos: at(0.0), button: primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerMoved(at(0.08)),
+            egui::Event::PointerMoved(at(0.15)),
+            egui::Event::PointerMoved(at(0.2)),
+            egui::Event::ModifiersChanged(shift),
+            egui::Event::PointerMoved(at(0.6)),
+            egui::Event::PointerButton { pos: at(0.6), button: primary, pressed: false, modifiers: shift },
+        ]);
+        crate::test_support::play(&mut h);
+        (h, before, length, faces, undo)
+    }
+    #[test]
+    fn shift_keeps_a_snapped_gizmo_scale_a_scale_once_the_pointer_has_left_its_press() {
+        let (h, before, _, faces, undo) = late_shift_on_the_gizmo_x_handle(true, |app, _| {
+            app.forms_prototype.translation_snap.scale_enabled = true;
+            app.forms_prototype.translation_snap.scale_increment = "0.5".into();
+        });
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.cage.faces.len(), faces, "no extrusion: {:?}", h.app.status);
+        let middle = before.iter().fold(Vec3::ZERO, |sum, (_, p)| sum + *p) / 4.0;
+        for (v, p) in before {
+            // Up to 0.2 arrow lengths asks for at most 1.2, nearer 1 than 1.5: nothing has changed
+            // when Shift comes. 0.6 then asks for 1.6, 1.2 steps of 0.5 above one: one step, 1.5.
+            let want = Vec3::new(middle.x + (p.x - middle.x) * 1.5, p.y, p.z);
+            assert!(form.surface.vertices[v].dist(want) < 1e-9, "{:?} from {p:?}, want {want:?}: {:?}", form.surface.vertices[v], h.app.status);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+    }
+    #[test]
+    fn shift_keeps_a_snapped_gizmo_move_a_move_once_the_pointer_has_left_its_press() {
+        let (h, before, length, faces, undo) = late_shift_on_the_gizmo_x_handle(false, |app, length| {
+            app.forms_prototype.translation_snap.enabled = true;
+            app.forms_prototype.translation_snap.increment = format!("{} mm", length * 0.5);
+        });
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.cage.faces.len(), faces, "no extrusion: {:?}", h.app.status);
+        for (v, p) in before {
+            // The step is half an arrow length. Up to 0.2 arrow lengths is under half a step: nothing
+            // has moved when Shift comes. 0.6 is then 1.2 steps: one step.
+            let want = p + Vec3::X * (length * 0.5);
             assert!(form.surface.vertices[v].dist(want) < 1e-9, "{:?} from {p:?}, want {want:?}: {:?}", form.surface.vertices[v], h.app.status);
         }
         assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
