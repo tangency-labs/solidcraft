@@ -15067,6 +15067,9 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
 /// edge takes the new edge use" and the intersect with `LoopLeftOpen(SectorsDisagree)`,
 /// for every underside less than 1.8e-4 below the apex.
 ///
+/// At 0.00002 the two vertices are 2.5e-5 to 3e-5 apart, more than the tolerance of either,
+/// so they are two points still ("UVEdge/UVEdge Gap: too large U Dir gap").
+///
 /// The cone (base radius 15, height 20: sin a = 3/5, cos a = 4/5) has its apex at
 /// (30, 20, 20) and its axis turned by the lean t about x. The plane a depth d below the apex
 /// cuts the ellipse of semi-axes d sin a cos a / K and d sin a / sqrt(K), K = cos^2 t -
@@ -15083,7 +15086,7 @@ fn issue_34987_leaning_cone_apex_under_a_block_face_keeps_both_arcs() {
         (5, 0.087_155_742_747_658_17_f64, 0.996_194_698_091_745_5_f64),
         (20, 0.342_020_143_325_668_7, 0.939_692_620_785_908_4),
     ] {
-        for depth in [0.0001_f64, 0.00015] {
+        for depth in [0.00002_f64, 0.0001, 0.00015] {
             for (op, name) in [
                 (BooleanOp::Union, "join"),
                 (BooleanOp::Intersect, "intersect"),
