@@ -211,10 +211,11 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
         let n = loop_edges.len();
         for (idx, le) in loop_edges.iter().enumerate() {
             if prev_loop_edges.contains(&le.edge) {
-                return Ok(true);
+                // Two loops of the face along one edge: by itself no proof of a fold.
+                continue;
             }
             let next = loop_edges.get((idx + 1) % n.max(1));
-            // (a loop of one closed edge, a circle, has no next one: it is not a spike)
+            // (The one edge of a loop, a full circle, is its own next edge.)
             if n > 1 && next.is_some_and(|nx| nx.edge == le.edge) {
                 // Consecutive traversal of the same edge is a zero-area spike/fin
                 // (e.g. a folded lobe collapsed onto one edge by stitching).
@@ -332,14 +333,15 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
     Ok(false)
 }
 
-/// Refuses a skinned side face that is proved to fold or cross itself ([`skin_face_folds`]) with
-/// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`]. A check that fails proves
-/// nothing, so the face is kept.
+/// Refuses a skinned side face that is proved to fold or cross itself (a self-crossing
+/// planar boundary loop after flattening, or a B-spline face whose normal reverses over its
+/// parameter box) with [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`].
+/// A face the check cannot judge, for whatever reason, is no proof: the skin stays as built.
 ///
 /// # Errors
 ///
 /// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`] when a fold or
-/// self-crossing is proved; cancellation.
+/// self-crossing is proved; a cancellation ([`crate::SolidError::is_cancelled`]).
 pub fn check_skin_face_unfolded(k: &Kernel, b: &Brep, face: FaceId) -> Result<()> {
     use solidcore_kernel::error::sweep::SweepFailure;
     use solidcore_kernel::error::SolidError;
@@ -354,17 +356,14 @@ pub fn check_skin_face_unfolded(k: &Kernel, b: &Brep, face: FaceId) -> Result<()
     }
 }
 
-/// Whether a skinned side face is proved to fold or cross itself: a self-crossing planar
-/// boundary loop after flattening, or a B-spline face whose normal reverses over its parameter
-/// box.
-///
-/// # Errors
-///
-/// Cancellation; topology or surface query errors.
+/// Whether [`check_skin_face_unfolded`]'s proof holds for `face`.
 fn skin_face_folds(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
     use solidcore_kernel::offset::construction::sheets::surface_folds;
 
-    let Some(surface) = b.face(face)?.surface.as_ref() else {
+    let Ok(f) = b.face(face) else {
+        return Ok(false);
+    };
+    let Some(surface) = f.surface.as_ref() else {
         return Ok(false);
     };
     match surface.kind() {
@@ -392,7 +391,7 @@ fn skin_face_folds(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{axes, check_skin_face_unfolded};
+    use super::{axes, check_skin_face_unfolded, planar_face_edges_cross};
     use crate::blend::fillet_cliff_overflow::PlaneFrame;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
@@ -400,8 +399,8 @@ mod tests {
     use crate::math::det;
     use crate::math::Point3;
     use crate::math::Vec3;
-    use crate::primitive::api_curves::{create_arc, create_circle, create_line_segment};
-    use crate::primitive::api_trim_ops::create_planar_faces;
+    use crate::primitive::api_curves::{create_arc, create_line_segment};
+    use crate::primitive::api_primitives::create_planar_circle;
     use crate::surface::surface::p2::SurfaceKind;
     use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
     use crate::topology::brep::validation::{check_brep, CheckLevel};
@@ -570,26 +569,6 @@ mod tests {
         assert!(near(volume, want), "{volume} vs {want}");
     }
 
-    /// A flat face bounded by one closed edge, a circle, does not cross itself: the edge has no next
-    /// one to run back along.
-    #[test]
-    fn a_flat_face_in_one_closed_edge_does_not_fold() {
-        let mut k = Kernel::default();
-        let circle = create_circle(Point3::new(0.0, 0.0, 0.0), 5.0).expect("circle");
-        let brep = create_planar_faces(&mut k, &[Curve::from(circle)]).expect("disc");
-        let faces = brep.face_list().to_vec();
-        assert_eq!(faces.len(), 1);
-        for f in faces {
-            let loops = &brep.face(f).expect("face").loops;
-            let edges: Vec<usize> = loops
-                .iter()
-                .map(|&l| brep.loop_(l).expect("loop").edges.len())
-                .collect();
-            assert_eq!(edges, [1], "one closed edge");
-            check_skin_face_unfolded(&k, &brep, f).expect("no fold");
-        }
-    }
-
     /// The squares in line run clockwise: the walls' B-splines face the other way, and each is
     /// still a plane facing out (the check passes and the volume is positive).
     #[test]
@@ -605,6 +584,51 @@ mod tests {
             assert_eq!((planes, splines), (4, 0), "cw {cw}");
             assert!(near(volume, want), "cw {cw}: {volume} vs {want}");
         }
+    }
+
+    /// A full circle is one edge, its own next one: no fold.
+    #[test]
+    fn a_wall_bounded_by_one_closed_edge_is_unfolded() {
+        let mut k = Kernel::default();
+        let disc = create_planar_circle(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).expect("disc");
+        let face = *disc.face_list().first().expect("face");
+        let loops = &disc.face(face).expect("face").loops;
+        let edges = &disc
+            .loop_(*loops.first().expect("loop"))
+            .expect("loop")
+            .edges;
+        assert_eq!((loops.len(), edges.len()), (1, 1));
+        assert!(!planar_face_edges_cross(&k, &disc, face).expect("edges"));
+        check_skin_face_unfolded(&k, &disc, face).expect("a disc does not fold");
+    }
+
+    /// A check that fails proves no fold, so the wall stays; a cancellation goes on.
+    #[test]
+    fn a_wall_that_cannot_be_judged_is_not_refused() {
+        let mut k = Kernel::default();
+        let sections = [square(1.0, 0.0), square(1.0, 2.0)];
+        let refs: Vec<Option<&Curve>> = sections.iter().flatten().map(Some).collect();
+        let skin = create_skin_primitive(&mut k, &[4, 4], &refs, 1, true).expect("skin");
+        let mut disc = create_planar_circle(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).expect("disc");
+        let face = *disc.face_list().first().expect("face");
+        let wall = *disc.face(face).expect("face").loops.first().expect("loop");
+        // An edge of the prism, which the disc's B-rep does not have.
+        let strange = skin
+            .side_faces
+            .iter()
+            .flat_map(|&f| &skin.brep.face(f).expect("face").loops)
+            .flat_map(|&l| &skin.brep.loop_(l).expect("loop").edges)
+            .copied()
+            .find(|e| disc.edge(e.edge).is_err())
+            .expect("an edge the disc has not");
+        disc.loop_mut(wall).expect("loop").edges.push(strange);
+        assert!(planar_face_edges_cross(&k, &disc, face).is_err());
+        check_skin_face_unfolded(&k, &disc, face).expect("no fold is proved");
+
+        k.set_cancel_token(crate::CancelToken::after_polls(1));
+        let stopped =
+            check_skin_face_unfolded(&k, &skin.brep, skin.side_faces[0]).expect_err("cancelled");
+        assert!(stopped.is_cancelled(), "{stopped}");
     }
 
     /// The plane's normal follows the B-spline's whichever way `plane_of`'s points: kept along
