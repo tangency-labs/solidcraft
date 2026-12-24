@@ -1845,7 +1845,7 @@ mod tests {
         };
         let apart2 = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum::<f64>();
         let (before, old_area) = (corners(&s), area(&s, "O"));
-        let (grown, far): (Vec<_>, Vec<_>) = before.iter().partition(|p| p[0] < 100.0);
+        let (grown, far): (Vec<&[f64; 3]>, Vec<&[f64; 3]>) = before.iter().partition(|p| p[0] < 100.0);
         assert_eq!((grown.len(), far.len()), (2, 2), "{before:?}");
         for mode in ["natural", "curvature"] {
             for d in [0.5, 2.0, 5.0] {
