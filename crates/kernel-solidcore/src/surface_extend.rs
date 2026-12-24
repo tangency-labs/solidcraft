@@ -3869,7 +3869,7 @@ mod tests {
 
     /// #38872: which sides are smooth is asked in one call however many edges are picked, and in one
     /// more where the growth goes on across smooth sides by itself, however far. A zigzag of 40
-    /// faces √2 by 10, every top edge 1 up; and 40 tangent arcs of one circle, one top edge 1 up,
+    /// faces √2 by 10, every top edge 1 up; and a wave of 40 tangent arcs, one top edge 1 up,
     /// which takes the rest along.
     #[test]
     fn smooth_sides_are_asked_for_together() {
@@ -3885,15 +3885,27 @@ mod tests {
         assert!(rel(area(&out), 40.0 * SQRT_2 * 11.0) < 1e-9, "{}", area(&out));
         assert_eq!((out.face_count(), edges(&out)), (40, edges(&s)));
 
-        let step = PI / 80.0;
-        let arc = |k: usize| Seg2::Arc { center: Vec2::ZERO, radius: 50.0, start: k as f64 * step, sweep: step };
-        let bow = crate::extrude_sheet(&Plane::XY, &[(0..40).map(arc).collect()], 0.0, 10.0).unwrap();
-        assert_eq!(bow.face_count(), 40);
-        let (sin, cos) = (20.5 * step).det_sin_cos();
+        // Arcs of radius 10 and half a radian, turning left and right by turns, each 5 long.
+        let (mut at, mut heading) = (Vec2::ZERO, 0.0);
+        let mut middles = Vec::new();
+        let wave = (0..40)
+            .map(|k| {
+                let left = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let on = |from: Vec2, angle: f64| from + Vec2::new(angle.det_cos(), angle.det_sin()) * 10.0;
+                let (start, sweep) = (heading - left * FRAC_PI_2, left * 0.5);
+                let center = on(at, start + PI);
+                middles.push(on(center, start + 0.5 * sweep));
+                (at, heading) = (on(center, start + sweep), heading + sweep);
+                Seg2::Arc { center, radius: 10.0, start, sweep }
+            })
+            .collect();
+        let wave = crate::extrude_sheet(&Plane::XY, &[wave], 0.0, 10.0).unwrap();
+        assert_eq!(wave.face_count(), 40);
+        let pick = middles[20];
         asked();
-        let out = extend_surface(&bow, &[Vec3::new(50.0 * cos, 50.0 * sin, 10.0)], &natural(1.0)).unwrap();
+        let out = extend_surface(&wave, &[Vec3::new(pick.x, pick.y, 10.0)], &natural(1.0)).unwrap();
         assert_eq!(asked(), 2);
-        assert!(rel(area(&out), 25.0 * PI * 11.0) < 1e-4, "{} vs {}", area(&out), 25.0 * PI * 11.0); // (measured on meshes)
+        assert!(rel(area(&out), 40.0 * 5.0 * 11.0) < 1e-4, "{}", area(&out)); // (measured on meshes)
     }
 
     /// The issue's corner (#31079): a floor (the 20 square on XY), wall A on x = 0 and a spline
