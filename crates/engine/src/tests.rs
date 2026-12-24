@@ -2390,7 +2390,9 @@ mod bore_rim_box_side;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
+mod chamfer_foot_v_top_saved;
 mod chamfer_open_rim_saved;
+mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
@@ -2410,11 +2412,13 @@ mod fillet_cone_run_out_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
+mod fillet_reduce_failed;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
 mod g2_setback_corner_saved;
 mod gltf_import;
+mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
@@ -2447,12 +2451,14 @@ mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
 mod offset_flanged_plate;
+mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
+mod patch_round_holes;
 mod path_scope;
 mod patterned_cut_saved;
 mod pin_tilted_past_side_join_refused_saved;
@@ -2465,13 +2471,17 @@ mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
+mod round_beside_seam_saved;
 mod round_both_pieces_saved;
+mod round_end_at_square_crease_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_lost_pocket_saved;
+mod short_pin_under_a_blend;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
@@ -2482,14 +2492,18 @@ mod step_import_options;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod sweep_into_itself;
+mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
+mod thickened_slot_cover_saved;
 mod thin_lens_saved;
+mod thin_lofts_join_refused_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
+mod varying_round_curved_side_saved;
 mod window_round_saved;
 mod xz_plane;
 
@@ -12089,6 +12103,53 @@ fn hole_references_with_fractions_in_inch_design_build_in_inches() {
     assert!(!axes2.is_empty(), "expected a cylindrical hole face from position expressions");
     for [x, y] in &axes2 {
         assert!((x - 19.05).abs() < 1e-6 && (y - 9.525).abs() < 1e-6, "expected hole axis at (19.05, 9.525), got ({x}, {y})");
+    }
+}
+
+/// #33236: a hole and a cylinder's base placed from the design's origin or its axes read a formula
+/// with no unit (`3/8`) in the design's inches, as reference edges do (#34482), when the command
+/// places them and when the design is opened again and rebuilt.
+#[cfg(feature = "solidcore")]
+#[test]
+fn origin_and_axis_references_with_fractions_build_in_the_designs_inches() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+    let hole = json!({"position": [25.4, 12.7, 12.7], "diameter": "0.125 in", "depth": "0.25 in"});
+    for references in
+        [json!([{"origin": true, "offset": ["3/8", "1/2"]}]), json!([{"axis": "y", "distance": "3/2"}, {"axis": "x", "distance": "1/4"}])]
+    {
+        let mut hole = hole.clone();
+        hole["references"] = references;
+        run(&mut s, "solid.hole", hole);
+    }
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "base": [25.4, 12.7, 12.7], "axis": [0, 0, 1], "radius": "0.1 in", "height": "0.5 in",
+            "operation": "new", "body_name": "Pin",
+            "references": [{"origin": true, "offset": ["3/4", "3/4"]}]
+        }),
+    );
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (s, when) in [(&s, "placed"), (&reopened, "opened again")] {
+        let axes = |body: &str| -> Vec<[f64; 2]> {
+            let body = s.model.state().body(body).unwrap().body.clone();
+            let mut at = Vec::new();
+            for f in &body.record().faces {
+                if let solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, .. } = &f.surface {
+                    at.push([frame.origin[0], frame.origin[1]]);
+                }
+            }
+            at
+        };
+        let has = |axes: &[[f64; 2]], [x, y]: [f64; 2]| axes.iter().any(|a| (a[0] - x).abs() < 1e-6 && (a[1] - y).abs() < 1e-6);
+        let holes = axes("Body1");
+        assert!(has(&holes, [9.525, 12.7]), "{when}: 3/8 in and 1/2 in from the origin: {holes:?}");
+        assert!(has(&holes, [38.1, 6.35]), "{when}: 3/2 in and 1/4 in from the axes: {holes:?}");
+        let pin = axes("Pin");
+        assert!(has(&pin, [19.05, 19.05]), "{when}: the pin 3/4 in and 3/4 in from the origin: {pin:?}");
     }
 }
 
