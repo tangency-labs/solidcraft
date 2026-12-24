@@ -104,6 +104,8 @@
 //! and offsets of them; other nonprocedural surfaces keep upstream's
 //! [`super::p1::fix_boundary_curves`].
 
+pub(super) mod before;
+
 use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
@@ -145,6 +147,19 @@ pub(in crate::intersect) fn refused_move(error: &SolidError) -> bool {
             IntersectFailure::MoveNotProved { .. }
                 | IntersectFailure::NotFinite
                 | IntersectFailure::EmptyDomain
+        )
+    )
+}
+
+/// The traced curve is sound, but no fix-up could be proved to keep it in the domain. (Not so
+/// for a polygon or a domain that is not finite, [`refused_projection`]'s other causes.)
+pub(in crate::intersect) fn unproved_move(e: &SolidError) -> bool {
+    matches!(
+        e.intersect_failure(),
+        Some(
+            IntersectFailure::MoveNotProved { .. }
+                | IntersectFailure::UvPolygonNotInDomain
+                | IntersectFailure::BoundaryFixRefused
         )
     )
 }

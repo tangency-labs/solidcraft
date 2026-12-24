@@ -105,8 +105,8 @@ use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_drop_lib::p3::{DropSolveContext, TraceOptions};
 use crate::intersect::surface_tracer::{
-    flush_curve_in, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput,
-    TracePoint, TracePointId, TracePointType,
+    flush_curve, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput, TracePoint,
+    TracePointId, TracePointType,
 };
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT};
@@ -903,6 +903,7 @@ impl<'s> SurfaceDropCurve<'s> {
             TraceOptions {
                 split_at_seams: true,
                 combined_error: self.combined_error,
+                before: false,
             },
         )?;
 
@@ -1813,6 +1814,7 @@ impl<'s> SurfaceDropCurve<'s> {
             self.working_interval = Extent1d::from_min_max(min_t, max_t);
 
             // Drop Curve WorkingInterval to Surface WorkingUVDomain to AppoxTol
+            let mut unproved = None;
             let dropped = match surface.drop_trace_interval(
                 k,
                 &self.working_uv_domain,
@@ -1824,11 +1826,20 @@ impl<'s> SurfaceDropCurve<'s> {
                 TraceOptions {
                     split_at_seams: false,
                     combined_error: self.combined_error,
+                    before: false,
                 },
             ) {
                 Ok(d) => Some((d.max_drop_to_surf, d.max_approx_dev, d.uv_curves)),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                // A failed containment or movement proof applies to the
+                // Not upstream: no trace of the interval could be proved inside the domain, the
+                // one with the fix-ups from before that proof (`TraceOptions::before`)
+                // included. The base tracer answers, as it did then, where it reaches the
+                // interval's end.
+                Err(e) if super::surface_drop_lib::boundary_moves::unproved_move(&e) => {
+                    unproved = Some(e);
+                    None
+                }
+                // A polygon or a domain that is not finite applies to the
                 // entire interval. The base tracer stops at the first
                 // boundary and could report just that prefix as success.
                 Err(e) if super::surface_drop_lib::boundary_moves::refused_projection(&e) => {
@@ -1886,10 +1897,34 @@ impl<'s> SurfaceDropCurve<'s> {
                 // actual parameter: an empty list would reset it to zero.
                 self.base.curve_points.clear();
                 self.base.curve_points.push(start);
+                let made = [
+                    out.curves_3d.len(),
+                    out.uv_curves.len(),
+                    out.max_drop_dists.len(),
+                    out.deviations.len(),
+                ];
+                // Its curve is not proved inside the domain: a prefix ending on the boundary,
+                // the part of a curve that leaves the face, can pass it by a rounding.
                 match trace_curve_base(self, k, start, &out.curves_3d) {
-                    Ok(()) => flush_curve_in(k, &mut self.base, out, Some(self.curve), true)?,
+                    Ok(()) => flush_curve(k, &mut self.base, out, Some(self.curve))?,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {}
+                }
+                if let Some(e) = unproved {
+                    // It stops at the first boundary and could report just that prefix.
+                    let whole = &self.working_interval;
+                    let near = |a: f64, b: f64| (a - b).abs() <= EFF_ZERO_SQRT * whole.length();
+                    let covers = matches!(out.uv_curves.get(made[1]..), Some([c])
+                        if near(c.natural_interval().min(), whole.min())
+                            && near(c.natural_interval().max(), whole.max()));
+                    if !covers {
+                        out.curves_3d.truncate(made[0]);
+                        out.uv_curves.truncate(made[1]);
+                        out.max_drop_dists.truncate(made[2]);
+                        out.deviations.truncate(made[3]);
+                        self.base.curve_points.truncate(pending);
+                        return Err(e);
+                    }
                 }
             }
 

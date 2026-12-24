@@ -2133,7 +2133,7 @@ mod tests {
     #[test]
     fn coincidence_propagates_a_refused_projection() {
         use crate::error::intersect::IntersectFailure::{
-            self, MoveNotProved, NotSetUp, UvPolygonNotInDomain,
+            self, EmptyDomain, MoveNotProved, NotFinite, NotSetUp, UvPolygonNotInDomain,
         };
         use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
         use crate::nurbs::{b_spline_surface::BSplineSurface, math::CPoint};
@@ -2193,7 +2193,7 @@ mod tests {
         for other in [false, true] {
             let clear = project(None, 0.001, other, false).unwrap();
             assert_eq!(clear, (vec![], vec![], false));
-            for reason in [UvPolygonNotInDomain, MoveNotProved { budget: 0. }] {
+            for reason in [NotFinite, EmptyDomain] {
                 // On an overhang the midpoint lies beyond the arch, but the
                 // start still contributes a boundary. Check both operand orders.
                 for overhang in [false, true] {
@@ -2203,11 +2203,14 @@ mod tests {
                 assert_eq!(project(Some(reason), 0.001, other, false).unwrap(), clear);
             }
         }
-        // An ordinary miss is free to fall back to the base tracer.
-        assert_eq!(
-            project(Some(NotSetUp), 0., false, false).unwrap(),
-            project(None, 0., false, false).unwrap()
-        );
+        // An ordinary miss is free to fall back to the base tracer, and so is a trace that
+        // could not be proved inside the domain, as before that proof was asked for.
+        for reason in [NotSetUp, UvPolygonNotInDomain, MoveNotProved { budget: 0. }] {
+            assert_eq!(
+                project(Some(reason), 0., false, false).unwrap(),
+                project(None, 0., false, false).unwrap()
+            );
+        }
     }
 
     #[test]

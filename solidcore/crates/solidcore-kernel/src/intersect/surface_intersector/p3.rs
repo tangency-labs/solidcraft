@@ -6136,7 +6136,7 @@ mod tests {
             let mut caches = [a, b].map(|s| surface_cache::<()>(k, s, Some(())).unwrap());
             let mut out = TsectCurves::default();
             push_touching_curve(&mut out, Vec3::new(0., 0., 0.), &TsectPnt::new()).unwrap();
-            let cause = IntersectFailure::MoveNotProved { budget: 0. };
+            let cause = IntersectFailure::NotFinite;
             REFUSE_AFTER_PIECE.set(Some((0, cause)));
             let result = read_caches(&mut caches, |caches| {
                 si.add_boundary_curve(

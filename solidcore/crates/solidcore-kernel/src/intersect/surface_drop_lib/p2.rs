@@ -102,7 +102,7 @@ use crate::surface::surface::p7::{approx_derivative_lengths, drop_vectors_at};
 use crate::surface::surface::Surface;
 use crate::topology::ObjectHandle;
 
-use super::boundary_moves::{fix_boundary_curves_bounded, MoveBound};
+use super::boundary_moves::{before, fix_boundary_curves_bounded, MoveBound};
 use super::knot_lines::KnotLines;
 use super::p1::{fix_boundary_curves, DropPt, SM_ERR_OUTSIDE_OF_DOMAIN, SM_SUCCESS};
 
@@ -1321,6 +1321,8 @@ pub(crate) enum BoundaryPolicy<'a> {
     Unbounded,
     /// Boundary moves enclosed on the surface's net.
     Bounded(&'a Kernel, &'a MoveBound),
+    /// The fix-ups for a curve the others refuse ([`before`]), bounded where a bound is given.
+    Before(Option<(&'a Kernel, &'a MoveBound)>),
     /// Keep the Hermite jets and prove the whole polynomial stays in the domain.
     Preserve,
 }
@@ -1347,6 +1349,8 @@ fn prove_uv_domain(polygon: &[Point3], domain: &Extent2d) -> Result<()> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static REFUSE_AFTER_PIECE: std::cell::Cell<Option<(usize,IntersectFailure)>> = const {std::cell::Cell::new(None)};
+    /// Set by a refusal of `REFUSE_AFTER_PIECE`: the traces that would follow it are refused too.
+    pub(crate) static REFUSE_RETRACE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
 
 /// Flush with an explicit construction policy, including an unchanged, domain-proved
@@ -1373,6 +1377,7 @@ pub(crate) fn flush_curve_with_policy(
         .filter(|(count, _)| *count == curves.len())
     {
         REFUSE_AFTER_PIECE.set(None);
+        REFUSE_RETRACE.set(true);
         return Err(SolidError::intersect(OP_ADD, reason));
     }
 
@@ -1385,6 +1390,16 @@ pub(crate) fn flush_curve_with_policy(
             fixed
         }
         BoundaryPolicy::Unbounded => fix_boundary_curves(ctrl_poly, uv_domain, uv_tol_x, uv_tol_y)?,
+        BoundaryPolicy::Before(Some((k, b))) => {
+            let fixed = before::fix_boundary_curves_bounded(
+                k, ctrl_poly, knots, uv_domain, uv_tol_x, uv_tol_y, b,
+            )?;
+            b.clear_proved_span();
+            fixed
+        }
+        BoundaryPolicy::Before(None) => {
+            before::fix_boundary_curves(ctrl_poly, uv_domain, uv_tol_x, uv_tol_y)?
+        }
         BoundaryPolicy::Preserve => {
             prove_uv_domain(ctrl_poly, uv_domain)?;
             false
@@ -1718,7 +1733,9 @@ pub(crate) fn add_span_with_policy(
     ctrl_poly.push(Vec3::from(p3));
     ctrl_poly.push(Vec3::from(p4));
 
-    if let (Some(_), BoundaryPolicy::Bounded(_, bound)) = (pole_polygon, policy) {
+    if let (Some(_), BoundaryPolicy::Bounded(_, bound) | BoundaryPolicy::Before(Some((_, bound)))) =
+        (pole_polygon, policy)
+    {
         bound.note_proved_span();
     }
 

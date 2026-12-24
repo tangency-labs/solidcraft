@@ -166,6 +166,8 @@
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks, the `SM_ASSERT`s and the
 //!   messages.
 
+use core::cmp::Ordering;
+
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p5::make_curve_cache;
 use crate::curve::curve::Curve;
@@ -246,6 +248,16 @@ pub struct DropSolveContext<'a, O: SolutionObject> {
     pub handle: Option<O>,
 }
 
+impl<O: SolutionObject> DropSolveContext<'_, O> {
+    /// A shorter-lived copy of the context, for one of several traces.
+    pub(in crate::intersect) fn reborrow(&mut self) -> DropSolveContext<'_, O> {
+        DropSolveContext {
+            solver: &mut *self.solver,
+            handle: self.handle,
+        }
+    }
+}
+
 /// What [`Surface::drop_curve_base`] made (`DropCurve`'s outputs).
 #[derive(Debug, Clone)]
 pub struct DropCurveOut {
@@ -257,6 +269,9 @@ pub struct DropCurveOut {
     pub max_approx_dev: f64,
     /// `rUVCurves`: the UV curves (usually one; two for a curve along a seam).
     pub uv_curves: Vec<BSplineCurve>,
+    /// Not upstream: whether a span that passed was halved because its handles leave the domain
+    /// ([`refine_boundary_span`]).
+    refined: bool,
 }
 
 /// How many drops [`knot_line_crossing`] / [`seam_crossing`] makes at most: the false
@@ -1690,6 +1705,49 @@ pub(in crate::intersect) struct TraceOptions {
     pub split_at_seams: bool,
     /// Only intersection trims have one shared spatial error limit.
     pub combined_error: bool,
+    /// The second trace of a curve whose first could not be proved inside the domain: without
+    /// the refinements for that proof and with the fix-ups from before it
+    /// ([`super::boundary_moves::before`]).
+    pub before: bool,
+}
+
+/// The share of the drop's tolerance by which a trace refined at the boundary has to lie closer
+/// to its curve than the one without that refinement to be taken.
+const REFINEMENT_GAIN: f64 = 0.01;
+
+/// The largest distance measured between `curve` and the surface at `uv` at one parameter, at
+/// 16 steps in each knot span of the UV curves.
+fn largest_gap(k: &Kernel, surface: &Surface, curve: &Curve, uv: &[BSplineCurve]) -> Result<f64> {
+    const STEPS: u32 = 16;
+    let mut largest = 0.0_f64;
+    for c in uv {
+        for ends in c.nurb_ref()?.knots().windows(2) {
+            let &[a, b] = ends else { continue };
+            if b <= a {
+                continue;
+            }
+            k.check_cancelled("intersect::surface_drop_lib::largest_gap")?;
+            for i in 0..=STEPS {
+                let t = a + (b - a) * (f64::from(i) / f64::from(STEPS));
+                let at = c.evaluate_point(t)?;
+                let on = surface.evaluate_point(k, Vec2::new(at.x, at.y))?;
+                largest = largest.max(on.distance(curve.evaluate_point(k, t)?));
+            }
+        }
+    }
+    Ok(largest)
+}
+
+fn boundary_policy<'a>(
+    k: &'a Kernel,
+    before: bool,
+    bound: Option<&'a MoveBound>,
+) -> BoundaryPolicy<'a> {
+    match bound {
+        _ if before => BoundaryPolicy::Before(bound.map(|b| (k, b))),
+        Some(b) => BoundaryPolicy::Bounded(k, b),
+        None => BoundaryPolicy::Unbounded,
+    }
 }
 
 // The normal and transverse maxima may occur at different points.
@@ -2256,6 +2314,100 @@ impl Surface {
         approx_tol_3d: f64,
         keep_all_drop_curves: bool,
         mut record: Option<DropFailRecord<'_, O>>,
+        mut face_test: Option<FaceTest<'_>>,
+        mut context: Option<DropSolveContext<'_, O>>,
+        options: TraceOptions,
+    ) -> Result<DropCurveOut> {
+        #[cfg(test)]
+        super::p2::REFUSE_RETRACE.set(false);
+        let first = self.drop_curve_once(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            record.as_mut().map(DropFailRecord::reborrow),
+            face_test.as_mut().map(|test| {
+                test.as_mut()
+                    .map(|f| &mut **f as &mut dyn FnMut(&Kernel, Point2, f64) -> Result<bool>)
+            }),
+            context.as_mut().map(DropSolveContext::reborrow),
+            options,
+        );
+        // Not upstream: a curve that no fix-up could be proved to keep in the domain is traced
+        // again as before that proof was asked for, and so is one whose fix-ups left a kink or a
+        // cusp, which the check of a trim refuses. The first answer stands where the second is no
+        // better. A trace refined at the boundary has to lie closer to the curve for it.
+        let bends = |d: &DropCurveOut| {
+            d.uv_curves.iter().fold((0, 0), |(kinks, bends), c| {
+                let (k, b) = super::boundary_moves::before::bad_bends(c, uv_domain);
+                (kinks + k, bends + b)
+            })
+        };
+        let again = match &first {
+            Err(refused) => super::boundary_moves::unproved_move(refused),
+            Ok(d) => bends(d) != (0, 0) || (d.refined && !options.combined_error),
+        };
+        #[cfg(test)]
+        let again = again && !super::p2::REFUSE_RETRACE.get();
+        if !again {
+            return first;
+        }
+        let first_record = record.as_mut().map(|r| core::mem::take(&mut *r.fail));
+        let second = self.drop_curve_once(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            record.as_mut().map(DropFailRecord::reborrow),
+            face_test,
+            context,
+            TraceOptions {
+                before: true,
+                ..options
+            },
+        );
+        let better = match (&first, &second) {
+            (Ok(_), Err(e)) => e.is_cancelled(),
+            (Err(_), Err(e)) => e.is_unported_or_cancelled(),
+            (Err(_), Ok(_)) => true,
+            (Ok(a), Ok(b)) if a.uv_curves.len() != b.uv_curves.len() => false,
+            (Ok(a), Ok(b)) => match bends(b).cmp(&bends(a)) {
+                Ordering::Less => true,
+                Ordering::Equal if a.refined && !options.combined_error => {
+                    // (a gap that cannot be measured leaves the first answer)
+                    let gap = |d: &DropCurveOut| match largest_gap(k, self, curve, &d.uv_curves) {
+                        Err(e) if !e.is_cancelled() => Ok(f64::INFINITY),
+                        r => r,
+                    };
+                    let (a, b) = (gap(a)?, gap(b)?);
+                    b.is_finite() && b <= a + REFINEMENT_GAIN * approx_tol_3d
+                }
+                Ordering::Greater | Ordering::Equal => false,
+            },
+        };
+        if better {
+            return second;
+        }
+        if let (Some(r), Some(fail)) = (record, first_record) {
+            *r.fail = fail;
+        }
+        first
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drop_curve_once<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        mut record: Option<DropFailRecord<'_, O>>,
         face_test: Option<FaceTest<'_>>,
         context: Option<DropSolveContext<'_, O>>,
         options: TraceOptions,
@@ -2263,6 +2415,7 @@ impl Surface {
         let TraceOptions {
             split_at_seams,
             combined_error,
+            before,
         } = options;
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
@@ -2273,6 +2426,7 @@ impl Surface {
             max_drop_to_surf: 0.0,
             max_approx_dev: 0.0,
             uv_curves: Vec::new(),
+            refined: false,
         };
         if let Some(r) = record.as_mut() {
             r.fail.un_init();
@@ -2889,9 +3043,7 @@ impl Surface {
             // only for the restore, then report any refused polygon intact.
             macro_rules! restore_lead {
                 ($from:expr, $to:expr) => {
-                    let lead_policy = move_bound
-                        .as_ref()
-                        .map_or(BoundaryPolicy::Unbounded, |b| BoundaryPolicy::Bounded(k, b));
+                    let lead_policy = boundary_policy(k, before, move_bound.as_ref());
                     fs.trace_status(
                         add_to_curve_with_policy(
                             k,
@@ -3593,6 +3745,7 @@ impl Surface {
                                 // that offset. Only pursue a closer trace where
                                 // its measured gap fits the spatial tolerance.
                                 if span_passes
+                                    && !before
                                     && move_bound.is_some()
                                     && (combined_error
                                         || projection_gap(acc.max_drop_to_surf, acc.max_approx_dev)
@@ -3606,6 +3759,7 @@ impl Surface {
                                     )
                                 {
                                     span_passes = false;
+                                    out.refined = true;
                                 }
                                 let drop_to_surf = acc.max_drop_to_surf;
                                 let approx_dev = acc.max_approx_dev;
@@ -3746,10 +3900,7 @@ impl Surface {
                                 if let Some(b) = move_bound.as_mut() {
                                     b.budget = approx_tol_3d - max_approx_dev;
                                 }
-                                let tail_policy =
-                                    move_bound.as_ref().map_or(BoundaryPolicy::Unbounded, |b| {
-                                        BoundaryPolicy::Bounded(k, b)
-                                    });
+                                let tail_policy = boundary_policy(k, before, move_bound.as_ref());
                                 let added = add_span_with_policy(
                                     k,
                                     this,
@@ -3821,6 +3972,7 @@ impl Surface {
                                     // only on the emitted span. A terminal sliver may be
                                     // absorbed, and its neighbour still needs its own jet.
                                     if !preserve_uv
+                                        && !before
                                         && !knots.is_empty()
                                         && span.end.t < s_interval.max()
                                         && !span.stretched
@@ -3848,9 +4000,7 @@ impl Surface {
                                     let policy = if preserve_uv {
                                         BoundaryPolicy::Preserve
                                     } else {
-                                        move_bound.as_ref().map_or(BoundaryPolicy::Unbounded, |b| {
-                                            BoundaryPolicy::Bounded(k, b)
-                                        })
+                                        boundary_policy(k, before, move_bound.as_ref())
                                     };
                                     let added = add_span_with_policy(
                                         k,
@@ -3919,7 +4069,8 @@ impl Surface {
                             // only that step, at most once per cache span. Every split,
                             // seam step or use of the short-span escape still counts.
                             if (end.t - start.t).abs() < s_interval.length() / SHORT_SPAN_DIVISOR
-                                && (used_floor
+                                && (before
+                                    || used_floor
                                     || start.t != cached_span.min()
                                     || end.t != cached_span.max())
                             {
@@ -4008,9 +4159,7 @@ impl Surface {
                                     let flush_policy = if preserve_uv {
                                         BoundaryPolicy::Preserve
                                     } else {
-                                        move_bound.as_ref().map_or(BoundaryPolicy::Unbounded, |b| {
-                                            BoundaryPolicy::Bounded(k, b)
-                                        })
+                                        boundary_policy(k, before, move_bound.as_ref())
                                     };
                                     let flushed = flush_curve_with_policy(
                                         &s_uv_domain,
@@ -4225,9 +4374,7 @@ impl Surface {
             let policy = if preserve_uv {
                 BoundaryPolicy::Preserve
             } else {
-                move_bound
-                    .as_ref()
-                    .map_or(BoundaryPolicy::Unbounded, |b| BoundaryPolicy::Bounded(k, b))
+                boundary_policy(k, before, move_bound.as_ref())
             };
             let flushed = flush_curve_with_policy(
                 &s_uv_domain,

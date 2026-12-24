@@ -139,7 +139,7 @@ pub const DEFAULT_ALONG_ANGLE_DEG: f64 = 5.0;
 const OP_SEAM: &str = "intersect::surface_drop_lib::DropPt::check_seam_jump";
 const OP_POP: &str = "intersect::surface_drop_lib::pop_stack";
 const OP_LOOK: &str = "intersect::surface_drop_lib::stack_look";
-const OP_FIX_CURVES: &str = "intersect::surface_drop_lib::fix_boundary_curves";
+pub(super) const OP_FIX_CURVES: &str = "intersect::surface_drop_lib::fix_boundary_curves";
 const OP_TRIM: &str = "intersect::surface_drop_lib::drop_and_trim_curve";
 
 /// `SM_DEG2RAD(a)` = `a * (SM_PI / 180.0)`.
@@ -1292,6 +1292,17 @@ pub struct DropFailRecord<'a, O> {
     pub surface: Option<O>,
     /// The curve's handle.
     pub curve: Option<O>,
+}
+
+impl<O: Copy> DropFailRecord<'_, O> {
+    /// A shorter-lived copy of the record, for one of several traces.
+    pub(super) fn reborrow(&mut self) -> DropFailRecord<'_, O> {
+        DropFailRecord {
+            fail: &mut *self.fail,
+            surface: self.surface,
+            curve: self.curve,
+        }
+    }
 }
 
 /// The outputs of [`Surface::drop_and_trim_curve`].
