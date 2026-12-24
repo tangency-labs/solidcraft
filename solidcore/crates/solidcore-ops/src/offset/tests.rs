@@ -8801,6 +8801,53 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
     assert_eq!(y.to_smb(false).unwrap(), before);
 }
 
+/// tangency-labs/solidcraft#37149: a floor and a wall at a right angle whose seam is not square
+/// to their side edges, thickened 3 into the corner. The floor is (0, 0), (100, 0), (100, 50),
+/// (0, 40); the wall stands 50 high on its slanted edge, of length L = sqrt(100^2 + 10^2).
+///
+/// The floor's part ends where the wall's inner face stands, 3 L / 100 in y below the seam:
+/// area 100 * 45 - 3 L, times 3 = 13500 - 9 L. The wall's part is L by 50 by 3 = 150 L. At the
+/// end x = 100, over the 3 x 3 square the two share there, the end walls stop short of the
+/// seam's end: with s from -3 to 0 across the wall and z up, the end is at L + s / 10 below the
+/// diagonal z = -s (the floor's end) and at L - z / 10 above it. Each half (area 4.5, its
+/// centroid 2 from the zero side) leaves out 0.1 * 2 * 4.5 = 0.9. The end x = 0 is flush.
+#[test]
+fn a_skewed_corner_sheet_thickens_into_the_corner() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let p = [
+        [0.0, 0.0, 0.0],
+        [100.0, 0.0, 0.0],
+        [100.0, 50.0, 0.0],
+        [0.0, 40.0, 0.0],
+    ];
+    let profile = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| Curve::Line {
+        start: p[a],
+        end: p[b],
+    });
+    let prism = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        50.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let o = order(&prism);
+    let floor = face(&prism, &o, |bx| bx.max().z.abs() < 1e-6);
+    let wall = face(&prism, &o, |bx| (bx.min().y - 40.0).abs() < 1e-6);
+    let drop: Vec<usize> = (0..o.faces.len())
+        .filter(|&i| i != floor && i != wall)
+        .collect();
+    let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
+    thicken(&sheet, -3.0, false).unwrap();
+    let long = det::sqrt(10_100.0);
+    let want = 13_500.0 + 141.0 * long - 1.8;
+    let got = volume(&sheet);
+    assert!(rel(got, want) < 1e-6, "{got} {want}");
+}
+
 /// A bent sheet, as sheet metal is bent: the profile in the xz plane down the line from
 /// (2, 12) to (2, 2), round the quarter circle of radius 2 about (0, 2) to (0, 0) and along
 /// the line to (-10, 0), swept 8 along +y. Three faces meeting tangentially: a floor, a bend (a

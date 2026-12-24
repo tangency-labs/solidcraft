@@ -1125,6 +1125,33 @@ fn thicken_offsets_the_surface() {
     assert!((volume(&against) - 200.0).abs() < 1e-6);
 }
 
+/// tangency-labs/solidcraft#37149: a floor and a wall whose seam is not square to their side
+/// edges, thickened into the corner, is built from the moved sheet. Its two sides and its walls
+/// are named from the sheet as a square corner's are: the faces on the sheet are its own, the
+/// faces 3 off it their offsets, and a side wall stands on its edge.
+#[test]
+fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
+    let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 50.0), Vec2::new(0.0, 40.0)]);
+    let prism = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 50.0).unwrap().pop().unwrap();
+    // The floor, and the wall on the slanted edge y = 40 + x / 10.
+    let kept = [face_at(&prism, Vec3::new(50.0, 20.0, 0.0)), face_at(&prism, Vec3::new(50.0, 45.0, 25.0))];
+    let drop: Vec<usize> = (0..prism.face_count()).filter(|f| !kept.contains(f)).collect();
+    let s = crate::remove_faces(&prism, &drop).unwrap();
+    let t = crate::thicken(&s, -3.0, false).unwrap();
+    let h = t.history().unwrap();
+    let origins = |p: Vec3| h.faces[face_at(&t, p)].origins.clone();
+    // The wall's inward normal is (1, -10, 0) / sqrt(101): 3 along it from (50, 45, 25).
+    let (floor, wall) = (Vec3::new(50.0, 20.0, 0.0), Vec3::new(50.0, 45.0, 25.0));
+    for (on, off) in [(floor, Vec3::new(50.0, 20.0, 3.0)), (wall, Vec3::new(50.298_511, 42.014_888, 25.0))] {
+        let source = face_at(&s, on);
+        assert_eq!(origins(on), [face(source)], "{h:?}");
+        assert_eq!(origins(off), [FaceOrigin::Offset { operand: 0, face: source }], "{h:?}");
+    }
+    // The walls on the floor's edge y = 0 and on the wall's top edge, halfway through.
+    assert_eq!(origins(Vec3::new(50.0, 0.0, 1.5)), [edge(edge_at(&s, Vec3::new(50.0, 0.0, 0.0)))], "{h:?}");
+    assert_eq!(origins(Vec3::new(50.149_256, 43.507_444, 50.0)), [edge(edge_at(&s, Vec3::new(50.0, 45.0, 50.0)))], "{h:?}");
+}
+
 #[test]
 fn mirrored_copy_keeps_every_face_and_edge() {
     let b = ell();
