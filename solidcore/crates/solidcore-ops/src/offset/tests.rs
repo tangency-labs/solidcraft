@@ -7617,7 +7617,7 @@ fn a_flat_top_raised_past_where_a_flat_and_a_curved_side_meet_is_refused_with_th
         let before = volume(&b);
         let o = order(&b);
         match offset_faces(&b, &o, &[through(&b, &o, at)], short) {
-            Ok(_) => {
+            Ok(()) => {
                 assert!(volume(&b) > before, "{short}");
                 assert!(b.is_manifold_solid().unwrap(), "{short}");
             }
