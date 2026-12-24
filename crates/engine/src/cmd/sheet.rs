@@ -1604,8 +1604,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let p = named.as_ref().unwrap_or(p);
     let (body, bends): (BodyName, Vec<Position>) = (BodyName(body), bends.into_iter().map(Position).collect());
     let kind = match picked.split_first() {
-        Some((face, faces)) => FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction, keep_body },
-        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body },
+        Some((face, faces)) => {
+            FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction, keep_body, panel_clearance: true }
+        }
+        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body, panel_clearance: true },
     };
     add_feature(s, p, kind)
 }
