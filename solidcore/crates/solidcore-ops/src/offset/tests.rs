@@ -21787,3 +21787,207 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
         assert!(rel(got, want) < 1e-9, "w={w}: {got} != {want}");
     }
 }
+
+/// solidcraft#37378: a skin of the body moved over another whole, so no face crosses any other.
+/// A 20 cube's side moved 15 over a separate 5 cube 5 beside it left that cube a hollow of the
+/// 35 x 20 x 20 block (13 875). A piece in another's hollow, grown past the hollow's walls or past
+/// the whole outer piece, is one block with it; a wall moved past a hollow leaves the hollow
+/// nowhere, not a piece of its own; and a hollow grown past its whole piece leaves nothing, which
+/// is refused. A move that stops short of the other skin changes neither.
+#[test]
+fn a_face_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
+    all_fixes();
+    let cube = |at: f64, size: f64| make_box([at; 3], [size; 3]).unwrap();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let hollowed = |a: Body, b: Body| op(a, b, crate::BooleanOp::Subtract);
+    let with = |a: Body, b: Body| op(a, b, crate::BooleanOp::Union);
+    // the six sides of the cube from `at` to `at + size`
+    let sides = |at: f64, size: f64| -> Vec<[f64; 3]> {
+        let mid = at + size / 2.0;
+        (0..6)
+            .map(|i| {
+                let mut p = [mid; 3];
+                p[i / 2] = if i % 2 == 0 { at } else { at + size };
+                p
+            })
+            .collect()
+    };
+    let beside = || {
+        let piece = make_box([25.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        with(cube(0.0, 20.0), piece)
+    };
+    let nested = || {
+        with(
+            hollowed(cube(0.0, 40.0), cube(10.0, 20.0)),
+            cube(15.0, 10.0),
+        )
+    };
+    let long = || {
+        let hollow = make_box([25.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        hollowed(make_box([0.0; 3], [40.0, 20.0, 20.0]).unwrap(), hollow)
+    };
+    let pick = |b: &Body, points: &[[f64; 3]]| -> Vec<_> {
+        let o = order(b);
+        points.iter().map(|&p| through(b, &o, p)).collect()
+    };
+    let (side, end) = (vec![[20.0, 10.0, 10.0]], vec![[40.0, 10.0, 10.0]]);
+    let inner = sides(15.0, 10.0);
+    for (what, b, points, by, want, faces) in [
+        (
+            "short of the piece",
+            beside(),
+            &side,
+            3.0,
+            9200.0 + 125.0,
+            12,
+        ),
+        ("over the piece", beside(), &side, 15.0, 14_000.0, 6),
+        (
+            "inside the hollow",
+            nested(),
+            &inner,
+            3.0,
+            56_000.0 + 4096.0,
+            18,
+        ),
+        ("past the hollow", nested(), &inner, 8.0, 64_000.0, 6),
+        ("past the outer piece", nested(), &inner, 20.0, 125_000.0, 6),
+        (
+            "short of the hollow",
+            long(),
+            &end,
+            -5.0,
+            14_000.0 - 125.0,
+            12,
+        ),
+        ("back over the hollow", long(), &end, -20.0, 8000.0, 6),
+    ] {
+        let picked = pick(&b, points);
+        offset_faces(&b, &order(&b), &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) <= 1e-9,
+            "{what}: {} not {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+    let b = hollowed(cube(0.0, 20.0), cube(5.0, 10.0));
+    let picked = pick(&b, &sides(5.0, 10.0));
+    let moved = offset_faces(&b, &order(&b), &picked, -10.0);
+    assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+    assert!(rel(volume(&b), 7000.0) <= 1e-9, "{}", volume(&b));
+}
+
+/// The closed hollow of a ball stays when no face moved reaches it (#37378), whether the ball is the
+/// body, a piece beside a block or a piece in the block's own hollow, and whether the ball or the
+/// block is moved. A ball of radius 3 with a hollow of radius 1 is 4/3 pi (27 - 1); the ball grown
+/// by 1 is 4/3 pi (64 - 1), and with a 2 mm cube for the hollow 4/3 pi 64 - 8. The 24 mm block with a
+/// side moved out by 2 is 24 x 24 x 26. Grown over a separate 1 mm cube beside it, the ball is the
+/// whole of it, and the block moved over the whole ball fills it.
+#[test]
+fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
+    fn cube(at: f64, size: f64) -> Body {
+        make_box([at; 3], [size; 3]).unwrap()
+    }
+    fn op(a: Body, b: Body, op: crate::BooleanOp) -> Body {
+        crate::boolean::boolean(a, b, op).unwrap().unwrap()
+    }
+    fn hollowed(a: Body, b: Body) -> Body {
+        op(a, b, crate::BooleanOp::Subtract)
+    }
+    fn with(a: Body, b: Body) -> Body {
+        op(a, b, crate::BooleanOp::Union)
+    }
+    fn ball(x: f64, r: f64) -> Body {
+        make_sphere([x, 0.0, 0.0], r).unwrap()
+    }
+    fn shell(c: [f64; 3]) -> Body {
+        hollowed(make_sphere(c, 3.0).unwrap(), make_sphere(c, 1.0).unwrap())
+    }
+    fn alone() -> Body {
+        shell([0.0; 3])
+    }
+    fn beside() -> Body {
+        with(cube(0.0, 24.0), shell([40.0, 12.0, 12.0]))
+    }
+    fn nested() -> Body {
+        with(hollowed(cube(0.0, 24.0), cube(4.0, 16.0)), shell([12.0; 3]))
+    }
+    all_fixes();
+    let sphere = |r3: f64| 4.0 / 3.0 * PI * r3;
+    let grown = 24.0 * 24.0 * 26.0;
+    let near_side = [24.0, 11.0, 13.0];
+    let cases: [(_, fn() -> Body, _, _, _, _); 9] = [
+        ("alone", alone, [3.0, 0.0, 0.0], 1.0, sphere(63.0), 2),
+        (
+            "off its centre",
+            || hollowed(ball(0.0, 3.0), ball(0.6, 1.0)),
+            [3.0, 0.0, 0.0],
+            1.0,
+            sphere(63.0),
+            2,
+        ),
+        (
+            "a cube in it",
+            || hollowed(ball(0.0, 3.0), cube(-1.0, 2.0)),
+            [3.0, 0.0, 0.0],
+            1.0,
+            sphere(64.0) - 8.0,
+            7,
+        ),
+        ("the block", beside, near_side, 2.0, grown + sphere(26.0), 8),
+        (
+            "the block's far side",
+            beside,
+            [0.0, 11.0, 13.0],
+            2.0,
+            grown + sphere(26.0),
+            8,
+        ),
+        (
+            "the ball beside",
+            beside,
+            [43.0, 12.0, 12.0],
+            1.0,
+            13_824.0 + sphere(63.0),
+            8,
+        ),
+        (
+            "round the ball",
+            nested,
+            near_side,
+            2.0,
+            grown - 4096.0 + sphere(26.0),
+            14,
+        ),
+        (
+            "the ball over a cube",
+            || with(alone(), make_box([4.0, -0.5, -0.5], [1.0; 3]).unwrap()),
+            [-3.0, 0.0, 0.0],
+            4.0,
+            sphere(343.0 - 1.0),
+            2,
+        ),
+        (
+            "the block over the ball",
+            beside,
+            near_side,
+            30.0,
+            24.0 * 24.0 * 54.0,
+            6,
+        ),
+    ];
+    for (what, b, at, by, want, faces) in cases {
+        let b = b();
+        let picked = [through(&b, &order(&b), at)];
+        offset_faces(&b, &order(&b), &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) <= 1e-9,
+            "{what}: {} not {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+}

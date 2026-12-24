@@ -162,7 +162,9 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
-use crate::offset::offset_executive::p2::local_operation_simple;
+use crate::offset::offset_executive::p2::{
+    local_operation_simple, local_operation_simple_swallowing,
+};
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
@@ -4127,9 +4129,9 @@ impl OffsetFacesExecutive {
         }
         let targets: Vec<Surface> = surfaces.clone();
         // The local operation takes the surfaces over, also when it fails.
-        local_operation_simple(k, b, &faces, surfaces)?;
+        let swallowed = local_operation_simple_swallowing(k, b, &faces, surfaces)?;
 
-        self.join_across_closed_walls(k, b, &targets, tol)
+        self.join_across_closed_walls(k, b, &targets, tol, swallowed)
     }
 
     /// Try the prepared screw operation transactionally. A refusal leaves the
@@ -4261,14 +4263,14 @@ impl OffsetFacesExecutive {
             .map(|(_, surface)| surface.clone())
             .collect::<Vec<_>>();
         let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
-        super::offset_executive::p2::local_operation_simple_for_thread(
+        let swallowed = super::offset_executive::p2::local_operation_simple_for_thread(
             k,
             body,
             &faces,
             surfaces,
             rounded_seam_joined,
         )?;
-        self.join_across_closed_walls(k, body, &targets, tol)
+        self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }
 
     /// The end of step 4 (fork 9504880, WR-566 addendum): the faces on the new surfaces collected, and the
@@ -4279,13 +4281,16 @@ impl OffsetFacesExecutive {
     /// other edge and vertex is kept. A face is on a new surface when it is a moved face
     /// ([`MARK_MOVED`]) lying on one ([`on_target`]): the fork's surface mark is on the
     /// moved faces' surfaces only, and a face that stayed may lie on the same plane. The
-    /// "moved no face" refusal is unchanged (any face on a new surface).
+    /// "moved no face" refusal is unchanged (any face on a new surface), but where the move took
+    /// one skin of the body over another whole (`swallowed`, #37378): a piece grown past the walls
+    /// of the hollow it lies in is inside the material, and no face of it is left.
     fn join_across_closed_walls(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         targets: &[Surface],
         tol: f64,
+        swallowed: bool,
     ) -> Result<()> {
         let mut moved_any = false;
         let mut is_target = Vec::new();
@@ -4310,7 +4315,7 @@ impl OffsetFacesExecutive {
                 }
             }
         }
-        if !moved_any {
+        if !moved_any && !swallowed {
             return Err(self.refuse(
                 OffsetFacesRefusal::NoEffect,
                 "the local operation reported success but moved no face onto its new surface",

@@ -281,6 +281,11 @@ pub struct OffsetExecutive {
     exact_blunt_ends: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// (not upstream, #37378) whether a skin of the body moved over another whole
+    /// ([`Self::skin_swallowed`]).
+    skin_swallowed: bool,
+    /// (not upstream, #37378) whether such skins are taken out ([`Self::set_drop_swallowed`]).
+    drop_swallowed: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -459,6 +464,8 @@ impl OffsetExecutive {
             rounded_thread_seam_joined: false,
             exact_blunt_ends: false,
             blunt_end_made: false,
+            skin_swallowed: false,
+            drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1186,6 +1193,29 @@ impl OffsetExecutive {
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
     pub(crate) fn blunt_end_made(&self) -> bool {
         self.blunt_end_made
+    }
+
+    /// Has the offset keep the material by its winding where a skin of the body moved over
+    /// another whole. Without it the offset keeps every skin and only says so
+    /// ([`Self::skin_swallowed`]), for the caller to check the body as it is first.
+    pub(crate) fn set_drop_swallowed(&mut self) {
+        self.drop_swallowed = true;
+    }
+
+    /// Whether [`Self::set_drop_swallowed`] was asked for.
+    pub(super) fn drop_swallowed(&self) -> bool {
+        self.drop_swallowed
+    }
+
+    /// Says that a skin of the body moved over another whole.
+    pub(super) fn set_skin_swallowed(&mut self) {
+        self.skin_swallowed = true;
+    }
+
+    /// Whether the offset moved a skin of the body over another whole (a piece past the walls of
+    /// the hollow it lies in): the moved faces may then all lie inside the material and be gone.
+    pub(crate) fn skin_swallowed(&self) -> bool {
+        self.skin_swallowed
     }
 
     pub(super) fn refined_rounded_thread_corners(&self) -> bool {
