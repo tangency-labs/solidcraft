@@ -1,0 +1,387 @@
+//! The eight checks of the sheet metal plan (`docs/design/sheet-kinds.md`, "3D first"), which deliver
+//! #6748: the masters are surfaces in space, and the solid and the flat are each built from them.
+//! They were written before the engine that passes them, and `tests/KNOWN_FAILING_TESTS` lists each one
+//! until its step is done. An engine that makes the solid from the flat can't pass them.
+//!
+//! Every number here is worked out by hand in the comment beside it. None is read from a build. They change
+//! only in a change that does nothing else.
+
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use serde_json::{Value, json};
+use solidcraft_engine::Session;
+use solidcraft_kernel::Body;
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// A session on a rule 2 mm thick with a 1 mm gap and a bend radius of 3 mm.
+fn sheet_session(k: f64) -> Session {
+    let mut s = crate::session();
+    let rule = json!({"name": "T2", "thickness": "2", "gap": "1", "bend_radius": "3", "k_factor": k, "relief_width": "3", "relief_depth": "2",
+        "corner_relief": "6", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    s
+}
+
+/// A base flange on XY, its outline the closed chain through `points`.
+fn base(s: &mut Session, points: &[[f64; 2]]) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(s, "sketch.line", json!({"sketch": "Base", "points": points, "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"sketch": "Base"}));
+}
+
+/// The separate solids of the design, whichever bodies hold them.
+fn parts(s: &Session) -> Vec<Body> {
+    s.model.state().bodies.iter().flat_map(|b| b.body.lumps().unwrap_or_else(|e| panic!("{}: {e}", b.name))).collect()
+}
+
+fn volume(b: &Body) -> f64 {
+    solidcraft_kernel::measure_mass(b).map_or(f64::NAN, |m| m.volume)
+}
+
+/// The closest distance between the metal of two parts.
+fn apart(a: &Body, b: &Body) -> f64 {
+    let mesh = |b: &Body| b.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap_or_else(|e| panic!("{e}"));
+    let (ma, mb) = (mesh(a), mesh(b));
+    let shape = solidcraft_kernel::DistanceShape::new;
+    let d = solidcraft_kernel::body_distance(&shape(a, &ma, 0.01), &shape(b, &mb, 0.01), f64::INFINITY).unwrap_or_else(|e| panic!("{e}"));
+    let d = d.unwrap_or_else(|| panic!("no distance between two parts"));
+    assert!(d.exact, "measured on the faces, not on their meshes");
+    d.distance
+}
+
+/// What the design's features warn of now, one text.
+fn warnings(s: &Session) -> String {
+    s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join("\n")
+}
+
+fn near(got: f64, want: f64, by: f64, what: &str) {
+    assert!((got - want).abs() <= by, "{what}: {got}, not {want}");
+}
+
+/// Check 1. Two balls of radius 60, 70 apart, joined: two spherical faces that meet along a circle. As sheet
+/// metal, 2 mm inward, they are two panels curved both ways, and the circle is ripped.
+///
+/// Each panel's edge is cut square to it, so along the ball's own radius. The metal of the two is closest at
+/// the outer rims, mirrored in the plane x = 35 between the centers: a rim half the 1 mm gap from it is at
+/// x = 34.5, where the radius makes an angle with the x axis whose cosine is 34.5/60 = 0.575. What is left of
+/// the shell from 58 to 60 is a sector of volume 2π/3 (60³ - 58³)(1 + 0.575) = 68,902.67 mm³.
+#[test]
+fn check_1_two_panels_curved_both_ways_build_and_part_along_their_curved_edge() {
+    let mut s = sheet_session(0.44);
+    run(&mut s, "solid.sphere", json!({"radius": "60", "center": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"radius": "60", "center": [70, 0, 0], "body_name": "B"}));
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    run(&mut s, "sheet.convert", json!({"body": "A"}));
+    let p = parts(&s);
+    assert_eq!(p.len(), 2, "two panels with a rip between them");
+    let sector = 2.0 * PI / 3.0 * (60f64.powi(3) - 58f64.powi(3)) * (1.0 + 34.5 / 60.0);
+    for b in &p {
+        near(volume(b), sector, sector * 1e-6, "a panel's volume");
+    }
+    near(apart(&p[0], &p[1]), 1.0, 1e-4, "the gap, metal to metal");
+    assert!(warnings(&s).contains("flat"), "a panel curved both ways has no exact flat, and says so: {}", warnings(&s));
+}
+
+/// Check 1 again, on panels no formula describes, so a route for spheres can't pass it: two lofts between
+/// 3D splines that share the middle one, bulged along their length and across it. The surfaces stay beside
+/// the sheet (`keep_body`), and the metal is measured from them.
+#[test]
+fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
+    let mut s = sheet_session(0.44);
+    // Seven points of a bulged rib, its ends 80 below and above the plane z = 0.
+    let rib = |y: f64, bulge: f64, x: f64| -> Vec<[f64; 3]> {
+        (0..7)
+            .map(|i| {
+                let a = (-60.0 + 20.0 * f64::from(i)).to_radians();
+                [x + bulge * a.cos(), y * (a * 0.6).cos(), 80.0 * a.sin()]
+            })
+            .collect()
+    };
+    for (name, points) in [("C0", rib(0.0, 40.0, 0.0)), ("C1", rib(60.0, 25.0, -35.0)), ("C2", rib(-60.0, 25.0, -35.0))] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        run(&mut s, "sketch.spline3d", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let section = |n: &str| json!({"sketch": n, "curves": ["w1"]});
+    run(&mut s, "surface.loft", json!({"sections": [section("C0"), section("C1")], "body_name": "A"}));
+    run(&mut s, "surface.loft", json!({"sections": [section("C0"), section("C2")], "body_name": "B"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+    let surfaces = s.model.state().bodies.clone();
+    assert_eq!(surfaces.len(), 1, "one surface body of two faces");
+    let surface = surfaces[0].body.clone();
+    run(&mut s, "sheet.convert", json!({"body": surfaces[0].name, "keep_body": true}));
+    let made: Vec<Body> = parts(&s).into_iter().filter(|b| volume(b) > 1.0).collect();
+    assert_eq!(made.len(), 2, "two panels with a rip between them");
+    near(apart(&made[0], &made[1]), 1.0, 1e-3, "the gap, metal to metal");
+    // The metal runs from the surface to 2 mm off it: a panel's volume is its area's 2 mm, but for the
+    // curvature (these ribs' tightest radius is over 40 mm, so under 2/40 of it) and the strip the rip takes.
+    let area: f64 = surface.faces(1e-3).unwrap_or_else(|e| panic!("{e}")).iter().map(|f| f.area).sum();
+    let metal: f64 = made.iter().map(volume).sum();
+    near(metal, 2.0 * area, 2.0 * area * 0.06, "the metal of both panels");
+    for b in &made {
+        assert!(apart(b, &surface) < 1e-6, "each panel lies on the surface it is made from");
+    }
+    assert!(warnings(&s).contains("flat"), "{}", warnings(&s));
+}
+
+/// Check 2. A closed tube, 30 mm outside radius, 2 mm thick, 100 mm long: π (30² - 28²) 100 = 36,442.47 mm³,
+/// in one piece, with a warning that it has no flat. Slit 1 mm wide by the user, it unfolds.
+///
+/// The slit is cut square to the sheet, so it takes each fiber (a radius from 28 to 30) that meets the tool.
+/// The tool reaches 0.5 mm either side of the x axis, so those are the fibers within asin(0.5/28) of it. The
+/// neutral fiber is at 28 + 0.44 x 2 = 28.88 mm, so the flat is 28.88 (2π - 2 asin(0.5/28)) = 180.427 mm wide.
+#[test]
+fn check_2_a_closed_tube_is_whole_with_a_warning_and_unfolds_once_slit() {
+    let mut s = sheet_session(0.44);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "O"}));
+    run(&mut s, "sketch.circle.center", json!({"sketch": "O", "center": [0, 0], "radius": "30"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "O", "distance": "100", "body_name": "T"}));
+    run(&mut s, "sheet.convert", json!({"body": "T"}));
+    let p = parts(&s);
+    assert_eq!(p.len(), 1);
+    near(volume(&p[0]), PI * (900.0 - 784.0) * 100.0, 1e-3, "the closed tube's volume");
+    assert!(warnings(&s).contains("flat"), "a closed tube says it has no flat: {:?}", warnings(&s));
+    let slit = json!({"corner": [20, -0.5, -10], "length": "20", "width": "1", "height": "120", "operation": "cut"});
+    run(&mut s, "solid.box", slit);
+    assert_eq!(warnings(&s), "", "slit, it unfolds");
+    let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+    let wide = 28.88 * (2.0 * PI - 2.0 * (0.5f64 / 28.0).asin());
+    let size = [0, 1].map(|i| flat["flat_size_mm"][i].as_f64().unwrap_or(f64::NAN));
+    near(size[0].max(size[1]), wide, 1e-3, "the flat's width");
+    near(size[0].min(size[1]), 100.0, 1e-6, "the flat's length");
+}
+
+/// The corners of the design's parts, in one order.
+fn corners(s: &Session) -> Vec<[f64; 3]> {
+    let mut all: Vec<[f64; 3]> =
+        parts(s).iter().flat_map(|b| b.try_record().unwrap_or_else(|e| panic!("{e}")).vertices.iter().map(|v| v.point).collect::<Vec<_>>()).collect();
+    all.sort_by(|a, b| a.iter().zip(b).map(|(p, q)| p.total_cmp(q)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+    all
+}
+
+/// Check 3. The K-factor says where the flat's length is measured. It is no size of the 3D part, so a tray
+/// with corner reliefs, and a wall with a hole through its bend, stay where they are from K 0.25 to 0.5.
+#[test]
+fn check_3_the_k_factor_moves_no_panel_bend_cut_or_corner() {
+    let rect = [[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]];
+    let tray = |k: f64| {
+        let mut s = sheet_session(k);
+        base(&mut s, &rect);
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 0], [100, 30, 0], [50, 60, 0], [0, 30, 0]], "height": "30"}));
+        corners(&s)
+    };
+    let drilled = |k: f64| {
+        let mut s = sheet_session(k);
+        base(&mut s, &rect);
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 0]], "height": "30"}));
+        // Square to the bend, through its middle: the bend's axis is at y = 5, z = -3.
+        let hole = json!({"base": [50, -20, 22], "axis": [0, 1, -1], "diameter": "4", "height": "60", "operation": "cut"});
+        run(&mut s, "solid.cylinder", hole);
+        corners(&s)
+    };
+    for (what, a, b) in [("the tray", tray(0.25), tray(0.5)), ("the drilled wall", drilled(0.25), drilled(0.5))] {
+        assert_eq!(a.len(), b.len(), "{what}");
+        for (p, q) in a.iter().zip(&b) {
+            let moved = p.iter().zip(q).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt();
+            assert!(moved < 1e-9, "{what}: {p:?} moved {moved} mm to {q:?}");
+        }
+    }
+}
+
+/// Check 3, perforation. The pattern is anchored to one panel, so its holes there stay where they are. It runs
+/// on through the bend as it does on the blank, so past the bend it moves by the change in the bend's length:
+/// for 90°, π/2 x 2 mm x (0.5 - 0.25) = 0.785 mm.
+#[test]
+fn check_3_perforation_stays_on_its_panel_and_moves_past_a_bend_by_the_bends_length() {
+    let holes = |k: f64| -> [Vec<[f64; 3]>; 2] {
+        let mut s = sheet_session(k);
+        base(&mut s, &[[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]]);
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 0]], "height": "40"}));
+        run(&mut s, "sheet.perforate", json!({"diameter": "4", "pitch": "12", "margin": "3", "cut": "model"}));
+        let mut on: [Vec<[f64; 3]>; 2] = Default::default();
+        for b in parts(&s) {
+            for e in 0..b.edge_count() {
+                let Some(c) = solidcraft_kernel::edge_circle(&b, e) else { continue };
+                // Whole circles of the holes: on the plate's top face (z = 2), and on the wall's outside (y = 0).
+                if (c.radius - 2.0).abs() < 1e-6 && (c.center.z - 2.0).abs() < 1e-6 {
+                    on[0].push(c.center.into());
+                } else if (c.radius - 2.0).abs() < 1e-6 && c.center.y.abs() < 1e-6 {
+                    on[1].push(c.center.into());
+                }
+            }
+        }
+        on
+    };
+    let (a, b) = (holes(0.25), holes(0.5));
+    let step = FRAC_PI_2 * 2.0 * 0.25;
+    // How far the farthest hole of a panel is from the nearest hole it has at the other K.
+    let moved = |p: &[[f64; 3]], q: &[[f64; 3]]| -> f64 {
+        let to = |h: &[f64; 3]| q.iter().map(|g| (0..3).map(|i| (h[i] - g[i]).powi(2)).sum::<f64>().sqrt()).fold(f64::INFINITY, f64::min);
+        p.iter().map(to).fold(0.0, f64::max)
+    };
+    assert!(a.iter().chain(&b).all(|h| h.len() > 10), "both panels are perforated: {:?}", [a[0].len(), a[1].len(), b[0].len(), b[1].len()]);
+    let by = [moved(&a[0], &b[0]).min(moved(&b[0], &a[0])), moved(&a[1], &b[1]).min(moved(&b[1], &a[1]))];
+    near(by[0].min(by[1]), 0.0, 1e-9, "the holes of the panel the pattern is anchored to");
+    near(by[0].max(by[1]), step, 1e-9, "the holes past the bend");
+}
+
+/// Check 4. A flat wall 60 wide and an arc over it, `rise` high, both 100 long, ripped along both edges they
+/// share. The rule's gap is 1 mm, so the metal of the two is 1 mm apart where it is closest, whatever the arc's
+/// radius, the angle it meets the flat at, and the side the metal is on.
+#[test]
+fn check_4_a_rip_against_a_curved_wall_leaves_the_gap_metal_to_metal() {
+    let mut wrong = Vec::new();
+    // Radii of 50, 32.5, 30 and 31.25 mm, at 37, 67, 90 and 106 degrees; then the first with its metal outside.
+    for (rise, direction) in [(10.0, "inside"), (20.0, "inside"), (30.0, "inside"), (40.0, "inside"), (10.0, "outside")] {
+        let mut s = sheet_session(0.44);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": [30, 0], "through": [0, rise], "end": [-30, 0]}));
+        run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[-30, 0], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": "100", "body_name": "B"}));
+        run(&mut s, "sheet.convert", json!({"body": "B", "skip": [[0, 1, 0], [0, 1, 100]], "direction": direction}));
+        let p = parts(&s);
+        assert_eq!(p.len(), 2, "rise {rise}, {direction}: a flat panel and a curved one");
+        let gap = apart(&p[0], &p[1]);
+        if (gap - 1.0).abs() > 1e-4 {
+            wrong.push(format!("rise {rise}, metal {direction}: {gap:.4} mm"));
+        }
+    }
+    assert!(wrong.is_empty(), "a rip of 1 mm leaves {wrong:?}");
+}
+
+/// Check 5. On a plate 40 mm wide, two walls bent in by 135° from its long edges. At 15 mm they stand clear of
+/// each other and build. At 60 mm they run through each other, and one sheet can't be in one place twice: the
+/// flange is refused, both walls are named, and the design is as it was.
+#[test]
+fn check_5_walls_that_run_through_each_other_are_refused_naming_both() {
+    let walls = |s: &mut Session, height: &str| {
+        s.execute("sheet.flange", &json!({"type": "edge", "edges": [[50, 0, 0], [50, 40, 0]], "height": height, "angle": "135 deg", "name": "Walls"}))
+    };
+    let plate = [[0.0, 0.0], [100.0, 0.0], [100.0, 40.0], [0.0, 40.0]];
+    let mut s = sheet_session(0.44);
+    base(&mut s, &plate);
+    walls(&mut s, "15").unwrap_or_else(|e| panic!("walls that clear each other build: {e}"));
+    let names: Vec<String> = s.model.state().surface_sheets.iter().flat_map(|x| x.sheet.panels.iter().skip(1).map(|p| p.name.clone())).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+
+    let mut s = sheet_session(0.44);
+    base(&mut s, &plate);
+    let before = s.doc.to_json();
+    let said = walls(&mut s, "60").err().map(|e| e.to_string());
+    let said = said.unwrap_or_else(|| panic!("walls that cross were built, {} mm³", parts(&s).iter().map(volume).sum::<f64>()));
+    assert!(said.contains("run through each other"), "{said}");
+    assert!(names.iter().all(|n| said.contains(n.as_str())), "names both of {names:?}: {said}");
+    assert_eq!(s.doc.to_json(), before, "a refused feature changes nothing");
+}
+
+/// Check 6. A slot 20 mm wide with a wall 16 mm high bent down from each of its long edges. Folded, the walls
+/// are 20 mm apart. Flat, each reaches 16 - 2 x 5 + π/2 (3 + 0.88) = 12.09 mm into the slot, so the two run over
+/// each other: it builds, with a note. With one wall cut off below its bend, the other's 12.09 mm fits, and the
+/// note goes.
+#[test]
+fn check_6_a_flat_that_runs_over_itself_is_a_note_that_goes_once_it_does_not() {
+    let mut s = sheet_session(0.44);
+    base(&mut s, &[[0.0, 0.0], [100.0, 0.0], [100.0, 40.0], [20.0, 40.0], [20.0, 60.0], [100.0, 60.0], [100.0, 100.0], [0.0, 100.0]]);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[60, 40, 0], [60, 60, 0]], "height": "16"}));
+    assert_eq!(parts(&s).len(), 1);
+    assert!(warnings(&s).contains("overlap"), "the flat runs over itself, and says where: {:?}", warnings(&s));
+    // 1 mm across the wall at y = 40, just under its bend (the bend ends 5 mm below the plate's top).
+    let slit = json!({"corner": [10, 35, -5], "length": "100", "width": "8", "height": "1", "operation": "cut"});
+    run(&mut s, "solid.box", slit);
+    assert_eq!(parts(&s).len(), 2, "the wall is a part of its own");
+    assert!(!warnings(&s).contains("overlap"), "{}", warnings(&s));
+}
+
+/// Check 7. The masters, read back: every panel a face in space, every edge two panels share once, with what it
+/// is. A plate 100 x 60, a wall 30 mm high from one long edge, and, by a later feature, a lip 20 mm wide from
+/// that wall's far edge.
+///
+/// The masters lie on the side the plate's sketch is not on, z = 2, the outside of both bends, and run to the
+/// virtual sharps: 100 x 60 at z = 2, 100 x 30 at y = 0 down to z = -28, and 100 x 20 at z = -28.
+#[test]
+fn check_7_the_masters_are_faces_and_edges_in_space() {
+    let mut s = sheet_session(0.44);
+    base(&mut s, &[[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]]);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 0]], "height": "30"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 2, -28]], "height": "20"}));
+    let m = run(&mut s, "sheet.masters", json!({}));
+    let number = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut areas: Vec<f64> = list(&m["panels"]).iter().map(|p| number(&p["area_mm2"])).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 3, "{m}");
+    for (got, want) in areas.iter().zip([2000.0, 3000.0, 6000.0]) {
+        near(*got, want, 1e-6, "a panel's area on the masters");
+    }
+    let shared: Vec<Value> = list(&m["edges"]).into_iter().filter(|e| list(&e["panels"]).len() == 2).collect();
+    assert_eq!(shared.len(), 2, "each shared edge once: {m}");
+    for (z, edge) in [2.0, -28.0].iter().zip({
+        let mut by_height = shared.clone();
+        by_height.sort_by(|a, b| number(&b["start"][2]).total_cmp(&number(&a["start"][2])));
+        by_height
+    }) {
+        assert_eq!(edge["kind"], "bend", "{edge}");
+        near(number(&edge["angle_deg"]), 90.0, 1e-9, "the bend's angle");
+        near(number(&edge["radius_mm"]), 3.0, 1e-12, "the bend's radius");
+        let mut x: Vec<f64> = ["start", "end"].iter().map(|k| number(&edge[*k][0])).collect();
+        x.sort_by(f64::total_cmp);
+        near(x[0], 0.0, 1e-9, "where the edge starts");
+        near(x[1], 100.0, 1e-9, "where the edge ends");
+        for k in ["start", "end"] {
+            near(number(&edge[k][1]), 0.0, 1e-9, "the edge's y");
+            near(number(&edge[k][2]), *z, 1e-9, "the edge's z");
+        }
+    }
+}
+
+/// Set for a process whose flat fails (check 8).
+const NO_FLAT: &str = "SOLIDCRAFT_TEST_NO_FLAT";
+/// The commands that ask for the flat itself.
+const ASKS_FOR_THE_FLAT: [&str; 5] = ["sheet.unfold", "sheet.refold", "sheet.flat_pattern", "sheet.export_dxf", "sheet.export_bend_table"];
+
+/// Check 8. Every sheet part of the kernel rig (`tests/kernel-cases/sheet-metal`) that has a volume worked out by
+/// hand and never asks for the flat, built with the flat failing at every call: the same volumes. A solid that
+/// needs the flat can't pass this. It runs in a process of its own, so no other test loses its flat.
+#[test]
+fn check_8_every_part_builds_with_the_flat_failing() {
+    const NAME: &str = "sheet_3d_first::check_8_every_part_builds_with_the_flat_failing";
+    if std::env::var_os(NO_FLAT).is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe).args(["--exact", NAME, "--nocapture"]).env(NO_FLAT, "1").output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains("1 passed") || said.contains("1 failed"), "the test ran in its own process: {said}");
+        assert!(out.status.success(), "{said}");
+        return;
+    }
+    solidcraft_feature_sheet_metal::the_flat_fails_from_now_on();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/kernel-cases/sheet-metal");
+    let read = |p: std::path::PathBuf| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok() };
+    let (mut built, mut wrong) = (0, Vec::new());
+    let mut cases: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.is_dir()).collect();
+    cases.sort();
+    for case in cases {
+        let (Some(recipe), Some(expected)) = (read(case.join("recipe.json")), read(case.join("expected.json"))) else { continue };
+        let steps = recipe["commands"].as_array().cloned().unwrap_or_default();
+        let Some(want) = expected["volume_mm3"].as_f64() else { continue };
+        if steps.iter().any(|c| c["command"].as_str().is_none_or(|c| ASKS_FOR_THE_FLAT.contains(&c))) {
+            continue;
+        }
+        let mut s = crate::session();
+        let failed = steps.iter().find_map(|c| s.execute(c["command"].as_str().unwrap_or_default(), &c["params"]).err());
+        let got: f64 = parts(&s).iter().map(volume).sum();
+        let name = case.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match failed {
+            Some(e) => wrong.push(format!("{name}: {e}")),
+            None if (got - want).abs() > want * 1e-6 => wrong.push(format!("{name}: {got} mm³, not {want}")),
+            None => built += 1,
+        }
+    }
+    assert!(built + wrong.len() >= 36, "the rig has {} such parts", built + wrong.len());
+    assert!(wrong.is_empty(), "{built} parts built with no flat, {} did not:\n{}", wrong.len(), wrong.join("\n"));
+}

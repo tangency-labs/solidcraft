@@ -27,3 +27,5 @@ default = ["solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-kernel/solidcore"]
+# `the_flat_fails_from_now_on`, for the test that builds sheet parts with no flat; on in tests only.
+test-support = []
