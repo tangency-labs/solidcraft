@@ -77,14 +77,18 @@ fn explicit_rebind_preserves_geometry_dimensions_context_and_one_undo() {
 #[test]
 fn unsupported_face_has_explicit_fixed_alternative_and_no_live_projection() {
     let mut s = Session::default();
-    // A coil's end: a coil reports no roles for the faces it sweeps (Traced::unnamed), so its
-    // flat end has no construction certificate and no exact history name to attach by.
-    run(&mut s, "solid.coil", json!({"diameter":40,"revolutions":1.5,"pitch":8,"section":"square","section_size":4,"body_name":"Coil"}));
+    // A wedge's face: a wedge reports no roles for its faces (Traced::unnamed), so its flat
+    // faces have no construction certificate and no exact history name to attach by.
+    run(
+        &mut s,
+        "solid.wedge",
+        json!({"corner":[0,0,0],"length":30,"width":20,"height":20,"top_x_min":0,"top_x_max":30,"top_z_min":0,"top_z_max":0,"body_name":"Ramp"}),
+    );
     let mut pick = {
         let world = s.world_state().unwrap();
-        let body = world.body("Coil").unwrap();
+        let body = world.body("Ramp").unwrap();
         let face = body.body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
-        json!({"body":"Coil","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]})
+        json!({"body":"Ramp","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]})
     };
     let before = s.doc.to_json();
     let error = s.execute("sketch.create", &json!({"plane":pick})).unwrap_err();
@@ -1532,4 +1536,39 @@ fn a_face_pick_two_faces_hold_names_them() {
             && error.contains("where they meet; pick a point inside"),
         "{error}"
     );
+}
+
+/// A sketch on an extrude's end face kept its face when the extrude was drafted later: the
+/// certificate it was attached with is made for straight extrudes only, so the draft lost it and
+/// the sketch, its projected outline and everything built on it failed.
+#[test]
+fn a_sketch_on_an_extrudes_end_face_stays_when_the_extrude_gains_a_draft() {
+    let (a, b, h) = (10.0_f64, 6.0_f64, 5.0_f64);
+    let t = 0.176_326_980_708_464_97_f64; // tan 10 degrees
+    // The drafted pad: the section grows by 2 * t each way along the height.
+    let drafted = a * b * h + (a + b) * t * h * h + 4.0 * t * t * h * h * h / 3.0;
+    for project_edges in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[a,b]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let pad = json!({"sketch":"Outline","distance":h,"name":"Pad","body_name":"Block"});
+        run(&mut s, "solid.extrude", pad.clone());
+        let pick = top_pick(&s, "Block");
+        let id = run(&mut s, "sketch.create", json!({"name":"Badge sketch","plane":pick,"project_edges":project_edges}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[1,1],"p1":[3,3]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":id,"distance":2,"operation":"join","name":"Badge"}));
+        let mut drafted_pad = pad;
+        drafted_pad["taper"] = json!("10 deg");
+        run(&mut s, "timeline.redefine", json!({"feature":"Pad","command":"solid.extrude","params":drafted_pad}));
+        let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+        let failing = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        assert!(failing(&s).is_empty(), "project_edges {project_edges}: {:?}", failing(&s));
+        assert!((s.model.state().sketch(id).unwrap().plane.origin.z - h).abs() < 1e-6);
+        // The 2 x 2 x 2 badge stands on the drafted pad's top face.
+        assert!((volume(&s) - (drafted + 8.0)).abs() < 1e-6, "project_edges {project_edges}: {} against {}", volume(&s), drafted + 8.0);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(failing(&reopened).is_empty(), "reopened: {:?}", failing(&reopened));
+    }
 }
