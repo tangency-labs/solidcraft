@@ -1311,7 +1311,8 @@ fn certify_iso(
     let (p, q) = net.degrees();
     let span = (if side.is_u() { p } else { q }) + 1;
     if side.is_high() {
-        points.drain(..points.len().saturating_sub(span));
+        let before = points.len().saturating_sub(span);
+        points = points.into_iter().skip(before).collect();
     } else {
         points.truncate(span);
     }
