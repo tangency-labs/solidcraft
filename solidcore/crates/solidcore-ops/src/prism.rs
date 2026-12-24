@@ -911,6 +911,23 @@ pub fn extrude_planar_regions(
     )
 }
 
+/// The solid of the kernel's `region` in `frame`'s coordinates between the levels `[lo, hi]`
+/// ([`extrude::extrude_region`]).
+///
+/// # Errors
+/// The kernel's errors from the extrusion; [`Error::Empty`], [`Error::NotSolid`].
+pub(crate) fn extrude_in_frame(
+    frame: &Frame,
+    region: &kp::Region2,
+    [lo, hi]: [f64; 2],
+) -> Result<Body> {
+    let made = run("extrude_in_frame", |k| {
+        let b = extrude::extrude_region(k, frame, region, lo, hi)?;
+        Ok(Out(finish(k, b, Expect::SOLID)?))
+    })?;
+    made.0.map(Body::new)
+}
+
 /// A uniform prism along a plane's normal, as [`prism_section`] proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrismSection {
@@ -1119,6 +1136,14 @@ pub fn region_reach_lower_projected(
 #[must_use]
 pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
     convert::region2(region).extent_along(convert::vec2(d), eps)
+}
+
+/// How far `region` reaches behind the point `p` against the unit `d`: `d · p` less its least
+/// coordinate along `d` ([`region_extent_along`], within `eps`; [`kp::Region2::reach_behind`]).
+/// `None` where [`region_extent_along`] is, or for a `p` that is not finite.
+#[must_use]
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    convert::region2(region).reach_behind(convert::vec2(p), convert::vec2(d), eps)
 }
 
 /// Where a point lies against a planar region ([`region_place`]).
