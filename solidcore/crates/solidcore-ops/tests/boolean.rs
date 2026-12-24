@@ -19338,3 +19338,74 @@ fn a_cylinder_cut_by_a_crossing_one_a_hair_past_its_wall_is_whole_however_they_a
         }
     }
 }
+
+/// solidcraft#38848: two more pairs of crossing cylinders of nearly equal radius, however they are
+/// turned. In the first the two walls stay 1.6e-6 mm apart where they come nearest on one side; the
+/// intersection gave back the whole first cylinder. In the second the thinner one reaches 4.4e-7 mm
+/// past the other's wall, and what is left of it is one body: its two ends are joined by the strip
+/// that sticks out, 0.005 mm wide. The volumes are from the formula above.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn crossing_cylinders_that_nearly_touch_are_cut_right_however_they_are_turned() {
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+    let cylinder = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        };
+        extrude(&[circle], axis, 60.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    for (wide, thin, off, degrees, op, want) in [
+        (
+            9.153267543017128,
+            9.151675781158488,
+            0.0015901700967809892,
+            65.6873446653226_f64,
+            BooleanOp::Intersect,
+            4486.901669,
+        ),
+        (
+            7.006,
+            7.006 - 4.4e-4,
+            4.4044e-4,
+            70.0,
+            BooleanOp::Subtract,
+            7299.398586,
+        ),
+    ] {
+        let (s, c) = (degrees.to_radians().sin(), degrees.to_radians().cos());
+        for (quarter, other) in (0..4).flat_map(|t| (0..4).map(move |q| (t, q))) {
+            let case = format!("{op:?} at {degrees} degrees, turns {quarter} {other}");
+            let t = SEAM + f64::from(quarter) * PI / 2.0;
+            let q = SEAM + f64::from(other) * PI / 2.0;
+            let a = cylinder(
+                [0.0, 0.0, -30.0],
+                [0.0, 0.0, 1.0],
+                [t.cos(), t.sin(), 0.0],
+                wide,
+            );
+            let b = cylinder(
+                [-30.0 * s, off, -30.0 * c],
+                [s, 0.0, c],
+                [-c * q.sin(), q.cos(), s * q.sin()],
+                thin,
+            );
+            let result = boolean(b, a, op)
+                .unwrap_or_else(|e| panic!("{case}: {e}"))
+                .unwrap_or_else(|| panic!("{case}: nothing left"));
+            let report = result.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            assert_eq!(result.solid_count().unwrap(), 1, "{case}");
+            let volume = result.volume(1e-6).unwrap();
+            assert!(
+                (volume - want).abs() < 1e-3,
+                "{case}: {volume} mm3, want {want}"
+            );
+        }
+    }
+}
