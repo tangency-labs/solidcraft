@@ -161,7 +161,7 @@ pub fn mesh_with_guides(
             }
         }
     }
-    let (mut plan, stats) = plan_with_stations(b, tolerance, turn, Purpose::Display, &stations)?;
+    let (mut plan, stats) = plan_with_stations(b, tolerance, turn, None, Purpose::Display, &stations)?;
     if !stats.lenient.is_empty()
         || !stats.unmeshed.is_empty()
         || plan.vertex_count() > MAX_PLAN_NODES
