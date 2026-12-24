@@ -667,9 +667,9 @@ accent and error palette roles; every role is exported by theme files and measur
 by the colour-vision checks. Invalid fields include both error text and a tinted
 surface. Text on that surface takes `Tokens::error_ink()`, which moves a theme's
 `form_error` toward its text colour where the red alone reads below 4.5:1.
-Expanded cell editors use `error_ink_over(control_fill)` for the popup background.
-Error reports and values without a box use `error_report_ink()` on the dialog body, and
-the note in an expanded cell editor `error_report_ink_over(control_fill)`.
+Error reports and values without a box use `error_report_ink()` on the dialog body.
+Expanded cell editors are painted on `control_fill` composited over the dialog body, and
+pass that colour to `error_ink_over` for their text and `error_report_ink_over` for the note.
 Long variable-height lists can use `Window::placed` with a top-left pivot to
 keep their painted controls and scenario targets aligned as they grow.
 Completion lists use the approved 230 pt minimum width (derived from card and
