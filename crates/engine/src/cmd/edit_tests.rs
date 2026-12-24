@@ -444,27 +444,30 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     let f = s.doc.find_feature("Fillet1").unwrap();
     assert_eq!(f.id, id);
     assert!(matches!(&f.kind, FeatureKind::Fillet { style: FilletStyle::Curvature, .. }));
-    // Use a fixed fine chord tolerance for the analytic comparison; Measure's
-    // adaptive display tolerance is coarser and need not satisfy this bound.
+    // Integrated on the exact faces: a mesh's volume is also wrong where the mesher leaves a face
+    // out.
     let volume = |s: &Session| {
         let bodies = &s.model.state().bodies;
         assert_eq!(bodies.len(), 1);
-        bodies.first().unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.0001)).unwrap().measure().volume
+        solidcraft_kernel::measure(&bodies.first().unwrap().body).unwrap().volume
     };
-    // The curvature section at its equal-area thumbweight removes (1 - pi/4) r² at the square
-    // corner, first moment 0.0474559669443 r³ (Green's theorem on the section).
+    // The block is a trapezoid of parallel sides 40 and 20, 20 apart and 20 thick: 12000. At y in
+    // from the picked edge it is 40 - y long, so the round takes off 40 A - M, its section's area A
+    // and first moment M = ∫y dA. The curvature section at its equal-area thumbweight has
+    // A = (1 - pi/4) r² at the square corner and M = 0.0474559669443 r³ (Green's theorem on the
+    // section).
     let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.det_powi(2) + 0.0474559669443 * r.det_powi(3);
     let actual = volume(&s);
-    assert!((actual - expected(5.0)).abs() < 0.05, "{actual} vs {}", expected(5.0));
+    assert!((actual - expected(5.0)).abs() < 1e-8 * 12000.0, "{actual} vs {}", expected(5.0));
     let edited = s.doc.clone();
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc, original);
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc, edited);
     let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-    assert!((volume(&reopened) - expected(5.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(5.0)).abs() < 1e-8 * 12000.0);
     run(&mut reopened, "timeline.edit", json!({"feature": id, "set": {"radius": "3"}}));
-    assert!((volume(&reopened) - expected(3.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
     let before = reopened.doc.clone();
     assert!(
         reopened
@@ -475,7 +478,7 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
             .is_err()
     );
     assert_eq!(reopened.doc, before);
-    assert!((volume(&reopened) - expected(3.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
 }
 
 #[test]
