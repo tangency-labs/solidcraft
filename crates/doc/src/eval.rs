@@ -5390,6 +5390,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And flanges put on beside such a strip, cut before them.
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
     }
+    let tears = |shape: &str| crate::sheet::BendReliefShape::parse(shape) == Some(crate::sheet::BendReliefShape::Tear);
+    if f.kind.is_sheet()
+        && (matches!(&f.kind, FeatureKind::SheetFlange { bend_relief_shape: Some(own), .. } if tears(own))
+            || doc.sheet.rules.iter().any(|r| tears(&r.bend_relief_shape)))
+    {
+        // Saved sheets with a tear bend relief predating its cut stopping where the plate does
+        // (#39416) rebuild once: the flat they keep holds the flange's free side as a cut too.
+        "sheet-tear-along-the-outline-39416".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
         // in a closed cavity facing the cavity (#32517) rebuild once: a plate standing on such a

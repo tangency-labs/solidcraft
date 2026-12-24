@@ -15116,6 +15116,117 @@ fn the_rules_bend_relief_shape_changes_the_relief_beside_a_bend_end() {
     assert!(slits.iter().any(|s| (at(&s[0], 20.0, 26.0) && at(&s[1], 20.0, far)) || (at(&s[1], 20.0, 26.0) && at(&s[0], 20.0, far))), "{slits:?}");
 }
 
+/// The flat of the plate `loops` (an outline and its cut-outs) with one edge flange, `flange`, at a
+/// tear bend relief: its cuts, each checked to be in the DXF out and back, and the DXF's lines.
+/// T 1, R 1, K 0.44: a bend starts 2 inside the plate's edge and takes BA = 0.72π of the flat, and a
+/// tear 0.5 deep starts 2.5 inside the edge.
+fn torn_flat(loops: &[&[[f64; 2]]], flange: Value) -> [Vec<[cad_values::Vec2; 2]>; 2] {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "R", "thickness": "1 mm", "k_factor": 0.44, "bend_radius": "1 mm",
+        "relief_width": "1 mm", "relief_depth": "0.5 mm", "bend_relief_shape": "tear", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    for points in loops {
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", flange);
+    let point = |p: [f64; 2]| cad_values::Vec2::new(p[0], p[1]);
+    let slits: Vec<[[f64; 2]; 2]> = serde_json::from_value(flat(&mut s)["slits"].clone()).unwrap_or_default();
+    let cuts: Vec<[cad_values::Vec2; 2]> = slits.into_iter().map(|c| c.map(point)).collect();
+    let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
+    let lines: Vec<[cad_values::Vec2; 2]> = solidcraft_io::read_dxf(&dxf)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|g| if let solidcraft_io::Geom2::Line(a, b) = g { Some([*a, *b]) } else { None })
+        .collect();
+    for cut in &cuts {
+        assert_eq!(lines.iter().filter(|l| same_line(l, cut)).count(), 2, "{cut:?} in {lines:?}");
+    }
+    [cuts, lines]
+}
+
+/// Whether two lines have the same ends, whichever way they run.
+fn same_line(l: &[cad_values::Vec2; 2], m: &[cad_values::Vec2; 2]) -> bool {
+    let near = |p: cad_values::Vec2, q: cad_values::Vec2| p.dist(q) < 1e-6;
+    (near(l[0], m[0]) && near(l[1], m[1])) || (near(l[0], m[1]) && near(l[1], m[0]))
+}
+
+/// The cuts are those of `want` (each x0, y0, x1, y1) and no others.
+fn assert_cuts(cuts: &[[cad_values::Vec2; 2]], want: &[[f64; 4]], what: &str) {
+    let want: Vec<[cad_values::Vec2; 2]> = want.iter().map(|w| [cad_values::Vec2::new(w[0], w[1]), cad_values::Vec2::new(w[2], w[3])]).collect();
+    let all = want.iter().all(|w| cuts.iter().any(|c| same_line(c, w)));
+    assert!(all && cuts.len() == want.len(), "{what}: {cuts:?}, not {want:?}");
+}
+
+/// A tear beside a set back flange ends at the plate's edge: past it the flange's side is free, and
+/// the outline holds it (#39416: written twice more, as a cut out and back). On each edge of a plate
+/// 60 x 40, one side slanted from (60, 0) to (45, 40), with the flange bent to either side of the
+/// sheet. The edge runs anticlockwise round the plate, along `u` from `p`, and a set-back of 10 is
+/// from its start or its end; the cut lies square to the edge from 2.5 inside it. 6 out from the
+/// edge, on the flange's side, the DXF has one line.
+#[test]
+fn a_tear_beside_a_set_back_flange_ends_at_the_plates_edge() {
+    let plate = [[0.0, 0.0], [60.0, 0.0], [45.0, 40.0], [0.0, 40.0]];
+    for (k, p) in plate.iter().enumerate() {
+        let q = plate[(k + 1) % 4];
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let l = dx.det_hypot(dy);
+        let u = [dx / l, dy / l];
+        for (z, start, end) in [(0, 10, 0), (0, 0, 10), (0, 10, 10), (1, 10, 0), (1, 0, 10), (1, 10, 10)] {
+            let what = format!("edge {k}, face z {z}, set back {start} and {end}");
+            let middle = json!([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, z]);
+            let [cuts, lines] = torn_flat(&[&plate], json!({"edges": [middle], "height": 15, "start_setback": start, "end_setback": end}));
+            let at: Vec<f64> = [(start, 10.0), (end, l - 10.0)].into_iter().filter(|(back, _)| *back > 0).map(|(_, s)| s).collect();
+            // `d` out of the plate from the edge's point `s` along it; the plate lies left of `u`.
+            let out = |s: f64, d: f64| [p[0] + u[0] * s + u[1] * d, p[1] + u[1] * s - u[0] * d];
+            let want: Vec<[f64; 4]> = at
+                .iter()
+                .map(|&s| {
+                    let ([x0, y0], [x1, y1]) = (out(s, -2.5), out(s, 0.0));
+                    [x0, y0, x1, y1]
+                })
+                .collect();
+            assert_cuts(&cuts, &want, &what);
+            for &s in &at {
+                let side = cad_values::Vec2::new(out(s, 6.0)[0], out(s, 6.0)[1]);
+                let there = lines.iter().filter(|l| cad_values::Seg2::Line { a: l[0], b: l[1] }.distance_to(side) < 1e-6).count();
+                assert_eq!(there, 1, "{what}: {lines:?}");
+            }
+        }
+    }
+}
+
+/// A tear with material on either side of a part of it is cut there and nowhere else. The bar and leg
+/// of `the_rules_bend_relief_shape_changes_the_relief_beside_a_bend_end`, the flange's side on x = 20
+/// from y = 28 (its tangent line) to 28 + BA + (h − 2): 43.26 at h 15, beside the leg all along, and
+/// 68.26 at h 40, past the leg's top at y = 60. A step in the leg (y 36 … 44) leaves the side free
+/// there too. The side of a hole in the plate that lies on the cut's line, from x = 50 to 57.8, is
+/// cut already, so the cut starts at its end. In a hole the cuts end at the hole's edge (y = 30).
+#[test]
+fn a_tear_is_cut_only_where_material_lies_on_both_sides() {
+    let far = |height: f64| 28.0 + 0.72 * PI + height - 2.0;
+    let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+    let stepped =
+        [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 36.0], [10.0, 36.0], [10.0, 44.0], [20.0, 44.0], [20.0, 60.0], [0.0, 60.0]];
+    let on_leg = |height: f64| json!({"edges": [[90, 30, 1]], "height": height});
+    assert_cuts(&torn_flat(&[&leg], on_leg(15.0))[0], &[[20.0, 27.5, 20.0, far(15.0)]], "a leg taller than the flange");
+    assert_cuts(&torn_flat(&[&leg], on_leg(40.0))[0], &[[20.0, 27.5, 20.0, 60.0]], "a leg shorter than the flange");
+    assert_cuts(&torn_flat(&[&stepped], on_leg(40.0))[0], &[[20.0, 27.5, 20.0, 36.0], [20.0, 44.0, 20.0, 60.0]], "a stepped leg");
+    let plate = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]];
+    let hole = [[50.0, 30.0], [57.8, 30.0], [57.8, 34.0], [50.0, 34.0]];
+    let [cuts, _] = torn_flat(&[&plate, &hole], json!({"edges": [[60, 20, 0]], "height": 15, "start_setback": 10, "end_setback": 10}));
+    assert_cuts(&cuts, &[[57.5, 10.0, 60.0, 10.0], [57.8, 30.0, 60.0, 30.0]], "a hole's side on the cut's line");
+    let large = [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]];
+    let window = [[80.0, 30.0], [120.0, 30.0], [120.0, 90.0], [80.0, 90.0]];
+    let [cuts, _] = torn_flat(&[&large, &window], json!({"edges": [[100, 30, 0]], "height": 20, "start_setback": 10, "end_setback": 10}));
+    assert_cuts(&cuts, &[[90.0, 27.5, 90.0, 30.0], [110.0, 27.5, 110.0, 30.0]], "in a hole");
+}
+
 #[test]
 fn an_edge_flanges_own_bend_relief_shape_overrides_the_rules() {
     // The bar and leg of `the_rules_bend_relief_shape_changes_the_relief_beside_a_bend_end`, the

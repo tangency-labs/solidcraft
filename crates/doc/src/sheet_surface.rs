@@ -280,7 +280,7 @@ const CLEAR: f64 = 1e-6;
 /// Matches the kernel's planar boolean vertex-merge reach (`2e-5` mm): a cut corner within kernel
 /// vertex tolerance of a tangent line can pull the shared endpoint off the exact line by more than
 /// `1e-7` mm while the piece still runs along the bend (#35449).
-const ON_LINE: f64 = 2e-5;
+pub(crate) const ON_LINE: f64 = 2e-5;
 
 /// The grid (mm) the pieces are laid on (see [`on_grid`]): a corner this near a line is on it.
 const ON_GRID: f64 = 1e-9;
