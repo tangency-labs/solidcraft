@@ -692,7 +692,11 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 - **No crash reports,** whatever the permissions. Crash reports can hold other designs and file
   paths.
 - **Not the rest of the app.** It can't click the interface, change settings, quit, or drive the
-  chat itself.
+  chat itself, whatever the permissions. So it can't save, switch, rename, import or delete a
+  settings profile or a saved layout, reset the toolbar or the app bar, or set the defaults of new
+  windows; it can list them. It can change what the window shows, as you can with one click: the
+  view and its display (grid, visual style, shadows, perspective), which panels, views and windows
+  are open and where, and what a click selects.
 - **Its own tools stay off where we can turn them off.** SolidCraft declares no file system and
   no terminal to the agent, runs it in an empty working folder of its own, and asks the Claude
   Code adapter for a session with none of its own tools but the one that ends plan mode, its read
