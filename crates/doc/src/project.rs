@@ -4461,20 +4461,6 @@ pub(crate) fn nearest_edge(m: &Mesh, p: Vec3) -> Option<(usize, Vec3, f64)> {
     best
 }
 
-pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return closest_on_segment(p, a, b) };
-    let q = p - nn * (p - a).dot(nn);
-    let inside = (b - a).cross(q - a).dot(n) >= 0.0 && (c - b).cross(q - b).dot(n) >= 0.0 && (a - c).cross(q - c).dot(n) >= 0.0;
-    if inside {
-        return q;
-    }
-    [closest_on_segment(p, a, b), closest_on_segment(p, b, c), closest_on_segment(p, c, a)]
-        .into_iter()
-        .min_by(|x, y| x.dist(p).total_cmp(&y.dist(p)))
-        .unwrap_or(a)
-}
-
 /// Faces considered when a click asks which hole opening it passed through.
 const HOLE_MAX_FACES: usize = 8_000;
 /// Edges of one body considered for that same question.
@@ -4825,7 +4811,7 @@ pub(crate) fn nearest_face(m: &Mesh, p: Vec3) -> Option<(u32, Vec3, f64)> {
     let mut best: Option<(u32, Vec3, f64)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         let Some([a, b, c]) = m.tri(t) else { continue };
-        let q = closest_on_triangle(p, a, b, c);
+        let q = cad_geom::simplify::closest_on_triangle(p, a, b, c);
         let d = q.dist(p);
         if best.is_none_or(|(_, _, bd)| d < bd) {
             best = Some((*f, q, d));
