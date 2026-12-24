@@ -19,6 +19,7 @@
 //! | [`make_wire_edge`]              | `SmBrep::MakeWireEdge`                           |
 //! | [`make_wire_edge_vertex`]       | `SmBrep::MakeWireEdgeVertex`                     |
 //! | [`merge_brep`], [`merge_brep_with_context`] | `SmBrep::MergeBrep`                              |
+//! | [`opening_region`]              | not upstream: the `outside` of a merge that closes an opening (WR-24294) |
 //! | [`orient_trimmed_surfaces`]     | `SmBrep::OrientTrimmedSurfaces`                  |
 //! | [`squeeze_edge`]                | `SmBrep::SqueezeEdge`                            |
 //! | [`turn_to_nurbs`]               | `SmBrep::TurnToNURBS`                            |
@@ -2227,12 +2228,49 @@ pub fn merge_brep(
     )
 }
 
+/// (not upstream, WR-24294) The region of `b` its opening lies in, for
+/// [`merge_brep_with_context`]'s `outside`: the one that holds the open edges left where faces of
+/// a closed shell were deleted. Deleting a face joins the regions on its two sides and keeps the
+/// infinite or the void one ([`delete_face`]), so the faces round the opening have both sides in
+/// one region: the infinite one where the shell was the body's outer one, a cavity's where it was
+/// that cavity's. Faces that are to close the opening go into that region: put into the infinite
+/// one, their vertices share no region with a cavity's opening, and the stitch cannot glue them
+/// ([`TopologyFailure::VerticesShareNoRegion`]). `None` where no edge is open, or where the open
+/// edges lie in more than one region: the merge then takes the infinite region, as upstream.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn opening_region(b: &Brep) -> Result<Option<RegionId>> {
+    let mut region = None;
+    for edge in p1::edges(b, None)? {
+        if !eu1::edge_is_lamina(b, edge)? {
+            continue;
+        }
+        let Some(edgeuse) = eu1::primary_edgeuse(b, edge)? else {
+            continue;
+        };
+        let Some(shell) = eu1::shell(b, edgeuse)? else {
+            continue;
+        };
+        let here = eu1::shell_region(b, shell)?;
+        match region {
+            None => region = Some(here),
+            Some(seen) if seen != here => return Ok(None),
+            Some(_) => {}
+        }
+    }
+    Ok(region.flatten())
+}
+
 /// [`merge_brep`] with source callbacks resolved independently of the destination.
 ///
 /// `outside` (not upstream) is the region of `b` that `other`'s infinite region is
 /// mapped onto: the void the merged faces' outer sides face. `None` is `b`'s infinite
-/// region, as upstream. A fillet on the edges of a cavity passes the cavity's region,
-/// where its faces are stitched (`blend::fillet_executive::session::original_merge`).
+/// region, as upstream. Faces that close an opening in a cavity's shell go into the cavity's
+/// region ([`opening_region`]): a fillet's on the edges of a cavity
+/// (`blend::fillet_executive::session::original_merge`), and the faces rebuilt round the corners
+/// of a hollow (`offset::offset_executive::tube_pinch::corners`).
 #[allow(clippy::too_many_arguments)]
 pub fn merge_brep_with_context(
     k: &mut Kernel,

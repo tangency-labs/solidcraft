@@ -46,8 +46,8 @@ use crate::sweep::directed;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use crate::topology::brep::p3::{
-    brep_copy, delete_face, merge_brep, new_brep, notify_serial, topology_ref,
-    with_kernel_callbacks, DeleteFaceOptions,
+    brep_copy, delete_face, merge_brep_with_context, new_brep, notify_serial, opening_region,
+    topology_ref, with_kernel_callbacks, CopySource, DeleteFaceOptions,
 };
 use crate::topology::brep::p8::{
     create_faces_with_curves, create_planar_face_with_3d_curves, FaceBuildEnv,
@@ -574,7 +574,8 @@ fn carry_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> Result<()> {
 
 /// `b` with `edits` made: the faces to rebuild remade on their surfaces from their loops' edited
 /// curves, the faces to delete gone, the sheets merged, all sewn into a solid; `None` where it
-/// does not close into a manifold solid.
+/// does not close into a manifold solid. The faces may bound a cavity of `b`: they are put back
+/// into the region their removal opened.
 fn rebuild(k: &mut Kernel, b: &Brep, edits: Edits) -> Result<Option<Brep>> {
     let mut x = brep_copy(k, b)?;
     let tol = b.tolerance().max(1e-9);
@@ -715,11 +716,18 @@ fn rebuild(k: &mut Kernel, b: &Brep, edits: Edits) -> Result<Option<Brep>> {
         sheets.push(fresh);
     }
     sheets.extend(edits.sheets);
+    // the faces go into the region the opening they close lies in: the cavity's in a closed shell
+    // (solidcraft#33240), where the infinite region's vertices would not be glued to the hollow's
+    let outside = opening_region(&x)?;
     for mut sheet in sheets {
         let serial = notify_serial(&mut k.context, &mut sheet)?;
         let source_key = move |e| topology_ref(serial, e);
         with_kernel_callbacks(k, &mut x, |k, g, env| {
-            merge_brep(k, env, g, &sheet, &source_key, None, None, true)
+            let source = CopySource {
+                key_of: &source_key,
+                context: None,
+            };
+            merge_brep_with_context(k, env, g, &sheet, source, None, None, true, outside)
         })?;
         x.refresh_cached_topology();
     }
