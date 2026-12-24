@@ -587,7 +587,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "bodies: [names]; ",
             "translate?: [x,y,z] (length exprs or numbers, applied after rotation); ",
-            "point_to_point?: [from, to] (world point references for a body Move, in place of rotation. The picks drive the move and translate is the captured offset. A {point: [x,y,z]} is fixed in the part of the first body moved and goes along with it, as does a pick whose reference finds another point than the one picked); ",
+            "point_to_point?: [from, to] (world point references for a body Move, in place of rotation. The picks drive the move and translate is the captured offset. A {point: [x,y,z]} is fixed in the part of the first body moved and goes along with it, as does a pick whose reference finds another point than the one picked, and a {vertex: [x,y,z], body} that no reference can name, such as a cone's tip); ",
             "placement?: [occurrence ids, root first] (only with point_to_point: the placement it was picked in, of the first body's part, or with copy of the active part. Default: the one the body names mean, or the active one); ",
             "axis?: [x,y,z] (default: world Z with origin, else the body's component's Z, world Z at the root); ",
             "about?: {edge|face: [x,y,z], body?} (the edge or round face the turn is about, kept as a reference so the turn follows it when an earlier step moves the body; axis gives the turn's sense, and with origin the line used when the edge is not found); ",
@@ -5521,7 +5521,14 @@ fn move_pick(s: &Session, v: &Value, label: &str, world: &solidcraft_doc::ModelS
             .iter()
             .filter(|b| !b.body.is_mesh() && owner.is_none_or(|n| n == b.name))
             .filter_map(|b| solidcraft_doc::construct::move_corner(b, at));
-        let Some(corner) = corners.next() else { return Err(bad(cmd, format!("{label}: select a body corner"))) };
+        let Some(corner) = corners.next() else {
+            // A corner of the named body that its edges do not name (a cone's tip) is a fixed point.
+            let named = world.bodies.iter().find(|b| owner == Some(b.name.as_str()) && !b.body.is_mesh());
+            if named.is_some_and(|b| solidcraft_doc::construct::has_corner(b, at)) {
+                return Ok(MovePick { geo: GeoRef::Point { p: at }, owner: None });
+            }
+            return Err(bad(cmd, format!("{label}: select a body corner")));
+        };
         if corners.next().is_some() {
             return Err(bad(cmd, format!("{label}: name the body at this shared corner")));
         }

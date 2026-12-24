@@ -905,10 +905,22 @@ fn move_edge<'a>(st: &'a ModelState, name: &str, owner: Option<&str>) -> Option<
     found
 }
 
-/// Capture a corner on the picked body, even if another body touches it.
+/// The corners `b` has at `at`.
+fn corners_at(b: &ModelBody, at: Vec3) -> impl Iterator<Item = usize> {
+    (0..b.body.topology().vertex_count()).filter(move |&i| b.body.vertex_point(i).is_some_and(|p| p.dist(at) <= point_tolerance(at)))
+}
+
+/// Whether `b` has a corner at `at`, also one [`move_corner`] cannot name.
+pub fn has_corner(b: &ModelBody, at: Vec3) -> bool {
+    corners_at(b, at).next().is_some()
+}
+
+/// Capture a corner on the picked body, even if another body touches it. `None` where there is no
+/// corner, or its edges do not name it: a cone's tip ends one edge only, and more than
+/// `MAX_VERTEX_EDGES` can meet at a pyramid's.
 pub fn move_corner(b: &ModelBody, at: Vec3) -> Option<MovePick> {
     let topology = b.body.topology();
-    let mut candidates = (0..topology.vertex_count()).filter(|&i| b.body.vertex_point(i).is_some_and(|p| p.dist(at) <= point_tolerance(at)));
+    let mut candidates = corners_at(b, at);
     let vertex = candidates.next()?;
     if candidates.next().is_some() {
         return None;

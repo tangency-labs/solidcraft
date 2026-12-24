@@ -729,6 +729,29 @@ fn point_to_point_names_a_shared_round_edge_on_the_body_given() {
     }
 }
 
+/// One edge ends at a cone's tip, too few to name it: From there is the fixed point (0, 0, 20). To
+/// (30, 5, 0) the cone goes (30, 5, -20). A point on its axis below the tip is no corner, and the
+/// block's corner is none of the cone's.
+#[test]
+fn point_to_point_takes_a_cones_tip_as_a_fixed_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base":[0,0,0],"axis":[0,0,1],"radius":10,"top_radius":0,"height":20,"body_name":"Cone"}));
+    run(&mut s, "solid.box", json!({"corner":[100,0,0],"length":4,"width":3,"height":2,"operation":"new","body_name":"Block"}));
+    let steps = s.doc.features.len();
+    let to = |at: [f64; 3]| json!({"bodies":["Cone"],"point_to_point":[{"vertex":at,"body":"Cone"},{"point":[30,5,0]}]});
+    for no_corner in [[0., 0., 10.], [100., 0., 0.]] {
+        let refused = s.execute("solid.move", &to(no_corner)).unwrap_err().to_string();
+        assert!(refused.contains("select a body corner"), "{refused}");
+        assert_eq!(s.doc.features.len(), steps);
+    }
+    let before = world_bbox(&s, "Cone");
+    let id = run(&mut s, "solid.move", to([0., 0., 20.]))["feature"].as_u64().unwrap();
+    let (after, delta) = (world_bbox(&s, "Cone"), Vec3::new(30., 5., -20.));
+    assert!(near(after.0, before.0 + delta) && near(after.1, before.1 + delta), "{before:?} -> {after:?}");
+    let saved = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+    assert_eq!(saved["point_to_point"]["picks"][0]["type"], "point", "{saved}");
+}
+
 /// The picks on a second copy are named as the world names that copy, so renaming the part or the
 /// body renames them: the Move asked for repair after either.
 #[test]

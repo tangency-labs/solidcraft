@@ -5081,6 +5081,33 @@ fn point_to_point_onto_the_origin_stays_there_when_the_part_moves() {
     near(corner(&h), Vec3::ZERO);
 }
 
+/// A cone's tip picked as an ordinary corner: only one edge ends there, so it has no reference and
+/// stays the fixed point (0, 0, 20). To (30, 5, 0) the cone goes (30, 5, -20).
+#[test]
+fn point_to_point_moves_a_cone_from_its_tip() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cone", json!({"base":[0,0,0],"axis":[0,0,1],"radius":10,"top_radius":0,"height":20,"body_name":"Cone"})).unwrap();
+    let bounds = |h: &crate::scenario::Harness| {
+        let b = h.app.session.world_state().unwrap().body("Cone").unwrap().mesh().bounds();
+        (b.min, b.max)
+    };
+    let before = bounds(&h);
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Body { name: "Cone".into() }];
+    d.inputs[1].items = vec![Sel::Vertex { body: "Cone".into(), point: Vec3::new(0.0, 0.0, 20.0) }];
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(30.0, 5.0, 0.0) }];
+    let d = h.app.dialog.clone().unwrap();
+    let p = params(&h.app, &d).unwrap();
+    assert_eq!(p["point_to_point"][0], json!({"point":[0.0, 0.0, 20.0]}), "{p}");
+    h.app.run("solid.move", p).unwrap();
+    let (after, delta) = (bounds(&h), Vec3::new(30.0, 5.0, -20.0));
+    near(after.0, before.0 + delta);
+    near(after.1, before.1 + delta);
+}
+
 #[test]
 fn point_to_point_refuses_a_lost_reference_or_a_partial_pair() {
     let mut h = crate::scenario::Harness::new();

@@ -1858,7 +1858,8 @@ pub struct MoveParams {
     /// From and To of a Point to Point move. A face denotes its centre, a circle its centre. A
     /// fixed `{point}` is given in world coordinates and kept in the part of the first body
     /// moved, which it goes along with. A pick whose reference finds another point than the one
-    /// picked is kept as a fixed point. The picks drive the translation.
+    /// picked is kept as a fixed point, and so is a corner of the named body that no reference can
+    /// name, such as a cone's tip. The picks drive the translation.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "[GeoRefParam; 2]")]
     pub point_to_point: Option<[GeoRefParam; 2]>,

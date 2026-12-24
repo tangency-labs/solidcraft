@@ -1862,8 +1862,8 @@ fn picked_reference(app: &SolveApp, d: &Dialog, pick: &Sel, p: Vec3) -> Result<V
             }
             let st = world()?;
             let b = st.body(body).ok_or_else(repick)?;
-            let vertex = construct::move_corner(b, p).ok_or_else(repick)?;
-            Ok(json!(vertex))
+            // A corner that its edges do not name (a cone's tip) stays a fixed point.
+            Ok(construct::move_corner(b, p).map_or_else(fixed, |vertex| json!(vertex)))
         }
         _ => crate::dialogs::construct_ref(app, pick),
     }
