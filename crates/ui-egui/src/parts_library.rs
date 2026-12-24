@@ -2527,7 +2527,7 @@ mod tests {
     /// Whether the search field was drawn in the folder's row, not in one of its own under it.
     fn search_beside_the_folder() -> bool {
         let at = |what: &str| crate::scenario::handle_at(&format!("library:{what}")).unwrap_or_else(|| panic!("no {what}"));
-        (at("search").y - at("folder").y).abs() < 1.0
+        (at("search").y - at("folder").y).abs() < Tokens::get().control_height / 2.0
     }
 
     /// A folder of 23 parts named `name`, shown in the library with the Start page closed.
