@@ -4098,6 +4098,23 @@ impl Session {
         self.body_frames().iter().find(|(world, ..)| world == name).map(|(_, own, _)| own.clone())
     }
 
+    /// Each of `names` as the model's own body it means ([`Self::own_body_name`]), each body once:
+    /// two placements of a part show one body. A name that means no body stays as it is given.
+    pub(crate) fn own_body_names(&self, names: Vec<String>) -> Vec<String> {
+        let st = self.model.state();
+        let known: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        let frames = if names.iter().all(|name| known.contains(name.as_str())) { None } else { Some(self.body_frames()) };
+        // One map of the shown names: a Select All can send tens of thousands of bodies.
+        let shown: std::collections::HashMap<&str, &str> =
+            frames.iter().flat_map(|frames| frames.iter()).map(|(world, own, _)| (world.as_str(), own.as_str())).collect();
+        let mut seen = std::collections::HashSet::new();
+        names
+            .into_iter()
+            .map(|name| if known.contains(name.as_str()) { name } else { shown.get(name.as_str()).map_or(name, |own| own.to_string()) })
+            .filter(|name| seen.insert(name.clone()))
+            .collect()
+    }
+
     /// Trims the spaces around each body name in `params` that names no body as it is given and
     /// does without them: a body is made without them (`body_name: " Lid "` makes `Lid`), so a
     /// script that names it as it wrote it keeps working, and the features it adds store the name

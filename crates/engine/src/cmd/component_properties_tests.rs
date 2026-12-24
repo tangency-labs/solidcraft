@@ -1277,6 +1277,31 @@ fn a_mesh_body_shows_its_triangle_edges_when_set_to() {
     assert!(refused.contains("not a mesh body"), "{refused}");
 }
 
+/// A body named as another placement of its part shows it is the part's own body, set once for
+/// every placement.
+#[test]
+fn a_body_on_another_placement_is_set_as_its_parts_body() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "K"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
+    crate::test_helpers::insert_mesh_box(&mut s, "Scan");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
+    let r = run(&mut s, "body.edge_lines", json!({"bodies": ["Lid (K:2)", "Lid"], "show": false}));
+    assert_eq!(r["bodies"], json!(["Lid"]), "{r}");
+    assert_eq!(s.doc.edgeless_bodies.iter().collect::<Vec<_>>(), ["Lid"]);
+    run(&mut s, "body.edge_lines", json!({"body": "Lid (K:2)"}));
+    assert!(s.doc.edgeless_bodies.is_empty(), "shown again from the copy");
+    run(&mut s, "body.triangle_edges", json!({"body": "Scan (K:2)"}));
+    assert_eq!(s.doc.triangle_edge_bodies.iter().collect::<Vec<_>>(), ["Scan"]);
+    run(&mut s, "body.mass", json!({"body": "Lid (K:2)", "include": false}));
+    assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Lid"]);
+    for command in ["body.edge_lines", "body.triangle_edges"] {
+        let e = s.execute(command, &json!({"body": "Lid (K:9)"})).unwrap_err().to_string();
+        assert!(e.contains("no body `Lid (K:9)`"), "{command}: {e}");
+    }
+}
+
 /// #32005: `with` measures other placements together with the one asked for: the bodies and
 /// totals cover them all, and `placements` has a row for each with what its bodies add. A frame
 /// 100 × 50 × 20 (100000 mm³), an arm 40 × 40 × 40 (64000 mm³) and, inside the arm, a pin

@@ -815,7 +815,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             let selected = sel_bodies(app);
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-                let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+                let all_edgeless = all_edgeless(app, &selected);
                 let all_locked = selected.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
@@ -1838,12 +1838,24 @@ fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
     }
 }
 
+/// Whether every one of `bodies`, as the view names them, is set to draw no edge lines: a body
+/// on another placement of its part is set as the part's own.
+fn all_edgeless(app: &SolveApp, bodies: &[String]) -> bool {
+    let edgeless = &app.session.doc.edgeless_bodies;
+    if edgeless.is_empty() {
+        return bodies.is_empty();
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let shown = world.bodies_by_name();
+    bodies.iter().all(|b| edgeless.contains(shown.get(b.as_str()).map_or(b.as_str(), |m| m.definition_name())))
+}
+
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let names = json!(bodies);
     let all_hidden = bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     // Hide Edge Lines draws the bodies without their outlines in every visual style (#21975);
     // once every one of them is set so, the item puts them back.
-    let all_edgeless = bodies.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+    let all_edgeless = all_edgeless(app, bodies);
     let one = bodies.len() == 1;
     let locked = bodies.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
     let items = json!(bodies.iter().map(|b| json!({"type": "body", "name": b})).collect::<Vec<_>>());
@@ -1893,10 +1905,12 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     // Under Edge Lines, a mesh body's triangle edges: each side of its triangles as a faint line,
     // to inspect how it is triangulated.
     if let [b] = bodies
-        && crate::open_meshing::session_world(&app.session).body(b).is_some_and(|m| m.body.is_mesh())
+        && let Some(shown) = crate::open_meshing::session_world(&app.session)
+            .body(b)
+            .filter(|m| m.body.is_mesh())
+            .map(|m| app.session.doc.triangle_edge_bodies.contains(m.definition_name()))
         && let Some(at) = v.iter().position(|i| i.id == "body.edge_lines")
     {
-        let shown = app.session.doc.triangle_edge_bodies.contains(b);
         v.insert(
             at + 1,
             cmd(app, "body.triangle_edges", if shown { "Hide Triangle Edges" } else { "Show Triangle Edges" })
@@ -6483,6 +6497,29 @@ mod tests {
         let other =
             items(&h.app, &Target::Body { name: "BoxC".into() }).into_iter().find(|i| i.label == "Isolate").expect("other body menu offers Isolate");
         assert_eq!(other.params, Some(json!({ "bodies": ["BoxC"] })));
+    }
+
+    /// Edge lines hidden from one placement of a part are hidden on every placement, and each
+    /// placement's menu then offers to show them again.
+    #[test]
+    fn edge_lines_hidden_on_a_copy_are_offered_again_on_every_placement() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "K"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Lid"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]})).unwrap();
+        let item = |h: &Harness, name: &str| {
+            items(&h.app, &Target::Body { name: name.into() }).into_iter().find(|i| i.id == "body.edge_lines").expect("body menu offers Edge Lines")
+        };
+        let hide = item(&h, "Lid (K:2)");
+        assert_eq!(hide.label, "Hide Edge Lines");
+        run_item(&mut h.app, &hide, Pos2::ZERO);
+        for name in ["Lid", "Lid (K:2)"] {
+            assert_eq!(item(&h, name).label, "Show Edge Lines", "{name}");
+        }
+        let show = item(&h, "Lid (K:2)");
+        run_item(&mut h.app, &show, Pos2::ZERO);
+        assert!(h.app.session.doc.edgeless_bodies.is_empty(), "shown again");
     }
 
     /// A mesh body's menu turns its triangle edges on and off (`body.triangle_edges`); a solid's

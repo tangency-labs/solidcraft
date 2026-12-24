@@ -595,6 +595,22 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     features.dedup();
+    // A body picked on another placement of its part (`Lid (K:2)`) is the part's own: named so
+    // before anything goes, as the placement can go too.
+    let mut bodies = s.own_body_names(bodies);
+    {
+        let st = s.model.state();
+        let known: BTreeSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        bodies.retain(|name| {
+            let there = known.contains(name.as_str());
+            if !there {
+                skip(format!("no body `{name}`"));
+            }
+            there
+        });
+    }
+    let faces: Vec<(String, Vec<Vec3>)> =
+        faces.into_iter().filter(|(body, _)| !s.own_body_name(body).is_some_and(|own| bodies.contains(&own))).collect();
     // The placements to delete, each found before anything goes: one that goes with an earlier
     // one's pattern below is then skipped, not taken for an unknown one.
     selected_occurrences.extend(keys(p, "occurrences"));
@@ -649,7 +665,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Faces of a body that is going anyway are left to it; the rest become Delete Face features.
     let mut warnings = Vec::new();
-    for (body, points) in faces.iter().filter(|(b, _)| !bodies.contains(b)) {
+    for (body, points) in &faces {
         // Selection points are in the viewport's frame. A nested feature expects local picks.
         let params = json!({ "faces": points, "body": body });
         let params = crate::frames::prepare_world_picks(s, "face.delete", &params)?.unwrap_or(params);
@@ -667,7 +683,6 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // Bodies still there (not made by a feature deleted above) get a Remove feature.
     let st = s.model.state();
     bodies.retain(|b| st.body(b).is_some());
-    bodies.dedup();
     // A Remove takes at most 10000 names; a whole-body delete of more is several, in one step.
     for chunk in bodies.chunks(crate::params::MAX_STRING_LIST) {
         sub(s, "solid.remove", json!({ "bodies": chunk }))?;
@@ -1119,6 +1134,43 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.visibility, before, "undo gives the placement its state back");
+    }
+
+    /// A body picked on any placement of its part, solid or mesh, is removed from the part, once
+    /// however many placements it is picked on. A name that is no body is named in `skipped`.
+    #[test]
+    fn a_body_picked_on_another_placement_is_removed_from_its_part() {
+        for mesh in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "K"}));
+            if mesh {
+                crate::test_helpers::insert_mesh_box(&mut s, "Lid");
+            } else {
+                run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
+            }
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0], "body_name": "Base"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
+            let body = |name: &str| json!({"type": "body", "name": name});
+            for (picked, left, skipped) in [
+                (vec!["Lid (K:2)"], vec!["Base"], json!([])),
+                (vec!["Base", "Lid (K:2)"], vec![], json!([])),
+                (vec!["Lid", "Base (K:2)", "Lid (K:2)"], vec![], json!([])),
+                (vec!["Lid (K:2)", "Nope"], vec!["Base"], json!(["no body `Nope`"])),
+            ] {
+                let what = format!("mesh {mesh}, {picked:?}");
+                let items: Vec<Value> = picked.iter().map(|name| body(name)).collect();
+                let r = run(&mut s, "selection.delete", json!({"items": items}));
+                assert_eq!(r["skipped"], skipped, "{what}: {r}");
+                let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+                assert_eq!(names, left, "{what}");
+                assert_eq!(s.world_state().unwrap().bodies.len(), 2 * left.len(), "{what}: gone from both placements");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(bodies(&s), 2, "{what}: one undo step");
+            }
+            let e = s.execute("selection.delete", &json!({"items": [body("Nope")]})).unwrap_err().to_string();
+            assert!(e.contains("no body `Nope`"), "{e}");
+        }
     }
 
     /// A body removed from a part placed several times leaves no hide, lock or see-through behind in
