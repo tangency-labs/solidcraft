@@ -515,6 +515,23 @@ fn a_tolerance_or_a_datum_on_several_faces_is_listed_with_their_number() {
     assert_eq!(datum.not_read, [format!("datum A: {}", several(2, "faces"))]);
 }
 
+/// All around a face means more than the face, however deep in a group the file says it: the
+/// tolerance or the datum is listed, not read without it (Codex and CodeRabbit on #39072).
+#[test]
+fn all_around_inside_a_group_is_not_lost() {
+    let why = "it is on 1 face with an all around condition, which SolidCraft can't keep yet";
+    let member = "#300=SHAPE_ASPECT('','',#17,.T.);\n#301=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#300,#211,#208);\n#302=ALL_AROUND_SHAPE_ASPECT('','',#17,.T.);\n#303=SHAPE_ASPECT_RELATIONSHIP('','',#302,#300);\n";
+    let (feature, _) = group("COMPOSITE_SHAPE_ASPECT", &["#208"]);
+    let tolerance = edited(&[(FEATURE, &feature), (USAGE, &format!("{member}#304=SHAPE_ASPECT_RELATIONSHIP('','',#222,#302);"))]);
+    assert_eq!(tolerance_names(&tolerance), ["F2", "F3", "F4"]);
+    assert_eq!(tolerance.not_read, [format!("tolerance `F1` (#225): {why}")]);
+
+    let usage = "#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);";
+    let datum = edited(&[(usage, &format!("{member}#304=SHAPE_ASPECT_RELATIONSHIP('','',#214,#302);"))]);
+    assert_eq!(datum.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(datum.not_read, [format!("datum A: {why}")]);
+}
+
 /// #36561: a datum feature's face can be its own, a member's or a group's (CAx-IF PMI practice
 /// 4.1, 6.5.2), and its letter comes from its datum whichever of the two names the other.
 #[test]

@@ -322,15 +322,17 @@ const GROUP_DEPTH: usize = 16;
 /// their members can't hold the import up.
 const FILE_LIMIT: usize = 1 << 20;
 
-/// What an aspect stands for, or why that is not known.
-type Known = std::result::Result<Rc<[PmiItem]>, String>;
+/// What an aspect stands for, and whether it or one of its members means all around that; or why
+/// that is not known.
+type Known = std::result::Result<(Rc<[PmiItem]>, bool), String>;
 
 /// The file's shape aspects: the faces, edges and vertices each names, and the members of each.
 struct Aspects<'a> {
     ex: &'a Exchange,
     /// Aspect → what its usages name, in the order they were written.
     usages: BTreeMap<u64, Vec<u64>>,
-    /// Shape aspect relationships, relating → related, in file order, each once.
+    /// Shape aspect relationships, relating → related, in file order, each once, but for those to
+    /// a datum or a datum target.
     related: BTreeMap<u64, Vec<u64>>,
     /// Centre of symmetry → the aspect it is derived from.
     derived_from: BTreeMap<u64, u64>,
@@ -348,6 +350,7 @@ struct Followed {
     aspects: BTreeSet<u64>,
     seen: BTreeSet<PmiItem>,
     items: Vec<PmiItem>,
+    around: bool,
 }
 
 impl<'a> Aspects<'a> {
@@ -389,6 +392,10 @@ impl<'a> Aspects<'a> {
         for (d, feature) in related.iter().filter(|(a, _)| is_datum(a)).flat_map(|(a, all)| all.iter().map(move |b| (*a, *b))) {
             datum.entry(feature).or_insert(d);
         }
+        // Every tolerance and dimension on a group looks through its members: keep only those.
+        for all in related.values_mut() {
+            all.retain(|m| !ex.get(*m).is_some_and(|m| m.has("DATUM") || is_datum_target(m)));
+        }
         Self { ex, usages, related, derived_from, datum, known: RefCell::default(), left: Cell::new(FILE_LIMIT) }
     }
 
@@ -396,8 +403,7 @@ impl<'a> Aspects<'a> {
     /// 4.1, 6.4 and 6.5.2). Its datum and its targets are not among them.
     fn members(&self, aspect: u64) -> impl Iterator<Item = u64> {
         let has_members = self.ex.get(aspect).is_some_and(|a| a.records.iter().any(|r| is_group(&r.name) || r.name.ends_with("DATUM_FEATURE")));
-        let related = self.related.get(&aspect).filter(|_| has_members);
-        related.into_iter().flatten().copied().filter(|m| !self.ex.get(*m).is_some_and(|m| m.has("DATUM") || is_datum_target(m)))
+        self.related.get(&aspect).filter(|_| has_members).into_iter().flatten().copied()
     }
 
     /// Every face, edge and vertex `aspect` stands for, its own and its members', each once; or
@@ -407,14 +413,14 @@ impl<'a> Aspects<'a> {
             return known.clone();
         }
         let mut found = Followed::default();
-        let known = self.follow(aspect, &mut Vec::new(), &mut found).map(|()| Rc::from(found.items));
+        let known = self.follow(aspect, &mut Vec::new(), &mut found).map(|()| (Rc::from(found.items), found.around));
         self.known.borrow_mut().insert(aspect, known.clone());
         known
     }
 
     /// [`Self::known`], for a dimension to keep.
     fn items(&self, aspect: u64) -> std::result::Result<Vec<PmiItem>, String> {
-        let known = self.known(aspect)?;
+        let (known, _) = self.known(aspect)?;
         self.spend(aspect, known.len())?;
         Ok(known.to_vec())
     }
@@ -432,6 +438,7 @@ impl<'a> Aspects<'a> {
             return Ok(());
         }
         let has = |kind: &str| self.ex.get(aspect).is_some_and(|a| a.has(kind));
+        found.around |= has("ALL_AROUND_SHAPE_ASPECT");
         if has("CENTRE_OF_SYMMETRY") {
             let source = self.derived_from.get(&aspect).ok_or("a centre of symmetry derived from nothing")?;
             return match self.usages.get(source).map(Vec::as_slice) {
@@ -475,8 +482,7 @@ impl<'a> Aspects<'a> {
 
     /// The one item a tolerance or a datum on `aspect` goes on, or how many it is on.
     fn one_item(&self, aspect: u64) -> std::result::Result<Vec<PmiItem>, String> {
-        let items = self.known(aspect)?;
-        let around = self.ex.get(aspect).is_some_and(|a| a.has("ALL_AROUND_SHAPE_ASPECT"));
+        let (items, around) = self.known(aspect)?;
         if items.len() == 1 && !around {
             return Ok(items.to_vec());
         }
@@ -488,7 +494,9 @@ impl<'a> Aspects<'a> {
             "item"
         };
         let on = count(items.len(), kind);
-        Err(if around {
+        Err(if around && !self.ex.get(aspect).is_some_and(|a| a.has("ALL_AROUND_SHAPE_ASPECT")) {
+            format!("it is on {on} with an all around condition, which SolidCraft can't keep yet")
+        } else if around {
             format!("it is all around {on}, which SolidCraft can't keep yet")
         } else {
             format!("it is on {on}, and SolidCraft can't keep more than one yet")
