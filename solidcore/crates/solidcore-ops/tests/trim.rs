@@ -907,7 +907,7 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
 #[test]
 fn a_solid_trims_a_sheet_to_its_inside_or_outside() {
     let target = planar_faces(&square(-10.0, 30.0, 10.0)).unwrap();
-    let cube = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
     for (keep, expected, faces) in [
         (SolidKeep::Side([10.0, 10.0, 10.0]), 400.0, 1),
         (SolidKeep::Side([5.0, 15.0, 2.0]), 400.0, 1),
@@ -1017,7 +1017,7 @@ fn folded(profile: &[[f64; 2]], y0: f64, width: f64) -> Body {
 /// boundary meets the sheet: inside is the whole slope, 13 * 10 = 130, outside the floor, 100.
 #[test]
 fn a_solid_trims_a_sheet_of_several_faces() {
-    let cube = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
     let inside = SolidKeep::Side([10.0, 10.0, 5.0]);
     let outside = SolidKeep::Side([-5.0, 0.0, 0.0]);
     let bent = folded(&[[-10.0, 10.0], [10.0, 10.0], [10.0, 30.0]], -10.0, 40.0);
@@ -1053,9 +1053,9 @@ fn a_solid_trims_a_sheet_of_several_faces() {
 /// point, the part it leaves out is the same 800.
 #[test]
 fn a_solid_trims_a_closed_sheet_open() {
-    let shell = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
-    let block = solidcore_ops::make_box([5.0, -5.0, -5.0], [30.0; 3]).unwrap();
-    let flush = solidcore_ops::make_box([5.0, -5.0, -5.0], [30.0, 25.0, 25.0]).unwrap();
+    let shell = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let block = make_box([5.0, -5.0, -5.0], [30.0; 3]).unwrap();
+    let flush = make_box([5.0, -5.0, -5.0], [30.0, 25.0, 25.0]).unwrap();
     let (out, within) = ([0.0, 10.0, 10.0], [20.0, 10.0, 10.0]);
     for (solid, keep, expected) in [
         (&block, SolidKeep::Side(out), 800.0),
@@ -1096,7 +1096,7 @@ fn a_solid_trims_a_closed_sheet_open() {
 /// A block over x > 10 only touches the wall and the sphere, on the seam: it parts nothing.
 #[test]
 fn a_seam_on_the_solids_boundary_is_cut_like_any_line() {
-    let can = solidcore_ops::make_cylinder([0.0, 0.0, -10.0], 10.0, 20.0).unwrap();
+    let can = make_cylinder([0.0, 0.0, -10.0], 10.0, 20.0).unwrap();
     let (_, order) = can.to_record().unwrap();
     let ends: Vec<usize> = (0..3)
         .filter(|&f| rel(can.face_area(&order, f, 1e-8).unwrap(), 100.0 * PI) < 1e-6)
@@ -1105,9 +1105,7 @@ fn a_seam_on_the_solids_boundary_is_cut_like_any_line() {
     let wall = remove_faces(&can, &order, &ends).unwrap();
     let sphere = solidcore_ops::make_sphere([0.0; 3], 10.0).unwrap();
     let torus = solidcore_ops::make_torus([0.0; 3], 10.0, 4.0).unwrap();
-    let over = |lo: [f64; 3]| {
-        solidcore_ops::make_box(lo, lo.map(|x| if x < 0.0 { 60.0 } else { 30.0 })).unwrap()
-    };
+    let over = |lo: [f64; 3]| make_box(lo, lo.map(|x| if x < 0.0 { 60.0 } else { 30.0 })).unwrap();
     let mut wrong = Vec::new();
     for (name, sheet, whole) in [
         ("wall", &wall, 400.0 * PI),
@@ -1136,7 +1134,7 @@ fn a_seam_on_the_solids_boundary_is_cut_like_any_line() {
             }
         }
     }
-    let beside = solidcore_ops::make_box([10.0, -5.0, -5.0], [20.0, 10.0, 10.0]).unwrap();
+    let beside = make_box([10.0, -5.0, -5.0], [20.0, 10.0, 10.0]).unwrap();
     for (name, sheet) in [("wall", &wall), ("sphere", &sphere)] {
         for p in [[15.0, 0.0, 0.0], [0.0; 3]] {
             let e = trim_sheet_by_solid(sheet, &beside, SolidKeep::Side(p)).err();
@@ -1156,7 +1154,7 @@ fn a_seam_on_the_solids_boundary_is_cut_like_any_line() {
 #[test]
 fn a_trim_by_a_solid_refuses_what_it_cannot_tell() {
     let target = planar_faces(&square(-10.0, 30.0, 10.0)).unwrap();
-    let cube = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
     assert_eq!(
         trim_sheet_by_solid(&target, &cube, SolidKeep::Side([0.0, 10.0, 10.0])).err(),
         Some(Error::Unsupported(SOLID_PICK_ON_THE_BOUNDARY))
