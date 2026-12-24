@@ -282,12 +282,12 @@ impl Surface<'_> {
         }
     }
 
-    /// Whether each of `points` lies in the body, as the kernel classifies it in one session
-    /// (`None` for one it cannot tell, such as one within the body's own tolerance of its
-    /// surface); a mesh body by its own triangles, closed or not, as the comparison of two meshes
-    /// does. A B-rep that is not closed encloses nothing: every point is outside it. `None` once
-    /// cancelled.
-    fn inside(&self, points: &[Vec3]) -> Result<Option<Vec<Option<bool>>>> {
+    /// Whether each of `points`, which lie `far` from the surface ([`Surface::distances`]), lies in
+    /// the body, as the kernel classifies it (`None` for one it cannot tell, such as one within the
+    /// body's own tolerance of its surface); a mesh body by its own triangles, closed or not, as
+    /// the comparison of two meshes does. A B-rep that is not closed encloses nothing: every point
+    /// is outside it. `None` once cancelled.
+    fn inside(&self, points: &[Vec3], far: &[f64]) -> Result<Option<Vec<Option<bool>>>> {
         if let Some(m) = &self.mesh_body {
             let index = m.mesh.inside_index();
             return Ok(Some(points.iter().map(|p| Some(index.contains(*p))).collect()));
@@ -295,21 +295,12 @@ impl Surface<'_> {
         if !self.closed {
             return Ok(Some(vec![Some(false); points.len()]));
         }
-        let told = solidcraft_kernel::probe::probe(self.body, "compare bodies", |probe| {
-            let tolerance = probe.zone_tolerance();
-            let mut classifier = probe.classifier();
-            let mut out = Vec::with_capacity(points.len());
-            for (i, p) in points.iter().enumerate() {
-                if i.is_multiple_of(64) && caller_cancelled() {
-                    return None;
-                }
-                out.push(classifier.material_at([p.x, p.y, p.z], tolerance));
-            }
-            Some(out)
-        });
-        match told {
-            Ok(out) => Ok(out),
-            // A body whose kernel gives no such session classifies the points in one call.
+        // The distances are at most the slack more than the least.
+        let clear: Vec<f64> = far.iter().map(|d| (d - DISTANCE_SLACK).max(0.0)).collect();
+        match self.body.material_at_points(points, &clear) {
+            _ if caller_cancelled() => Ok(None),
+            Ok(out) => Ok(Some(out)),
+            // A body with no exact form to copy classifies the points in one call.
             Err(_) => Ok(Some(
                 self.body
                     .classify_points(points)?
@@ -784,9 +775,9 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
         }
     }
     let failure = std::sync::Mutex::new(None::<String>);
-    let inside = |from_a: bool, at: &[Vec3]| -> Option<Vec<Option<bool>>> {
+    let inside = |from_a: bool, at: &[Vec3], far: &[f64]| -> Option<Vec<Option<bool>>> {
         let (name, other) = if from_a { bodies[1] } else { bodies[0] };
-        match other.inside(at) {
+        match other.inside(at, far) {
             Ok(within) => within,
             Err(_) if caller_cancelled() => None,
             Err(e) => {

@@ -1179,10 +1179,10 @@ pub fn mesh_samples(mesh: &Mesh, spacing: f64, max_points: usize, stop: Stop) ->
 }
 
 /// Whether points lie in the other body, for [`compare_samples`]: given `true` for points of `a`
-/// (asking about `b`) and `false` for points of `b` (asking about `a`), one answer a point, in
-/// order (`None` for a point it cannot tell, such as one within the other body's own tolerance of
+/// (asking about `b`) and `false` for points of `b` (asking about `a`), and how far each lies from
+/// the other body's surface, one answer a point, in order (`None` for a point it cannot tell, such as one within the other body's own tolerance of
 /// its surface: counted in [`Comparison::unplaced`]); `None` to stop the comparison.
-pub type Inside<'a> = &'a (dyn Fn(bool, &[Vec3]) -> Option<Vec<Option<bool>>> + Sync);
+pub type Inside<'a> = &'a (dyn Fn(bool, &[Vec3], &[f64]) -> Option<Vec<Option<bool>>> + Sync);
 
 /// Compare two bodies from points of their surfaces: `a` and `b` are each body's samples, about
 /// `spacing` apart, each with the area it stands for and its distance to the other body, measured
@@ -1227,7 +1227,8 @@ pub fn compare_samples(a: &[Sample], b: &[Sample], spacing: f64, o: &CompareOpti
             off = off.into_iter().step_by(k).map(|o| Off { w: o.w * k as f64, ..o }).collect();
         }
         let at: Vec<Vec3> = off.iter().map(|o| o.p).collect();
-        let within = if at.is_empty() { Vec::new() } else { inside(from_a, &at)? };
+        let far: Vec<f64> = off.iter().map(|o| o.d).collect();
+        let within = if at.is_empty() { Vec::new() } else { inside(from_a, &at, &far)? };
         unplaced += within.iter().filter(|w| w.is_none()).count();
         // A sample in the other body bounds material only the other has; outside it, its own.
         pts.extend(

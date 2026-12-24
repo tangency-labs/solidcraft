@@ -276,6 +276,55 @@ impl Body {
         })?;
         out.ok_or(crate::Error::Exception)
     }
+
+    /// Whether each of `points` lies in the material ([`Classifier::material_at`], within the
+    /// body's own zone tolerance), for many points at once, neighbours one after the other.
+    /// `clear` holds for each point a distance no face of the body is nearer than (0 where none is
+    /// known, [`Body::surface_distances`] less its slack): two points nearer to each other than
+    /// one's clear distance have no face between them, so they are on the same side, and the
+    /// second is not classified. One kernel call.
+    ///
+    /// # Errors
+    /// [`crate::Error::Argument`] for a coordinate that is not finite or a `clear` that does not
+    /// hold a distance for each point; [`crate::Error::Cancelled`] when the token over the call
+    /// stops it; those of [`with_body`].
+    pub fn material_at_points(
+        &self,
+        points: &[[f64; 3]],
+        clear: &[f64],
+    ) -> Result<Vec<Option<bool>>> {
+        let finite = points.iter().flatten().all(|x| x.is_finite());
+        let distances = points.len() == clear.len() && clear.iter().all(|d| *d >= 0.0);
+        if !(finite && distances) {
+            return Err(crate::Error::Argument);
+        }
+        with_body("material_at_points", self, |k, b| {
+            let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let mut classifier = Classifier {
+                k,
+                c: BrepClassifier::of_brep(b),
+            };
+            // The last point whose side is known, its clear distance and its side.
+            let mut last: Option<(Point3, f64, bool)> = None;
+            let mut out = Vec::new();
+            for (p, clear) in points.iter().zip(clear) {
+                k.check_cancelled("material_at_points")?;
+                let at = p3(*p);
+                let near = last.filter(|(q, d, _)| at.distance(*q) < d.max(*clear));
+                let side = match near {
+                    Some((_, _, side)) => Some(side),
+                    None => classifier.material_at(*p, tolerance),
+                };
+                if let Some(side) = side {
+                    last = Some((at, *clear, side));
+                }
+                out.push(side);
+            }
+            // (a stop inside the last classification reads as no answer about its point)
+            k.check_cancelled("material_at_points")?;
+            Ok(out)
+        })
+    }
 }
 
 /// The control net of a B-spline surface as the kernel evaluates it ([`SurfaceEvaluator::net`]).

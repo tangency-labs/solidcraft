@@ -221,7 +221,7 @@ fn compare_samples_find_the_material_only_one_body_has() {
         b.extend(patch(from, along, Vec3::Z, [8, 8], 2, &|p| 10.0 - p.z));
     }
     // `a`'s points that deviate lie outside `b`; `b`'s lie inside `a`.
-    let inside = |from_a: bool, at: &[Vec3]| Some(vec![Some(!from_a); at.len()]);
+    let inside = |from_a: bool, at: &[Vec3], _: &[f64]| Some(vec![Some(!from_a); at.len()]);
     let c = compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
     assert_eq!(c.regions.len(), 1, "{:?}", c.regions);
     let r = &c.regions[0];
@@ -238,9 +238,9 @@ fn compare_samples_find_the_material_only_one_body_has() {
     assert!(same.regions.is_empty() && same.unlisted == 0);
     // Points whose side cannot be told deviate all the same: in no region, but counted. `a`'s
     // 64 points over the pocket, and `b`'s 64 on its floor and 4 × 64 on its walls.
-    let untold = |_: bool, at: &[Vec3]| Some(vec![None; at.len()]);
+    let untold = |_: bool, at: &[Vec3], _: &[f64]| Some(vec![None; at.len()]);
     let c = compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
     assert_eq!((c.regions.len(), c.unlisted, c.unplaced, c.a_to_b.max), (0, 0, 64 + 64 + 256, 2.0));
     // A classification that gives up stops the comparison.
-    assert!(compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &|_, _| None).is_none());
+    assert!(compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &|_, _, _| None).is_none());
 }

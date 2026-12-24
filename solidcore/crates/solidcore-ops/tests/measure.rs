@@ -574,6 +574,52 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
     assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
 }
 
+/// `material_at_points` along a line at mid height through a cylinder of radius 6 from z = 0 to 4,
+/// in steps of 0.25: inside where |x| < 6, untold on the wall. The same with each point's own
+/// distance to the surface given as clear of faces, where most take their neighbour's side. That
+/// the side is taken and not measured shows where the clear distance is not true: with 100 for a
+/// point outside, the one on the axis after it is on its side. A stop ends the call, and a missing or negative
+/// distance is refused.
+#[test]
+fn material_at_points_shares_a_side_within_the_clear_distance() {
+    all_fixes();
+    let b = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+    let points: Vec<[f64; 3]> = (-32..=32)
+        .map(|i| [f64::from(i) * 0.25, 0.0, 2.0])
+        .collect();
+    let want: Vec<Option<bool>> = points
+        .iter()
+        .map(|p| (p[0].abs() != 6.0).then_some(p[0].abs() < 6.0))
+        .collect();
+    let none = vec![0.0; points.len()];
+    assert_eq!(b.material_at_points(&points, &none).unwrap(), want);
+    let own: Vec<f64> = points
+        .iter()
+        .map(|p| {
+            let wall = (p[0].abs() - 6.0).abs();
+            if p[0].abs() < 6.0 {
+                wall.min(2.0)
+            } else {
+                wall
+            }
+        })
+        .collect();
+    assert_eq!(b.material_at_points(&points, &own).unwrap(), want);
+    let through = [points[0], [0.0, 0.0, 2.0]];
+    let told = b.material_at_points(&through, &[100.0, 0.0]).unwrap();
+    assert_eq!(told, [Some(false); 2]);
+    assert!(b.material_at_points(&[], &[]).unwrap().is_empty());
+    let argument = |r: Result<Vec<Option<bool>>, Error>| matches!(r, Err(Error::Argument));
+    assert!(argument(b.material_at_points(&points, &none[1..])));
+    assert!(argument(b.material_at_points(&through, &[0.0, -1.0])));
+    assert!(argument(
+        b.material_at_points(&[[f64::NAN, 0.0, 0.0]], &[0.0])
+    ));
+    let token = solidcore_ops::cancel::CancelToken::after_polls(5);
+    let stopped = solidcore_ops::cancel::within(&token, || b.material_at_points(&points, &none));
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+}
+
 /// A ray down the line x = 5, y = -3 from z = 4, beside a 10 mm box at the origin: of the box's
 /// edges, the one along x at y = 0, z = 0 is nearest, at (5, 0, 0), 3 from the ray's (5, -3, 0).
 #[test]

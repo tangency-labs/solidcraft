@@ -433,6 +433,14 @@ impl Body {
         refused("Body::surface_distances")
     }
 
+    /// Whether many points lie in the material: refused, the stub has no kernel to tell.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_at_points(&self, _points: &[Vec3], _clear: &[f64]) -> Result<Vec<Option<bool>>> {
+        refused("Body::material_at_points")
+    }
+
     /// The face's plane, when it is planar; none (counted) in the stub build.
     #[must_use]
     pub fn face_plane(&self, _index: usize) -> Option<Plane> {

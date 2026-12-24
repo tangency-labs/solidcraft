@@ -2658,25 +2658,56 @@ impl Body {
     /// [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body and the
     /// kernel's failure.
     pub fn surface_distances(&self, points: &[Vec3], slack: f64) -> Result<Vec<Option<f64>>> {
-        /// The least points a part holds and the most parts: a part copies the body and boxes its
-        /// faces once, so a large ask is made of longer parts, not of more copies.
+        self.on_copies("surface distances", points, |own, order, _, xyz| own.surface_distances(order, xyz, slack))
+    }
+
+    /// Whether each of `points` lies in the material, `None` for one the kernel cannot tell (on a
+    /// face, say), where `clear` holds for each a distance no face is nearer than
+    /// ([`solidcore_ops::Body::material_at_points`]: neighbours that near share an answer). For the
+    /// many points of another body's surface, in parts as [`Body::surface_distances`].
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a point that is not finite or a `clear` that does not hold a
+    /// distance for each; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh
+    /// body and the kernel's failure.
+    pub fn material_at_points(&self, points: &[Vec3], clear: &[f64]) -> Result<Vec<Option<bool>>> {
+        if clear.len() != points.len() {
+            return Err(KernelError::Invalid("material at points: not a clear distance for each point".into()));
+        }
+        self.on_copies("material at points", points, |own, _, from, xyz| {
+            own.material_at_points(xyz, clear.get(from..from + xyz.len()).unwrap_or_default())
+        })
+    }
+
+    /// `ask` for `points` in parts on several threads, each on a copy of the body and its order, as
+    /// the kernel holds a body for a whole call: with the index of the part's first point and the
+    /// part's points. The answers in the points' order.
+    fn on_copies<T: Send>(
+        &self,
+        what: &'static str,
+        points: &[Vec3],
+        ask: impl Fn(&solidcore_ops::Body, &solidcore_ops::Order, usize, &[[f64; 3]]) -> solidcore_ops::Result<Vec<T>> + Sync,
+    ) -> Result<Vec<T>> {
+        /// The least points a part holds and the most parts: a part copies the body and makes its
+        /// search structures once, so a large ask is made of longer parts, not of more copies.
         const PART: usize = 4096;
         const PARTS: usize = 32;
         const THREADS: usize = 16;
-        let form = self.exact_form("surface distances")?;
+        let form = self.exact_form(what)?;
         let (body, order) = &*form;
-        let parts: Vec<&[Vec3]> = points.chunks(points.len().div_ceil(PARTS).max(PART)).collect();
-        let measured = crate::par::map_on_threads(&parts, THREADS, |part| {
+        let size = points.len().div_ceil(PARTS).max(PART);
+        let parts: Vec<(usize, &[Vec3])> = points.chunks(size).enumerate().map(|(i, part)| (i * size, part)).collect();
+        let answered = crate::par::map_on_threads(&parts, THREADS, |(from, part)| {
             let xyz: Vec<[f64; 3]> = part.iter().map(|p| [p.x, p.y, p.z]).collect();
             crate::watch::under_stop(|| {
                 let (own, order) = body.copy_with_order(order)?;
-                own.surface_distances(&order, &xyz, slack)
+                ask(&own, &order, *from, &xyz)
             })
-            .map_err(|e| ops_failure("surface distances", e))
+            .map_err(|e| ops_failure(what, e))
         });
         let mut out = Vec::with_capacity(points.len());
-        for part in measured {
-            out.extend(part.ok_or_else(|| KernelError::Internal("surface distances: a worker failed".into()))??);
+        for part in answered {
+            out.extend(part.ok_or_else(|| KernelError::Internal(format!("{what}: a worker failed")))??);
         }
         Ok(out)
     }
