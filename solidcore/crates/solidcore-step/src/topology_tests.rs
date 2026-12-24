@@ -270,11 +270,18 @@ fn closed_shell(w: &mut W, faces: &[u64]) -> u64 {
 }
 
 fn one_solid(ex: &p21::Exchange) -> Solid {
-    checked_solid(read_solids(ex))
+    let r = read_solids(ex);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.solids.len(), 1);
+    let s = r.solids.into_iter().next().unwrap();
+    solidcore_ops::record_check::validate(&s.brep).unwrap();
+    solidcore_ops::record_check::agreement(&s.brep).unwrap();
+    s
 }
 
-/// The one solid of `r`, its record valid and in agreement with itself.
-fn checked_solid(r: Solids) -> Solid {
+/// [`one_solid`] of a file read with `trims` to make the pcurves that have no closed form.
+fn one_solid_with(ex: &p21::Exchange, trims: &dyn Trims) -> Solid {
+    let r = read_solids_with(ex, trims);
     assert!(r.failures.is_empty(), "{:?}", r.failures);
     assert_eq!(r.solids.len(), 1);
     let s = r.solids.into_iter().next().unwrap();
@@ -3297,7 +3304,7 @@ fn barrel_with_flats(sides: &[f64]) -> Solid {
     faces.push(w.face(&holes, torus, false));
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('barrel with flats',#{shell})"));
-    checked_solid(read_solids_with(&w.file(&[solid]), &KernelTrims))
+    one_solid_with(&w.file(&[solid]), &KernelTrims)
 }
 
 /// A barrel with a flat on one side, or on two, is the whole barrel less what each plane `x = ±4`
