@@ -3423,6 +3423,79 @@ fn face_pick(h: &Harness, body: &str, point: Vec3) -> Sel {
     Sel::Face { body: body.into(), index, point }
 }
 
+/// #39316: the tooltip of a pick field was guessed from part of what it takes ("click edges or
+/// faces" for a Direction that takes no faces) and stayed in English. It names every kind the field
+/// takes and no other, in the app's language.
+#[test]
+fn a_pick_fields_tooltip_names_what_the_field_takes() {
+    use crate::selection::{Accept, CLOUD_POINTS, CONSTRUCTION_POINTS, FEATURES, OCCURRENCES, ORIGIN, POINTS, SNAP_POINTS, VERTICES};
+    let _english = solidcraft_ui_text::scope("en");
+    let h = Harness::new();
+    let tip = |command: &str, input: usize| {
+        let d = Dialog::for_command(&h.app, command).unwrap();
+        pick_text(&d, &h.app.session, h.app.preferences.origin_plane_names, input, &d.inputs[input], None, false).help
+    };
+    assert_eq!(tip("solid.pattern.rectangular", 1), "Click here, then pick: axes, edges, straight sketch lines");
+    assert_eq!(tip("solid.vertex_chamfer", 0), "Click here, then pick: vertices");
+    assert_eq!(tip("construct.plane.offset", 1), "Click here, then pick: vertices, sketch points, centers and midpoints");
+    assert_eq!(
+        tip("solid.revolve", 1),
+        "Click here, then pick: axes, straight and circular edges, cylinder, cone and torus faces, straight sketch lines"
+    );
+    // Each kind is named when the field takes it, and only then.
+    let kinds: [(Accept, &str); 16] = [
+        (PROFILES, "profiles"),
+        (OCCURRENCES, "components"),
+        (BODIES, "bodies"),
+        (PLANES, "planes"),
+        (AXES, "axes"),
+        (EDGES, "edges"),
+        (FACES, "faces"),
+        (PLANAR_FACES, "flat faces"),
+        (CURVES, "sketch curves"),
+        (VERTICES, "vertices"),
+        (POINTS, "sketch points"),
+        (SNAP_POINTS, "centers and midpoints"),
+        (CONSTRUCTION_POINTS, "construction points"),
+        (ORIGIN, "the origin"),
+        (CLOUD_POINTS, "points of a point cloud"),
+        (FEATURES, "steps in the History or the Browser"),
+    ];
+    for (accept, _) in kinds {
+        for (other, _) in kinds {
+            let taken = accept | other;
+            let text = hint(&SelInput::new("Field", taken, true));
+            let named: Vec<&str> = text.strip_prefix("Click here, then pick: ").unwrap().split(", ").collect();
+            for (kind, name) in kinds {
+                // A field that takes any face, or placements, has no need to name the narrower kind.
+                let covered = (kind == PLANAR_FACES && taken & FACES != 0) || (kind == BODIES && taken & OCCURRENCES != 0);
+                assert_eq!(named.contains(&name), taken & kind != 0 && !covered, "{name}: {text}");
+            }
+        }
+    }
+    let _german = solidcraft_ui_text::scope("de");
+    assert_eq!(tip("solid.vertex_chamfer", 0), "Hier klicken, dann auswählen: Eckpunkte");
+}
+
+/// #39316: a saved plane or point that no pick stands for was called "Custom Axis", with the saved
+/// data as its tooltip. The row says what it is, and the tooltip what to pick in its place.
+#[test]
+fn a_saved_plane_or_point_is_not_called_an_axis() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Part"})).unwrap();
+    h.app.run("solid.mirror", json!({"bodies": ["Part"], "plane": {"origin": [90, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let mirror = for_feature(&h.app, id, None).unwrap();
+    assert!(mirror.inputs[1].items.is_empty() && mirror.extra.contains_key("plane"), "the plane is kept as saved");
+    let mut offset = Dialog::for_command(&h.app, "construct.plane.offset").unwrap();
+    offset.extra.insert("through".into(), json!([1, 2, 3]));
+    for (d, says, takes) in [(&mirror, "A fixed plane", "planes, flat faces"), (&offset, "A fixed point", "vertices")] {
+        let text = pick_text(d, &h.app.session, h.app.preferences.origin_plane_names, 1, &d.inputs[1], None, false);
+        assert_eq!(text.prompt, says);
+        assert!(text.help.starts_with(says) && text.help.contains(takes) && !text.help.contains(['{', '[']), "{}", text.help);
+    }
+}
+
 /// Parting Draft's dialog: a preselected curved face isn't taken as the parting plane; a kept
 /// face of another body is refused; a reopened explicit plane shows as a fixed plane and decides
 /// whether Split has two sides; and the design's XY in a moved component is the one shown.

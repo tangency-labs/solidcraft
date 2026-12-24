@@ -1327,7 +1327,7 @@ fn fields_without_descriptions_keep_picking_help_and_clipped_label_tooltips() {
             };
             h.frame_with(vec![egui::Event::PointerMoved(at)]);
             h.frames(4);
-            let expected = if hover_label { label.as_str() } else { "click edges or faces (click to pick into this input)" };
+            let expected = if hover_label { label.as_str() } else { "Click here, then pick: edges" };
             let mut found = false;
             for shape in &h.shapes {
                 crate::test_support::each_shape(&shape.shape, &mut |shape| {

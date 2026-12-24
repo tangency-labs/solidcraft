@@ -5475,40 +5475,105 @@ fn title_of(d: &Dialog) -> &'static str {
     if press_pull_extrude(d) { "PRESS PULL" } else { title(&d.kind) }
 }
 
-pub(crate) fn hint(inp: &SelInput) -> &'static str {
-    let a = inp.accept;
-    if a & PROFILES != 0 {
-        "click profiles in the view"
-    } else if a == AXIS_PICKS {
-        "click an axis, a sketch line, a straight or circular edge, or a cylinder face"
-    } else if a & EDGES != 0 {
-        "click edges or faces"
-    } else if a & PLANES != 0 && a & CURVES != 0 {
-        // Split Body's tool (#1552).
-        "click a plane, a face or a sketch curve"
-    } else if a & PLANES != 0 {
-        "click a plane or planar face"
-    } else if a & AXES != 0 {
-        "click an axis or sketch line"
-    } else if a & selection::SKETCH_LINES != 0 {
-        "click sketch lines"
-    } else if a & CURVES != 0 {
-        "click sketch curves"
-    } else if a & (selection::POINTS | selection::SKETCH_POINTS) != 0 {
-        "click sketch points"
-    } else if inp.label == "Components" {
-        "click components"
-    } else if inp.label == "Faces/Body" {
+/// What a pick field takes, for its tooltip: every kind of geometry in its `accept` and no other
+/// (#39316), so a field that takes something new names it without a text of its own.
+pub(crate) fn hint(inp: &SelInput) -> String {
+    if inp.label == "Faces/Body" {
         // Shell (#794): faces open the hollow; a body alone seals a closed void inside.
-        "click faces to remove, or a body in the Browser for a closed hollow"
-    } else if a == selection::FEATURES {
-        "click steps in the History or the Browser"
-    } else if a & BODIES != 0 && a & selection::FEATURES != 0 {
-        "click bodies, or click features in History or the Browser to follow their bodies"
-    } else if a & BODIES != 0 {
-        "click bodies"
+        return tr!("dialog.pick.shell").into();
+    }
+    let kinds = kinds_taken(inp).into_iter().map(str::to_owned).reduce(|list, kind| tr!("dialog.pick.join", list = &list, kind = &kind));
+    kinds.map_or_else(|| tr!("dialog.select").into(), |kinds| tr!("dialog.pick.takes", kinds = &kinds))
+}
+
+/// The kinds of geometry a pick field takes, in the app's language, the most usual first.
+fn kinds_taken(inp: &SelInput) -> Vec<&'static str> {
+    let a = inp.accept;
+    let takes = |kinds: Accept| a & kinds != 0;
+    // An axis field takes only the edges and faces that have an axis (`Dialog::candidate_on`).
+    let axis = a == AXIS_PICKS;
+    let mut out = Vec::new();
+    if takes(PROFILES) {
+        out.push(tr!("dialog.pick.profiles"));
+    }
+    if takes(selection::OCCURRENCES) || inp.label == "Components" {
+        out.push(tr!("dialog.pick.components"));
+    } else if takes(BODIES) {
+        out.push(tr!("dialog.pick.bodies"));
+    }
+    if takes(PLANES) {
+        out.push(tr!("dialog.pick.planes"));
+    }
+    if takes(AXES) {
+        out.push(tr!("dialog.pick.axes"));
+    }
+    if axis {
+        out.push(tr!("dialog.pick.axis_edges"));
+        out.push(tr!("dialog.pick.axis_faces"));
     } else {
-        "click faces"
+        if takes(EDGES) {
+            out.push(tr!("dialog.pick.edges"));
+        }
+        if takes(FACES) {
+            out.push(tr!("dialog.pick.faces"));
+        } else if takes(PLANAR_FACES) {
+            out.push(tr!("dialog.pick.flat_faces"));
+        }
+    }
+    if takes(CURVES | selection::SKETCH_LINES) {
+        out.push(tr!("dialog.pick.sketch_curves"));
+    } else if takes(AXES) && a != crate::dialogs_assembly::SNAPS {
+        // Without curves, a straight sketch line stands for its axis; a joint's snap has none.
+        out.push(tr!("dialog.pick.sketch_lines"));
+    }
+    if takes(selection::VERTICES) {
+        out.push(tr!("dialog.pick.vertices"));
+    }
+    if takes(selection::POINTS | selection::SKETCH_POINTS | selection::EXTERNAL_POINTS) {
+        out.push(tr!("dialog.pick.sketch_points"));
+    }
+    if takes(selection::SNAP_POINTS) {
+        out.push(tr!("dialog.pick.snap_points"));
+    }
+    if takes(selection::CONSTRUCTION_POINTS) {
+        out.push(tr!("dialog.pick.construction_points"));
+    }
+    if takes(selection::ORIGIN) {
+        out.push(tr!("dialog.pick.origin"));
+    }
+    if takes(selection::CLOUD_POINTS) {
+        out.push(tr!("dialog.pick.cloud_points"));
+    }
+    if takes(selection::FEATURES) {
+        out.push(tr!("dialog.pick.features"));
+    }
+    out
+}
+
+/// What a saved reference that no pick stands for is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedReference {
+    Plane,
+    Axis,
+    Point,
+    Other,
+}
+
+/// Whether the reference a pick field keeps is a plane, an axis or a point: by what was saved,
+/// then by what the field takes (#39316).
+fn saved_reference(inp: &SelInput, reference: &Value) -> SavedReference {
+    let has = |key: &str| reference.get(key).is_some();
+    let a = inp.accept;
+    if has("x_dir") || has("normal") {
+        SavedReference::Plane
+    } else if has("dir") || a & AXES != 0 {
+        SavedReference::Axis
+    } else if a & PLANES != 0 {
+        SavedReference::Plane
+    } else if reference.is_array() {
+        SavedReference::Point
+    } else {
+        SavedReference::Other
     }
 }
 
@@ -6302,16 +6367,16 @@ fn pick_text(
                 })
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
-        } else if stored_reference.is_some()
-            && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. })
-                || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
-                || stored_reference.is_some_and(|v| v.get("origin").is_some() && v.get("x_dir").is_some())
-                    && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
-        {
-            tr!("sketch_panel.plane_fixed").into()
         } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
-        } else if custom_axis || stored_reference.is_some() {
+        } else if let Some(reference) = stored_reference {
+            match saved_reference(inp, reference) {
+                SavedReference::Plane => tr!("sketch_panel.plane_fixed").into(),
+                SavedReference::Axis => tr!("dialog.custom_axis").into(),
+                SavedReference::Point => tr!("dialog.pick.fixed_point").into(),
+                SavedReference::Other => tr!("ui.pattern_saved_reference").into(),
+            }
+        } else if custom_axis {
             tr!("dialog.custom_axis").into()
         } else if !inp.multi {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_default()
@@ -6324,19 +6389,17 @@ fn pick_text(
     };
     let selected_text = text.strip_prefix("↖ ").unwrap_or(&text);
     let prompt = if filled { selected_text } else { empty_field_prompt(d, inp).unwrap_or(selected_text) };
-    let input_hint =
-        || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
+    let input_hint = || inp.tip.map_or_else(|| hint(inp), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
-        if alignment.is_some() && !selected_text.is_empty() {
-            format!("{selected_text}\n{}", input_hint())
-        } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
-            // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
+        // A saved line or lost model edge in the words Revolve uses (#29824); anything else by its
+        // row's text. The saved data itself is never shown (#39316).
+        if alignment.is_none() && reference.is_object() && saved_reference(inp, reference) == SavedReference::Axis {
             custom_axis_help(s, reference)
         } else {
-            reference.to_string()
+            format!("{selected_text}\n{}", input_hint())
         }
     } else if custom_axis {
-        stored_revolve_axis(&d.kind).map_or_else(|| hint(inp).to_string(), |axis| custom_axis_help(s, axis))
+        stored_revolve_axis(&d.kind).map_or_else(|| hint(inp), |axis| custom_axis_help(s, axis))
     } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
         format!("{selected_text}\n{}", input_hint())
     } else {

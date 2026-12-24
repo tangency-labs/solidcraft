@@ -7514,8 +7514,8 @@ fn a_browser_row_clicked_while_picking_lands_in_the_list_that_takes_it() {
 fn the_features_field_says_what_to_click() {
     let d = crate::dialogs::Dialog::chat_context();
     let hints: Vec<_> = d.inputs.iter().map(|i| (i.label, crate::dialogs::hint(i))).collect();
-    let features = hints.iter().find(|(label, _)| *label == "Features").map(|(_, hint)| *hint).unwrap_or_default();
-    assert!(!features.contains("click faces") && features.contains("History"), "{hints:?}");
+    let features = hints.iter().find(|(label, _)| *label == "Features").map(|(_, hint)| hint.as_str()).unwrap_or_default();
+    assert!(!features.contains("faces") && features.contains("History"), "{hints:?}");
 }
 
 /// The picker lists each picked step under its field, and the × on one takes it out (#11318).
