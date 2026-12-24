@@ -100,6 +100,45 @@ fn net_change(made_on: &EditFaceBase, field: &EditField, now: &NetNow) -> String
     format!("still has {still} points, but its knots along {along} moved")
 }
 
+/// `field`, made on the B-spline wall that a loft of an earlier version gave between two circular
+/// arcs, on the exact form of the cylinder or cone face `fi` that the loft makes there now
+/// (#14421): the same surface with its two directions exchanged, so the same displacements at the
+/// same points. `None` for any other face, net or edit.
+///
+/// The B-spline ran across the two arcs along u and along them along v. The round wall runs round
+/// its axis (from the first arc to the second) along u, right-handed, and up it along v. So a
+/// B-spline run right-handed too has its natural normal towards the axis, and one run the other way
+/// has it away, as the round wall always has: which it was is read from the side the face showed.
+fn on_round_wall(mb: &ModelBody, fi: usize, field: &EditField, made_on: &EditFaceBase) -> Option<EditField> {
+    let Err(NetRefused::NotSpline { kind: "cylinder" | "cone" }) = kernel::nets::face_net(&mb.body, fi, usize::MAX) else {
+        return None;
+    };
+    let away = mb.body.face_sense(fi)?;
+    let against = made_on.same_sense? == away;
+    let still = kernel::nets::face_field(&mb.body, fi, &[], kernel::nets::FieldLocks::default()).ok()?;
+    let (across, along) = (made_on.count.u as usize, made_on.count.v as usize);
+    let exchanged = made_on.degree.u == 1
+        && across == 2
+        && field.degree == made_on.degree
+        && field.count == made_on.count
+        && still.count == [along, across]
+        && still.degree == [made_on.degree.v as usize, 1];
+    let [round, up] = still.knots;
+    let ran: Vec<f64> = if against { field.knots.v.iter().rev().map(|k| 1.0 - k).collect() } else { field.knots.v.clone() };
+    if !exchanged || knots_moved(&ran, &round) || knots_moved(&field.knots.u, &up) {
+        return None;
+    }
+    let mut vectors = Vec::with_capacity(field.vectors.len());
+    for j in 0..along {
+        let j = if against { along - 1 - j } else { j };
+        for i in 0..across {
+            vectors.push(*field.vectors.get(i * along + j)?);
+        }
+    }
+    let turned = |c: NetCounts| NetCounts { u: c.v, v: c.u };
+    Some(EditField { degree: turned(field.degree), count: turned(field.count), knots: crate::EditKnots { u: round, v: up }, vectors })
+}
+
 /// The face an Edit Face's pick names now, or the error saying how it can no longer be followed.
 fn followed_face(body: &str, mb: &ModelBody, at: Vec3) -> Result<usize> {
     crate::appearance::one_face_at(mb, at).map_err(|held| {
@@ -151,8 +190,15 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let fi = followed_face(body, &mb, face.0)?;
-    // An analytic face is taken on its exact form only where Convert to freeform was picked.
-    if !freeform && let Err(NetRefused::NotSpline { kind }) = kernel::nets::face_net(&mb.body, fi, usize::MAX) {
+    // A loft's wall that was a B-spline when it was edited and is a cylinder or cone now takes the
+    // edit it had.
+    let carried = on_round_wall(&mb, fi, field, made_on);
+    let field = carried.as_ref().unwrap_or(field);
+    // Any other analytic face is taken on its exact form only where Convert to freeform was picked.
+    if !freeform
+        && carried.is_none()
+        && let Err(NetRefused::NotSpline { kind }) = kernel::nets::face_net(&mb.body, fi, usize::MAX)
+    {
         return Err(DocError::Invalid(format!(
             "Edit Face can't follow its face: it is now a {kind} surface; edit it again with Convert to freeform (not_spline)"
         )));
@@ -180,7 +226,7 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
         };
         refused(why, made_on, field, &NetNow { knots, ..now.clone() })
     })?;
-    if now.count != made_on.count || now.degree != made_on.degree {
+    if carried.is_none() && (now.count != made_on.count || now.degree != made_on.degree) {
         let note = format!(
             "Edit Face followed a changed face: its control net {}; the edit's shape is kept over the new net",
             net_change(made_on, field, &now)

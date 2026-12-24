@@ -221,6 +221,64 @@ fn a_loft_between_two_circles_has_a_cone_or_cylinder_wall_where_it_is_one() {
     }
 }
 
+/// A loft between circles about z: radius `r0` at z = 0, `r1` at `h`.
+fn round_loft(r0: f64, r1: f64, h: f64) -> Session {
+    let mut s = Session::default();
+    for (name, z, r) in [("Low", 0.0, r0), ("High", h, r1)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new", "body_name": "L"}));
+    s
+}
+
+/// #38008: a badge across the line a lofted cylinder's circles start at (+X) is raised, as on an
+/// extruded one. A circle of radius 5.68 wrapped on a wall of radius 28.4 and raised by 1.145 has
+/// π 5.68² (29.545² - 28.4²) / (2 · 28.4): the wrap keeps its area on the wall.
+#[test]
+fn an_emboss_crosses_the_start_line_of_a_lofted_cylinder() {
+    let (r, h, badge, depth) = (28.4, 39.6, 5.68, 1.145);
+    let mut s = round_loft(r, r, h);
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [r, 0, h / 2.0]}, "name": "Tp"}));
+    run(&mut s, "sketch.create", json!({"plane": "Tp", "name": "Q"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": badge}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "Q", "face": [r, 0, h / 2.0], "depth": depth}));
+    let raised = PI * badge * badge * ((r + depth) * (r + depth) - r * r) / (2.0 * r);
+    let (got, want) = (volume(&mut s), PI * r * r * h + raised);
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
+/// #38008: Edit Face with Convert to freeform takes a lofted cylinder and cone. The control point
+/// between the start of the upper circle and its quarter, at 45 degrees, moves m = 0.2 √2 towards
+/// the axis. It bends that quarter at the height t of the way up by t φ(u) m, with
+/// φ = 2 w u (1 - u) / ((1 - u)² + 2 w u (1 - u) + u²) and w = cos 45°, so the section there loses
+/// t m r(t) I, where I = ∫ φ cos(θ - 45°) dθ = 0.403613953 over the quarter. Added up over the
+/// height, with r from r0 to r1, that is h m I (r0 / 2 + (r1 - r0) / 3).
+#[test]
+fn a_lofted_round_wall_is_edited_as_a_freeform_face() {
+    for (r0, r1, h) in [(28.4, 28.4, 39.6), (17.53, 25.69, 34.07), (12.3, 7.9, 21.7)] {
+        let mut s = round_loft(r0, r1, h);
+        let whole = volume(&mut s);
+        let half = 0.5 * (r0 + r1);
+        let at = json!([-half, 0, h / 2.0]);
+        let net = run(&mut s, "model.control_net", json!({"body": "L", "face": at, "edit": true}));
+        let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {net}"));
+        let corner = [r1, r1, h];
+        let near = |p: &[f64; 3]| p.iter().zip(corner).all(|(a, b)| (a - b).abs() < 1e-6);
+        let (i, j) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| row.iter().position(near).map(|j| (i, j)))
+            .unwrap_or_else(|| panic!("no control point at {corner:?}: {net}"));
+        run(&mut s, "surface.edit_face", json!({"body": "L", "face": at, "freeform": true, "moves": [{"at": [i, j], "by": [-0.2, -0.2, 0]}]}));
+        let lost = h * 0.2 * 2.0_f64.sqrt() * 0.403_613_953 * (r0 / 2.0 + (r1 - r0) / 3.0);
+        let got = whole - volume(&mut s);
+        assert!((got - lost).abs() < 1e-3, "radius {r0} to {r1}: {got} taken off, not {lost}");
+    }
+}
+
 /// #14421: `loft-bent-strip-0.69.0.sc`, saved by the 0.69.0 release, lofts a strip 2 thick, bent
 /// about (6, 6) (radii 6 and 4) with legs to x = 20 and y = 20, to the same strip 30 above with
 /// its leg to x = 30. The two bends are the same arcs moved straight up, but 0.69.0 made them

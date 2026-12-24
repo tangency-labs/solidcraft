@@ -19,7 +19,10 @@
 //!   [`super::bound`]: with the plane, each arc is the circle there.
 //!
 //! All are held to [`ROUND_SHARE`] of the B-rep's tolerance, so the edges, which the walls and
-//! caps beside it share, stay as they are and lie on the new surface. That surface ends where the
+//! caps beside it share, lie on the new surface where they are. Each edge is then written as the
+//! circle or line it is there ([`exact_edge`]), as an extruded arc's wall has them: what reads a
+//! wall's outline (an emboss across the wall's seam, an edit of its control net) takes it for the
+//! plain wall it is. That surface ends where the
 //! wall does, at its two arcs and its two rulings, as an extruded arc's does: the face is its
 //! surface's whole box, which an operation that continues or edits a whole surface needs
 //! ([`Surface::is_whole_box`]). It is never an inside-out surface: its normal points out from the
@@ -33,6 +36,11 @@ use std::f64::consts::{PI, TAU};
 use super::{bound, wrap, ROUND_SHARE};
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::station::Nurbs;
+use crate::curve::curve::p2::LINE_TYPE;
+use crate::curve::curve::Curve;
+use crate::curve::ellipse::{Ellipse, EllipseOptions};
+use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::{circumcentre_2d, det, Point3, Vec3};
 use crate::nurbs::knots::Side;
@@ -40,8 +48,9 @@ use crate::surface::cone::Cone;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_flat_walls::walls_replaced;
+use crate::topology::brep::p2::with_reused_arena_env;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{edge, face, Brep, EdgeId, FaceId};
 
 /// Points taken along an arc for each of its control points, to propose its circle and to count
 /// its turn: a multiple of 6, so that a third and a half of the way are among them.
@@ -55,16 +64,73 @@ const LEAST_GAP: f64 = 1e-3;
 const MOST_SLOPE: f64 = 100.0;
 
 /// Each of `faces` of `b` that is a ruled wall between two arcs of one cylinder or cone made that
-/// surface, its edges kept (see the module). Returns the faces made round.
+/// surface, its edges the circles and lines they are there (see the module). Returns the faces
+/// made round.
 pub fn ruled_walls_as_round(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Vec<FaceId> {
-    let round = faces
-        .iter()
-        .filter_map(|&f| {
-            let (surface, turn_over) = round_surface(k, b, f)?;
-            Some((f, surface, turn_over))
-        })
-        .collect();
-    walls_replaced(k, b, round)
+    let mut walls = Vec::new();
+    let mut edges: Vec<(FaceId, EdgeId, Curve)> = Vec::new();
+    for &f in faces {
+        let Some(round) = round_surface(k, b, f) else {
+            continue;
+        };
+        walls.push((f, round.surface, round.turn_over));
+        for (e, curve) in round.edges {
+            // (two round walls side by side share the ruling between them)
+            if edges.iter().all(|(_, other, _)| *other != e) {
+                edges.push((f, e, curve));
+            }
+        }
+    }
+    let made = walls_replaced(k, b, walls);
+    edges.retain(|(f, _, _)| made.contains(f));
+    edges_replaced(k, b, &edges);
+    made
+}
+
+/// Each edge of `edges` given its curve, on one snapshot of `b`, or one at a time where that
+/// fails: an edge whose curve cannot be replaced keeps the B-spline it has.
+fn edges_replaced(k: &mut Kernel, b: &mut Brep, edges: &[(FaceId, EdgeId, Curve)]) {
+    if edges.is_empty() {
+        return;
+    }
+    let all = b.with_rollback(
+        |b| {
+            edges
+                .iter()
+                .try_for_each(|(_, e, curve)| replace_edge(k, b, *e, curve.clone()))
+        },
+        Result::is_ok,
+    );
+    if all.is_err() {
+        for (_, e, curve) in edges {
+            let _ = b.with_rollback(|b| replace_edge(k, b, *e, curve.clone()), Result::is_ok);
+        }
+    }
+}
+
+/// Edge `e` of `b` given the curve `new`, the same points in the same direction, and its UV trims
+/// on the faces it bounds made again from it.
+fn replace_edge(k: &mut Kernel, b: &mut Brep, e: EdgeId, new: Curve) -> Result<()> {
+    with_reused_arena_env(k, b, |k, b, env| {
+        edge::replace_3d_curve(b, e, Some(new), env)?;
+        for eu in b.edge(e)?.edgeuses.clone() {
+            b.edgeuse_mut(eu)?.uv_trim_curve = None;
+        }
+        for f in edge::faces(b, e, None)? {
+            face::p3::create_uv_trim_curves_notified(k, b, f, true, None, Some(&mut *env))?;
+        }
+        Ok(())
+    })
+}
+
+/// A wall as the cylinder or cone it is ([`round_surface`]).
+struct Round {
+    /// The bounded surface, its natural normal out from the axis.
+    surface: Surface,
+    /// Whether the B-spline's normal points the other way: the face is then turned over.
+    turn_over: bool,
+    /// The wall's edges that are not yet the circles and lines they are, with those.
+    edges: Vec<(EdgeId, Curve)>,
 }
 
 /// A circle proposed through three points: its centre, its radius and its plane's unit normal.
@@ -177,10 +243,89 @@ fn arcs_of(k: &Kernel, surface: &Surface, most: f64) -> Option<[Arc; 2]> {
     ])
 }
 
-/// The bounded cylinder or cone that face `f` of `b` is a ruled wall of, its natural normal out
-/// from the axis, and whether the B-spline's points the other way (the face is then turned over);
-/// `None` where that is not proved.
-fn round_surface(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Surface, bool)> {
+/// The curve `curve` over `interval`, proved on the cylinder or cone `round` (its B-spline form
+/// `net`), as the circle or line it is there: a circle about the axis where its control points lie
+/// in the plane of one of the wall's ends (0 or `height` up the axis), else the line where it is a
+/// segment (a ruling). It starts and ends where `curve` does and runs the same way. `None` for a
+/// curve that is written so already, one that is neither, and an edge that is part of its curve.
+fn exact_edge(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    net: &NurbsCurve,
+    round: &bound::Cylinder,
+    height: f64,
+    most: f64,
+) -> Option<Curve> {
+    let whole = curve.natural_interval();
+    if curve.is_analytic() || whole.min() != interval.min() || whole.max() != interval.max() {
+        return None;
+    }
+    // (`NurbsCurve::of` takes positive weights only)
+    let level = |at: f64| {
+        (0..net.n).all(|i| {
+            let c = |o: usize| net.pw.get(4 * i + o).copied();
+            let (Some(x), Some(y), Some(z), Some(w)) = (c(0), c(1), c(2), c(3)) else {
+                return false;
+            };
+            let p = Vec3::new(x, y, z) * (1.0 / w);
+            ((p - round.origin).dot(round.axis) - at).abs() <= most
+        })
+    };
+    let Some(at) = [0.0, height].into_iter().find(|&at| level(at)) else {
+        return curve
+            .create_analytic_curve(k, interval)
+            .ok()?
+            .filter(|c| c.is_kind_of(LINE_TYPE));
+    };
+    let steps = net.n * PER_POINT;
+    let points: Vec<Point3> = (0..=steps)
+        .map(|j| {
+            let t = interval.evaluate(j as f64 / steps as f64);
+            curve.evaluate_point(k, t).ok()
+        })
+        .collect::<Option<_>>()?;
+    let (first, last) = (*points.first()?, *points.last()?);
+    let arc = Arc {
+        net: Vec::new(),
+        closed: (last - first).length() <= most,
+        points,
+    };
+    let centre = round.origin + round.axis * at;
+    let turn = arc.turn(centre, round.axis)?;
+    let sweep = if arc.closed {
+        360.0
+    } else {
+        turn.abs().to_degrees()
+    };
+    let out = first - centre;
+    let x = unit(out - round.axis * out.dot(round.axis))?;
+    let y = if turn > 0.0 {
+        round.axis.cross(x)
+    } else {
+        x.cross(round.axis)
+    };
+    let circle = Ellipse::new_circle(
+        k,
+        centre,
+        x,
+        y,
+        Extent1d::from_raw(0.0, sweep),
+        round.radius + round.slope * at,
+        &EllipseOptions::default(),
+    )
+    .ok()?;
+    let circle = Curve::from(circle);
+    let ends = circle.natural_interval();
+    let starts = circle.evaluate_point(k, ends.min()).ok()?;
+    let stops = circle.evaluate_point(k, ends.max()).ok()?;
+    ((starts - first).length() <= 2.0 * most && (stops - last).length() <= 2.0 * most)
+        .then_some(circle)
+}
+
+/// The bounded cylinder or cone that face `f` of `b` is a ruled wall of ([`Round`]); `None` where
+/// that is not proved.
+fn round_surface(k: &Kernel, b: &Brep, f: FaceId) -> Option<Round> {
     let most = b.tolerance() * ROUND_SHARE;
     if !(most.is_finite() && most > 0.0) {
         return None;
@@ -219,7 +364,7 @@ fn round_about(
     [c0, c1]: &[Circle; 2],
     axis: Vec3,
     most: f64,
-) -> Option<(Surface, bool)> {
+) -> Option<Round> {
     let origin = c0.centre;
     let height = (c1.centre - origin).dot(axis);
     let grows = c1.radius - c0.radius;
@@ -286,15 +431,21 @@ fn round_about(
         slope,
     };
     let mut budget = bound::PIECE_BUDGET;
+    let mut edges = Vec::new();
     for e in face_edges(b, f).ok()? {
-        let curve = b.edge(e).ok()?.curve.as_ref()?;
+        let record = b.edge(e).ok()?;
+        let curve = record.curve.as_ref()?;
         let spline = curve.bspline_part(k).ok()??;
-        for piece in &bound::curve_pieces(&NurbsCurve::of(&spline).ok()?)? {
+        let net = NurbsCurve::of(&spline).ok()?;
+        for piece in &bound::curve_pieces(&net)? {
             let on = bound::within(piece, &round, most, &mut budget);
             let clear = low.closed || bound::clear_of(piece, origin, x, y, &mut budget);
             if !(on && clear) {
                 return None;
             }
+        }
+        if let Some(exact) = exact_edge(k, curve, &record.interval, &net, &round, height, most) {
+            edges.push((e, exact));
         }
     }
     // which side: the B-spline's normal along the round surface's (out from the axis) or against
@@ -330,7 +481,11 @@ fn round_about(
             origin, from, across, radius, c1.radius, 0.0, sweep, height, false, false, false,
         )
     };
-    Some((Surface::from(surface), side < 0.0))
+    Some(Round {
+        surface: Surface::from(surface),
+        turn_over: side < 0.0,
+        edges,
+    })
 }
 
 #[cfg(test)]
@@ -346,6 +501,7 @@ mod tests {
     use crate::sweep::api_surfaces::create_loft_primitive;
     use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
     use crate::topology::brep::validation::{check_brep, CheckLevel};
+    use crate::topology::topology_traverser::face_edges;
 
     /// The arc of radius `r` about `(x, 0)` at height `z`, from `a0` to `a1` degrees.
     fn arc(x: f64, z: f64, r: f64, a0: f64, a1: f64) -> Curve {
@@ -385,6 +541,16 @@ mod tests {
         let mut walls = [0; 3];
         for f in skin.side_faces {
             let face = brep.face(f).expect("face");
+            if matches!(
+                face.surface.as_ref().expect("surface").kind(),
+                SurfaceKind::Cone(_)
+            ) {
+                // a round wall's edges are its circles and lines, as an extruded arc's are
+                for e in face_edges(&brep, f).expect("edges") {
+                    let curve = brep.edge(e).expect("edge").curve.as_ref().expect("curve");
+                    assert!(curve.is_analytic(), "an edge of a round wall is a spline");
+                }
+            }
             match face.surface.as_ref().expect("surface").kind() {
                 SurfaceKind::Cone(c) if c.is_cylinder() => walls[0] += 1,
                 SurfaceKind::Cone(_) => walls[1] += 1,
