@@ -43883,3 +43883,85 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The radius corner of a round exactly one wall from the round's end, so that the corner stands on
+/// the hollow's end wall (solidcraft#39525): the round's last piece goes with the wall, whole. The
+/// hollow was added to the part instead of taken out (the first three, the issue's), or the shell
+/// was refused.
+///
+/// The volume is the part's less its cavity's, the two built apart: the cavity is the box inside
+/// the walls, its edge rounded by the same balls grown smaller by the wall as far as the corner,
+/// less the hole grown by the wall. At a dip half the ball's zone stands on past that; with the
+/// slopes `s` here of 0.004 at most it holds under `r^3 s / 2`, 1e-3 of a mm³ and less.
+#[test]
+fn a_shell_with_a_radius_corner_one_wall_from_the_rounds_end_is_hollow() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let long = [30.0, 80.0, 20.0];
+    let big = [60.0, 40.0, 25.0];
+    // the box, the radii at the start, the corner and the end, the wall, a hole's radius
+    let cases = [
+        (long, [1.5, 1.52, 1.5], 1.02, 0.0),
+        (long, [1.5, 1.303, 1.28], 1.08, 0.0),
+        (big, [2.0, 1.8664, 1.84], 1.59, 2.9),
+        (big, [2.0, 2.006, 2.0], 1.5, 0.0),
+        (big, [2.0, 1.994, 2.0], 1.5, 0.0),
+    ];
+    let mut failures = Vec::new();
+    // the corner on the wall's inside, and a hair of the tolerance either side of it
+    let each = cases
+        .iter()
+        .flat_map(|&case| [0.0, 1e-7, -1e-7].map(|off| (case, off)));
+    for ((size, [r0, r1, r2], wall, hole), off) in each {
+        let case = format!("{r0}, {r1}, {r2}, wall {wall}, {off} off");
+        let [x, y, z] = size;
+        let at = y - wall + off;
+        let drill = |b: Body, r: f64| {
+            if hole == 0.0 {
+                return b;
+            }
+            let pin = make_cylinder([0.7 * x, 0.5 * y, -1.0], r, z + 2.0).unwrap();
+            boolean(b, pin, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let part = make_box([0.0; 3], size).unwrap();
+        let e = edge_at(&part, [0.0, y / 2.0, z]);
+        let start = vertex_at(&part, [0.0, 0.0, z]);
+        let knots = [0.0, 0.0, at / y, 1.0, 1.0];
+        fillet_variable(&part, e, start, 1, &knots, &[r0, r1, r2]).unwrap();
+        let part = drill(part, hole);
+
+        let inside = [x - 2.0 * wall, y - 2.0 * wall, z - 2.0 * wall];
+        let cavity = make_box([wall; 3], inside).unwrap();
+        let e = edge_at(&cavity, [wall, y / 2.0, z - wall]);
+        let start = vertex_at(&cavity, [wall, wall, z - wall]);
+        let near = r0 + (r1 - r0) * wall / at - wall;
+        fillet_variable(
+            &cavity,
+            e,
+            start,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[near, r1 - wall],
+        )
+        .unwrap();
+        let cavity = drill(cavity, hole + wall);
+
+        let want = volume(&part) - volume(&cavity);
+        let order = part.own_order();
+        let shelled = solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&part, &order, &[], -wall),
+            Result::is_ok,
+        );
+        if let Err(e) = shelled {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let report = part.check(CheckLevel::All).unwrap();
+        let got = volume(&part);
+        let right = (got - want).abs() <= 2e-3;
+        if !report.is_valid() || !right {
+            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
