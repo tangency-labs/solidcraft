@@ -369,6 +369,8 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         stitch,
         remove_original,
         tolerance,
+        // No control: an edit keeps what the feature had.
+        named_by_walls: _,
     } = kind
     else {
         return None;

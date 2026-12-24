@@ -37,6 +37,7 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
+use solidcraft_kernel::history::{FaceOrigin, FaceProv};
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
     self as ms, Along, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
@@ -3519,11 +3520,11 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
 ///
 /// # Errors
 /// Those of [`sheets_with`].
-pub fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: bool) -> Result<(Vec<Sheet>, Result<Vec<Body>>)> {
-    let made = |cut: bool| -> Result<(Vec<Sheet>, bool, Result<Vec<Body>>)> {
+pub fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: bool) -> Result<(Vec<Sheet>, Result<Vec<SheetBody>>)> {
+    let made = |cut: bool| -> Result<(Vec<Sheet>, bool, Result<Vec<SheetBody>>)> {
         let (built, joining) = make_sheets(body, pairs, build, Run::Build(carry_ends), cut)?;
         let sheets: Vec<Sheet> = built.into_iter().map(|(_, s)| s).collect();
-        let bodies = surface_bodies(&sheets, sew);
+        let bodies = sheet_bodies(&sheets, sew);
         Ok((sheets, joining.cut, bodies))
     };
     let (sheets, cut, bodies) = made(true)?;
@@ -5495,15 +5496,41 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
     planar_regions_boolean(std::slice::from_ref(&outline), &holes, BoolOp::Cut, slack).map_err(what)
 }
 
+/// A surface body made of sheets.
+#[derive(Clone, Debug)]
+pub struct SheetBody {
+    pub body: Body,
+    /// For each face of `body`, the pair of faces of the solid its sheet lies between
+    /// ([`Sheet::faces`]); empty where the sewing did not say which sheet each face is.
+    pub walls: Vec<[usize; 2]>,
+}
+
+/// The walls each face of `sewn` lies between, `walls` those of each patch it was sewn from.
+fn sewn_walls(sewn: &Body, walls: &[[usize; 2]]) -> Vec<[usize; 2]> {
+    let of_face = |face: &FaceProv| match face.origins.as_slice() {
+        [FaceOrigin::Face { operand, .. }] => walls.get(*operand).copied(),
+        _ => None,
+    };
+    sewn.history().and_then(|history| history.faces.iter().map(of_face).collect()).unwrap_or_default()
+}
+
 /// The surface bodies of `sheets`: one, sewn where they meet, when `sew`; otherwise a body per
 /// sheet, joined to none. Sheets that close up when sewn (a sealed hollow box's six walls) give a
 /// solid, as every sewing does (`surface.stitch`): the same faces, with the side they bound.
 pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
+    Ok(sheet_bodies(sheets, sew)?.into_iter().map(|made| made.body).collect())
+}
+
+/// [`surface_bodies`], with the walls each face lies between.
+fn sheet_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<SheetBody>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let mut patches: Vec<Body> = Vec::with_capacity(sheets.len());
+    // The walls of each patch's sheet.
+    let mut walls: Vec<[usize; 2]> = Vec::with_capacity(sheets.len());
     for sheet in sheets.iter().filter(|s| !s.collapsed) {
         if let Some(made) = &sheet.body {
             patches.push(made.clone());
+            walls.push(sheet.faces);
             continue;
         }
         // A polygon has three corners at least; a curved outline may be one arc (a full circle).
@@ -5528,16 +5555,17 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
         for r in &regions {
             patches.push(patch_region(&plane, r).map_err(|e| bad(format!("sheet of faces {:?}: {e}", sheet.faces)))?);
+            walls.push(sheet.faces);
         }
     }
     match patches.as_slice() {
         [] => Err(bad("no sheets to make a body of".into())),
-        [_] => Ok(patches),
-        _ if !sew => Ok(patches),
-        many => {
+        many if sew && many.len() > 1 => {
             let refs: Vec<&Body> = many.iter().collect();
-            Ok(vec![stitch(&refs, 0.0).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
+            let body = stitch(&refs, 0.0).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?;
+            Ok(vec![SheetBody { walls: sewn_walls(&body, &walls), body }])
         }
+        _ => Ok(patches.into_iter().zip(walls).map(|(body, pair)| SheetBody { walls: vec![pair; body.face_count()], body }).collect()),
     }
 }
 

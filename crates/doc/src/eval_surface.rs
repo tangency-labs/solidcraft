@@ -1511,6 +1511,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stitch,
             remove_original,
             tolerance,
+            named_by_walls,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1566,11 +1567,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let source_offset = doc.model_body_offset(&mb).copied();
             for (k, made) in bodies?.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                let made = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
-                    Some(offset) => kernel::transform_matrix(&made, offset)?,
-                    None => made,
+                let moved = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
+                    Some(offset) => Some(kernel::transform_matrix(&made.body, offset)?),
+                    None => None,
                 };
-                let made = Traced::step(made, &[&mb.traced()]);
+                let made = if *named_by_walls {
+                    let sheets = Traced::between_walls(made.body, &made.walls, &mb.traced());
+                    match moved {
+                        Some(moved) => Traced::step(moved, &[&sheets]),
+                        None => sheets,
+                    }
+                } else {
+                    Traced::step(moved.unwrap_or(made.body), &[&mb.traced()])
+                };
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));
             }
             if *remove_original {

@@ -156,7 +156,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         }
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
-    let named = pushed_faces(named, o, h, &operands);
+    let named = pushed_faces(sheets_by_walls(named, o), o, h, &operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
@@ -183,7 +183,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
-    let named = pushed_faces(named, o, h, &operands);
+    let named = pushed_faces(sheets_by_walls(named, o), o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
         needed_centres.set(true);
@@ -637,6 +637,31 @@ fn made_face(roles: &[Vec<String>], face: usize, fid: u64) -> Option<Named> {
         verified: true,
         ..Named::default()
     })
+}
+
+/// `named`, the sheets of a Midsurface each named after one of the two walls it lies between
+/// (#39456): `F3:inner(F2:+x)`, the wall whose name sorts first. Which of the two faces comes first
+/// in the solid's face order can change with any edit, their names do not. The wall is the whole
+/// face: where the solid's face is in pieces (a rib across a floor), so are the sheets, and they
+/// are told apart as pieces of one face are, not by the faces around the solid's pieces, which
+/// say nothing about the sheet. The faces of any other feature are left as they are.
+fn sheets_by_walls(mut named: Vec<Named>, o: &NamingOrigin) -> Vec<Named> {
+    if !matches!(o.feature.kind, crate::FeatureKind::SurfaceMidsurface { named_by_walls: true, .. }) {
+        return named;
+    }
+    let made = format!("F{}:inner(", o.feature.id);
+    // The wall in a sheet's name, whole.
+    let wall = |name: &str| -> Option<String> {
+        let (core, instances) = instance_suffix(name.strip_prefix(made.as_str())?.strip_suffix(')')?);
+        Some(format!("{}{instances}", crate::naming::strip_piece(core)))
+    };
+    for sheet in &mut named {
+        // A sheet's two origins are named as one face merged from two is: a name and an alias.
+        let Some(first) = std::iter::once(&sheet.name).chain(&sheet.aliases).filter_map(|name| wall(name)).min() else { continue };
+        sheet.name = format!("{made}{first})");
+        sheet.aliases.clear();
+    }
+    named
 }
 
 /// `named` (the faces of the body feature `o` made, with history `h` over `operands`), the face a

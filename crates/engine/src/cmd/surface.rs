@@ -1046,6 +1046,10 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     // The aspect limit is stored when asked for, so the rebuild's warning judges pairs by it.
     let min_aspect = p.get("min_aspect").filter(|v| !v.is_null()).map(|_| input.min_aspect);
     let faces: Vec<FacePick> = chosen.iter().flat_map(|x| x.points).map(|[x, y, z]| FacePick(cad_values::Vec3::new(x, y, z))).collect();
+    // A Midsurface saved with numbered sheets keeps them through a redefine: the design's later
+    // features refer to the sheets by those numbers.
+    let numbered =
+        s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| matches!(f.kind, FeatureKind::SurfaceMidsurface { named_by_walls: false, .. }));
     let kind = FeatureKind::SurfaceMidsurface {
         body: Some(BodyName::from(input.name.as_str())),
         faces,
@@ -1057,6 +1061,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         stitch,
         remove_original: !keep_original,
         tolerance: input.tolerance_expr,
+        named_by_walls: !numbered,
     };
     add_feature(s, p, kind)
 }

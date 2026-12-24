@@ -460,6 +460,25 @@ impl Traced {
         Traced { recipe, ..self }
     }
 
+    /// `body`, sheets built halfway between two walls of `solid` each: `walls` gives, for each
+    /// face of `body`, the two faces of `solid` it lies between. A sheet is an offset of both, half
+    /// the wall in, and is named after them ([`crate::history_names`], #39456). Not known, and
+    /// named from geometry, where `walls` is not one pair per face.
+    pub fn between_walls(body: Body, walls: &[[usize; 2]], solid: &Traced) -> Traced {
+        let lineage = solid.lineage.as_ref().filter(|_| walls.len() == body.face_count()).and_then(|solid| {
+            let mut history = History::identity(&body);
+            for (face, pair) in history.faces.iter_mut().zip(walls) {
+                face.origins = pair.iter().map(|&face| FaceOrigin::Offset { operand: 0, face }).collect();
+                face.change = Change::Generated;
+            }
+            for edge in &mut history.edges {
+                edge.origins.clear();
+            }
+            Lineage::from_history(history, &[solid])
+        });
+        Traced { body, lineage, recipe: None }
+    }
+
     /// `result`, made by one kernel operation from `inputs` (in its operand order).
     pub fn step(result: Body, inputs: &[&Traced]) -> Traced {
         let lineages: Option<Vec<&Lineage>> = inputs.iter().map(|t| t.lineage.as_ref()).collect();

@@ -1411,6 +1411,112 @@ fn a_plate_saved_by_0_69_0_with_a_slit_under_its_rib_rebuilds_whole() {
     assert_eq!(check(&opened), Ok(solidcraft_kernel::Checked::Passed));
 }
 
+/// The names of `body`'s faces, sorted.
+fn sheet_names(s: &Session, body: &str) -> Vec<String> {
+    let state = s.model.state();
+    let body = state.body(body).unwrap_or_else(|| panic!("no body {body}"));
+    let mut names = solidcraft_doc::naming::face_names(body).to_vec();
+    names.sort();
+    names
+}
+
+/// The area and the centre of `body`'s one face.
+fn one_face(s: &Session, body: &str) -> (f64, Vec3) {
+    let state = s.model.state();
+    let body = state.body(body).unwrap_or_else(|| panic!("no body {body}"));
+    assert_eq!(body.body.face_count(), 1, "{}", body.name);
+    body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"))
+}
+
+/// #39456: a sheet is named after the walls it lies between, so an Offset of a rib's sheet stays
+/// on the rib whatever an edit does to the sheets' order, also when it leaves the picked point on
+/// no sheet. A plate 110 x 60 x 4 (halfway plane z = 2) and a rib 2 thick and 20 high on it from
+/// its edge at x = 30: the rib's sheet is its length by 22 (z = 2 to 24) at x = 31, the plate's
+/// 110 x 60. The rib's Offset, 5 to a side, is picked at y = 32, past the end of a shorter rib.
+/// Before, the rib 30 long put it on the plate: 6600 mm².
+#[test]
+fn an_offset_of_a_ribs_sheet_stays_on_the_rib_when_the_rib_gets_shorter() {
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "RibLength", "value": "40"})),
+        ("parameters.add", json!({"name": "RibX", "value": "30"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 4, "body_name": "P"})),
+        ("solid.box", json!({"corner": ["RibX", 0, 4], "length": 2, "width": "RibLength", "height": 20, "operation": "join", "targets": ["P"]})),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[31, 32, 10]], "distance": 5, "body_name": "OffRib"})),
+        ("surface.offset", json!({"faces": [[89, 33, 2]], "distance": 5, "body_name": "OffPlate"})),
+    ]);
+    let check = |s: &Session, length: f64, x: f64| {
+        let when = format!("the rib {length} long at {x}");
+        // The first of each sheet's two walls by name: the plate's top, the rib's +x side.
+        assert_eq!(sheet_names(s, "Mid"), ["F3:inner(F1:+z)", "F3:inner(F2:+x)"], "{when}");
+        let (area, at) = one_face(s, "OffRib");
+        assert!((area - length * 22.0).abs() < 1e-6, "{when}: OffRib is {area} mm²");
+        assert!(((at.x - (x + 1.0)).abs() - 5.0).abs() < 1e-6, "{when}: OffRib is at {at:?}");
+        let (area, at) = one_face(s, "OffPlate");
+        assert!((area - 6600.0).abs() < 1e-6 && ((at.z - 2.0).abs() - 5.0).abs() < 1e-6, "{when}: OffPlate is {area} mm² at {at:?}");
+    };
+    check(&s, 40.0, 30.0);
+    for (name, value, length, x) in
+        [("RibLength", 30, 30.0, 30.0), ("RibLength", 50, 50.0, 30.0), ("RibX", 70, 50.0, 70.0), ("RibLength", 20, 20.0, 70.0)]
+    {
+        s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        check(&s, length, x);
+    }
+}
+
+/// #39456: two parallel ribs that pass each other keep their own Offsets, where a sheet's number
+/// or its saved point can mean the other rib. The plate as above, a rib 40 long at x = 30 and one
+/// 50 long at x = 70, the first moved to x = 90 and then the second to x = 30, where the first
+/// was picked.
+#[test]
+fn offsets_of_two_ribs_sheets_stay_on_their_ribs_when_these_trade_places() {
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "XA", "value": "30"})),
+        ("parameters.add", json!({"name": "XB", "value": "70"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 4, "body_name": "P"})),
+        ("solid.box", json!({"corner": ["XA", 0, 4], "length": 2, "width": 40, "height": 20, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": ["XB", 0, 4], "length": 2, "width": 50, "height": 20, "operation": "join", "targets": ["P"]})),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[31, 20, 10]], "distance": 5, "body_name": "OffA"})),
+        ("surface.offset", json!({"faces": [[71, 20, 10]], "distance": 5, "body_name": "OffB"})),
+    ]);
+    for (name, value, xa, xb) in [("XA", "90", 90.0, 70.0), ("XB", "30", 90.0, 30.0)] {
+        s.execute("parameters.change", &json!({"name": name, "value": value})).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sheet_names(&s, "Mid"), ["F4:inner(F1:+z)", "F4:inner(F2:+x)", "F4:inner(F3:+x)"]);
+        for (off, want, x) in [("OffA", 40.0 * 22.0, xa), ("OffB", 50.0 * 22.0, xb)] {
+            let (area, at) = one_face(&s, off);
+            assert!((area - want).abs() < 1e-6, "{name} = {value}: {off} is {area} mm²");
+            assert!(((at.x - (x + 1.0)).abs() - 5.0).abs() < 1e-6, "{name} = {value}: {off} is at {at:?}");
+        }
+    }
+}
+
+/// #39456: a design saved before sheets were named after their walls has no `named_by_walls`: its
+/// sheets keep the numbers its later features refer to them by, also through a redefine.
+#[test]
+fn a_midsurface_saved_with_numbered_sheets_keeps_their_numbers() {
+    let mid = json!({"body": "P", "body_name": "Mid", "max_thickness": 7});
+    let s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 4, "body_name": "P"})),
+        ("solid.box", json!({"corner": [30, 0, 4], "length": 2, "width": 40, "height": 20, "operation": "join", "targets": ["P"]})),
+        ("surface.midsurface", mid.clone()),
+    ]);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
+    let features = saved["features"].as_array_mut().unwrap_or_else(|| panic!("no features"));
+    let marked = features.iter_mut().filter_map(|f| f.as_object_mut()?.remove("named_by_walls")).count();
+    assert_eq!(marked, 1, "a new Midsurface saves it");
+    let old = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = Session::new(old);
+    let numbered = ["F3:face:0", "F3:face:1"];
+    assert_eq!(sheet_names(&s, "Mid"), numbered);
+    s.execute("surface.offset", &json!({"faces": [[31, 32, 10]], "distance": 5, "body_name": "Off"})).unwrap_or_else(|e| panic!("{e}"));
+    s.execute("timeline.redefine", &json!({"feature": "Midsurface1", "command": "surface.midsurface", "params": mid}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(sheet_names(&s, "Mid"), numbered, "redefined");
+    assert!(!s.doc.to_json().contains("named_by_walls"));
+    assert!((one_face(&s, "Off").0 - 40.0 * 22.0).abs() < 1e-6, "the Offset is still the rib's");
+}
+
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
 /// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
 /// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the

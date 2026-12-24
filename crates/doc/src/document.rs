@@ -4466,6 +4466,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Each sheet is named after the walls it lies between, so a later feature finds it again
+        /// whatever order an edit leaves the sheets in (#39456). New features save it; designs
+        /// saved before it number their sheets in the kernel's order, as their references do.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named_by_walls: bool,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the
