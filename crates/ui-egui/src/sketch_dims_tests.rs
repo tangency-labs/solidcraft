@@ -1963,7 +1963,7 @@ fn the_placement_menu_cancels_the_circle_or_arc_being_drawn() {
         right_click(&mut h, [20.0, 10.0, 0.0]);
         assert!(menu_open(&h), "{tool}");
         let row = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).remove(1);
-        assert_eq!((row.id.as_str(), row.label.as_str(), row.key.as_str()), ("ui.cancelShape", label, "Esc"), "{tool}");
+        assert_eq!((row.id.as_str(), row.label.as_str(), row.shortcut.as_str()), ("ui.cancelShape", label, "Esc"), "{tool}");
         h.step(&json!({"click": {"handle": "menu:ui.cancelShape"}})).unwrap();
         h.frames(2);
         assert!(!menu_open(&h), "{tool}: the row closes the menu");
