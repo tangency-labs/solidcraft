@@ -2358,6 +2358,7 @@ mod sweep_into_itself;
 mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
 mod thin_lens_saved;
+mod thin_slab_kept_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
