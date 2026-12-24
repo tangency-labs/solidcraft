@@ -33,6 +33,7 @@ pub(crate) use production::sized_panels;
 pub(crate) use production::strip_height;
 #[cfg(test)]
 pub(crate) use production::timeline_tall;
+pub(crate) use production::toggle_notes;
 pub use solidcraft_ui_kit::panel_runtime::*;
 pub use specimen::*;
 

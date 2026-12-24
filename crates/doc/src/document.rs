@@ -9168,6 +9168,11 @@ impl Document {
                 _ => {}
             }
         }
+        for target in self.notes.iter_mut().filter_map(|n| n.target.as_mut()) {
+            if let Some(&new) = renames.get(target.body.as_str()) {
+                target.body = new.to_string();
+            }
+        }
         let rename = |e: &mut BrowserEntry| {
             if let Some(&new) = e.as_item().and_then(|name| renames.get(name)) {
                 *e = BrowserEntry::item(new);

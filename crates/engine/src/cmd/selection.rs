@@ -282,7 +282,28 @@ enum Entity {
 /// The point a note anchors to when the caller names none: where the selection points, the
 /// newest item first, or the origin when nothing is selected (#16015).
 pub(super) fn anchor_from_selection(s: &Session) -> Vec3 {
-    s.selection.iter().rev().find_map(|sel| anchor_of(s, sel)).unwrap_or(Vec3::ZERO)
+    point_from_selection(s).unwrap_or(Vec3::ZERO)
+}
+
+/// The point the selection gives a note, if an item in it names one: also a plane, an axis, a sketch
+/// point or an assembly part, which [`target_from_selection`] has no name for.
+pub fn point_from_selection(s: &Session) -> Option<Vec3> {
+    s.selection.iter().rev().find_map(|sel| anchor_of(s, sel))
+}
+
+/// The element the item `anchor_from_selection` takes its point from refers to, when that item
+/// is a body or a face, edge or vertex of one: what a note made on the selection is about.
+pub fn target_from_selection(s: &Session) -> Option<solidcraft_doc::NoteTarget> {
+    let sel = s.selection.iter().rev().find(|sel| anchor_of(s, sel).is_some())?;
+    let (kind, body, index) = match sel {
+        Sel::Face { body, index, .. } => ("face", body, Some(*index)),
+        Sel::Edge { body, index, .. } => ("edge", body, Some(*index)),
+        Sel::Vertex { body, .. } => ("vertex", body, None),
+        Sel::Body { name } => ("body", name, None),
+        _ => return None,
+    };
+    let body: String = body.chars().take(solidcraft_doc::notes::MAX_TARGET_CHARS).collect();
+    Some(solidcraft_doc::NoteTarget { kind: kind.into(), body, index })
 }
 
 /// The point a selected item points at, when it names one. An item that names no point (a

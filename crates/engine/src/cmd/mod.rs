@@ -280,6 +280,8 @@ pub use joints::reach_preview;
 pub use motion::drives_solved;
 pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
 pub use parts::part_length_label;
+pub use selection::point_from_selection as note_point_from_selection;
+pub use selection::target_from_selection as note_target_from_selection;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;
