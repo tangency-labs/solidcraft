@@ -128,6 +128,11 @@ pub struct RibParams {
     /// the wall places its thickness on: `center` (default), `side1`, or `side2` (#31936).
     #[serde(default)]
     pub thickness_side: Option<RibThicknessSideParam>,
+    /// Default true: with `direction: normal`, a mirrored or patterned copy of a one-sided wall
+    /// grows to the side of the sketch the wall itself took. False: each copy decides again, as
+    /// ribs saved before it keep.
+    #[serde(default)]
+    pub copies_keep_side: Option<bool>,
     /// What the join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,

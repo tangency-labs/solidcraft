@@ -694,6 +694,52 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
     );
 }
 
+/// The 60 x 40 x 25 block of [`issue_32235_shell_fully_rounded_block_far_from_origin`], round 5
+/// wall 3, hollowed far from the origin at `(100000, -200000, 50000)`, at full size and at a
+/// hundredth: the rows that test leaves out. The volumes are its hand values,
+/// `16200 + 2151 pi` and a millionth of it, each met to 1e-9 of itself.
+///
+/// The integrals are asked to 1e-8, as the applications ask them. The small block's did not
+/// converge there while its cavity's rounds were kept on their extension for trims that pass
+/// their surface by up to 7e-10 of a parameter, which is the rounding of a coordinate at 2e5.
+#[test]
+fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
+    use solidcore_ops::{blend, pick, shell, Blend, CheckLevel, Corners};
+    all_fixes();
+    let rt = |b: &Body| -> Body {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let [x, y, z] = [100_000.0, -200_000.0, 50_000.0];
+    for s in [1.0, 0.01] {
+        let [a, b, c] = [60.0 * s, 40.0 * s, 25.0 * s];
+        let (r, t, want) = (5.0 * s, 3.0 * s, (16200.0 + 2151.0 * PI) * s * s * s);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        // the middle of each edge: along x, y and z, at each corner of the other two
+        let mut middles = Vec::new();
+        for (i, j) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+            middles.push([x + 0.5 * a, y + i * b, z + j * c]);
+            middles.push([x + i * a, y + 0.5 * b, z + j * c]);
+            middles.push([x + i * a, y + j * b, z + 0.5 * c]);
+        }
+        let edges = pick::edges(&body, &middles, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &edges, &[r; 12], &[], Corners::Filled).unwrap();
+        let body = rt(&body);
+        let order = body.own_order();
+        let hollowed = shell(&body, &order, &[], -t);
+        assert!(hollowed.is_ok(), "{a} x {b} x {c}: {hollowed:?}");
+        let body = rt(&body);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{a} x {b} x {c}: {}", report.text);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{a} x {b} x {c}: vol={got:.12} vs want={want:.12}"
+        );
+    }
+}
+
 /// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
 /// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
 /// that face (seven faces, as at the origin), a valid body, and the volume of the outer
@@ -2323,6 +2369,98 @@ fn a_fuselage_loft_whose_offset_net_is_past_the_old_cap_thickens_inward_by_its_e
     fuselage_thickens_inward_by_its_exact_offset(300, 240);
 }
 
+/// #34632: a block with its four upright edges rounded `d = 0.0001` larger than the shell wall
+/// must shell to 19 faces (keeping the four `d`-radius inner rounds) at large scale (60 m at the
+/// origin) and far from the origin (60 mm at `(100000, -200000, 50000)`), just as it does at
+/// 60 mm at the origin.
+#[test]
+fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from_origin() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pick;
+
+    all_fixes();
+
+    let cases: &[(&str, [f64; 3], f64, f64, usize)] = &[
+        ("60 mm at origin d=1e-4", [0.0, 0.0, 0.0], 1.0, 1e-4, 19),
+        ("60 m at origin d=1e-4", [0.0, 0.0, 0.0], 1000.0, 1e-4, 19),
+        (
+            "60 mm far from origin d=1e-4",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            1e-4,
+            19,
+        ),
+        ("60 m at origin d=1", [0.0, 0.0, 0.0], 1000.0, 1.0, 19),
+        (
+            "60 mm far from origin d=1e-3",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            1e-3,
+            19,
+        ),
+        ("60 m at origin d=0", [0.0, 0.0, 0.0], 1000.0, 0.0, 15),
+        (
+            "60 mm far from origin d=0",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            0.0,
+            15,
+        ),
+    ];
+
+    for &(label, corner, scale, d, want_faces) in cases {
+        let [cx, cy, cz] = corner;
+        let lx = 60.0 * scale;
+        let ly = 40.0 * scale;
+        let lz = 25.0 * scale;
+        let wall = 3.0 * scale;
+        let radius = wall + d;
+
+        let body = make_box(corner, [lx, ly, lz]).unwrap();
+        let edge_picks = [
+            [cx, cy, cz + lz * 0.5],
+            [cx + lx, cy, cz + lz * 0.5],
+            [cx, cy + ly, cz + lz * 0.5],
+            [cx + lx, cy + ly, cz + lz * 0.5],
+        ];
+        let edges = pick::edges(&body, &edge_picks, 1e-2 * scale)
+            .unwrap()
+            .unwrap();
+        let radii = vec![radius; edges.len()];
+        blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: fillet failed: {e:?}"));
+
+        let top = pick::faces(
+            &body,
+            &[[cx + 52.5 * scale, cy + 20.0 * scale, cz + lz]],
+            1e-2 * scale,
+        )
+        .unwrap()
+        .unwrap();
+        let order = body.own_order();
+        shell(&body, &order, &top, -wall)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e:?}"));
+
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
+        let [faces, _, _] = body.counts().unwrap();
+        assert_eq!(faces, want_faces, "{label}: unexpected face count");
+
+        let outer = lx * ly * lz - 4.0 * (1.0 - PI / 4.0) * radius * radius * lz;
+        let inner = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - wall)
+            - 4.0 * (1.0 - PI / 4.0) * d * d * (lz - wall);
+        let want = outer - inner;
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            rel(got, want) < 1e-7,
+            "{label}: volume {got} vs expected {want} (rel {})",
+            rel(got, want)
+        );
+    }
+}
+
 /// A loft through five elliptical sections, as an imported fuselage skin is often held: one
 /// face of degree 12 round the section and 4 along the length, on 13 × 5 points (one span each
 /// way), the half ellipse from its keel to its crown, 1.2 m long, its sections swelling and
@@ -2404,4 +2542,52 @@ fn an_elliptical_loft_of_degree_12_thickens_inward_with_a_compact_offset() {
         (least - t).abs() <= 1e-3 && (largest - t).abs() <= 1e-3,
         "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
     );
+}
+
+/// A lemon, the segment of a circle of radius 10 above a chord of 10 turned about the chord
+/// (solidcraft#37281): one face with a sharp point at each end, grown by `d` with rounded
+/// corners.
+///
+/// By hand: the circle's centre lies `h = 5√3` past the axis. Grown, the face is the arc of
+/// radius `r = 10 + d` over `|x| <= r/2` turned at distance `√(r² - x²) - h` from the axis, and
+/// each point carries the cap of a ball of radius `d` past `x = 5 + d/2`, of height `d/2`. So
+/// `V = π ∫ (√(r² - x²) - h)² dx + 2 · 5πd³/24
+///    = π (11r³/12 + 75r - 2 h r² (π/6 + √3/4)) + 5πd³/12`
+/// and `A = 2πr ∫ (10 + d) sin θ - h over θ from 60° to 120°, + 2 · πd²
+///    = 2πr (r - hπ/3) + 2πd²`.
+#[test]
+fn a_pointed_solid_of_revolution_grows_with_rounded_points() {
+    use solidcore_ops::sweep::{revolve, Curve};
+    all_fixes();
+    let h = 5.0 * 3.0_f64.sqrt();
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 5.0],
+            end: [0.0, 0.0, -5.0],
+        },
+        Curve::Arc {
+            center: [-h, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: -PI / 6.0,
+            end: PI / 6.0,
+        },
+    ];
+    for d in [0.1, 1.0, 3.0] {
+        let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        solidcore_ops::offset::offset_solid(&body, d, true)
+            .unwrap_or_else(|e| panic!("grown by {d}: {e}"));
+        body.check_solid().unwrap();
+        let r = 10.0 + d;
+        let volume = PI
+            * (11.0 * r * r * r / 12.0 + 75.0 * r
+                - 2.0 * h * r * r * (PI / 6.0 + 3.0_f64.sqrt() / 4.0))
+            + 5.0 * PI * d * d * d / 12.0;
+        let area = 2.0 * PI * r * (r - h * PI / 3.0) + 2.0 * PI * d * d;
+        let got = body.volume(1e-8).unwrap();
+        assert!(rel(got, volume) < 1e-5, "d {d}: volume {got} vs {volume}");
+        let got = body.area(1e-8).unwrap();
+        assert!(rel(got, area) < 1e-5, "d {d}: area {got} vs {area}");
+    }
 }
