@@ -1162,6 +1162,15 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// This body, its check left to the feature's end, with the reason `fold` to give should that
+    /// check refuse it. A body with no check left is as it was.
+    pub(crate) fn noting_fold(mut self, fold: String) -> Body {
+        if let Some(unchecked) = self.unchecked.as_mut().and_then(std::sync::Arc::get_mut) {
+            unchecked.fold = Some(fold);
+        }
+        self
+    }
+
     /// [`Body::left_unchecked`] for a result valid by construction ([`crate::validation::Unchecked::proved`]):
     /// the feature's end makes its SMLib form beside the evaluation, as its check would have,
     /// and checks it only where SMLib's import refuses its record.
