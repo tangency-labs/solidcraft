@@ -2154,7 +2154,8 @@ pub struct DriveJointResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Vec<HeldValue>>,
     /// Why the joint can move nothing: it is suppressed, its origins are lost, its chain joins
-    /// nothing grounded, or, when nothing moved, the first held value's reason.
+    /// nothing grounded, the position marker it is held from is rolled back, or, when nothing
+    /// moved, the first held value's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The occurrence joined to nothing grounded, when that is the reason.

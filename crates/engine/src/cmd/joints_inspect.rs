@@ -12,7 +12,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use super::filter::{Row, RowFilter, contents_groups, omit};
-use super::{joint_id, link_info, named_value_list, reply, solved_joints};
+use super::{active_joint_values, joint_id, link_info, named_value_list, placed_assembly, reply, solved_joints};
 use crate::schema::joints::{
     EdgeReference, FaceReference, InspectJointResult, InspectedJoint, JointLink, JointSide, LinkRole, MadeBy, Omitted, Reference, ReferenceRole,
     Referent, SketchPointReference, SweptFrom, WorldFrame,
@@ -22,8 +22,7 @@ use crate::{Result, Session};
 pub(super) fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.inspect";
     let mut omitted = Omitted::default();
-    let active = s.doc.active_assembly();
-    let solved = solved_joints(&active);
+    let solved = solved_joints(&placed_assembly(&s.doc));
     let ids: Vec<u64> = match p.get("joint") {
         None | Some(Value::Null) => {
             let rows = RowFilter::read(s, p, cmd)?;
@@ -43,7 +42,7 @@ pub(super) fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let st = s.model.state();
     let sol = joints::solve(&s.doc, &st);
-    let vals = joints::joint_values(&active.assembly);
+    let vals = active_joint_values(&s.doc);
     let found = Lookup::of(&s.doc, &st);
     let mut joints_by_id = HashMap::new();
     for j in &s.doc.assembly.joints {
