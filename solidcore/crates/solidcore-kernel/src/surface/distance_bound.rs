@@ -133,6 +133,42 @@ impl Piece {
         Ok((least - slack, most + slack))
     }
 
+    /// Its halves along `u` (or `v`): one de Casteljau level, its rounding as in [`Self::quarters`].
+    pub(crate) fn halves(&self, along_u: bool) -> Result<[Self; 2]> {
+        let size = |h: &Bernstein2| h.max_abs_coefficient();
+        let largest = self.h.iter().map(size).fold(0.0_f64, f64::max);
+        let degrees = self.h.each_ref().map(Bernstein2::degrees);
+        let degree = degrees.map(|(du, dv)| if along_u { du } else { dv });
+        let degree = degree.into_iter().fold(0, usize::max);
+        let err = self.err + gamma(2 * degree + 2) * (largest + self.err);
+        let split = |h: &Bernstein2| {
+            if along_u {
+                h.split_u(0.5)
+            } else {
+                h.split_v(0.5)
+            }
+        };
+        let [(x0, x1), (y0, y1), (z0, z1), (w0, w1)] = self.h.each_ref().map(split);
+        let [u0, u1, v0, v1] = self.uv;
+        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let (low, high) = if along_u {
+            ([u0, um, v0, v1], [um, u1, v0, v1])
+        } else {
+            ([u0, u1, v0, vm], [u0, u1, vm, v1])
+        };
+        let depth = self.depth + 1;
+        Ok([
+            Self::new([x0, y0, z0, w0], err, depth, low)?,
+            Self::new([x1, y1, z1, w1], err, depth, high)?,
+        ])
+    }
+
+    /// Its control points about the point, and how far each coordinate of one may be off.
+    pub(crate) fn hull(&self) -> Result<(Vec<[f64; 3]>, f64)> {
+        let (_, _, widen) = euclid_box(&self.h, self.err)?;
+        Ok((euclid_points(&self.h), widen))
+    }
+
     /// Its four quarters: one de Casteljau level each way, which adds the rounding of a
     /// convex combination per level (`gamma` of twice the degree plus two) of the largest
     /// coefficient.
@@ -630,6 +666,9 @@ pub struct BezierPatches {
     patches: Vec<Vec<crate::nurbs::srf_basic::Surface>>,
     /// The error of the form's coefficients against its definition (module docs).
     form_err: f64,
+    /// The bound of a piece's weights alone, 0 for a net without any: all are one then, exactly.
+    /// `form_err` counts a weight as if it were as large as a coordinate (#34749).
+    weight_err: f64,
     /// The slack every distance from the pieces is to lose.
     slack: f64,
     /// The patches' knot range: `[ulo, uhi, vlo, vhi]`.
@@ -668,12 +707,15 @@ impl BezierPatches {
         let slack = definition_bound(surf);
         // the net's largest homogeneous coefficient, for the extraction's and the form's rounding
         let mut net_size = 0.0_f64;
+        let (mut weighted, mut weights) = (false, 0.0_f64);
         for row in nurb.rows() {
             for (i, q) in row.iter().enumerate() {
                 if i & BEZIER_POLL_MASK == 0 {
                     poll()?;
                 }
                 let w = if q.w == NOW { 1.0 } else { q.w };
+                weighted |= q.w != NOW;
+                weights = weights.max(w.abs());
                 net_size = net_size
                     .max(q.x.abs())
                     .max(q.y.abs())
@@ -703,6 +745,12 @@ impl BezierPatches {
                 i += m;
             }
             Ok(false)
+        };
+        // (the form's and the extraction's as below, and the cut to a box, each on the weights alone)
+        let weight_err = if weighted {
+            gamma(24 * (np + nq) + 48) * weights * (1.0 + gamma(4))
+        } else {
+            0.0
         };
         let mut form_err = 0.0;
         if inserts(nurb.u_knots(), np)? || inserts(nurb.v_knots(), nq)? {
@@ -752,6 +800,7 @@ impl BezierPatches {
         Ok(Self {
             patches,
             form_err,
+            weight_err,
             slack,
             range: [ulo, uhi, vlo, vhi],
         })
@@ -910,6 +959,12 @@ impl BezierPatches {
                 SolidError::query(OP, QueryFailure::Defect { why: "a patch index past the patches, though the index is a rectangle's of the same patches" })
             })?;
         self.piece(patch, knots_of(patch)?, WHOLE, p)
+    }
+
+    /// The bound of a piece's weights alone, before it is halved; 0 where all of them are one.
+    #[must_use]
+    pub(crate) const fn weight_err(&self) -> f64 {
+        self.weight_err
     }
 
     /// The slack every distance from the pieces is to lose (as [`Self::pieces_about`] returns
@@ -1312,6 +1367,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// #34749: halves along `u` cut along `v` are the quarters: the same coefficients over the same
+    /// rectangles, the rounding of both levels added to the error.
+    #[test]
+    fn halves_of_halves_are_the_quarters() {
+        let net = |f: fn(f64, f64) -> f64| {
+            let at = |i: i32| (f64::from(i / 4), f64::from(i % 4));
+            let c = (0..12).map(at).map(|(i, j)| f(i, j)).collect();
+            Bernstein2::new(2, 3, c).unwrap()
+        };
+        let h = [
+            net(|i, j| 3.0 * i + 0.1 * j),
+            net(|i, j| 2.0 * j - 0.3 * i * j),
+            net(|i, j| 0.7 * i * i - 0.2 * j * j),
+            net(|i, j| 1.0 + 0.1 * i + 0.05 * j),
+        ];
+        let whole = Piece::new(h, 1e-15, 0, [0.0, 2.0, 1.0, 5.0]).unwrap();
+        let halves = whole.halves(true).unwrap();
+        let twice = halves.iter().flat_map(|p| p.halves(false).unwrap());
+        for (half, quarter) in twice.zip(whole.quarters().unwrap()) {
+            assert_eq!(half.h, quarter.h);
+            assert_eq!(half.uv, quarter.uv);
+            assert!(half.err > whole.err);
         }
     }
 

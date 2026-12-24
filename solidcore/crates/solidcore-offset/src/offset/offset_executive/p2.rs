@@ -5942,8 +5942,8 @@ fn shell_trying_splits(
         return Err(refused);
     }
     // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length is
-    // split there (`closing_strips`), and the shell tried again; where that is refused too, or
-    // its cavity comes nearer to a face than the wall, the first refusal stands
+    // split there (`closing_strips`), and the shell tried again; where that is refused too, as it is
+    // where its cavity is not proved to keep the wall (`keeps_wall`), the first refusal stands
     // ([`refused_beside_retry`])
     if options.offset.extend_convex_edges {
         let tan_tol = tangency_tol_of(kernel, original, options, faces);
@@ -5954,9 +5954,7 @@ fn shell_trying_splits(
             if !closes {
                 return Ok(None);
             }
-            let made = shell_trying_clearances(kernel, original, options, faces, splits)?;
-            let thin = super::closing_strips::too_near(kernel, original, &made.shell, faces, wall)?;
-            Ok((!thin).then_some(made))
+            shell_trying_clearances(kernel, original, options, faces, splits).map(Some)
         });
         match retried {
             Ok(Some(shell)) => return Ok(shell),
