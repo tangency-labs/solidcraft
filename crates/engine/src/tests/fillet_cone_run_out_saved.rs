@@ -151,18 +151,28 @@ fn a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid() {
 #[test]
 fn try_leaning_saved() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/try-leaning-108.sc");
-    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"].to_string();
+    let volume = |s: &mut Session| {
+        run(s, "inspect.measure", json!({}))["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{} {}", b["name"], b["volume_mm3"]))
+            .collect::<Vec<_>>()
+    };
     let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
-    let mut s = Session { open_stale: Some(Box::new(|_| ())), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    println!("OPENED {} errors {:?}", volume(&mut s), errors(&s));
-    println!("SAID {:?}", s.settle_recheck(true));
-    println!("CHECKED {} errors {:?}", volume(&mut s), errors(&s));
-    let id = s.doc.features[0].id;
-    let height = json!({"feature": id, "set": {"height": "40"}});
-    println!("EDIT {:?}", s.execute("timeline.edit", &height).map(|_| ()));
-    println!("SAID {:?}", s.settle_recheck(true));
-    println!("EDITED {} errors {:?}", volume(&mut s), errors(&s));
-    println!("UNDO {:?}", s.execute("edit.undo", &json!({})).map(|_| ()));
-    println!("UNDONE {} errors {:?}", volume(&mut s), errors(&s));
+    // one edit the shell builds after, one it is still refused after
+    for (what, height) in [("OTHER", "40"), ("SAME", "26.0811")] {
+        let mut s = Session { open_stale: Some(Box::new(|_| ())), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        println!("{what} FIRST LOOK {:?}", s.take_ignored_edits());
+        let id = s.doc.features[0].id;
+        let reply = s.execute("timeline.edit", &json!({"feature": id, "set": {"height": height}}));
+        println!("{what} REPLY {}", reply.map_or_else(|e| format!("ERR {e}"), |r| r["warnings"].to_string()));
+        println!("{what} WINDOW TOLD {:?}", s.take_ignored_edits());
+        println!("{what} EDITED {:?} errors {:?}", volume(&mut s), errors(&s));
+        let reply = s.execute("timeline.use_rebuilt", &json!({}));
+        println!("{what} USE REBUILT {}", reply.map_or_else(|e| format!("ERR {e}"), |r| r.to_string()));
+        println!("{what} REBUILT {:?} errors {:?}", volume(&mut s), errors(&s));
+    }
 }
