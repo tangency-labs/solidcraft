@@ -7016,9 +7016,20 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|l| !matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))
             .map(|l| (l.id.clone(), size(sk, &l.id)))
             .collect();
+        // A 3D constraint held to a 2D curve or point goes with it: left behind, it would name
+        // nothing and the sketch would not evaluate.
+        let flat = |sk: &Sketch| {
+            sk.curves.iter().map(|c| c.id.clone()).chain(sk.points.iter().map(|q| q.id.clone())).collect::<std::collections::BTreeSet<_>>()
+        };
+        let held_2d = if sk.wire_constraints.is_empty() { Default::default() } else { flat(sk) };
         sk.remove_curves(&curves);
         let pidx: Vec<usize> = pids.iter().filter_map(|id| sk.point_index(id)).collect();
         sk.remove_points(&pidx);
+        if !held_2d.is_empty() {
+            for id in held_2d.difference(&flat(sk)) {
+                sk.drop_wire_constraints_on(id);
+            }
+        }
         // The link's names stay one for one with the curves it keeps, in their order: a later
         // delete finds its curves by them, and an update matches the fresh edges to them
         // (`update_link_named_pieces`). A curve without a recorded name leaves none.

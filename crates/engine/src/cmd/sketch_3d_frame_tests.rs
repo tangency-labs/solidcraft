@@ -3354,12 +3354,21 @@ fn equal_3d_follows_a_2d_circle_and_a_model_edge() {
         .unwrap()
         .to_string();
     run(&mut s, "sketch.constraint.equal", json!({"a": arc, "b": c2}));
-    let (p, q, r) = (fit(&s, &arc, 0), fit(&s, &arc, 1), fit(&s, &arc, 2));
-    let radius = p.dist(q) * q.dist(r) * r.dist(p) / (2.0 * (q - p).cross(r - p).len());
-    assert!((radius - 8.0).abs() < 1e-6, "{radius}");
+    let measured = |s: &mut Session, id: &str| run(s, "sketch.dimension", json!({"entities": [id], "driven": true}))["measured"].as_f64().unwrap();
+    assert!((measured(&mut s, &arc) - 8.0).abs() < 1e-6);
     let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 30, 0], [5, 40, 9]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.equal", json!({"a": line, "b": {"edge": [100, 0, 17]}}));
-    assert!((fit(&s, &line, 0).dist(fit(&s, &line, 1)) - 35.0).abs() < 1e-6);
+    assert!((measured(&mut s, &line) - 35.0).abs() < 1e-6);
+    // Deleting the 2D circle takes the Equal held to it along, and nothing else.
+    let sketch = s.active_sketch.unwrap();
+    let equals = |s: &Session| {
+        let all = &s.doc.sketch(sketch).unwrap().wire_constraints;
+        all.iter().filter(|c| matches!(c.kind, solidcraft_sketch::WireConstraintKind::Equal { .. })).count()
+    };
+    assert_eq!(equals(&s), 2);
+    run(&mut s, "sketch.delete", json!({"entities": [c2]}));
+    assert_eq!(equals(&s), 1);
+    s.doc.sketch(sketch).unwrap().validate_wire_constraints().unwrap();
 }
 
 #[test]
