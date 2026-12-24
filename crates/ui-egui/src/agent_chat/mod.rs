@@ -4094,8 +4094,10 @@ pub(crate) fn merge_undo(
     let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
     // The merged step brings back the section as it was before the first step that changed it.
     let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
+    let owner = undo.get(first..).and_then(solidcraft_engine::Snapshot::shared_owner);
     undo.truncate(first + 1);
     if let Some(s) = undo.get_mut(first) {
+        s.plugin_owner = owner;
         s.label = label.to_string();
         s.steps = grouped.max(1);
         s.section = s.section.take().or(section);

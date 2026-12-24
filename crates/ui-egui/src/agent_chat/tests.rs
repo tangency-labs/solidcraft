@@ -1088,6 +1088,23 @@ fn a_mark_of_the_undo_history_keeps_no_model() {
     assert!(mark.is_at(&s.undo), "and it still says where the history stood");
 }
 
+/// A message's merged step belongs to a plugin only when the plugin made every step in it.
+#[test]
+fn a_merged_message_belongs_to_a_plugin_only_when_it_made_every_step() {
+    let docs: Vec<_> = (0..3).map(|_| Arc::new(solidcraft_engine::doc::Document::default())).collect();
+    let step = |i: usize, owner: Option<&str>| {
+        let mut s = solidcraft_engine::Snapshot::with_doc(docs[i].clone());
+        s.plugin_owner = owner.map(String::from);
+        s
+    };
+    let start = UndoMark { depth: 1, top: Some(Box::new(step(0, None))) };
+    for (second, kept) in [(None, None), (Some("other"), None), (Some("sample"), Some("sample"))] {
+        let mut undo = vec![step(0, None), step(1, Some("sample")), step(2, second)];
+        assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 2);
+        assert_eq!(undo[1].plugin_owner.as_deref(), kept, "second step by {second:?}");
+    }
+}
+
 #[test]
 fn merge_undo_counts_commands_across_a_second_merge() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());

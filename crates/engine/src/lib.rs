@@ -1062,6 +1062,13 @@ impl Snapshot {
         }
     }
 
+    /// The plugin that made every one of `steps`, for the step they become when they are merged:
+    /// none when they had different makers, so that a plugin never owns a step of the user's.
+    pub fn shared_owner(steps: &[Snapshot]) -> Option<String> {
+        let (first, rest) = steps.split_first()?;
+        rest.iter().all(|step| step.plugin_owner == first.plugin_owner).then(|| first.plugin_owner.clone()).flatten()
+    }
+
     /// A copy of this step without its cached model evaluation, so long-lived checkpoints never
     /// retain evaluated body geometry.
     pub(crate) fn clone_without_evaluated(&self) -> Snapshot {
