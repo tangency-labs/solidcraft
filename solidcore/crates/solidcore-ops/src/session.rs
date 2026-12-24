@@ -224,6 +224,22 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
+/// Sets whether this thread's calls from now on are a second try of work whose first result the
+/// body check refused, giving the setting before, for the caller to put back. The answer without
+/// the crossings a curve's solve left out ([`AddedCrossings`], tangency-labs/solidcraft#36862)
+/// leaves out thin gaps, and nobody asked for it when the check refused the first result. So a
+/// second try takes it only where it is held against the dips, and as strictly as the answer with
+/// the crossings ([`settling_contacts_held`]); elsewhere the refusal stands.
+pub fn set_thread_second_try(on: bool) -> bool {
+    SECOND_TRY.with(|c| c.replace(on))
+}
+
+/// Whether this thread's calls are a second try ([`set_thread_second_try`]).
+#[must_use]
+pub fn second_try() -> bool {
+    SECOND_TRY.with(Cell::get)
+}
+
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
 /// putting back the thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
@@ -256,7 +272,13 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 ///
 /// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
-pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+///
+/// In a second try ([`set_thread_second_try`]) nothing is done without them: the first answer is
+/// returned.
+pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if second_try() {
+        return settled(&AddedCrossings::default(), &mut attempt, &stands).0;
+    }
     settling_contacts_held(attempt, stands, |_, _| None)
 }
 
@@ -273,7 +295,8 @@ const HELD_WITHOUT: f64 = 1000.0;
 /// `refuted` gives the refusal of an answer that is wrong at one of those points, and `None` for any
 /// other. A piece of a side that dips through a face and then runs flush with it can be taken for
 /// flush all along: the answer lost the dip, and was a valid body. Such an answer does not stand, and
-/// the one made without the crossings is refused too where it is wrong there.
+/// the one made without the crossings is refused too where it is wrong there: at a dip far from
+/// thin, or in a second try ([`set_thread_second_try`]) at any the answer with them is held against.
 pub fn settling_contacts_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
@@ -295,7 +318,8 @@ pub fn settling_contacts_held<T>(
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
     let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
-    refuted(&without, &deeper(HELD_WITHOUT)).unwrap_or(without)
+    let than = if second_try() { HELD } else { HELD_WITHOUT };
+    refuted(&without, &deeper(than)).unwrap_or(without)
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
@@ -365,7 +389,8 @@ fn settling<T>(
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
 /// more without the plane's crossings that a curve's solve left out ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862) where it was refused after some were added; what it answers then
-/// is returned, as [`settling_contacts`] does. Stopped work is passed on.
+/// is returned, as [`settling_contacts`] does. Stopped work is passed on. In a second try
+/// ([`set_thread_second_try`]) the refusal stands.
 ///
 /// # Errors
 /// Those of `attempt`.
@@ -381,7 +406,8 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     if matches!(
         first,
         Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
-    ) {
+    ) || second_try()
+    {
         return first;
     }
     // (its failure's words and code are not the next answer's)
@@ -842,6 +868,8 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// Whether this thread's calls try work the body check refused again ([`second_try`]).
+    static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread's booleans are a second try ([`settling_latitudes`]).
     static LATITUDE_FROM_AXIS: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
