@@ -5200,6 +5200,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // largest angle; it is relieved now, so they rebuild once, on picked faces too.
         "dogbone-angle-slack-35551".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Remove { .. })
+        && doc.features.iter().any(|x| x.kind.is_sheet())
+        && let Some(rebuilt) = more::rebuilt_of_saved_body(doc, f)
+    {
+        // What it leaves follows from the feature after it too: the sheet of a body kept as it was
+        // saved stays. Designs saved while it went with the body rebuild once.
+        ("remove-keeps-the-sheet-of-a-saved-body", rebuilt).hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
@@ -36978,6 +36986,7 @@ fn eval_feature_kind(
         | FeatureKind::Stitch { .. }
         | FeatureKind::Thicken { .. }
         | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceInset { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::SurfaceExtend { .. }
