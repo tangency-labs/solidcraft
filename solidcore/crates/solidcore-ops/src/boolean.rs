@@ -48,7 +48,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
-use crate::{Error, Order, Result};
+use crate::{Error, Order, PointLocation, Result};
 
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -197,6 +197,62 @@ fn operation(op: BooleanOp) -> BooleanOperation {
         BooleanOp::Subtract => BooleanOperation::Difference,
         BooleanOp::Intersect => BooleanOperation::Intersection,
     }
+}
+
+/// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
+/// boundary of one of the two goes through the other's material or its void, clear of its boundary.
+/// The result's boundary, its material or its void is known there from the two alone. A point that
+/// does not lie so, or that the kernel cannot place, shows nothing.
+///
+/// # Errors
+/// Those of [`Body::locate_points`].
+pub fn refuting_point(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<Option<[f64; 3]>> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
+    let in_result = result.map(|r| r.locate_points(points)).transpose()?;
+    for (i, point) in points.iter().enumerate() {
+        let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
+            continue;
+        };
+        let (on_a, material) = match (of_a, of_b) {
+            (PointLocation::OnBoundary, PointLocation::Inside) => (true, true),
+            (PointLocation::OnBoundary, PointLocation::Outside) => (true, false),
+            (PointLocation::Inside, PointLocation::OnBoundary) => (false, true),
+            (PointLocation::Outside, PointLocation::OnBoundary) => (false, false),
+            _ => continue,
+        };
+        // the boundary of one is the result's where the other leaves it, and else the result
+        // is material (a union) or void there
+        let kept = match op {
+            BooleanOp::Union => !material,
+            BooleanOp::Intersect => material,
+            BooleanOp::Subtract => on_a != material,
+        };
+        let known = match (kept, op) {
+            (true, _) => PointLocation::OnBoundary,
+            (false, BooleanOp::Union) => PointLocation::Inside,
+            (false, _) => PointLocation::Outside,
+        };
+        let found = match &in_result {
+            None => &PointLocation::Outside,
+            Some(located) => match located.get(i) {
+                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => continue,
+                Some(Ok(found)) => found,
+            },
+        };
+        if *found != known {
+            return Ok(Some(*point));
+        }
+    }
+    Ok(None)
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -615,7 +671,10 @@ fn finish_or_refute_empty(
     };
     after_boolean(k, &mut r, carried)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
+            Some(at) => Done::Refused(Error::ToolMissed { at }),
+            None => Done::Body(Box::new(b), outward),
+        }),
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
@@ -701,13 +760,14 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified.
-struct Witnesses(Vec<WitnessCheck>);
+/// The witness checks held across a boolean so an empty answer can be verified, and the second
+/// operand's vertices, which verify an answer that is the first operand whole.
+struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
-            return Ok(Self(Vec::new()));
+            return Ok(Self(Vec::new(), Vec::new()));
         }
         let pairs: &[(&Brep, &Brep, bool)] = match op {
             BooleanOp::Union => &[],
@@ -722,7 +782,43 @@ impl Witnesses {
                 material,
             });
         }
-        Ok(Self(held))
+        let tool = match op {
+            BooleanOp::Union => Vec::new(),
+            BooleanOp::Subtract | BooleanOp::Intersect => vertices(k, b)?,
+        };
+        Ok(Self(held, tool))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
+    /// inside the material of `result`, a difference or an intersection that holds no face but
+    /// the first operand's own (their slots are those below `primary_orig_slots`; the merge
+    /// gives a face it copies in or splits off a new one). Every point of the second operand's
+    /// boundary lies on the result's boundary or outside it, so such a vertex shows the
+    /// operands met and the merge took none of it: a ring cut by a coil that touched its bore
+    /// came back whole. A result with any other face is not looked at, so a cut that made one
+    /// pays nothing.
+    fn tool_missed(&self, k: &Kernel, result: &Brep, primary_orig_slots: u32) -> Option<[f64; 3]> {
+        if self.1.is_empty()
+            || result
+                .faces()
+                .ids()
+                .any(|f| f.index() >= primary_orig_slots)
+        {
+            return None;
+        }
+        self.1
+            .iter()
+            .zip(locate_points_with_tolerances(k, result, &self.1))
+            .find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(true),
+                        ..
+                    })
+                )
+            })
+            .map(|(&(at, _), _)| at)
     }
 
     fn refute(self, k: &Kernel) -> Done {
@@ -1449,6 +1545,44 @@ mod tests {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
     }
 
+    /// #36862: two unit cubes, the second moved by half along x. The middle of the first's end face
+    /// lies in the second, that of its start face clear of it. Each right answer passes at both, one
+    /// that lost its part is shown wrong, and a point on neither boundary shows nothing.
+    #[test]
+    fn a_point_on_one_boundary_shows_a_result_that_lost_its_part() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        let (inside, clear) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5]);
+        let refuted = |op, result: Option<&Body>, points: &[[f64; 3]]| {
+            refuting_point(&a, &b, op, result, points).unwrap()
+        };
+        for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+            let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
+            assert_eq!(refuted(op, right.as_ref(), &[inside, clear]), None);
+        }
+        // the first cube uncut; an overlap and a union that are empty; the first cube for a union
+        assert_eq!(
+            refuted(BooleanOp::Subtract, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, None, &[clear, inside]),
+            Some(clear)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[[0.7, 0.5, 0.5], [3.0; 3]]),
+            None
+        );
+    }
+
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
     /// peg stands in the plate and meets no other. Hub-and-spoke batching combines all 25 apart
     /// pegs side by side first (24 apart unions) and runs a single boolean against the plate,
@@ -1944,6 +2078,40 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// solidcraft#37976: a result that is the first operand whole is refuted by a vertex of the
+    /// second strictly inside it, and by none that lies outside it or on its boundary. A result
+    /// with a face of its own is not looked at.
+    #[test]
+    fn a_whole_first_operand_is_refuted_by_a_tool_vertex_inside_it() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the tool's lowest z: its lower corners lie this high, inside the block's outline
+        let missed = |z: f64, op: BooleanOp, slots: Option<u32>| {
+            let tool = make_box([1.0, 1.0, z], [1.0, 1.0, 8.0]).unwrap();
+            session::run("tool_missed", |k| {
+                let a = block.lock();
+                let b = tool.lock();
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.tool_missed(k, &a, slots.unwrap_or(own))))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            let at = missed(3.0, op, None).unwrap();
+            assert!((at[2] - 3.0).abs() < 1e-12, "{at:?}");
+            assert_eq!(missed(4.0, op, None), None, "on the block's top");
+            assert_eq!(missed(5.0, op, None), None, "over the block");
+            assert_eq!(
+                missed(3.0, op, Some(1)),
+                None,
+                "a result with its own faces"
+            );
+        }
+        assert_eq!(missed(3.0, BooleanOp::Union, None), None);
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.

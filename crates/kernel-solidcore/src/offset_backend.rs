@@ -415,26 +415,10 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
     steps.iter().map(|k| (base * k * 1e6).round() / 1e6).filter(|w| *w > 1e-6 && *w < thickness).collect()
 }
 
-/// The first of `walls` that `builds`. Each is a whole shell, so they are built beside each other
-/// ([`crate::par::map_on_threads`]), and one that builds stops those after it: the answer is the
-/// one of trying them in turn. In turn where the kernel counts its work
-/// ([`solidcraft_smlib::stop::within_polls`]), so that the count stays the same.
+/// The first of `walls` that `builds`, each a whole shell, tried beside each other
+/// ([`crate::par::first_beside`]).
 pub(crate) fn first_that_builds(walls: &[f64], builds: impl Fn(f64) -> bool + Sync) -> Option<f64> {
-    use solidcraft_smlib::stop::{Stop, token};
-    if token().is_some_and(|t| t.counts_polls()) {
-        return walls.iter().copied().find(|w| builds(*w));
-    }
-    let tries: Vec<(f64, Stop)> = walls.iter().map(|w| (*w, Stop::new())).collect();
-    let places: Vec<usize> = (0..tries.len()).collect();
-    let built = crate::par::map_on_threads(&places, places.len(), |&i| {
-        let Some((wall, stop)) = tries.get(i) else { return false };
-        let built = !stop.is_stopped() && stop.within(|| builds(*wall));
-        if built {
-            tries.iter().skip(i + 1).for_each(|(_, later)| later.stop());
-        }
-        built
-    });
-    tries.iter().zip(built).find(|(_, built)| *built == Some(true)).map(|((wall, _), _)| *wall)
+    crate::par::first_beside(walls, |wall| builds(*wall).then_some(*wall))
 }
 
 /// The refusal of a shell of `thickness` with a hint that has been tried: the first of the
