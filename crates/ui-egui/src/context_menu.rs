@@ -347,6 +347,8 @@ pub struct MenuState {
     pub confirm: Option<crate::delete::Pending>,
     /// A selected part has no free joint value for the explicit assembly Move command.
     pub(crate) joint_move_warning: Option<crate::joint_handles::Blocked>,
+    /// Extract to File's full check for the open component menu.
+    pub(crate) extract_trial: ExtractTrial,
     /// Identical copies Extract to File found, waiting to be linked too.
     pub link_copies: Option<crate::linked_source::Copies>,
     /// The Properties window: title and measurements.
@@ -2514,14 +2516,10 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         }
     } else if id != 0 {
         // Offered even when the component can't go, greyed out with the reason (#18623).
-        own.push(
-            act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
-        );
+        own.push(act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         // The part file of a Linked design (`.scprt`), offered only at the top of the design.
         if doc.components.iter().any(|c| c.id == id && c.parent == 0) {
-            own.push(
-                act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
-            );
+            own.push(act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         }
     }
     if id == 0 {
@@ -4154,6 +4152,79 @@ pub fn describe(app: &SolveApp) -> Value {
         // A rename begun in another design is given up at the next frame; never reported for this one.
         "rename": app.menu.rename.as_ref().filter(|r| r.session == app.session.uid).map(|r| r.text.clone()),
     })
+}
+
+/// Extract to File's full check for the component menu last opened: what was asked (the session,
+/// its revision and the component), the answer on its way, and the answer.
+#[derive(Default)]
+pub(crate) struct ExtractTrial {
+    asked: Option<(u64, u64, u64)>,
+    job: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    why: Option<String>,
+}
+
+impl ExtractTrial {
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
+/// Once a frame: while a component's menu is open, ask the full check beside the window, once for
+/// each revision of the design, and take its answer. A change to the design drops both.
+pub(crate) fn refresh_extract_trial(app: &mut SolveApp, ctx: &egui::Context) {
+    let now = (app.session.uid, app.session.revision);
+    if app.menu.extract_trial.asked.is_some_and(|(uid, revision, _)| (uid, revision) != now) {
+        app.menu.extract_trial = ExtractTrial::default();
+    }
+    if app.viewport.context_menu.is_some()
+        && let Target::Component { id } = app.menu.target
+        && id != 0
+        && app.menu.extract_trial.asked != Some((now.0, now.1, id))
+    {
+        // The cheap check's reason needs no trial.
+        let job = if app.session.extract_refusal(id).is_none() { try_extract_beside(&app.session, id) } else { None };
+        app.menu.extract_trial = ExtractTrial { asked: Some((now.0, now.1, id)), job, why: None };
+    }
+    let trial = &mut app.menu.extract_trial;
+    let Some(job) = &trial.job else { return };
+    match job.try_recv() {
+        Ok(why) => {
+            trial.why = why;
+            trial.job = None;
+            ctx.request_repaint();
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => trial.job = None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_extract_beside(session: &solidcraft_engine::Session, id: u64) -> Option<std::sync::mpsc::Receiver<Option<String>>> {
+    let mut copy = session.scratch();
+    // The trial reads the design's links from its folder.
+    copy.path = session.path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("extract-trial".into())
+        .spawn(move || {
+            let _ = tx.send(copy.extract_trial_refusal(id));
+        })
+        .ok()?;
+    Some(rx)
+}
+
+/// No threads on the web: the trial would hold the window, so the entry keeps the cheap check.
+#[cfg(target_arch = "wasm32")]
+fn try_extract_beside(_session: &solidcraft_engine::Session, _id: u64) -> Option<std::sync::mpsc::Receiver<Option<String>>> {
+    None
+}
+
+/// Why Extract to File and Save as Part File are off for component `id`, or `None`: the cheap
+/// check, then the full one once it has answered for the design as it is.
+fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
+    let trial = &app.menu.extract_trial;
+    app.session.extract_refusal(id).or_else(|| trial.why.clone().filter(|_| trial.asked == Some((app.session.uid, app.session.revision, id))))
 }
 
 /// Every entry of a target's menu, its rows first and then what their flyouts hold, level by
