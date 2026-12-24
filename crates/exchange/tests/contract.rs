@@ -390,7 +390,7 @@ fn the_tagged_3mf_export_and_the_snapshot_agree_on_faces() {
         let mut model = Model::new();
         model.evaluate(&doc);
         let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::ThreeMfTagged, "x").unwrap();
+        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::THREE_MF_TAGGED, "x").unwrap();
         let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
         let tagged = face_tags(&bytes);
         assert_eq!(objects.len(), s.bodies.len());
