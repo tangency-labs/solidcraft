@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::{IDENTITY, mat_inverse, mat_mul, rigid};
 use solidcraft_geom::prelude::*;
 
-use super::{occurrence, occurrence_path, valid_position};
+use super::{after_joints, occurrence, occurrence_path, valid_position};
 use crate::params::{bad, vec3};
 use crate::{Result, Session};
 
@@ -282,12 +282,14 @@ fn apply_motion(s: &mut Session, paths: &[Vec<u64>], capture: bool, world_move: 
     // Placements inside a component placed more than once move in every placement of it: the
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
+    let mut placed = Vec::new();
     if capture {
         // An align that moves nothing captures the user's own pending moves only: a shown exploded
         // view's placement stays the view's.
         let updates: Vec<_> = updates.into_iter().filter(|(id, _, _)| !moves_nothing || !crate::cmd::sketch::face::view_entry(s, *id)).collect();
         if !moves_nothing || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
             for (id, next, _) in updates {
+                placed.push((id, next));
                 s.clear_pending_move(id);
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
                     let prev = x.transform;
@@ -309,12 +311,29 @@ fn apply_motion(s: &mut Session, paths: &[Vec<u64>], capture: bool, world_move: 
         s.revision += 1;
     }
 
+    // Joints that hold a placement to something fixed put it back when the design is solved: say
+    // so, as `occurrence.move` does, instead of answering with a move that did not happen.
+    let mut put_back = Vec::new();
+    for (id, next) in placed {
+        let held = after_joints(s, &json!({}), id, next, cmd);
+        if held.reverted
+            && let Some(warning) = held.warning
+        {
+            put_back.push(warning);
+        }
+    }
     let mut reply = json!({
         "occurrences": moved,
         "paths": paths,
         "world_transform": world_move,
         "pending": !capture,
     });
+    if !put_back.is_empty()
+        && let Some(o) = reply.as_object_mut()
+    {
+        o.insert("reverted".into(), json!(true));
+        o.insert("warning".into(), json!(put_back.join(" ")));
+    }
     if !shared.is_empty()
         && let Some(o) = reply.as_object_mut()
     {
