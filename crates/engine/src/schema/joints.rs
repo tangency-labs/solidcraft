@@ -1754,8 +1754,8 @@ pub struct ListJointsParams {
     /// `component.unlock` removes them). Rigid joints between top-level parts stay. Default: false.
     #[serde(default)]
     pub exclude_rigid_groups: Option<bool>,
-    /// Keep only joints that let something move: leave out rigid joints and suppressed joints (a
-    /// suppressed joint places nothing). Default: false.
+    /// Keep only joints that let something move: leave out rigid joints, suppressed joints and
+    /// `inactive` ones (they place nothing). Default: false.
     #[serde(default)]
     pub moving_only: Option<bool>,
     /// Keep only joints with an end at one of these occurrences (by id or name) or at an
@@ -1807,7 +1807,7 @@ pub struct InspectJointParams {
     /// Not used with `joint`.
     #[serde(default)]
     pub exclude_rigid_groups: Option<bool>,
-    /// As `joint.list`'s: leave out rigid and suppressed joints. Not used with `joint`.
+    /// As `joint.list`'s: leave out rigid, suppressed and inactive joints. Not used with `joint`.
     #[serde(default)]
     pub moving_only: Option<bool>,
     /// As `joint.list`'s: only joints with an end at (or inside) one of these occurrences. Not
@@ -2024,6 +2024,10 @@ pub struct InspectedJoint {
     pub kind: JointKind,
     /// Whether the joint is suppressed.
     pub suppressed: bool,
+    /// As in `joint.list`: the joint places nothing now though it isn't suppressed itself. Left
+    /// out when it isn't so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
     /// Whether b's z lies along a's.

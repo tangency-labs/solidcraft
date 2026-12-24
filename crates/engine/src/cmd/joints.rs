@@ -211,7 +211,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ListJointsResult>)
         .params(
         "quiet?, filters (a joint is kept when it passes every one given): kinds?: [types], exclude_rigid?, exclude_rigid_groups? (the rigid \
-         joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid or suppressed joints), \
+         joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid, suppressed or inactive joints), \
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
          that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); inactive?: true (it places nothing now, though suppressed is false: a part it joins is not placed, as when the active configuration suppresses it); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
@@ -721,6 +721,13 @@ pub(crate) fn effective_values(s: &Session, id: u64) -> Option<Vec<Value>> {
     effective_value_list(s, id).map(|list| list.into_iter().map(|v| serde_json::to_value(v).unwrap_or_default()).collect())
 }
 
+/// The design's joints that `active`, its active assembly, is solved with. One that is missing
+/// though it isn't suppressed itself joins a part that is not placed now, or waits for a position
+/// marker that is rolled back (#38976).
+fn solved_joints(active: &Document) -> BTreeSet<u64> {
+    active.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| j.id).collect()
+}
+
 /// Values placed by the solver, including only motion links in the active assembly.
 pub(super) fn active_joint_values(doc: &Document) -> BTreeMap<u64, Vec<f64>> {
     joints::joint_values(&doc.active_assembly().assembly)
@@ -782,10 +789,15 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
     // each other joined group. A pair joined to nothing grounded is a floating chain however its
     // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
     // group, and the reply says which part is joined to nothing.
-    if sol.reaches_ground(top(j.a.occurrence)) || sol.reaches_ground(top(j.b.occurrence)) {
+    let afloat = !sol.reaches_ground(top(j.a.occurrence)) && !sol.reaches_ground(top(j.b.occurrence));
+    let name = occurrence_name(s, top(j.a.occurrence));
+    if j.uses_any_occurrence(&s.doc.inactive_pattern_occurrences()) {
+        let why = "a part it joins is not placed now (the active configuration or its pattern suppresses it, or the timeline is rolled back)";
+        return Some((format!("{}: {why}", j.name), afloat.then_some(name)));
+    }
+    if !afloat {
         return None;
     }
-    let name = occurrence_name(s, top(j.a.occurrence));
     Some((format!("{name} is not connected to anything grounded (ground it, or join it to a grounded part)"), Some(name)))
 }
 
@@ -5392,7 +5404,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let sol = joints::solve(&s.doc, &st);
     let active = s.doc.active_assembly();
     let vals = joints::joint_values(&active.assembly);
-    let taken: BTreeSet<u64> = active.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| j.id).collect();
+    let solved_ids = solved_joints(&active);
     // Each row's frames from lookups made once: a search of the design for each took seconds.
     let origins = joints::OriginResolver::new(&s.doc, &st);
     let js: Vec<ListedJoint> = s
@@ -5402,7 +5414,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter(|j| {
             let ends = filter::ends(j);
-            let row = filter::Row { kind: j.kind, suppressed: j.suppressed, ends: &ends, holds_contents: groups.contains_key(&j.id) };
+            let row = filter::Row { kind: j.kind, suppressed: !solved_ids.contains(&j.id), ends: &ends, holds_contents: groups.contains_key(&j.id) };
             let keep = rows.keeps(&row);
             if !keep {
                 filter::omit(&mut omitted, j.kind);
@@ -5435,7 +5447,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 angle: expr::round_reported(j.angle.to_degrees()),
                 offset_axis_world: frame_a.as_ref().map(|f| f.z),
                 suppressed: j.suppressed,
-                inactive: !j.suppressed && !taken.contains(&j.id),
+                inactive: !j.suppressed && !solved_ids.contains(&j.id),
                 visible: s.joint_visible(j.id),
                 frame_a,
                 frame_b: world(&j.b, false),
