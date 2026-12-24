@@ -5,7 +5,7 @@
 //! it can't be read, that part stays out of the way and the rest opens:
 //! - a feature this build can't read keeps its place on the timeline as
 //!   [`FeatureKind::NewerFileFeature`](crate::FeatureKind::NewerFileFeature), which reports an error when evaluated;
-//! - a parameter it can't read is left out;
+//! - a parameter or a point cloud it can't read is left out;
 //! - any other top-level section it can't read is left out whole;
 //! - a field it doesn't know, which typed reading would drop, is noticed by comparing the file
 //!   with what was read.
@@ -42,6 +42,10 @@ const FOREIGN_TAG: &str = "newer_file_feature";
 const CORE: [&str; 3] = ["name", "params", "features"];
 /// Fields a design container adds beside what a design holds; not unknown to this build.
 const CONTAINER_ONLY: [&str; 6] = ["step_blob", "mesh_blob", "image_blob", "points_blob", "hdr_blob", "texture_blob"];
+
+/// The longest list of point clouds read one at a time to find those this build can't read. A
+/// longer one is left out whole.
+const MAX_CLOUD_TRIES: usize = 1_000;
 
 /// A feature as a newer build wrote it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,6 +143,7 @@ pub(crate) fn read(
     if let Some(object) = upgraded.as_object_mut() {
         object.remove("plugin_data");
     }
+    leave_read_parts(&mut upgraded);
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.
@@ -150,6 +155,22 @@ pub(crate) fn read(
     }
     doc.newer_file = Some(Arc::new(file));
     Ok(doc)
+}
+
+/// Take out of `upgraded` the names of the parts a container's reader reads an import's records and
+/// a point cloud's numbers from. Not in [`CONTAINER_ONLY`], which goes for every record: a newer
+/// build may use these names in a record where this build doesn't read them, and there they are
+/// unknown fields to keep.
+fn leave_read_parts(upgraded: &mut Value) {
+    let mut leave = |section: &str, field: &str, read: fn(&Value) -> bool| {
+        for record in upgraded.get_mut(section).and_then(Value::as_array_mut).into_iter().flatten().filter(|record| read(record)) {
+            if let Some(record) = record.as_object_mut() {
+                record.remove(field);
+            }
+        }
+    };
+    leave("features", "records_blob", |feature| feature.get("type").and_then(Value::as_str) == Some("import"));
+    leave("point_clouds", "complex_blob", |_| true);
 }
 
 /// Why a design a newer build saved can't be read at all, with the hint to update.
@@ -196,6 +217,21 @@ fn salvage(
             }
         });
     }
+    // So does a point cloud it can't read, when that is what the section doesn't read for.
+    if let Some(Value::Array(clouds)) = top.get_mut("point_clouds")
+        && clouds.len() <= MAX_CLOUD_TRIES
+        && piece("point_clouds", &json!(clouds)).is_err()
+    {
+        let mut at = 0;
+        clouds.retain(|cloud| {
+            let read = piece("point_clouds", &json!([cloud]));
+            if let Err(why) = &read {
+                file.keep_record("point_clouds", at, cloud.clone(), cloud_note(cloud, &why.to_string()));
+            }
+            at += 1;
+            read.is_ok()
+        });
+    }
     // Any other section, by itself.
     leave_out_unreadable(top, file, "design", piece);
     if !top.get("name").is_some_and(Value::is_string) {
@@ -205,6 +241,12 @@ fn salvage(
         top.entry(key).or_insert_with(|| json!([]));
     }
     read_around(top, file, &CORE, "design", |top: &Map<String, Value>| format::decode(Value::Object(top.clone()), version, applied, drawing_text))
+}
+
+/// How the notice names a point cloud, as the file has it, that this build can't read.
+pub fn cloud_note(cloud: &Value, why: &str) -> String {
+    let name = cloud.get("name").and_then(Value::as_str).unwrap_or("unnamed");
+    format!("point cloud `{name}` ({})", short(why, "design"))
 }
 
 fn feature_note(feature: &Value, why: &str) -> String {

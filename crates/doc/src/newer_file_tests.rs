@@ -182,6 +182,19 @@ fn a_parameter_that_doesnt_read_is_left_out_named_and_kept() {
     assert!(names.contains(&json!("future")) && names.contains(&json!("depth")), "{names:?}");
 }
 
+/// A part's name is left out of the comparison only where this build reads the part.
+#[test]
+fn a_part_named_where_this_version_doesnt_read_it_is_kept() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    file["features"][1]["records_blob"] = json!("blobs/1.records");
+    file["features"][1]["complex_blob"] = json!("blobs/2.complex");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert_eq!(*said, ["field `features[Pad].complex_blob`", "field `features[Pad].records_blob`"]);
+    assert_eq!(saved(&opened)["features"][1], file["features"][1]);
+}
+
 #[test]
 fn what_cant_go_back_after_an_edit_is_said() {
     let mut file = saved(&design());
