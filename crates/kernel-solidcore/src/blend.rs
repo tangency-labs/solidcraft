@@ -1641,12 +1641,38 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
     match chamfer_in_one_go(body, edges, distance) {
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => or_refused(e, || {
             attempts::run_opt("app.chamfer.lone_chamfers_in_turn", || {
-                let built = lone_blends_in_turn(body, edges, distance, |out, at, _| Ok((chamfer_in_one_go(out, at, distance)?, Vec::new())))?;
+                let built = lone_blends_in_turn(body, edges, distance, |out, at, stands_for| {
+                    let next = chamfer_in_one_go(out, at, distance)?;
+                    if let [i] = stands_for
+                        && let Some(&pick) = edges.get(*i)
+                    {
+                        apart_from_the_others([body, &chamfer_in_one_go(body, &[pick], distance)?], [out, &next])?;
+                    }
+                    Ok((next, Vec::new()))
+                })?;
                 Ok(built.map(|(b, _)| b))
             })
         }),
         out => out,
     }
+}
+
+/// Whether a chamfer built in turn ([`lone_blends_in_turn`]) is the chamfer it is alone: it
+/// changes the volume of the body the others left (`in_turn`, before and after it) by what it
+/// changes that of the body picked on (`alone`, the same). Where another chamfer took part of the
+/// face it runs up (a wall's foot and rim, whose legs together are longer than the wall), it is
+/// cut off there, and the part would depend on which came first: refused, so that SMLib's refusal
+/// of the picks together stands.
+fn apart_from_the_others(alone: [&Body; 2], in_turn: [&Body; 2]) -> Result<()> {
+    let change = |[before, after]: [&Body; 2]| -> Result<(f64, f64)> {
+        let before = crate::measure(before)?.volume;
+        Ok((crate::measure(after)?.volume - before, before.abs()))
+    };
+    let ((alone, size), (in_turn, _)) = (change(alone)?, change(in_turn)?);
+    if (alone - in_turn).abs() <= 1e-7 * size {
+        return Ok(());
+    }
+    Err(KernelError::Failed("a chamfer built after the others is cut off by one of them".into()))
 }
 
 /// [`chamfer_carrying_face`] in one go: SMLib's chamfers of `edges`, or where it refuses them,
@@ -1723,7 +1749,13 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
             attempts::run_opt("app.chamfer_sides.lone_chamfers_in_turn", || {
                 let built = lone_blends_in_turn(body, edges, chamfer_reach(d1, side), |out, at, stands_for| {
                     let along: Vec<Vec3> = stands_for.iter().filter_map(|&i| firsts.get(i).copied()).collect();
-                    Ok((chamfer_sides_each_carrying(out, at, d1, side, &along)?, Vec::new()))
+                    let next = chamfer_sides_each_carrying(out, at, d1, side, &along)?;
+                    if let [i] = stands_for
+                        && let Some(&pick) = edges.get(*i)
+                    {
+                        apart_from_the_others([body, &chamfer_sides_each_carrying(body, &[pick], d1, side, &along)?], [out, &next])?;
+                    }
+                    Ok((next, Vec::new()))
                 })?;
                 Ok(built.map(|(b, _)| b))
             })
@@ -3149,6 +3181,34 @@ mod tests {
         let want = 2.0 * 20.0 * section + turn + 15.0;
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+    }
+
+    /// The foot and the rim of one wall, picked together with legs that overlap on it, stay refused:
+    /// one after the other they give two different parts. The block is 40 x 30 x 10 with a pocket
+    /// 20 x 14 x 4 and a slot through its floor that leaves `strip` of it along the walls. By hand
+    /// the two chamfers of `d` are independent while `2 d <= 4`: at 1.5 over a strip of 1 the foot
+    /// adds 20 (1.125 - 0.125) and the rim takes 20 x 1.125, 9440 - 2.5.
+    #[test]
+    fn a_walls_foot_and_rim_chamfered_past_each_other_stay_refused() {
+        let block = |strip: f64| {
+            let b = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+            let pocket = crate::box_solid(Vec3::new(10.0, 8.0, 6.0), Vec3::new(30.0, 22.0, 15.0)).unwrap();
+            let slot = crate::box_solid(Vec3::new(10.0, 8.0 + strip, -1.0), Vec3::new(30.0, 22.0 - strip, 8.0)).unwrap();
+            let b = crate::ops::boolean(&b, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+            crate::ops::boolean(&b, &slot, crate::BoolOp::Cut).unwrap().unwrap()
+        };
+        let [foot, rim] = [Vec3::new(20.0, 8.0, 6.0), Vec3::new(20.0, 8.0, 10.0)];
+        for at in [[foot, rim], [rim, foot]] {
+            let apart = chamfer_carrying_face(&block(1.0), &at, 1.5).unwrap();
+            let got = crate::measure(&apart).unwrap().volume;
+            assert!((got - 9437.5).abs() < 1e-6, "{at:?}: {got}");
+            for d in [2.5, 3.5] {
+                let equal = chamfer_carrying_face(&block(4.0), &at, d);
+                assert!(matches!(equal, Err(KernelError::TooLarge(_))), "{at:?}, {d}: {:?}", equal.as_ref().err());
+                let two = chamfer_sides_carrying_face(&block(4.0), &at, 1.5, ChamferSide::Distance(d), false);
+                assert!(matches!(two, Err(KernelError::TooLarge(_))), "{at:?}, 1.5 by {d}: {:?}", two.as_ref().err());
+            }
+        }
     }
 
     /// A round likewise: rounded 5.29 its contact on the plate's front face stays short of x 32.5
