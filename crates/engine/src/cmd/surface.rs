@@ -10218,16 +10218,16 @@ mod tests {
     /// A trim by a tool is cut again when the sheet's part or the tool's part moves after it
     /// (#31859): the floor is 0…10 × 0…10 and the tool stands at x = 3, so it keeps 70. The floor
     /// moved 2 mm along x is cut at its own x = 1 (90); the tool moved 2 mm cuts at x = 5 (50).
-    /// A tool face is picked at a point: turned 30 deg about that point it is still there, and the
-    /// cut leans (the piece reaches x = 3 - 5 tan 30); slid 2 mm off it, the face is not found and
-    /// the floor stays whole, as when the file is rebuilt.
+    /// A tool face is named when it is picked (#38548), so it is cut at x = 5 as well when its part
+    /// moves 2 mm: x 5…10 by y 0…10 is 50. Turned 30 deg about the picked point, the cut leans (the
+    /// piece reaches x = 3 - 5 tan 30).
     #[test]
     fn a_trim_by_a_tool_follows_the_sheets_part_and_the_tools_part_moved_after_it() {
         for (form, moved, want) in [
             ("body", "FloorPart", Some(90.0)),
             ("body", "ToolPart", Some(50.0)),
             ("face", "FloorPart", Some(90.0)),
-            ("face", "ToolPart", Some(100.0)),
+            ("face", "ToolPart", Some(50.0)),
             ("face", "ToolPart turned", Some(70.0)),
             ("curves", "FloorPart", None),
         ] {
@@ -10278,6 +10278,37 @@ mod tests {
                 assert!((got - want).abs() < 1e-6, "{form}, {moved} moved: {got} vs {want}");
             }
         }
+    }
+
+    /// A trim saved before its tool face was named (#38548) has only the picked point, and opens with
+    /// the result it had: the floor 0…10 × 0…10 is cut at x = 3 (70). With the tool's part moved 2 mm
+    /// no face of the tool is at that point, so the trim asks for one and the floor stays whole (100).
+    #[test]
+    fn a_trim_by_a_tool_face_saved_without_its_name_does_not_follow_the_tools_part() {
+        let mut made = Session::default();
+        sheet(&mut made, "XY", "Floor", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut made, "component.create", json!({"name": "ToolPart", "grounded": false}));
+        run(&mut made, "sketch.create", json!({"plane": "XY", "name": "Wall sketch"}));
+        let line = run(&mut made, "sketch.line", json!({"points": [[3, -5], [3, 15]]}));
+        let ids = line["created"]["curves"].clone();
+        run(&mut made, "sketch.finish", json!({}));
+        run(&mut made, "surface.extrude", json!({"sketch": "Wall sketch", "curves": ids, "start_offset": -5, "distance": 10, "body_name": "Wall"}));
+        run(&mut made, "component.activate", json!({"component": "root"}));
+        let tool = json!({"body": "Wall", "point": [3, 5, 0]});
+        run(&mut made, "surface.trim", json!({"body": "Floor", "tool": tool, "keep": [6, 5, 0], "name": "Cut"}));
+        let mut saved: Value = serde_json::from_str(&made.doc.to_json()).unwrap();
+        for feature in saved["features"].as_array_mut().unwrap() {
+            feature.as_object_mut().unwrap().remove("face_names");
+        }
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        let cut = s.doc.find_feature("Cut").unwrap().id;
+        assert!(s.doc.find_feature("Cut").unwrap().face_names.is_empty());
+        assert_eq!(s.model.result(cut).unwrap().error, None);
+        assert!((area(&s, "Floor") - 70.0).abs() < 1e-6, "opened: {}", area(&s, "Floor"));
+        run(&mut s, "occurrence.move", json!({"occurrence": "ToolPart:1", "space": "world", "translate": [2, 0, 0]}));
+        assert!((area(&s, "Floor") - 100.0).abs() < 1e-6, "tool moved: {}", area(&s, "Floor"));
+        let fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&fresh, "Floor") - 100.0).abs() < 1e-6, "opened again: {}", area(&fresh, "Floor"));
     }
 
     /// The faces of a sheet in a moved part keep their names through a trim by a tool (#31859): the
