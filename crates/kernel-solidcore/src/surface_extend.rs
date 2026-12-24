@@ -5611,7 +5611,7 @@ mod tests {
         let e = opts_err(&s, &[end_on_x(30.0, 5.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&apart), true));
         assert!(e.contains("never meets the extension"), "{e}");
         let e = opts_err(&s, &[end_on_x(30.0, 5.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&base), true));
-        assert!(e.contains("doesn't cut the extension"), "{e}");
+        assert!(e.contains("the target crosses the sheet itself"), "{e}");
     }
 
     /// A side run on free past a corner and back into the face it stands on is refused. The base
@@ -5671,7 +5671,7 @@ mod tests {
         let s = with_strips(&plate(), 30.0, 5.0, 15.0, 8.0);
         let along = SplitTool::Plane(Plane::from_normal(Vec3::new(22.0, 0.0, 0.0), Vec3::X).unwrap());
         let e = opts_err(&s, &[end_on_x(30.0, 5.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&along), true));
-        assert!(e.contains("doesn't cut the extension"), "{e}");
+        assert!(e.contains("the target crosses the sheet itself"), "{e}");
     }
 
     /// Up to a target that crosses the sheet itself, an extension never makes the sheet shorter
