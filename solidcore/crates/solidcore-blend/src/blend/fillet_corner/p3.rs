@@ -1562,17 +1562,37 @@ impl FilletCorner {
                         // tangentially, its walls and cliffs split there by smooth edges (a
                         // mirrored or revolved boss on its plate): the section runs on through
                         // the vertex and the cliff, continued, trims the blend
-                        _ if can_join_at_cliff => super::topology::join::tangent_cliff_join(
-                            k,
-                            b,
-                            vertex,
-                            solver_eus,
-                            &all_eus,
-                            tan_tol_deg,
-                        )?
-                        .map(|event| {
-                            blend_corner(FilletCornerKind::NByTwo, event, BlendEnd::OnEndFace)
-                        }),
+                        _ if can_join_at_cliff => {
+                            if let Some(event) = super::topology::join::tangent_cliff_join(
+                                k,
+                                b,
+                                vertex,
+                                solver_eus,
+                                &all_eus,
+                                tan_tol_deg,
+                            )? {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    event,
+                                    BlendEnd::OnEndFace,
+                                ))
+                            } else if solver_eus.iter().all(|&eu| constant_offsets(eu))
+                                && pinched_among_tangent_faces(k, b, vertex, &all_eus, tan_tol_deg)?
+                            {
+                                // Not upstream (#37786): the pinch above where the edges between
+                                // the blends are sharp but fade out at the vertex too, as an
+                                // earlier pair of chamfers' edges do where two creases cross
+                                let mut c = blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::Turn,
+                                    BlendEnd::OnEndFace,
+                                );
+                                c.pinch = true;
+                                Some(c)
+                            } else {
+                                None // MSG: Corner Case Not Implemented
+                            }
+                        }
                         _ => None, // MSG: Corner Case Not Implemented
                     }
                 }
@@ -3437,6 +3457,26 @@ fn pinched_across_smooth_edges(
     }
     let normal_tol_deg = tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
     for eu in blended {
+        if !p1::check_nx1_degeneracy_status_tol(k, b, vertex, eu, normal_tol_deg)?.unwrap_or(false)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the faces on both sides of every edge at `vertex` are tangent to each other there,
+/// so that two blends of constant offsets shrink to it whatever edges stand between them
+/// (#37786). An edge whose faces' normals cannot be read is not taken as tangent.
+fn pinched_among_tangent_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    all_eus: &[EdgeuseId],
+    tol_deg: f64,
+) -> Result<bool> {
+    let normal_tol_deg = tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
+    for &eu in all_eus {
         if !p1::check_nx1_degeneracy_status_tol(k, b, vertex, eu, normal_tol_deg)?.unwrap_or(false)
         {
             return Ok(false);
