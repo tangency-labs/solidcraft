@@ -114,10 +114,8 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl crate::dialog
         return;
     };
     let key = chord.shown_label();
-    if matches!(d.kind, Kind::Move { .. }) {
-        let label = tr!("pick_snap.through", key = &key);
-        host.show([Field::toggle("move_pick_through", &label, &mut d.move_pick_through)]);
-    }
+    let label = tr!("pick_snap.through", key = &key);
+    host.show([Field::toggle("move_pick_through", &label, &mut d.point_pick_through)]);
     if visible_markers(app, Some(d)).next().is_some() {
         let hint = if app.viewport.holding_points { tr!("pick_snap.held").to_string() } else { tr!("pick_snap.hold", key = &key) };
         host.show([Field::hint("point_snap_help", &hint)]);
@@ -131,9 +129,9 @@ pub(crate) fn holding(app: &SolveApp, keep: bool) -> bool {
         && app.dialog.as_ref().is_some_and(|d| placement(d) && takes(app, d) && visible_markers(app, Some(d)).next().is_some())
 }
 
-/// In Move/Copy, Shift-click selects the body in front unless the user opts in (#14205).
+/// Holding keeps the markers. Only an explicit choice lets them win through a body (#26147).
 pub(crate) fn pick_through(app: &SolveApp) -> bool {
-    app.viewport.holding_points && app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, Kind::Move { .. }) || d.move_pick_through)
+    app.viewport.holding_points && app.dialog.as_ref().is_some_and(|d| d.point_pick_through)
 }
 
 /// Even with pick-through enabled, Shift-click on a visible face centre selects the body.

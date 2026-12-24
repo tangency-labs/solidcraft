@@ -1037,8 +1037,8 @@ pub struct Dialog {
     pub preview_enabled: bool,
     /// Which snap markers to offer for successive point picks in this dialog.
     pub(crate) point_snap_filter: usize,
-    /// Let a held Move/Copy point take precedence over selecting the body in front.
-    pub(crate) move_pick_through: bool,
+    /// Allow a held snap point behind a body to be picked in this dialog only.
+    pub(crate) point_pick_through: bool,
     /// Preserve Apply intent across asynchronous evaluation; never a command parameter.
     repeat_after_apply: bool,
     /// Parameters the dialog doesn't show but the command needs (kept when editing).
@@ -1562,7 +1562,7 @@ impl Dialog {
             reset_scroll: true,
             preview_enabled: true,
             point_snap_filter: 0,
-            move_pick_through: false,
+            point_pick_through: false,
             repeat_after_apply: false,
             preselection: None,
             extra: serde_json::Map::new(),

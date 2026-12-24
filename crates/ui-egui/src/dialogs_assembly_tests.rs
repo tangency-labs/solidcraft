@@ -7528,3 +7528,15 @@ fn the_cylinder_midpoint_carries_its_direction_into_a_joint() {
     assert!(snap.at.dist(mid) < 1e-9 && snap.z.x.abs() > 1. - 1e-9, "{snap:?}");
     assert!(snap.param.get("point").is_some() && snap.param.get("circle").is_none());
 }
+
+#[test]
+fn joint_origin_picks_a_covered_center_only_with_pick_through_enabled() {
+    for through in [false, true] {
+        let h = crate::test_support::pick_covered_plate_center("joint.origin", through);
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        let [item] = picked.as_slice() else { panic!("expected one joint origin, got {picked:?}") };
+        let origin = picked_snap(&h.app, item).unwrap();
+        let expected = if through { Vec3::new(30., 20., 10.) } else { Vec3::new(33., 20., 14.) };
+        assert!(origin.at.dist(expected) < 1e-6, "through = {through}, picked {item:?} at {:?}", origin.at);
+    }
+}

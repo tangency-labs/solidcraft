@@ -926,3 +926,19 @@ fn measure_explains_holding_snap_points_and_the_held_state() {
     assert!(!shown(&h, held) && !shown(&h, &hint));
     assert!(!shown(&h, crate::tr!("pick_snap.filter")));
 }
+
+#[test]
+fn measure_picks_a_covered_center_only_with_pick_through_enabled() {
+    for through in [false, true] {
+        let h = crate::test_support::pick_covered_plate_center("inspect.measure", through);
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        if through {
+            assert!(
+                matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Plate" && point.dist(cad_values::Vec3::new(30., 20., 10.)) < 1e-6),
+                "{picked:?}"
+            );
+        } else {
+            assert!(matches!(picked.as_slice(), [Sel::Face { body, .. }] if body == "Cap"), "{picked:?}");
+        }
+    }
+}

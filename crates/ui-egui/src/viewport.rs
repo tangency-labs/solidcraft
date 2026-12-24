@@ -8275,7 +8275,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let edge_near = beste.v.iter().map(|x| x.0.0).fold(curve_near, f32::min);
     // Like a vertex, a woken point behind the nearest face or cut away by the section is not
     // picked. A centre inside its own face or an axis midpoint inside its body can
-    // be picked. Holding the offered points also reaches them through another body.
+    // be picked. Only the tool's pick-through option lets held points cross another body.
     // The clipping plane still applies, as does each body's visibility.
     let own_face_in_front = cap.is_none()
         && matches!(&bestf, Some((_, Hit::Face { body, index, .. })) if [&app.viewport.woken.item, &app.viewport.woken.face].into_iter().flatten().any(|w| matches!(w, Sel::Face { body: wb, index: wi, .. } if body == wb && index == wi)));
@@ -8296,8 +8296,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .fold(f32::INFINITY, f32::min);
     // A held marker directly under the pointer wins even if a vertex projects to
     // the same spot. Further away, keep the usual edge and point priorities.
-    let through = crate::snap_wake::pick_through(app);
-    let on_held = |dd: f32| through && dd < crate::snap_wake::ON;
+    let through_snap = crate::snap_wake::pick_through(app);
+    let on_held = |dd: f32| through_snap && dd < crate::snap_wake::ON;
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()
         .filter(|(dd, h, kind)| {
@@ -8312,7 +8312,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 && cap.is_none()
                 && matches!(&bestf, Some((_, Hit::Face { body: front, .. })) if front == body);
             visible(*point, point_slack(body))
-                || (kept(*point) && (through || inside_wall || (own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre)))
+                || (kept(*point) && (through_snap || inside_wall || (own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre)))
         })
         // A sketch or construction point as near (within a point) normally comes first.
         .partition(|(dd, ..)| on_held(*dd) || *dd + 1.0 < point_near);

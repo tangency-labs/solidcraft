@@ -4874,7 +4874,7 @@ fn held_rim_center_only_takes_priority_through_the_cylinder_wall() {
         let mut h = cylinder_picking_from();
         h.app.fit_view();
         h.settle();
-        h.app.dialog.as_mut().unwrap().move_pick_through = true;
+        h.app.dialog.as_mut().unwrap().point_pick_through = true;
         let Some(Sel::Edge { body, index, point }) = crate::dialogs::edge_sel(&h.app.session, Vec3::new(8., 0., z)) else { panic!("no rim at {z}") };
         h.app.viewport.hover = Some(crate::viewport::Hit::Edge { body, index, mid: point, point });
         crate::snap_wake::update(&mut h.app, &[], false, None);
@@ -4958,10 +4958,10 @@ fn holding_snap_points_reaches_a_target_behind_the_front_face() {
         let mut h = holed_plate_picking_from();
         h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body","body_name":"Cap"})).unwrap();
         h.settle();
-        assert!(!h.app.dialog.as_ref().unwrap().move_pick_through);
+        assert!(!h.app.dialog.as_ref().unwrap().point_pick_through);
         if through {
             h.step(&json!({"click":{"handle":"dialog:Pick through bodies with Shift"}})).unwrap();
-            assert!(h.app.dialog.as_ref().unwrap().move_pick_through);
+            assert!(h.app.dialog.as_ref().unwrap().point_pick_through);
         }
         h.app.viewport.hover = Some(face_hit(&h, Vec3::new(12., 15., 10.)));
         crate::snap_wake::update(&mut h.app, &[], false, None);
