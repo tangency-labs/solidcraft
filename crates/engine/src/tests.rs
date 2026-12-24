@@ -2462,7 +2462,6 @@ mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
 mod drafted_off_xy_saved;
 mod elliptic_shell_far_out_saved;
-mod extrude_crossing_itself;
 mod fillet_cone_run_out_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
@@ -2516,6 +2515,7 @@ mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod outline_crossing_itself;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;

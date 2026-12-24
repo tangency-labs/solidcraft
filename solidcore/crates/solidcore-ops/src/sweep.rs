@@ -5460,4 +5460,70 @@ mod tests {
             ]
         );
     }
+
+    /// An outline whose first curve crosses its last line 7e-4 from their corner (tangency-labs/
+    /// solidcraft#39380) is refused by every sweep that turned it inside out; with that curve's
+    /// short handle moved clear of the line the same calls build.
+    #[test]
+    fn an_outline_crossing_itself_beside_a_corner_is_refused_not_turned_inside_out() {
+        let outline = |clear: bool, z: f64| -> Vec<Curve> {
+            let [a, b] = if clear {
+                [[6.6, 17.0], [8.5, 1.2]]
+            } else {
+                [[6.9924, 17.5739], [9.9967, 1.023]]
+            };
+            let cubic = |points: [[f64; 2]; 4]| Curve::Nurbs {
+                degree: 3,
+                points: points.iter().map(|p| [p[0], p[1], z, 1.0]).collect(),
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            };
+            vec![
+                cubic([[6.977, 17.617], a, [5.559, 16.596], [5.687, 14.603]]),
+                cubic([
+                    [5.687, 14.603],
+                    [5.664, 10.592],
+                    [4.789, 8.287],
+                    [3.731, 3.593],
+                ]),
+                cubic([[3.731, 3.593], [6.75, 1.984], b, [10.053, 0.914]]),
+                Curve::Line {
+                    start: [10.053, 0.914, z],
+                    end: [6.977, 17.617, z],
+                },
+            ]
+        };
+        let turned = |clear, angle| {
+            revolve(
+                &outline(clear, 0.0),
+                [-30.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                angle,
+                true,
+            )
+        };
+        let up = [0.0, 0.0, 1.0];
+        let made = |clear| {
+            [
+                (
+                    "extrude",
+                    extrude(&outline(clear, 0.0), up, 2.0, 0.0, DraftCorner::default(), true),
+                ),
+                ("quarter turn", turned(clear, PI / 2.0)),
+                ("whole turn", turned(clear, 2.0 * PI)),
+                (
+                    "loft",
+                    loft(&[outline(clear, 0.0), outline(clear, 10.0)], 1, true),
+                ),
+            ]
+        };
+        for (what, crossing) in made(false) {
+            assert!(
+                matches!(&crossing, Err(Error::Refused { reason, .. }) if *reason == CROSSES_ITSELF),
+                "{what}: {crossing:?}"
+            );
+        }
+        for (what, clear) in made(true) {
+            assert!(clear.is_ok(), "{what}: {clear:?}");
+        }
+    }
 }
