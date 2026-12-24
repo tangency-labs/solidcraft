@@ -15,7 +15,8 @@ use solidcore::math::det;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::math::CPoint;
 use solidcore::surface::implicit::Implicit;
-use solidcore::surface::recognise::analytic_of_form;
+use solidcore::surface::recognise::{analytic_of_form, torus_of, ProvedTorus};
+use solidcore::surface::surface::Surface;
 
 /// A frame tilted off every world axis: its axis along (1, 2, 3), its x square to it.
 fn tilted() -> (Vec3, Vec3, Vec3) {
@@ -164,6 +165,72 @@ fn a_torus_form_is_its_torus() {
     };
     assert!(axis_along(axis) && (c - centre).length() <= 1e-8, "{r:?}");
     assert!(close(major, 10.0, 10.0) && close(minor, 2.0, 10.0), "{r:?}");
+}
+
+/// A turned barrel's side: the meridian arc of radius 24 about the point 10 across the axis,
+/// from its point farthest out (14 from the axis) through 60 degrees, to 24 cos 60° - 10 = 2
+/// from the axis at height 24 sin 60°. Its control points are the arc's ends and the meeting
+/// of its end tangents, 24 / cos 30° from the arc's centre at 30 degrees, of weight cos 30°.
+/// It is the torus of ring radius 10 and tube radius 24 on the part past the axis from its
+/// tube's centre (each point 24 from the ring point across the axis), proved on the form; a
+/// ring torus's form lies on its tube centre's side.
+#[test]
+fn a_lemon_form_is_its_torus_past_the_axis() {
+    let k = Kernel::default();
+    let centre = Vec3::new(5.0, -5.0, 100.0);
+    let (s30, c30) = det::sin_cos(30.0_f64.to_radians());
+    let (r, c0) = (24.0, -10.0);
+    let lemon = revolve(
+        centre,
+        &[
+            (c0 + r, 0.0, 1.0),
+            (c0 + r, r * s30 / c30, c30),
+            (c0 + r * (2.0 * c30 * c30 - 1.0), r * 2.0 * s30 * c30, 1.0),
+        ],
+        2,
+    );
+    let ring = revolve(centre, &arc(10.0, 0.0, 2.0), 2);
+    for (form, major, minor, past) in [(lemon, 10.0, 24.0, true), (ring, 10.0, 2.0, false)] {
+        let found = torus_of(&k, &Surface::from(form)).unwrap();
+        let Some(ProvedTorus {
+            implicit:
+                Implicit::Torus {
+                    centre: c,
+                    axis,
+                    major: m,
+                    minor: n,
+                },
+            past_axis,
+        }) = found
+        else {
+            panic!("not a torus: {found:?}");
+        };
+        assert!(
+            axis_along(axis) && (c - centre).length() <= 1e-8,
+            "{found:?}"
+        );
+        assert!(close(m, major, 10.0) && close(n, minor, 10.0), "{found:?}");
+        assert_eq!(past_axis, past, "{found:?}");
+    }
+}
+
+/// A torus's form with the middle control point of its meridian moved 1e-6 out is a conic's
+/// arc turned about the axis, not a circle's: within a tolerance that covers the move it is
+/// the torus, and proved, it is none.
+#[test]
+fn a_form_near_a_torus_is_no_torus() {
+    let k = Kernel::default();
+    let centre = Vec3::new(5.0, -5.0, 100.0);
+    let mut meridian = arc(10.0, 0.0, 2.0);
+    meridian[1].0 += 1e-6;
+    let form = revolve(centre, &meridian, 2);
+    let loose = analytic_of_form(&k, &form, 1e-4).unwrap().unwrap();
+    assert!(
+        !loose.exact && matches!(loose.implicit, Implicit::Torus { .. }),
+        "{loose:?}"
+    );
+    let proved = torus_of(&k, &Surface::from(form)).unwrap();
+    assert!(proved.is_none(), "{proved:?}");
 }
 
 #[test]

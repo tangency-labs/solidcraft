@@ -34,6 +34,8 @@
 //! | [`analytic_of`]      | (none)   |
 //! | [`analytic_of_form`] | (none)   |
 //! | [`Recognised`]       | (none)   |
+//! | [`torus_of`]         | (none)   |
+//! | [`ProvedTorus`]      | (none)   |
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -182,6 +184,83 @@ pub fn analytic_of_form(k: &Kernel, form: &BSplineSurface, tol: f64) -> Result<O
         }));
     }
     Ok(None)
+}
+
+/// A torus a surface is, proved on it ([`torus_of`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProvedTorus {
+    /// The torus ([`Implicit::Torus`]): its centre, its axis, its ring's radius (above 0)
+    /// and its tube's.
+    pub implicit: Implicit,
+    /// Whether the surface lies on the part of the torus past its axis from its tube's
+    /// centre: the lemon of a spindle torus (its tube wider than its ring), each of whose
+    /// points is the tube's radius from the ring point across the axis.
+    pub past_axis: bool,
+}
+
+/// The torus the surface `s` is: its NURBS form's own, the torus [`AnalyticSupport::derive`]
+/// reads off the form's rational quadratic circles, proved on the form to the rounding of
+/// its stored points ([`lies_on`]), with numbers within [`NUMBERS_REL`] of its size. These
+/// are [`analytic_of_form`]'s proof and bound for a torus, with no candidate fitted first:
+/// that fit takes only a ring radius above 0, and a lemon's meridian circle has its centre
+/// across the axis. A form that only comes near a torus is none, however near.
+///
+/// The part of the torus the form lies on is read as the torus's own conventions read it
+/// (`Torus::conventions_on`): a point of the torus is on its tube centre's side exactly where
+/// its distance from the centre, squared, is above `r² − R²`, which is read at the form's
+/// sample point farthest from the axis, the one farthest from where the two parts meet.
+///
+/// `None` for a surface with no NURBS form, a form with no torus's structure or off the
+/// torus read off it, one that spans no area, and a ring radius or a tube radius that is not
+/// above 0.
+///
+/// # Errors
+///
+/// Those of making the form; [`SolidError::Unported`] and cancellation from the derivation;
+/// those of [`lies_on`] and of evaluating the form.
+pub fn torus_of(k: &Kernel, s: &Surface) -> Result<Option<ProvedTorus>> {
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+        return Ok(None);
+    };
+    let Some((
+        implicit @ Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        },
+        _,
+    )) = structural(k, SupportKind::Torus, &form)?
+    else {
+        return Ok(None);
+    };
+    if !(major.is_finite() && minor.is_finite() && major > 0.0 && minor > 0.0) {
+        return Ok(None);
+    }
+    let Some(samples) = Samples::of(k, &form)? else {
+        return Ok(None);
+    };
+    if !samples.sane(&implicit) {
+        return Ok(None);
+    }
+    let from_axis = |p: Vec3| {
+        let v = p - centre;
+        (v - axis * v.dot(axis)).length()
+    };
+    let Some(far) = samples
+        .points
+        .iter()
+        .copied()
+        .max_by(|a, b| from_axis(*a).total_cmp(&from_axis(*b)))
+    else {
+        return Ok(None);
+    };
+    let reach = far - centre;
+    let past_axis = at_most(reach.dot(reach) + major * major - minor * minor, 0.0);
+    Ok(Some(ProvedTorus {
+        implicit,
+        past_axis,
+    }))
 }
 
 /// Whether every point of a grid of at least four samples per control point (and [`GRID`])
