@@ -409,7 +409,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the hole drilled at the thread's minor diameter (the middle of thread_class's limits, else the basic one), its drill point where the tap drill's is (a taper thread's hole stays at its drill), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
-            "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets` or `participants` it is the only body drilled; a list of them that leaves it out is refused); ",
+            "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets`, `target_features` or `participants` it is the only body drilled; when those given leave it out it is refused); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
             "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
             feature_common_doc!(),
@@ -8949,8 +8949,8 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
 }
 
 /// A hole's `body` (#36994): the body its position was picked on, and the one it drills when
-/// neither `participants` nor `targets` names any. A name that no body has, or one that the
-/// bodies named leave out, is refused.
+/// none of `participants`, `targets` and `target_features` names any. A name that no body has, or
+/// one that the bodies named, those the `target_features` make among them, leave out, is refused.
 fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
     let Some(body) = str_(p, "body").filter(|b| !b.trim().is_empty()) else { return Ok(None) };
     if s.model.state().body(body).is_none() {
@@ -8960,7 +8960,10 @@ fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
         v if v.is_empty() => (string_list(cmd, p, "targets")?, "targets"),
         v => (v, "participants"),
     };
-    if !named.is_empty() && !named.iter().any(|b| b == "*" || b == body) {
+    let features = feature_body_refs(s, p, "target_features", cmd)?;
+    let given = !named.is_empty() || !features.is_empty();
+    if given && !named.iter().any(|b| b == "*" || b == body) && !resolved_body_names(s, &[], &features).iter().any(|b| b == body) {
+        let key = if named.is_empty() { "target_features" } else { key };
         return Err(bad(cmd, format!("`body` is `{}`, which `{key}` leaves out: name the bodies to drill in `{key}` alone", brief(body))));
     }
     Ok(Some(body.to_string()))

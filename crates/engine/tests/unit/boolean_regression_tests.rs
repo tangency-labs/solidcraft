@@ -5059,6 +5059,82 @@ fn feature_body_selection_participant_features_for_primitives_and_holes() {
     }
 }
 
+/// A 4 x 20 x 20 mm "Plate", its copy "Plate (2)" 10 mm further along X by the pattern "Pat", and
+/// a body "Extra" of the same size at x = 35: 1600 mm^3 each.
+fn plate_its_copy_and_extra() -> Session {
+    let mut s = Session::default();
+    s.param_check = crate::schema::ParamCheck::Strict;
+    for (command, params) in [
+        ("solid.box", json!({"length": 4, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Plate"})),
+        ("solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Pat"})),
+        ("solid.box", json!({"length": 4, "width": 20, "height": 20, "corner": [35, 0, 0], "operation": "new", "body_name": "Extra"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    s
+}
+
+/// A 5 mm hole along X at the middle of all three plates, with `more` saying which it drills.
+fn hole_along_the_plates(more: &serde_json::Value) -> serde_json::Value {
+    let mut p = json!({"position": [0, 10, 10], "direction": [1, 0, 0], "diameter": 5, "name": "H"});
+    for (key, value) in more.as_object().unwrap() {
+        p[key.as_str()] = value.clone();
+    }
+    p
+}
+
+/// Whether each of "Plate", "Plate (2)" and "Extra" is drilled: through 4 mm the hole takes
+/// pi * 2.5^2 * 4 = 78.54 mm^3 of a plate's 1600.
+fn plates_drilled(s: &Session) -> [bool; 3] {
+    let st = s.model.state();
+    ["Plate", "Plate (2)", "Extra"].map(|name| {
+        let removed = 1600.0 - solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().volume;
+        let hole = std::f64::consts::PI * 2.5 * 2.5 * 4.0;
+        assert!(removed.abs() < 1e-6 || (removed - hole).abs() < 1e-6, "{name}: {removed}");
+        removed > 1.0
+    })
+}
+
+/// A hole's `body` that its `target_features` don't make is refused, made or edited, as one that
+/// `targets` leave out is: it would stay undrilled without a word.
+#[test]
+fn a_hole_refuses_a_body_its_target_features_leave_out() {
+    let mut s = plate_its_copy_and_extra();
+    let before = s.doc.to_json();
+    // The pattern makes the copy alone: "Plate" is its source.
+    for body in ["Plate", "Extra"] {
+        let p = hole_along_the_plates(&json!({"target_features": ["Pat"], "body": body}));
+        let e = s.execute("solid.hole", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{body}`, which `target_features` leaves out")), "{e}");
+        assert_eq!(s.doc.to_json(), before, "{body}");
+    }
+    let made = hole_along_the_plates(&json!({"target_features": ["Pat"], "body": "Plate (2)"}));
+    s.execute("solid.hole", &made).unwrap();
+    assert_eq!(plates_drilled(&s), [false, true, false]);
+
+    let edited = hole_along_the_plates(&json!({"target_features": ["Pat"], "body": "Extra"}));
+    let e = s.execute("timeline.redefine", &json!({"feature": "H", "command": "solid.hole", "params": edited})).unwrap_err().to_string();
+    assert!(e.contains("`target_features` leaves out"), "{e}");
+    assert_eq!(plates_drilled(&s), [false, true, false]);
+}
+
+/// With `targets` and `target_features` together, a hole's `body` may be one of either, and both
+/// are drilled; one that is in neither is refused.
+#[test]
+fn a_hole_takes_a_body_its_target_features_make_beside_targets() {
+    for body in ["Plate (2)", "Extra"] {
+        let mut s = plate_its_copy_and_extra();
+        let p = hole_along_the_plates(&json!({"targets": ["Extra"], "target_features": ["Pat"], "body": body}));
+        s.execute("solid.hole", &p).unwrap();
+        assert_eq!(plates_drilled(&s), [false, true, true], "{body}");
+    }
+    let mut s = plate_its_copy_and_extra();
+    let p = hole_along_the_plates(&json!({"targets": ["Extra"], "target_features": ["Pat"], "body": "Plate"}));
+    let e = s.execute("solid.hole", &p).unwrap_err().to_string();
+    assert!(e.contains("`Plate`, which `targets` leaves out"), "{e}");
+    assert_eq!(plates_drilled(&s), [false, false, false]);
+}
+
 /// #29925: a ball r 0.1 with a hole r 0.05 cut through it, the hole's axis 0.05001 from the
 /// centre, so it breaks out through the side by 1e-5 and leaves of the ball's seam two arcs
 /// 1e-5 long, from each pole to the hole. Moved by (100000, -200000, 50000), it measured as
