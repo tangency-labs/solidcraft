@@ -187,6 +187,7 @@ pub struct ContactReadings {
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
     left_out: bool,
+    every_dip: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
 }
@@ -212,11 +213,28 @@ impl AddedCrossings {
         }
     }
 
+    /// Such crossings are added, and [`AddedCrossings::dips`] holds those of every curve solved
+    /// against a plane, also where no crossing was added to it: for an answer that is not to be
+    /// trusted on its check alone.
+    #[must_use]
+    pub fn noting_every_dip() -> Self {
+        Self {
+            every_dip: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the dips of every curve are noted ([`AddedCrossings::noting_every_dip`]).
+    pub(crate) const fn notes_every_dip(&self) -> bool {
+        self.every_dip
+    }
+
     /// As these, with a record of its own.
     #[must_use]
     pub fn watched(&self) -> Self {
         Self {
             left_out: self.left_out,
+            every_dip: self.every_dip,
             ..Self::default()
         }
     }
@@ -240,8 +258,9 @@ impl AddedCrossings {
             .extend_from_slice(dips);
     }
 
-    /// Where the curves a crossing was added to are farthest from the plane, between each two of
-    /// their crossings.
+    /// Where the curves a crossing was added to (or every curve,
+    /// [`AddedCrossings::noting_every_dip`]) are farthest from the plane, between each two of their
+    /// crossings.
     #[must_use]
     pub fn dips(&self) -> Vec<Dip> {
         self.dips

@@ -297,14 +297,21 @@ const HELD_WITHOUT: f64 = 1000.0;
 /// flush all along: the answer lost the dip, and was a valid body. Such an answer does not stand, and
 /// the one made without the crossings is refused too where it is wrong there: at a dip far from
 /// thin, or in a second try ([`set_thread_second_try`]) at any the answer with them is held against.
+/// A second try's answer is held against the dips of every curve, whether or not a crossing was added
+/// to it: the check refused the first answer, and does not see a dip that is lost.
 pub fn settling_contacts_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
-    let crossings = AddedCrossings::default();
+    let second = second_try();
+    let crossings = if second {
+        AddedCrossings::noting_every_dip()
+    } else {
+        AddedCrossings::default()
+    };
     let (first, stood) = settled(&crossings, &mut attempt, &stands);
-    if !crossings.any() {
+    if !crossings.any() && !second {
         return first;
     }
     let dips = crossings.dips();
@@ -315,10 +322,14 @@ pub fn settling_contacts_held<T>(
     if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
         return first;
     }
+    if !crossings.any() {
+        // (made without them already)
+        return refuted(&first, &deeper(HELD)).unwrap_or(first);
+    }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
     let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
-    let than = if second_try() { HELD } else { HELD_WITHOUT };
+    let than = if second { HELD } else { HELD_WITHOUT };
     refuted(&without, &deeper(than)).unwrap_or(without)
 }
 

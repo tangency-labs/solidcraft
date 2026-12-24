@@ -1275,6 +1275,21 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(500.0, &[1, 2]), 102);
     assert_eq!(run(500.0, &[1]), 2);
     assert_eq!(run(50.0, &[1, 2]), 1);
+    // and against the dips of a curve that no crossing was added to
+    let answer = settling_contacts_held(
+        || {
+            CONTACTS.with(|c| {
+                c.borrow().crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    tolerances: 500.0,
+                }]);
+            });
+            1_u8
+        },
+        |_| true,
+        |r, dips| (!dips.is_empty()).then_some(100 + r),
+    );
+    assert_eq!(answer, 101);
     set_thread_second_try(own);
 }
 
