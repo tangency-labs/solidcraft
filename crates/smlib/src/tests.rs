@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 25] = [
+const NO_KERNEL: &[&str] = &[
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -165,8 +165,14 @@ const NO_KERNEL: [&str; 25] = [
     "chamfer_corner",
     // whether a blend since the scope kept edges: a thread-local count, no kernel call
     "kept_edges",
+    // whether a blend since the scope left a ride on an edge out: the same, no kernel call
+    "left_a_ride",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // what an error already in hand stands for, no kernel call
+    "is_generic_kernel_failure",
+    "is_axis_inside_face",
+    "is_failed_operation",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -237,6 +243,7 @@ const ANSWERING: &[&str] = &[
     "extend_room_to_a_turn",
     "face_points",
     "trim_by_dropped_curves",
+    "trim_faces_by_curves",
     "stitch",
     "stitch_at_requested_tolerance",
     "stitch_uncovered",
@@ -246,11 +253,13 @@ const ANSWERING: &[&str] = &[
     "turns_sharply",
     "classify_point",
     "classify_points",
+    "refuting_point",
     "mass_properties",
     "clearly_encloses_volume",
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
+    "curve_face_side_gap_bound",
     "area",
     "is_manifold_solid",
     "tagged",
@@ -439,6 +448,7 @@ fn every_entry_point_answers() {
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
+    says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
@@ -451,12 +461,17 @@ fn every_entry_point_answers() {
     assert!(sheet.turns_sharply(f64::NAN).is_err());
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
+    says(
+        "refuting_point",
+        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]]),
+    );
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());
     says("bounds", a.bounds());
     says("edge_face_distance", a.edge_face_distance(0, 0));
     let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
     says("curve_face_gap_bound", a.curve_face_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
+    says("curve_face_side_gap_bound", a.curve_face_side_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
     says("area", a.area(1e-6));
     says("is_manifold_solid", a.is_manifold_solid());
     says("history", says("tagged", a.tagged(0)).unwrap().history());
@@ -1024,7 +1039,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 2), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 2), ("core/ssi.rs", 1)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {
@@ -1095,6 +1110,35 @@ fn status_sites_only_shrink() {
         assert!(*n <= listed, "{file} makes {n} bare statuses, {listed} listed: carry the typed refusal (Error::Refused), not a new status");
     }
     assert_eq!(found, expected, "fewer bare statuses than listed: lower the counts in SITES");
+}
+
+/// What a passed-on status means is solidcore-ops' to say ([`solidcore_ops::Error`]'s predicates),
+/// for the bare status and for the refusal that carries one: the same errors as the numbers this
+/// crate's callers compared with, in the same words (RFC 0024 §7.3, #25054).
+#[test]
+#[allow(deprecated)] // solidcore-ops' bare status is one of the refusals
+fn a_status_is_read_by_solidcore_ops_predicates() {
+    use solidcore_ops::Error as Ops;
+    for code in [1001, 1006, 1007, 1020, 1025, 1040, -1101] {
+        for e in [Error::Status(code), Error::Refused(Ops::Status(code))] {
+            assert!(e.is_generic_kernel_failure(), "{e:?}");
+            assert_eq!(e.is_axis_inside_face(), code == 1025, "{e:?}");
+            assert_eq!(e.is_failed_operation(), code == 1001, "{e:?}");
+        }
+        let words = if code == 1007 { "SMLib rejected the input (SM_ERR_INVALID_INPUT)".to_owned() } else { format!("SMLib failed (status {code})") };
+        assert_eq!(Error::Status(code).to_string(), words);
+    }
+    let typed = [
+        Error::Argument,
+        Error::NotSolid,
+        Error::NoRoom,
+        Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()),
+        Error::Rejected { operation: "x", reason: "y" },
+        Error::Refused(Ops::NoRoom),
+    ];
+    for e in typed {
+        assert!(!e.is_generic_kernel_failure() && !e.is_axis_inside_face() && !e.is_failed_operation(), "{e:?}");
+    }
 }
 
 /// Each operand of a boolean tagged as it is and combined (solidcore#3359): the same record, the

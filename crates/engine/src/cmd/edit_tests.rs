@@ -306,6 +306,63 @@ fn history_steps_are_commands_moving_the_marker_one_feature() {
     assert!(strict.doc.marker.is_none(), "the refused call changed nothing");
 }
 
+/// #33710: a marker command that moves nothing adds no undo step, so what Undo took back can still
+/// be redone. It used to end the redo history even when the marker stayed where it was.
+#[test]
+fn a_marker_move_that_changes_nothing_keeps_redo() {
+    let marker_commands = [
+        ("timeline.roll_to", json!({})),
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.rollback", json!({})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.step_back", json!({})),
+        ("timeline.roll_to_start", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ];
+    for (cmd, params) in marker_commands {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        // An empty history has one marker place, the end, so every one of these stays put.
+        let (undo, redo) = (s.undo.len(), s.redo.len());
+        run(&mut s, cmd, params.clone());
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{cmd} {params}: a marker that stays adds no step and keeps Redo");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: both undone boxes come back");
+    }
+
+    // One undo of two: the marker is at the end, so the commands that name the end stay put too.
+    for (cmd, params) in [
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ] {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, cmd, params.clone());
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: the undone box comes back");
+    }
+
+    // A move that does move the marker is still an undoable step of its own.
+    let mut s = Session::default();
+    for _ in 0..2 {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    }
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(s.doc.marker, Some(1));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.marker.is_none(), "undo puts the marker back at the end");
+}
+
 /// #7077: Repeat Last Command is a command (its key can change, command search finds it), but
 /// only the app has a tool to start, so a script's call is refused and changes nothing.
 #[test]
@@ -991,7 +1048,10 @@ fn deleting_the_last_feature_behind_the_marker_lets_things_move_into_a_component
             _ => json!({"occurrence": part["occurrence"], "parent": other["component"]}),
         };
         let refused = s.execute(command, &params).unwrap_err().to_string();
-        assert!(refused.contains("finish timeline rollback"), "{command}: BoxC is still behind the marker: {refused}");
+        assert!(
+            refused.contains("finish timeline rollback") && refused.contains("timeline.roll_to_end"),
+            "{command}: BoxC is still behind the marker: {refused}"
+        );
         run(&mut s, "timeline.delete", json!({"feature": "BoxC"}));
         assert_eq!(s.doc.marker, Some(s.doc.features.len()), "{command}: the marker stays at the end of the history");
         let reply = run(&mut s, command, params);
@@ -6805,6 +6865,42 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     assert_eq!(redefined("one_body", join("separate")), 2);
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
+}
+
+/// A Coil's sizing record (#31021) stays only while it still gives the coil: a timeline edit
+/// of either given input, the derived one or (for an overall height) the section size leaves the
+/// record's height apart from turns times pitch, and the record goes. An edit that keeps them
+/// equal (the diameter of a centre-line height) keeps it.
+#[test]
+fn editing_a_coil_does_not_leave_a_stale_sizing_record() {
+    let coil = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        s.doc.features.last().unwrap().id
+    };
+    let sizing_of = |s: &Session, id| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    let by_pitch = json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2});
+    let by_turns = json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2});
+    let overall = json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"});
+    for (made, set, kept) in [
+        (&by_pitch, json!({"turns": 8}), false),
+        (&by_pitch, json!({"pitch": 6}), false),
+        (&by_pitch, json!({"diameter": 30}), true),
+        (&by_turns, json!({"pitch": 6}), false),
+        (&by_turns, json!({"turns": 8}), false),
+        (&overall, json!({"section_size": 3}), false),
+        (&overall, json!({"diameter": 30}), true),
+    ] {
+        let mut s = Session::default();
+        let id = coil(&mut s, made.clone());
+        assert!(sizing_of(&s, id).is_some(), "{made}");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert_eq!(sizing_of(&s, id).is_some(), kept, "{made} then {set}");
+    }
 }
 
 /// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
