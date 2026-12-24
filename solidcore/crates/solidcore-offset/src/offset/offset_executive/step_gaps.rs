@@ -4322,7 +4322,7 @@ impl OffsetExecutive {
                 )?;
             }
         }
-        self.lengthen_corner_edge_ends(kernel, original, b, tol, notifications)?;
+        self.lengthen_edge_ends(kernel, b, tol, notifications)?;
         // (#31521) the arcs closed to a point
         arcs.retain(|(_, ends)| ends.iter().all(|v| plans.contains_key(v)));
         let arcs: BTreeSet<EdgeId> = arcs.into_iter().map(|(arc, _)| arc).collect();
@@ -4366,7 +4366,8 @@ impl OffsetExecutive {
         Ok(segments)
     }
 
-    /// (#37063) The edges at each corner of `corner_sections` with one cubic in place of the
+    /// (#37063) The edges of a shell with a corner of `corner_sections`, whose other corners run
+    /// to a point too and need no section there, with one cubic in place of the
     /// tiny steps their curves start or end with ([`with_long_ends`]), within `tol`, as near as
     /// a curve's own end lies to its corner, or [`LONG_END_SHARE`] of the edge's tolerance. The edges are intersections as traced, and the check reads the control points of
     /// those steps, and of the trims dropped from them, as kinks.
@@ -4374,34 +4375,19 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// Those of the topology queries, the evaluations and the edge's edit.
-    fn lengthen_corner_edge_ends(
+    fn lengthen_edge_ends(
         &self,
         kernel: &mut Kernel,
-        original: &Brep,
         b: &mut Brep,
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
-        let mut corner_edges: BTreeSet<EdgeId> = BTreeSet::new();
-        for &v0 in self.corner_sections.keys() {
-            corner_edges.extend(crate::topology::vertex::edges(original, v0, None)?);
-        }
-        if corner_edges.is_empty() {
+        if self.corner_sections.is_empty() {
             return Ok(());
         }
         for f in bp1::faces(b, None)? {
             for e in face4::edges(b, f, None, false, None)? {
                 kernel.check_cancelled(OP)?;
-                let uses = edge::edgeuses(b, e, None, None)?;
-                let Some(&u) = uses.first() else {
-                    continue;
-                };
-                if !self
-                    .original_edge(original, b, u)?
-                    .is_some_and(|o| corner_edges.contains(&o))
-                {
-                    continue;
-                }
                 let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
                     continue;
                 };
