@@ -12334,7 +12334,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 _ => return Err("pick the mesh body to reduce".into()),
             };
             if *mode == 0 {
-                let value = percentage.trim().parse::<f64>().map_err(|_| "enter a retained percentage between 0 and 100")?;
+                let value = crate::ui_kit::parse_number(percentage).ok_or("enter a retained percentage between 0 and 100")?;
                 if !value.is_finite() || value <= 0.0 || value >= 100.0 {
                     return Err("enter a retained percentage between 0 and 100".into());
                 }
