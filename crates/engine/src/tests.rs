@@ -8230,6 +8230,38 @@ fn components_export_as_step_assembly() {
 }
 
 #[cfg(feature = "solidcore")]
+/// #37706: `.stpx` names STEP's XML encoding, which SolidCraft does not write. A STEP export to such
+/// a path is refused before anything is written, rather than holding Part 21 text under an XML name.
+#[test]
+fn a_step_export_to_an_stpx_path_is_refused_and_writes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["new.stpx", "UPPER.STPX"] {
+        let path = dir.path().join(name);
+        for (cmd, params) in [
+            ("file.export_step", json!({"path": path})),
+            ("file.export", json!({"path": path, "format": "step"})),
+            ("file.export", json!({"path": path, "format": "step", "writer": "cadmpeg"})),
+        ] {
+            let err = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(err.contains(".stpx") && err.contains(".step"), "{cmd} {params}: {err}");
+            assert!(!path.exists(), "{cmd} {params} wrote a file");
+        }
+    }
+    // A file already there is left as it was.
+    let kept = dir.path().join("kept.stpx");
+    std::fs::write(&kept, b"keep").unwrap();
+    s.execute("file.export_step", &json!({"path": kept})).unwrap_err();
+    assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
+    // Any other ending still writes STEP, as the command's help says.
+    for name in ["part.step", "part.stp", "part.txt", "part"] {
+        let path = dir.path().join(name);
+        run(&mut s, "file.export_step", json!({"path": path}));
+        assert!(std::fs::read(&path).unwrap().starts_with(b"ISO-10303-21;"), "{name}");
+    }
+}
+
 /// #31153: `instance_suffix: false` omits the `:1`, `:2` occurrence index suffix on exported STEP
 /// assembly occurrence names while preserving clean base names (including component names that
 /// themselves contain `:n`), keeping `:n` as the default.

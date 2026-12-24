@@ -131,7 +131,8 @@ pub enum StepStructureParam {
 }
 
 /// Export bodies as a STEP file. By default a design with components and no `bodies` selection
-/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
+/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension;
+/// `.stpx`, STEP written as XML, is refused.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
