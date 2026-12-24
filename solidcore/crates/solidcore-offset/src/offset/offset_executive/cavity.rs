@@ -38,7 +38,8 @@ use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face;
-use crate::topology::{Brep, BrepId, FaceId, RegionId};
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge, Brep, BrepId, FaceId, RegionId};
 
 const OP: &str = "offset::offset_executive::cavity::is_cavity_region";
 
@@ -184,6 +185,18 @@ const SAMPLED_WALLS: usize = 32;
 /// `merge::leaves_doubled_edge`), so that a face within its tolerance of the exact one, an
 /// edge's gap and a solve's slack together stay well inside it.
 const CLEAR: f64 = 10.0;
+
+/// (not upstream, solidcraft#37404) The grid each open face gives points from in
+/// [`points_under_openings`].
+const OPEN_GRID: u32 = 9;
+
+/// (not upstream, solidcraft#37404) How far, in walls, the points of [`points_under_openings`] lie
+/// from the edges of an open face.
+const FROM_EDGE: [f64; 5] = [1.0, 1.02, 1.08, 1.25, 1.6];
+
+/// (not upstream, solidcraft#37404) How far, in walls, the points of [`points_under_openings`] lie
+/// under their face.
+const UNDER: f64 = 0.002;
 
 const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 
@@ -332,6 +345,97 @@ fn stepped_points(
             };
             if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
                 points.push(on - normal.value * step);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// (not upstream, solidcraft#37404) Points of `body` just under the faces `open`, for
+/// [`solid_where_hollow`]: every correct shell hollows those that lie clear of the walls. A hole
+/// whose wall just reaches an opening parts the hollow there into pockets, and one in the corner
+/// between that wall and a side can be too small for the walls' own points to meet.
+///
+/// They are the points of an [`OPEN_GRID`] by [`OPEN_GRID`] grid over each open face, and, from
+/// three places on each of its edges, those [`FROM_EDGE`] walls in from it. At most
+/// [`SAMPLED_WALLS`] faces and as many edges of each give points.
+///
+/// # Errors
+///
+/// Those of the copy, the topology queries and the cancel token; a point whose evaluation fails
+/// is left out.
+pub(super) fn points_under_openings(
+    kernel: &Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<Point3>> {
+    let mut body = body.clone_standing_for_self()?;
+    let margin = CLEAR * largest_tolerance(&body)?;
+    let down = (UNDER * wall).max(4.0 * margin);
+    let mut points = Vec::new();
+    for &f in open.iter().take(SAMPLED_WALLS) {
+        kernel.check_cancelled(OP_SOLID)?;
+        let Some(out) = face::outer_faceuse(&body, f)? else {
+            continue;
+        };
+        let domain = body.face(f)?.uv_domain;
+        let (lo, hi) = (domain.min(), domain.max());
+        let at = |a: f64, b: f64, k: u32| a + (b - a) * f64::from(k) / f64::from(OPEN_GRID + 1);
+        let mut uvs = Vec::new();
+        for i in 1..=OPEN_GRID {
+            for j in 1..=OPEN_GRID {
+                uvs.push(Point2::new(at(lo.x, hi.x, i), at(lo.y, hi.y, j)));
+            }
+        }
+        for e in face_edges(&body, f)?.into_iter().take(SAMPLED_WALLS) {
+            let Some(curve) = edge::curve(&body, e)? else {
+                continue;
+            };
+            let along = edge::interval(&body, e)?;
+            for share in [0.25, 0.5, 0.75] {
+                let ends = (
+                    ignored(curve.evaluate_point(kernel, along.evaluate(share - 0.01)))?,
+                    ignored(curve.evaluate_point(kernel, along.evaluate(share + 0.01)))?,
+                );
+                let (Some(before), Some(after)) = ends else {
+                    continue;
+                };
+                let on = before + (after - before) * 0.5;
+                let Some(uv) =
+                    ignored(face_parameters_at_point(kernel, &mut body, f, on, wall))?.flatten()
+                else {
+                    continue;
+                };
+                let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
+                    continue;
+                };
+                let Ok(across) = normal.value.cross(after - before).unitize() else {
+                    continue;
+                };
+                for step in FROM_EDGE {
+                    for side in [across, -across] {
+                        let p = on + side * (step * wall + 2.0 * margin);
+                        uvs.extend(
+                            ignored(face_parameters_at_point(kernel, &mut body, f, p, wall))?
+                                .flatten(),
+                        );
+                    }
+                }
+            }
+        }
+        for uv in uvs {
+            if ignored(face_classify_uv(kernel, &mut body, f, uv))? != Some(PointClassType::Face) {
+                continue;
+            }
+            let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
+                continue;
+            };
+            let Some(surface) = body.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
+                points.push(on - normal.value * down);
             }
         }
     }

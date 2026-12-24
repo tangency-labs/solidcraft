@@ -1779,7 +1779,10 @@ impl OffsetExecutive {
         );
         match cut {
             Err(e) if !building && !e.is_cancelled() => Ok(Vec::new()),
-            cut => cut,
+            cut => {
+                self.outer_loop_cut |= cut.as_ref().is_ok_and(|faces| !faces.is_empty());
+                cut
+            }
         }
     }
 
@@ -2184,9 +2187,11 @@ impl OffsetExecutive {
         if one_loop {
             // (the outer loop's stretches come first; the inner loops stay whole)
             let outer = stretches.iter().take_while(|s| s.loop_index == 0).count();
-            let (own, inner) = stretches.split_at_mut(outer);
+            let own = stretches
+                .get_mut(..outer)
+                .ok_or_else(|| defect("a face has more outer stretches than stretches"))?;
             classify_one_loop(kernel, own, &uvs)?;
-            for stretch in inner {
+            for stretch in stretches.iter_mut().skip(outer) {
                 stretch.keep = true;
             }
         } else {
