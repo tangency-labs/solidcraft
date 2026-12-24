@@ -1961,7 +1961,7 @@ impl SolveApp {
             }
             let prepared = match prepare_restore_checkpoint_request(&self.session, req) {
                 Ok(prepared) => prepared,
-                Err(fallback) => return fallback,
+                Err(fallback) => return fallback.map(|req| *req),
             };
             let job = spawn_restore_checkpoint_worker(
                 &self.session,
@@ -3462,7 +3462,7 @@ fn offload_background_chat_control(
         }
         let prepared = match prepare_restore_checkpoint_request(&slot.session, req) {
             Ok(prepared) => prepared,
-            Err(fallback) => return fallback,
+            Err(fallback) => return fallback.map(|req| *req),
         };
         slot.jobs.chat_jobs.job = spawn_restore_checkpoint_worker(
             &slot.session,
@@ -3554,19 +3554,19 @@ fn restore_checkpoint_same_state(
 fn prepare_restore_checkpoint_request(
     session: &solidcraft_engine::Session,
     req: ControlRequest,
-) -> Result<PreparedRestoreCheckpoint, Option<ControlRequest>> {
+) -> Result<PreparedRestoreCheckpoint, Option<Box<ControlRequest>>> {
     let Ok(q) = crate::control_params::parse::<crate::control_params::Execute>(&req.params) else {
-        return Err(Some(req));
+        return Err(Some(Box::new(req)));
     };
     let params = q.params();
     let Some(checkpoint_id) = restore_checkpoint_off_thread_id(&params) else {
-        return Err(Some(req));
+        return Err(Some(Box::new(req)));
     };
     if session.provisional || !session.can_restore_checkpoint_off_thread(checkpoint_id) {
-        return Err(Some(req));
+        return Err(Some(Box::new(req)));
     }
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else {
-        return Err(Some(req));
+        return Err(Some(Box::new(req)));
     };
     let param_warnings = match level.map(|level| crate::control::contract_check_before_run("edit.restore_checkpoint", &params, level)).transpose() {
         Ok(warnings) => warnings.unwrap_or_default(),
