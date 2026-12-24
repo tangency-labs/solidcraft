@@ -720,3 +720,38 @@ fn an_edge_runs_beside_a_point_past_its_end() {
         Err(Error::Argument)
     );
 }
+
+/// A cubic whose first two control points are one has no first derivative at its start. An edge on
+/// it, from (0, 0) by (6, 4) to (10, 0), still runs towards (6, 4) beside a point off that end,
+/// and along the leg from (6, 4) to (10, 0) beside one off its other end. A derivative of no
+/// length gives no direction.
+#[test]
+fn an_edge_with_no_derivative_at_its_end_runs_the_way_it_leaves_it() {
+    use crate::sweep::{extrude, Curve as Section, DraftCorner};
+    let points = [[0.0, 0.0], [0.0, 0.0], [6.0, 4.0], [10.0, 0.0]];
+    let profile = [
+        Section::Nurbs {
+            degree: 3,
+            points: points.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        Section::Line {
+            start: [10.0, 0.0, 0.0],
+            end: ORIGIN,
+        },
+    ];
+    let body = extrude(&profile, Z, 5.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let edge = edge_where(
+        &record,
+        |c| matches!(c, Curve::Spline { points, .. } if points.iter().all(|p| p[2] == 0.0)),
+    );
+    let beside = |p: Point| edge_beside(&body, &order, &record, edge, p).unwrap();
+    let b = beside([-3.0, -1.0, 0.0]).unwrap();
+    let out = 52.0_f64.sqrt();
+    assert_along(b.direction, [6.0 / out, 4.0 / out, 0.0], 1e-6);
+    let b = beside([12.0, -2.0, 0.0]).unwrap();
+    let leg = std::f64::consts::FRAC_1_SQRT_2;
+    assert_along(b.direction, [leg, -leg, 0.0], 1e-9);
+    assert_eq!(cad_geom::vector::unit(ORIGIN), None);
+}

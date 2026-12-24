@@ -903,7 +903,7 @@ pub fn edge_beside(
         // From inside the edge at either end.
         let at_start = near.parameter <= topology::interval(b, e)?.min();
         let jet = curve.evaluate(k, near.parameter, 1, at_start, true)?;
-        Ok(jet.get(1).and_then(|d| d.unitize().ok()).map(arr))
+        Ok(jet.get(1).and_then(|d| cad_geom::vector::unit(arr(*d))))
     })?;
     Ok(direction.map(|direction| EdgeBeside {
         direction,
