@@ -53,6 +53,11 @@ def _claim(path: Path) -> Iterator[None]:
             fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             raise SolidCraftError(_ALREADY_RUNNING) from None
+        except PermissionError as exc:
+            raise SolidCraftError(f"could not claim SolidCraft session lock {lock}: {exc}") from exc
+    except PermissionError as exc:
+        # On Windows, an O_TEMPORARY lock still pending deletion can also deny this open.
+        raise SolidCraftError(f"could not claim SolidCraft session lock {lock}: {exc}") from exc
     try:
         if os.name != "nt":
             import fcntl

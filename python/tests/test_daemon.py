@@ -256,6 +256,21 @@ def test_concurrent_serve_is_refused_before_publication(tmp_path, daemon):
     assert not list(tmp_path.iterdir())
 
 
+def test_serve_reports_lock_permission_error(tmp_path, daemon, monkeypatch, capsys):
+    from solidcraft import __main__
+
+    path = tmp_path / "session.json"
+    monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
+    with monkeypatch.context() as patch:
+        patch.setattr(_daemon.os, "open", Mock(side_effect=PermissionError("access denied")))
+        assert __main__.main(["serve"]) == 1
+    error = capsys.readouterr().err
+    assert "could not claim SolidCraft session lock" in error
+    assert "access denied" in error
+    assert not path.exists()
+    _daemon.Client.assert_not_called()
+
+
 def test_serve_checks_existing_daemon_and_can_replace_a_stale_endpoint(endpoint, daemon):
     path, sock = endpoint
     original = path.read_bytes()
