@@ -26,7 +26,21 @@ fn with_box(level: ParamCheck) -> Session {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<SaveMeshParams>(),
-        &["ascii", "bodies", "curved_faces", "flat_faces", "format", "lay_on_print_faces", "objects", "path", "quality", "single_instance", "slicer"],
+        &[
+            "ascii",
+            "bodies",
+            "curved_faces",
+            "flat_faces",
+            "format",
+            "lay_on_print_faces",
+            "model_threads",
+            "objects",
+            "path",
+            "quality",
+            "single_instance",
+            "slicer",
+            "thread_clearance",
+        ],
     );
     // `path` is the key the handler refuses when it is left out: required in the schema, optional in the type.
     let schema = input_schema_for::<SaveMeshParams>();
@@ -299,6 +313,7 @@ fn the_reply_type_serializes_as_before() {
         format: "StlBinary".into(),
         print_faces: Vec::new(),
         warnings: Vec::new(),
+        modelled_threads: None,
         delivery,
         param_warnings: Vec::new(),
     };
@@ -331,6 +346,7 @@ fn the_one_window_setting_goes_beside_the_slicer() {
         format: "StlBinary".into(),
         print_faces: Vec::new(),
         warnings: Vec::new(),
+        modelled_threads: None,
         delivery: SlicerDelivery {
             slicer: Some("OrcaSlicer".into()),
             one_window_setting: Some("Allow only one OrcaSlicer instance".into()),

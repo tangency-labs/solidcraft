@@ -23,6 +23,20 @@ pub(super) struct Exported {
     pub bodies: Vec<String>,
     /// The bodies laid on their print face, and the ones that couldn't be.
     pub laid: super::print_face::Laid,
+    /// With threads modelled in the file only (#24613): how many, and which went in otherwise than asked
+    /// (read by `file.send`, as `bodies` is).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub threads: Option<super::threads::Report>,
+}
+
+/// The bodies to send: the ones named, else the selected ones.
+pub(super) fn sent_bodies(s: &Session, cmd: &str, named: &[String]) -> Result<Vec<String>> {
+    if !named.is_empty() {
+        return Ok(named.to_vec());
+    }
+    let selected: Vec<String> =
+        s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
+    if selected.is_empty() { Err(bad(cmd, "select the bodies to send, or give `bodies`")) } else { Ok(selected) }
 }
 
 /// Export the bodies (the selected ones when none are named), each laid on its print face (a STEP
@@ -30,13 +44,7 @@ pub(super) struct Exported {
 /// together, as in a 3MF). A 3MF that can't be written is
 /// written as an STL, and `fell_back` says so.
 pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format) -> Result<Exported> {
-    let mut bodies = named.to_vec();
-    if bodies.is_empty() {
-        bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
-    }
-    if bodies.is_empty() {
-        return Err(bad(cmd, "select the bodies to send, or give `bodies`"));
-    }
+    let bodies = sent_bodies(s, cmd, named)?;
     // A slicer drops every 3MF object onto the bed on its own, so the bodies sent together from one
     // placed component are one object: they stay where they are to each other (#27495). It is one
     // mesh with each body a shell of its own, not an object with components, which SuperSlicer
@@ -70,7 +78,7 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
         (_, Err(e)) => return Err(e.into()),
     };
     laid.warnings.extend(notes);
-    Ok(Exported { bytes, ext, fell_back, bodies, laid })
+    Ok(Exported { bytes, ext, fell_back, bodies, laid, threads: None })
 }
 
 /// The placed components with two or more of the sent `bodies`, each with those bodies: the 3MF
@@ -97,7 +105,10 @@ pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
     if !bool_(p, "consent").unwrap_or(false) {
         return Err(bad(cmd, "this uploads the model to Printables' servers: ask the user, then pass `consent: true`"));
     }
-    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &super::named_bodies(s, cmd, p)?, format)?;
+    let bodies = sent_bodies(s, cmd, &super::named_bodies(s, cmd, p)?)?;
+    let made = super::threads_in_file(p, cmd, Some(format))?.map(|ask| super::threads::modelled(s, cmd, &ask)).transpose()?;
+    let from = made.as_ref().map_or(&*s, |made| &made.copy);
+    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(from, cmd, &bodies, format)?;
     if bytes.len() > MAX_BYTES {
         let mb = bytes.len().div_ceil(1_000_000);
         return Err(bad(cmd, format!("the model is {mb} MB and EasyPrint takes {} MB at most: send fewer bodies", MAX_BYTES / 1_000_000)));
@@ -107,5 +118,8 @@ pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
     upload(&name, bytes).map_err(|e| bad(cmd, e))?;
     let mut out = json!({"file_name": name, "bytes": size, "format": ext, "stl_fallback": fell_back, "uploading": true});
     laid.report(&mut out);
+    if let Some(made) = made {
+        made.report.add_to(&mut out);
+    }
     Ok(out)
 }

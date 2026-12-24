@@ -90,8 +90,9 @@ pub fn request(app: &mut SolveApp, params: Value) {
 fn go(app: &mut SolveApp, mut params: Value) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     params["consent"] = json!(true);
-    if app.run("file.open_in_easyprint", params).is_ok() {
-        app.set_status(tr!("ui.easyprint_uploading"), false);
+    if let Ok(sent) = app.run("file.open_in_easyprint", params) {
+        let (threads, _) = crate::dialogs_save_mesh::thread_lines(&sent);
+        app.set_status(format!("{}{threads}", tr!("ui.easyprint_uploading")), false);
     }
 }
 

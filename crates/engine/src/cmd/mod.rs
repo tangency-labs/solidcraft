@@ -249,6 +249,7 @@ pub(crate) use file::mesh_crease_angle;
 pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
 pub use file::runs_plugin_exporter;
+pub use file::threads::cosmetic_threads;
 pub use file::runs_plugin_importer;
 pub use file::staged_step_body_index;
 pub(crate) use file::up_form;

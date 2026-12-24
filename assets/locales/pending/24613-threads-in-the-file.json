@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ui.save_mesh.threads": "Threads",
+    "ui.save_mesh.threads_design": "As in the design",
+    "ui.save_mesh.threads_modeled": "Modeled in the file",
+    "ui.save_mesh.threads_note": "Cosmetic threads to model in the file: {count}. The design keeps them cosmetic.",
+    "ui.save_mesh.threads_written": "Threads modeled in the file: {count}",
+    "ui.save_mesh.threads_negative": "The clearance is 0 or more"
+  },
+  "pl": {
+    "ui.save_mesh.threads": "Gwinty",
+    "ui.save_mesh.threads_design": "Jak w projekcie",
+    "ui.save_mesh.threads_modeled": "Modelowane w pliku",
+    "ui.save_mesh.threads_note": "Gwinty kosmetyczne do wymodelowania w pliku: {count}. W projekcie pozostają kosmetyczne.",
+    "ui.save_mesh.threads_written": "Gwinty wymodelowane w pliku: {count}",
+    "ui.save_mesh.threads_negative": "Luz musi wynosić 0 lub więcej"
+  }
+}
