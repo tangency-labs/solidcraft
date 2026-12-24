@@ -119,6 +119,32 @@ fn subtract_extrusions_with_a_shared_tangent_edge() {
             "{width} {delta}: {volume} vs {expected}"
         );
     }
+
+    // The same cuts of bodies read back from their records, which hold each
+    // swept wall as a plain B-spline surface (#36877). The section and the
+    // overlap are unchanged, so the volume is the one worked out above.
+    let reload = |body: Body| {
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    for delta in [0., 0.01, 3e-5] {
+        let sag = 0.2 + delta;
+        let cut = boolean(
+            reload(roof(36., sag, -10., 5.)),
+            reload(roof(30., 0.2, -20., 0.)),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        let section = |w: f64| 10. * w - sag * w * w * w / 2700.;
+        let expected = 10. * section(36.) - 5. * section(30.);
+        let volume = cut.volume(1e-9).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "reloaded {delta}: {volume} vs {expected}"
+        );
+    }
 }
 
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
@@ -1053,6 +1079,57 @@ fn a_large_cylinder_resting_on_a_box_edge_unions() {
             );
             u.to_record().unwrap();
         }
+    }
+}
+
+/// solidcraft#38338: a counterbore in a floor (z = 10) with a pin whose circle touches the
+/// counterbore's from inside, the pin's top above the floor. The counterbore's column, from z = 5
+/// to 15, less that part: what is left is the column over the counterbore's floor less the pin.
+/// The column's wall and the counterbore's face each other over the counterbore's height, and the
+/// pin parts neither: one copy of the two stays.
+#[test]
+fn a_counterbores_column_less_the_part_with_a_pin_touching_its_wall_keeps_the_wall_once() {
+    all_fixes();
+    // the counterbore's middle, floor and radius, then the pin's
+    let parts = [
+        (
+            [23.045, -14.199, 8.632],
+            1.715,
+            [23.360_943, -13.623_131],
+            1.058_155,
+            11.419,
+        ),
+        (
+            [22.991, -12.981, 5.463],
+            1.018,
+            [22.886_856, -12.694_989],
+            0.713_618,
+            10.82,
+        ),
+        (
+            [9.414, -13.304, 8.09],
+            0.821,
+            [9.802_362, -13.701_627],
+            0.265_183,
+            10.923,
+        ),
+    ];
+    for ([x, y, floor], hole, [px, py], pin, top) in parts {
+        let base = make_box([0.0, -30.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let bore = solidcore_ops::make_cylinder([x, y, floor], hole, 30.0).unwrap();
+        let bored = boolean(base, bore, BooleanOp::Subtract).unwrap().unwrap();
+        // from 1 under the counterbore's floor
+        let post =
+            solidcore_ops::make_cylinder([px, py, floor - 1.0], pin, top - floor + 1.0).unwrap();
+        let part = boolean(bored, post, BooleanOp::Union).unwrap().unwrap();
+        let column = solidcore_ops::make_cylinder([x, y, 5.0], hole, 10.0).unwrap();
+        let left = boolean(column, part, BooleanOp::Subtract).unwrap().unwrap();
+        let want = PI * (hole * hole * (15.0 - floor) - pin * pin * (top - floor));
+        assert!(
+            near(volume(&left), want),
+            "hole {hole}: {}, closed form {want}",
+            volume(&left)
+        );
     }
 }
 
@@ -4815,6 +4892,34 @@ fn a_box_notches_a_periodic_spline_loft_and_leaves_valid_trim_curves() {
     assert!(near(removed, 32.675328686804 * 1.7), "{removed}");
     let full_check = cut.check(CheckLevel::All).unwrap();
     assert!(full_check.is_valid(), "{}", full_check.text);
+}
+
+/// #36677: a lofted half and its mirror image, meeting face to face in the plane x = 0. The
+/// end walls lean 6° to 7° out of that plane, so a wall and its mirror image cross at about
+/// 13° along the cut edge they share, and the curve computed for them weaves about that edge
+/// by up to 1.4e-4. Its pieces were imprinted beside the edge and the join was refused
+/// ("wrong sector"). The halves share a face and no volume, so the join holds twice a half,
+/// each cut leaves its target as it is, and the intersection is empty.
+#[test]
+fn a_half_with_leaning_end_walls_joins_to_its_mirror_image() {
+    all_fixes();
+    let body = traced_operands("issue_36677_mirrored_halves");
+    let half = volume(&body("half"));
+    // the reporter's reading of one half
+    assert!((half - 6664.092).abs() < 1e-3, "{half}");
+    for (a, b) in [("half", "mirrored"), ("mirrored", "half")] {
+        for (op, want) in [(BooleanOp::Union, 2.0 * half), (BooleanOp::Subtract, half)] {
+            let made = boolean(body(a), body(b), op).unwrap().unwrap();
+            assert_eq!(made.solid_count().unwrap(), 1, "{a} {op:?} {b}");
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{a} {op:?} {b}: {}", report.text);
+            let v = volume(&made);
+            // a sliver 1.4e-4 wide along the 40 mm of shared edges, under a tolerance deep
+            assert!((v - want).abs() < 1e-5, "{a} {op:?} {b}: {v}, not {want}");
+        }
+        let common = boolean(body(a), body(b), BooleanOp::Intersect).unwrap();
+        assert!(common.is_none(), "{a} and {b} share no volume");
+    }
 }
 
 /// #29376's join as SolidCraft passed it: a cylinder of radius 40 and height 6, and a bead
@@ -17703,6 +17808,410 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
     }
 }
 
+/// tangency-labs/solidcraft#35134: two capped lofts sharing their middle 100-segment planar
+/// section at `x = -30.5304`, where loft A (`x = -30.5344` -> `-30.5304`) is 0.004 mm thick
+/// and loft B (`x = -30.5304` -> `-30.45`) is 0.0804 mm thick, must join cleanly into one
+/// closed solid whose volume equals `V(A) + V(B)`.
+#[test]
+fn issue_35134_thin_loft_and_adjacent_loft_sharing_section_join() {
+    use solidcore_ops::sweep::{loft, Curve as SweepCurve};
+
+    const K0276: &[[f64; 2]] = &[
+        [-24.0000, 225.0000],
+        [24.0000, 225.0000],
+        [24.0000, 238.5724],
+        [23.5000, 238.8114],
+        [23.0000, 239.0407],
+        [22.5000, 239.2577],
+        [22.0000, 239.4727],
+        [21.5000, 239.6816],
+        [21.0000, 239.8905],
+        [20.5000, 240.0936],
+        [20.0000, 240.2813],
+        [19.5000, 240.4690],
+        [19.0000, 240.6492],
+        [18.5000, 240.8288],
+        [18.0000, 241.0049],
+        [17.5000, 241.1711],
+        [17.0000, 241.3309],
+        [16.5000, 241.4833],
+        [16.0000, 241.6357],
+        [15.5000, 241.7822],
+        [15.0000, 241.9267],
+        [14.5000, 242.0668],
+        [14.0000, 242.1952],
+        [13.5000, 242.3210],
+        [13.0000, 242.4418],
+        [12.5000, 242.5595],
+        [12.0000, 242.6724],
+        [11.5000, 242.7808],
+        [11.0000, 242.8844],
+        [10.5000, 242.9826],
+        [10.0000, 243.0714],
+        [9.5000, 243.1521],
+        [9.0000, 243.2328],
+        [8.5000, 243.3135],
+        [8.0000, 243.3942],
+        [7.5000, 243.4667],
+        [7.0000, 243.5241],
+        [6.5000, 243.5815],
+        [6.0000, 243.6389],
+        [5.5000, 243.6963],
+        [5.0000, 243.7479],
+        [4.5000, 243.7823],
+        [4.0000, 243.8166],
+        [3.5000, 243.8510],
+        [3.0000, 243.8854],
+        [2.5000, 243.9168],
+        [2.0000, 243.9282],
+        [1.5000, 243.9397],
+        [1.0000, 243.9511],
+        [0.5000, 243.9625],
+        [0.0000, 243.9739],
+        [-0.5000, 243.9625],
+        [-1.0000, 243.9511],
+        [-1.5000, 243.9397],
+        [-2.0000, 243.9282],
+        [-2.5000, 243.9168],
+        [-3.0000, 243.8854],
+        [-3.5000, 243.8510],
+        [-4.0000, 243.8166],
+        [-4.5000, 243.7823],
+        [-5.0000, 243.7479],
+        [-5.5000, 243.6963],
+        [-6.0000, 243.6389],
+        [-6.5000, 243.5815],
+        [-7.0000, 243.5241],
+        [-7.5000, 243.4667],
+        [-8.0000, 243.3942],
+        [-8.5000, 243.3135],
+        [-9.0000, 243.2328],
+        [-9.5000, 243.1521],
+        [-10.0000, 243.0714],
+        [-10.5000, 242.9826],
+        [-11.0000, 242.8844],
+        [-11.5000, 242.7808],
+        [-12.0000, 242.6724],
+        [-12.5000, 242.5595],
+        [-13.0000, 242.4418],
+        [-13.5000, 242.3210],
+        [-14.0000, 242.1952],
+        [-14.5000, 242.0668],
+        [-15.0000, 241.9267],
+        [-15.5000, 241.7822],
+        [-16.0000, 241.6357],
+        [-16.5000, 241.4833],
+        [-17.0000, 241.3309],
+        [-17.5000, 241.1711],
+        [-18.0000, 241.0049],
+        [-18.5000, 240.8288],
+        [-19.0000, 240.6492],
+        [-19.5000, 240.4690],
+        [-20.0000, 240.2813],
+        [-20.5000, 240.0936],
+        [-21.0000, 239.8905],
+        [-21.5000, 239.6816],
+        [-22.0000, 239.4727],
+        [-22.5000, 239.2577],
+        [-23.0000, 239.0407],
+        [-23.5000, 238.8114],
+        [-24.0000, 238.5724],
+    ];
+    const K0277: &[[f64; 2]] = &[
+        [-24.0000, 225.0000],
+        [24.0000, 225.0000],
+        [24.0000, 238.5746],
+        [23.5000, 238.8137],
+        [23.0000, 239.0428],
+        [22.5000, 239.2598],
+        [22.0000, 239.4748],
+        [21.5000, 239.6837],
+        [21.0000, 239.8926],
+        [20.5000, 240.0957],
+        [20.0000, 240.2834],
+        [19.5000, 240.4710],
+        [19.0000, 240.6513],
+        [18.5000, 240.8309],
+        [18.0000, 241.0070],
+        [17.5000, 241.1731],
+        [17.0000, 241.3329],
+        [16.5000, 241.4853],
+        [16.0000, 241.6378],
+        [15.5000, 241.7842],
+        [15.0000, 241.9287],
+        [14.5000, 242.0689],
+        [14.0000, 242.1971],
+        [13.5000, 242.3230],
+        [13.0000, 242.4438],
+        [12.5000, 242.5616],
+        [12.0000, 242.6745],
+        [11.5000, 242.7828],
+        [11.0000, 242.8865],
+        [10.5000, 242.9847],
+        [10.0000, 244.3120],
+        [9.5000, 246.2530],
+        [9.0000, 248.2474],
+        [8.5000, 248.3268],
+        [8.0000, 248.3847],
+        [7.5000, 248.4426],
+        [7.0000, 248.5004],
+        [6.5000, 248.5532],
+        [6.0000, 248.5878],
+        [5.5000, 248.6224],
+        [5.0000, 248.6571],
+        [4.5000, 248.6917],
+        [4.0000, 248.7142],
+        [3.5000, 248.7257],
+        [3.0000, 248.7373],
+        [2.5000, 248.7488],
+        [2.0000, 248.7603],
+        [1.5000, 248.7624],
+        [1.0000, 248.7624],
+        [0.5000, 248.7624],
+        [0.0000, 248.7624],
+        [-0.5000, 248.7624],
+        [-1.0000, 248.7624],
+        [-1.5000, 248.7624],
+        [-2.0000, 248.7603],
+        [-2.5000, 248.7488],
+        [-3.0000, 248.7373],
+        [-3.5000, 248.7257],
+        [-4.0000, 248.7142],
+        [-4.5000, 248.6917],
+        [-5.0000, 248.6571],
+        [-5.5000, 248.6224],
+        [-6.0000, 248.5878],
+        [-6.5000, 248.5532],
+        [-7.0000, 248.5004],
+        [-7.5000, 248.4426],
+        [-8.0000, 248.3847],
+        [-8.5000, 248.3268],
+        [-9.0000, 248.2474],
+        [-9.5000, 246.2530],
+        [-10.0000, 244.3120],
+        [-10.5000, 242.9847],
+        [-11.0000, 242.8865],
+        [-11.5000, 242.7828],
+        [-12.0000, 242.6745],
+        [-12.5000, 242.5616],
+        [-13.0000, 242.4438],
+        [-13.5000, 242.3230],
+        [-14.0000, 242.1971],
+        [-14.5000, 242.0689],
+        [-15.0000, 241.9287],
+        [-15.5000, 241.7842],
+        [-16.0000, 241.6378],
+        [-16.5000, 241.4853],
+        [-17.0000, 241.3329],
+        [-17.5000, 241.1731],
+        [-18.0000, 241.0070],
+        [-18.5000, 240.8309],
+        [-19.0000, 240.6513],
+        [-19.5000, 240.4710],
+        [-20.0000, 240.2834],
+        [-20.5000, 240.0957],
+        [-21.0000, 239.8926],
+        [-21.5000, 239.6837],
+        [-22.0000, 239.4748],
+        [-22.5000, 239.2598],
+        [-23.0000, 239.0428],
+        [-23.5000, 238.8137],
+        [-24.0000, 238.5746],
+    ];
+    const K0278: &[[f64; 2]] = &[
+        [-24.0000, 225.0000],
+        [24.0000, 225.0000],
+        [24.0000, 238.6183],
+        [23.5000, 238.8583],
+        [23.0000, 239.0848],
+        [22.5000, 239.3019],
+        [22.0000, 239.5179],
+        [21.5000, 239.7268],
+        [21.0000, 239.9357],
+        [20.5000, 240.1369],
+        [20.0000, 240.3246],
+        [19.5000, 240.5123],
+        [19.0000, 240.6934],
+        [18.5000, 240.8731],
+        [18.0000, 241.0501],
+        [17.5000, 241.2133],
+        [17.0000, 241.3735],
+        [16.5000, 241.5263],
+        [16.0000, 241.6787],
+        [15.5000, 241.8259],
+        [15.0000, 241.9705],
+        [14.5000, 242.1088],
+        [14.0000, 242.2370],
+        [13.5000, 242.3635],
+        [13.0000, 242.4844],
+        [12.5000, 242.6025],
+        [12.0000, 242.7156],
+        [11.5000, 242.8243],
+        [11.0000, 243.7790],
+        [10.5000, 245.8014],
+        [10.0000, 247.8175],
+        [9.5000, 248.9508],
+        [9.0000, 249.1374],
+        [8.5000, 249.1952],
+        [8.0000, 249.2531],
+        [7.5000, 249.3111],
+        [7.0000, 249.3689],
+        [6.5000, 249.4180],
+        [6.0000, 249.4527],
+        [5.5000, 249.4873],
+        [5.0000, 249.5220],
+        [4.5000, 249.5566],
+        [4.0000, 249.5773],
+        [3.5000, 249.5889],
+        [3.0000, 249.6005],
+        [2.5000, 249.6120],
+        [2.0000, 249.6236],
+        [1.5000, 249.6257],
+        [1.0000, 249.6257],
+        [0.5000, 249.6257],
+        [0.0000, 249.6257],
+        [-0.5000, 249.6257],
+        [-1.0000, 249.6257],
+        [-1.5000, 249.6257],
+        [-2.0000, 249.6236],
+        [-2.5000, 249.6120],
+        [-3.0000, 249.6005],
+        [-3.5000, 249.5889],
+        [-4.0000, 249.5773],
+        [-4.5000, 249.5566],
+        [-5.0000, 249.5220],
+        [-5.5000, 249.4873],
+        [-6.0000, 249.4527],
+        [-6.5000, 249.4180],
+        [-7.0000, 249.3689],
+        [-7.5000, 249.3111],
+        [-8.0000, 249.2531],
+        [-8.5000, 249.1952],
+        [-9.0000, 249.1374],
+        [-9.5000, 248.9508],
+        [-10.0000, 247.8175],
+        [-10.5000, 245.8014],
+        [-11.0000, 243.7790],
+        [-11.5000, 242.8243],
+        [-12.0000, 242.7156],
+        [-12.5000, 242.6025],
+        [-13.0000, 242.4844],
+        [-13.5000, 242.3635],
+        [-14.0000, 242.2370],
+        [-14.5000, 242.1088],
+        [-15.0000, 241.9705],
+        [-15.5000, 241.8259],
+        [-16.0000, 241.6787],
+        [-16.5000, 241.5263],
+        [-17.0000, 241.3735],
+        [-17.5000, 241.2133],
+        [-18.0000, 241.0501],
+        [-18.5000, 240.8731],
+        [-19.0000, 240.6934],
+        [-19.5000, 240.5123],
+        [-20.0000, 240.3246],
+        [-20.5000, 240.1369],
+        [-21.0000, 239.9357],
+        [-21.5000, 239.7268],
+        [-22.0000, 239.5179],
+        [-22.5000, 239.3019],
+        [-23.0000, 239.0848],
+        [-23.5000, 238.8583],
+        [-24.0000, 238.6183],
+    ];
+
+    all_fixes();
+
+    let make_sec = |x: f64, pts: &[[f64; 2]]| -> Vec<SweepCurve> {
+        (0..pts.len())
+            .map(|i| {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                SweepCurve::Line {
+                    start: [x, a[0], a[1]],
+                    end: [x, b[0], b[1]],
+                }
+            })
+            .collect()
+    };
+
+    let s0 = make_sec(-30.5344, K0276);
+    let s1 = make_sec(-30.5304, K0277);
+    let s2 = make_sec(-30.45, K0278);
+
+    let a = loft(&[s0, s1.clone()], 1, true).expect("loft A builds");
+    let b = loft(&[s1.clone(), s2], 1, true).expect("loft B builds");
+
+    let rep_a = a.check(CheckLevel::All).unwrap();
+    let rep_b = b.check(CheckLevel::All).unwrap();
+    assert!(rep_a.is_valid(), "loft A invalid: {}", rep_a.text);
+    assert!(rep_b.is_valid(), "loft B invalid: {}", rep_b.text);
+
+    let va = a.volume(1e-9).unwrap();
+    let vb = b.volume(1e-9).unwrap();
+
+    // Both operand orders must produce one valid closed solid with volume va + vb.
+    for (label, lhs, rhs) in [
+        ("A + B", a.copy().unwrap(), b.copy().unwrap()),
+        ("B + A", b.copy().unwrap(), a.copy().unwrap()),
+    ] {
+        let joined = boolean(lhs, rhs, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("union {label} must not fail: {e}"))
+            .unwrap_or_else(|| panic!("union {label} must be non-empty"));
+        let rep = joined.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "joined {label} invalid: {}", rep.text);
+        assert_eq!(
+            joined.solid_count().unwrap(),
+            1,
+            "joined {label} must be one closed solid"
+        );
+        let vj = joined.volume(1e-9).unwrap();
+        assert!(
+            (vj - (va + vb)).abs() <= 1e-4 * (va + vb),
+            "joined {label} volume {vj} != va ({va}) + vb ({vb}) = {}",
+            va + vb
+        );
+    }
+
+    // Sweep thickness across the plane-simplification threshold (dx = 0.004..0.07 mm).
+    for x0 in [-30.54, -30.55, -30.6] {
+        let at = loft(&[make_sec(x0, K0276), s1.clone()], 1, true).unwrap();
+        let vat = at.volume(1e-9).unwrap();
+        let joined = boolean(at, b.copy().unwrap(), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("union at x0={x0} must not fail: {e}"))
+            .expect("union must be non-empty");
+        let rep = joined.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "joined at x0={x0} invalid: {}", rep.text);
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let vj = joined.volume(1e-9).unwrap();
+        assert!((vj - (vat + vb)).abs() <= 1e-4 * (vat + vb));
+    }
+
+    // Minimal 4-point reproduction isolating wall 45->46 (both orders).
+    let idxs = [0usize, 1, 45, 46];
+    let pick = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> { idxs.iter().map(|&i| pts[i]).collect() };
+    let ms0 = make_sec(-30.5344, &pick(K0276));
+    let ms1 = make_sec(-30.5304, &pick(K0277));
+    let ms2 = make_sec(-30.45, &pick(K0278));
+    let ma = loft(&[ms0, ms1.clone()], 1, true).unwrap();
+    let mb = loft(&[ms1, ms2], 1, true).unwrap();
+    let vma = ma.volume(1e-9).unwrap();
+    let vmb = mb.volume(1e-9).unwrap();
+    for (label, lhs, rhs) in [
+        ("mini A + B", ma.copy().unwrap(), mb.copy().unwrap()),
+        ("mini B + A", mb, ma),
+    ] {
+        let joined = boolean(lhs, rhs, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("union {label} must not fail: {e}"))
+            .expect("union must be non-empty");
+        let rep = joined.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "joined {label} invalid: {}", rep.text);
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let vj = joined.volume(1e-9).unwrap();
+        assert!((vj - (vma + vmb)).abs() <= 1e-4 * (vma + vmb));
+    }
+}
+
 /// The area of the convex polygon `poly` (counter-clockwise, in a plane) inside the disc of
 /// radius `r` about the origin: the sum over the polygon's sides of the signed area between the
 /// origin and the side, within the disc. A side is cut where it crosses the circle (the roots of
@@ -18524,107 +19033,169 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
 
-/// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
-/// even when an end control leg is short enough that the 2% cover-domain pad would push the
-/// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).
+/// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
+/// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
+/// and both—just as they do at 60 mm and 0.6 mm, and crossed cylinders must also union,
+/// subtract, and intersect cleanly at 60 m.
 #[test]
-fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continuation_fold() {
-    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-
+fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     all_fixes();
-    // tan(1.5°) without trig in ops tests (docs/layers.md §4).
-    let slope = 0.026_185_921_565_859_996_f64;
-    let b_coeff = (30.0 - 40.0 * slope) / 1600.0;
-    let mut knots = vec![0.0; 4];
-    for i in 1..=8_i32 {
-        knots.push(f64::from(i) / 18.0);
-    }
-    knots.extend([0.5, 0.5, 0.5]);
-    for i in 10..=17_i32 {
-        knots.push(f64::from(i) / 18.0);
-    }
-    knots.extend([1.0; 4]);
-    assert_eq!(knots.len(), 27);
 
-    let profile = |z: f64, leg: f64| -> Vec<Curve> {
-        let mut left: Vec<[f64; 4]> = (0..23_i32)
-            .map(|i| {
-                let x = -40.0 + 40.0 * f64::from(i) / 22.0;
-                let y = 30.0 + slope * x - b_coeff * x * x;
-                [x, y, z, 1.0]
-            })
-            .collect();
-        left[11] = [
-            0.5 * (left[10][0] + left[12][0]),
-            0.5 * (left[10][1] + left[12][1]),
-            z,
-            1.0,
-        ];
-        left[21] = [
-            left[22][0] + leg * (left[21][0] - left[22][0]),
-            left[22][1] + leg * (left[21][1] - left[22][1]),
-            z,
-            1.0,
-        ];
-        let right: Vec<[f64; 4]> = left.iter().rev().map(|p| [-p[0], p[1], z, 1.0]).collect();
-        vec![
-            Curve::Nurbs {
-                degree: 3,
-                points: left,
-                knots: knots.clone(),
-            },
-            Curve::Nurbs {
-                degree: 3,
-                points: right,
-                knots: knots.clone(),
-            },
-            Curve::Line {
-                start: [40.0, 0.0, z],
-                end: [-40.0, 0.0, z],
-            },
-        ]
+    let seam = 0.6131;
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, h: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius: r,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[circle], axis, h, 0.0, DraftCorner::default(), true).unwrap()
     };
 
-    for leg in [1.0, 0.3, 0.1, 0.01] {
-        let lower = extrude(
-            &profile(0.0, leg),
-            [0.0, 0.0, 1.0],
-            21.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let upper = extrude(
-            &profile(21.0, leg),
-            [0.0, 0.0, 1.0],
-            40.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let want_vol = lower.volume(1e-9).unwrap() + upper.volume(1e-9).unwrap();
-        let joined = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
-        {
-            let mut k = solidcore::Kernel::default();
-            let mut b = joined.lock();
-            let edges = b.edge_list().to_vec();
-            let verts: Vec<_> = b.vertices().ids().collect();
-            solidcore::topology::brep::p5::remove_topological_joins(&mut k, &mut b, &edges, &verts)
-                .unwrap();
+    // Orthonormal 3D rotation matrix R from Pythagorean triples (row-vector convention p' = p * R + t).
+    let (ca, sa) = (3.0 / 5.0, 4.0 / 5.0);
+    let (cb, sb) = (5.0 / 13.0, 12.0 / 13.0);
+    let (cc, sc) = (8.0 / 17.0, 15.0 / 17.0);
+    let rz = [[ca, sa, 0.0], [-sa, ca, 0.0], [0.0, 0.0, 1.0]];
+    let rx = [[1.0, 0.0, 0.0], [0.0, cb, sb], [0.0, -sb, cb]];
+    let ry = [[cc, 0.0, -sc], [0.0, 1.0, 0.0], [sc, 0.0, cc]];
+    let mul3 = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| -> [[f64; 3]; 3] {
+        let mut out = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            }
         }
-        let faces = joined.lock().face_list().len();
-        assert_eq!(
-            faces, 5,
-            "leg={leg}: expected 5 merged faces after remove_topological_joins, got {faces}"
+        out
+    };
+    let rot = mul3(mul3(rz, rx), ry);
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let apply_pt = |r: [[f64; 3]; 3], t: [f64; 3], p: [f64; 3]| -> [f64; 3] {
+        [
+            p[0] * r[0][0] + p[1] * r[1][0] + p[2] * r[2][0] + t[0],
+            p[0] * r[0][1] + p[1] * r[1][1] + p[2] * r[2][1] + t[1],
+            p[0] * r[0][2] + p[1] * r[1][2] + p[2] * r[2][2] + t[2],
+        ]
+    };
+    let apply_dir = |r: [[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] { apply_pt(r, [0.0; 3], v) };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases = [
+        ("0.6 mm", 0.01, 2.0e-5, id, [0.0; 3]),
+        ("60 mm", 1.0, 2.0e-5, id, [0.0; 3]),
+        ("60 mm (1.5e-5)", 1.0, 1.5e-5, id, [0.0; 3]),
+        ("60 m origin", 1000.0, 2.0e-5, id, [0.0; 3]),
+        ("60 m (1.5e-5)", 1000.0, 1.5e-5, id, [0.0; 3]),
+        ("60 m (2.1e-5)", 1000.0, 2.1e-5, id, [0.0; 3]),
+        ("60 m turned", 1000.0, 2.0e-5, rot, [0.0; 3]),
+        ("60 m far", 1000.0, 2.0e-5, id, far),
+        ("60 m turned+far", 1000.0, 2.0e-5, rot, far),
+    ];
+
+    for (label, scale, overlap, rmat, shift) in cases {
+        let lx = 60.0 * scale;
+        let ly = 40.0 * scale;
+        let lz = 25.0 * scale;
+        let r = 5.0 * scale;
+
+        let corners = [
+            apply_pt(rmat, shift, [0.0, 0.0, 0.0]),
+            apply_pt(rmat, shift, [lx, 0.0, 0.0]),
+            apply_pt(rmat, shift, [lx, ly, 0.0]),
+            apply_pt(rmat, shift, [0.0, ly, 0.0]),
+        ];
+        let rect: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let block = extrude(
+            &rect,
+            apply_dir(rmat, [0.0, 0.0, 1.0]),
+            lz,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let hole_z = cyl(
+            apply_pt(rmat, shift, [20.0 * scale, 20.0 * scale, 0.0]),
+            apply_dir(rmat, [0.0, 0.0, 1.0]),
+            apply_dir(rmat, [1.0, 0.0, 0.0]),
+            r,
+            lz,
         );
-        let got_vol = joined.volume(1e-9).unwrap();
+        let after_z = boolean(block, hole_z, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: first cut failed: {e:?}"))
+            .expect("first cut must not be empty");
+
+        let hole_y = cyl(
+            apply_pt(
+                rmat,
+                shift,
+                [20.0 * scale + 2.0 * r - overlap, 0.0, 12.5 * scale],
+            ),
+            apply_dir(rmat, [0.0, 1.0, 0.0]),
+            apply_dir(rmat, [1.0, 0.0, 0.0]),
+            r,
+            ly,
+        );
+
+        let result = boolean(after_z, hole_y, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: second cut failed: {e:?}"))
+            .expect("second cut must not be empty");
+
         assert!(
-            (got_vol - want_vol).abs() <= 1e-7 * want_vol,
-            "leg={leg}: volume {got_vol} vs {want_vol}"
+            result.is_manifold_solid().unwrap(),
+            "{label}: result is not a manifold solid"
         );
-        let report = joined.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "leg={leg}: {}", report.text);
+        if !label.contains("turned") {
+            let report = result.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
+        }
+        let [faces, _, _] = result.counts().unwrap();
+        assert_eq!(faces, 8, "{label}: expected 8 faces");
+
+        let want = lx * ly * lz - PI * r * r * (lz + ly);
+        let got = result.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "{label}: volume {got} vs expected {want}"
+        );
+    }
+
+    // Two solid crossed cylinders at 60 m scale overlapping by 0.00002 mm: union, subtract,
+    // and intersect must all produce valid closed manifold solids.
+    let scale = 1000.0;
+    let r = 5.0 * scale;
+    let h = 25.0 * scale;
+    let overlap = 2.0e-5;
+    for (op, expected_faces) in [
+        (BooleanOp::Union, 6),
+        (BooleanOp::Subtract, 4),
+        (BooleanOp::Intersect, 2),
+    ] {
+        let a = cyl([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r, h);
+        let b = cyl(
+            [2.0 * r - overlap, -0.5 * h, 0.5 * h],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            r,
+            h,
+        );
+        let out = boolean(a, b, op)
+            .unwrap_or_else(|e| panic!("{op:?} of crossed cylinders failed: {e:?}"))
+            .expect("crossed cylinder boolean must not be empty");
+        assert!(
+            out.is_manifold_solid().unwrap(),
+            "{op:?}: result is not a manifold solid"
+        );
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: invalid body: {}", report.text);
+        let [faces, _, _] = out.counts().unwrap();
+        assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
     }
 }

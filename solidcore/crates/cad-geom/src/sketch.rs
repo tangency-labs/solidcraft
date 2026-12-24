@@ -726,7 +726,7 @@ pub fn loop_ends_onto_line(
     let n = segs.len();
     // Where each junction (the end of segment i, the start of the next) would go, worked from the
     // loop as drawn.
-    let mut moves: Vec<Option<Vec2>> = (0..n)
+    let moves: Vec<Option<Vec2>> = (0..n)
         .map(|i| {
             let (Some(&s), Some(&t)) = (segs.get(i), segs.get((i + 1) % n)) else {
                 return None;
@@ -750,8 +750,76 @@ pub fn loop_ends_onto_line(
             (q.dist(p) < reach && seg_start(&t).dist(q) < reach).then_some(q)
         })
         .collect();
-    // Each segment with the moves at both its ends, until no segment ends off the line, turns
-    // back or shrinks to nothing: a segment that would leaves both its ends as drawn.
+    with_junctions_at(segs, moves, on_line, |_, e| across(e).abs())
+}
+
+/// `segs`, a closed loop, with each corner that lies within `reach` of one of `lines` (each from
+/// one point to another) but not on it moved onto the nearest of them (#37952): the outline of a
+/// cut read from a solid turns where it crosses a sheet metal bend's line only to the rounding of
+/// the curves it is read from, and the planar booleans would draw the pieces on the line's two
+/// sides part of the way to it, each a little differently. A corner goes to the foot of the line,
+/// or, beside an arc, to where the arc's circle meets the line ([`line_meets_circle`]), so the arc
+/// keeps its circle. A corner within `on_line` of a line stays as it is, and so does one between
+/// two arcs, one whose circle meets the line farther than `reach` away or not at all, and, with
+/// the corner at its segment's other end, one that would turn a segment back or leave it no longer
+/// than `on_line`.
+pub fn loop_corners_onto_lines(
+    segs: &[Seg2],
+    lines: &[[Vec2; 2]],
+    reach: f64,
+    on_line: f64,
+) -> Vec<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    let n = segs.len();
+    // The line nearest `p` that it lies beside: how far off it is, where it starts and its way.
+    let nearest = |p: Vec2| {
+        lines
+            .iter()
+            .filter_map(|&[a, b]| {
+                let d = (b - a).normalized()?;
+                let along = (p - a).dot(d);
+                (-reach..=a.dist(b) + reach)
+                    .contains(&along)
+                    .then(|| (d.cross(p - a).abs(), a, d))
+            })
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+    };
+    let moves: Vec<Option<Vec2>> = (0..n)
+        .map(|i| {
+            let (&s, &t) = (segs.get(i)?, segs.get((i + 1) % n)?);
+            let p = seg_end(&s);
+            let (off, a, d) = nearest(p)?;
+            if !(off > on_line && off <= reach) {
+                return None;
+            }
+            let q = match (s, t) {
+                (Seg2::Arc { .. }, Seg2::Arc { .. }) => return None,
+                (Seg2::Arc { center, radius, .. }, _) | (_, Seg2::Arc { center, radius, .. }) => {
+                    let [q0, q1] = line_meets_circle(a, d, center, radius)?;
+                    if q0.dist(p) <= q1.dist(p) { q0 } else { q1 }
+                }
+                _ => a + d * d.dot(p - a),
+            };
+            (q.dist(p) <= reach && seg_start(&t).dist(q) <= 2.0 * reach).then_some(q)
+        })
+        .collect();
+    if moves.iter().all(Option::is_none) {
+        return segs.to_vec();
+    }
+    with_junctions_at(segs, moves, on_line, Vec2Geom::dist)
+}
+
+/// `segs`, a closed loop, with the junction at each segment's end where `moves` has it, until no
+/// segment ends more than `near` from where it should by `off` (given the junction's place and the
+/// segment's end), turns back or shrinks to nothing: a segment that would leaves the junctions at
+/// both its ends as drawn.
+fn with_junctions_at(
+    segs: &[Seg2],
+    mut moves: Vec<Option<Vec2>>,
+    near: f64,
+    off: impl Fn(Vec2, Vec2) -> f64,
+) -> Vec<Seg2> {
+    let n = segs.len();
     loop {
         let out: Vec<Seg2> = segs
             .iter()
@@ -766,12 +834,16 @@ pub fn loop_ends_onto_line(
         let mut kept = true;
         for (k, (s, s2)) in segs.iter().zip(&out).enumerate() {
             let (before, after) = (k.checked_sub(1).unwrap_or(n - 1), k);
-            let off = |m: Option<&Option<Vec2>>, e: Vec2| {
-                m.is_some_and(Option::is_some) && across(e).abs() > on_line
+            let astray = |m: usize, e: Vec2| {
+                moves
+                    .get(m)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|q| off(q, e) > near)
             };
-            if off(moves.get(before), seg_start(s2))
-                || off(moves.get(after), seg_end(s2))
-                || turns_back_or_vanishes(s, s2, on_line)
+            if astray(before, seg_start(s2))
+                || astray(after, seg_end(s2))
+                || turns_back_or_vanishes(s, s2, near)
             {
                 for m in [before, after] {
                     if let Some(x) = moves.get_mut(m).filter(|x| x.is_some()) {
@@ -1262,6 +1334,69 @@ mod tests {
         assert!((b.x - (1e6 + half)).abs() < 1e-9 && b.y == 0.0, "{b:?}");
         let [a, b] = line_meets_circle(o, Vec2::new(0.0, 1.0), Vec2::new(0.0, 5.0), 2.0).unwrap();
         assert_eq!((a, b), (Vec2::new(0.0, 3.0), Vec2::new(0.0, 7.0)));
+    }
+
+    /// A cut's corner a hair off a line goes onto it, whatever meets there: the foot of the line
+    /// for lines and curves, the circle's meeting with it for an arc (the circle of radius 1 round
+    /// (3, 0.6) meets y = 0 at x = 3 ± 0.8).
+    /// One farther off than the reach, past the line's ends, or already on it stays, and so does
+    /// the end of a side too short to keep its way.
+    #[test]
+    fn a_loops_corners_a_hair_off_a_line_go_onto_it() {
+        use crate::vec_geom::Vec2Geom;
+        let v = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let axis = [[v(0.0, 0.0), v(10.0, 0.0)]];
+        let onto = |segs: &[Seg2]| loop_corners_onto_lines(segs, &axis, 2e-5, 1e-9);
+        let corners = |segs: &[Seg2]| segs.iter().map(seg_start).collect::<Vec<_>>();
+        let polygon = |p: &[Vec2]| -> Vec<Seg2> {
+            (0..p.len())
+                .map(|i| line(p[i], p[(i + 1) % p.len()]))
+                .collect()
+        };
+        let up = [v(1.0, 4e-6), v(2.0, -7e-6), v(2.0, 5.0), v(1.0, 5.0)];
+        let moved = onto(&polygon(&up));
+        assert_eq!(corners(&moved), [v(1.0, 0.0), v(2.0, 0.0), up[2], up[3]]);
+        for as_is in [
+            [v(1.0, 3e-5), v(2.0, -3e-5), v(2.0, 5.0), v(1.0, 5.0)],
+            [v(1.0, 0.0), v(2.0, 5e-10), v(2.0, 5.0), v(1.0, 5.0)],
+            [v(11.0, 4e-6), v(12.0, 4e-6), v(12.0, 5.0), v(11.0, 5.0)],
+        ] {
+            assert_eq!(onto(&polygon(&as_is)), polygon(&as_is));
+        }
+        // A side from one side of the line to the other, 2e-5 long: moved, it would be nothing.
+        let short = polygon(&[v(1.0, 1e-5), v(1.0, -1e-5), v(2.0, -5.0), v(2.0, 5.0)]);
+        assert_eq!(onto(&short), short);
+        // A curve beside a line, as a cut's outline has where it leaves a bend: only its end moves.
+        let (p0, p1, p2, p3) = (v(1.0, 4e-6), v(1.0, -0.1), v(1.1, -0.2), v(1.2, -0.3));
+        let curved = [
+            Seg2::Cubic { p0, p1, p2, p3 },
+            line(p3, v(5.0, 5.0)),
+            line(v(5.0, 5.0), p0),
+        ];
+        let want = Seg2::Cubic {
+            p0: v(1.0, 0.0),
+            p1,
+            p2,
+            p3,
+        };
+        assert_eq!(onto(&curved).first(), Some(&want));
+        // An arc keeps its circle.
+        let start = crate::det::atan2(-0.6 + 1e-6, 0.8);
+        let arc = Seg2::Arc {
+            center: v(3.0, 0.6),
+            radius: 1.0,
+            start,
+            sweep: 1.0,
+        };
+        let (from, to) = (seg_start(&arc), seg_end(&arc));
+        let beside = [arc, line(to, v(3.0, 5.0)), line(v(3.0, 5.0), from)];
+        let moved = onto(&beside);
+        assert!(corners(&moved)[0].dist(v(3.8, 0.0)) < 1e-12, "{moved:?}");
+        assert!(
+            seg_end(&moved[2]).dist(v(3.8, 0.0)) < 1e-12 && seg_end(&moved[0]).dist(to) < 1e-12,
+            "{moved:?}"
+        );
     }
 
     /// A short arc lying wholly a hair past the line (tangency-labs/solidcore#3598): moving

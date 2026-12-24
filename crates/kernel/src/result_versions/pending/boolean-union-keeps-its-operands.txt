@@ -1,1 +1,0 @@
-boolean: a union that leaves a vertex of a solid operand outside its material is refused, not returned with that operand's material lost (#35905)
