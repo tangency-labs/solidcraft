@@ -1510,6 +1510,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
             v.insert(1, Item::sep());
+            // The shape being drawn can be dropped here too, as Esc drops it (#38400).
+            if let Some(arc) = app.tool.as_ref().and_then(crate::sketch_dims::radial_shape_is_arc) {
+                let label = if arc { tr!(app, "ui.sketch_menu.cancel_arc") } else { tr!(app, "ui.sketch_menu.cancel_circle") };
+                v.insert(1, act("ui.cancelShape", label, "close").key("Esc"));
+            }
         }
         v.extend(sketch_entity_items(app));
         v.push(Item::sep());

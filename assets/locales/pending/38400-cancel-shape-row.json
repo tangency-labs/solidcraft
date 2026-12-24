@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.sketch_menu.cancel_arc": "Cancel Arc",
+    "ui.sketch_menu.cancel_circle": "Cancel Circle"
+  },
+  "de": {
+    "ui.sketch_menu.cancel_arc": "Bogen abbrechen",
+    "ui.sketch_menu.cancel_circle": "Kreis abbrechen"
+  },
+  "ko": {
+    "ui.sketch_menu.cancel_arc": "호 취소",
+    "ui.sketch_menu.cancel_circle": "원 취소"
+  },
+  "ar": {
+    "ui.sketch_menu.cancel_arc": "إلغاء القوس",
+    "ui.sketch_menu.cancel_circle": "إلغاء الدائرة"
+  },
+  "he": {
+    "ui.sketch_menu.cancel_arc": "ביטול הקשת",
+    "ui.sketch_menu.cancel_circle": "ביטול המעגל"
+  },
+  "ja": {
+    "ui.sketch_menu.cancel_arc": "円弧をキャンセル",
+    "ui.sketch_menu.cancel_circle": "円をキャンセル"
+  },
+  "vi": {
+    "ui.sketch_menu.cancel_arc": "Hủy cung tròn",
+    "ui.sketch_menu.cancel_circle": "Hủy đường tròn"
+  },
+  "zh": {
+    "ui.sketch_menu.cancel_arc": "取消圆弧",
+    "ui.sketch_menu.cancel_circle": "取消圆"
+  },
+  "fr": {
+    "ui.sketch_menu.cancel_arc": "Annuler l'arc",
+    "ui.sketch_menu.cancel_circle": "Annuler le cercle"
+  }
+}
