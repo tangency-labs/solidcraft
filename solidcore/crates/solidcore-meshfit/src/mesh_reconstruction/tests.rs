@@ -3216,6 +3216,45 @@ fn a_post_through_a_plate_is_united_with_it() {
     }
 }
 
+/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box from half its height, which leaves
+/// 36 · 4 = 144 mm³ above it, and one more box that meets one of them along an edge alone:
+/// - 6 x 6 x 4.5 from z = 0.5, its corner on the first box's: 36 · 3 = 108 mm³ above the plate.
+///   The plate joins the two, so they are one solid with four faces on the edge x = y = 0 from
+///   z = 2 to 5.
+/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only: a solid of
+///   its own.
+#[test]
+fn united_parts_may_touch_along_an_edge() {
+    let mut boxed = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    add_shell(&mut boxed, &prism(&[&rectangle(-6., -6., 6., 6.)], 5.), 1.);
+    for (what, part, lift, regions, volume) in [
+        (
+            "two boxes corner to corner",
+            prism(&[&rectangle(0., 0., 6., 6.)], 4.5),
+            0.5,
+            2,
+            800. + 144. + 108.,
+        ),
+        (
+            "a box on the plate's edge",
+            prism(&[&rectangle(10., -3., 3., 6.)], 3.),
+            -3.,
+            3,
+            800. + 144. + 54.,
+        ),
+    ] {
+        let mut mesh = boxed.clone();
+        add_shell(&mut mesh, &part, lift);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+        assert!(!result.overlapping, "{what}");
+        let mut body = result.body;
+        assert_eq!(regions_and_shells(&mut k, &body).0, regions, "{what}");
+        let got = native::volume(&mut k, &mut body).unwrap().unwrap();
+        assert!((got - volume).abs() < 1e-6, "{what}: {got} of {volume}");
+    }
+}
+
 /// A 10 mm cube with a 6 mm cubic cavity (1000 − 216 = 784 mm³) and a 2 x 2 post from 2 mm
 /// below it to 3 mm into the cavity: the post's 28 mm³ share 2 x 2 x 2 = 8 mm³ with the wall,
 /// and the cavity stays one.
