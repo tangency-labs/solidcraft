@@ -554,7 +554,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
+            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve, where a closed curve on the faces cuts them along itself only; a direction given sweeps it through all of the faces, the far side of a cylinder too; a direction along the face all the way along a 3D curve is refused)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.split_body", "Split Body", crate::checked!("solid.split_body", split_body)).begins_edit()
@@ -7871,6 +7871,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            swept_through: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
@@ -7909,6 +7910,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires,
             direction,
             drawn_polylines: false,
+            swept_through: false,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -7923,6 +7925,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            swept_through: false,
         }
     };
     match picked {

@@ -6594,6 +6594,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *normal = *kept;
         }
+        // A split by a sketch saved before a closed 3D curve cut only where it lies keeps its
+        // whole sweep, and so the pieces built on, until an edit gives it a direction.
+        if let (FeatureKind::SplitFace { swept_through: true, .. }, FeatureKind::SplitFace { sketch: Some(_), direction: None, swept_through, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *swept_through = true;
+        }
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
