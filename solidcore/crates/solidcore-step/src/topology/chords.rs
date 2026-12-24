@@ -10,19 +10,28 @@
 //! turn itself, is no guess.
 //!
 //! An edge is read so only where its vertices lie far nearer the arc than the line lay to the
-//! cylinder ([`Side::chord_slack`]), and only in a shell with an edge past what a tolerance covers,
-//! with every chord in it, so a file whose chords are covered (a curve drawn in short segments)
-//! reads as before.
+//! cylinder ([`Side::chord_slack`]), and only in an item with an edge past what a tolerance covers,
+//! so a file whose chords are all covered (a curve drawn in short segments) reads as before. In such
+//! an item every chord is read as its arc, the covered ones too: the same exporter wrote them the
+//! same way, and one kept as a line lies up to a third of a millimetre off its cylinder and leaves
+//! the solid's volume wrong. Pinned by `a_short_chord_beside_a_long_one_is_its_arc_too`.
+//!
+//! An edge is one curve wherever it is used, so the arcs are settled once for the item, from the
+//! faces of all its shells ([`Builder::item_chord_arcs`]), and a face read on its own has them too
+//! ([`super::read_faces_with`]). Pinned by `shells_that_share_an_edge_read_it_as_one_arc` and
+//! `a_face_read_alone_has_the_arcs_of_its_item`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
+use solidcore::math::det;
 use solidcore_ops::cancel::is_cancelled;
 use solidcore_ops::pcurve::SURFACE_GAP_MARGIN;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Frame};
 
-use super::{Builder, Mapped, angle_of, face_edge_uses, face_loops, v3};
+use super::{Builder, Mapped, angle_of, face_edge_uses, face_loops, face_use_count, shell_faces, v3};
 use crate::assembly::MAX_TOLERANCE;
 use crate::geom::{Curve, P3, Placement, Surface};
 use crate::p21::{Entity, Param};
@@ -51,6 +60,13 @@ impl ChordArc {
         let curve = BCurve::Circle { frame: self.frame.clone(), radius: self.radius };
         Mapped { curve, interval: [0.0, self.angle], with_step: self.with_step, sense_mismatch: false }
     }
+
+    /// Its middle: of two arcs between the same vertices, only the same one has it there.
+    fn middle(&self) -> Vec3 {
+        let half = 0.5 * self.angle;
+        let across = v3(self.frame.x_axis) * det::cos(half) + v3(self.frame.y_axis) * det::sin(half);
+        v3(self.frame.origin) + across * self.radius
+    }
 }
 
 /// The circle a chord's arc lies on.
@@ -62,6 +78,8 @@ struct Circle {
     slack: f64,
     /// The chord lies farther off the cylinder than an edge's tolerance may cover.
     past: bool,
+    /// How many uses by faces on cylinders say so of its edge.
+    walls: usize,
 }
 
 impl Circle {
@@ -99,12 +117,14 @@ impl Side {
     /// Where it is a line across the axis between two points of a cylinder of `radius`: how far
     /// those, and a plane that holds the arc, may lie off the arc it stands for. That is `most`,
     /// or a [`NEARER`]th of its [`gap`](Side::gap) where that is less, so an edge read as an arc
-    /// lies nearer both its faces than the line did, whatever the file calls accurate.
+    /// lies nearer both its faces than the line did, whatever the file calls accurate. The arc is at
+    /// the height of its first vertex ([`Wall::circles`]), so the second lies off it both across the
+    /// axis and along it.
     fn chord_slack(&self, radius: f64, most: f64) -> Option<f64> {
         let ([a, b], [start, end]) = (self.across, self.heights);
         let slack = most.min(self.gap(radius) / NEARER);
-        let within = |off: f64| off.abs() <= slack;
-        (self.line && slack > 0.0 && within(a.len() - radius) && within(b.len() - radius) && within(start - end)).then_some(slack)
+        let near = |across: f64, up: f64| across * across + up * up <= slack * slack;
+        (self.line && slack > 0.0 && near(a.len() - radius, 0.0) && near(b.len() - radius, end - start)).then_some(slack)
     }
 }
 
@@ -140,7 +160,7 @@ impl Wall {
             let slack = side.chord_slack(self.radius, self.most)?;
             let [h, _] = side.heights;
             let past = SURFACE_GAP_MARGIN * side.gap(self.radius) > MAX_TOLERANCE;
-            Some((side.edge, Circle { centre: self.origin + self.axis * h, axis: self.axis, radius: self.radius, slack, past }))
+            Some((side.edge, Circle { centre: self.origin + self.axis * h, axis: self.axis, radius: self.radius, slack, past, walls: 1 }))
         })
     }
 }
@@ -259,28 +279,66 @@ fn face_beside(crossings: &BTreeMap<(u64, u64), Crossing>, angle: f64, ccw: bool
 }
 
 impl Builder<'_, '_> {
-    /// The arcs of the edges of `faces` (a shell's) that are written as their chords; empty where
-    /// a tolerance covers every chord. Each has two faces in the shell: a cylinder's, and that of
-    /// a plane across its axis. An edge whose arc the faces do not settle is left as written.
+    /// The arcs of an item's edges that are written as their chords ([`Builder::chord_arcs`]), from
+    /// the faces of all of its `shells`. A list that names more faces than the file has entities
+    /// names some again and again: it gets none.
+    pub(super) fn item_chord_arcs(&mut self, shells: &[u64]) -> HashMap<u64, ChordArc> {
+        let mut faces = Vec::new();
+        for &shell in shells {
+            let Ok((listed, _)) = shell_faces(self.ex, shell) else { continue };
+            if faces.len() + listed.len() > self.ex.entities.len() {
+                return HashMap::new();
+            }
+            faces.extend(listed);
+        }
+        self.chord_arcs(&faces)
+    }
+
+    /// The arcs of the edges of `faces` (an item's) that are written as their chords; empty where
+    /// a tolerance covers every chord. Every use of such an edge is by a face on a cylinder or by
+    /// that of a plane across its axis, with one of each at least: two faces in most parts, more
+    /// where two cells share it. An edge whose arc the faces do not settle, or settle differently,
+    /// is left as written. Pinned by `an_edge_of_many_faces_is_its_arc_where_they_all_say_so`.
     ///
     /// Only the cylinders' faces are looked through, once, unless one has such an edge; and no
     /// face twice for being named twice, which a shell is refused for only when its faces are
     /// read. A cancelled read gets none.
+    ///
+    /// Nor do faces whose loops use more edges in all than two for each entity of the file. A
+    /// loop writes an ORIENTED_EDGE for each of its uses, and a face takes a few bytes to name
+    /// a loop of any length again, so only faces that share loops come to that, and the work grows
+    /// no faster than the file. Pinned by
+    /// `faces_that_share_a_long_loop_are_not_all_looked_through_for_chords`.
     pub(super) fn chord_arcs(&mut self, faces: &[u64]) -> HashMap<u64, ChordArc> {
         let mut seen = HashSet::new();
         let faces: Vec<u64> = faces.iter().filter_map(|&f| self.face_entity(f, 0).ok()).filter(|f| seen.insert(*f)).collect();
         let mut circles: HashMap<u64, Circle> = HashMap::new();
+        let mut left = Some(2 * self.ex.entities.len());
         for &face in &faces {
             if is_cancelled() {
                 return HashMap::new();
             }
-            circles.extend(self.wall(face).iter().flat_map(Wall::circles));
+            left = left.and_then(|left| left.checked_sub(self.ex.get(face).map_or(0, |e| face_use_count(self.ex, e))));
+            if left.is_none() {
+                return HashMap::new();
+            }
+            for (edge, circle) in self.wall(face).iter().flat_map(Wall::circles) {
+                match circles.entry(edge) {
+                    Entry::Occupied(mut first) => {
+                        let first = first.get_mut();
+                        (first.walls, first.past) = (first.walls + 1, first.past || circle.past);
+                    }
+                    Entry::Vacant(none) => {
+                        none.insert(circle);
+                    }
+                }
+            }
         }
         if !circles.values().any(|c| c.past) {
             return HashMap::new();
         }
-        // How many times each is used, and whether a plane that holds its circle is one of the uses.
-        let mut uses: HashMap<u64, (usize, bool)> = HashMap::new();
+        // How many uses each has, and how many of them are a plane's that holds its circle.
+        let mut uses: HashMap<u64, [usize; 2]> = HashMap::new();
         for &face in &faces {
             if is_cancelled() {
                 return HashMap::new();
@@ -292,25 +350,30 @@ impl Builder<'_, '_> {
                     Some(Surface::Plane { position }) => circle.lies_on(v3(position.origin), v3(position.axis)),
                     _ => false,
                 };
-                let seen = uses.entry(edge).or_default();
-                seen.0 += 1;
-                seen.1 |= flat;
+                let [all, planes] = uses.entry(edge).or_default();
+                (*all, *planes) = (*all + 1, *planes + usize::from(flat));
             }
         }
-        circles.retain(|edge, _| uses.get(edge) == Some(&(2, true)));
-        let mut arcs = HashMap::new();
+        circles.retain(|edge, c| uses.get(edge).is_some_and(|&[all, flat]| flat > 0 && flat + c.walls == all));
+        // The arc of each, and how many of its walls say that one.
+        let mut arcs: HashMap<u64, (ChordArc, usize)> = HashMap::new();
         for &face in &faces {
             if is_cancelled() {
                 return HashMap::new();
             }
-            if let Some(wall) = self.wall(face) {
-                arcs.extend(self.wall_arcs(&wall, &circles));
+            let Some(wall) = self.wall(face) else { continue };
+            for (edge, arc) in self.wall_arcs(&wall, &circles) {
+                let Some(circle) = circles.get(&edge) else { continue };
+                let middle = arc.middle();
+                let (first, walls) = arcs.entry(edge).or_insert((arc, 0));
+                *walls += usize::from(first.middle().dist(middle) <= circle.slack);
             }
         }
+        arcs.retain(|edge, (_, walls)| circles.get(edge).is_some_and(|c| c.walls == *walls));
         if !arcs.keys().any(|edge| circles.get(edge).is_some_and(|c| c.past)) {
-            arcs.clear();
+            return HashMap::new();
         }
-        arcs
+        arcs.into_iter().map(|(edge, (arc, _))| (edge, arc)).collect()
     }
 
     fn face_surface(&mut self, face: &Entity) -> Option<std::sync::Arc<Surface>> {
@@ -433,7 +496,6 @@ impl Builder<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore::math::det;
 
     /// A line is an arc's chord where its ends lie ten times nearer the arc than its middle does, and
     /// no farther than the most it is given: over a quarter turn of radius 10 (2.93 mm off in the
@@ -460,6 +522,19 @@ mod tests {
         assert_eq!(Side { line: false, ..side(90.0, 0.0, 0.0) }.chord_slack(10.0, MOST_SLACK), None);
     }
 
+    /// The end of a chord that is off its arc both across the axis and along it is as far off as
+    /// both say together: 0.009 mm each way is 0.0127, past the 0.01 a chord's ends may be, though
+    /// either alone is not; 0.007 each way is 0.0099.
+    #[test]
+    fn a_chords_end_is_as_far_off_its_arc_as_both_its_offsets_say() {
+        let slack = |off: f64, rise: f64| {
+            let across = [Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0 + off, 0.0)];
+            Side { edge: 1, along: true, geometry: None, line: true, heights: [3.0, 3.0 + rise], across }.chord_slack(10.0, MOST_SLACK)
+        };
+        assert_eq!([slack(0.009, 0.0), slack(0.0, 0.009), slack(0.007, -0.007)], [Some(MOST_SLACK); 3]);
+        assert_eq!([slack(0.009, 0.009), slack(0.009, -0.009), slack(-0.009, 0.009)], [None; 3]);
+    }
+
     /// A plane holds an arc only when all of its circle lies within reach: a plane tilted between
     /// the frame's two axes is farther from the circle than along either axis (0.008 in each over
     /// a radius of 10 is 0.0800 along them and 0.1131 between them), and a tilt adds to the
@@ -467,7 +542,7 @@ mod tests {
     #[test]
     fn a_plane_holds_an_arc_only_with_its_whole_circle_in_reach() {
         let (centre, up) = (Vec3::new(3.0, -2.0, 7.0), Vec3::new(0.0, 0.0, 1.0));
-        let within = |slack: f64| Circle { centre, axis: up, radius: 10.0, slack, past: true };
+        let within = |slack: f64| Circle { centre, axis: up, radius: 10.0, slack, past: true, walls: 1 };
         let between = Vec3::new(0.008, 0.008, (1.0f64 - 2.0 * 0.008 * 0.008).sqrt());
         let along = Vec3::new(0.006, 0.0, (1.0f64 - 0.006 * 0.006).sqrt());
         assert!(within(0.1).lies_on(centre, up));

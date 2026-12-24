@@ -755,6 +755,7 @@ fn read_at<'a>(
     b.asm.stated = stated.max(tol);
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
+    b.chords = std::sync::Arc::new(b.item_chord_arcs(&ids));
     let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
     let mut expected = Vec::new();
@@ -813,13 +814,16 @@ pub struct FaceRead {
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
 /// shown of a solid that cannot be read whole, or whose body the kernel refuses. A face is read
 /// as [`read_solid_with`] reads it, with its own edges and vertices (so its tolerances cover its
-/// own gaps only); a face that cannot be read on its own says why and the others are still read.
+/// own gaps only) but the curves its item has for them ([`Builder::item_chord_arcs`]); a face that
+/// cannot be read on its own says why and the others are still read.
 pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
     let (shells, _) = item_shells(ex, item)?;
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
     let mut out = Vec::new();
     let edge_partners = EdgePartners::new();
+    let arcs = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners).item_chord_arcs(&shells);
+    let arcs = std::sync::Arc::new(arcs);
     for s in shells {
         let (faces, flip) = shell_faces(ex, s)?;
         for f in faces {
@@ -827,6 +831,7 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
                 return Err(format!("more than {MAX_FACES} faces"));
             }
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
+            b.chords = std::sync::Arc::clone(&arcs);
             let read = b.face(f, 0).and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
@@ -971,8 +976,8 @@ struct Builder<'b, 'a> {
     /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
     /// ([`Builder::faces_using`]).
     curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
-    /// The edges the file writes as the chord of the arc they are ([`Builder::chord_arcs`]).
-    chords: HashMap<u64, chords::ChordArc>,
+    /// The edges the file writes as the chord of the arc they are ([`Builder::item_chord_arcs`]).
+    chords: std::sync::Arc<HashMap<u64, chords::ChordArc>>,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
@@ -1002,7 +1007,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             #[cfg(test)]
             chord_faces: 0,
             curveless_edge_faces: None,
-            chords: HashMap::new(),
+            chords: std::sync::Arc::default(),
         }
     }
 
@@ -1820,8 +1825,6 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// The faces of shell `id` but those `left_out`, and whether any was left out.
     fn shell(&mut self, id: u64, left_out: &HashSet<u64>) -> R<(Vec<(u32, bool)>, bool)> {
         let (faces, flip) = shell_faces(self.ex, id)?;
-        let arcs = self.chord_arcs(&faces);
-        self.chords.extend(arcs);
         let mut out = Vec::with_capacity(faces.len());
         let mut skipped = false;
         for f in faces {
@@ -2666,6 +2669,11 @@ fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
     let mut seen = HashSet::new();
     let loops = face_loops(ex, face).filter(|(id, ..)| seen.insert(*id));
     loops.map(|(_, uses, _)| uses.iter().filter_map(Param::as_ref_id).map(|u| edge_used(ex, u, true).0).collect()).collect()
+}
+
+/// How many uses the EDGE_LOOPs of `face` make of an edge, bound by bound, with none looked at.
+fn face_use_count(ex: &Exchange, face: &Entity) -> usize {
+    face_loops(ex, face).map(|(_, uses, _)| uses.len()).fold(0, usize::saturating_add)
 }
 
 /// Every use the EDGE_LOOPs of `face` make of an edge ([`edge_used`]). `None` past [`MAX_LOOP`],

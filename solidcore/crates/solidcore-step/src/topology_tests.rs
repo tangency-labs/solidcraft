@@ -12024,6 +12024,133 @@ fn a_face_is_looked_through_for_chords_once_however_often_its_shell_names_it() {
     assert_eq!(within(&CancelToken::after_polls(3), || looked(&named)), (0, 2));
 }
 
+/// Adds a copy of entity `from` with its parameter `at` set to `param`, and returns its id.
+fn add_copy(ex: &mut p21::Exchange, from: u64, at: usize, param: Param) -> u64 {
+    let mut e = ex.get(from).unwrap().clone();
+    e.records[0].params[at] = param;
+    let id = ex.entities.keys().next_back().unwrap() + 1;
+    ex.entities.insert(id, e);
+    id
+}
+
+/// A face names a loop in a few bytes, so faces that share a long one come to far more uses of
+/// edges than the file has entities. They are counted before a face is looked through, and past two
+/// for each entity the shell's edges stay as written: 100 faces on the wall of a quarter ring that
+/// name one loop of 1000 uses are not looked through at all, where each was. The ring itself is.
+#[test]
+fn faces_that_share_a_long_loop_are_not_all_looked_through_for_chords() {
+    let mut ring = ring_cells(&[0.0, 90.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let ex = &mut ring.file;
+    let wall = ring.faces[0];
+    let bound = ex.get(wall).unwrap().params()[1].as_list().unwrap()[0].as_ref_id().unwrap();
+    let edges = ex.get(bound).unwrap().params()[1].as_ref_id().unwrap();
+    let uses: Vec<Param> = ex.get(edges).unwrap().params()[1].as_list().unwrap().iter().cycle().take(1000).cloned().collect();
+    let edges = add_copy(ex, edges, 1, Param::List(uses));
+    let bound = add_copy(ex, bound, 1, Param::Ref(edges));
+    let sharing: Vec<u64> = (0..100).map(|_| add_copy(ex, wall, 1, Param::List(vec![Param::Ref(bound)]))).collect();
+    let looked = |faces: &[u64]| with_builder(&ring.file, |b| (b.chord_arcs(faces).len(), b.chord_faces));
+    assert_eq!(looked(&sharing), (0, 0));
+    assert_eq!(looked(&ring.faces).0, 4);
+}
+
+/// Stairs of five steps, one 90 degrees wide and four 29. The chords of the narrow ones lie 0.19 and
+/// 0.32 mm off their cylinders in the middle, which an edge's tolerance covers, and those of the
+/// wide one 1.8 and 2.9 mm, which none does. All are arcs written the same way, so all are read as
+/// arcs, and the solid has the volume of its cells. Kept as a line, each narrow one takes the sliver
+/// between line and arc off its step or adds it: 4 % of the step's face in all.
+#[test]
+fn a_short_chord_beside_a_long_one_is_its_arc_too() {
+    let rows = ring_rows(&["#.....", "##....", "###...", "####..", "#####."]);
+    let ring = ring_cells(&[0.0, 90.0, 119.0, 148.0, 177.0, 206.0], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], &rows, TOL_Q, None);
+    // One chord along the bottom and one on each step, on both walls.
+    assert_eq!(ring.chords.len(), 12);
+    reads_closed_with_arcs("stairs", &ring.file, 12, ring.volume);
+}
+
+/// The solid of `ring`'s file, and its shell.
+fn ring_item(ring: &RingCells) -> (u64, u64) {
+    let (&item, e) = ring.file.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").unwrap();
+    (item, e.params()[1].as_ref_id().unwrap())
+}
+
+/// How many edges of `record` are on circles.
+fn circle_edges(record: &Brep) -> usize {
+    record.edges.iter().filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. })).count()
+}
+
+/// A face read on its own, as it is where the kernel refuses its part, has the arcs its part has:
+/// each bounds a wall and the plane across it. With the line the file writes, each wall was refused
+/// by itself, and left out of the surface body such a part comes in as.
+#[test]
+fn a_face_read_alone_has_the_arcs_of_its_item() {
+    let ring = ring_cells(&[0.0, 90.0, 180.0], &[0.0, 5.0, 12.0], &ring_rows(&[".#.", "##."]), TOL_Q, None);
+    let faces = read_faces_with(&ring.file, ring_item(&ring).0, units::Context::default(), &FoldedTrims).unwrap();
+    assert_eq!(faces.iter().map(|f| f.face).collect::<Vec<_>>(), ring.faces);
+    let round: usize = faces.iter().map(|f| circle_edges(f.record.as_ref().unwrap())).sum();
+    assert_eq!(round, 2 * ring.chords.len());
+}
+
+/// A surface model lists the walls in one open shell and the flat faces in another, so each arc has
+/// one use in either. The arcs are settled from both shells at once, and are the same whichever is
+/// listed first. From one shell alone an edge has one face, which settles nothing: it stayed the
+/// line the file writes and the walls were left out.
+#[test]
+fn shells_that_share_an_edge_read_it_as_one_arc() {
+    let ring = ring_cells(&[0.0, 90.0, 180.0], &[0.0, 5.0, 12.0], &ring_rows(&[".#.", "##."]), TOL_Q, None);
+    let (item, shell) = ring_item(&ring);
+    let (walls, flat) = ring.faces.split_at(2);
+    for shells in [[walls, flat], [flat, walls]] {
+        let mut file = ring.file.clone();
+        let shells = shells.map(|faces| {
+            let open = add_copy(&mut file, shell, 1, Param::List(faces.iter().map(|&f| Param::Ref(f)).collect()));
+            file.entities.get_mut(&open).unwrap().records[0].name = "OPEN_SHELL".into();
+            Param::Ref(open)
+        });
+        let model = &mut file.entities.get_mut(&item).unwrap().records[0];
+        model.name = "SHELL_BASED_SURFACE_MODEL".into();
+        model.params[1] = Param::List(shells.to_vec());
+        let read = read_solids_with(&file, &FoldedTrims);
+        assert!(read.failures.is_empty(), "{:?}", read.failures);
+        let [s] = read.solids.as_slice() else { panic!("{} items", read.solids.len()) };
+        assert_eq!((s.brep.faces.len(), circle_edges(&s.brep)), (ring.faces.len(), ring.chords.len()), "{:?}", s.notes);
+    }
+}
+
+/// Where cells of a part share an edge it has more than two faces, and is its arc where every one
+/// of them says so. A second face on the outer wall of a quarter ring, with that wall's loop, says
+/// the same of the wall's two chords as the first. They stay lines, and the inner wall's two are
+/// arcs still, where the second face lies on the other side of its loop (the way round is the
+/// longer one), or on a thinner cylinder through the same rulings. Where a face with the bottom's
+/// loop lies on a plane along the axis, no circle is on all the faces of the bottom's two chords;
+/// how far up their curves run is not known, so nothing settles the top's two either.
+#[test]
+fn an_edge_of_many_faces_is_its_arc_where_they_all_say_so() {
+    let ring = ring_cells(&[0.0, 90.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let (outer, bottom, side) = (ring.faces[0], ring.faces[2], ring.faces[4]);
+    let surface = |ex: &p21::Exchange, face: u64| ex.get(face).unwrap().params()[2].as_ref_id().unwrap();
+    let count = |add: &dyn Fn(&mut p21::Exchange) -> u64| {
+        let mut file = ring.file.clone();
+        let faces = [ring.faces.as_slice(), &[add(&mut file)]].concat();
+        with_builder(&file, |b| b.chord_arcs(&faces).len())
+    };
+    assert_eq!(count(&|ex| add_copy(ex, outer, 3, Param::Enum("T".into()))), 4, "another face on the same side");
+    assert_eq!(count(&|ex| add_copy(ex, outer, 3, Param::Enum("F".into()))), 2, "one on the other side");
+    // The chord's middle is 10 / sqrt(2) from the ring's axis, and sqrt(8^2 - 50) from the thinner one's.
+    let thinner = |ex: &mut p21::Exchange| {
+        let wall = surface(ex, outer);
+        let axis = ex.get(wall).unwrap().params()[1].as_ref_id().unwrap();
+        let point = ex.get(axis).unwrap().params()[1].as_ref_id().unwrap();
+        let foot = ring_point(50.0f64.sqrt() - 14.0f64.sqrt(), 45.0, 0.0);
+        let point = add_copy(ex, point, 1, Param::List(foot.map(Param::Real).to_vec()));
+        let axis = add_copy(ex, axis, 1, Param::Ref(point));
+        let wall = add_copy(ex, wall, 1, Param::Ref(axis));
+        ex.entities.get_mut(&wall).unwrap().records[0].params[2] = Param::Real(8.0);
+        add_copy(ex, outer, 2, Param::Ref(wall))
+    };
+    assert_eq!(count(&thinner), 2, "one on another cylinder");
+    assert_eq!(count(&|ex| add_copy(ex, bottom, 2, Param::Ref(surface(ex, side)))), 0, "one on a plane along the axis");
+}
+
 /// A face that names one loop in bound after bound is a few bytes a bound, but each names every edge
 /// of the loop again. Its uses are not collected past [`MAX_LOOP`] on the way to the arcs written
 /// as chords, and its loop is collected once wherever else its edges are asked for: at the limit
