@@ -78,6 +78,7 @@ pub(crate) struct Draft {
     pub corner: crate::DraftCorner,
 }
 
+pub(crate) use imp::first_sound;
 pub(crate) use imp::{
     at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
     face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
@@ -2944,6 +2945,109 @@ mod imp {
     /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
     /// `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
     fn loft_through(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        curves: &[Vec<Curve>],
+        degree: u32,
+        (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
+        connected: bool,
+        homogeneous_spacing: bool,
+    ) -> Result<Body> {
+        let build = |homogeneous| loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, homogeneous);
+        if homogeneous_spacing || !curves_spacing_matters(curves) {
+            return build(homogeneous_spacing);
+        }
+        // The check does not see a solid that is inside out. Of every loft that is asked by a
+        // ray first, which costs little; one taken instead always has its volume measured. Nor
+        // does it see walls that pass through each other, so that one must also have its sections
+        // and not cross itself.
+        let surely =
+            |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b, sections));
+        first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
+    }
+
+    /// Whether `body`, a loft through `sections`, has its material where they are: a point inside
+    /// each of them, moved off its plane by [`BESIDE_SECTION`], is in the body on both sides of an
+    /// inner section and on one side of the first and the last.
+    fn has_its_sections(body: &Body, sections: &[(Plane, Vec<Piece>)]) -> Result<bool> {
+        let mut beside = Vec::new();
+        for (plane, pieces) in sections {
+            let outer = Loop2 { segs: pieces.iter().map(|x| x.seg).collect() };
+            let inside = crate::surfaces::patch_region(plane, &Region2 { outer, holes: Vec::new() })?.point_inside_face(0)?;
+            let off = plane.normal() * BESIDE_SECTION;
+            beside.extend([inside - off, inside + off]);
+        }
+        let classes = body.classify_points(&beside)?;
+        let last = sections.len().saturating_sub(1);
+        Ok(classes.chunks(2).enumerate().all(|(i, sides)| {
+            let within = sides.iter().filter(|c| matches!(c, crate::PointClass::Inside)).count();
+            within == if i == 0 || i == last { 1 } else { 2 }
+        }))
+    }
+
+    /// Whether `body`, a loft through `sections`, passes through itself: an edge runs through a
+    /// face it is not on, or a cut at one of [`CUTS`] planes between two sections shows its walls
+    /// cross or run the wrong way round. A body that cannot be told of counts as one that does.
+    fn passes_through_itself(body: &Body, sections: &[(Plane, Vec<Piece>)]) -> bool {
+        let planes: Vec<Plane> = sections.iter().map(|(plane, _)| *plane).collect();
+        !matches!(crate::validity::crossing(body), Ok(None)) || !matches!(crate::validity::crosses_between(body, &planes, CUTS), Ok(false))
+    }
+
+    /// How many planes between two sections [`passes_through_itself`] cuts at. Of 40 lofts whose
+    /// walls cross, the shortest crossing went through a twentieth of the way between two; a wall
+    /// that turns back is cut as often between its turns.
+    const CUTS: u32 = 24;
+
+    /// How far beside a section's plane (mm) [`has_its_sections`] looks: well over the tolerance a
+    /// point on a face is taken at, and little beside the distance between two sections.
+    const BESIDE_SECTION: f64 = 1e-3;
+
+    /// Whether how a loft's sections are spaced ([`crate::LoftShape::homogeneous_spacing`]) can
+    /// change it: at least three of them, and a curve with weights.
+    fn curves_spacing_matters(sections: &[Vec<Curve>]) -> bool {
+        sections.len() > 2
+            && sections.iter().flatten().any(|c| match c {
+                Curve::Line { .. } => false,
+                Curve::Nurbs { points, .. } => points.iter().any(|q| (q[3] - 1.0).abs() > 1e-12),
+                _ => true,
+            })
+    }
+
+    /// The loft `build` makes with its sections spaced by points on them, or, where that fails or
+    /// is not `sound`, by their homogeneous control points as before #33625, if that one is
+    /// `surely` sound. Neither spacing is right for every loft: between sections of very different
+    /// curves or distances one can fold a wall, or give the skin a weight that is not positive,
+    /// where the other does not. With neither sound, what the first gave, or its error. A stop is
+    /// no answer, and ends both.
+    pub(crate) fn first_sound<T>(
+        build: impl Fn(bool) -> Result<T>,
+        sound: impl Fn(&T) -> Result<bool>,
+        surely: impl Fn(&T) -> Result<bool>,
+    ) -> Result<T> {
+        let said = |answer: Result<bool>| match answer {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            answer => Ok(answer.unwrap_or(false)),
+        };
+        let made = match build(false) {
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Ok(made) if said(sound(&made))? => return Ok(made),
+            made => made,
+        };
+        match build(true) {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Ok(other) if said(surely(&other))? => Ok(other),
+            _ => made,
+        }
+    }
+
+    /// Whether the kernel's check passes `body`. It is kept with the body
+    /// ([`crate::validation::failing_check`]), so the feature's end doesn't run it again.
+    fn passes_its_check(body: &Body) -> Result<bool> {
+        Ok(!matches!(crate::validation::failing_check(body)?, solidcraft_kernel_api::Checked::Failed(_)))
+    }
+
+    /// [`loft_through`] with its sections spaced as `homogeneous_spacing` says.
+    fn loft_through_spaced(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         curves: &[Vec<Curve>],
