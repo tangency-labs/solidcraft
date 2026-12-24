@@ -583,6 +583,24 @@ mod tests {
         );
     }
 
+    /// The turn between directions this close has an axis of length 1e-13 (review of #37748). It
+    /// seats the part and leaves the same motions as one that already lies flat.
+    #[test]
+    fn a_plane_a_tiny_angle_off_seats_from_where_the_part_is() {
+        let start = affine::translation([20., 7., 3.]).unwrap();
+        let tilted = [1e-13, 0., 1.];
+        for (from, to) in [(tilted, Z), (Z, tilted)] {
+            let seat = (Plane(O, from), Plane([30., 20., 10.], to));
+            let (p, free) = fit_from(&start, &[seat], [X, Y], TOL, LEAN).unwrap();
+            assert_eq!(
+                (free.slides, free.turns),
+                ([true, true, false], [false, false, true])
+            );
+            assert!(close(at(&p.matrix, O), [20., 7., 10.]));
+            assert!(holds(&p.matrix, &[seat], TOL, LEAN));
+        }
+    }
+
     #[test]
     fn an_axis_leaves_the_slide_and_turn_along_it() {
         let axis = (Line([100., 20., 6.], Z), Line([45., 20., 10.], Z));
