@@ -1656,6 +1656,10 @@ pub fn iso_fill(
     // `heavier` as in [`solve`]: above one, the spaces are not refined.
     let only_folds = std::cell::Cell::new(false);
     let rounding = std::cell::Cell::new(0.0);
+    // Whether the last fill made holds every order asked for, and whether the last one asked for
+    // had narrow spans to weigh apart.
+    let held = std::cell::Cell::new(false);
+    let narrow = std::cell::Cell::new(false);
     let mut attempt = |align: bool, heavier: f64, weigh: Weigh| -> SplineResult<IsoFill> {
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
@@ -1675,7 +1679,9 @@ pub fn iso_fill(
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
             }
+            narrow.set(false);
             let (quilt, report, along) = solve(quilt, &stations, spec, heavier, (weigh, &rounding))?;
+            narrow.set(true);
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1686,6 +1692,7 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
+                held.set(!wanted.iter().any(|w| *w));
                 let quilt = crowned(quilt, &stations, spec.crown, size)?;
                 let report = if spec.crown == 0.0 {
                     report
@@ -1721,19 +1728,32 @@ pub fn iso_fill(
     };
     // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
     // rounding, and the fill wrinkles without being refused (#38491). Where the better weight finds
-    // no fill, the plain one still may. Above G2 it would hold the neighbours' curvature change and
-    // its rate less closely, so those orders keep the plain one.
+    // no fill, or one that holds the curvature less closely, the plain one still may do better.
+    // Above G2 it would hold the neighbours' curvature change and its rate less closely, so those
+    // orders keep the plain one.
+    let mut better = None;
     if order <= 2
         && let Ok(made) = attempt(false, 1.0, Weigh::Typical)
     {
-        return Ok(made);
+        if held.get() {
+            return Ok(made);
+        }
+        better = Some(made);
     }
+    let weighed = narrow.get();
     // Near breaks are kept while the fit works with them: making them one changes the fill.
     let first = attempt(false, 1.0, Weigh::Sum);
     let folds_only = only_folds.get();
+    let (rounded, first_held) = (rounding.get() > ROUNDED, held.get());
+    if let Some(better) = better {
+        // Both hold the tangent plane; the curvature only the plain one, if any.
+        return if rounded || !first_held { Ok(better) } else { first.or(Ok(better)) };
+    }
     // Rounding can decide a fill without narrow spans too: solved more exactly, where that works.
+    // (Where the better weight failed, the plain one's more exact fill fails too.)
     if order <= 2
-        && rounding.get() > ROUNDED
+        && rounded
+        && (first.is_ok() || !weighed)
         && let Ok(made) = attempt(false, 1.0, Weigh::Refined)
     {
         return Ok(made);
