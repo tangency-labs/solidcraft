@@ -3,9 +3,9 @@
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
+use crate::Aabb2;
 use crate::prelude::*;
 use crate::profile::regions_apart;
-use crate::Aabb2;
 
 /// How far a moved free-form piece may lie from its exact offset (mm): the fits are far closer.
 const FREE_FORM: f64 = 1e-3;
