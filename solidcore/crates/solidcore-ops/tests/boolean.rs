@@ -16464,7 +16464,9 @@ fn leg_part_behind(dy: f64, dz: f64) -> f64 {
 /// the cut's front plane leaves the block's back face and the two edges are no pair, and down
 /// in z, where the two edges are still a pair and the leg's ruling still ends on it. The
 /// removed volume is [`leg_part_behind`]'s, worked out before the run: 67.584304 and 67.579954
-/// for 5e-7 and 1.5e-5 back, 67.584454 for both moves down.
+/// for 5e-7 and 1.5e-5 back, 67.584454 for both moves down. Forward in y, the plane is inside the
+/// body and the box still stands on the block: 67.584604, 67.585954 and 67.587454 for 5e-7,
+/// 5e-6 and 1e-5.
 #[test]
 fn a_cut_a_fraction_of_the_tolerance_off_a_body_edge_splits_the_twisted_face() {
     all_fixes();
@@ -16473,6 +16475,10 @@ fn a_cut_a_fraction_of_the_tolerance_off_a_body_edge_splits_the_twisted_face() {
         (1.5e-5, 0.0, 67.579_954),
         (0.0, -5e-7, 67.584_454),
         (0.0, -1.5e-5, 67.584_454),
+        // forward, into the body (SolidCraft #37496): these removed nothing
+        (-5e-7, 0.0, 67.584_604),
+        (-5e-6, 0.0, 67.585_954),
+        (-1e-5, 0.0, 67.587_454),
     ] {
         let removed = leg_part_behind(dy, dz);
         assert!((removed - want).abs() < 1e-6, "{dy} {dz}: {removed}");
@@ -16484,6 +16490,182 @@ fn a_cut_a_fraction_of_the_tolerance_off_a_body_edge_splits_the_twisted_face() {
         let got = before - cut.volume(1e-10).unwrap();
         println!("dy {dy:e} dz {dz:e}: removed {got:.6}, closed form {removed:.6}");
         assert!((got - removed).abs() < 1e-4, "{dy} {dz}: {got}, {removed}");
+    }
+}
+
+/// The part of a ruled loft inside a box: the loft runs from the convex polygon `bottom` at
+/// `z0` to `top` at `z1`, corner to corner, and the box reaches from the corner `lo` to `hi`. The section at the height fraction s is the polygon of the points
+/// (1 - s) `bottom` + s `top`; it is clipped to the box in x and y (Sutherland and Hodgman) and
+/// its area (the shoelace formula) summed by the midpoint rule on 200 000 intervals graded as t³
+/// towards the lower end, where the area has a kink.
+fn ruled_loft_in_box(
+    (bottom, z0): (&[[f64; 2]], f64),
+    (top, z1): (&[[f64; 2]], f64),
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> f64 {
+    let clip = |points: &[[f64; 2]], inside: &dyn Fn([f64; 2]) -> f64| -> Vec<[f64; 2]> {
+        let mut out = Vec::new();
+        for i in 0..points.len() {
+            let (p, q) = (points[i], points[(i + 1) % points.len()]);
+            let (dp, dq) = (inside(p), inside(q));
+            if dp >= 0.0 {
+                out.push(p);
+            }
+            if (dp >= 0.0) != (dq >= 0.0) {
+                let t = dp / (dp - dq);
+                out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+            }
+        }
+        out
+    };
+    let area = |s: f64| -> f64 {
+        let mut section: Vec<[f64; 2]> = bottom
+            .iter()
+            .zip(top)
+            .map(|(b, t)| [b[0] + s * (t[0] - b[0]), b[1] + s * (t[1] - b[1])])
+            .collect();
+        section = clip(&section, &|p| p[0] - lo[0]);
+        section = clip(&section, &|p| hi[0] - p[0]);
+        section = clip(&section, &|p| p[1] - lo[1]);
+        section = clip(&section, &|p| hi[1] - p[1]);
+        // (from the box's corner, so the products carry no rounding of the coordinates' size)
+        let at = |i: usize| {
+            let p = section[i % section.len()];
+            [p[0] - lo[0], p[1] - lo[1]]
+        };
+        0.5 * (0..section.len())
+            .map(|i| at(i)[0] * at(i + 1)[1] - at(i + 1)[0] * at(i)[1])
+            .sum::<f64>()
+    };
+    let s0 = ((lo[2] - z0) / (z1 - z0)).max(0.0);
+    let s1 = ((hi[2] - z0) / (z1 - z0)).min(1.0);
+    let n = 200_000;
+    let at = |i: i32| {
+        let t = f64::from(i) / f64::from(n);
+        s0 + (s1 - s0) * t * t * t
+    };
+    (z1 - z0)
+        * (0..n)
+            .map(|i| area(0.5 * (at(i) + at(i + 1))) * (at(i + 1) - at(i)))
+            .sum::<f64>()
+}
+
+/// SolidCraft #37439: a box cuts a twisted leg on a block, and its front plane stands 5e-7 to
+/// 5e-6 inside the block's upper back edge, which is the foot of the leg's back face. The leg's
+/// back face crosses that plane along a curve that runs a few 1e-6 above the foot for most of
+/// its length, so near the foot the two faces are nearly parallel. Read by stepping off the foot, the
+/// wedge of the leg behind the plane lay in front of the box, and the cut returned the body whole
+/// without an error. The wedge's other edges, where the box's sides and the curve cut it at a
+/// clear angle, put it in the box.
+///
+/// Three cuts: the issue's, whose box also starts 5e-5 below the foot, and two of a
+/// 40 × 20 × 10 block with a leg turned by 5°. The removed volume is [`ruled_loft_in_box`]'s;
+/// the box takes at most 1e-8 mm³ of the block itself. The issue's independent integration gives
+/// 45036.711423 - 45032.343414 = 4.368009 for the first.
+#[test]
+fn a_cut_a_hair_inside_the_foot_of_a_twisted_face_takes_the_wedge_behind_it() {
+    all_fixes();
+    let small_block = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 19.0],
+        [30.0, 20.0],
+        [10.0, 20.0],
+        [0.0, 19.0],
+    ];
+    let small_foot = [[5.0, 0.0], [35.0, 0.0], [35.0, 20.0], [5.0, 20.0]];
+    let small_top = [
+        [4.185522101, 1.34538916],
+        [34.071363044, -1.269283122],
+        [35.814477899, 18.65461084],
+        [5.928636956, 21.269283122],
+    ];
+    let issue_block = [
+        [0.0, 0.0],
+        [57.01661246716548, 0.0],
+        [57.01661246716548, 18.877850550912818],
+        [41.336553806475415, 19.871421632539807],
+        [12.705218703001277, 19.871421632539807],
+        [0.0, 18.877850550912818],
+    ];
+    let issue_foot = [
+        [2.65454240763766, 6.304239183846634],
+        [54.84658385280413, 6.304239183846634],
+        [54.84658385280413, 19.871421632539807],
+        [2.65454240763766, 19.871421632539807],
+    ];
+    let issue_top = [
+        [3.3192761033589786, 4.1285309037737745],
+        [55.32554262441866, 8.528239161656533],
+        [54.181850157082806, 22.047129912612665],
+        [2.175583636023129, 17.647421654729907],
+    ];
+    let closed = |points: &[[f64; 2]], z: f64| -> Vec<Curve> {
+        (0..points.len())
+            .map(|i| {
+                let (p, q) = (points[i], points[(i + 1) % points.len()]);
+                Curve::Line {
+                    start: [p[0], p[1], z],
+                    end: [q[0], q[1], z],
+                }
+            })
+            .collect()
+    };
+    for (block, foot, top, [z0, z1], corner, size, want) in [
+        (
+            issue_block,
+            issue_foot,
+            issue_top,
+            [32.39869096099105, 44.82105199493989],
+            [15.56835221334869, 19.87142113253981, 32.398640960991045],
+            [20.0419345724319, 11.922852979523883, 7.453466620369303],
+            4.368_009,
+        ),
+        (
+            small_block,
+            small_foot,
+            small_top,
+            [10.0, 30.0],
+            [8.0, 20.0 - 2e-6, 10.0],
+            [24.0, 8.0, 25.0],
+            64.467_972,
+        ),
+        (
+            small_block,
+            small_foot,
+            small_top,
+            [10.0, 30.0],
+            [10.0, 20.0 - 5e-6, 10.0],
+            [20.0, 8.0, 25.0],
+            44.990_792,
+        ),
+    ] {
+        let hi = [0, 1, 2].map(|i| corner[i] + size[i]);
+        let removed = ruled_loft_in_box((&foot, z0), (&top, z1), corner, hi);
+        assert!((removed - want).abs() < 1e-6, "{removed}, {want}");
+        let base = extrude(
+            &closed(&block, 0.0),
+            [0.0, 0.0, 1.0],
+            z0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let leg =
+            solidcore_ops::sweep::loft(&[closed(&foot, z0), closed(&top, z1)], 1, true).unwrap();
+        let body = boolean(base, leg, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-10).unwrap();
+        let cut = boolean(body, make_box(corner, size).unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{corner:?}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1);
+        let got = before - cut.volume(1e-10).unwrap();
+        println!("{corner:?}: removed {got:.6}, integral {removed:.6}");
+        assert!((got - removed).abs() < 1e-4, "{corner:?}: {got}, {removed}");
     }
 }
 
