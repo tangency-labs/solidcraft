@@ -4879,7 +4879,7 @@ fn also_export(s: &mut Session, path: &str, formats: &[&str], mut reply: Value) 
     if formats.is_empty() {
         return reply;
     }
-    let written = super::also_export::export_beside(s, path, formats, None);
+    let written = super::also_export::export_beside(s, path, formats, None, None);
     if let (Some(fields), Ok(list)) = (reply.as_object_mut(), serde_json::to_value(written)) {
         fields.insert("also_exported".into(), list);
     }

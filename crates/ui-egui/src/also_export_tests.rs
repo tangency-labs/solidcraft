@@ -67,6 +67,27 @@ fn each_format_the_design_ticked_is_written_beside_it() {
     assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
 }
 
+/// The STL and the 3MF follow Save As Mesh's Flat faces choice: shaped until Compact is chosen,
+/// then 12 triangles for a box. STEP is written with Compact chosen too.
+#[test]
+fn meshes_follow_the_flat_faces_choice_of_save_as_mesh() {
+    let mut h = harness();
+    choose(&mut h, &["stl", "3mf", "step"]);
+    let stl_triangles = |design: &std::path::Path| {
+        let bytes = std::fs::read(beside(design, "stl")).unwrap();
+        u32::from_le_bytes(bytes[80..84].try_into().unwrap())
+    };
+    let size_3mf = |design: &std::path::Path| std::fs::metadata(beside(design, "3mf")).unwrap().len();
+    let shaped = save_as(&mut h, "Shaped.sc");
+    assert!(stl_triangles(&shaped) > 12, "Shaped is the default");
+    h.app.preferences.save_mesh_flat_faces = "compact".into();
+    let compact = save_as(&mut h, "Compact.sc");
+    assert_eq!(stl_triangles(&compact), 12);
+    assert!(size_3mf(&compact) < size_3mf(&shaped));
+    assert!(beside(&compact, "step").is_file());
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+}
+
 /// An export that can't be written leaves the save done and says which format and why,
 /// without a dialog.
 #[test]

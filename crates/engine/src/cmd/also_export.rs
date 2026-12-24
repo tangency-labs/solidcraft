@@ -5,7 +5,8 @@
 //! save that names its own `also_export` (an empty list for none) wins.
 //!
 //! Each file is written by `file.export` with nothing selected and its default options, the
-//! same export File › Export writes. It goes to a private folder beside the design first and
+//! same export File › Export writes, except where the window passes a choice of its own
+//! ([`export_beside`]). It goes to a private folder beside the design first and
 //! then replaces the file at its name in one atomic write, so a failed or half-written export
 //! never takes the place of a good one, and a file the design links is never replaced. A failed
 //! export is reported, never the save's failure:
@@ -84,9 +85,11 @@ fn destination_refusal(design: &str, path: &str) -> Option<&'static str> {
 /// Export the design in `s` beside its saved file `design`, once for each of `formats` (as
 /// [`formats`] reads them). `writer` is `file.export`'s `writer` for STEP (`cadmpeg` while the
 /// window's Export STEP and IGES with cadmpeg preference is on); `None` keeps SolidCraft's own.
+/// `flat_faces` is `file.export`'s `flat_faces` for STL and 3MF (`compact` while that is Save As
+/// Mesh's last choice); `None` keeps `file.export`'s default, shaped.
 /// One entry for each format, its `error` set when that file was not written. A design with no
 /// bodies writes nothing and returns no entries: there is nothing to export yet.
-pub fn export_beside(s: &mut Session, design: &str, formats: &[&str], writer: Option<&str>) -> Vec<AlsoExported> {
+pub fn export_beside(s: &mut Session, design: &str, formats: &[&str], writer: Option<&str>, flat_faces: Option<&str>) -> Vec<AlsoExported> {
     if formats.is_empty() || s.world_state().is_ok_and(|state| state.bodies.is_empty()) {
         return Vec::new();
     }
@@ -94,15 +97,18 @@ pub fn export_beside(s: &mut Session, design: &str, formats: &[&str], writer: Op
         .iter()
         .map(|format| {
             let path = sibling_path(design, format);
-            let error = export_one(s, design, &path, format, writer).err();
+            // Each choice goes only to the formats it is for: `file.export` refuses compact for STEP.
+            let option = if *format == "step" { ("writer", writer) } else { ("flat_faces", flat_faces) };
+            let error = export_one(s, design, &path, option).err();
             AlsoExported { format: (*format).to_string(), path, error }
         })
         .collect()
 }
 
 /// One export beside the design: written in a private folder beside `path`, then moved over
-/// `path` in one atomic write. The error leaves out `path`, which the caller reports with it.
-fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: Option<&str>) -> std::result::Result<(), String> {
+/// `path` in one atomic write. `option` is a `file.export` parameter and its value, left out when
+/// `None`. The error leaves out `path`, which the caller reports with it.
+fn export_one(s: &mut Session, design: &str, path: &str, option: (&str, Option<&str>)) -> std::result::Result<(), String> {
     if cfg!(target_arch = "wasm32") {
         return Err("the browser keeps only the design file".into());
     }
@@ -138,10 +144,8 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
     let staged = staging.dir.join(target.file_name().unwrap_or_default());
     let staged = staged.to_string_lossy().into_owned();
     let mut params = json!({"path": staged});
-    if format == "step"
-        && let Some(writer) = writer
-    {
-        params["writer"] = json!(writer);
+    if let (key, Some(value)) = option {
+        params[key] = json!(value);
     }
     super::file::export(s, &params).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&staged).map_err(|e| e.to_string())?;
