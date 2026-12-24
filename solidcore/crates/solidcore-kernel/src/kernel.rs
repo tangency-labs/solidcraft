@@ -420,7 +420,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 92;
+const COUNTERS: usize = 93;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -571,6 +571,7 @@ pub struct WorkCounters {
     cylinder_rings: Cell<u64>,
     mates_worked_ahead: Cell<u64>,
     apart_unions: Cell<u64>,
+    tool_skin_points: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
     trim_bisection_pieces: Cell<u64>,
@@ -1193,6 +1194,13 @@ impl WorkCounters {
         self.apart_unions.get()
     }
 
+    /// Points a difference's check for its tool left inside it classified
+    /// (`boolean::tool_left_in`). Not the fork's (#38044).
+    #[must_use]
+    pub fn tool_skin_points(&self) -> u64 {
+        self.tool_skin_points.get()
+    }
+
     /// Signs of a closed body's volume decided from its enclosure: the calls of
     /// `mass::enclosure::volume_sign`, the step that ends a proof that a body is valid and
     /// faces out (`topology::brep::valid_and_outward_failure`), its `volume_sign_within_cells`,
@@ -1428,6 +1436,7 @@ impl WorkCounters {
         self.cylinder_rings.set(0);
         self.mates_worked_ahead.set(0);
         self.apart_unions.set(0);
+        self.tool_skin_points.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
         self.trim_bisection_pieces.set(0);
@@ -1570,6 +1579,12 @@ impl WorkCounters {
     pub(crate) fn add_apart_union(&self) {
         self.apart_unions
             .set(self.apart_unions.get().saturating_add(1));
+    }
+
+    /// Counts one point classified by [`Self::tool_skin_points`]' check.
+    pub(crate) fn add_tool_skin_point(&self) {
+        self.tool_skin_points
+            .set(self.tool_skin_points.get().saturating_add(1));
     }
 
     /// Counts one sign of a closed body's volume decided.
@@ -1913,6 +1928,7 @@ impl WorkCounters {
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
+            tool_skin_points,
             volume_sign_decisions,
             move_trim_bisection_pieces,
             trim_bisection_pieces,
@@ -2007,6 +2023,7 @@ impl WorkCounters {
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
+            tool_skin_points,
             volume_sign_decisions,
             move_trim_bisection_pieces,
             trim_bisection_pieces,

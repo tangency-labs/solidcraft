@@ -10,5 +10,6 @@ pub mod edge_history;
 pub mod merge;
 pub mod operand_tolerances;
 pub mod screw_edge_run;
+pub mod tool_left_in;
 pub mod topology_intersector;
 pub mod wall_strips;
