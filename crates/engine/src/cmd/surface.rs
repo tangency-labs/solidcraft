@@ -1878,6 +1878,42 @@ mod tests {
         }
     }
 
+    /// The offset of the whole loft of #38551, not trimmed: past 2 mm its x = 200 edge can't be
+    /// extended all along, and it grows by the surface's side, 5 mm at the middle, with a warning.
+    /// The sheet keeps its four edges, and what follows in a saved design still builds: thickened by
+    /// 1, the volume is the sheet's area times 1, within the 0.2 % its curvature (radius over
+    /// 500 mm) can change it by.
+    #[test]
+    fn extend_of_a_whole_offset_loft_keeps_its_edges_and_can_be_thickened() {
+        let mut s = Session::default();
+        let mut picks = Vec::new();
+        for (i, y) in [
+            [30.0, 34.242640687119284, 36.0, 34.242640687119284, 30.0],
+            [30.0, 34.64264068711928, 36.8, 35.44264068711929, 31.6],
+            [30.0, 35.04264068711928, 37.6, 36.64264068711928, 33.2],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let name = format!("S{i}");
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20 * i, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, y[0]], [50, y[1]], [100, y[2]], [150, y[3]], [200, y[4]]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            picks.push(json!({"sketch": name, "curves": ["s1"]}));
+        }
+        run(&mut s, "surface.loft", json!({"sections": picks, "body_name": "Sheet"}));
+        run(&mut s, "surface.offset", json!({"body": "Sheet", "faces": [[100, 36.8, 20]], "distance": 2, "body_name": "O"}));
+        let edges = run(&mut s, "model.edges", json!({"body": "O"}));
+        let side = edges["edges"].as_array().unwrap().iter().map(|e| e["mid"].clone()).find(|m| m[0].as_f64().unwrap() > 199.0).unwrap();
+        run(&mut s, "surface.extend", json!({"body": "O", "edges": [side], "distance": 5, "mode": "curvature"}));
+        assert_eq!(run(&mut s, "model.edges", json!({"body": "O"}))["edges"].as_array().unwrap().len(), 4);
+        let sheet = area(&s, "O");
+        run(&mut s, "surface.thicken", json!({"bodies": ["O"], "thickness": 1, "body_name": "T"}));
+        let state = s.world_state().unwrap();
+        let thick = solidcraft_kernel::measure(&state.body("T").unwrap().body).unwrap().volume;
+        assert!((thick / sheet - 1.0).abs() < 2e-3, "{thick} from {sheet}");
+    }
+
     #[test]
     fn offset_recovers_numbered_sides_of_an_unchanged_cylinder() {
         let mut s = Session::default();

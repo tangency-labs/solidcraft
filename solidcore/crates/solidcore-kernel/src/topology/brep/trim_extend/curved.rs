@@ -222,6 +222,36 @@ pub fn extend_trim_on_surface(
     distance: f64,
     how: Continuity,
 ) -> Result<TrimExtension> {
+    trim_on_surface(k, b, f, e, distance, how, true)
+}
+
+/// [`extend_trim_on_surface`], but refused as past the surface's continuation where the grown
+/// trim passes a side the first look did not tell: for a caller with another route for the face,
+/// whose result there stays what it was.
+///
+/// # Errors
+/// Those of [`extend_trim_on_surface`].
+pub fn extend_trim_past_the_sides_told(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    distance: f64,
+    how: Continuity,
+) -> Result<TrimExtension> {
+    trim_on_surface(k, b, f, e, distance, how, false)
+}
+
+/// [`extend_trim_on_surface`]; `further`: a side the first look did not tell is continued too.
+fn trim_on_surface(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    distance: f64,
+    how: Continuity,
+    further: bool,
+) -> Result<TrimExtension> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -311,7 +341,7 @@ pub fn extend_trim_on_surface(
             }
             // past a side already continued: the continuation is too short. Another side is
             // one the first look could not tell ([`sides_crossed`]), continued too
-            if past.iter().any(|side| sides.contains(side)) {
+            if !further || past.iter().any(|side| sides.contains(side)) {
                 return Err(too_long(ExtendRefusal::PastContinuation));
             }
             sides.extend(past);
