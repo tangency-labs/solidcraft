@@ -15,10 +15,12 @@
 
 use super::{invalid, FilletExecutive, FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::fillet_cliff_overflow::Refusal;
-use crate::blend::fillet_executive::p3::{FaceFit, NoRoomReason, SolverGeometryAccess};
+use crate::blend::fillet_executive::p3::{
+    BrepCreationAccess, FaceFit, NoRoomReason, SolverGeometryAccess,
+};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomId, FilletSurfaceStorage};
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
-use crate::error::blend::{BlendFailure, OverflowInput};
+use crate::error::blend::{BlendFailure, CreaseTrimStop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -172,6 +174,92 @@ impl FilletSession<'_> {
             )
             .caused_by(failed)
             .into_error()
+        })
+    }
+
+    /// Not the fork's (#10843, `generic-blend.md` §3.5): notes the size (open) at which the rails
+    /// of each of `blends` stay on their faces, for those that are past it, and whether any is.
+    /// Below that size a blend overflows nothing, so an overflow of these blends that could not be
+    /// built is absent there. Nothing is noted where a blend of them has no such size (a radius
+    /// law), where none is past its own (a blend within its size overflows for another reason,
+    /// which that size does not cure, #36093 review), or where a face beside the blend closes to
+    /// a point, which no size cures ([`Self::narrowing_vertex`]).
+    ///
+    /// # Errors
+    /// Those of the sizing.
+    pub(super) fn note_fits_of_blends_past(
+        &mut self,
+        k: &mut Kernel,
+        blends: &[FilletObject],
+    ) -> Result<bool> {
+        if self.narrowing_vertex().is_some() {
+            return Ok(false);
+        }
+        let mut past = Vec::new();
+        for &solver in blends {
+            let Some(fit) = self
+                .objects
+                .creation_largest_size_on_its_faces(k, solver, None)?
+            else {
+                return Ok(false);
+            };
+            let own = self.objects.creation_solver_fit(solver)?;
+            if own.is_some_and(|own| own.is_past(fit.size, fit.kind)) {
+                past.push((solver, fit));
+            }
+        }
+        for &(solver, fit) in &past {
+            self.executive
+                .note_open_fit(&self.objects, true, fit.size, fit.kind, solver)?;
+        }
+        Ok(!past.is_empty())
+    }
+
+    /// Not the fork's (#10843): a cliff overflow whose trim at its creases failed (`trimmed`, any
+    /// [`CreaseTrimStop`] noted as a bad merge), refused as too large for its faces with the size
+    /// at which its blends stay on them ([`Self::note_fits_of_blends_past`]), its words and its
+    /// failure kept: a blend past its faces that could not be built said what went wrong in the
+    /// trim and named no size to try. A piece on the body's boundary has asked the blends of that
+    /// piece already ([`CreaseTrimStop::PieceOnBoundaryAwayFromCreases`]); a refusal with a reason
+    /// of its own, and a corner the trim does not build, keep it. Pinned by `blend_room`'s
+    /// `an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces`.
+    ///
+    /// # Errors
+    /// The refusal, or `trimmed`'s; those of the sizing, where it is cancelled or unported.
+    pub(super) fn size_overflow_not_trimmed(
+        &mut self,
+        k: &mut Kernel,
+        trimmed: Result<()>,
+    ) -> Result<()> {
+        let Err(failed) = trimmed else {
+            return Ok(());
+        };
+        let asked = matches!(
+            failed.blend_failure(),
+            Some(BlendFailure::CreaseTrimNotBuilt(stop))
+                if *stop != CreaseTrimStop::PieceOnBoundaryAwayFromCreases
+        );
+        if !asked || self.executive.error.code != FilletErrorType::BadMerge as i32 {
+            return Err(failed);
+        }
+        let blends = self.executive.solvers.clone();
+        match self.note_fits_of_blends_past(k, &blends) {
+            Ok(true) => {}
+            Err(stopped) if stopped.is_unported_or_cancelled() => return Err(stopped),
+            Ok(false) | Err(_) => return Err(failed),
+        }
+        let comment = format!(
+            "{}{}",
+            self.executive.error.comment,
+            super::BUILDS_ON_ITS_FACES
+        );
+        let refused = self
+            .executive
+            .record_no_room(NoRoomReason::RailLeavesFace, &comment);
+        refused.map_err(|_| {
+            Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::RailLeavesFace))
+                .caused_by(failed)
+                .into_error()
         })
     }
 }

@@ -37,6 +37,14 @@ pub enum FitRefusal {
     /// The blend failed as an operation at this size (its check refusing the result, say):
     /// another size may build.
     Failed,
+    /// The blend runs past the faces beside its edge and is refused there, or fails there. The
+    /// size told is the one at which it stays on them, so it builds, but a blend past its faces
+    /// can build at larger sizes too: it does not say where the largest lies, and does not lead
+    /// the search.
+    PastItsFaces {
+        /// The size at which the blend stays on its faces.
+        stays_at: f64,
+    },
     /// Not a size the blend could not take (bad input, a kernel fault, a cancelled
     /// evaluation): the search stops with it.
     Stop,
@@ -143,6 +151,12 @@ fn past_a_failure(failed: u64, refused: &BTreeMap<u64, bool>, end: u64) -> Optio
 /// in the size (everything below the largest that fits builds), the size found is the one
 /// bisection finds; it never depends on how the bracket narrowed.
 ///
+/// A size at which the blend only stays on its faces ([`FitRefusal::PastItsFaces`]) is no such
+/// estimate: larger ones can build, past the faces. A box whose end a leaning cylinder cuts, its top
+/// edge asked at 15.417 mm, stays on its faces up to 0.29 mm and builds again from 1.54 to 3.68 mm
+/// (#36093): led to the first, the search ended there. So the search comes down from the size asked
+/// as if the refusal had named nothing, and tries that size before any smaller one.
+///
 /// Building is not monotone in the size: a narrow band of sizes can build between sizes that fail,
 /// so a search that found nothing has not shown that nothing smaller builds.
 ///
@@ -228,6 +242,8 @@ pub fn largest_that_fits_beside<B, E>(
     let mut next_hint = hint.and_then(|e| lead(e, size));
     // Every size a refusal named.
     let mut all_named: BTreeSet<u64> = next_hint.into_iter().collect();
+    // Of these, the ones at which the blend only stays on its faces.
+    let mut on_faces: BTreeSet<u64> = BTreeSet::new();
     // Steps up from `lo` while climbing from a built estimate.
     let mut climb: Option<u64> = None;
     // Share the budget between exploration and refinement. Reserve enough calls to bisect the
@@ -289,6 +305,10 @@ pub fn largest_that_fits_beside<B, E>(
         } else {
             None
         };
+        // Coming down with nothing built: a size at which the blend stays on its faces, before the
+        // probe goes below it. One that fails says nothing of the sizes between, so the probe is
+        // next all the same.
+        let mut stays = false;
         let (n, from_hint) = if let Some(past) = past {
             past
         } else if let Some(g) = guided {
@@ -301,7 +321,13 @@ pub fn largest_that_fits_beside<B, E>(
                 // floor(hi / sqrt(2)) places a probe between each pair of halving
                 // levels using exact integer arithmetic. Either outcome leaves at
                 // most `cap` grid intervals for the remaining calls to bisect.
-                (hi.saturating_mul(hi) / 2).isqrt().min(cap)
+                let probe = (hi.saturating_mul(hi) / 2).isqrt().min(cap);
+                let on = on_faces
+                    .iter()
+                    .rev()
+                    .find(|n| probe < **n && **n < hi && !attempted.contains(*n));
+                stays = on.is_some();
+                on.copied().unwrap_or(probe)
             };
             (n, false)
         };
@@ -340,6 +366,12 @@ pub fn largest_that_fits_beside<B, E>(
                 let named = match refusal(&e) {
                     FitRefusal::TooLarge { named } => Some(named),
                     FitRefusal::Failed => None,
+                    FitRefusal::PastItsFaces { stays_at } => {
+                        let at = lead(stays_at, n as f64 * q);
+                        on_faces.extend(at);
+                        all_named.extend(at);
+                        None
+                    }
                     FitRefusal::Stop => return Err(e),
                 };
                 refused.insert(n, named.is_some());
@@ -349,7 +381,7 @@ pub fn largest_that_fits_beside<B, E>(
                 if past.is_some() {
                     // A size past the bound that does not build: the bound and the size
                     // under it stand.
-                } else if best.is_some() || (!from_hint && tried > 1) {
+                } else if best.is_some() || (!from_hint && !stays && tried > 1) {
                     hi = n;
                 } else if from_hint {
                     // A failed estimate is not evidence for another estimate chain.

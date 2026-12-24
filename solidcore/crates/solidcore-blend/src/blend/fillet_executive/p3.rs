@@ -44,7 +44,9 @@ use crate::blend::blend_corner::end::END_RUNS_ON_PAST_END_FACE;
 use crate::blend::fillet_corner::p1::keeping_cause;
 use crate::blend::fillet_executive::p1::ExecutiveObjects;
 use crate::blend::fillet_executive::session::ball_regular::{BallCheck, BallStation};
-use crate::blend::fillet_executive::session::{CORNER_EDGES_FIT_SIZED, CORNER_FIT_SIZED};
+use crate::blend::fillet_executive::session::{
+    CORNER_EDGES_FIT_SIZED, CORNER_FIT_SIZED, SIDE_FACE_FIT_SIZED,
+};
 use crate::blend::fillet_geom::p1::{FilStatus, FilletCornerType, FilletEdgeType, FilletErrorType};
 use crate::blend::fillet_geom::p5::SIDE_FACE_INTERSECTION_FAILED;
 use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
@@ -4638,7 +4640,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// radii are refused with no size. That an earlier note's vertex is not read is pinned by the
     /// session's `the_refusal_for_the_open_turn_names_its_size_whatever_vertex_was_noted_before`.
     /// The refusal at the corner's edges has its own comment
-    /// ([`CORNER_EDGES_FIT_SIZED`]), so a face move keeps the explanation it gave before #10843;
+    /// ([`CORNER_EDGES_FIT_SIZED`]; [`SIDE_FACE_FIT_SIZED`] where the round misses the face at its
+    /// end), so a face move keeps the explanation it gave before #10843;
     /// the smooth corner's keeps `main`'s ([`CORNER_FIT_SIZED`]), a bare `NoRoom` there.
     ///
     /// # Errors
@@ -4661,10 +4664,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             && (takes_the_turn
                 || self.error.comment == END_RUNS_ON_PAST_END_FACE
                 || self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace));
+        let side_face = self.error.code == 5 // SM_FILERR_BAD_INT
+            && self.error.comment == SIDE_FACE_INTERSECTION_FAILED;
         let edges = (vertex_problem
             && self.error.comment == "Fillet Corner Error: Vertex Computation Failure")
-            || (self.error.code == 5 // SM_FILERR_BAD_INT
-                && self.error.comment == SIDE_FACE_INTERSECTION_FAILED)
+            || side_face
             || no_room;
         if failed.is_cancelled()
             || !(edges
@@ -4724,6 +4728,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             NoRoomReason::RailLeavesFace,
             if no_room {
                 &comment
+            } else if side_face {
+                SIDE_FACE_FIT_SIZED
             } else if edges {
                 CORNER_EDGES_FIT_SIZED
             } else {

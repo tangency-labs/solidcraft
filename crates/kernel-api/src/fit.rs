@@ -28,6 +28,35 @@ pub fn built_fit_note(size: &str, built: f64) -> String {
 /// The words before the size [`built_fit_note`] names.
 const BUILDS_AT: &str = "it builds at a ";
 
+/// The words after a size at which the blend only stays on the faces beside its edge
+/// ([`on_its_faces`]).
+const ON_ITS_FACES: &str = ", where it stays on its faces; a larger one may build too";
+
+/// `note` ([`largest_fit_note`] or [`built_fit_note`]) for a size at which the blend stays on the
+/// faces beside its edge, which is no estimate of the largest that builds: past its faces a blend can
+/// build again (#36093). Its reader for a search is [`stays_on_its_faces_at`].
+pub fn on_its_faces(note: String) -> String {
+    note + ON_ITS_FACES
+}
+
+/// The size in mm a refusal names only because the blend stays on its faces there
+/// ([`on_its_faces`]); `None` where it names another, or none.
+pub fn stays_on_its_faces_at(why: &str) -> Option<f64> {
+    named_fit(why).filter(|_| why.contains(ON_ITS_FACES))
+}
+
+/// The size in mm a refusal names that leads a search for the largest: [`named_fit`], but for one at
+/// which the blend only stays on its faces.
+pub fn leading_fit(why: &str) -> Option<f64> {
+    named_fit(why).filter(|_| !why.contains(ON_ITS_FACES))
+}
+
+/// What follows the size note in a refusal's words: `rest` after the note's " mm", without
+/// [`ON_ITS_FACES`], which is the note's.
+fn after_the_note(rest: &str) -> &str {
+    rest.strip_prefix(ON_ITS_FACES).unwrap_or(rest)
+}
+
 /// Where the size note of a refusal starts ([`largest_fit_note`], [`scale_fit_note`] or
 /// [`built_fit_note`]).
 fn fit_note_start(why: &str) -> Option<usize> {
@@ -60,7 +89,7 @@ pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
     let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(start + len + 3..).unwrap_or_default());
-    format!("{head}{}{tail}", largest_fit_note(size, largest))
+    format!("{head}{}{}", largest_fit_note(size, largest), after_the_note(tail))
 }
 
 /// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
@@ -71,7 +100,7 @@ pub fn without_fit_note(why: &str) -> String {
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let head = why.get(..start).unwrap_or_default();
     let head = head.strip_suffix("; ").or_else(|| head.strip_suffix(": ")).unwrap_or(head);
-    format!("{head}{}", why.get(start + len + 3..).unwrap_or_default())
+    format!("{head}{}", after_the_note(why.get(start + len + 3..).unwrap_or_default()))
 }
 
 /// `v` to the micrometre, without trailing zeros.
@@ -184,5 +213,26 @@ mod tests {
         assert_eq!(named_fit(&built), Some(2.5));
         assert_eq!(named_blend_fit(&built), Some(BlendFit::Radius(2.5)));
         assert_eq!(without_fit_note(&built), "the round leaves the face");
+    }
+
+    /// #36093: a size at which the blend only stays on its faces is read as any other named size, and
+    /// is told apart by a search, which it does not lead. What a search finds takes its whole note's
+    /// place, the words after the number too.
+    #[test]
+    fn a_size_that_stays_on_its_faces_is_named_and_does_not_lead() {
+        let built = format!("the round runs past its faces; {} (edge 1)", on_its_faces(built_fit_note("radius", 0.29)));
+        assert_eq!(
+            built,
+            "the round runs past its faces; it builds at a radius of 0.29 mm, where it stays on its faces; a larger one may build too (edge 1)"
+        );
+        assert!(names_largest_fit(&built));
+        assert_eq!(named_fit(&built), Some(0.29));
+        assert_eq!(named_blend_fit(&built), Some(BlendFit::Radius(0.29)));
+        assert_eq!((leading_fit(&built), stays_on_its_faces_at(&built)), (None, Some(0.29)));
+        assert_eq!(with_fit_note(&built, "radius", 3.68), "the round runs past its faces; the largest radius that fits is 3.68 mm (edge 1)");
+        assert_eq!(without_fit_note(&built), "the round runs past its faces (edge 1)");
+        let plain = format!("the round leaves the face; {}", largest_fit_note("radius", 3.0));
+        assert_eq!((leading_fit(&plain), stays_on_its_faces_at(&plain)), (Some(3.0), None));
+        assert_eq!((leading_fit("the operation failed"), stays_on_its_faces_at("the operation failed")), (None, None));
     }
 }

@@ -35,6 +35,53 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
     );
 }
 
+/// #36093 review: whether a refusal is a failure that was only given a size is its own reason's to
+/// say. It was a mark the session left beside the refusal, which stayed when a later try refused
+/// for want of room: that refusal then went on to a build meant for blends that failed. And a
+/// round's end that could not be met with a sphere is still what a turn of the sphere's seam
+/// answers once it names a size, which hid it from that turn.
+#[test]
+fn a_failure_given_a_size_is_known_by_the_refusal_s_own_reason() {
+    use RoomReason as R;
+    let refused = |why| Error::TooLarge {
+        size: 4.0,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why,
+        builds: false,
+        below: None,
+    };
+    let failures = [
+        R::PastFacesNotBuilt,
+        R::PastFacesCornerNotBuilt,
+        R::PastFacesEndNotBuilt,
+    ];
+    for why in failures {
+        assert!(refused(Some(why)).is_a_failure_given_a_size(), "{why:?}");
+        assert!(why.sized_on_its_faces(), "{why:?}");
+        assert_eq!(
+            side_face_across_seam(&refused(Some(why))),
+            why == R::PastFacesEndNotBuilt,
+            "{why:?}"
+        );
+    }
+    for why in [
+        None,
+        Some(R::RailLeavesFace),
+        Some(R::FaceConsumed),
+        Some(R::CornerNotBuilt),
+        Some(R::PastFaces),
+    ] {
+        assert!(!refused(why).is_a_failure_given_a_size(), "{why:?}");
+        assert_eq!(
+            why.is_some_and(R::sized_on_its_faces),
+            why == Some(R::PastFaces)
+        );
+        assert!(!side_face_across_seam(&refused(why)), "{why:?}");
+    }
+}
+
 /// A blend certificate that ran out of its work budget (the kernel's
 /// `BlendFailure::NotCertified`) is the operation's own refusal, naming no size: neither a bare
 /// status nor a fit.

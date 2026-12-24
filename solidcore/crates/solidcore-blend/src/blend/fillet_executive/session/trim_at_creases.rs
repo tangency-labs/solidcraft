@@ -76,7 +76,7 @@ use crate::blend::fillet_cliff_overflow::{
     Refusal, SectionEnd,
 };
 use crate::blend::fillet_corner::p3::FilletCorner;
-use crate::blend::fillet_executive::p3::{BrepCreationAccess, NoRoomReason};
+use crate::blend::fillet_executive::p3::NoRoomReason;
 use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
@@ -2621,8 +2621,10 @@ impl SessionObjects<'_> {
                                 "Fillet Error: a round ending where its edge runs on tangentially has no single section there",
                             )
                         } else {
+                            // (#10843) an overflow's end, as an open one the end face misses
+                            executive.note_fit_on_its_faces(k, self, *solver)?;
                             (
-                                NoRoomReason::CliffEndNotCut,
+                                NoRoomReason::CliffSectionEndNotCut,
                                 "Fillet Error: the narrow end's section plane does not cut a single section edge",
                             )
                         };
@@ -3742,34 +3744,13 @@ impl FilletSession<'_> {
                         Some(&i) => vec![i],
                         None => rounds_beside(&sheet, p, &round_of, &piece_round)?,
                     };
-                    let mut past = Vec::new();
-                    let mut sized = 0_usize;
-                    for &i in &rounds {
-                        let Some(&solver) = solvers.get(i) else {
-                            break;
-                        };
-                        let Some(fit) = self
-                            .objects
-                            .creation_largest_size_on_its_faces(k, solver, None)?
-                        else {
-                            break;
-                        };
-                        sized = sized.saturating_add(1);
-                        let own = self.objects.creation_solver_fit(solver)?;
-                        if own.is_some_and(|own| own.is_past(fit.size, fit.kind)) {
-                            past.push((solver, fit));
-                        }
-                    }
-                    if !past.is_empty() && sized == rounds.len() {
-                        for (solver, fit) in past {
-                            self.executive.note_open_fit(
-                                &self.objects,
-                                true,
-                                fit.size,
-                                fit.kind,
-                                solver,
-                            )?;
-                        }
+                    let blends: Option<Vec<FilletObject>> =
+                        rounds.iter().map(|&i| solvers.get(i).copied()).collect();
+                    let sized = match blends {
+                        Some(blends) => self.note_fits_of_blends_past(k, &blends)?,
+                        None => false,
+                    };
+                    if sized {
                         return refuse_no_room(
                             note,
                             NoRoomReason::RailLeavesFace,
@@ -3988,6 +3969,7 @@ impl FilletSession<'_> {
                         // of its faces, below which no rail runs past a face's boundary at all.
                         // Pinned by `blend_room`'s
                         // `a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces`
+                        let mut reason = NoRoomReason::RailRunsPastFaceIntoMaterial;
                         if self.executive.fit_radius < 0.0 {
                             let solvers = self.executive.solvers.clone();
                             if let Some((limit, solver)) =
@@ -4006,13 +3988,10 @@ impl FilletSession<'_> {
                                     crate::blend::fillet_executive::FitKind::Radius,
                                     solver,
                                 )?;
+                                reason = NoRoomReason::RailRunsPastUnboundedFace;
                             }
                         }
-                        return refuse_no_room(
-                            note,
-                            NoRoomReason::RailRunsPastFaceIntoMaterial,
-                            why,
-                        );
+                        return refuse_no_room(note, reason, why);
                     }
                     ExtendOutcome::Extended(made) => {
                         for ext in &made {

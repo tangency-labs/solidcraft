@@ -1503,7 +1503,7 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
+            match kernel::fillet_max_each(body, edges, r, turn, kernel::leading_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
                 Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
                 None => Err(kernel::KernelError::TooLarge(why)),
@@ -35914,11 +35914,11 @@ fn chamfer_with(
     };
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
-            // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
-            // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
-            // where a smaller scale of its sizes builds, it is refused naming that scale. The
-            // status is read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // SMLib can fail a two-sided chamfer too large for the faces beside its edges as an
+            // operation instead of refusing it as too large: inside the blend (#18545), or by a
+            // result that does not close (#36093). Where a smaller scale of its sizes builds, it is
+            // refused naming that scale; where none does, the failure stands.
+            Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
@@ -35936,9 +35936,14 @@ fn chamfer_with(
                     _ => return Err(e.into()),
                 }
             }
-            // A refusal as too large that names no fit: as for an equal chamfer, it names the
-            // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // A refusal as too large that names no fit, or only the size at which the chamfer stays on
+            // its faces (#36093): as for an equal chamfer, it names the largest scale of its sizes that
+            // builds, or says that none tried builds (#19691).
+            Err(kernel::KernelError::TooLarge(why))
+                if (!kernel::names_largest_fit(&why) || kernel::stays_on_its_faces_at(&why).is_some())
+                    && EVAL_VALIDATION.get() != kernel::Validation::Off =>
+            {
+                let why = kernel::without_fit_note(&why);
                 let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
@@ -35966,14 +35971,15 @@ fn chamfer_with(
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
             Err(kernel::KernelError::TooLarge(why)) => {
-                let hint = kernel::named_fit(&why);
+                let hint = kernel::leading_fit(&why);
                 return Err(with_largest_fit(why, "distance", || kernel::chamfer_max_why(b, edges, d, hint)).into());
             }
             // As the two-sided chamfer above: an equal chamfer wider than a face beside its edge
-            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend, status
-            // 1001, naming no size (#12906). Where a smaller distance builds, it is refused as
-            // too large naming that distance; where none does, the failure stands.
-            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend, naming
+            // no size (#12906), or give a result that does not close (#36093). Where a smaller
+            // distance builds, it is refused as too large naming that distance; where none does,
+            // the failure stands.
+            Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }

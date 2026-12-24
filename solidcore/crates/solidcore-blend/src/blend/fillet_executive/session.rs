@@ -133,6 +133,11 @@ mod two_offsets;
 /// explanation it gave before it was sized (`offset_faces`'s `put_back_has_no_room`).
 pub const BOUNDARY_OVERFLOW_SIZED: &str = "Fillet Error: a blend past its faces lies on the body's boundary away from its creases: a blend whose rails stay on its faces builds";
 
+/// (#10843) How the comment of a crease trim's failure ends once it is given the size at which
+/// the trimmed blends' rails stay on their faces (`FilletSession::size_overflow_not_trimmed`),
+/// after the words of the failure itself, which stay ([`BOUNDARY_OVERFLOW_SIZED`] ends so too).
+pub const BUILDS_ON_ITS_FACES: &str = ": a blend whose rails stay on its faces builds";
+
 /// The comment of the refusal of a round meeting a corner whose geometry could not be computed
 /// ("Fillet Corner Error: Unable to Compute Geometry"), sized by where its rails leave their
 /// faces at a smooth edge (`FilletErrorType::NoRoom`, `NoRoomReason::RailLeavesFace`;
@@ -140,21 +145,44 @@ pub const BOUNDARY_OVERFLOW_SIZED: &str = "Fillet Error: a blend past its faces 
 /// as a bare `NoRoom`, as it did before #10843 (`offset_faces`'s `put_back_has_no_room`).
 pub const CORNER_FIT_SIZED: &str = "Fillet Error: a round meeting a corner whose geometry failed is larger than its faces allow: its rail leaves the face it rolls on";
 
-/// (#10843) The comment of the refusal of a round meeting a corner whose edges could not be
-/// computed (a vertex there, or an edge where a round meets a side face), sized the same way
+/// (#10843) The comment of the refusal of a round meeting a corner with a vertex that could not be
+/// computed at its edges ("Vertex Computation Failure"), sized the same way
 /// ([`CORNER_FIT_SIZED`]). A face move's put-back keeps its explanation, as it keeps
 /// [`BOUNDARY_OVERFLOW_SIZED`]'s: before it was sized, the corner's failure was a blend not put
 /// back (#36093 review).
 pub const CORNER_EDGES_FIT_SIZED: &str = "Fillet Error: a round meeting a corner whose edges could not be computed is larger than its faces allow: its rail leaves the face it rolls on";
 
-/// (#10843) Whether `comment`, a refusal's for want of room, is of a failure that was only given
-/// a size ([`BOUNDARY_OVERFLOW_SIZED`], [`CORNER_EDGES_FIT_SIZED`]). A caller that treats a
-/// blend that failed and one that has no room in two ways goes on treating these as failures: a
-/// face move's put-back keeps their explanation, and a blend that takes a face nearly whole is
-/// built another way ([`FilletSession::failure_sized`]).
+/// (#10843) [`CORNER_EDGES_FIT_SIZED`]'s for a round that could not be met with a side face at its
+/// end (`SIDE_FACE_INTERSECTION_FAILED`).
+pub const SIDE_FACE_FIT_SIZED: &str = "Fillet Error: a round that could not be met with the face at its end is larger than its faces allow: its rail leaves the face it rolls on";
+
+/// (#10843) The failure behind a refusal for want of room that was only given a size: the size at
+/// which the blend's rails stay on their faces, below which it has no overflow to fail at. A
+/// caller that treats a blend that failed and one that has no room in two ways goes on treating
+/// these as the failures they are: a face move's put-back keeps their explanation, a blend that
+/// takes a face nearly whole is built another way, and a sphere's seam under the round's end is
+/// turned away (#36093 review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizedFailure {
+    /// The trim of an overflow at its creases ([`BUILDS_ON_ITS_FACES`]).
+    Trim,
+    /// A vertex of a corner ([`CORNER_EDGES_FIT_SIZED`]).
+    CornerVertex,
+    /// A round's end on a side face ([`SIDE_FACE_FIT_SIZED`]).
+    SideFace,
+}
+
+/// (#10843) The failure behind the refusal for want of room whose comment is `comment`; `None`
+/// where the kernel found the want of room itself.
 #[must_use]
-pub fn sizes_a_failure(comment: &str) -> bool {
-    comment == BOUNDARY_OVERFLOW_SIZED || comment == CORNER_EDGES_FIT_SIZED
+pub fn sized_failure(comment: &str) -> Option<SizedFailure> {
+    match comment {
+        CORNER_EDGES_FIT_SIZED => Some(SizedFailure::CornerVertex),
+        SIDE_FACE_FIT_SIZED => Some(SizedFailure::SideFace),
+        trim => trim
+            .ends_with(BUILDS_ON_ITS_FACES)
+            .then_some(SizedFailure::Trim),
+    }
 }
 
 thread_local! {
@@ -4650,13 +4678,15 @@ impl<'target> FilletSession<'target> {
         self.executive.polygons_near_their_limit
     }
 
-    /// Not the fork's (#10843): whether the session's refusal for want of room is a failure that
-    /// was only given a size ([`sizes_a_failure`]). The size helps whoever reads the refusal; a
-    /// caller with another way to build a blend that failed still takes it.
+    /// Not the fork's (#10843): the failure behind the session's refusal for want of room, where
+    /// that failure was only given a size ([`sized_failure`]). The size helps whoever reads the
+    /// refusal; a caller with another way to build a blend that failed still takes it.
     #[must_use]
-    pub fn failure_sized(&self) -> bool {
-        self.executive.error.code == crate::blend::fillet_geom::p1::FilletErrorType::NoRoom as i32
-            && sizes_a_failure(&self.executive.error.comment)
+    pub fn failure_sized(&self) -> Option<SizedFailure> {
+        let error = &self.executive.error;
+        (error.code == crate::blend::fillet_geom::p1::FilletErrorType::NoRoom as i32)
+            .then(|| sized_failure(&error.comment))
+            .flatten()
     }
 
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
@@ -13929,6 +13959,72 @@ mod rails_fit_seam_tests {
                 .unwrap();
             assert!(end.distance(Point3::new(2.5, 22.5, 0.0)) < 1e-9, "{end:?}");
         }
+    }
+
+    /// #36093 review: a 40 mm strip, 30 high, whose far side is one spline 10 off the picked edge
+    /// with two waves in it: a wide one 8 off and a narrow one about 6 off, whose bottom lies
+    /// between two of the 32 even steps the size search takes along an edge. The round stays on the
+    /// top face up to the narrow wave, found here by reading the spline at 200,000 places. The code
+    /// before answered the wide wave's 8, a size whose rail runs off the face at the narrow one.
+    #[test]
+    fn a_round_beside_a_wavy_edge_is_sized_by_its_deepest_wave() {
+        const N: usize = 121;
+        let mut k = solidcraft_kernel();
+        let p = Point3::new;
+        let far = |j: usize| match j {
+            20..=30 => 8.0,
+            85 => 4.0,
+            _ => 10.0,
+        };
+        let along: Vec<Point3> = (0..N)
+            .map(|j| p(40.0 - 40.0 * j as f64 / (N - 1) as f64, far(j), 0.0))
+            .collect();
+        let spline = Curve::from(crate::primitive::api_curves::create_curve(&along).unwrap());
+        let whole = spline.natural_interval();
+        let y = |t: f64| {
+            let at = whole.min() + t * (whole.max() - whole.min());
+            spline.evaluate_point(&k, at).unwrap().y
+        };
+        let want = (0..=200_000)
+            .map(|j| y(f64::from(j) / 200_000.0))
+            .fold(f64::MAX, f64::min);
+        let steps = (0..=32)
+            .map(|j| y(f64::from(j) / 32.0))
+            .fold(f64::MAX, f64::min);
+        assert!(
+            want < 6.1 && steps > 7.9,
+            "the case: {want}, at the steps {steps}"
+        );
+        let seg = |a: Point3, b: Point3| Curve::from(create_line_segment(a, b).unwrap());
+        let sides = [
+            seg(p(0.0, 0.0, 0.0), p(40.0, 0.0, 0.0)),
+            seg(p(40.0, 0.0, 0.0), p(40.0, 10.0, 0.0)),
+            spline,
+            seg(p(0.0, 10.0, 0.0), p(0.0, 0.0, 0.0)),
+        ];
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let mut b =
+            create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, true).unwrap();
+        let middle = p(20.0, 0.0, 30.0);
+        let edge = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let near = edge_closest_point(&k, &b, e, middle).unwrap();
+                near.closest.distance < 1e-9
+            })
+            .unwrap();
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_constant_radius_edges(&mut k, &[edge], 9.0, 1, 1, 1.0)
+            .unwrap();
+        let solver = s.executive.solvers[0];
+        let fit = s
+            .objects
+            .creation_largest_size_on_its_faces(&mut k, solver, None)
+            .unwrap()
+            .unwrap();
+        assert!((fit.size - want).abs() < 1e-6, "{} vs {want}", fit.size);
     }
 
     /// The fork's tangent-end peg (`tests/fork_856b54e_tangent_end.rs` builds the same): a bar

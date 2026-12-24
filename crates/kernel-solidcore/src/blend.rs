@@ -22,8 +22,8 @@ use crate::{KernelError, Result};
 
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
-    BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
-    without_fit_note,
+    BlendFit, blend_too_large, built_fit_note, largest_fit_note, leading_fit, named_blend_fit, named_fit, names_largest_fit, on_its_faces,
+    scale_fit_note, stays_on_its_faces_at, with_fit_note, without_fit_note,
 };
 
 pub(crate) fn unsupported(msg: &str) -> KernelError {
@@ -1447,7 +1447,10 @@ fn searched(
     };
     let refusal = |e: &KernelError| match e {
         _ if stopped.get() => solidcore_ops::FitRefusal::Stop,
-        KernelError::TooLarge(why) => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
+        KernelError::TooLarge(why) => match stays_on_its_faces_at(why) {
+            Some(stays_at) => solidcore_ops::FitRefusal::PastItsFaces { stays_at },
+            None => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
+        },
         KernelError::Failed(_) | KernelError::Wrapper { .. } => solidcore_ops::FitRefusal::Failed,
         // Refused as bad input after the same edges took another size: it failed at this size
         // alone. A strip's round at 3.605 mm "narrows to a point, so no fillet of any size fits",
@@ -1491,7 +1494,7 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
             Ok(_) => continue,
             Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if searches < MAX_SEARCHES => {
                 searches += 1;
-                let named = if let KernelError::TooLarge(why) = &e { named_fit(why) } else { None };
+                let named = if let KernelError::TooLarge(why) = &e { leading_fit(why) } else { None };
                 match fillet_max_why(body, &pts, radius, turn, named)?.found {
                     Some((r, _)) => r,
                     None => return one(),
@@ -4828,7 +4831,7 @@ mod tests {
     /// edge, and the volume left.
     fn reduced_round(body: &Body, picks: &[Vec3], asked: f64) -> (f64, f64) {
         let refused = fillet(body, picks, asked).unwrap_err();
-        let hint = named_fit(&refused.to_string());
+        let hint = leading_fit(&refused.to_string());
         let (radii, rounded) = fillet_max_each(body, picks, asked, FilletTurn::Mitre, hint).unwrap().expect("a size that builds");
         assert!(rounded.validity().is_empty(), "{asked}: {:?}", rounded.validity());
         let r = radii.first().copied().unwrap();
@@ -4907,6 +4910,47 @@ mod tests {
             })
             .sum();
         assert!((left - by_hand).abs() < 1e-5 * by_hand, "{r}: {left}, by hand {by_hand}");
+    }
+
+    /// #36093 review: a refusal that names the size at which the round stays on its faces does not
+    /// lead `fit: reduce` to it from larger ones that build. The end of a block 28 x 7.5 x 23.5 is cut
+    /// by a leaning cylinder whose own flat end lies in the block, 22 degrees off its top, so the top
+    /// edge ends on that flat. Up to 0.475 mm the round's front line stays on the front face; from
+    /// about 1.5 to 5.13 mm it runs past it, down the flat carried on, and builds; between and past
+    /// those it is refused naming 0.475. (At 5.13 mm the front line reaches the block's other end.)
+    /// Asked at 7 mm the request's own refusal named that size, at 14 the first one of the search, and
+    /// at 40 the request fails as an operation: each time 0.475 was kept, or no round at all. The
+    /// volume taken off is worked out by hand: over the round's section, the edge's length up to the
+    /// flat carried on (midpoint rule).
+    #[test]
+    fn a_reduced_round_is_not_led_to_the_size_that_stays_on_its_faces() {
+        let (length, width, height) = (28.0, 7.5, 23.5);
+        let (base, axis, tall) = (Vec3::new(29.0, 1.5, -1.5), Vec3::new(-0.4, -0.2, 1.0).normalized().unwrap(), 29.0);
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(length, width, height)).unwrap();
+        let tool = crate::build::cylinder(base, axis, 8.0, tall).unwrap();
+        let block = crate::boolean(&block, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let whole = crate::measure(&block).unwrap().volume;
+        for asked in [7.0, 14.0, 40.0] {
+            let (r, left) = reduced_round(&block, &[Vec3::new(8.0, 0.0, height)], asked);
+            assert!(r > 5.1 && r < 5.14, "{asked}: {r}");
+            let (rows, layers) = (2000, 200);
+            let removed: f64 = (0..rows)
+                .map(|i| {
+                    let y = (f64::from(i) + 0.5) / f64::from(rows) * r;
+                    let deep = r - (r * r - (r - y).det_powi(2)).sqrt();
+                    let along: f64 = (0..layers)
+                        .map(|j| {
+                            let z = height - (f64::from(j) + 0.5) / f64::from(layers) * deep;
+                            // where the flat carried on is at this height
+                            base.x + (tall - (y - base.y) * axis.y - (z - base.z) * axis.z) / axis.x
+                        })
+                        .map(|x| x.max(0.0) * deep / f64::from(layers))
+                        .sum();
+                    along * r / f64::from(rows)
+                })
+                .sum();
+            assert!((left - (whole - removed)).abs() < 1e-5 * whole, "{asked}: {r}: {left}, by hand {}", whole - removed);
+        }
     }
 
     /// A candidate refused as bad input ends the search as an error only while nothing has built

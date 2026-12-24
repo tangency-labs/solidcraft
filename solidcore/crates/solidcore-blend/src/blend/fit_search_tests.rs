@@ -43,7 +43,7 @@ fn searched(
     judge: impl Fn(u64) -> Option<FitRefusal>,
 ) -> (Option<u64>, Vec<u64>) {
     let index = |size: f64| (size / fit_step(asked)).round() as u64;
-    let tried = std::cell::RefCell::new(Vec::new());
+    let tried = RefCell::new(Vec::new());
     let search = largest_that_fits_beside(
         asked,
         named,
@@ -204,6 +204,50 @@ fn a_size_named_by_a_refusal_is_tried_before_the_search_settles_under_it() {
     let (found, narrow) = on([8.0, 19.634]);
     assert_eq!(found, Some(589), "{narrow:?}");
     assert!(!narrow.contains(&885), "{narrow:?}");
+}
+
+/// #36093 review: a size at which the blend stays on its faces does not lead the search away from
+/// larger ones that build past them. A box 36.153 x 8.108 x 12.626 whose end a leaning cylinder cuts,
+/// its top edge asked at 15.417 mm, as measured: up to 0.29 builds, 0.3 to 1.53 fails, 1.54 to 3.68
+/// builds, and every refusal tells of 0.29. Taken for an estimate of the largest, as it was, that size
+/// ends the search. Where nothing larger builds it is found, in no more blends than by a search that
+/// is not told of it, also where the first sizes tried near it are not it.
+#[test]
+fn a_size_that_stays_on_its_faces_does_not_lead_the_search_from_larger_ones() {
+    let on = |told: fn(f64) -> FitRefusal, larger: std::ops::RangeInclusive<u64>| {
+        searched(15.417, None, &[[8.108, 12.626]], move |n| {
+            (n > 29 && !larger.contains(&n)).then(|| told(0.29))
+        })
+    };
+    let stays = |stays_at| FitRefusal::PastItsFaces { stays_at };
+    let largest = |size| FitRefusal::TooLarge { named: Some(size) };
+    let (found, tried) = on(stays, 154..=368);
+    assert_eq!(found, Some(368), "{tried:?}");
+    let (led, _) = on(largest, 154..=368);
+    assert_eq!(led, Some(29), "the size that led the search");
+    // nothing larger builds
+    let (found, told) = on(stays, 0..=0);
+    assert_eq!(found, Some(29), "{told:?}");
+    let (found, untold) = on(|_| FitRefusal::Failed, 0..=0);
+    assert_eq!(found, Some(29), "{untold:?}");
+    assert!(told.len() <= untold.len(), "{told:?} vs {untold:?}");
+}
+
+/// A size told to stay on its faces that does not build after all takes nothing from the search: the
+/// sizes under it are tried as if it had not been told, after one blend more. 4.2 of 10 mm is told and fails, 3.4 to 3.9 builds.
+#[test]
+fn a_size_told_to_stay_on_its_faces_that_fails_costs_one_blend() {
+    let on = |refused: FitRefusal| {
+        searched(10.0, None, &[], |n| {
+            (!(340..=390).contains(&n)).then_some(refused)
+        })
+    };
+    let (found, told) = on(FitRefusal::PastItsFaces { stays_at: 4.2 });
+    let (plain, untold) = on(FitRefusal::Failed);
+    assert_eq!(found, Some(390), "{told:?}");
+    assert_eq!(plain, found, "{untold:?}");
+    assert!(told.contains(&420), "{told:?}");
+    assert!(told.len() <= untold.len() + 1, "{told:?} vs {untold:?}");
 }
 
 /// The largest size found under `size` by a blend that builds where `builds` says, started at

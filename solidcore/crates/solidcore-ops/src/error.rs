@@ -773,6 +773,26 @@ impl Error {
         matches!(self, Error::Status(_) | Error::NoSectorForNewEdgeuse)
     }
 
+    /// True for a blend refused as too large ([`Error::TooLarge`]) by a failure that was only given
+    /// a size: its trim past its faces, or a corner or an end there, could not be built, and the
+    /// size is that at which it stays on its faces. The kernel found no want of room, so a caller
+    /// with another way to build a blend that failed takes it for these too. The mark is part of
+    /// the refusal, so a failure of a try that was given up says nothing of another try's refusal.
+    #[must_use]
+    pub const fn is_a_failure_given_a_size(&self) -> bool {
+        matches!(
+            self,
+            Error::TooLarge {
+                why: Some(
+                    RoomReason::PastFacesNotBuilt
+                        | RoomReason::PastFacesCornerNotBuilt
+                        | RoomReason::PastFacesEndNotBuilt
+                ),
+                ..
+            }
+        )
+    }
+
     /// The kernel status a generic kernel failure ([`Error::is_generic_kernel_failure`])
     /// stands for: a bare status's own number, and `SM_ERR` (1001) for
     /// [`Error::NoSectorForNewEdgeuse`]; `None` for every other error. For a caller that still
@@ -1930,6 +1950,20 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// The blend runs past the faces beside its edge and has no room there: off a face that ends in
+    /// the material where none of its edges limits the blend, or past an end that does not cut it.
+    /// The size named is that at which it stays on its faces ([`Self::sized_on_its_faces`]).
+    PastFaces,
+    /// The blend runs past the faces beside its edge and could not be trimmed there: a failure
+    /// given a size ([`Error::is_a_failure_given_a_size`]), at which its contact lines stay on
+    /// their faces and it has nothing to trim.
+    PastFacesNotBuilt,
+    /// The round runs past the faces beside its edge and a corner of it could not be built
+    /// there: a failure given a size, as [`Self::PastFacesNotBuilt`].
+    PastFacesCornerNotBuilt,
+    /// The round runs past the faces beside its edge and could not be met with the face at its
+    /// end there: a failure given a size, as [`Self::PastFacesNotBuilt`].
+    PastFacesEndNotBuilt,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1988,7 +2022,34 @@ impl RoomReason {
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
             }
+            RoomReason::PastFaces => {
+                "the blend runs past the faces beside its edge and has no room there"
+            }
+            RoomReason::PastFacesNotBuilt => {
+                "the blend runs past the faces beside its edge and could not be built there"
+            }
+            RoomReason::PastFacesCornerNotBuilt => {
+                "the round runs past the faces beside its edge, and its corner could not be built there"
+            }
+            RoomReason::PastFacesEndNotBuilt => {
+                "the round runs past the faces beside its edge, and could not be met with the face at its end"
+            }
         }
+    }
+
+    /// Whether a size named with this reason is only that at which the blend stays on its faces
+    /// (#10843). It builds, and it is no estimate of the largest that does: past its faces a blend
+    /// can build again at larger sizes, so a search for the largest is not led by it (#36093
+    /// review; [`crate::FitRefusal::PastItsFaces`]).
+    #[must_use]
+    pub const fn sized_on_its_faces(self) -> bool {
+        matches!(
+            self,
+            RoomReason::PastFaces
+                | RoomReason::PastFacesNotBuilt
+                | RoomReason::PastFacesCornerNotBuilt
+                | RoomReason::PastFacesEndNotBuilt
+        )
     }
 
     /// The reason in words for a blend whose size is `kind`: a chamfer (a distance or a scale)

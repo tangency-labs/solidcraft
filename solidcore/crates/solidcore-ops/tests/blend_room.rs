@@ -4094,8 +4094,189 @@ fn a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces() {
     let limit = 3.0 - det::sqrt(6.75);
     let b = slab_ending_in(|k| create_sphere(k, Vec3::new(40.0, 1.5, 7.0), 3.0));
     let (size, why) = round_front_top_refused(&b, 6.0);
-    assert_eq!(why, Some(RoomReason::RunsIntoMaterial));
+    assert_eq!(why, Some(RoomReason::PastFaces));
     assert!(limit - 0.011 < size && size < limit, "{size} vs {limit}");
+}
+
+/// #10843: the overflow of a round past its faces whose trim fails names the size at which the
+/// round stays on them, which builds: a box whose end a ball hollows out, a box cut by a cone, and
+/// a bar whose end is a leaning arc. Each round is wider than the part, so its rail leaves the top
+/// face at the far side, and its size there is the part's width, less the fit margin. On the old
+/// code each is a failure with no size ("a blend past its faces would take off part of the body
+/// beyond its sheet").
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_curves::create_arc;
+    use solidcore::primitive::api_primitives::{create_box, create_cone, create_sphere};
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    all_fixes();
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let hollowed = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 39.0, 8.0, 12.0)?;
+        let ball = create_sphere(k, Vec3::new(39.0, 0.0, 4.0), 11.0)?;
+        boolean_difference(k, block, ball)
+    });
+    let coned = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 33.0, 9.0, 7.0)?;
+        let cone = create_cone(k, Vec3::new(35.0, 1.0, -1.0), 12.0, 4.0, 9.0)?;
+        boolean_difference(k, block, cone)
+    });
+    let arced = built(|k| {
+        // through (30, 0), (31, 3) and (29, 5)
+        let from = det::atan2(-2.25, 1.75).to_degrees();
+        let to = det::atan2(2.75, 0.75).to_degrees();
+        let line = |a, b| create_line_segment(a, b).map(Curve::from);
+        let sides = [
+            line(p(0.0, 0.0), p(30.0, 0.0))?,
+            Curve::from(create_arc(p(28.25, 2.25), det::sqrt(8.125), from, to)?),
+            line(p(29.0, 5.0), p(0.0, 5.0))?,
+            line(p(0.0, 5.0), p(0.0, 0.0))?,
+        ];
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), 25.0, true)
+    });
+    for (what, b, at, r, width) in [
+        ("hollowed", hollowed, [12.0, 0.0, 12.0], 16.0, 8.0),
+        ("coned", coned, [10.0, 0.0, 7.0], 24.0, 9.0),
+        ("arced", arced, [9.0, 0.0, 25.0], 10.0, 5.0),
+    ] {
+        let e = edge_at(&b, at);
+        match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(RoomReason::PastFacesNotBuilt),
+                builds: true,
+                ..
+            }) => assert!(size > 0.5 * width && size < width, "{what}: {size}"),
+            other => panic!("{what}: not refused with a size that builds: {other:?}"),
+        }
+    }
+}
+
+/// #36093: a chamfer wider than the top of a block whose end wall is an arc drawn into it, from one
+/// side to the other. The chamfer runs past the top's far side, and the arc's wall ends exactly at
+/// both sides. It built up to 0.71.0 and then gave a body that does not close, so the chamfer was
+/// refused. The volumes are worked out by hand: with the wall at x(y), a chamfer of `d` leaves the
+/// block's height times the area under x(y), less the integral of (d - y) x(y) over its width.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn a_chamfer_past_its_face_builds_on_a_block_whose_end_is_an_arc_drawn_in() {
+    use solidcore::primitive::api_curves::create_arc;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    all_fixes();
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    // the wall's x at the front, at the back, its arc's centre and radius, the width and the height
+    for (front, back, centre, r, width, height, sizes) in [
+        (
+            42.0,
+            40.5,
+            (43.046526054590636, 4.33684863523575),
+            4.461330840442483,
+            8.0,
+            20.0,
+            [
+                (8.001, 5027.992358, 5037.820749),
+                (8.4, 4902.476407, 4912.304797),
+                (12.0, 3770.001652, 3779.830043),
+            ],
+        ),
+        (
+            41.0,
+            40.3,
+            (41.05577319587626, 2.4591752577319426),
+            2.4598076342712694,
+            4.8,
+            15.4,
+            [
+                (4.9, 2419.929887, 2420.759919),
+                (6.2, 2176.019161, 2176.849193),
+                (8.0, 1838.296616, 1839.126648),
+            ],
+        ),
+        (
+            41.4,
+            37.3,
+            (43.362213740457996, 5.884732824427473),
+            6.203254240971935,
+            7.2,
+            14.0,
+            [
+                (7.5, 2755.651896, 2785.349628),
+                (7.8, 2673.359794, 2703.057526),
+                (10.0, 2069.884380, 2099.582113),
+            ],
+        ),
+    ] {
+        let block = built(|k| {
+            let angle = |x: f64, y: f64| det::atan2(y - centre.1, x - centre.0).to_degrees();
+            // counterclockwise from the back to the front, then turned round to follow the outline
+            let (from, to) = (angle(back, width), angle(front, 0.0) + 360.0);
+            let mut wall = Curve::from(create_arc(p(centre.0, centre.1), r, from, to)?);
+            let along = wall.natural_interval();
+            wall.reverse_parameterization(k, &along)?;
+            let line = |a, b| create_line_segment(a, b).map(Curve::from);
+            let sides = [
+                line(p(0.0, 0.0), p(front, 0.0))?,
+                wall,
+                line(p(back, width), p(0.0, width))?,
+                line(p(0.0, width), p(0.0, 0.0))?,
+            ];
+            let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+            create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), height, true)
+        });
+        for (d, near, far) in sizes {
+            for (y, want) in [(0.0, near), (width, far)] {
+                let e = edge_at(&block, [8.0, y, height]);
+                let b = block.copy().unwrap();
+                if let Err(e) = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled) {
+                    panic!("{width} wide, {d} at y = {y}: {e:?}");
+                }
+                let left = volume(&b);
+                assert!(
+                    (left - want).abs() < 1e-6 * want,
+                    "{width} wide, {d} at y = {y}: {left}, want {want}"
+                );
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            }
+        }
+    }
+}
+
+/// #10843: a strip 40 x 6 x 10 whose end is a wall drawn with a spline. The round's end there has
+/// no flat face to be cut by, one of the two open ends the issue names; past the strip's width it
+/// is refused, naming the size under that width, which builds.
+#[test]
+fn a_round_past_a_spline_wall_at_its_end_names_where_it_stays_on_its_faces() {
+    use solidcore::primitive::api_curves::create_curve;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    all_fixes();
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let b = built(|k| {
+        let line = |a, b| create_line_segment(a, b).map(Curve::from);
+        let wall = [
+            (40.0, 0.0),
+            (41.5, 1.5),
+            (38.5, 3.0),
+            (41.0, 4.5),
+            (40.0, 6.0),
+        ];
+        let wall: Vec<Vec3> = wall.iter().map(|&(x, y)| p(x, y)).collect();
+        let sides = [
+            line(p(0.0, 0.0), p(40.0, 0.0))?,
+            Curve::from(create_curve(&wall)?),
+            line(p(40.0, 6.0), p(0.0, 6.0))?,
+            line(p(0.0, 6.0), p(0.0, 0.0))?,
+        ];
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), 10.0, true)
+    });
+    for r in [6.5, 8.0, 9.5] {
+        let (size, _) = round_front_top_refused(&b, r);
+        assert!(5.9 < size && size < 6.0, "r {r}: {size}");
+    }
 }
 
 /// #36093 review: the edge of a 32.3 x 2.24 x 9 box whose end a ball of radius 1.9936 hollows out,

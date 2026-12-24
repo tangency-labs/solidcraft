@@ -73,7 +73,8 @@ use solidcore::blend::fillet_executive::p3::{
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, SizedFailure,
+    BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -671,6 +672,9 @@ fn room_reason(r: NoRoomReason) -> Option<RoomReason> {
         NoRoomReason::RoundIntoMaterial | NoRoomReason::RailRunsPastFaceIntoMaterial => {
             R::RunsIntoMaterial
         }
+        NoRoomReason::RailRunsPastUnboundedFace | NoRoomReason::CliffSectionEndNotCut => {
+            R::PastFaces
+        }
         _ => return None,
     })
 }
@@ -903,7 +907,12 @@ fn session_refusal_in(
                 KernelFit::Scale => FitKind::Scale,
                 KernelFit::Chord => FitKind::Chord,
             };
-            let why = reason.and_then(room_reason);
+            let why = match s.failure_sized() {
+                Some(SizedFailure::Trim) => Some(RoomReason::PastFacesNotBuilt),
+                Some(SizedFailure::CornerVertex) => Some(RoomReason::PastFacesCornerNotBuilt),
+                Some(SizedFailure::SideFace) => Some(RoomReason::PastFacesEndNotBuilt),
+                None => reason.and_then(room_reason),
+            };
             let site = s.error_site();
             let face = site.face.and(site.at).map(|p| [p.x, p.y, p.z]);
             // the open bound of the fit the session noted, which is not always the fit a
@@ -1430,9 +1439,6 @@ struct PolygonLimit {
     /// Some taken nearly whole, within the fit margin of the limit
     /// ([`FilletSession::polygons_near_their_limit`]).
     near: bool,
-    /// Refused as too large, though by a failure that was only given a size
-    /// ([`FilletSession::failure_sized`]).
-    failure_sized: bool,
 }
 
 impl ConcaveTrim {
@@ -1987,10 +1993,18 @@ fn pass_split_at_contact_crossings(
 /// (solidcraft#25576) Whether `e` is how a pass fails when a round's end on a sphere crosses the
 /// sphere's seam: its end curve there, the fillet surface's intersection with the sphere, has no
 /// one piece through both its ends ("failure to calculate intersection of fillet surface with
-/// side face", status 1001).
+/// side face", status 1001), or that failure given a size, for a round past its faces besides
+/// (#10843, [`RoomReason::PastFacesEndNotBuilt`]).
 fn side_face_across_seam(e: &Error) -> bool {
-    matches!(e, Error::BlendFailed { status: 1001, phrase, .. }
-        if phrase.contains("intersection of fillet surface with side face"))
+    match e {
+        Error::BlendFailed {
+            status: 1001,
+            phrase,
+            ..
+        } => phrase.contains("intersection of fillet surface with side face"),
+        Error::TooLarge { why, .. } => *why == Some(RoomReason::PastFacesEndNotBuilt),
+        _ => false,
+    }
 }
 
 fn pass_turning_seams(
@@ -2207,7 +2221,6 @@ fn pass_on(
         let mut limit = p.trim.limit.get();
         limit.at |= s.polygons_taken_at_their_limit();
         limit.near |= s.polygons_near_their_limit();
-        limit.failure_sized |= s.failure_sized();
         p.trim.limit.set(limit);
         ran
     };
@@ -3989,14 +4002,25 @@ fn blend_impl_tried(
     else {
         return made;
     };
-    let too_large = |size: f64, builds: bool| Error::TooLarge {
-        size,
-        kind: fit,
-        at,
-        face,
-        why,
-        builds,
-        below,
+    // (#10843) a trim past the faces that failed, of edges whose chain runs on past an end: with no
+    // size shown to build, that end is the refusal, as for the failure without a size above
+    let runs_on = (why == Some(RoomReason::PastFacesNotBuilt))
+        .then(|| chain_runs_on(body, order, edges))
+        .flatten();
+    let too_large = |size: f64, builds: bool| match runs_on.filter(|_| !builds) {
+        Some((edge, continues_into)) => Error::ContinuesInto {
+            edge,
+            continues_into,
+        },
+        None => Error::TooLarge {
+            size,
+            kind: fit,
+            at,
+            face,
+            why,
+            builds,
+            below,
+        },
     };
     // one size for every edge, and a size the blend's own size is (a two-sided chamfer's scale,
     // a bead's leg, are not)
@@ -5224,13 +5248,21 @@ fn blend_routes(
                     Error::FaceClosesToPoint { .. }
                         | Error::NoRoom
                         | Error::TooLarge {
-                            why: Some(RoomReason::RunsIntoMaterial),
+                            why: Some(RoomReason::RunsIntoMaterial | RoomReason::PastFaces),
                             ..
                         }
                 ) =>
         {
             let note = crate::session::note();
-            let leaning_only = matches!(refused, Error::NoRoom);
+            // (the second is the first given a size, #10843)
+            let leaning_only = matches!(
+                refused,
+                Error::NoRoom
+                    | Error::TooLarge {
+                        why: Some(RoomReason::PastFaces),
+                        ..
+                    }
+            );
             match round_into_wall::blend_into_walls(
                 body,
                 order,
@@ -5264,8 +5296,9 @@ fn blend_routes(
     // the fit margin left, which the traced build failed to make: each blend alone, the bodies
     // intersected, which keeps the strip ([`taken_whole::at_limit_apart`]). Refusals are not
     // this: they say what to change. A failure that was only given a size (#10843) is: the
-    // rounds of a block lower than their radius fail at its corners, and are built here
-    let sized = limit.get().failure_sized;
+    // rounds of a block lower than their radius fail at its corners, and are built here. Its
+    // reason says so ([`RoomReason::PastFacesNotBuilt`]), so a failure of a try that was given
+    // up does not count for the refusal of another (#36093 review)
     let blended = match blended {
         Err(failed)
             if in_turn == InTurn::No
@@ -5279,7 +5312,8 @@ fn blend_routes(
                     failed,
                     Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
                 )
-                && (sized || !matches!(failed, Error::TooLarge { .. } | Error::NoRoom)) =>
+                && (failed.is_a_failure_given_a_size()
+                    || !matches!(failed, Error::TooLarge { .. } | Error::NoRoom)) =>
         {
             let note = crate::session::note();
             match crate::attempts::run_opt("ops.blend.taken_whole_near_limit", || {
@@ -5479,7 +5513,7 @@ fn blend_routes(
                 && matches!(
                     refused,
                     Error::TooLarge {
-                        why: Some(RoomReason::EndOverflowsSideEdge),
+                        why: Some(RoomReason::EndOverflowsSideEdge | RoomReason::PastFacesNotBuilt),
                         ..
                     } | Error::BlendFailed {
                         class: solidcore::error::ErrorKind::Unsupported,
@@ -7240,7 +7274,6 @@ fn blend_session(
         let (mut all, noted) = (limit.get(), trim.limit.get());
         all.at |= noted.at;
         all.near |= noted.near;
-        all.failure_sized |= noted.failure_sized;
         limit.set(all);
         ran?
     };
@@ -7267,7 +7300,13 @@ fn blend_session(
     // (solidcraft#32172). Refused too, the larger of the two sizes is named.
     let mut whole = None;
     if let Err(Error::TooLarge {
-        why: Some(RoomReason::RailLeavesFace),
+        why:
+            Some(
+                RoomReason::RailLeavesFace
+                | RoomReason::PastFacesNotBuilt
+                | RoomReason::PastFacesCornerNotBuilt
+                | RoomReason::PastFacesEndNotBuilt,
+            ),
         ..
     }) = &built
     {
@@ -11332,7 +11371,13 @@ fn chamfer_sides_once(
         // once more with the edge whole, as in [`blend_session`] (solidcraft#32172)
         Err(
             e @ Error::TooLarge {
-                why: Some(RoomReason::RailLeavesFace),
+                why:
+                    Some(
+                        RoomReason::RailLeavesFace
+                        | RoomReason::PastFacesNotBuilt
+                        | RoomReason::PastFacesCornerNotBuilt
+                        | RoomReason::PastFacesEndNotBuilt,
+                    ),
                 ..
             },
         ) if split_by_seams(body, order, edges, &reaches)? => e,

@@ -1521,6 +1521,9 @@ impl FilletSession<'_> {
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);
+                // not the fork's (#10843): any other overflow that does not trim names the size
+                // at which its blends stay on their faces
+                let result = session.size_overflow_not_trimmed(k, result);
                 session.objects.target.set_editing_enabled(editing);
                 if let Some(output) = error_out {
                     output.assign(&session.executive.error);

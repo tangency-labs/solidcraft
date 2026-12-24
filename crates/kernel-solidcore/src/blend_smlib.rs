@@ -956,6 +956,9 @@ mod imp {
                     if let Some(why) = why {
                         beside = format!("{beside}: {}", why.words_for(kind));
                     }
+                    // The size at which the blend stays on its faces, which larger ones may pass (#36093).
+                    let stays = why.is_some_and(solidcraft_smlib::RoomReason::sized_on_its_faces);
+                    let noted = |note| if stays { crate::blend::on_its_faces(note) } else { note };
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
@@ -963,9 +966,11 @@ mod imp {
                             "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
                             kind.word(), crate::blend::trimmed_mm(limit)
                         )).unwrap_or_default(),
+                        // (no scale is built here: the caller's search names the largest that builds)
+                        solidcraft_smlib::FitKind::Scale if stays => String::new(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
-                        kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
-                        kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
+                        kind if builds => format!("; {}", noted(crate::blend::built_fit_note(kind.word(), size))),
+                        kind => format!("; {}", noted(crate::blend::largest_fit_note(kind.word(), size))),
                     };
                     KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}{fits}"))
                 }

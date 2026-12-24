@@ -3107,6 +3107,10 @@ mod tests {
                 ErrorKind::RunsIntoMaterial,
             ),
             (
+                BlendFailure::NoRoom(R::RailRunsPastUnboundedFace),
+                ErrorKind::RunsIntoMaterial,
+            ),
+            (
                 BlendFailure::NoRoom(R::OverflowWithConcaveBlend),
                 ErrorKind::CliffOverflowRefused,
             ),
@@ -3128,6 +3132,10 @@ mod tests {
             ),
             (
                 BlendFailure::NoRoom(R::CliffEndNotCut),
+                ErrorKind::CliffOverflowShape,
+            ),
+            (
+                BlendFailure::NoRoom(R::CliffSectionEndNotCut),
                 ErrorKind::CliffOverflowShape,
             ),
             (
