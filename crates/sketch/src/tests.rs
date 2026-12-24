@@ -833,6 +833,7 @@ fn an_angle_above_half_a_turn_stays_when_it_drives_and_when_it_is_made_driven() 
         let mut sk = fixed_corner(270.0, 270.0, false, inwards);
         let typed = sk.constraints.clone();
         assert!((corner_reads(&sk) - 270.0).abs() < 1e-9);
+        assert_eq!(typed[0].kind, ConstraintKind::Angle { a: 0, b: 1, value: 270f64.to_radians(), flip: inwards }, "it stays as typed");
         sk.constraints[0].driven = true;
         for at in [270.0, 200.0, 326.3] {
             turn_corner(&mut sk, at);
