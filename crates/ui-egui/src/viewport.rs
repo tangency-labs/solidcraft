@@ -16670,7 +16670,7 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             if let Some(ss) = st.sketch(*sketch)
                 && let Some(p) = proj.to_screen(ss.plane.to_world(*at))
             {
-                midpoint_marker(painter, p, col);
+                midpoint_marker(painter, p, col, Some((app, proj.rect)));
             }
         }
         Some(Hit::SketchPoint { sketch, at, .. }) => {
@@ -16918,10 +16918,17 @@ fn past_the_centre(st: &solidcraft_engine::doc::ModelState, sketch: u64, id: &st
 }
 
 /// A midpoint stays attached to its edge; hover and selection share the same marker.
-fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32) {
+/// `under_pointer`: the app and the view, for the marker of what the pointer is over, whose label
+/// keeps clear of the tool at the cursor.
+fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32, under_pointer: Option<(&SolveApp, Rect)>) {
     let triangle = vec![at + vec2(0.0, -6.0), at + vec2(6.0, 5.0), at + vec2(-6.0, 5.0)];
     painter.add(Shape::closed_line(triangle, Stroke::new(2.0, color)));
-    painter.text(at + vec2(10.0, -8.0), Align2::LEFT_BOTTOM, "MID", FontId::proportional(Tokens::get().font_button), color);
+    let galley = painter.layout_no_wrap("MID".to_owned(), FontId::proportional(Tokens::get().font_button), color);
+    let mut label = Align2::LEFT_BOTTOM.anchor_size(at + vec2(10.0, -8.0), galley.size());
+    if let Some((app, view)) = under_pointer {
+        label = crate::tool_cursor::clear_of_badge(app, painter, view, label);
+    }
+    painter.galley(label.min, galley, color);
 }
 
 /// The standalone points of the finished sketches shown (placed with Point, not a curve's
@@ -17193,7 +17200,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             && let Some(at) = crate::selection::line_midpoint(sk, line)
             && let Some(screen) = proj.to_screen(ss.plane.to_world(at))
         {
-            midpoint_marker(painter, screen, v.sel_edge);
+            midpoint_marker(painter, screen, v.sel_edge, None);
         }
     }
 }
