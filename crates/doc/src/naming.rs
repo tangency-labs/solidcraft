@@ -1298,14 +1298,31 @@ fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
 /// whatever order the kernel gives them in.
 pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let key = |c: Vec3| {
-        if ext.x >= ext.y && ext.x >= ext.z {
-            (c.x, c.y, c.z)
-        } else if ext.y >= ext.z {
-            (c.y, c.z, c.x)
-        } else {
-            (c.z, c.x, c.y)
-        }
+    let axis = if ext.x >= ext.y && ext.x >= ext.z {
+        Axis::X
+    } else if ext.y >= ext.z {
+        Axis::Y
+    } else {
+        Axis::Z
+    };
+    along_axis(cs, axis)
+}
+
+/// The axis pieces are sorted along first (see [`along_spread`]).
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+/// The items of `cs` (index, centre) ordered along `axis`, then the next two.
+fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
+    let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
+    let key = |c: Vec3| match axis {
+        Axis::X => (c.x, c.y, c.z),
+        Axis::Y => (c.y, c.z, c.x),
+        Axis::Z => (c.z, c.x, c.y),
     };
     let mut order = cs;
     // Pieces lying almost level along the sort axis differ only in the last bits of their centre:
@@ -1325,6 +1342,37 @@ pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     };
     order.sort_by_key(|a| bucket(a.1));
     order.into_iter().map(|(j, _)| j).collect()
+}
+
+/// The edges the numbered edge name `name` (`…~k`) finds when its pieces are sorted along each
+/// axis in turn: the axis of their widest spread changes with a design's proportions (#37144),
+/// so the edge a saved number meant is one of these. Empty for a name without a number and for
+/// a mesh body.
+pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if b.body.is_mesh() {
+        return out;
+    }
+    let Some((stem, number)) = name.rsplit_once('~') else { return out };
+    let Some(k) = number.parse::<usize>().ok().and_then(|k| k.checked_sub(1)) else { return out };
+    let names = edge_name_index(b);
+    let edges = b.body.edge_faces_and_points();
+    let pieces: Vec<(usize, Vec3)> = names
+        .names
+        .iter()
+        .zip(&edges)
+        .enumerate()
+        .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
+        .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
+        .collect();
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
+        if let Some(&i) = along_axis(pieces.clone(), axis).get(k)
+            && !out.contains(&i)
+        {
+            out.push(i);
+        }
+    }
+    out
 }
 
 /// Each face's centre on its mesh, which only orders the pieces of a face ([`along_spread`]). Saved
