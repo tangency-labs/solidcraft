@@ -454,31 +454,11 @@ pub(super) fn solid_where_hollow(
     tried: Option<Vec<Point3>>,
 ) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
-    let walls: Vec<FaceId> = bp1::faces(&body, None)?
-        .into_iter()
-        .filter(|f| !open.contains(f))
-        .collect();
     let margin = CLEAR
         * fit
             .max(largest_tolerance(&body)?)
             .max(largest_tolerance(cavity)?);
-    if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
-        return Ok(None);
-    }
-    let points = match tried {
-        Some(points) => points,
-        None => stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?,
-    };
-    let pairs = concave_pairs(kernel, &mut body, &walls)?;
-    let points = clear_of_walls(
-        kernel,
-        &mut body,
-        &walls,
-        &pairs,
-        points,
-        wall + margin,
-        margin,
-    )?;
+    let points = hollowed_points(kernel, &mut body, open, wall, margin, tried)?;
     let mut in_body = BrepClassifier::of_brep(&body);
     let mut in_cavity = BrepClassifier::of_brep(cavity);
     let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
@@ -492,6 +472,60 @@ pub(super) fn solid_where_hollow(
         }
     }
     Ok(None)
+}
+
+/// Those of `tried`, or of the points of the walls ([`stepped_points`]), that every correct shell of
+/// `body` by `wall` with the faces `open` left open hollows, by `margin` ([`solid_where_hollow`]).
+fn hollowed_points(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    margin: f64,
+    tried: Option<Vec<Point3>>,
+) -> Result<Vec<Point3>> {
+    if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
+        return Ok(Vec::new());
+    }
+    let walls: Vec<FaceId> = bp1::faces(body, None)?
+        .into_iter()
+        .filter(|f| !open.contains(f))
+        .collect();
+    let points = match tried {
+        Some(points) => points,
+        None => stepped_points(kernel, body, &walls, wall + 2.0 * margin)?,
+    };
+    let pairs = concave_pairs(kernel, body, &walls)?;
+    clear_of_walls(kernel, body, &walls, &pairs, points, wall + margin, margin)
+}
+
+/// (not upstream, solidcraft#38713) Whether the inward shell `made` of `body` by `wall` (> 0, the
+/// faces `open` left open) left a part of its hollow solid: one of the points
+/// [`solid_where_hollow`] tries is in its material. Asked of a shell itself, once its cavity is
+/// gone.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`].
+pub(super) fn left_solid(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    made: &Brep,
+) -> Result<bool> {
+    let mut body = body.clone_standing_for_self()?;
+    let margin = CLEAR * largest_tolerance(&body)?.max(largest_tolerance(made)?);
+    let points = hollowed_points(kernel, &mut body, open, wall, margin, None)?;
+    let mut in_made = BrepClassifier::of_brep(made);
+    let zone = brep_zone_tol_3d(kernel, made, SmallTopoType::NormalSize);
+    for p in points {
+        kernel.check_cancelled(OP_SOLID)?;
+        if material_at(kernel, &mut in_made, zone, p)? == Some(true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The largest of `b`'s tolerance and its faces', edges' and vertices'.

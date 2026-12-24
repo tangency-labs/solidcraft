@@ -5721,7 +5721,8 @@ pub struct SimpleShell {
 /// further along their edge's line, and is refused or lost the hollow behind an open face
 /// ([`crate::offset::wall_room::opening_lost`]) or a wall of the body
 /// ([`crate::offset::wall_room::wall_lost`], solidcraft#38713), is made again without those cuts, as
-/// it was made before them. One that lost either both ways is refused.
+/// it was made before them. One that lost either both ways is refused, and so is one that lost a
+/// wall with the cuts and a part of the hollow without ([`super::cavity::left_solid`]).
 ///
 /// (not upstream) An inward shell refused after a short wall was taken out of its inset
 /// (`short_wall`, solidcraft#37233) is made again with those walls left to the merge, as it was
@@ -5814,6 +5815,21 @@ fn part_lost(
         || wall_lost(kernel, original, made, faces)?)
 }
 
+/// [`part_lost`] of the shell `made` without the cuts of the insets that cross again; where the one
+/// with them had lost a wall (`wall_gone`), also whether this one left a part of the hollow solid
+/// ([`super::cavity::left_solid`]): all its walls can stand for that reason alone.
+fn lost_again(
+    kernel: &mut Kernel,
+    original: &Brep,
+    made: &Brep,
+    faces: &[FaceId],
+    wall: f64,
+    wall_gone: bool,
+) -> Result<bool> {
+    Ok(part_lost(kernel, original, made, faces, wall)?
+        || wall_gone && super::cavity::left_solid(kernel, original, faces, wall, made)?)
+}
+
 /// [`shell_brep_simple_reporting`]'s inward shell, with the short walls of its inset taken as the
 /// kernel says: with the insets cut where they cross again, then without.
 fn shell_cutting_again(
@@ -5826,16 +5842,22 @@ fn shell_cutting_again(
     kernel.inset_crossings.set_cut(true);
     let first = shell_trying_splits(kernel, original, options, faces);
     let cut = kernel.inset_crossings.set_cut(false);
+    let mut wall_gone = false;
     let refused = match first {
         Ok(made) if !part_lost(kernel, original, &made.shell, faces, wall)? => return Ok(made),
         Err(e) if e.is_cancelled() => return Err(e),
-        Ok(_) => None,
+        Ok(made) => {
+            wall_gone = crate::offset::wall_room::wall_lost(kernel, original, &made.shell, faces)?;
+            None
+        }
         Err(e) => Some(e),
     };
     if cut {
         let again = shell_trying_splits(kernel, original, options, faces);
         match again {
-            Ok(made) if !part_lost(kernel, original, &made.shell, faces, wall)? => return Ok(made),
+            Ok(made) if !lost_again(kernel, original, &made.shell, faces, wall, wall_gone)? => {
+                return Ok(made)
+            }
             Err(e) if e.is_cancelled() || refused.is_none() => return Err(e),
             _ => {}
         }

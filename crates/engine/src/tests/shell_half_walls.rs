@@ -146,3 +146,31 @@ fn a_shell_keeps_the_whole_wall_round_a_small_hollow_at_a_slots_corner() {
         assert!((got - 5148.0).abs() < 1e-6, "{got}");
     }
 }
+
+/// A block with two turned slots, one of them blind, that part its hollow in two, shelled 1.5 with
+/// the top open. Cut where the insets cross again, the shell loses a wall of the blind slot; without
+/// those cuts it keeps every wall but leaves the larger part of the hollow solid: 14480.9, where
+/// 5878 is right: the block's 16019.2 less the outlines moved in by the wall, layer by layer. It is
+/// right or refused.
+#[test]
+fn a_shell_made_again_for_a_lost_wall_does_not_leave_hollow_solid() {
+    let mut s = Session::default();
+    let corner = json!([-18.3955, -14.514, 0]);
+    run(&mut s, "solid.box", json!({"corner": corner, "length": 36.791, "width": 29.028, "height": 16.984, "body_name": "A"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[18.3955, -14.514, 8.492]], "radius": 2.215}));
+    let slots = [("T0", [18.97, 3.208], 35.271, [3.495145, -10.508136, 8.247]), ("T1", [19.534, 5.002], 140.171, [-5.812978, -4.034892, -1.0])];
+    for (name, [length, width], angle, at) in slots {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-length / 2.0, -width / 2.0, 0], "length": length, "width": width, "height": 19.984, "operation": "new", "body_name": name}),
+        );
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": angle, "translate": at}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": [name], "operation": "cut"}));
+    }
+    let open = json!({"body": "A", "faces": [[17.0665, -13.185, 16.984]], "thickness": 1.5});
+    if s.execute("solid.shell", &open).is_ok() {
+        let got = volume(&mut s);
+        assert!((got - 5878.0).abs() < 3.0, "{got}");
+    }
+}
