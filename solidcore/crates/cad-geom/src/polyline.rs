@@ -32,6 +32,41 @@ pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
     line.last().copied()
 }
 
+/// Where a point `end` stops along a sampled path (`line`, with its direction `tangents` at each
+/// sample), measured by length along the path: `(total, stop, reached)`. `total` is the path's
+/// length; `reached` how far along it sample `i - 1` lies (0 for `i == 0`). `stop` is where `end`
+/// lies when it is past sample `i - 1`'s plane (square to the path there) and short of sample
+/// `i`'s, read linearly between the two; `None` otherwise. A guide rail that ends between two
+/// stations says how far short of the path's end it stops (#33928).
+#[must_use]
+pub fn polyline_stop_between(
+    line: &[Vec3],
+    tangents: &[Vec3],
+    i: usize,
+    end: Vec3,
+) -> (f64, Option<f64>, f64) {
+    let mut run = Vec::with_capacity(line.len());
+    let mut total = 0.0;
+    for (k, p) in line.iter().enumerate() {
+        if let Some(prev) = k.checked_sub(1).and_then(|j| line.get(j)) {
+            total += prev.dist(*p);
+        }
+        run.push(total);
+    }
+    let reached = i
+        .checked_sub(1)
+        .and_then(|h| run.get(h))
+        .copied()
+        .unwrap_or(0.0);
+    let stop = i.checked_sub(1).and_then(|h| {
+        let along = |k: usize| Some((end - *line.get(k)?).dot(tangents.get(k)?.normalized()?));
+        let (a, b) = (along(h)?, along(i)?);
+        let (ra, rb) = (*run.get(h)?, *run.get(i)?);
+        (a >= 0.0 && b < 0.0).then(|| ra + (rb - ra) * a / (a - b))
+    });
+    (total, stop, reached)
+}
+
 /// How far along polyline `line` its point nearest `at` lies, as a part of its length (0 to 1);
 /// `None` when the polyline has no length. A drawing leader picked on an edge keeps this fraction
 /// so it follows the edge when the model changes.
@@ -56,6 +91,40 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         acc += l;
     }
     best.map(|(_, f)| f.clamp(0.0, 1.0))
+}
+
+/// Whether a rail that ends at `last` can level off to the end of a path after leaving it at `p`
+/// (heading `t`). `ends` is the path's end point, its heading there and its heading at its start;
+/// `left` is how much of the path lies past `p`, and `step` the spacing of its stations there.
+/// The rail's end has to lie ahead of `p`, between the two planes through the path's end square
+/// to its end and to its start (one plane on a straight path, so a rail stopping short of it is
+/// refused) or short of the start's by at most a quarter of what it is short of the end's (a moved
+/// copy of a path that starts leaning toward its bend, as a drawn one does by a hair), and closer to the end plane than to the path beside it; and the path left has to be
+/// about as long as the rail's shortfall (`left <= 2 * short + step`), so a rail lost partway
+/// along is not stretched over the rest. `None` when a heading has no direction; any NaN refuses.
+pub fn rail_end_levels(
+    last: Vec3,
+    p: Vec3,
+    t: Vec3,
+    ends: (Vec3, Vec3, Vec3),
+    left: f64,
+    step: f64,
+) -> Option<bool> {
+    let (end, t_end, t_start) = ends;
+    let (t_end, t_start) = (t_end.normalized()?, t_start.normalized()?);
+    let d = end - last;
+    let (short, back) = (d.dot(t_end), d.dot(t_start));
+    let tol = 1e-9 * (1.0 + d.dot(d).sqrt() + left.abs());
+    let leans = back <= 0.25 * short;
+    let between = (short.min(back) <= tol || leans) && short.max(back) >= -tol;
+    let beside = d.dot(d) - short * short;
+    let near = 3.0 * short * short <= beside;
+    let ahead = (last - p).dot(t) >= 0.0;
+    let fits = left <= 2.0 * short.abs() + step;
+    let finite = [short, back, beside, left, step]
+        .iter()
+        .all(|v| v.is_finite());
+    Some(finite && ahead && between && near && fits)
 }
 
 #[cfg(test)]
@@ -87,5 +156,89 @@ mod tests {
         assert_eq!(polyline_fraction_at(&still, Vec3::new(0.0, 0.0, 0.0)), None);
         assert_eq!(polyline_point_at(&still, 0.5), None);
         assert_eq!(polyline_point_at(&line, f64::NAN), None);
+    }
+
+    /// #33928: a point between two samples' planes is read linearly between them; one before
+    /// the first plane, or past the last, has no stop.
+    #[test]
+    fn a_point_between_two_stations_stops_between_them() {
+        let line: Vec<Vec3> = (0..=10)
+            .map(|k| Vec3::new(f64::from(k) * 10.0, 0.0, 0.0))
+            .collect();
+        let tangents = vec![Vec3::new(1.0, 0.0, 0.0); line.len()];
+        let (total, stop, reached) =
+            super::polyline_stop_between(&line, &tangents, 10, Vec3::new(99.9, 5.0, 0.0));
+        assert!((total - 100.0).abs() < 1e-12 && (reached - 90.0).abs() < 1e-12);
+        assert!(stop.is_some_and(|s| (s - 99.9).abs() < 1e-9), "{stop:?}");
+        assert_eq!(
+            super::polyline_stop_between(&line, &tangents, 10, Vec3::new(85.0, 0.0, 0.0)).1,
+            None
+        );
+        assert_eq!(
+            super::polyline_stop_between(&line, &tangents, 0, Vec3::new(5.0, 0.0, 0.0)),
+            (100.0, None, 0.0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod rail_end_tests {
+    use super::rail_end_levels;
+    use crate::det::DetMath;
+    use cad_values::Vec3;
+
+    /// A guide rail beside a path (#34925): on a straight path a rail stopping short of the end
+    /// is refused (the two end planes are one), while a moved copy of a bending path, ending
+    /// between the plane square to the path's end and the one square to its start, levels off;
+    /// not when the path left is far longer than the rail's shortfall, nor on a NaN.
+    #[test]
+    fn rail_end_levels_between_the_end_planes() {
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let (o, end) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0));
+        let straight = (end, x, x);
+        assert_eq!(
+            rail_end_levels(Vec3::new(9.5, 5.0, 0.0), o, x, straight, 1.0, 1.0),
+            Some(false)
+        );
+        assert_eq!(
+            rail_end_levels(Vec3::new(10.0, 5.0, 0.0), o, x, straight, 1.0, 1.0),
+            Some(true)
+        );
+        // A path bending from +z to +x, ending at `end`: a rail end 2 behind it along z lies
+        // between the plane x = 10 and the plane z = 0; one at (9, 0, -2) is short of both.
+        let bent = (end, x, z);
+        let last = Vec3::new(10.0, 0.0, -2.0);
+        let p = Vec3::new(9.0, 0.0, -3.0);
+        assert_eq!(rail_end_levels(last, p, x, bent, 1.0, 1.0), Some(true));
+        assert_eq!(
+            rail_end_levels(Vec3::new(9.0, 0.0, -2.0), p, x, bent, 1.0, 1.0),
+            Some(false)
+        );
+        assert_eq!(rail_end_levels(last, p, x, bent, 30.0, 1.0), Some(false));
+        assert_eq!(
+            rail_end_levels(last, Vec3::new(11.0, 0.0, -3.0), x, bent, 1.0, 1.0),
+            Some(false)
+        );
+        assert_eq!(
+            rail_end_levels(last, p, x, bent, f64::NAN, 1.0),
+            Some(false)
+        );
+        assert_eq!(rail_end_levels(last, p, x, (end, o, z), 1.0, 1.0), None);
+        // A path that starts leaning toward its bend: a copy moved 10 along -x from a path that
+        // turns from `lean` to 23 deg off +z ends 10 sin(lean) short of the start's plane, and
+        // still levels off. One leaning most of the way there is nearly straight, and refused.
+        let heading = |deg: f64| {
+            let (sin, cos) = deg.to_radians().det_sin_cos();
+            Vec3::new(sin, 0.0, cos)
+        };
+        for (lean, levels) in [(1e-6, true), (0.001, true), (3.0, true), (15.0, false)] {
+            let ends = (end, heading(23.0), heading(lean));
+            let p = Vec3::new(9.0, 0.0, -3.0);
+            assert_eq!(
+                rail_end_levels(o, p, z, ends, 1.0, 1.0),
+                Some(levels),
+                "{lean}"
+            );
+        }
     }
 }
