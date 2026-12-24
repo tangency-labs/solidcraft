@@ -22,6 +22,8 @@ pub(crate) struct State {
     document: String,
     draft: String,
     editing: Option<(ObjectId, String)>,
+    /// Edit was just clicked: its text field takes the keyboard when it is first drawn.
+    edit_opened: bool,
     show_done: bool,
     /// Text the header action copies on the next frame (it runs without the egui context).
     copy_pending: Option<String>,
@@ -104,9 +106,8 @@ fn new_note(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens)
     ui.label(RichText::new(on).color(t.text_dim).size(t.font_caption));
     let id = egui::Id::unique("notes-panel-draft");
     let mut draft = std::mem::take(&mut app.notes.draft);
-    if draft.is_empty() {
-        ui.label(RichText::new(tr("ui.notes_draft_hint")).color(t.text_dim).size(t.font_caption));
-    }
+    // Kept while there is text, or the field and Add note would move at the first letter typed.
+    ui.label(RichText::new(tr("ui.notes_draft_hint")).color(t.text_dim).size(t.font_caption));
     let field = crate::ui_kit::text_area(ui, tr("ui.notes_title"), id, &mut draft, 3, solidcraft_engine::doc::notes::MAX_NOTE_CHARS);
     crate::panel_runtime::register_content_focus(ui.ctx(), &field);
     let submit_key = field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
@@ -177,6 +178,7 @@ fn note_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens,
                     crate::panel_runtime::register_content_focus(ui.ctx(), &edit);
                     if edit.clicked() {
                         app.notes.editing = Some((note.id, note.text.clone()));
+                        app.notes.edit_opened = true;
                     }
                     let hide_key = if note.hidden { "ui.notes_unhide" } else { "ui.notes_hide" };
                     let hide = crate::ui_kit::button(ui, tr(hide_key), crate::ui_kit::Button::Small);
@@ -199,15 +201,19 @@ fn note_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens,
 /// The text field of the note being edited, with Save and Cancel.
 fn edit_row(app: &mut SolveApp, ui: &mut egui::Ui, id: ObjectId) {
     let Some((_, mut text)) = app.notes.editing.take() else { return };
-    let field = crate::ui_kit::text_area(
-        ui,
-        tr("ui.notes_edit"),
-        egui::Id::unique(("notes-panel-edit", id)),
-        &mut text,
-        3,
-        solidcraft_engine::doc::notes::MAX_NOTE_CHARS,
-    );
+    let field_id = egui::Id::unique(("notes-panel-edit", id));
+    let field = crate::ui_kit::text_area(ui, tr("ui.notes_edit"), field_id, &mut text, 3, solidcraft_engine::doc::notes::MAX_NOTE_CHARS);
     crate::panel_runtime::register_content_focus(ui.ctx(), &field);
+    if std::mem::take(&mut app.notes.edit_opened) {
+        // Without the keyboard, what is typed next would start tools by their shortcuts. The caret
+        // goes to the end: an edit mostly adds to the note, and typing must not replace it.
+        let end = egui::text::CCursor::new(text.chars().count());
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), field_id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ui.ctx(), field_id);
+        crate::ui_kit::keep_caret(ui.ctx(), field_id);
+        field.request_focus();
+    }
     let mut keep = true;
     ui.horizontal(|ui| {
         let save = crate::ui_kit::button(ui, tr("ui.notes_save"), crate::ui_kit::Button::Enabled(!text.trim().is_empty()));
@@ -381,12 +387,13 @@ mod tests {
             let input =
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0))), ..Default::default() };
             h.app.notes.row_heights.clear();
-            let _ = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 let notes = h.app.session.doc.clone();
                 let shown: Vec<&Note> = notes.notes.iter().collect();
                 let t = solidcraft_theme::Tokens::get();
                 egui::ScrollArea::vertical().vertical_scroll_offset(scroll).show(ui, |ui| rows(&mut h.app, ui, &t, &shown));
             });
+            out.textures_delta.clear();
             let mut seen: Vec<u64> =
                 h.app.session.doc.notes.iter().filter(|n| h.app.notes.row_heights.contains_key(&n.id)).map(|n| n.anchor.x as u64).collect();
             seen.sort_unstable();
@@ -397,5 +404,63 @@ mod tests {
         // Rows not drawn yet take the usual height, so the last ones are here.
         let last = drawn(&mut h, 200.0 * solidcraft_theme::Tokens::get().control_height * 3.0 - 300.0);
         assert!(last.last() == Some(&199) && last.len() < 30, "{last:?}");
+    }
+
+    /// Edit hands the keyboard to the note's text with the caret at its end, so what is typed next
+    /// is added there instead of starting tools by their shortcuts.
+    #[test]
+    fn edit_takes_the_keyboard_and_keeps_the_text() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "Thicker"})).unwrap();
+        let id = h.app.session.doc.notes[0].id;
+        let ctx = egui::Context::default();
+        solidcraft_theme::apply(&ctx);
+        crate::ui_kit::install_keyboard_focus(&ctx);
+        let frame = |h: &mut crate::scenario::Harness, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let note = h.app.session.doc.notes[0].clone();
+                note_row(&mut h.app, ui, &solidcraft_theme::Tokens::get(), &note);
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut h, Vec::new());
+        // What a click on Edit sets.
+        h.app.notes.editing = Some((id, "Thicker".into()));
+        h.app.notes.edit_opened = true;
+        for _ in 0..3 {
+            frame(&mut h, Vec::new());
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), Some(egui::Id::unique(("notes-panel-edit", id))));
+        frame(&mut h, vec![egui::Event::Text(" by 2".into())]);
+        assert_eq!(h.app.notes.editing, Some((id, "Thicker by 2".to_string())));
+    }
+
+    /// Typing the first letter leaves the field and Add note where they are.
+    #[test]
+    fn typing_a_note_moves_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        let ctx = egui::Context::default();
+        solidcraft_theme::apply(&ctx);
+        let bottom = |h: &mut crate::scenario::Harness, draft: &str| {
+            h.app.notes.draft = draft.into();
+            let mut bottom = 0.0;
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                new_note(&mut h.app, ui, &solidcraft_theme::Tokens::get());
+                bottom = ui.cursor().top();
+            });
+            out.textures_delta.clear();
+            bottom
+        };
+        let empty = bottom(&mut h, "");
+        assert!(empty > 0.0);
+        assert_eq!(bottom(&mut h, "M"), empty);
     }
 }
