@@ -771,6 +771,12 @@ pub fn curve_chain_of_edges(_body: &Body, _edges: &[usize], _angle: f64) -> Resu
     refused("curve chain of edges")
 }
 
+/// The open loop edge `edge` of `body` lies on: every edge of one face running on from it round to
+/// it again. Never in the stub build, which has no record to walk: a pick takes the edge alone.
+pub fn open_loop_of_edge(_body: &Body, _edge: usize) -> Option<Vec<usize>> {
+    None
+}
+
 /// Choose the per-profile axis sign whose positive rotation follows the sketch normal.
 ///
 /// # Errors
@@ -2028,6 +2034,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
     refused("piece spans")
 }
 
+/// The points of `point_path_points`, each with its piece and the fraction of it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn point_path_outline(_path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
+    refused("point path outline")
+}
+
 /// The path as one polyline: the first piece's points, then each next piece's after its first.
 ///
 /// Unanswered in the stub build ([`super::unanswered`]).
@@ -2080,6 +2094,31 @@ pub fn loft_sheet_space_connected(
 /// Always, in the stub build.
 pub fn space_loft_curve_point(_path: &PointPath, _fraction: f64) -> Result<Option<Vec3>> {
     refused("space loft curve point")
+}
+
+/// The connectors a surface loft through open 3D sketch sections shows, points in space.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_space_shown(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
+    refused("loft space shown")
+}
+
+/// The points a surface loft through open 3D sketch sections pairs with one on a section.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_space_paired(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+    _on: (usize, usize, f64),
+) -> Result<Option<Vec<SpaceLoftPoint>>> {
+    refused("loft space paired")
 }
 
 /// `loft_sheet_space_with_rails_joined` as designs saved before `faced` built it.
@@ -2592,6 +2631,11 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// `f` as it is: the stub refuses every round before any size is named.
+pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
 
 /// `f` as it is: the stub refuses every blend.

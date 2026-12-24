@@ -9,8 +9,9 @@
 //! at its own angle and height, to its own side: the stretches' bends butt where they meet. A
 //! flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
 //! the edge by the rule's relief width at each corner of the hole, where its bend reliefs lie
-//! inside the hole and leave the hole's sides as drawn (a hem there likewise); one whose flat does
-//! not lie clear in the hole is refused when the sheet is built (see
+//! inside the hole and leave the hole's sides as drawn (a hem there likewise). With no relief width
+//! the flange takes the edge's whole width, and the blank is cut with no width along its sides. One
+//! whose flat does not lie clear in the hole is refused when the sheet is built (see
 //! `sheet_surface::refuse_overlaps`).
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
@@ -3994,8 +3995,9 @@ impl SurfaceSheet {
     /// no panel's outline shows them) is the free edge nearest `p` (the body's coordinates, see
     /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
     /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
-    /// the same: the cuts still take that material from the flat. None where the nearest edge is
-    /// one of the outline as it is (or a part of one), or the cuts would part the panel in pieces
+    /// the same: the cuts still take that material from the flat. So it does where the edge is one
+    /// of the outline that the cuts shortened. None where the nearest edge is one of the outline
+    /// that they leave whole, or the cuts would part the panel in pieces
     /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
     /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
     /// is the one there.
@@ -4014,14 +4016,14 @@ impl SurfaceSheet {
     /// [`SurfaceSheet::take_cuts_into_panel_at`] at `p`, where `found` is the free edge of the
     /// outline as it is nearest `p`.
     fn take_cuts_into_panel_near(&mut self, p: Vec3, found: Option<FreeEdge>) -> Result<Option<usize>> {
-        // Whether the edge `e` of panel `i` lies on the edge found before: taking cuts in only
-        // shortens an outline's edges.
+        // Whether the edge `e` of panel `i` is the edge found before, as long as it was. One the
+        // cuts shortened is taken as they left it, or a flange on it would run on past the sheet.
         let along = |i: usize, e: &FreeEdge| {
             found.is_some_and(|f| {
                 let s = Seg2::Line { a: f.a, b: f.b };
                 let tol = AT_CORNER.max(1e-9 * f.a.dist(f.b));
                 let on = |q: Vec2| s.point_at(s.closest_param(q)).dist(q) <= tol;
-                f.panel == i && on(e.a) && on(e.b)
+                f.panel == i && on(e.a) && on(e.b) && f.a.dist(f.b) - e.a.dist(e.b) <= tol
             })
         };
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
