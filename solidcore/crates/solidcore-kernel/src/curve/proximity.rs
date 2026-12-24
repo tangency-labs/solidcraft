@@ -96,6 +96,7 @@ use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::gamma;
+use std::cell::OnceCell;
 
 const OP: &str = "curve::proximity::proved_near";
 const OP_DISJOINT: &str = "curve::proximity::proved_disjoint";
@@ -133,7 +134,23 @@ struct Tube {
 /// The form a curve is enclosed by.
 enum Form<'c> {
     Line(&'c crate::curve::line::Line),
-    Spline(&'c BSplineCurve),
+    /// The B-spline, and whether its knots can be searched ([`searchable_knots`]), found by
+    /// the first piece that asks.
+    Spline(&'c BSplineCurve, OnceCell<bool>),
+}
+
+/// The knots of `c` where they are the ones its spans are read with
+/// ([`raw_knots_exact`](crate::curve::length_bound::raw_knots_exact)) and do not decrease, so
+/// that the span of a piece is found by bisection; `None` otherwise. Whether they are is a
+/// pass over all of them, kept in `seen`: a proof asks for thousands of pieces of one curve,
+/// and a pass for each made it cost the pieces times the knots (#27212).
+fn searchable_knots<'c>(c: &'c BSplineCurve, seen: &OnceCell<bool>) -> Option<&'c [f64]> {
+    let nurb = c.nurb_ref().ok()?;
+    let knots = nurb.knot_vector().ok()?.knots();
+    seen.get_or_init(|| {
+        crate::curve::length_bound::raw_knots_exact(knots) && nurb.knots_are_nondecreasing()
+    })
+    .then_some(knots)
 }
 
 /// The enclosing form of `curve`: `None` for a kind without one (module docs).
@@ -146,7 +163,10 @@ fn form(curve: &Curve) -> Option<Form<'_>> {
         CurveKind::Parabola(c) => c.base(),
         _ => return None,
     };
-    spline.nurb.is_some().then_some(Form::Spline(spline))
+    spline
+        .nurb
+        .is_some()
+        .then(|| Form::Spline(spline, OnceCell::new()))
 }
 
 /// A whole native piece's convex hull, including each coordinate's outward
@@ -514,7 +534,7 @@ impl Form<'_> {
                 charge_optional(work, Some(42))?;
                 Ok(vec![a, b])
             }
-            Form::Spline(c) => spline_breaks_observed(c, a, b, work),
+            Form::Spline(c, _) => spline_breaks_observed(c, a, b, work),
         }
     }
 
@@ -538,22 +558,20 @@ impl Form<'_> {
                     rho: 2.0 * sqrt3 * ep.max(eq),
                 }))
             }
-            Form::Spline(c) => {
+            Form::Spline(c, seen) => {
                 if work.is_none() && a < b {
-                    if let Ok(nurb) = c.nurb_ref() {
-                        if let Ok(knt) = nurb.knot_vector() {
-                            let raw = knt.knots();
-                            if crate::curve::length_bound::raw_knots_exact(raw)
-                                && !raw.iter().any(|&t| t > a && t < b)
-                            {
-                                if !spline_piece_connected(c, a, b)? {
-                                    return Ok(None);
-                                }
-                                let Some(span) = soft(Span::of(c, 0.5 * (a + b)))? else {
-                                    return Ok(None);
-                                };
-                                return Ok(span.hull_with(a, b, tube_from_hull).flatten());
+                    if let Some(knots) = searchable_knots(c, seen) {
+                        // the first knot past `a`: none lies inside the piece
+                        let next = knots.get(knots.partition_point(|&t| t <= a));
+                        if !next.is_some_and(|&t| t < b) {
+                            if !spline_piece_connected(c, a, b)? {
+                                return Ok(None);
                             }
+                            let mid = 0.5 * (a + b);
+                            let Some(span) = soft(Span::of_searchable(c, knots, mid))? else {
+                                return Ok(None);
+                            };
+                            return Ok(span.hull_with(a, b, tube_from_hull).flatten());
                         }
                     }
                 }
@@ -658,7 +676,7 @@ impl<'c> PieceBallPrep<'c> {
                 line,
                 bounds: (a < b).then_some((a, b)),
             }))),
-            Form::Spline(c) => {
+            Form::Spline(c, _) => {
                 let Some(cuts) = soft(spline_breaks_observed(c, a, b, None))? else {
                     return Ok(None);
                 };
@@ -726,7 +744,9 @@ impl<'c> PieceBallPrep<'c> {
                 loaded,
             } => {
                 if x >= y {
-                    let Some(tube) = soft(Form::Spline(curve).tube(x, y))?.flatten() else {
+                    let Some(tube) =
+                        soft(Form::Spline(curve, OnceCell::new()).tube(x, y))?.flatten()
+                    else {
                         return Ok(None);
                     };
                     return Ok(ball_from_tube(tube));
@@ -820,7 +840,7 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
             };
             pieces.push((vec![p, q], ep.max(eq)));
         }
-        Form::Spline(c) => {
+        Form::Spline(c, _) => {
             let Some(cuts) = soft(spline_breaks(c, a, b))? else {
                 return Ok(None);
             };
@@ -2012,7 +2032,7 @@ impl Curve {
             };
             // the bound against the other curve's piece over `[u, v]`
             let against = |u: f64, v: f64| -> Result<Option<f64>> {
-                if let (Some(work), Some(reference), Form::Spline(a), Form::Spline(b)) =
+                if let (Some(work), Some(reference), Form::Spline(a, _), Form::Spline(b, _)) =
                     (work, reference.as_ref(), &mine, &theirs)
                 {
                     k.check_cancelled(OP)?;
@@ -2499,6 +2519,65 @@ mod tests {
         let t = 0.5_f64.next_up();
         let clustered = spline(&[0.0, 0.1, 0.1, 0.9, 1.0], &[0.0, 0.0, 0.5, t, t, 1.0, 1.0]);
         assert!(form(&clustered).unwrap().tube(0.0, 1.0).unwrap().is_none());
+    }
+
+    /// #27212: a piece's tube, its span found by bisection, is the one built on the span a
+    /// scan of the knots finds ([`Span::of`]), to the last bit: a rational cubic with single,
+    /// double and triple knots, for pieces inside each span and ending on its knots. A piece
+    /// across a knot is not read off one span.
+    #[test]
+    fn a_tube_is_read_off_the_span_a_scan_finds() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::CPoint;
+
+        let mut knots = vec![0.0; 4];
+        for i in 1..=30_u32 {
+            let u = f64::from(i) + 0.03 * f64::from(i % 5);
+            knots.extend(std::iter::repeat_n(u, 1 + i as usize % 3));
+        }
+        knots.extend([31.5; 4]);
+        let points = (0..knots.len() - 4)
+            .map(|i| {
+                let i = i as f64;
+                let w = 1.0 + 0.25 * (i % 4.0);
+                CPoint::new(w * i, w * ((i * i) % 7.0), w * (0.1 * i), w)
+            })
+            .collect();
+        let curve = Curve::from(BSplineCurve::from_nurb(
+            Nurb::new(points, 3, knots.clone()).unwrap(),
+            3,
+            true,
+        ));
+        let CurveKind::BSpline(spline) = curve.kind() else {
+            panic!("a B-spline");
+        };
+        let form = form(&curve).unwrap();
+        let mut spans = 0;
+        for w in knots.windows(2).filter(|w| w[0] < w[1]) {
+            let at = |s: f64| w[0] + s * (w[1] - w[0]);
+            for (a, b) in [
+                (w[0], w[1]),
+                (w[0], at(0.3)),
+                (at(0.3), at(0.4)),
+                (at(0.9), w[1]),
+            ] {
+                let span = Span::of(spline, 0.5 * (a + b)).unwrap();
+                let want = span.hull_with(a, b, tube_from_hull).flatten().unwrap();
+                let got = form.tube(a, b).unwrap().unwrap();
+                assert_eq!(
+                    (got.a, got.b, got.rho),
+                    (want.a, want.b, want.rho),
+                    "[{a}, {b}]"
+                );
+            }
+            spans += 1;
+        }
+        assert_eq!(spans, 31);
+        // over the knot at 1.03 the hull holds both spans' points: a wider tube than either's
+        let across = form.tube(0.5, 1.5).unwrap().unwrap();
+        for (a, b) in [(0.5, 1.03), (1.03, 1.5)] {
+            assert!(across.rho > form.tube(a, b).unwrap().unwrap().rho);
+        }
     }
 
     /// #27249: two parallel segments of length 10 one unit apart. Along the x axis they are
