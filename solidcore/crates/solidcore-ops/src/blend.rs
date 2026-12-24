@@ -5857,9 +5857,11 @@ fn blend_routes(
             if in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled
+                && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
             {
                 let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
                 match crate::attempts::run_opt("ops.blend.round_past_seam", || {
                     past_seam::round_past_seam(body, order, edges, &each, options, split)
                 }) {
@@ -5873,7 +5875,10 @@ fn blend_routes(
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    Ok(None) | Err(_) => crate::session::note_back(note),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             Err(refused)
