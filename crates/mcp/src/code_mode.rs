@@ -364,7 +364,7 @@ fn error_json(e: &ScriptError, source: &str, failed: Option<&Value>) -> Value {
             };
             format!("script failed: {at}{command} failed: {detail}")
         }
-        ScriptError::Cancelled { reason: CancelReason::Deadline { ms } } if *ms < TS_CEILING.wall_ms => {
+        ScriptError::Cancelled { reason: CancelReason::Deadline { .. } } => {
             format!("{e}; `timeout_ms` sets this limit, up to {}", TS_CEILING.wall_ms)
         }
         other => other.to_string(),
