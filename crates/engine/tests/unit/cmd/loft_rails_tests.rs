@@ -848,8 +848,8 @@ fn wing(equal: &[f64], turn: [[f64; 2]; 4]) -> f64 {
 /// and the largest, each times the rail's own length.
 #[test]
 fn a_single_rail_airfoil_loft_keeps_the_equal_sections_span() {
-    let corner = [[0.0, 100.0], [12.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
-    let smooth = [[0.0, 100.0], [0.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
+    let corner: [[f64; 2]; 4] = [[0.0, 100.0], [12.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
+    let smooth: [[f64; 2]; 4] = [[0.0, 100.0], [0.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
     let maximum = 162.0 * (100.0 + 800.0_f64.sqrt());
     for (equal, turn) in [(&[0.0, 100.0][..], corner), (&[0.0, 100.0], smooth), (&[0.0, 50.0, 100.0], corner)] {
         let polygon: f64 = turn.windows(2).map(|w| ((w[1][0] - w[0][0]).det_powi(2) + (w[1][1] - w[0][1]).det_powi(2)).sqrt()).sum();
