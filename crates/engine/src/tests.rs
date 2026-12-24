@@ -2956,6 +2956,116 @@ fn box_fillet_cut_part() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A circular meridian ending on the axis at a non-right angle, as in #10736.
+/// For 0 <= z <= sqrt(3), r(z) = sqrt(4 - z²) - 1. A half turn has
+/// V = (pi/2) integral r² dz = (pi/2) (3 sqrt(3) - 4 pi/3).
+#[test]
+fn half_revolve_arc_ending_on_axis_is_closed() {
+    let mut s = Session::default();
+    let h = 3.0_f64.sqrt();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Dome"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-1, 10], "start": [1, 10], "end": [0, 10.0 + h]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10.0 + h], [0, 10], [1, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Dome", "axis": "y", "angle": "180 deg", "operation": "new"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let want = PI / 2.0 * (3.0 * h - 4.0 * PI / 3.0);
+    let got = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
+/// The pole is within the edge tolerance but not exactly on the axis. The released
+/// kernel refuses this half turn during Join's operand check (surface test 5).
+/// The limiting meridian is r(z) = sqrt(4 - (z - 10)^2) - 1; its half-turn
+/// volume is pi/2 * (3 sqrt(3) - 4 pi/3). Moving the endpoint 1e-10 mm
+/// changes the swept volume by less than 2 pi * 1e-10 * 2 * sqrt(3) mm³,
+/// well below the existing 1e-6 relative measure bound. The box adds 32 mm³
+/// and meets only the meridian's base, so no volume is counted twice.
+#[test]
+fn half_revolve_arc_near_axis_joins_closed_body() {
+    let mut s = Session::default();
+    let delta = 1e-10;
+    let h = (4.0_f64 - (1.0 + delta) * (1.0 + delta)).sqrt();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 2, "corner": [-2, -2, -10]}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Dome"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-1, 10], "start": [1, 10], "end": [delta, 10.0 + h]}));
+    run(&mut s, "sketch.line", json!({"points": [[delta, 10.0 + h], [0, 10], [1, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Dome", "axis": "y", "angle": "180 deg", "operation": "join"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let want = 32.0 + PI / 2.0 * (3.0 * 3.0_f64.sqrt() - 4.0 * PI / 3.0);
+    let got = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
+/// SolidCraft 0.69.0 saved `half-turn-dome-join-0.69.0.sc`: the box and the near-axis dome of
+/// [`half_revolve_arc_near_axis_joins_closed_body`], the revolve's angle set to 180 degrees by its
+/// parameter `turn`. 0.69.0 refused that Join, so it left the box alone, 32 mm³. This build makes
+/// the exact pole (`make-circular-meridian-poles.txt`): opened, the design is shown as saved, the
+/// rebuild says the body came out differently and keeps it, and Undo shows the dome joined.
+#[test]
+fn half_revolve_arc_join_refused_by_0_69_0_is_built_on_reopen() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-turn-dome-join-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let total = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(rel(total(&mut opened), 32.0) < 1e-9, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(rel(total(&mut opened), 32.0) < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let want = 32.0 + PI / 2.0 * (3.0 * 3.0_f64.sqrt() - 4.0 * PI / 3.0);
+    let got = total(&mut opened);
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
+/// An arc whose ends are 1e-6 mm off the axis sweeps a sphere, and keeps it. Its three points
+/// (d, 2), (2, 0), (d, -2) give the centre (c, 0) with (c - d)² + 4 = (2 - c)², so
+/// c = -d² / (4 - 2d), about -2.5e-13: on the axis, and the radius is 2 - c. A quarter turn of the
+/// half disk is a quarter of the ball, pi r³ / 3 = 8 pi / 3 mm³. The notch between the two lines and
+/// the axis, two cones of radius d and height 2, is about 1e-12 mm³. SolidCraft 0.69.0 saved
+/// `arc-sphere-turn-0.69.0.sc` from the same commands: opened and rebuilt, it keeps its sphere.
+///
+/// The second profile has radius 11.181, its ends 1e-5 mm off an axis 1000 mm from the origin. Its
+/// half turn is half the ball, 2 pi r³ / 3; the notch is about 1e-9 mm³.
+#[test]
+fn part_revolve_arc_beside_the_axis_keeps_its_sphere() {
+    let check = |s: &mut Session, planes: u32, want: f64, when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{when}: {m}");
+        assert_eq!(m["bodies"][0]["face_types"], json!({"plane": planes, "sphere": 1}), "{when}: {m}");
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, want) < 1e-8, "{when}: {got} vs {want}");
+    };
+    let turn = |x: f64, d: f64, r: f64, angle: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[x, -15], [x, 15]], "ids": ["ax"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[x + d, r], [x, 0], [x + d, -r]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [x + d, r], "end": [x + d, -r], "through": [x + r, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"sketch": "A", "curve": "ax"}, "angle": angle, "operation": "new"}));
+        s
+    };
+    let quarter = 8.0 * PI / 3.0;
+    check(&mut turn(0.0, 1e-6, 2.0, 90.0), 2, quarter, "built");
+    check(&mut turn(1000.0, 1e-5, 11.181, 180.0), 1, 2.0 * PI * 11.181 * 11.181 * 11.181 / 3.0, "far from the origin");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/arc-sphere-turn-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    check(&mut opened, 2, quarter, "as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    check(&mut opened, 2, quarter, "rebuilt");
+}
+
 #[test]
 fn revolve_and_primitives() {
     let mut s = Session::default();
