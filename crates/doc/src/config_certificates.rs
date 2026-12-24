@@ -514,14 +514,16 @@ impl<'a> ExactSketchCurves<'a> {
 }
 
 impl ExactSketchCurves<'_> {
-    /// For each chain, for each of its segments, whether it is a span of the same spline or
-    /// ellipse as the segment before it, the last coming before the first (the `one_curve` of
-    /// the kernel's sketch split tool).
-    pub(crate) fn one_curve(&self, chains: &[Vec<Seg2>]) -> Vec<Vec<bool>> {
+    /// For each chain, for each of its segments, whether it is a span of the same spline of
+    /// `sketch` as the segment before it, the last coming before the first (the `one_curve` of
+    /// the kernel's sketch split tool). An ellipse's pieces are each their own: the one wall a
+    /// thickened cut would have along it refuses a fillet.
+    pub(crate) fn one_curve(&self, sketch: &solidcraft_sketch::Sketch, chains: &[Vec<Seg2>]) -> Vec<Vec<bool>> {
+        let spline = |id: &String| sketch.curves.iter().any(|c| c.id == *id && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }));
         chains
             .iter()
             .map(|chain| {
-                let ids: Vec<Option<String>> = chain.iter().map(|s| self.find_free_form(s)).collect();
+                let ids: Vec<Option<String>> = chain.iter().map(|s| self.find_free_form(s).filter(spline)).collect();
                 let before = ids.iter().cycle().skip(ids.len().saturating_sub(1));
                 ids.iter().zip(before).map(|(id, before)| id.is_some() && id == before).collect()
             })

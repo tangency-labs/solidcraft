@@ -211,6 +211,7 @@ impl Design {
                         wires: Vec::new(),
                         direction: None,
                         drawn_polylines: false,
+                        whole_curves: false,
                     };
                     let id = doc.add_feature(kind, Some(name)).map_err(|e| Error::Invalid(format!("split_face `{name}`: {e}")))?;
                     (vec![FeatureId(id)], vec![body.clone()])

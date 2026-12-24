@@ -36724,7 +36724,7 @@ fn eval_feature_kind(
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, made, *operation, &[]))
         }
-        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, drawn_polylines, whole_curves } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
                 let index = body_at(st, body, &crate::plain(faces))?;
@@ -36825,7 +36825,9 @@ fn eval_feature_kind(
                         }
                         // The direction as its unit vector, as for 3D curves above.
                         let unit = split_face_direction(direction)?;
-                        let one_curve = crate::config::ExactSketchCurves::new(&ss).one_curve(&curves);
+                        // A split saved before splines cut as one edge cuts them span by span.
+                        let one_curve =
+                            if *whole_curves { crate::config::ExactSketchCurves::new(&ss).one_curve(&ss.sketch, &curves) } else { Vec::new() };
                         kernel::SplitTool::Curves { plane: ss.plane, curves, along: unit.map(|d| crate::apply_vector(&along, d)), one_curve }
                     }
                     (None, None) => {
@@ -43566,6 +43568,7 @@ mod blend_failing_edge_diagnostic_tests {
                     wires: Vec::new(),
                     direction: None,
                     drawn_polylines: false,
+                    whole_curves: false,
                 },
                 Some("SplitFace1"),
             )

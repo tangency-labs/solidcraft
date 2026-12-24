@@ -84,16 +84,21 @@ fn split_a_face_by_a_spline_along_its_exact_shape() {
 }
 
 /// The document the 0.69.0 release CLI saved for the split above, which it built with one edge per
-/// span of the spline (`…~1` to `…~4`, 18 edges in all). Opened here the cut is one edge, and the
-/// name and point a later feature holds for a span's edge (the second's, at its middle) find it.
+/// span of the spline (`…~1` to `…~4`, 18 edges in all). It keeps them, opened here and edited,
+/// so the name and point a later feature holds for a span's edge (the second's, at its middle)
+/// find that edge.
 #[test]
-fn a_span_edge_picked_on_a_split_saved_by_0_69_0_finds_the_whole_edge() {
+fn a_split_saved_by_0_69_0_keeps_an_edge_for_each_span() {
     const SAVED: &str = r#"{"features":[{"body_names":["B"],"corner":[0.0,0.0,0.0],"height":"20","id":1,"length":"40","name":"Box1","operation":"new_body","param_names":["d1","d2","d3"],"requested_body_names":["B"],"suppressed":false,"type":"box","width":"30"},{"id":2,"name":"Wave","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[],"counters":{"p":5,"s":1},"curves":[{"construction":false,"degree":3,"id":"s1","pts":[1,2,3,4,5],"type":"spline"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"p1","pos":[-5.0,10.0]},{"fixed":false,"id":"p2","pos":[10.0,20.0]},{"fixed":false,"id":"p3","pos":[20.0,8.0]},{"fixed":false,"id":"p4","pos":[30.0,22.0]},{"fixed":false,"id":"p5","pos":[45.0,15.0]}]},"suppressed":false,"type":"sketch"},{"body":"B","face_names":["F1:+z"],"faces":[[20.0,2.0,20.0]],"id":3,"name":"SplitFace1","plane":{"name":"XY","type":"origin"},"sketch":2,"suppressed":false,"type":"split_face"}],"format":"solidcraft/98","name":"split","next_component_color_index":0,"next_id":4,"params":[],"units":"mm"}"#;
     let mut s = crate::session_new(solidcraft_doc::Document::from_json(SAVED).unwrap());
     s.refresh();
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    // 12 box edges, two of them cut in two, and the spline's one edge.
-    assert_eq!(run(&mut s, "model.edges", json!({"body": "B"}))["edges"].as_array().map_or(0, Vec::len), 15);
+    let edges = |s: &mut crate::Session| run(s, "model.edges", json!({"body": "B"}))["edges"].as_array().map_or(0, Vec::len);
+    // 12 box edges, two of them cut in two, and an edge for each of the spline's 4 spans.
+    assert_eq!(edges(&mut s), 18);
+    let params = json!({"faces": [[20, 2, 20]], "body": "B", "sketch": 2});
+    run(&mut s, "timeline.redefine", json!({"feature": 3, "command": "solid.split_face", "params": params}));
+    assert_eq!(edges(&mut s), 18);
     let st = s.model.state();
     let body = st.body("B").unwrap();
     let near = solidcraft_kernel::api::record::Vec3::new(14.925431679043005, 13.845744704265002, 20.0);
@@ -198,6 +203,35 @@ fn a_wavy_trim_of_a_curved_sheet_thickens() {
         let (other, _) = volume(-t, false);
         assert!((one + other - 2.0 * slab).abs() < 4e-4 * slab, "{one} {other} {slab}");
     }
+}
+
+/// An ellipse cuts span by span, so a thickened sheet trimmed by it takes a round along the
+/// cut. The sheet is 58.104 x 49.074 with an elliptical hole, a = 13 and b = 7.458, thickened by
+/// t = 2.095, and one top edge of the hole (its tangent chain is the whole rim) is rounded with
+/// r = 0.4. The round takes off a section of area r² (1 - π/4) whose centroid lies
+/// d = r (10 - 3π) / (3 (4 - π)) out from the hole's wall, so by Pappus it takes
+/// r² (1 - π/4) P + 2π r³ (10 - 3π) / 12, with P the ellipse's perimeter, 65.455_337_534
+/// (Ramanujan: π (a + b) (1 + 3h / (10 + √(4 - 3h))), h = ((a - b) / (a + b))²).
+#[test]
+fn a_thickened_sheet_trimmed_by_an_ellipse_takes_a_round() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+    run(&mut s, "sketch.line", json!({"points": [[-24.537, 0], [24.537, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["l1"], "distance": 58.104, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [29.052, 0], "major": [42.052, 0], "minor_radius": 7.458}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [29.052, -23.31015, 0]}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": 2.095, "body_name": "P"}));
+    let edge = [37.023_724_194_556_76, 5.891_225_505_406_696, 0.0];
+    run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 0.4, "body": "P"}));
+    let r: f64 = 0.4;
+    let round = r * r * (1.0 - PI / 4.0) * 65.455_337_534 + 2.0 * PI * r * r * r * (10.0 - 3.0 * PI) / 12.0;
+    let exact = 2.095 * (58.104 * 49.074 - PI * 13.0 * 7.458) - round;
+    let volume = faces_volume(&mut s, "P").1;
+    assert!((volume - exact).abs() < 1e-6 * exact, "{volume} {exact}");
 }
 
 /// A control point spline that crosses itself between its two spans, drawn about x = `0` on the
