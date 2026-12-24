@@ -254,22 +254,19 @@ pub fn passes_through(path: &str) -> bool {
 }
 
 /// Which files that only pass through to let go of, oldest first, so that those left hold at most
-/// `limit` bytes. The newest stays whatever its size. `seen` keeps their order from call to call:
-/// `held` (path, bytes) is what the page holds now, in any order.
-pub fn passing_to_drop(seen: &mut Vec<String>, held: &[(String, u64)], limit: u64) -> Vec<String> {
-    seen.retain(|path| held.iter().any(|(h, _)| h == path));
-    for (path, _) in held {
-        if !seen.contains(path) {
-            seen.push(path.clone());
-        }
-    }
-    let size = |path: &String| held.iter().find(|(h, _)| h == path).map_or(0, |(_, bytes)| *bytes);
-    let mut total = seen.iter().map(size).fold(0, u64::saturating_add);
+/// `limit` bytes. The newest stays whatever its size. `held` is (when it was last written, path,
+/// bytes) for each file the page holds, in any order.
+pub fn passing_to_drop(mut held: Vec<(u64, String, u64)>, limit: u64) -> Vec<String> {
+    held.sort_unstable();
+    let mut total = held.iter().map(|(_, _, bytes)| *bytes).fold(0, u64::saturating_add);
+    held.pop();
     let mut dropped = Vec::new();
-    while total > limit && seen.len() > 1 {
-        let oldest = seen.remove(0);
-        total = total.saturating_sub(size(&oldest));
-        dropped.push(oldest);
+    for (_, path, bytes) in held {
+        if total <= limit {
+            break;
+        }
+        total = total.saturating_sub(bytes);
+        dropped.push(path);
     }
     dropped
 }
@@ -823,18 +820,20 @@ mod tests {
 
     #[test]
     fn files_that_only_pass_through_are_let_go_oldest_first() {
-        let held = |files: &[(&str, u64)]| files.iter().map(|(p, n)| (p.to_string(), *n)).collect::<Vec<_>>();
-        let mut seen = Vec::new();
-        assert!(passing_to_drop(&mut seen, &held(&[("/upload/z.stl", 40)]), 100).is_empty());
-        assert!(passing_to_drop(&mut seen, &held(&[("/upload/a.stl", 40), ("/upload/z.stl", 40)]), 100).is_empty());
-        // 120 bytes: the first one in goes, not the first by name.
-        let three = held(&[("/downloads/b.stl", 40), ("/upload/a.stl", 40), ("/upload/z.stl", 40)]);
-        assert_eq!(passing_to_drop(&mut seen, &three, 100), ["/upload/z.stl"]);
+        let drop = |files: &[(u64, &str, u64)]| passing_to_drop(files.iter().map(|(at, p, n)| (*at, p.to_string(), *n)).collect(), 100);
+        assert!(drop(&[]).is_empty());
+        assert!(drop(&[(1, "/upload/z.stl", 40)]).is_empty());
+        assert!(drop(&[(2, "/upload/a.stl", 40), (1, "/upload/z.stl", 40)]).is_empty());
+        // 120 bytes, all seen for the first time: the first one in goes, not the first by name.
+        assert_eq!(drop(&[(3, "/downloads/b.stl", 40), (2, "/upload/a.stl", 40), (1, "/upload/z.stl", 40)]), ["/upload/z.stl"]);
         // One larger than the limit stays while it is the newest, and takes the others' place.
-        let large = held(&[("/downloads/b.stl", 40), ("/upload/a.stl", 40), ("/upload/large.step", 500)]);
-        assert_eq!(passing_to_drop(&mut seen, &large, 100), ["/upload/a.stl", "/downloads/b.stl"]);
-        assert_eq!(seen, ["/upload/large.step"]);
-        assert!(passing_to_drop(&mut seen, &[], 100).is_empty() && seen.is_empty());
+        assert_eq!(
+            drop(&[(3, "/downloads/b.stl", 40), (2, "/upload/a.stl", 40), (4, "/upload/large.step", 500)]),
+            ["/upload/a.stl", "/downloads/b.stl"]
+        );
+        // Written again, a file is the newest: the one exported in between goes.
+        assert!(drop(&[(1, "/downloads/a.step", 10), (2, "/downloads/b.step", 20)]).is_empty());
+        assert_eq!(drop(&[(3, "/downloads/a.step", 90), (2, "/downloads/b.step", 20)]), ["/downloads/b.step"]);
     }
 
     #[test]
