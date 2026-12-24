@@ -44,6 +44,13 @@ pub(crate) struct DialogWindow {
     /// runs the dialog commands bound to them in its next frame ([`run_keys`]), as the main
     /// window's shortcuts run them for a docked card.
     pub(crate) keys_out: Vec<String>,
+    /// A bare Enter pressed while a key above still waits (an Undo of the design), with its Shift:
+    /// the main window runs its shortcuts before the docked card reads Enter, so it is given to
+    /// the dialog once those keys have run (#34244 review).
+    pub(crate) enter_later: Option<bool>,
+    /// The system's close button was pressed while a key above still waits: the dialog docks once
+    /// it has run, so a Dialog OK pressed just before is not lost (#34244 review).
+    dock_later: bool,
     /// A name prompt (Save Preset) of the dialog in its window is open, and the main window,
     /// where it is drawn, was given the system's keyboard for it.
     pub(crate) prompt_focused: bool,
@@ -100,6 +107,9 @@ pub(crate) struct Chords {
     /// main window): the window's keys step nothing and run no command, as the main window's
     /// shortcuts don't, and a field focus asked for waits.
     pub blocked: bool,
+    /// A held key runs its command once (Preferences: a shortcut pressed again ends its tool), as
+    /// the main window's keymap skips the repeats then.
+    pub once: bool,
 }
 
 /// Whether this build can open native windows: the web build, and a host that draws every
@@ -131,23 +141,54 @@ pub(crate) fn end_showing(window: &mut DialogWindow) {
     window.placed = false;
     window.opening = None;
     window.focus_next = None;
+    window.dock_later = false;
+    clear_keys(window);
+}
+
+/// Whether a key pressed in the window still waits for the app.
+fn keys_wait(window: &DialogWindow) -> bool {
+    !window.keys_out.is_empty() || window.enter_later.is_some()
+}
+
+fn clear_keys(window: &mut DialogWindow) {
     window.keys_out.clear();
+    window.enter_later = None;
+}
+
+/// Another design's tab comes to the front: the window's showing ends, and the keys it queued
+/// belong to the design they were pressed in, so they run nothing. The dialog itself may be kept
+/// for the way back, still to be confirmed, so the status line says that they did nothing (#34244
+/// review).
+pub(crate) fn leave_design(app: &mut SolveApp) {
+    if keys_wait(&app.dialog_window) {
+        say_keys_dropped(app);
+    }
+    end_showing(&mut app.dialog_window);
+}
+
+fn say_keys_dropped(app: &mut SolveApp) {
+    let text = crate::tr!(app, "ui.dialog_window_keys_dropped").to_owned();
+    app.set_status(text, false);
 }
 
 /// Drops the keys the window queued: an input owner of the main window (a popup, an inline
 /// editor, the chat, a modal) refuses them, as it refuses the main window's own shortcuts.
 pub(crate) fn drop_keys(app: &mut SolveApp) {
-    app.dialog_window.keys_out.clear();
+    // An Enter whose keys have run waits for the dialog, which is drawn after this.
+    if !app.dialog_window.keys_out.is_empty() {
+        clear_keys(&mut app.dialog_window);
+    }
 }
 
 /// [`run_keys`] where the dialog the app holds now is the window's (a design view's pass, with its
 /// own design selected): otherwise the keys stay queued for the pass of the design that holds it.
 /// A modal layer open in this window, as in the main window's, keeps them from running, and the
 /// command palette, while it holds the keys, drops them, as it does the main window's (#34244
-/// review).
+/// review), and so does the Shortcuts page while it waits for a key: that key is the one being
+/// bound, and must not run the command it had.
 pub(crate) fn run_keys_of_held(app: &mut SolveApp, ctx: &egui::Context) {
-    if crate::viewport_status::enabled(app) && app.ui.palette_open {
-        app.dialog_window.keys_out.clear();
+    if (crate::viewport_status::enabled(app) && app.ui.palette_open) || crate::keymap::capturing(app) {
+        clear_keys(&mut app.dialog_window);
         return;
     }
     if app.dialog_window.keys_out.is_empty()
@@ -160,8 +201,8 @@ pub(crate) fn run_keys_of_held(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Runs the dialog commands bound to keys pressed in the dialog's window (Dialog OK, Undo and
-/// Redo of the design), once the dialog is back in the app: a key the main window would have
-/// run for the docked card does the same from the window. Keys whose dialog has closed or left
+/// Redo of the design), and Save and Save As, once the dialog is back in the app: a key the main
+/// window would have run for the docked card does the same from the window. Keys whose dialog has closed or left
 /// the window since, or that meet an open popup or menu, are dropped, as the main window's
 /// shortcuts skip them.
 pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
@@ -171,19 +212,35 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         // front): its keys must not edit this design, and the status line says why they did
         // nothing (#34244 review).
         if !keys.is_empty() {
-            let text = crate::tr!(app, "ui.dialog_window_keys_dropped").to_owned();
-            app.set_status(text, false);
+            say_keys_dropped(app);
         }
+        app.dialog_window.enter_later = None;
         return;
     };
     if egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx) {
+        app.dialog_window.enter_later = None;
         return;
     }
+    let save_key = |shift| crate::keymap::key_name(egui::Key::S, egui::Modifiers { shift, ..egui::Modifiers::COMMAND });
     for key in keys {
         // Each key meets the dialog it was pressed for: once an earlier key has closed, docked or
         // replaced it (a design Undo can close a feature editor), the rest are dropped.
         if !app.dialog.as_ref().is_some_and(|d| d.opened == opened && shows(&app.dialog_window, d)) {
+            app.dialog_window.enter_later = None;
             break;
+        }
+        // Save and Save As have fixed keys, before the keymap, as in the main window: saving must
+        // not need a click there first (#34244 review). An editing embed's host saves by itself.
+        if let Some(save_as) = [false, true].into_iter().find(|shift| key == save_key(*shift)) {
+            if app.embed_editor || !crate::toolbar::design_shown(app) {
+                continue;
+            }
+            if save_as {
+                crate::toolbar::save_as(app);
+            } else {
+                crate::toolbar::save(app);
+            }
+            continue;
         }
         let commands = crate::keymap::commands_for(app, &key);
         let Some(id) = ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) else {
@@ -201,11 +258,17 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         {
             continue;
         }
+        // The design's Undo and Redo run to their end here, as Ctrl+Z does for the docked card: a
+        // later OK of the queue must meet the design they leave, not one still being worked out
+        // beside the window (#34244 review).
+        if back.is_some() {
+            drop(app.run(id, serde_json::json!({})));
+            continue;
+        }
         app.start(id);
         // Applying or docking the dialog ends the window the rest were pressed in.
-        if back.is_none() {
-            break;
-        }
+        app.dialog_window.enter_later = None;
+        break;
     }
 }
 
@@ -432,7 +495,11 @@ pub(crate) fn show<R: Default>(
                 crate::keymap::chord_keys(i)
                     .into_iter()
                     .filter(|c| {
+                        // Undo, Redo and Save on their own keys repeat while held, as in the main
+                        // window; any other key's repeats are the keymap's to skip.
+                        let repeats = c.modifiers.command && matches!(c.key, egui::Key::Z | egui::Key::Y | egui::Key::S);
                         c.pressed
+                            && !(c.repeat && chords.once && !repeats)
                             && if field {
                                 command_enter(c.key, c.modifiers, true)
                             } else {
@@ -450,6 +517,19 @@ pub(crate) fn show<R: Default>(
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
             window.keys_out.extend(names);
+            // A bare Enter comes after the keys that wait: the form and its footer do not see it
+            // now, and the dialog gets it below once they have run.
+            if !field && !window.keys_out.is_empty() {
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| match e {
+                        egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => {
+                            window.enter_later = Some(modifiers.shift);
+                            false
+                        }
+                        _ => true,
+                    });
+                });
+            }
         }
         // The window's Enter before the form draws: a field that takes it removes the event.
         let enter_before = ctx.input(|i| {
@@ -496,10 +576,24 @@ pub(crate) fn show<R: Default>(
         close |= closing;
         out
     });
-    // The system's close button docks the dialog back; the command goes on.
-    if close {
-        window.popped = None;
-        end_showing(window);
+    // The Enter whose earlier keys have run since is this frame's.
+    if window.keys_out.is_empty()
+        && let Some(shift) = window.enter_later.take()
+        && !chords.blocked
+    {
+        (keys.enter, keys.enter_pressed, keys.enter_shift) = (true, true, shift);
+    }
+    if window.enter_later.is_some() {
+        ctx.request_repaint();
+    }
+    // The system's close button docks the dialog back; the command goes on. While a modal card of
+    // the app waits for its answer it does nothing, as the dialog's own buttons do (#34244 review).
+    if (close && !crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx)) || window.dock_later {
+        window.dock_later = keys_wait(window);
+        if !window.dock_later {
+            window.popped = None;
+            end_showing(window);
+        }
     }
     (out, keys)
 }
@@ -675,12 +769,25 @@ mod tests {
         window: &mut DialogWindow,
         draw: impl FnMut(&egui::Context) -> (R, Option<egui::Rect>),
     ) -> (R, Keys) {
+        in_window_with(ctx, (events, egui::ViewportInfo::default()), |_| {}, chords, window, draw)
+    }
+
+    /// [`in_window`] with what the system reports of the window (a press of its close button), and
+    /// with `main` drawn in the main window first.
+    fn in_window_with<R: Default>(
+        ctx: &egui::Context,
+        (events, info): (&[egui::Event], egui::ViewportInfo),
+        mut main: impl FnMut(&egui::Context),
+        chords: &Chords,
+        window: &mut DialogWindow,
+        draw: impl FnMut(&egui::Context) -> (R, Option<egui::Rect>),
+    ) -> (R, Keys) {
         let events = events.to_vec();
         egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
             let id = viewport.ids.this;
             let raw = egui::RawInput {
                 viewport_id: id,
-                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                viewports: std::iter::once((id, info.clone())).collect(),
                 events: events.clone(),
                 ..Default::default()
             };
@@ -690,6 +797,7 @@ mod tests {
         let mut blur = crate::blur::State::default();
         let (mut draw, mut out) = (Some(draw), None);
         ctx.run_ui(egui::RawInput::default(), |ui| {
+            main(ui.ctx());
             if let Some(draw) = draw.take() {
                 out = Some(show(window, &mut blur, ui.ctx(), ("Box", None), chords, draw));
             }
@@ -857,10 +965,164 @@ mod tests {
     #[test]
     fn keys_pressed_in_the_window_are_kept_for_the_apps_shortcuts() {
         let mut window = DialogWindow::default();
-        let events = [press(egui::Key::F9, egui::Modifiers::NONE), press(egui::Key::Enter, egui::Modifiers::NONE)];
-        let (_, keys) = in_window(&host(), &events, &Chords::default(), &mut window, |_| ((), None));
+        let (ctx, chords) = (host(), Chords::default());
+        in_window(&ctx, &[press(egui::Key::F9, egui::Modifiers::NONE)], &chords, &mut window, |_| ((), None));
         assert_eq!(window.keys_out, vec![crate::keymap::key_name(egui::Key::F9, egui::Modifiers::NONE)]);
-        assert!(keys.enter);
+        window.keys_out.clear();
+        let (_, keys) = in_window(&ctx, &[press(egui::Key::Enter, egui::Modifiers::NONE)], &chords, &mut window, |_| ((), None));
+        assert!(keys.enter && window.keys_out.is_empty());
+    }
+
+    /// (#34244 review) Undo and then Enter in one input batch, with nothing of the dialog's to
+    /// step back: the design's Undo runs in the app's next frame, so the Enter waits for it, unseen
+    /// by the form. Given at once, it applied the dialog first and the Undo was dropped with it.
+    /// Its own Shift comes with it, and it is given once.
+    #[test]
+    fn an_enter_waits_for_the_undo_pressed_before_it() {
+        let (ctx, chords, mut window) = (host(), Chords::default(), DialogWindow::default());
+        let events = [press(egui::Key::Z, egui::Modifiers::COMMAND), press(egui::Key::Enter, egui::Modifiers::SHIFT)];
+        let sees = |ctx: &egui::Context| (ctx.input(|i| i.key_pressed(egui::Key::Enter)), None);
+        let (seen, keys) = in_window(&ctx, &events, &chords, &mut window, sees);
+        assert_eq!((seen, keys.enter, keys.enter_pressed, window.keys_out.len()), (false, false, false, 1), "the Undo is first");
+        let (_, keys) = in_window(&ctx, &[], &chords, &mut window, |_| ((), None));
+        assert!(!keys.enter, "the Undo has not run yet");
+        // The app runs the queue between two frames of the window.
+        window.keys_out.clear();
+        let (_, keys) = in_window(&ctx, &[], &chords, &mut window, |_| ((), None));
+        assert_eq!((keys.enter, keys.enter_shift), (true, true));
+        let (_, keys) = in_window(&ctx, &[], &chords, &mut window, |_| ((), None));
+        assert!(!keys.enter, "once");
+    }
+
+    /// (#34244 review) The system's close button docks the dialog, but not before a key pressed in
+    /// the same batch has run, and not at all while a modal card of the main window ("Save
+    /// changes?") waits for its answer.
+    #[test]
+    fn the_windows_close_waits_for_its_keys_and_for_a_modal_card() {
+        let closing = || egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() };
+        let (ctx, chords) = (host(), Chords::default());
+        let mut window = DialogWindow::default();
+        flip(&mut window, 7);
+        let ok = [press(egui::Key::F9, egui::Modifiers::NONE)];
+        in_window_with(&ctx, (&ok, closing()), |_| {}, &chords, &mut window, |_| ((), None));
+        assert_eq!((window.popped, window.keys_out.len()), (Some(7), 1), "the key is still to run");
+        window.keys_out.clear();
+        in_window(&ctx, &[], &chords, &mut window, |_| ((), None));
+        assert_eq!(window.popped, None, "then the dialog docks");
+
+        flip(&mut window, 7);
+        let modal = |ctx: &egui::Context| {
+            let card = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Window);
+            card.modal(egui::Id::unique("save_changes")).show(ctx, |ui| ui.label("Save changes?"));
+        };
+        for _ in 0..3 {
+            in_window_with(&ctx, (&[], closing()), modal, &chords, &mut window, |_| ((), None));
+        }
+        assert_eq!(window.popped, Some(7), "the modal is answered first");
+        for _ in 0..3 {
+            in_window(&ctx, &[], &chords, &mut window, |_| ((), None));
+        }
+        assert_eq!(window.popped, Some(7), "the press under the modal docks nothing later");
+        in_window_with(&ctx, (&[], closing()), |_| {}, &chords, &mut window, |_| ((), None));
+        assert_eq!(window.popped, None);
+    }
+
+    /// (#34244 review) With "a shortcut pressed again ends its tool" the main window's keymap skips
+    /// a held key's repeats, so the window queues none either: a Dialog OK or Undo on another key
+    /// runs once. Ctrl+Z, Ctrl+Y and Ctrl+S repeat there, and here.
+    #[test]
+    fn a_held_key_repeats_in_the_window_only_where_it_does_in_the_main_one() {
+        let held = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: true, modifiers };
+        let events =
+            [press(egui::Key::F9, egui::Modifiers::NONE), held(egui::Key::F9, egui::Modifiers::NONE), held(egui::Key::Z, egui::Modifiers::COMMAND)];
+        for (once, expected) in [(true, 2), (false, 3)] {
+            let mut window = DialogWindow::default();
+            in_window(&host(), &events, &Chords { once, ..Default::default() }, &mut window, |_| ((), None));
+            assert_eq!(window.keys_out.len(), expected, "once {once}: {:?}", window.keys_out);
+        }
+    }
+
+    /// A design with one box, and a Box dialog open in its own window.
+    fn box_dialog_out() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(false);
+        h.os_windows.push(viewport());
+        h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20})).expect("a box");
+        crate::keymap::bind(&mut h.app, "ui.dialog_ok", "F9", false).expect("F9 is free");
+        h.app.start("solid.box");
+        h.frames(2);
+        h.app.start("ui.dialog_pop_out");
+        h.frames(2);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "in its own window");
+        h
+    }
+
+    /// (#34244 review) Undo and Dialog OK in one queue: the Undo has ended when OK is asked for,
+    /// also of a design whose steps the app would work out beside the window, so the dialog never
+    /// applies to a design that is still changing.
+    #[test]
+    fn dialog_ok_meets_the_design_the_undo_before_it_left() {
+        let mut h = box_dialog_out();
+        let undo_depth = h.app.session.undo.len();
+        let queue = [crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND), "F9".to_owned()];
+        h.app.dialog_window.keys_out.extend(queue);
+        // Heavy commands leave the window thread at once, as after a slow one.
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let ctx = h.ctx.clone();
+        run_keys_of_held(&mut h.app, &ctx);
+        assert!(h.app.deferred.is_none(), "the Undo is not left running");
+        assert_eq!(h.app.session.undo.len(), undo_depth - 1, "it has run");
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.confirm), "and OK is asked for");
+    }
+
+    /// (#34244 review) While Preferences waits for the key to bind, a press in the dialog's window
+    /// is dropped: Dialog OK, held by a design view, does not run on the key being recorded.
+    #[test]
+    fn a_key_being_recorded_runs_nothing_from_the_dialogs_window() {
+        let mut h = box_dialog_out();
+        crate::keymap::open_for(&mut h.app, "ui.dialog_pop_out");
+        assert!(crate::keymap::capturing(&h.app));
+        h.app.dialog_window.keys_out.push("F9".into());
+        let ctx = h.ctx.clone();
+        run_keys_of_held(&mut h.app, &ctx);
+        assert!(h.app.dialog_window.keys_out.is_empty());
+        assert!(h.app.dialog.as_ref().is_some_and(|d| !d.confirm), "OK is not asked for");
+    }
+
+    /// (#34244 review) Ctrl+S pressed in the dialog's window saves the design, as with the docked
+    /// card, and the dialog stays open where it is.
+    #[test]
+    fn save_runs_from_the_dialogs_window() {
+        let mut h = box_dialog_out();
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-dialog-window-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let path = dir.join("plate.sc");
+        h.app.run("file.save_as", serde_json::json!({"path": path})).expect("saved once");
+        h.app.run("solid.box", serde_json::json!({"length": 5, "width": 5, "height": 5})).expect("a second box");
+        assert!(h.app.session.is_dirty(), "changed since");
+        h.app.dialog_window.keys_out.push(crate::keymap::key_name(egui::Key::S, egui::Modifiers::COMMAND));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.session.is_dirty() {
+            assert!(std::time::Instant::now() < deadline, "nothing was saved: {:?}", h.app.status);
+            h.frames(1);
+        }
+        assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "the dialog is left alone");
+        std::fs::remove_dir_all(dir).expect("the folder goes");
+    }
+
+    /// (#34244 review) Another design's tab comes to the front before a key of the window has run:
+    /// the key runs in neither design, and the status line says so, since the dialog, kept for the
+    /// way back, still waits to be confirmed.
+    #[test]
+    fn a_key_left_behind_by_a_tab_switch_is_reported() {
+        let mut h = box_dialog_out();
+        h.app.dialog_window.keys_out.push("F9".into());
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).expect("a second design");
+        assert!(h.app.dialog_window.keys_out.is_empty());
+        let dropped = crate::tr!(&h.app, "ui.dialog_window_keys_dropped").to_owned();
+        assert_eq!(status(&h), Some(dropped.as_str()));
+        assert!(h.app.session.doc.features.is_empty(), "nothing was made in the new design");
     }
 
     /// Keys queued by a window whose dialog has closed since (Esc in the same batch as a bound

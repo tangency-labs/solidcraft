@@ -401,6 +401,51 @@ fn numeric_preview_pause_restarts_after_each_edit() {
     assert!(before && after);
 }
 
+/// (#34244 review) Two windows each keep a field's focus: the main window's field, holding a
+/// complete value, is drawn again while `2m` waits in the dialog's own window. The wait stays, so
+/// the preview does not take 2 m for the 2 mm being typed, and it ends at its own time.
+#[test]
+fn numeric_preview_waits_for_the_unit_typed_in_another_window() {
+    let ctx = context();
+    // Without this egui draws the window inside the main one, which has a single keyboard focus.
+    ctx.set_embed_viewports(false);
+    install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+    let (mut main, mut dialog) = ("25".to_owned(), String::new());
+    let window = egui::ViewportId::from_hash_of("dialog");
+    // The dialog's window is drawn inside the main window's pass, as its host draws it.
+    let mut draw = |time: f64, typed: &str| {
+        let typed: Vec<_> = (!typed.is_empty()).then(|| egui::Event::Text(typed.into())).into_iter().collect();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: id, viewports, time: Some(time), events: typed.clone(), ..Default::default() };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let mut result = None;
+        raw_frame(&ctx, egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+            let ctx = ui.ctx().clone();
+            let in_window = ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                assert_eq!(ui.ctx().viewport_id(), window, "drawn in its own window");
+                let response = checked_field(ui, &mut dialog, "", false).1;
+                response.request_focus();
+                response.has_focus()
+            });
+            let response = checked_field(ui, &mut main, "", false).1;
+            response.request_focus();
+            result = Some((in_window && response.has_focus(), numeric_preview_ready(&ctx)));
+        });
+        (result.unwrap(), dialog.clone())
+    };
+    draw(0.0, "");
+    assert!(draw(0.01, "").0.0, "each window's field has its window's keyboard");
+    let ((_, ready), text) = draw(0.02, "2");
+    assert_eq!((ready, text.as_str()), (true, "2"), "a complete value is immediate");
+    let ((both, ready), text) = draw(0.03, "m");
+    assert_eq!((both, ready, text.as_str()), (true, false, "2m"), "the main window's field does not end the wait");
+    assert!(!draw(0.1, "").0.1, "nor in the frames after");
+    assert!(draw(0.6, "").0.1, "the pause ends it");
+}
+
 #[test]
 fn numeric_preview_enter_waits_for_a_queued_edit_in_the_same_frame() {
     let ctx = context();

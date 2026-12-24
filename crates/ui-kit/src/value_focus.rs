@@ -147,10 +147,18 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
         }
         return;
     }
+    // A complete value here ends this window's record, not the unfinished one of a field in another
+    // window, whose focus is its own (#34244 review).
+    let elsewhere = previous.as_ref().is_some_and(|edit| edit.viewport != ctx.viewport_id());
+    let forget = || {
+        if !elsewhere {
+            ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
+        }
+    };
     let previous = previous.filter(|edit| edit.id == response.id && edit.viewport == ctx.viewport_id());
     let Some(text) = text.or_else(|| previous.as_ref().map(|edit| edit.text.as_str())) else { return };
     if !crate::expressions(ctx).is_some_and(|host| pending_unit(host.as_ref(), text)) {
-        ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
+        forget();
         return;
     }
     let edited_at = if edited {
@@ -160,7 +168,7 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
     } else {
         // Focusing an existing complete value, or changing it outside text editing, keeps
         // the existing immediate preview behaviour.
-        ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
+        forget();
         return;
     };
     let edit = NumericEdit { id: response.id, text: text.to_owned(), edited_at, pass: ctx.cumulative_pass_nr(), viewport: ctx.viewport_id() };

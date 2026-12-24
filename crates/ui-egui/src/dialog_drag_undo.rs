@@ -309,6 +309,7 @@ pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords
         value_focus: d.value_focus(),
         commands,
         blocked,
+        once: app.preferences.shortcut_again_ends_tool,
     }
 }
 

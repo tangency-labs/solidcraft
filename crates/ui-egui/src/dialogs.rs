@@ -8857,6 +8857,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             && let Some(key) = (if back { chords.undo.first().or(chords.undo_after_click.first()) } else { chords.redo.first() })
         {
             app.dialog_window.keys_out.push(key.clone());
+            // An Enter of the same input batch comes after it, as after the window's other keys.
+            if std::mem::take(&mut window_keys.enter) {
+                app.dialog_window.enter_later = Some(window_keys.enter_shift);
+            }
         }
         // A click that picked nothing forgets the drags, after the step above, and so does typing;
         // Dock Dialog is no edit of the form and keeps them (#34244 review).
