@@ -17449,6 +17449,456 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
     }
 }
 
+/// #35092: two valid U-shaped planar extrusions (0.233 mm thick), each trimmed at both ends by
+/// two rotated boxes, overlap cleanly (`V_a = V_b = 24.413442 mm^3`, overlap `5.185570 mm^3`,
+/// union `43.641314 mm^3`). Both `Union` (failed in `make_faceuse`: "no radial sector lies
+/// between the faces") and `Intersect` (failed with "the intersection loop is left open across
+/// the cut") must succeed and pass `CheckLevel::All`.
+#[test]
+fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
+    all_fixes();
+
+    // PR #35114 review (`bracket.json`): a bracket whose foot sits 5e-6 mm off a plate's face
+    // (within the normal 1e-5 mm coincidence limit) while its rib corner starts 1.05e-5 mm off
+    // that face (just past the limit) must still join the foot cleanly to the plate so a later
+    // Shell from the plate's underside hollows the whole bracket (~768.05 mm^3), not just a
+    // closed pocket (~4413.89 mm^3).
+    {
+        let plane_xz = |y: f64| Plane {
+            origin: solidcore_record::Vec3::new(0.0, y, 0.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+        };
+        let plate_reg = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(32.079_341_736_283_745, 0.0),
+                Vec2::new(32.079_341_736_283_745, -9.638_748_222_316_273),
+                Vec2::new(0.0, -9.638_748_222_316_273),
+            ]),
+            holes: vec![],
+        };
+        let plate =
+            extrude_planar_regions(&plane_xz(0.0), &[plate_reg], -13.541_039_077_656_851, 0.0)
+                .unwrap();
+        let bracket_reg = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(2.153_572_447_813_798, -9.638_753_222_316_273),
+                Vec2::new(9.581_696_704_855_85, -9.638_753_222_316_273),
+                Vec2::new(9.581_696_704_855_85, -12.518_332_461_195_822),
+                Vec2::new(12.384_272_533_582_152, -12.518_332_461_195_822),
+                Vec2::new(12.384_272_533_582_152, -9.638_758_722_316_274),
+                Vec2::new(17.775_798_684_43, -8.820_373_947_785_46),
+                Vec2::new(17.775_798_684_43, -15.397_916_700_075_372),
+                Vec2::new(2.153_572_447_813_798, -15.397_916_700_075_372),
+            ]),
+            holes: vec![],
+        };
+        let bracket = extrude_planar_regions(
+            &plane_xz(1.354_103_907_765_685_1),
+            &[bracket_reg],
+            -8.124_623_446_594_11,
+            0.0,
+        )
+        .unwrap();
+        let joined_bracket = session::settling_contacts(
+            || {
+                boolean(
+                    round_tripped(&plate),
+                    round_tripped(&bracket),
+                    BooleanOp::Union,
+                )
+            },
+            |r| matches!(r, Ok(Some(_))),
+        )
+        .expect("bracket join must succeed")
+        .expect("bracket join non-empty");
+        let joined_bracket_copies = union_copies(&round_tripped(&plate), &round_tripped(&bracket))
+            .expect("bracket union_copies must succeed")
+            .expect("bracket union_copies non-empty");
+        assert!(joined_bracket_copies
+            .check(CheckLevel::All)
+            .unwrap()
+            .is_valid());
+        let chk_jb = joined_bracket.check(CheckLevel::All).unwrap();
+        assert!(chk_jb.is_valid(), "bracket join invalid:\n{}", chk_jb.text);
+        let order = joined_bracket.own_order();
+        let pick = [16.039_670_868_141_872, 6.770_519_538_828_426, 0.0];
+        let face_count = joined_bracket.counts().unwrap()[0];
+        let bottom_face = (0..face_count)
+            .find(|&fi| {
+                joined_bracket
+                    .point_on_face(&order, fi, pick, 1e-4)
+                    .unwrap()
+                    .is_some()
+            })
+            .expect("bottom face of joined bracket at z = 0");
+        solidcore_ops::offset::shell(
+            &joined_bracket,
+            &order,
+            &[bottom_face],
+            -0.481_937_411_115_813_7,
+        )
+        .expect("bracket shell must succeed");
+        let chk_sh = joined_bracket.check(CheckLevel::All).unwrap();
+        assert!(chk_sh.is_valid(), "bracket shell invalid:\n{}", chk_sh.text);
+        let shelled_vol = joined_bracket.volume(1e-6).unwrap();
+        assert!(
+            (shelled_vol - 768.05).abs() < 0.2,
+            "bracket shelled volume {shelled_vol:.4} vs expected ~768.05 (foot gap left open?)"
+        );
+    }
+
+    // PR #35114 review (`film.json`): a cut where `main` succeeds via its own retries must
+    // keep `main`'s result (no 1.1e-5 mm film left on the cap face) so the follow-up Shell
+    // builds with 17 faces and volume ~92.370893 mm^3.
+    {
+        let plane_xz_pos_y = |y: f64| Plane {
+            origin: solidcore_record::Vec3::new(0.0, y, 0.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, -1.0),
+        };
+        let sa = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(22.321_866_417_825_33, 0.0),
+                Vec2::new(22.321_866_417_825_33, -3.444_570_702_948_578_6),
+                Vec2::new(0.0, -3.444_570_702_948_578_6),
+            ]),
+            holes: vec![],
+        };
+        let a = extrude_planar_regions(&plane_xz_pos_y(0.0), &[sa], 0.0, 13.611_646_391_328_56)
+            .unwrap();
+        let sb = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(4.008_796_711_797_888, -3.444_559_702_948_578_4),
+                Vec2::new(19.325_995_829_141_828, -3.207_291_265_478_116_5),
+                Vec2::new(19.437_851_129_529_307, -10.428_268_175_138_133),
+                Vec2::new(4.120_652_012_185_366, -10.665_536_612_608_594),
+            ]),
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&plane_xz_pos_y(-1.1e-5), &[sb], 0.0, 13.611_646_391_328_56)
+            .unwrap();
+        let cut = session::settling_contacts(
+            || boolean(round_tripped(&a), round_tripped(&b), BooleanOp::Subtract),
+            |r| matches!(r, Ok(Some(_))),
+        )
+        .expect("film cut must succeed")
+        .expect("film cut non-empty");
+        let chk_cut = cut.check(CheckLevel::All).unwrap();
+        assert!(chk_cut.is_valid(), "film cut invalid:\n{}", chk_cut.text);
+        let order = cut.own_order();
+        let face_count = cut.counts().unwrap()[0];
+        let bottom_face = (0..face_count)
+            .find(|&fi| {
+                cut.point_on_face(&order, fi, [11.161, 6.806, 0.0], 1e-3)
+                    .unwrap()
+                    .is_some()
+            })
+            .expect("film bottom face at z = 0");
+        solidcore_ops::offset::shell(&cut, &order, &[bottom_face], -0.172_25)
+            .expect("film shell must succeed");
+        let chk_sh = cut.check(CheckLevel::All).unwrap();
+        assert!(chk_sh.is_valid(), "film shell invalid:\n{}", chk_sh.text);
+        assert_eq!(cut.counts().unwrap()[0], 17, "film shell face count");
+        let vol = cut.volume(1e-6).unwrap();
+        assert!(
+            (vol - 92.370_893).abs() < 0.01,
+            "film shelled volume {vol:.6} vs expected 92.370893"
+        );
+    }
+
+    // PR #35114 review (`foot.json`): a foot resting 5e-6 mm above the plate (within normal
+    // coincidence reach) beside a rib starting 1.1e-5 mm above the plate must NOT be tightened
+    // by the last-resort retry into a join with an open 5e-6 mm slit under the foot; it must
+    // keep main's refusal (or if main ever joins it, keep the foot joined without the extra
+    // 144 mm^2 slit area).
+    {
+        let plate = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]).unwrap();
+        let plane_xz_pos_y = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, -1.0),
+        };
+        let foot_reg = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(4.0, -5.000_005),
+                Vec2::new(10.0, -5.000_005),
+                Vec2::new(10.0, -7.0),
+                Vec2::new(13.0, -7.0),
+                Vec2::new(13.0, -5.000_011),
+                Vec2::new(23.0, -4.0),
+                Vec2::new(23.0, -9.0),
+                Vec2::new(4.0, -9.0),
+            ]),
+            holes: vec![],
+        };
+        let bracket = extrude_planar_regions(&plane_xz_pos_y, &[foot_reg], 0.0, 12.0).unwrap();
+        for (label, res) in [
+            (
+                "boolean",
+                session::settling_contacts(
+                    || {
+                        boolean(
+                            round_tripped(&plate),
+                            round_tripped(&bracket),
+                            BooleanOp::Union,
+                        )
+                    },
+                    |r| matches!(r, Ok(Some(_))),
+                ),
+            ),
+            (
+                "union_copies",
+                session::settling_contacts(
+                    || union_copies(&round_tripped(&plate), &round_tripped(&bracket)),
+                    |r| matches!(r, Ok(Some(_))),
+                ),
+            ),
+        ] {
+            match res {
+                Err(_) => {} // keeps main's refusal
+                Ok(Some(joined)) => {
+                    let order = joined.own_order();
+                    let area: f64 = (0..joined.counts().unwrap()[0])
+                        .map(|fi| joined.face_area(&order, fi, 1e-6).unwrap())
+                        .sum();
+                    assert!(
+                        (area - 2556.0).abs() < 1.0,
+                        "foot.json ({label}) joined with open slit under foot: area={area:.2} (expected refusal or ~2556.0, not ~2700.0)"
+                    );
+                }
+                Ok(None) => panic!("foot.json ({label}) returned empty"),
+            }
+        }
+    }
+
+    let profile: [[f64; 2]; 12] = [
+        [-13.2, 18.6],
+        [-13.2, 4.0],
+        [-9.2, 0.0],
+        [9.2, 0.0],
+        [13.2, 4.0],
+        [13.2, 18.6],
+        [11.2, 18.6],
+        [11.2, 4.828_427_124_746_191],
+        [8.371_572_875_253_808, 2.0],
+        [-8.371_572_875_253_81, 2.0],
+        [-11.2, 4.828_427_124_746_192],
+        [-11.200_000_000_000_003, 18.6],
+    ];
+    let cube_side = 19.813_132_008_847_063_f64;
+
+    let make_trimmed = |origin: [f64; 3],
+                        x_dir: [f64; 3],
+                        y_dir: [f64; 3],
+                        dist: f64,
+                        cuts: [(f64, [f64; 3]); 2],
+                        use_prism: bool|
+     -> Body {
+        let mut body = if use_prism {
+            let plane = Plane {
+                origin: origin.into(),
+                x: x_dir.into(),
+                y: y_dir.into(),
+            };
+            let corners: Vec<Vec2> = profile.iter().map(|&[x, y]| Vec2 { x, y }).collect();
+            let region = Region2 {
+                outer: Loop2::polygon(&corners),
+                holes: vec![],
+            };
+            extrude_planar_regions(&plane, &[region], 0.0, dist).unwrap()
+        } else {
+            let to_world = |p: [f64; 2]| -> [f64; 3] {
+                [
+                    origin[0] + p[0] * x_dir[0] + p[1] * y_dir[0],
+                    origin[1] + p[0] * x_dir[1] + p[1] * y_dir[1],
+                    origin[2] + p[0] * x_dir[2] + p[1] * y_dir[2],
+                ]
+            };
+            let curves: Vec<Curve> = (0..profile.len())
+                .map(|i| Curve::Line {
+                    start: to_world(profile[i]),
+                    end: to_world(profile[(i + 1) % profile.len()]),
+                })
+                .collect();
+            let normal = [
+                x_dir[1] * y_dir[2] - x_dir[2] * y_dir[1],
+                x_dir[2] * y_dir[0] - x_dir[0] * y_dir[2],
+                x_dir[0] * y_dir[1] - x_dir[1] * y_dir[0],
+            ];
+            extrude(&curves, normal, dist, 0.0, DraftCorner::default(), true).unwrap()
+        };
+        for (angle, translate) in cuts {
+            let half = 0.5 * cube_side;
+            let cutter = make_box([-half, -half, -half], [cube_side; 3]).unwrap();
+            cutter
+                .transform(
+                    &solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, -1.0], angle).unwrap(),
+                )
+                .unwrap();
+            cutter
+                .transform(&[
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [translate[0], translate[1], translate[2], 1.0],
+                ])
+                .unwrap();
+            body = boolean(body, cutter, BooleanOp::Subtract)
+                .unwrap()
+                .expect("trimmed extrusion");
+        }
+        body
+    };
+
+    let build_pair = |use_prism: bool| {
+        let a = make_trimmed(
+            [11.342_410_245_686_645, -0.131_359_661_209_200_87, 0.0],
+            [0.149_457_783_188_911, -0.988_768_107_821_169_8, 0.0],
+            [0.0, 0.0, 1.0],
+            0.232_969_015_696_771_95,
+            [
+                (
+                    1.411_951_754_422_377_2,
+                    [1.320_320_909_105_238, -1.734_668_430_748_084_4, 0.0],
+                ),
+                (
+                    1.429_601_151_352_659_9,
+                    [21.160_278_843_757_503, 1.264_251_243_156_476_3, 0.0],
+                ),
+            ],
+            use_prism,
+        );
+        let b = make_trimmed(
+            [12.268_885_740_641_496, -0.032_880_868_009_918_64, 0.0],
+            [0.079_338_814_550_011_21, -0.996_847_707_779_778_6, 0.0],
+            [0.0, 0.0, 1.0],
+            0.232_969_015_696_772,
+            [
+                (
+                    1.482_549_342_143_499_9,
+                    [2.158_665_444_907_626_4, -0.925_248_086_496_785_8, 0.0],
+                ),
+                (
+                    1.500_198_739_073_780_8,
+                    [22.160_743_215_383_512, 0.666_711_373_771_533_1, 0.0],
+                ),
+            ],
+            use_prism,
+        );
+        (a, b)
+    };
+
+    for use_prism in [false, true] {
+        let tag = if use_prism { "prism" } else { "extrude" };
+        let (a, b) = build_pair(use_prism);
+        let va = a.volume(1e-8).unwrap();
+        let vb = b.volume(1e-8).unwrap();
+        assert!(
+            (va - 24.413_442).abs() < 1e-5,
+            "{tag}: body A volume {va:.6}"
+        );
+        assert!(
+            (vb - 24.413_442).abs() < 1e-5,
+            "{tag}: body B volume {vb:.6}"
+        );
+
+        let joined = union_copies(&a, &b)
+            .expect("union of overlapping thin extrusions must succeed")
+            .expect("union non-empty");
+        let chk = joined.check(CheckLevel::All).unwrap();
+        assert_eq!(chk.failures, 0, "{tag}: union check failed:\n{}", chk.text);
+        let vj = joined.volume(1e-8).unwrap();
+        assert!(
+            (vj - 43.641_314).abs() < 1e-5,
+            "{tag}: union volume {vj:.6} != 43.641314"
+        );
+
+        // Round-trip both bodies through their untrusted record form (same check/healing path as
+        // imported files) and verify the union still builds with the exact volume via
+        // `settling_contacts(|| boolean(...))` (matching `smlib_boolean`).
+        let (a_rec, b_rec) = build_pair(use_prism);
+        let (ra, _) = a_rec.to_record().unwrap();
+        let (rb, _) = b_rec.to_record().unwrap();
+        let (a_rt, _) = Body::from_record(&ra, false).unwrap();
+        let (b_rt, _) = Body::from_record(&rb, false).unwrap();
+        let joined_rt = session::settling_contacts(
+            || boolean(a_rt.copy().unwrap(), b_rt.copy().unwrap(), BooleanOp::Union),
+            |r| matches!(r, Ok(Some(_))),
+        )
+        .expect("round-tripped union must succeed")
+        .expect("round-tripped union non-empty");
+        let chk_rt = joined_rt.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_rt.failures, 0,
+            "{tag}: round-tripped union check failed:\n{}",
+            chk_rt.text
+        );
+        let vj_rt = joined_rt.volume(1e-8).unwrap();
+        assert!(
+            (vj_rt - vj).abs() < 1e-5,
+            "{tag}: round-tripped union volume {vj_rt:.6} != {vj:.6}"
+        );
+
+        let (a_rev, b_rev) = build_pair(use_prism);
+        let joined_rev = union_copies(&b_rev, &a_rev)
+            .expect("reversed union must succeed")
+            .expect("reversed union non-empty");
+        let chk_rev = joined_rev.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_rev.failures, 0,
+            "{tag}: reversed union check failed:\n{}",
+            chk_rev.text
+        );
+        let vj_rev = joined_rev.volume(1e-8).unwrap();
+        assert!(
+            (vj_rev - vj).abs() < 1e-5,
+            "{tag}: reversed union volume {vj_rev:.6} != {vj:.6}"
+        );
+
+        let (a2, b2) = build_pair(use_prism);
+        let inter = solidcore_ops::boolean::intersect_copies(&a2, &b2)
+            .expect("intersect of overlapping thin extrusions must succeed")
+            .expect("intersect non-empty");
+        let chk_i = inter.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_i.failures, 0,
+            "{tag}: intersect check failed:\n{}",
+            chk_i.text
+        );
+        let vi = inter.volume(1e-8).unwrap();
+        assert!(
+            (vi - 5.185_570).abs() < 1e-5,
+            "{tag}: intersect volume {vi:.6} != 5.185570"
+        );
+        assert!(
+            ((va + vb - vi) - vj).abs() < 1e-5,
+            "{tag}: inclusion-exclusion mismatch: va={va} vb={vb} vi={vi} vj={vj}"
+        );
+
+        let (a3, b3) = build_pair(use_prism);
+        let diff = session::settling_contacts(
+            || boolean(a3.copy().unwrap(), b3.copy().unwrap(), BooleanOp::Subtract),
+            |r| matches!(r, Ok(Some(_))),
+        )
+        .expect("subtract of overlapping thin extrusions must succeed")
+        .expect("subtract non-empty");
+        let chk_d = diff.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_d.failures, 0,
+            "{tag}: subtract check failed:\n{}",
+            chk_d.text
+        );
+        let vd = diff.volume(1e-8).unwrap();
+        assert!(
+            ((va - vi) - vd).abs() < 1e-5,
+            "{tag}: subtract mismatch: va={va} vi={vi} vd={vd}"
+        );
+    }
+}
+
 /// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
 /// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
 /// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),
