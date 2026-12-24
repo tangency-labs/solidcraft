@@ -59,7 +59,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         Some(out)
     };
     for d in by_id.datums {
-        if let Some(items) = map(&d.items, &format!("datum {}", d.label), &mut not_read) {
+        if let Some(items) = map(&d.items, &format!("datum {}", clip(&d.label)), &mut not_read) {
             pmi.datums.push(PmiDatum { items, ..d });
         }
     }
@@ -70,7 +70,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         }
     }
     for d in by_id.dimensions {
-        let what = &d.datum.as_ref().map_or_else(|| "a dimension".to_owned(), |label| format!("a dimension (datum {label})"));
+        let what = &d.datum.as_ref().map_or_else(|| "a dimension".to_owned(), |label| format!("a dimension (datum {})", clip(label)));
         let measured = match &d.measured {
             PmiMeasured::Size { size, items } => map(items, what, &mut not_read).map(|items| PmiMeasured::Size { size: *size, items }),
             PmiMeasured::PatternSize { size, features } => features
@@ -257,9 +257,10 @@ impl<'a> Found<'a> {
 fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
     let mut not_read = Vec::new();
     let mut pmi = StepPmi::default();
-    let str_at = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_str).unwrap_or("").to_owned();
     let aspects = Aspects::new(ex);
-    let datum_label = |feature: u64| aspects.datum.get(&feature).and_then(|d| ex.get(*d)).map(|d| str_at(d, 4));
+    let datum_of = |feature: u64| aspects.datum.get(&feature).and_then(|d| ex.get(*d));
+    let datum_letters = |feature: u64| datum_of(feature).map(|d| d.params().get(4).and_then(Param::as_str).unwrap_or(""));
+    let datum_label = |feature: u64| datum_letters(feature).map(str::to_owned);
     for (id, f) in &ex.entities {
         // Alone or as one record of several (a datum feature that is also a group or a size). A
         // `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` alone is read with the dimensions.
@@ -271,26 +272,27 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
         match aspects.one_item(*id) {
             _ if label.is_empty() => not_read.push(format!("datum feature #{id}: it has no datum letters")),
             Ok(items) => pmi.datums.push(PmiDatum { label, items }),
-            Err(why) => not_read.push(format!("datum {label}: {why}")),
+            Err(why) => not_read.push(format!("datum {}: {why}", clip(&label))),
         }
     }
     for (id, t) in ex.entities.iter().filter(|(_, t)| is_datum_target(t)) {
         // The target's number: its own attribute, after the four every shape aspect has.
         let number = t.record("DATUM_TARGET").filter(|_| t.is_complex()).map_or(t.params().get(4), <[Param]>::first);
-        let target = datum_label(*id).unwrap_or_default() + number.and_then(Param::as_str).unwrap_or("");
+        // Many targets can share one datum, so none of them copies letters of megabytes.
+        let target = clip(datum_letters(*id).unwrap_or("")) + &clip(number.and_then(Param::as_str).unwrap_or(""));
         not_read.push(format!("{}: datum targets are not brought in yet", record_words("datum target", &target, *id)));
     }
 
     for (id, e) in ex.entities.iter().filter(|(_, e)| is_dimension(e)) {
         let datum = e.records.iter().any(|r| r.name.ends_with("_WITH_DATUM_FEATURE")).then(|| datum_label(*id)).flatten();
-        let what = datum.as_ref().map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {label})"));
+        let what = datum.as_ref().map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {})", clip(label)));
         match dimension(ex, *id, e, &aspects, datum) {
             Ok(mut d) => {
                 // The datum of a size on several faces is one on several faces, too.
                 if let Some(label) = &d.datum
                     && let Err(why) = aspects.one_item(*id)
                 {
-                    not_read.push(format!("datum {label}: {why}"));
+                    not_read.push(format!("datum {}: {why}", clip(label)));
                     d.datum = None;
                 }
                 pmi.dimensions.push(d);

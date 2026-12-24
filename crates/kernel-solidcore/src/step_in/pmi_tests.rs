@@ -693,6 +693,33 @@ fn a_size_on_a_group_keeps_its_features_apart() {
     assert_eq!(sized.not_read, ["datum C: it is on 2 faces, and SolidCraft can't keep more than one yet"]);
 }
 
+/// Many targets, features and sizes can share one datum, so a line has the start of its letters
+/// only: a small file could fill the memory otherwise (Codex on #39072).
+#[test]
+fn a_line_has_the_start_of_a_datum_with_letters_without_end() {
+    let letters = "L".repeat(1_000);
+    let records = [
+        "#300=PLACED_DATUM_TARGET_FEATURE('T','point',#17,.T.,'1');",
+        "#301=SHAPE_ASPECT_RELATIONSHIP('','',#300,#216);",
+        "#302=DATUM_FEATURE('','',#17,.T.);",
+        "#303=SHAPE_ASPECT_RELATIONSHIP('','',#302,#216);",
+        "#304=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#304,'thickness');",
+        "#305=SHAPE_ASPECT_RELATIONSHIP('','',#304,#216);",
+        END,
+    ];
+    let read = edited(&[("#216=DATUM('A','',#17,.F.,'A');", &format!("#216=DATUM('A','',#17,.F.,'{letters}');")), (END, &records.join("\n"))]);
+    assert_eq!(read.pmi.datums[0].label, letters, "the datum itself keeps its letters");
+    let start = &letters[..60];
+    assert_eq!(
+        read.not_read,
+        [
+            format!("datum {start}: #302 names no face, edge or vertex"),
+            format!("datum target {start}1 (#300): datum targets are not brought in yet"),
+            format!("dimension #304 (datum {start}): a size named `thickness` (diameter and radius are read)"),
+        ]
+    );
+}
+
 /// #38934: datum targets, the dimension kinds the reader does not read, text notes and callouts
 /// that are only drawn each have their line.
 #[test]
