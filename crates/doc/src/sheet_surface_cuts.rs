@@ -446,6 +446,10 @@ fn ends_bends(
         let Some(zone) = dev.zones.get(*z) else { return false };
         lines.extend([zone.near, zone.far]);
     }
+    // Walls that reach no piece (a ball's, with no edges to read) end nothing.
+    if lines.is_empty() {
+        return false;
+    }
     let on_line = |p: Vec3| folded.read(p).is_some_and(|(_, d)| lines.iter().any(|&[a, b]| to_segment(d.at, a, b) <= near));
     let runs_on = |e: usize| {
         let (Some(points), Some([t0, t1])) = (q.edge_points(e, sag), q.edge_interval(e)) else { return false };
