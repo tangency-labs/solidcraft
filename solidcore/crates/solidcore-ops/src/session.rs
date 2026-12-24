@@ -268,6 +268,10 @@ pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> b
 /// it added to be held against it. No crossing is added between two shallower ones.
 const HELD: f64 = 100.0;
 
+/// How deep it is for an answer with [`AddedCrossings::further`] ones: every dip that is noted, as the
+/// answer made without them is there to fall back to.
+const HELD_FURTHER: f64 = 0.0;
+
 /// How deep it is for the answer without such crossings, the one there was before they were added:
 /// that one leaves out thin gaps, and only a dip far from thin shows that it is wrong.
 const HELD_WITHOUT: f64 = 1000.0;
@@ -291,18 +295,21 @@ pub fn settling_contacts_held<T>(
     let mut dips: Vec<Dip> = Vec::new();
     for crossings in [AddedCrossings::further(), AddedCrossings::default()] {
         let (answer, stood) = settled(&crossings, &mut attempt, &stands);
+        let own = crossings.dips();
+        let held = if crossings.any_further() {
+            HELD_FURTHER
+        } else {
+            HELD
+        };
+        let right = refuted(&answer, &deeper(&own, held)).is_none();
+        dips.extend(own);
         let wrong = refuted(&answer, &deeper(&dips, HELD_WITHOUT));
         if !crossings.any() {
             return wrong.unwrap_or(answer);
         }
-        let own = crossings.dips();
-        if wrong.is_none()
-            && stood.unwrap_or_else(|| stands(&answer))
-            && refuted(&answer, &deeper(&own, HELD)).is_none()
-        {
+        if right && wrong.is_none() && stood.unwrap_or_else(|| stands(&answer)) {
             return answer;
         }
-        dips.extend(own);
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());
         if !crossings.any_further() {

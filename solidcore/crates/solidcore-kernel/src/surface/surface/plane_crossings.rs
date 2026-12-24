@@ -244,30 +244,7 @@ pub(crate) fn crossings_left_out(
     }) {
         return Ok(none);
     }
-    let mut ends = vec![interval.min()];
-    ends.extend(at);
-    ends.push(interval.max());
-    let mut excursions = Vec::new();
-    for pair in ends.windows(2) {
-        let &[a, b] = pair else { continue };
-        // the height farthest from the plane between the two
-        let (mut far, mut farthest) = (0.0_f64, origin);
-        for i in 1..SAMPLES {
-            let s = f64::from(i) / f64::from(SAMPLES);
-            let p = curve.evaluate_point(k, a + (b - a) * s)?;
-            let h = normal.dot(p - origin);
-            if h.abs() > far.abs() {
-                (far, farthest) = (h, p);
-            }
-        }
-        if far.abs() > 4.0 * tolerance {
-            excursions.push(Excursion {
-                between: [a, b],
-                far,
-                at: farthest,
-            });
-        }
-    }
+    let excursions = excursions(k, curve, interval, at, (origin, normal), tolerance)?;
     let mut left_out = Vec::new();
     for pair in excursions.windows(2) {
         let [before, after] = pair else { continue };
@@ -297,14 +274,108 @@ pub(crate) fn crossings_left_out(
         }
         left_out.push(crossing);
     }
-    let dips = excursions
+    Ok((left_out, dips_of(&excursions, tolerance)))
+}
+
+/// Where `curve` is farthest from the plane through `origin` with unit normal `normal` between
+/// each two of its meetings `at` with it (and the ends of `interval`), where that is farther than
+/// four times `tolerance`.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+fn excursions(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    at: Vec<f64>,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Vec<Excursion>> {
+    let mut ends = vec![interval.min()];
+    ends.extend(at);
+    ends.push(interval.max());
+    let mut excursions = Vec::new();
+    for pair in ends.windows(2) {
+        let &[a, b] = pair else { continue };
+        // the height farthest from the plane between the two
+        let (mut far, mut farthest) = (0.0_f64, origin);
+        for i in 1..SAMPLES {
+            let s = f64::from(i) / f64::from(SAMPLES);
+            let p = curve.evaluate_point(k, a + (b - a) * s)?;
+            let h = normal.dot(p - origin);
+            if h.abs() > far.abs() {
+                (far, farthest) = (h, p);
+            }
+        }
+        if far.abs() > 4.0 * tolerance {
+            excursions.push(Excursion {
+                between: [a, b],
+                far,
+                at: farthest,
+            });
+        }
+    }
+    Ok(excursions)
+}
+
+/// The points of `excursions` for a body to be held against.
+fn dips_of(excursions: &[Excursion], tolerance: f64) -> Vec<Dip> {
+    excursions
         .iter()
         .map(|e| Dip {
             at: [e.at.x, e.at.y, e.at.z],
             tolerances: e.far.abs() / tolerance,
         })
-        .collect();
-    Ok((left_out, dips))
+        .collect()
+}
+
+/// How far, as a sine, a curve's direction may stand off a plane it meets for the two to run
+/// flush there ([`flush_dips`]).
+const FLUSH: f64 = 0.01;
+
+/// The points where `curve`, whose control points are `nurb`'s, is farthest from the plane through
+/// `origin` with unit normal `normal` between its meetings with it, where it runs flush with the
+/// plane at one of them and lies on both sides of it (not upstream, #37415). Whatever the solves
+/// find of such a curve, the body made is to hold these points on the right side. None for any
+/// other curve.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+pub(crate) fn flush_dips(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Vec<Dip>> {
+    let interval = curve.natural_interval();
+    let Ok(normal) = normal.unitize() else {
+        return Ok(Vec::new());
+    };
+    let Some(at) = meetings(nurb, &interval, origin, normal) else {
+        return Ok(Vec::new());
+    };
+    let mut flush = false;
+    for &t in &at {
+        let ders = curve.evaluate(k, t, 1, true, true)?;
+        // (a direction that vanishes tells nothing, and counts as flush)
+        flush |= ders
+            .get(1)
+            .is_some_and(|d| normal.dot(*d).abs() <= FLUSH * d.length());
+    }
+    if !flush {
+        return Ok(Vec::new());
+    }
+    let excursions = excursions(k, curve, &interval, at, (origin, normal), tolerance)?;
+    let above = excursions.iter().any(|e| e.far > 0.0);
+    let below = excursions.iter().any(|e| e.far < 0.0);
+    Ok(if above && below {
+        dips_of(&excursions, tolerance)
+    } else {
+        Vec::new()
+    })
 }
 
 #[cfg(test)]

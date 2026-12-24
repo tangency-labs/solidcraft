@@ -102,7 +102,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::curve_class::CurveClassification;
 use crate::intersect::point_class::{ClassGeometry, ClassObject, ClassObjectKind, PointClassType};
-use crate::kernel::Kernel;
+use crate::kernel::{Dip, Kernel};
 use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -120,7 +120,9 @@ use crate::surface::surface::p2::{
     base_global_surface_intersect_in, SurfaceIntersection, TsectCurveType, CONE_TYPE,
 };
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::plane_crossings::{crossings_left_out, on_plane_within, Crossing};
+use crate::surface::surface::plane_crossings::{
+    crossings_left_out, flush_dips, on_plane_within, Crossing,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
@@ -634,6 +636,39 @@ impl SurfOfExtrusion {
         )
     }
 
+    /// Notes the points where `gen`, this extrusion's generator, dips through `plane`, a plane
+    /// along the extrusion that it runs flush with ([`flush_dips`]), for the body made to be held
+    /// against: each on the generator and halfway along the sweep. None where the operation takes
+    /// no further crossings.
+    ///
+    /// # Errors
+    ///
+    /// Those of the generator's evaluation.
+    fn note_flush_dips(&self, k: &Kernel, gen: &Curve, plane: &Plane, tol: f64) -> Result<()> {
+        let readings = k.contact_readings();
+        let nurb = match gen.kind() {
+            CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
+            _ => None,
+        };
+        let Some(nurb) = nurb else {
+            return Ok(());
+        };
+        let position = plane.position();
+        let at = (position.origin(), position.z_axis());
+        let mut dips = flush_dips(k, gen, nurb, at, tol)?;
+        let half = 0.5 * self.extrusion_vec;
+        let inside: Vec<Dip> = dips
+            .iter()
+            .map(|d| Dip {
+                at: [d.at[0] + half.x, d.at[1] + half.y, d.at[2] + half.z],
+                ..*d
+            })
+            .collect();
+        dips.extend(inside);
+        readings.crossings().note_dips(&dips);
+        Ok(())
+    }
+
     /// Cuts each of `ranges`, over which `gen` was found to coincide with `plane`, down to the
     /// stretches of it that lie on the plane, and gives the places where the rest touches it (not
     /// upstream, [`on_plane_within`]). As they are where the operation takes no crossings that
@@ -674,11 +709,6 @@ impl SurfOfExtrusion {
         }
         if cut {
             readings.crossings().note_further();
-            // (every dip of the profile, for the body made to be held against)
-            let natural = gen.natural_interval();
-            let (_, dips) =
-                crossings_left_out(k, gen, nurb, &natural, at, tol, |_| false, |_| false)?;
-            readings.crossings().note_dips(&dips);
             *ranges = kept;
         }
         Ok(contacts)
@@ -1226,6 +1256,7 @@ impl SurfOfExtrusion {
                     )
                 })
                 .collect();
+            self.note_flush_dips(k, gen, plane, tol)?;
             // Not upstream (#37415): a range the profile leaves is cut down to what lies on the
             // plane. It proves no patch, and the general intersection it was left to lost the
             // crossings the analysis had found.
@@ -2166,18 +2197,6 @@ fn wall_lines(
         return Ok(None);
     }
     readings.crossings().note_further();
-    let gen = swept.gen_or_null(OP_PLANE)?;
-    if let CurveKind::BSpline(b) = gen.kind() {
-        if let Some(nurb) = b.gw_nurb() {
-            // (every dip of the profile, for the body made to be held against)
-            let at = (plane.position().origin(), normal);
-            let natural = gen.natural_interval();
-            let tol = 0.1 * near;
-            let (_, dips) =
-                crossings_left_out(k, gen, nurb, &natural, at, tol, |_| false, |_| false)?;
-            readings.crossings().note_dips(&dips);
-        }
-    }
     Ok(Some(lines))
 }
 
