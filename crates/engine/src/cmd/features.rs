@@ -7943,21 +7943,28 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// The bodies a command made of `body`, as its `reply` lists them, take the body's physical
+/// material and appearance, but for the one that keeps its name: the pieces of a split body
+/// (#30359), and the solids of a mesh's other parts (#36008).
+pub(super) fn carry_looks_to_made(s: &mut Session, reply: &Value, body: &str) {
+    let made: Vec<(String, String)> = reply
+        .get("created_bodies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|made| *made != body)
+        .map(|made| (made.to_string(), body.to_string()))
+        .collect();
+    carry_looks(s, &made);
+}
+
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
 /// material and appearance, as the pieces a cut leaves do (#30359).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {
-        let pieces: Vec<(String, String)> = reply
-            .get("created_bodies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|piece| *piece != body)
-            .map(|piece| (piece.to_string(), body.to_string()))
-            .collect();
-        carry_looks(s, &pieces);
+        carry_looks_to_made(s, &reply, body);
     }
     Ok(reply)
 }

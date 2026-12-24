@@ -16,7 +16,8 @@ pub enum MeshConvertMethodParam {
     Standard,
     /// Paint the mesh into face groups, fit each a plane, cylinder, cone, sphere or torus within
     /// `tolerance` (kept between 1e-5 and 1e-2 of the mesh's diagonal), and rebuild the solid on
-    /// those surfaces; a face no primitive holds stays planar facets. One closed body only.
+    /// those surfaces; a face no primitive holds stays planar facets. A mesh of several
+    /// separate parts becomes a body for each.
     Reconstruct,
 }
 

@@ -98,15 +98,18 @@ pub fn separate_parts(
 /// without the facets that no longer have three. `None` where a corner is not there or is not a
 /// finite point.
 fn joined(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<TriMesh> {
+    let finite = |p: &Vec3| p.to_array().iter().all(|c| c.is_finite());
     let corners = triangles
         .iter()
         .flatten()
-        .map(|&i| positions.get(i as usize).copied().filter(|p| p.is_finite()))
+        .map(|&i| positions.get(i as usize).copied().filter(finite))
         .collect::<Option<Vec<_>>>()?;
     let grid = JOIN * mesh_size(&corners).max(1e-300);
     let cell = |c: f64| (c / grid + 0.5).floor() as i64;
+    // A corner no facet uses may be no finite point, and is joined to none.
     let mut cells: Vec<([i64; 3], u32)> = (0u32..)
         .zip(positions)
+        .filter(|(_, p)| finite(p))
         .map(|(i, p)| ([cell(p.x), cell(p.y), cell(p.z)], i))
         .collect();
     cells.sort_unstable();

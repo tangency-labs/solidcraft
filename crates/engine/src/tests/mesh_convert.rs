@@ -1054,6 +1054,14 @@ fn mesh_of_parts(parts: &[(solidcraft_kernel::Body, bool)]) -> Session {
     mesh_named("Mesh", positions, triangles)
 }
 
+/// The mesh body "Mesh" of `count` blocks of 10 mm, 20 mm apart along x from the origin.
+#[cfg(feature = "mesh-convert")]
+fn mesh_of_blocks(count: u32) -> Session {
+    let from = |k: u32| Vec3::new(30. * f64::from(k), 0., 0.);
+    let blocks: Vec<_> = (0..count).map(|k| (solidcraft_kernel::box_solid(from(k), from(k) + Vec3::new(10., 10., 10.)).unwrap(), false)).collect();
+    mesh_of_parts(&blocks)
+}
+
 /// A design with one mesh body `name` of `triangles` over `positions`.
 #[cfg(feature = "mesh-convert")]
 fn mesh_named(name: &str, positions: Vec<f64>, triangles: Vec<u32>) -> Session {
@@ -1185,8 +1193,7 @@ fn reconstruct_names_the_part_it_cannot_rebuild_and_changes_nothing() {
 #[test]
 #[cfg(feature = "mesh-convert")]
 fn the_parts_of_a_moved_mesh_stand_where_the_mesh_was_shown() {
-    let block = |x: f64| solidcraft_kernel::box_solid(Vec3::new(x, 0., 0.), Vec3::new(x + 10., 10., 10.)).unwrap();
-    let mut s = mesh_of_parts(&[(block(0.), false), (block(30.), false)]);
+    let mut s = mesh_of_blocks(2);
     for by in [5., 9.] {
         s.doc_mut().body_offsets.insert("Mesh".into(), solidcraft_doc::rigid(Vec3::new(0., 0., by), Vec3::ZERO, Vec3::Z, 0.));
         s.refresh();
@@ -1205,6 +1212,54 @@ fn the_parts_of_a_moved_mesh_stand_where_the_mesh_was_shown() {
             })
             .collect();
         assert_eq!(lowest, [("Mesh", 0., by), ("Mesh (2)", 30., by)]);
+    }
+}
+
+/// #36008: every part is made of what the mesh was, as the pieces of a split body are (#30359):
+/// the physical material and the appearance given to the mesh go to each of them. Left with the
+/// first alone, the others would be weighed as the default material. Undo takes them back.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_take_its_material_and_appearance() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    assert_no_errors(&s);
+    let look = s.doc.appearances.bodies.get("Mesh").cloned();
+    assert_eq!(look.as_ref().map(|l| l.name.as_str()), Some("white"));
+    let parts = body_names(&s);
+    assert_eq!(parts, ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    for part in &parts {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part}");
+        assert_eq!(s.doc.appearances.bodies.get(part), look.as_ref(), "{part}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.materials.keys().collect::<Vec<_>>(), ["Mesh"]);
+    assert_eq!(s.doc.appearances.bodies.keys().collect::<Vec<_>>(), ["Mesh"]);
+}
+
+/// #36008: with the history rolled back to the mesh, its new name reaches every solid still named
+/// after it, not the first alone (#31973). A part with a name of its own keeps it, and so do those
+/// named after the mesh once a later feature names one, which would lose its body.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_follow_its_new_name_until_they_have_their_own() {
+    for used in [false, true] {
+        let mut s = mesh_of_blocks(4);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        run(&mut s, "body.rename", json!({"body":"Mesh (3)","name":"Foot"}));
+        if used {
+            run(&mut s, "solid.fillet", json!({"body":"Mesh (2)","edges":[[30,0,5]],"radius":1}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position":1}));
+        assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+        run(&mut s, "body.rename", json!({"body":"Mesh","name":"Stand"}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert_no_errors(&s);
+        let expected = if used { ["Stand", "Mesh (2)", "Foot", "Mesh (4)"] } else { ["Stand", "Stand (2)", "Foot", "Stand (4)"] };
+        assert_eq!(body_names(&s), expected, "a later feature names one: {used}");
+        assert_eq!(body_names(&Session::new(Document::from_json(&s.doc.to_json()).unwrap())), expected);
     }
 }
 

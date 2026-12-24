@@ -153,6 +153,21 @@ fn one_surface_and_a_mesh_that_is_not_closed_stay_whole() {
     assert!(parts_of(&endless).unwrap().is_empty());
 }
 
+/// A corner no facet uses is no part of the mesh, whatever it holds: one that is no point does not
+/// take the place of the corner at the origin, and the parts are told apart as without it.
+#[test]
+fn a_corner_no_facet_uses_is_joined_to_none() {
+    let mut mesh = boxes(&[
+        ([0., 0., 0.], [10., 10., 10.], false),
+        ([20., 0., 0.], [22., 2., 2.], false),
+    ]);
+    mesh.positions.insert(0, Vec3::new(f64::NAN, 0., 0.));
+    for corner in mesh.triangles.iter_mut().flatten() {
+        *corner += 1;
+    }
+    assert_eq!(volumes(&parts_of(&mesh).unwrap()), [vec![1000.], vec![8.]]);
+}
+
 /// A hollow that lies in no part, or crosses the outside of the only part it meets, is refused:
 /// guessing would add or take away material.
 #[test]

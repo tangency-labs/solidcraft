@@ -56,14 +56,14 @@ pub(crate) fn reconstruct<'a>(positions: &'a [Vec3], triangles: &'a [[u32; 3]], 
     let refused = AtomicUsize::new(usize::MAX);
     let bar = Bar::new(triangles.len());
     if parts.is_empty() {
-        let made = rebuild(positions, &[Cow::Borrowed(triangles)], tolerance, &bar, &|| false)?;
+        let made = rebuild(positions, &[triangles], tolerance, &bar, &|| false)?;
         return Ok(vec![made.of(Cow::Borrowed(positions), Cow::Borrowed(triangles))]);
     }
     let count = parts.len();
     let parts: Vec<_> = parts.into_iter().enumerate().collect();
     let made = solidcraft_kernel::map_on_threads(&parts, PARTS_AT_ONCE, |(k, part)| {
         let stop = || refused.load(Ordering::Relaxed) < *k;
-        let shells: Vec<Cow<[[u32; 3]]>> = part.shells.iter().map(|s| Cow::Borrowed(s.as_slice())).collect();
+        let shells: Vec<&[[u32; 3]]> = part.shells.iter().map(Vec::as_slice).collect();
         rebuild(&part.positions, &shells, tolerance, &bar, &stop).inspect_err(|_| {
             refused.fetch_min(*k, Ordering::Relaxed);
         })
@@ -99,16 +99,10 @@ impl Rebuilt {
 
 /// The solid of one part: its outside, the first of `shells`, and the hollows in it, each shell
 /// fitted on its own. It ends as cancelled where `stop` says so.
-fn rebuild(
-    positions: &[Vec3],
-    shells: &[Cow<[[u32; 3]]>],
-    tolerance: f64,
-    bar: &Bar,
-    stop: &(dyn Fn() -> bool + Sync),
-) -> Result<Rebuilt, KernelError> {
+fn rebuild(positions: &[Vec3], shells: &[&[[u32; 3]]], tolerance: f64, bar: &Bar, stop: &(dyn Fn() -> bool + Sync)) -> Result<Rebuilt, KernelError> {
     let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
     let mut fitted = Vec::with_capacity(shells.len());
-    for shell in shells {
+    for &shell in shells {
         let step = AtomicUsize::new(0);
         let progress = |stage: Stage, done: usize, total: usize| {
             let now = overall(stage, done, total);
