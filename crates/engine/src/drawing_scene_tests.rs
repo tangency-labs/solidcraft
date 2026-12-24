@@ -1276,6 +1276,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let (_, states, ..) =
         assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
@@ -3071,6 +3072,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
+            holes: Holes::default(),
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -3469,6 +3471,7 @@ fn a_views_box_is_what_it_draws() {
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
+            holes: Holes::default(),
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3723,6 +3726,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             hatches: Vec::new(),
             chord_mm: None,
             fonts: Vec::new(),
+            holes: Holes::default(),
         },
     )
 }
@@ -4097,6 +4101,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -4152,6 +4157,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
@@ -4276,6 +4282,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -8256,6 +8263,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
@@ -8433,6 +8441,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -9269,6 +9278,37 @@ fn a_rule_change_draws_the_flat_view_again() {
     assert!(stale.contains(&flat), "{stale:?}");
     settled(&mut s, sheet);
     assert!(extract(&mut s, sheet).unwrap().stale.is_empty());
+}
+
+/// A perforation that isn't cut into the solid leaves the body as it was, but not its flat: the flat view
+/// is out of date and draws again, with a circle for each hole the flat pattern counts (#38911).
+#[test]
+fn an_annotated_perforation_draws_the_flat_view_again() {
+    let mut s = plate();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let flat = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [300, 150]}));
+    let flat = ids::decode(flat["view"].as_str().unwrap()).unwrap();
+    let strokes = |shown: &SheetView| shown.scene.groups.iter().find(|g| g.object == flat && g.kind == ObjectKind::View).unwrap().items.len();
+    let before = strokes(&settled(&mut s, sheet));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let mut last = before;
+    for (command, pitch) in [("sheet.perforate", 10), ("timeline.delete", 0)] {
+        run(&mut s, "drawing.close", json!({}));
+        let count = if pitch > 0 {
+            run(&mut s, command, json!({"diameter": 4, "pitch": pitch, "cut": "annotate"}));
+            run(&mut s, "sheet.flat_pattern", json!({}))["perforations"][0]["count"].as_u64().unwrap() as usize
+        } else {
+            let field = s.doc.features.last().unwrap().id;
+            run(&mut s, command, json!({"feature": field.to_string()}));
+            0
+        };
+        run(&mut s, "drawing.open", drawing.clone());
+        let stale = extract(&mut s, sheet).unwrap().stale;
+        assert!(stale.contains(&flat), "{command}: {stale:?}");
+        let now = strokes(&settled(&mut s, sheet));
+        assert!(now != last && now == before + count, "{command}: {now} strokes, {before} and {count} holes");
+        last = now;
+    }
 }
 
 #[test]
@@ -11709,6 +11749,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             hatches: Vec::new(),
             chord_mm: Some(CHORD_MM),
             fonts: Vec::new(),
+            holes: Holes::default(),
         }
     };
     let centre = Vec2::new(150.0, 150.0);
@@ -11751,6 +11792,58 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
         })
         .sum();
     assert_eq!(view_segs_big, 2);
+}
+
+/// The holes of a flat pattern view's perforations never cost the sheet a view (#38911): drawn where the
+/// sheet has room for them, and all left out, with their number, where it hasn't. The other view then keeps
+/// its lines as they are, the flat view the rest of its own, and a smaller flat view under it still draws
+/// its holes. A hole is 3 records, so beside 80,000 lines, 1,000 holes and the smaller view's 1,000 are
+/// 86,000 records, under the 100,000 a sheet takes, and 10,000 holes are 110,000.
+#[test]
+fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
+    let (s, sheet, _) = front_and_top();
+    let d = s.drawing("test").unwrap().clone();
+    let record = Sheet { title_block: None, ..(**d.sheets.iter().find(|x| x.id == sheet).unwrap()).clone() };
+    let view = |id: u64, items: Vec<Item>, holes: Holes| Drawn {
+        group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
+        status: Status::Drawn,
+        stats: None,
+        boundary: None,
+        plane_box: None,
+        unbroken: None,
+        frame: None,
+        owners: None,
+        why: None,
+        hatches: Vec::new(),
+        chord_mm: Some(CHORD_MM),
+        fonts: Vec::new(),
+        holes,
+    };
+    let stroke = |path, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None };
+    let line = |i: usize| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) };
+    let at = |i: usize| Vec2::new((i % 100) as f64, (i / 100) as f64);
+    let half = |i: usize, start: f64| Seg2::Arc { center: at(i), radius: 0.25, start, sweep: std::f64::consts::PI };
+    let flat = |id: u64, count: usize| {
+        let items = (0..count).map(|i| stroke(vec![half(i, 0.0), half(i, std::f64::consts::PI)], true)).collect();
+        let circles = Some(Arc::new(Group { object: id, kind: ObjectKind::View, items }));
+        view(id, vec![stroke(vec![line(0)], false)], Holes { count, circles })
+    };
+    let other = view(1, vec![stroke((0..80_000).map(line).collect(), false)], Holes::default());
+    let (centre, under) = (Vec2::new(150.0, 150.0), Vec2::new(150.0, 100.0));
+    let small = flat(3, 1_000);
+    for (count, drawn) in [(1_000, true), (10_000, false)] {
+        let large = flat(2, count);
+        let views = [(1, centre, &other), (2, centre, &large), (3, under, &small)].into_iter();
+        let (scene, states, ..) = assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], views).unwrap().finish().unwrap();
+        assert_eq!(states.iter().map(|v| v.status.name()).collect::<Vec<_>>(), ["drawn"; 3], "{count} holes");
+        let of = |id: u64| scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        assert!(matches!(&of(1).items[..], [Item::Stroke { path, .. }] if path.len() == 80_000), "{count} holes");
+        assert_eq!((of(2).items.len(), of(3).items.len()), (if drawn { 1 + count } else { 1 }, 1_001));
+        assert_eq!((states[1].records, states[2].records), (Some(of(2).records()), Some(of(3).records())));
+        assert!(states[0].left_out.is_none() && states[2].left_out.is_none());
+        let said = states[1].left_out.as_deref().is_some_and(|why| why.starts_with("10000 perforation holes are left out"));
+        assert_eq!((states[1].left_out.is_some(), said), (!drawn, !drawn), "{:?}", states[1].left_out);
+    }
 }
 
 fn set_scene_break(s: &mut Session, view: u64, definition: Option<solidcraft_doc::drawing::view::ViewBreaks>) {
