@@ -200,6 +200,32 @@ fn the_first_solids_that_share_material_are_found() {
     assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)]).unwrap(), None);
 }
 
+/// A stitched hollow solid's record lists its void's shell as a region of its own. Its pieces are
+/// still the hollow solid, 6000 - 20 x 10 x 6 = 4800 mm³, and the cube of 2 loose in it: a cube
+/// elsewhere in the void shares no material with it, one half in the wall does.
+#[test]
+fn the_pieces_of_a_stitched_hollow_solid_keep_their_voids() {
+    let cube = |x: f64, size: f64| box_solid(v(x, 6.0, 3.0), v(x + size, 6.0 + size, 3.0 + size)).unwrap();
+    let block = box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).unwrap();
+    let round = |r: f64| sphere(v(0.0, 0.0, 0.0), r).unwrap();
+    let hollow = |outer: &Body, inner: &Body| crate::boolean(outer, inner, crate::BoolOp::Cut).unwrap().unwrap();
+    let boxed = hollow(&block, &box_solid(v(5.0, 5.0, 2.0), v(25.0, 15.0, 8.0)).unwrap());
+    let shell = 4.0 / 3.0 * std::f64::consts::PI * (1000.0 - 512.0);
+    for (what, outer, inner, want) in
+        [("a box", boxed, cube(6.0, 2.0), [8.0, 4800.0]), ("a ball", hollow(&round(10.0), &round(8.0)), round(1.0), [shell / 488.0, shell])]
+    {
+        let sewn = crate::stitch(&[&outer, &inner], 0.0).unwrap();
+        let mut got: Vec<f64> = solid_pieces(&sewn).unwrap().unwrap().iter().map(|p| crate::measure_mass(p).unwrap().volume).collect();
+        got.sort_by(f64::total_cmp);
+        assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{what}: {got:?} against {want:?}");
+        assert!(!pieces_overlap(&sewn).unwrap(), "{what}");
+        if what == "a box" {
+            assert_eq!(first_overlap(&[&sewn, &cube(12.0, 2.0)]).unwrap(), None);
+            assert_eq!(first_overlap(&[&sewn, &cube(24.0, 2.0)]).unwrap(), Some([0, 1]));
+        }
+    }
+}
+
 /// A boolean that misreads solids that only touch hands back one of them whole (#21553). Such a part
 /// is not taken for one the two share: outside where their boxes meet for a block on another's
 /// side, and for a pin in its bore, whose box lies in the plate's, by points of the pin. What the

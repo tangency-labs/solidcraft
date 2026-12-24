@@ -4660,6 +4660,57 @@ mod tests {
         }
     }
 
+    /// Solids go into a void one Stitch after another, whole or as loose faces: the hollow block is
+    /// 12000 - 26 x 16 x 16 = 5344 mm³ and each cube of 4 in it 64. The second hollow one, 12 x 8 x 8
+    /// with walls of 1, is 768 - 360 = 408, and takes a cube of 3 in its own void. The ball's wall is
+    /// 4/3π (20³ - 17³), the ball in it 4/3π 5³. A solid reaching into a wall is still refused.
+    #[test]
+    fn stitch_adds_solids_to_a_void() {
+        let hollow = [
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 20, "body_name": "A"})),
+            ("solid.shell", json!({"faces": [], "thickness": 2, "body": "A"})),
+        ];
+        let ball = |name: &str, r: f64| ("solid.sphere", json!({"center": [0, 0, 0], "radius": r, "operation": "new", "body_name": name}));
+        let shelled = |name: &str, wall: f64| ("solid.shell", json!({"faces": [], "thickness": wall, "body": name}));
+        let ball_wall = [ball("A", 20.0), shelled("A", 3.0)];
+        let cube = |x: f64| vec![block("Q", [x, 5.0, 5.0], [4.0; 3])];
+        let loose = |x: f64| [cube(x), vec![("surface.unstitch", json!({"body": "Q"}))]].concat();
+        let nested = || vec![block("Q", [5.0; 3], [12.0, 8.0, 8.0]), shelled("Q", 1.0)];
+        let in_nested = vec![block("Q", [7.0; 3], [3.0; 3])];
+        let round = 4.0 / 3.0 * std::f64::consts::PI;
+        for (what, start, more, want) in [
+            ("cubes in turn", &hollow, vec![cube(5.0), cube(10.0), cube(15.0)], Some(5344.0 + 192.0)),
+            ("a hollow one, a cube in it, one beside it", &hollow, vec![nested(), in_nested, cube(20.0)], Some(5344.0 + 408.0 + 27.0 + 64.0)),
+            ("loose faces in the void and outside", &hollow, vec![cube(5.0), loose(12.0), loose(40.0)], Some(5344.0 + 192.0)),
+            ("a ball in a round void", &ball_wall, vec![vec![], vec![ball("Q", 5.0)]], Some(round * (8000.0 - 4913.0 + 125.0))),
+            ("a cube into the wall", &hollow, vec![cube(5.0), cube(25.0)], None),
+            ("loose faces into the wall", &hollow, vec![cube(5.0), loose(25.0)], None),
+            ("a cube into the inner wall", &hollow, vec![nested(), cube(14.0)], None),
+        ] {
+            let mut s = Session::default();
+            for (command, params) in start {
+                run(&mut s, command, params.clone());
+            }
+            let last = more.len();
+            for (at, step) in more.into_iter().enumerate() {
+                for (command, params) in step {
+                    run(&mut s, command, params);
+                }
+                let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+                let made = s.execute("surface.stitch", &json!({"bodies": names}));
+                if want.is_none() && at + 1 == last {
+                    assert!(made.expect_err(what).to_string().contains("solids that overlap"), "{what}");
+                } else {
+                    made.unwrap_or_else(|e| panic!("{what}, stitch {at}: {e}"));
+                }
+            }
+            if let Some(want) = want {
+                let got = volume(&s, &s.world_state().unwrap().bodies[0].name.clone());
+                assert!((got - want).abs() < 1e-6 * want, "{what}: {got} against {want}");
+            }
+        }
+    }
+
     /// Solids that share no material are still sewn into one body of their volumes' sum, each with
     /// its own skin: touching at a face, an edge, a point or along a line, apart, in a bore that fits
     /// and loose in a void.

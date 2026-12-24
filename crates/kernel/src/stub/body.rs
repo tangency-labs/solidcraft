@@ -2110,6 +2110,14 @@ pub fn first_overlap(_bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
     refused("an overlap between bodies")
 }
 
+/// Whether two pieces of `body` share material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn pieces_overlap(_body: &Body) -> Result<bool> {
+    refused("an overlap between a body's pieces")
+}
+
 /// Why a shared part of this volume and box can't be that of two bodies of these volumes and
 /// boxes: always given in the stub build, which measures no body.
 pub fn overlap_out_of_bounds(_volume: f64, _bbox: &cad_geom::Aabb3, _a: (f64, &cad_geom::Aabb3), _b: (f64, &cad_geom::Aabb3)) -> Option<String> {

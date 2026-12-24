@@ -832,8 +832,9 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
 /// `None` where no two do, or where it could not be worked out: only an overlap found counts.
 /// Surface and mesh bodies are passed over, and only solids whose exact boxes meet are compared.
 ///
-/// A body in several pieces ([`Body::lumps`]) is compared piece by piece, as the boolean often
-/// fails on pieces that touch. The pieces of one body are not compared with each other.
+/// A body in several pieces is compared piece by piece, as the boolean often
+/// fails on pieces that touch; where its pieces can't be told, it is compared whole. The pieces of
+/// one body are not compared with each other.
 ///
 /// Bodies that touch share no material, nor do ones into each other by no more than a stitch takes
 /// for one place (a millionth of their size, or their own tolerance where that is wider).
@@ -844,16 +845,9 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
 pub fn first_overlap(bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
     let (mut pieces, mut of) = (Vec::new(), Vec::new());
     for (at, body) in bodies.iter().enumerate().filter(|(_, b)| !b.is_mesh() && !b.is_surface()) {
-        let lumps = match body.lumps() {
-            Err(e) if stop(&e) => return Err(e),
-            Err(e) => {
-                log::debug!("overlap: a solid could not be cut into its pieces: {e}");
-                vec![(*body).clone()]
-            }
-            Ok(lumps) => lumps,
-        };
-        of.resize(of.len() + lumps.len(), at);
-        pieces.extend(lumps);
+        let own = solid_pieces(body)?.unwrap_or_else(|| vec![(*body).clone()]);
+        of.resize(of.len() + own.len(), at);
+        pieces.extend(own);
     }
     let mut pairs: Vec<_> = crate::ops::overlapping_piece_pairs(&pieces)
         .into_iter()
@@ -869,12 +863,92 @@ pub fn first_overlap(bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
     Ok(None)
 }
 
+/// Whether two pieces of `body` share material: a solid closed inside another's by a stitch of
+/// loose faces. `false` too where it could not be worked out, as for [`first_overlap`].
+///
+/// # Errors
+///
+/// The watch's or the caller's stop.
+pub fn pieces_overlap(body: &Body) -> Result<bool> {
+    let Some(pieces) = solid_pieces(body)? else { return Ok(false) };
+    for [i, j] in crate::ops::overlapping_piece_pairs(&pieces) {
+        if let (Some(a), Some(b)) = (pieces.get(i), pieces.get(j))
+            && share_material(a, b)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The solids `body` is made of, each with its voids, or `None` where they can't be told. Errors
+/// only on a stop.
+fn solid_pieces(body: &Body) -> Result<Option<Vec<Body>>> {
+    match pieces_with_voids(body) {
+        Err(e) if stop(&e) => Err(e),
+        Err(e) => {
+            log::debug!("overlap: a body could not be cut into its solids: {e}");
+            Ok(None)
+        }
+        Ok(pieces) => Ok(pieces),
+    }
+}
+
+/// [`solid_pieces`], any failure an error.
+///
+/// The record of a stitched hollow solid can list a void's shell as a material region of its own,
+/// so [`Body::lumps`] gives the solid without its void and the shell alone, facing inward (a
+/// negative volume). Such a shell is put back with the smallest solid around it.
+fn pieces_with_voids(body: &Body) -> Result<Option<Vec<Body>>> {
+    let lumps = body.lumps()?;
+    if lumps.len() < 2 {
+        return Ok(Some(lumps));
+    }
+    let volumes = lumps.iter().map(Body::validated_volume).collect::<Result<Vec<f64>>>()?;
+    let (sum, size) = volumes.iter().fold((0.0f64, 0.0f64), |(sum, size), v| (sum + v, size + v.abs()));
+    // A piece missing, or one measured the wrong way round.
+    let astray = (sum - body.validated_volume()?).abs();
+    if !astray.is_finite() || astray > 1e-6 * size {
+        return Ok(None);
+    }
+    if volumes.iter().all(|v| *v > 0.0) {
+        return Ok(Some(lumps));
+    }
+    let (mut solids, voids): (Vec<_>, Vec<_>) = volumes.into_iter().zip(&lumps).enumerate().partition(|(_, (volume, _))| *volume > 0.0);
+    solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
+    let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
+    for (k, (_, void)) in voids {
+        let points: Vec<Vec3> = void.area_samples(void.size().max(1e-6) / 4.0, 64)?.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let mut around = None;
+        for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
+            if surrounds(solid, void, &points)? {
+                around = Some(group);
+                break;
+            }
+        }
+        let Some(group) = around else { return Ok(None) };
+        group.push(k);
+    }
+    body.parts(&groups).map(Some)
+}
+
+/// Whether the shell of `void`, on which `points` lie, is in the material of `solid`: it may touch
+/// the solid's skin.
+fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
+    let (inner, outer) = (void.exact_bounds()?, solid.exact_bounds()?.inflated(solid.tolerance().max(void.tolerance())));
+    if !outer.contains(inner.min) || !outer.contains(inner.max) {
+        return Ok(false);
+    }
+    let classes = solid.classify_points(points)?;
+    Ok(classes.contains(&PointClass::Inside) && !classes.contains(&PointClass::Outside))
+}
+
 /// Whether `e`, or the watch, says to stop.
 fn stop(e: &KernelError) -> bool {
     crate::watch::stopped() || matches!(e, KernelError::Stopped(_))
 }
 
-/// Whether two solids, each in one piece, share material ([`first_overlap`]).
+/// Whether two solids share material ([`first_overlap`]).
 fn share_material(a: &Body, b: &Body) -> Result<bool> {
     let disjoint = interiors_disjoint(a, b);
     if disjoint == Some(true) {

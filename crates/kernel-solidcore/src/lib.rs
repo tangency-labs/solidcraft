@@ -452,6 +452,7 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_out_of_bounds;
 pub use distance::overlap_witness;
 pub use distance::penetration_at;
+pub use distance::pieces_overlap;
 pub use distance::point_closest;
 pub use distance::segment_closest;
 pub use distance::whole_body_overlap_contradicted;

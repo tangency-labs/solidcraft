@@ -2856,11 +2856,7 @@ pub(super) fn stitched(
     }
     let made = sew(bodies)?;
     // Surfaces that close make solids of their own.
-    if bodies.iter().any(|b| b.is_surface())
-        && made.material_region_count() > 1
-        && let Ok(solids) = made.lumps()
-        && kernel::first_overlap(&solids.iter().collect::<Vec<_>>())?.is_some()
-    {
+    if bodies.iter().any(|b| b.is_surface()) && kernel::pieces_overlap(&made)? {
         return Err(DocError::Invalid(
             "the surfaces close into solids that overlap, so stitching them would make a body that runs through itself: \
              stitch the surfaces of each solid on their own, then use Combine with Join"
