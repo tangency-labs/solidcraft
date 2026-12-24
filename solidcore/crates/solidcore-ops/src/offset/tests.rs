@@ -2506,6 +2506,67 @@ fn a_ring_on_a_pin_a_ball_and_a_cone_offsets_to_the_part_made_with_its_new_tube(
     }
 }
 
+/// The area common to two circles of radii `a` and `b` whose centres are `d` apart.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn circles_overlap(a: f64, b: f64, d: f64) -> f64 {
+    let half = |r: f64, other: f64| ((d * d + r * r - other * other) / (2.0 * d * r)).acos();
+    let kite = ((a + b + d) * (a + b - d) * (d + a - b) * (d - a + b)).sqrt() / 2.0;
+    a * a * half(a, b) + b * b * half(b, a) - kite
+}
+
+/// (#29892) A ring (R 20, tube 5) with a groove turned out of it by a circle of radius 4 revolved
+/// about its axis, 6 above its middle: Offset Face by 0.2 of either ring's face, wherever the
+/// revolved circle starts and wherever its turn does. The groove's edges are exact circles, and
+/// the offset refused them as impossible to cut to the extended faces: some lay 3e-12 off the
+/// rings, and on a ring whose seam they don't start on their fitted UV curves came out just over
+/// the tolerance. Both sections are symmetric about the cylinder their centres lie on, so the
+/// volume is the section's area times that cylinder's circumference (Pappus).
+#[test]
+fn a_ring_grooved_by_a_revolved_circle_offsets_wherever_its_seams_lie() {
+    use std::f64::consts::TAU;
+    all_fixes();
+    for (start, turn) in [(0.0, 0.0), (0.0, 4.0), (0.6131, 4.0)] {
+        let circle = crate::sweep::Curve::Arc {
+            center: [20.0, 0.0, 6.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 4.0,
+            start,
+            end: start + TAU,
+        };
+        let grooved = || {
+            let tool = crate::sweep::revolve(
+                std::slice::from_ref(&circle),
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                TAU,
+                true,
+            )
+            .unwrap();
+            tool.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+                .unwrap();
+            let ring = crate::make_torus([0.0; 3], 20.0, 5.0).unwrap();
+            crate::boolean::boolean(ring, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        // the ring's face out by 0.2: 8756.316 mm³; the groove's: its tube 3.8
+        for (moved, tube, groove) in [(5.0, 5.2, 4.0), (4.0, 5.0, 3.8)] {
+            let body = grooved();
+            let o = order(&body);
+            offset_faces(&body, &o, &ring_faces(&body, moved), 0.2)
+                .unwrap_or_else(|e| panic!("start {start}, turned {turn}, tube {moved}: {e}"));
+            let want = TAU * 20.0 * (PI * tube * tube - circles_overlap(tube, groove, 6.0));
+            let got = volume(&body);
+            assert!(
+                rel(got, want) < 1e-9,
+                "start {start}, turned {turn}: {got} {want}"
+            );
+            assert!(body.check(crate::CheckLevel::All).unwrap().is_valid());
+        }
+    }
+}
+
 /// (solidcraft#32412) A ring groove `(8, 2)` in a block, its centre circle `2.2/√2` below
 /// the top and its tube 0.3 from a side wall that is not its neighbour. Grown by 0.5 the
 /// tube would pass through the wall between the wall's edges, which no edge's bound sees:

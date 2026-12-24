@@ -248,6 +248,7 @@ use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurveKind, CurvePropertyType};
+use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
 use crate::error::topology::DropStop;
@@ -6428,16 +6429,21 @@ pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
     }
 }
 
+/// The tolerance of the coaxial intersection of the torus `t`: `approx_tol_3d`, or without one
+/// that intersection's own default for the torus's size.
+fn coaxial_tol(t: &Torus, approx_tol_3d: Option<f64>) -> f64 {
+    let reach = t.major_radius() + t.minor_radius();
+    approx_tol_3d.unwrap_or(EFF_ZERO_SQRT * (1.0 + 2.0 * reach))
+}
+
 /// Whether the tube of `t` stays clear of the torus's axis by more than the tolerance of the
-/// coaxial intersection (`approx_tol_3d`, or without one that intersection's own default for
-/// the torus's size). The closed form of two coaxial tori meets their tubes' circles in one
-/// plane through the axis, on one side of it. A tube that reaches over the axis (a minor
-/// radius above the major one) also meets the other torus's tube on the far side, in circles
-/// that meeting doesn't show.
+/// coaxial intersection ([`coaxial_tol`]). The closed form of two coaxial tori meets their
+/// tubes' circles in one plane through the axis, on one side of it. A tube that reaches over the
+/// axis (a minor radius above the major one) also meets the other torus's tube on the far side,
+/// in circles that meeting doesn't show.
 fn clear_of_axis(t: &Torus, approx_tol_3d: Option<f64>) -> bool {
     let (major, minor) = (t.major_radius(), t.minor_radius());
-    let tol = approx_tol_3d.unwrap_or(EFF_ZERO_SQRT * (1.0 + 2.0 * (major + minor)));
-    major - minor > tol
+    major - minor > coaxial_tol(t, approx_tol_3d)
 }
 
 /// Gives the exact circles `exact`, in which two tori about one axis cross, the order and the
@@ -6513,6 +6519,86 @@ fn in_general_order(
     Ok(out)
 }
 
+/// How many Newton steps [`onto_both_tubes`] takes: from the generators' solve, within some
+/// `1e-12` of the crossing, one squares the error away and the second takes up its rounding.
+const TUBE_STEPS: usize = 2;
+
+/// Moves the exact circles `out`, in which the two tori `tori` about one axis cross, onto both
+/// tubes to rounding. The generators' solve stops within its own tolerance of the crossing, so
+/// a circle came out up to some `1e-12` off a tube, too far for a check that it lies on both
+/// tori to their rounding ([`crate::surface::implicit::curve_lies_on`]), which refused it.
+///
+/// In a plane through the axis the tubes are two circles of known centres and radii, so the
+/// crossing is where the distances `f` from the centres less the radii vanish; their gradients
+/// are the unit directions from the centres. A step is kept only where it leaves the larger of
+/// `|f|` smaller and the circle within `tol`, the solve's own tolerance, of where the solve put
+/// it: where the tubes touch, the gradients are parallel and a step would leave the contact for
+/// a crossing beside it, so the solve's circle stays.
+fn onto_both_tubes(
+    k: &Kernel,
+    tori: [&Torus; 2],
+    tol: f64,
+    out: &mut SurfaceIntersection,
+) -> Result<()> {
+    let position = &tori[0].as_surf_of_revolution().position;
+    let (origin, axis) = (position.origin(), position.z_axis());
+    // each tube's circle: its centre's distance from the axis and height, and its radius
+    let tubes = tori.map(|t| {
+        let centre = t.as_surf_of_revolution().position.origin();
+        (
+            t.major_radius(),
+            axis.dot(centre - origin),
+            t.minor_radius(),
+        )
+    });
+    // each tube's direction from its centre to `(radius, height)`, and how far past its radius
+    let offs = |radius: f64, height: f64| {
+        tubes.map(|(major, up, minor)| {
+            let (x, y) = (radius - major, height - up);
+            let from = det::hypot(x, y);
+            (x / from, y / from, from - minor)
+        })
+    };
+    let worst = |offs: &[(f64, f64, f64); 2]| offs[0].2.abs().max(offs[1].2.abs());
+    for curve in &mut out.curves_3d {
+        let CurveKind::Ellipse(e) = curve.kind() else {
+            continue;
+        };
+        let place = e.position();
+        let solved = (e.x_radius(), axis.dot(place.origin() - origin));
+        let (mut radius, mut height) = solved;
+        let mut now = offs(radius, height);
+        let before = worst(&now);
+        for _ in 0..TUBE_STEPS {
+            let [(ax, ay, a), (bx, by, b)] = now;
+            let across = ax * by - ay * bx;
+            let (r, h) = (
+                radius - (a * by - b * ay) / across,
+                height - (ax * b - bx * a) / across,
+            );
+            let next = offs(r, h);
+            // (not a number is no nearer)
+            let nearer = worst(&next) < worst(&now);
+            if !(nearer && det::hypot(r - solved.0, h - solved.1) <= tol) {
+                break;
+            }
+            (radius, height, now) = (r, h, next);
+        }
+        if worst(&now) < before {
+            *curve = Curve::from(Ellipse::new_circle(
+                k,
+                origin + height * axis,
+                place.x_axis(),
+                place.y_axis(),
+                e.step_interval(),
+                radius,
+                &EllipseOptions::default(),
+            )?);
+        }
+    }
+    Ok(())
+}
+
 /// The special cases of the torus `t` (held by `this`, over `uv_domain`) against `other`,
 /// into `out`, and whether the general intersection is still needed: the inherited
 /// `SmSurfOfRevolution::GlobalSurfaceIntersect`. The plane case runs the inherited
@@ -6581,13 +6667,14 @@ fn torus_special_cases_into(
             true
         }
         SurfaceKind::Torus(o) => {
-            revolved(o.as_ref(), out)?
-                || out.curve_types.iter().any(|ty| {
-                    matches!(
-                        ty,
-                        TsectCurveType::RegionBoundary | TsectCurveType::Coincident
-                    )
-                })
+            let more = revolved(o.as_ref(), out)?;
+            onto_both_tubes(k, [t, o.as_ref()], coaxial_tol(t, approx_tol_3d), out)?;
+            more || out.curve_types.iter().any(|ty| {
+                matches!(
+                    ty,
+                    TsectCurveType::RegionBoundary | TsectCurveType::Coincident
+                )
+            })
         }
         // (IntersectWithSurfOfRevolution checks the generator itself)
         SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
@@ -11890,6 +11977,62 @@ mod order_dependence_tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A circle the generators' solve left 3e-12 off the crossing of two tori about one axis is
+    /// put on both to rounding, for the check that a cut piece of it lies on them
+    /// ([`curve_lies_on`]), which refused it (#29892): tubes 5.2 and 4 whose centres are 6 apart
+    /// up the axis cross at z = (5.2² + 36 - 4²) / 12 = 3.92, rho = 20 ± √(5.2² - 3.92²). Where
+    /// two tubes touch (tubes 5.2 and 0.8), the solve's circle stays as it is.
+    #[test]
+    fn a_circle_just_off_two_coaxial_tori_is_put_on_both() {
+        use crate::surface::implicit::{curve_lies_on, AnalyticSupport};
+        let k = Kernel::default();
+        let ring = |minor: f64, h: f64| {
+            Torus::create_canonical(&k, &frame(h), 20.0, minor, TorusOptions::default(), None)
+                .unwrap()
+        };
+        let (z, w) = (3.92, (5.2 * 5.2 - 3.92 * 3.92_f64).sqrt());
+        let circle = |radius: f64, z: f64| {
+            let whole = Extent1d::from_min_max(0.0, 360.0);
+            let at = Point3::new(0.0, 0.0, z);
+            let options = EllipseOptions::default();
+            let c = Ellipse::new_circle(&k, at, Vec3::X, Vec3::Y, whole, radius, &options).unwrap();
+            SurfaceIntersection {
+                curves_3d: vec![Curve::from(c)],
+                ..SurfaceIntersection::default()
+            }
+        };
+        let place = |out: &SurfaceIntersection| match out.curves_3d[0].kind() {
+            CurveKind::Ellipse(e) => (e.x_radius(), e.position().origin().z),
+            _ => panic!("no circle"),
+        };
+        let (first, second) = (ring(5.2, 0.0), ring(4.0, 6.0));
+        for rho in [20.0 - w, 20.0 + w] {
+            for tori in [[&first, &second], [&second, &first]] {
+                let on_both = |out: &SurfaceIntersection| {
+                    tori.iter().all(|t| {
+                        let support = Surface::from((*t).copy());
+                        let implicit = AnalyticSupport::of(&support).unwrap().implicit();
+                        match out.curves_3d[0].kind() {
+                            CurveKind::Ellipse(e) => curve_lies_on(e.base(), &implicit).unwrap(),
+                            _ => false,
+                        }
+                    })
+                };
+                let mut out = circle(rho, z - 3e-12);
+                assert!(!on_both(&out), "rho {rho}: on both before the move");
+                onto_both_tubes(&k, tori, 2.5e-6, &mut out).unwrap();
+                assert!(on_both(&out), "rho {rho}");
+                let (r, h) = place(&out);
+                assert!((r - rho).abs() <= 1e-14 * 20.0 && (h - z).abs() <= 1e-14 * 20.0);
+            }
+        }
+        // (6 = 5.2 + 0.8: one circle, at rho = 20 and z = 5.2)
+        let touching = ring(0.8, 6.0);
+        let mut out = circle(20.0, 5.2 + 1e-9);
+        onto_both_tubes(&k, [&first, &touching], 2.5e-6, &mut out).unwrap();
+        assert_eq!(place(&out), (20.0, 5.2 + 1e-9));
     }
 
     /// The circles of two tori about one axis come in the order the general intersector gives
