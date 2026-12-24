@@ -1094,7 +1094,9 @@ fn shell_the_dome_at_every_wall() {
         }
         sound(&s);
         let got = volume(&s);
-        if (got - want).abs() > 0.01 {
+        // (a volume that cannot be measured is not a number, and is no match)
+        let same = (got - want).abs() <= 0.01;
+        if !same {
             failures.push(format!("{t} mm open at {open:?}: {got:.3} mm^3, want {want:.3}"));
         }
         run(&mut s, "edit.undo", json!({}));

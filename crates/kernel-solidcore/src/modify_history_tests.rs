@@ -34,6 +34,22 @@ fn a_cusp_heal_that_renumbers_edges_or_vertices_with_equal_counts_is_not_taken()
     assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &vertices), "two vertices swapped");
 }
 
+/// #34749 review: a wall refused for its shape is drawn once more (#36869). Where that second
+/// drawing fails inside the kernel, the failure is the answer; before, the first refusal hid it.
+/// An internal failure of the first drawing still lets the second one try.
+#[test]
+fn an_internal_failure_of_a_walls_second_drawing_is_its_answer() {
+    use crate::KernelError::{Failed, Internal, Stopped};
+    use crate::offset_backend::answers;
+    let [refused, inside, stopped] = [Failed("the walls fold".into()), Internal("index".into()), Stopped("shell".into())];
+    assert!(answers(Some(&inside), true), "lost behind the first refusal");
+    assert!(!answers(Some(&inside), false), "the second drawing was not tried");
+    for redrawn in [false, true] {
+        assert!(answers(None, redrawn) && answers(Some(&stopped), redrawn), "redrawn {redrawn}");
+        assert!(!answers(Some(&refused), redrawn), "redrawn {redrawn}");
+    }
+}
+
 const TOL: f64 = 0.05;
 
 const fn face(face: usize) -> FaceOrigin {

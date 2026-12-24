@@ -304,11 +304,11 @@ fn records_keep_numbering(body: &solidcore_record::brep::Brep, made: &solidcore_
         && body.edges.len() == made.edges.len()
         && body.vertices.len() == made.vertices.len()
         && body.edges.iter().zip(&made.edges).all(|(a, b)| a.vertices == b.vertices && a.uses == b.uses)
-        && body.vertices.iter().zip(&made.vertices).all(|(a, b)| {
-            let [dx, dy, dz] = [a.point[0] - b.point[0], a.point[1] - b.point[1], a.point[2] - b.point[2]];
-            let tol = a.tolerance.max(b.tolerance);
-            dx * dx + dy * dy + dz * dz <= tol * tol
-        })
+        && body
+            .vertices
+            .iter()
+            .zip(&made.vertices)
+            .all(|(a, b)| cad_geom::loop_flatten::within(a.point.into(), b.point.into(), a.tolerance.max(b.tolerance)))
 }
 
 #[cfg(test)]
@@ -409,12 +409,17 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         .0
     };
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
-    // with that drawing (#36869); the refusal shown is the first.
+    // with that drawing (#36869); the refusal shown is the first ([`answers`]).
     let settled = |t: f64| {
-        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
-            done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
+        let drawings = std::cell::Cell::new(0_u32);
+        let draw = || {
+            drawings.set(drawings.get() + 1);
+            once(t)
         };
-        solidcore_ops::session::settling_node_ends(|| once(t), stands)
+        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
+            answers(done.as_ref().err().map(|refusal| &refusal.0), drawings.get() > 1)
+        };
+        solidcore_ops::session::settling_node_ends(draw, stands)
     };
     // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
     // and #82), or whose offset walls do not close into a solid (copies parted too far for the
@@ -529,6 +534,15 @@ fn walls_to_try(thickness: f64, failure: &SmError) -> Vec<f64> {
         _ => None,
     };
     thinner_walls(thickness, largest)
+}
+
+/// Whether a drawing of a wall refused as `refusal` (`None`: it built) is the wall's answer: it
+/// built, it was stopped, or it failed inside when the wall was `redrawn` already. The first
+/// drawing's internal failure still lets the other drawing try, as it may build; the other's
+/// must not be lost behind the first refusal, which names a cause in the body where the kernel
+/// failed (#34749 review).
+pub(crate) fn answers(refusal: Option<&KernelError>, redrawn: bool) -> bool {
+    refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && matches!(e, KernelError::Internal(_))))
 }
 
 /// Whether `e` is no refusal of the wall: the run was stopped, or failed inside. No other wall is

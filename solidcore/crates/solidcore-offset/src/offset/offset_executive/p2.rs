@@ -5785,7 +5785,7 @@ fn shell_trying_splits(
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     kernel.work_counters.add_shell();
-    let refused =
+    let mut refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
             r => return r,
@@ -5796,6 +5796,7 @@ fn shell_trying_splits(
     // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length is
     // split there (`closing_strips`), and the shell tried again; where that is refused too, or
     // its cavity comes nearer to a face than the wall, the first refusal stands
+    // ([`refused_beside_retry`])
     if options.offset.extend_convex_edges {
         let tan_tol = tangency_tol_of(kernel, original, options, faces);
         let wall = -options.offset.distance;
@@ -5811,8 +5812,8 @@ fn shell_trying_splits(
         });
         match retried {
             Ok(Some(shell)) => return Ok(shell),
-            Err(e) if e.is_cancelled() => return Err(e),
-            Ok(None) | Err(_) => {}
+            Err(e) => refused = refused_beside_retry(refused, e)?,
+            Ok(None) => {}
         }
     }
     match super::open_splits::any(kernel, original, faces) {
@@ -5825,6 +5826,48 @@ fn shell_trying_splits(
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
     }
+}
+
+/// (#34749 review) What is left of the refusal `refused` of a shell once its try with the closing
+/// strips split has failed with `retry`: a retry refused too says nothing about the shell that was
+/// asked for, so the first refusal stands as it is; a fault of the kernel in it is said beside
+/// that refusal, so it is reported and not lost.
+///
+/// # Errors
+///
+/// `retry` itself where it is no answer about the body: a cancellation, or a call that is not
+/// ported or asks its caller to prepare geometry ([`SolidError::is_port_failure`]).
+fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidError> {
+    if retry.is_cancelled() || retry.is_port_failure() {
+        return Err(retry);
+    }
+    Ok(if retry.is_defect() {
+        refused.with_retry("with its closing strips split", retry)
+    } else {
+        refused
+    })
+}
+
+/// The strips of the working copy `b` split where their inset by `wall` closes
+/// ([`super::closing_strips::split`]). The copy is private and its shell may still be refused, so
+/// the caller's observer hears nothing of the split ([`super::cancel::privately`], #34749 review).
+///
+/// # Errors
+///
+/// Those of the split; [`OffsetFailure::LoopGapUncertified`] where nothing is split: the shell
+/// would be refused as it was at first, and that refusal is the one shown.
+fn split_closing_strips(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    tan_tol: f64,
+) -> Result<super::closing_strips::Splits> {
+    let nothing = OffsetFailure::LoopGapUncertified { face: None };
+    super::cancel::privately(kernel, |kernel| {
+        super::closing_strips::split(kernel, b, open, wall, tan_tol)
+    })?
+    .ok_or_else(|| Failure::new(OP_SHELL, nothing).into_error())
 }
 
 /// The tangency tolerance, in degrees, the offset that shells `original` works with
@@ -6302,13 +6345,10 @@ fn run_shell_offset_closing(
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
         // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length
-        // is split there, and its closed pieces are taken out; with nothing split the shell
-        // would be refused as it was at first, and that refusal is the one shown
+        // is split there, and its closed pieces are taken out
         let strips = if splits == OpenSplits::JoinedStripsSplit {
             let tan_tol = tangency_tol_of(kernel, &source, options, &open);
-            let nothing = OffsetFailure::LoopGapUncertified { face: None };
-            super::closing_strips::split(kernel, &mut source, &open, t, tan_tol)?
-                .ok_or_else(|| Failure::new(OP_SHELL, nothing).into_error())?
+            split_closing_strips(kernel, &mut source, &open, t, tan_tol)?
         } else {
             super::closing_strips::Splits::default()
         };
@@ -10225,6 +10265,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// (#34749 review) What a shell's try with its closing strips split leaves of the first
+    /// refusal: a cancellation and an unported call come back themselves, a fault of the kernel is
+    /// said beside the refusal, and a refusal of the try changes nothing. Before, all but the
+    /// cancellation were dropped without a word.
+    #[test]
+    fn a_fault_in_the_try_with_strips_split_is_not_lost() {
+        let failure = |cause: OffsetFailure| Failure::new(OP_SHELL, cause).into_error();
+        let refused = || failure(OffsetFailure::LoopGapUncertified { face: None });
+        for stops in [
+            SolidError::cancelled(OP_SHELL),
+            SolidError::unported("a_call", "not ported"),
+        ] {
+            let left = refused_beside_retry(refused(), stops.clone());
+            assert_eq!(left, Err(stops));
+        }
+        let why = "a face lost its loop";
+        let fault = failure(OffsetFailure::Defect { why });
+        assert!(fault.is_defect() && !fault.is_port_failure());
+        let left = refused_beside_retry(refused(), fault).unwrap();
+        let (left, first) = (left.to_string(), refused().to_string());
+        assert!(left.starts_with(&first) && left.contains(why), "{left}");
+        let retry = failure(OffsetFailure::ShellTangentCurveUncertified);
+        assert!(!retry.is_defect());
+        assert_eq!(refused_beside_retry(refused(), retry), Ok(refused()));
+    }
+
+    /// (#34749 review) The observer of a shell hears nothing of the strips split on its working
+    /// copy, whose shell may still be refused. The chamfered block's strip is split where its 5 mm
+    /// inset closes, once as the shell does it and once directly, where the same split is heard:
+    /// so the first one is silent for the lent observer, not for want of anything to hear.
+    #[test]
+    fn no_observer_hears_the_strips_split_on_a_working_copy() {
+        use super::super::closing_strips::{split, tests::end_face, tests::widening_chamfer};
+        let heard = |by_the_shell: bool| {
+            let mut k = Kernel::default();
+            let b = widening_chamfer(&mut k);
+            let open = [end_face(&b, 40.0)];
+            let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
+            let log = Box::<NotificationLog>::default();
+            k.context.set_user_notify_callback(Some(log));
+            let made = if by_the_shell {
+                split_closing_strips(&mut k, &mut copy, &open, 5.0, 0.5).unwrap()
+            } else {
+                let made = split(&mut k, &mut copy, &open, 5.0, 0.5).unwrap();
+                made.expect("the strip closes at 18.49 mm of 40")
+            };
+            assert_eq!(made.closed.len(), 1);
+            let log = k.context.user_notify_callback().unwrap().as_any().unwrap();
+            log.downcast_ref::<NotificationLog>().unwrap().0.len()
+        };
+        assert!(heard(false) > 0, "the split itself is heard");
+        assert_eq!(heard(true), 0);
     }
 
     /// Adds to `b` the six faces of the box `lo..hi`, each a separate face of the infinite

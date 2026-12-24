@@ -177,6 +177,23 @@ fn ball_is_clear(
     r: f64,
     copy_of_v: impl Fn(VertexId) -> Result<bool>,
 ) -> Result<bool> {
+    moved_ball_is_clear(kernel, b, v, r, b.vertex(v)?.point, copy_of_v)
+}
+
+/// [`ball_is_clear`] for a vertex moved from `was`, where it had the tolerance it still has: what
+/// it reached already, it reached from there.
+///
+/// # Errors
+///
+/// Those of [`ball_is_clear`].
+pub(super) fn moved_ball_is_clear(
+    kernel: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    r: f64,
+    was: Point3,
+    copy_of_v: impl Fn(VertexId) -> Result<bool>,
+) -> Result<bool> {
     const OP: &str = "step_gaps::ball_is_clear";
     let p = b.vertex(v)?.point;
     let before = b.vertex(v)?.tolerance;
@@ -185,12 +202,11 @@ fn ball_is_clear(
     let mut same: Vec<VertexId> = Vec::new();
     for &w in b.vertex_list() {
         let x = b.vertex(w)?;
-        let d = x.point.distance(p);
-        if w == v || d > r + x.tolerance {
+        if w == v || x.point.distance(p) > r + x.tolerance {
             continue;
         }
         kernel.check_cancelled(OP)?;
-        if d > before + x.tolerance && !copy_of_v(w)? {
+        if x.point.distance(was) > before + x.tolerance && !copy_of_v(w)? {
             return Ok(false);
         }
         same.push(w);
@@ -207,7 +223,7 @@ fn ball_is_clear(
         let reach = r + b.edge(o)?.tolerance;
         // an edge already within the old tolerances meets `v` there (a copy of one of its
         // edges, or an edge at a copy of `v`): not newly reached
-        if curve_clears(kernel, curve, &ivl, p, before + b.edge(o)?.tolerance)? == Some(false) {
+        if curve_clears(kernel, curve, &ivl, was, before + b.edge(o)?.tolerance)? == Some(false) {
             continue;
         }
         // an edge that ends at one of those meets `v` there
@@ -360,7 +376,8 @@ const JOINT_HALVINGS: usize = 30;
 /// ([`Curve::leaving_sine`]), so that over them `c` leaves any tube about `a` for good. A stretch
 /// for each side of `a`, where they meet between its ends, and for each end of a closed curve.
 /// `None` where `c` has no end there or `a` does not pass there, and where on one of those sides the
-/// directions of the two meet however short the stretches.
+/// directions of the two meet however short the stretches, or the two start too far apart for the
+/// angle between them ([`running_apart`]).
 ///
 /// # Errors
 ///
@@ -372,15 +389,20 @@ fn joints_at(
     p: Point3,
     near: f64,
 ) -> Result<Option<Vec<Joint>>> {
-    // the whole curve from each end it has within `near` of `p`, and whether that is its start
-    let ends = |curve: &Curve, ivl: &Extent1d| -> Result<Vec<([f64; 2], bool)>> {
+    let point = |curve: &Curve, t: f64| match curve.evaluate_point(kernel, t) {
+        Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
+        q => Ok(q.ok()),
+    };
+    // the whole curve from each end it has within `near` of `p`
+    let ends = |curve: &Curve, ivl: &Extent1d| -> Result<Vec<Stretch>> {
         let mut found = Vec::new();
-        for (t, start) in [(ivl.min(), true), (ivl.max(), false)] {
-            match curve.evaluate_point(kernel, t) {
-                Ok(q) if q.distance(p) <= near => found.push(([ivl.min(), ivl.max()], start)),
-                Ok(_) => {}
-                Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
-                Err(_) => return Ok(Vec::new()),
+        for (t, starts) in [(ivl.min(), true), (ivl.max(), false)] {
+            let Some(from) = point(curve, t)? else {
+                return Ok(Vec::new());
+            };
+            if from.distance(p) <= near {
+                let over = [ivl.min(), ivl.max()];
+                found.push(Stretch { over, starts, from });
             }
         }
         Ok(found)
@@ -395,14 +417,18 @@ fn joints_at(
         let Some(at) = foot.map(|f| f.parameter) else {
             return Ok(None);
         };
-        of_a.push(([at, ia.max()], true));
-        of_a.push(([ia.min(), at], false));
+        let Some(from) = point(a, at)? else {
+            return Ok(None);
+        };
+        for (over, starts) in [([at, ia.max()], true), ([ia.min(), at], false)] {
+            of_a.push(Stretch { over, starts, from });
+        }
     }
     let of_c = ends(c, ic)?;
     let mut found = Vec::new();
     for &from_a in &of_a {
         for &from_c in &of_c {
-            match running_apart(a, from_a, c, from_c)? {
+            match running_apart(a, from_a, c, from_c, near)? {
                 Some(joint) => found.push(joint),
                 None => return Ok(None),
             }
@@ -411,36 +437,61 @@ fn joints_at(
     Ok((!found.is_empty()).then_some(found))
 }
 
-/// The longest halved stretches of `a` and `c`, each from its start (`true`) or its end, over which
-/// they run apart at a sine of at least [`LEAVING_SINE`] ([`joints_at`]).
+/// A part of a curve looked at from one of its ends ([`joints_at`]).
+#[derive(Clone, Copy)]
+struct Stretch {
+    over: [f64; 2],
+    /// Whether that end is where the part starts.
+    starts: bool,
+    /// The curve's point there.
+    from: Point3,
+}
+
+impl Stretch {
+    /// The half of it at that end.
+    fn nearer(self) -> Self {
+        let [lo, hi] = self.over;
+        let mid = 0.5 * (lo + hi);
+        let over = if self.starts { [lo, mid] } else { [mid, hi] };
+        Self { over, ..self }
+    }
+}
+
+/// The longest halved stretches of `a` and `c` from their starts over which they run apart at a
+/// sine of at least [`LEAVING_SINE`] ([`joints_at`]).
+///
+/// The sine speaks of two stretches from one point. Here each only starts within `near` of the
+/// joint, the two a distance `d` apart, so a point of `a` at `x` from its start and one of `c` at
+/// `y` from its own are `sine * max(x, y) - d` apart at least: the two can still cross as far as
+/// `d / sine` out. They are taken to run apart only where that is within `near`, in the zone the
+/// joint covers anyway. Pinned by `two_curves_that_start_apart_are_not_left_out_where_they_cross`.
 ///
 /// # Errors
 ///
 /// The kernel's cancellation.
 fn running_apart(
     a: &Curve,
-    (mut over_a, from_a): ([f64; 2], bool),
+    mut of_a: Stretch,
     c: &Curve,
-    (mut over_c, from_c): ([f64; 2], bool),
+    mut of_c: Stretch,
+    near: f64,
 ) -> Result<Option<Joint>> {
-    let nearer = |[lo, hi]: [f64; 2], from_start: bool| {
-        let mid = 0.5 * (lo + hi);
-        if from_start {
-            [lo, mid]
-        } else {
-            [mid, hi]
-        }
-    };
+    let (p, q) = (of_a.from, of_c.from);
+    // the starts' distance, with the rounding of the two points
+    let size = [p.x, p.y, p.z, q.x, q.y, q.z]
+        .iter()
+        .fold(0.0_f64, |m, x| m.max(x.abs()));
+    let between = p.distance(q) + 64.0 * f64::EPSILON * size;
     for _ in 0..JOINT_HALVINGS {
-        let sine = a.leaving_sine((over_a, from_a), c, (over_c, from_c))?;
-        if sine.is_some_and(|sine| sine >= LEAVING_SINE) {
+        let sine = a.leaving_sine((of_a.over, of_a.starts), c, (of_c.over, of_c.starts))?;
+        if sine.is_some_and(|sine| sine >= LEAVING_SINE && between <= sine * near) {
             return Ok(Some(Joint {
-                a: over_a,
-                c: over_c,
+                a: of_a.over,
+                c: of_c.over,
             }));
         }
-        over_a = nearer(over_a, from_a);
-        over_c = nearer(over_c, from_c);
+        of_a = of_a.nearer();
+        of_c = of_c.nearer();
     }
     Ok(None)
 }
@@ -600,6 +651,43 @@ pub(super) fn fitted_base(s: &Surface) -> bool {
         SurfaceKind::OffsetSurface(off) => off.base_surface().net_is_fitted(),
         _ => false,
     }
+}
+
+/// Not upstream (#34749 review): the bound the gap steps hold a curve to a surface by
+/// ([`curve_surface_gap_bound_within`](crate::query::curve_surface_gap::curve_surface_gap_bound_within)):
+/// an upper bound on the distance of `curve` over `interval` from `surface`, worked out no closer
+/// than to a hundredth of `tol` ([`CHORD_BOUND_FLOOR`]), or `None` where none within `within` is
+/// proved. None is where `exact_offset` (a thickened sheet, #29124) would take an offset surface
+/// through a base net that is fitted to its definition ([`fitted_base`]) either: the net's own gap
+/// to the definition is not in that bound, so a bridge or a moved edge end would pass that lies off
+/// the surface by as much.
+///
+/// Pinned by `no_bridge_is_taken_through_a_fitted_base`.
+///
+/// # Errors
+///
+/// Those of the bound.
+fn held_within(
+    kernel: &Kernel,
+    (surface, domain): (&Surface, &Extent2d),
+    (curve, interval): (&BSplineCurve, [f64; 2]),
+    tol: f64,
+    within: f64,
+    exact_offset: bool,
+) -> Result<Option<f64>> {
+    if exact_offset && fitted_base(surface) {
+        return Ok(None);
+    }
+    crate::query::curve_surface_gap::curve_surface_gap_bound_within(
+        kernel,
+        surface,
+        domain,
+        curve,
+        interval,
+        CHORD_BOUND_FLOOR * tol,
+        [within, within],
+        exact_offset,
+    )
 }
 
 /// The most certified boxes [`curve_clears`] takes for one edge before it gives up.
@@ -1821,18 +1909,11 @@ impl OffsetExecutive {
                     // (a fitted base's net is not its definition, and its gap to it is not in the
                     // bound: the edge then stays as it was, #34749 review)
                     let exact = self.create_offset_solid();
-                    let on_face = !(exact && fitted_base(&ext))
-                        && crate::query::curve_surface_gap::curve_surface_gap_bound_within(
-                            kernel,
-                            &ext,
-                            &ext_domain,
-                            &curve,
-                            [joined.min(), joined.max()],
-                            CHORD_BOUND_FLOOR * tol,
-                            [max2(tol, value), max2(tol, value)],
-                            self.create_offset_solid(),
-                        )?
-                        .is_some_and(|g| g <= max2(tol, value));
+                    let within = max2(tol, value);
+                    let part = (&curve, [joined.min(), joined.max()]);
+                    let on_face =
+                        held_within(kernel, (&ext, &ext_domain), part, tol, within, exact)?
+                            .is_some_and(|g| g <= within);
                     // (#34749 review) and on every other face of the edge alike: the edit moves
                     // the curve every one of its faces holds, and the tolerance it raises is the
                     // edge's on each of them
@@ -1854,18 +1935,9 @@ impl OffsetExecutive {
                                 .get_create_extended_surface(kernel, key_g, &surface_g, margin_g)?
                                 .clone();
                             let domain_g = ext_g.natural_uv_domain_with_nurb(kernel)?;
-                            let held = !(exact && fitted_base(&ext_g))
-                                && crate::query::curve_surface_gap::curve_surface_gap_bound_within(
-                                    kernel,
-                                    &ext_g,
-                                    &domain_g,
-                                    &curve,
-                                    [joined.min(), joined.max()],
-                                    CHORD_BOUND_FLOOR * tol,
-                                    [max2(tol, value), max2(tol, value)],
-                                    self.create_offset_solid(),
-                                )?
-                                .is_some_and(|d| d <= max2(tol, value));
+                            let on = (&ext_g, &domain_g);
+                            let held = held_within(kernel, on, part, tol, within, exact)?
+                                .is_some_and(|d| d <= within);
                             if !held {
                                 on_others = false;
                                 break;
@@ -3733,20 +3805,6 @@ fn straight_edge_ends(
     )))
 }
 
-/// Whether the straight `chord` (a gap's bridge from the vertex to the gap's end) lies on
-/// `ext` (the face's extended surface, its parameters `ext_domain`) within `tol` over its
-/// whole length. Three points of it, at its quarters, are dropped onto the surface first:
-/// one farther than `tol` rules the chord out. They cannot rule it in, since a surface can
-/// meet the chord at its ends and at every probe and leave it between them; the chord is on
-/// the surface only where a proved bound on its distance from it over the whole chord,
-/// every rounding counted, is within `tol` (`curve_surface_gap_bound_within`; on a plane the
-/// chord's control points bound it at once, so a chord on a plane stays straight). `false`
-/// where the bound is not proved. `exact_offset` (a thickened sheet, #29124) bounds an offset
-/// surface through its base's exact net.
-///
-/// # Errors
-///
-/// Those of the probes' solves; the bound's unported and cancelled statuses.
 /// Not upstream (#34749): `close_loop_gap`'s bridge where the edge at the gap runs along an
 /// iso-parametric line of the face's surface `ext` (as extended) and the vertex lies on that
 /// line's continuation: the piece of the line from the vertex to the gap's end (`ends`, in
@@ -3846,16 +3904,8 @@ fn iso_bridge(
     }
     // the approximation's own deviation is sampled: the bridge is taken only where a proved
     // bound on its distance from `ext` over its whole length, rounding counted, is within `tol`
-    let bound = crate::query::curve_surface_gap::curve_surface_gap_bound_within(
-        kernel,
-        ext,
-        ext_domain,
-        &bridge,
-        [bridge_ivl.min(), bridge_ivl.max()],
-        CHORD_BOUND_FLOOR * tol,
-        [tol, tol],
-        exact_offset,
-    )?;
+    let part = (&bridge, [bridge_ivl.min(), bridge_ivl.max()]);
+    let bound = held_within(kernel, (ext, ext_domain), part, tol, tol, exact_offset)?;
     Ok(bound.is_some_and(|g| g <= tol).then_some(bridge))
 }
 
@@ -3958,6 +4008,20 @@ fn iso_line(
     Ok(lines)
 }
 
+/// Whether the straight `chord` (a gap's bridge from the vertex to the gap's end) lies on
+/// `ext` (the face's extended surface, its parameters `ext_domain`) within `tol` over its
+/// whole length. Three points of it, at its quarters, are dropped onto the surface first:
+/// one farther than `tol` rules the chord out. They cannot rule it in, since a surface can
+/// meet the chord at its ends and at every probe and leave it between them; the chord is on
+/// the surface only where a proved bound on its distance from it over the whole chord,
+/// every rounding counted, is within `tol` (`curve_surface_gap_bound_within`; on a plane the
+/// chord's control points bound it at once, so a chord on a plane stays straight). `false`
+/// where the bound is not proved. `exact_offset` (a thickened sheet, #29124) bounds an offset
+/// surface through its base's exact net.
+///
+/// # Errors
+///
+/// Those of the probes' solves; the bound's unported and cancelled statuses.
 fn chord_on_surface(
     kernel: &Kernel,
     ext: &Surface,
@@ -3982,16 +4046,8 @@ fn chord_on_surface(
             return Ok(false);
         }
     }
-    let bound = crate::query::curve_surface_gap::curve_surface_gap_bound_within(
-        kernel,
-        ext,
-        ext_domain,
-        chord,
-        [ivl.min(), ivl.max()],
-        CHORD_BOUND_FLOOR * tol,
-        [tol, tol],
-        exact_offset,
-    )?;
+    let part = (chord, [ivl.min(), ivl.max()]);
+    let bound = held_within(kernel, (ext, ext_domain), part, tol, tol, exact_offset)?;
     Ok(bound.is_some_and(|g| g <= tol))
 }
 
@@ -6735,6 +6791,29 @@ mod tests {
         }
     }
 
+    /// (#34749 review) Two curves whose ends lie within a tolerance of their joint, but not at one
+    /// point, can cross far beyond it when they part slowly. The line (10 t, 0, 0) and the line from
+    /// (0, -0.01, 0) to (10, 0.01, 0) part at a sine of 0.002, and cross at (5, 0, 0): within 0.02
+    /// of the origin they have a joint only if that is seen, so there is none. Started as far apart
+    /// but at a right angle, they cross 0.01 from the joint, inside its zone, and the joint stands.
+    #[test]
+    fn two_curves_that_start_apart_are_not_left_out_where_they_cross() {
+        let kernel = Kernel::default();
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::from(spline(&[a, b], 1, &knots));
+        let a = line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        let joints = |c: &Curve| {
+            joints_at(&kernel, (&a, &unit), (c, &unit), Point3::ZERO, 0.02)
+                .unwrap()
+                .map(|found| found.len())
+        };
+        assert_eq!(joints(&line([0.0, -0.01, 0.0], [10.0, 0.01, 0.0])), None);
+        assert_eq!(joints(&line([0.0, -0.01, 0.0], [0.0, 9.0, 0.0])), Some(1));
+        // from one point the slow pair is a joint, as before
+        assert_eq!(joints(&line([0.0, 0.0, 0.0], [10.0, 0.02, 0.0])), Some(1));
+    }
+
     /// The tube's answer for the 10 mm box's bottom right edge, from (10, 0, 0) to (10, 10, 0), on a
     /// new curve through `points`, raised to `r`.
     fn bottom_right_edge_on(points: &[[f64; 3]], knots: &[f64], r: f64) -> bool {
@@ -7065,6 +7144,43 @@ mod tests {
         let plane = Surface::from(plane);
         let plane_domain = plane.natural_uv_domain_with_nurb(&k).unwrap();
         assert!(chord_on_surface(&k, &plane, &plane_domain, &chord, tol, false).unwrap());
+    }
+
+    /// (#34749 review) In a thickened sheet an offset is held to through its base's net. Where that
+    /// net is only fitted to a definition, a chord on the net's offset may lie off the surface by
+    /// the fit's gap, so none is taken there: a chord 0.5 above a flat patch is on the patch's
+    /// offset, and is not proved on the offset of the same patch that says it was swept, though the
+    /// copy the bound is worked out on has the same net and no definition. (In every other shell,
+    /// `exact_offset` off, an offset has no net to be held to and no chord is taken, as before.)
+    #[test]
+    fn no_bridge_is_taken_through_a_fitted_base() {
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::procedural_sweep::ProceduralSweep;
+        let k = Kernel::default();
+        let tol = 1.0e-5;
+        let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let line = |a, b| BSplineCurve::create_line_segment(3, a, b).unwrap();
+        // the profile's `z` is the frame's normal, the world's `x` here (its `x` runs along the path)
+        let (sweep, net) = ProceduralSweep::create_path_exact(
+            &line(at(0.0, 0.0, 0.0), at(0.0, 0.0, 4.0)),
+            &line(at(0.0, 0.0, 0.0), at(0.0, 4.0, 0.0)),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let bare = Surface::from(net);
+        let mut swept = bare.clone();
+        swept.set_sweep_definition(sweep);
+        assert!(swept.net_is_fitted() && !bare.net_is_fitted());
+        let taken = |base: &Surface| {
+            let s = Surface::from(OffsetSurface::new(&k, 0.5, base.clone(), true, 0).unwrap());
+            let z = s.evaluate_point(&k, Point2::new(0.5, 0.5)).unwrap().z;
+            assert!((z.abs() - 0.5).abs() < 1.0e-12, "{z}");
+            let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let chord = line(at(1.0, 1.0, z), at(3.0, 2.0, z));
+            chord_on_surface(&k, &s, &domain, &chord, tol, true).unwrap()
+        };
+        assert!(taken(&bare), "through an exact net");
+        assert!(!taken(&swept), "through a fitted net");
     }
 
     /// Review r4674266697: of a plane's sections through both ends, one held by the plane
