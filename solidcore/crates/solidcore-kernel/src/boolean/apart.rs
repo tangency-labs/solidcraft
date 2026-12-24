@@ -253,35 +253,102 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
     Ok(Some(boxes))
 }
 
-/// A box round each of `groups` (faces of `b`), for finding the groups that may touch: two whose
-/// boxes are disjoint lie farther apart than `b`'s intersection tolerance where every face has a
-/// box ([`proved_face_box`]). A face that has none gives the box of its vertices, so there the
-/// box may be too small. `None` for a group that has neither.
+/// A box round each of `groups` (faces of `b`), for finding the groups that may touch, and
+/// whether two groups touch at a face of each. Two groups whose boxes are disjoint lie farther
+/// apart than `b`'s intersection tolerance where every face has a box ([`proved_face_box`]). A
+/// face that has none gives the box of its vertices, so there the box may be too small. `None`
+/// for a group that has neither.
+///
+/// Two faces touch where they are on one plane, facing each other, or on one cone, sphere or
+/// torus, and their boxes have more than a line in common. Faces on other surfaces are not
+/// compared.
 ///
 /// # Errors
-/// A cancellation.
-pub fn group_boxes(k: &Kernel, b: &Brep, groups: &[Vec<FaceId>]) -> Result<Vec<Option<Extent3d>>> {
+/// A cancellation; those of comparing two faces.
+pub fn group_boxes(
+    k: &Kernel,
+    b: &Brep,
+    groups: &[Vec<FaceId>],
+) -> Result<(Vec<Option<Extent3d>>, bool)> {
     let margin = brep_xsect_tol_3d(k, b, SmallTopoType::NormalSize);
     let mut scratch = None;
     let mut boxes = Vec::new();
+    // the faces with a box each, by group
+    let mut boxed: Vec<Vec<(FaceId, Extent3d)>> = Vec::new();
     for faces in groups {
         let mut held = Extent3d::new();
+        let mut own = Vec::new();
         for &f in faces {
             k.check_cancelled(OP)?;
             if let Some(x) = proved_face_box(k, b, f, &mut scratch)? {
                 held = held.union(&x);
+                own.push((f, x));
                 continue;
             }
             for x in vertex_boxes(b, &[vec![f]])?.unwrap_or_default() {
                 held = held.union(&x);
+                own.push((f, x));
             }
         }
-        boxes.push((!held.has_negative_volume()).then(|| {
-            held.expand_absolute(margin);
-            held
-        }));
+        held.expand_absolute(margin);
+        boxes.push((!own.is_empty() && !held.has_negative_volume()).then_some(held));
+        boxed.push(own);
     }
-    Ok(boxes)
+    let near = |i: usize, j: usize| match (boxes.get(i), boxes.get(j)) {
+        (Some(Some(a)), Some(Some(b))) => !a.are_disjoint(b, 0.0),
+        _ => false,
+    };
+    for (i, ours) in boxed.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        for (j, theirs) in boxed.iter().enumerate().skip(i + 1) {
+            if !near(i, j) {
+                continue;
+            }
+            for (f, at) in ours {
+                for (g, beside) in theirs {
+                    if more_than_a_line(at, beside, margin) && faces_touch(k, b, *f, *g)? {
+                        return Ok((boxes, true));
+                    }
+                }
+            }
+        }
+    }
+    Ok((boxes, false))
+}
+
+/// Whether two boxes come within `margin` of each other and have more in common than that along
+/// two axes.
+fn more_than_a_line(a: &Extent3d, b: &Extent3d, margin: f64) -> bool {
+    let (p, q) = (a.min(), a.max());
+    let (r, s) = (b.min(), b.max());
+    let common = [
+        q.x.min(s.x) - p.x.max(r.x),
+        q.y.min(s.y) - p.y.max(r.y),
+        q.z.min(s.z) - p.z.max(r.z),
+    ];
+    // the boxes are grown by the faces' tolerances
+    common.iter().all(|&c| c > -margin) && common.iter().filter(|&&c| c > 10.0 * margin).count() > 1
+}
+
+/// Whether `f` and `g` lie on one plane and face each other, or lie on one curved analytic
+/// surface.
+fn faces_touch(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
+    use crate::boolean::merge::coincident_edges::{
+        faces_back_to_back_coincident, same_analytic_faces_coincide,
+    };
+    use crate::surface::surface::SurfaceKind;
+    let flat = matches!(
+        b.face(f)?
+            .surface
+            .as_ref()
+            .map(crate::surface::surface::Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    );
+    if flat {
+        faces_back_to_back_coincident(k, b, f, g)
+    } else {
+        same_analytic_faces_coincide(k, b, f, b, g)
+    }
 }
 
 /// Certified union bounding box of closed manifold solid `b` (all solid shells' certified

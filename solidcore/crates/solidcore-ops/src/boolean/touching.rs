@@ -13,7 +13,8 @@
 //!
 //! Solids that don't touch stay together: they are taken in as few bodies as greedy colouring
 //! finds, no two touching solids in one, and those clear of the other operand in one body that
-//! is left alone. Bodies in which no two solids touch are not taken here.
+//! is left alone. Bodies in which no two solids touch at faces are not taken here: the boolean
+//! handles solids that touch along a line or at a point.
 
 use std::collections::BTreeMap;
 
@@ -93,6 +94,8 @@ fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> 
 struct Solids {
     faces: Vec<Vec<FaceId>>,
     boxes: Vec<Option<Extent3d>>,
+    /// Whether two of them touch at a face of each.
+    face_to_face: bool,
 }
 
 /// Whether two boxes come together; not where one is missing.
@@ -107,8 +110,12 @@ impl Solids {
             let Some(faces) = faces_of_solids(b)? else {
                 return Ok(None);
             };
-            let boxes = group_boxes(k, b, &faces)?;
-            Ok(Some(Self { faces, boxes }))
+            let (boxes, face_to_face) = group_boxes(k, b, &faces)?;
+            Ok(Some(Self {
+                faces,
+                boxes,
+                face_to_face,
+            }))
         })
     }
 
@@ -118,11 +125,6 @@ impl Solids {
             self.boxes.get(i).and_then(Option::as_ref),
             self.boxes.get(j).and_then(Option::as_ref),
         )
-    }
-
-    /// Whether two of them may touch.
-    fn any_touch(&self) -> bool {
-        (0..self.boxes.len()).any(|i| (0..i).any(|j| self.touch(i, j)))
     }
 
     /// Which of them come near a solid of `other`, and which don't. One without a box is near.
@@ -203,7 +205,7 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
     let (Some(of_a), Some(of_b)) = (Solids::of(a)?, Solids::of(b)?) else {
         return Ok(None);
     };
-    if !of_a.any_touch() && !of_b.any_touch() {
+    if !of_a.face_to_face && !of_b.face_to_face {
         return Ok(None);
     }
     let ((met_a, clear_a), (met_b, clear_b)) = (of_a.beside(&of_b), of_b.beside(&of_a));
