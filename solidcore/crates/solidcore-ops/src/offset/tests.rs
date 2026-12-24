@@ -18327,6 +18327,324 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
     }
 }
 
+/// A boss of [`footed_boss`]: its outline, counter-clockwise, and which of its corners are
+/// rounded.
+struct Boss {
+    outline: Vec<[f64; 2]>,
+    rounded: Vec<bool>,
+    height: f64,
+}
+
+/// A corner of a boss's outline: its point, the unit directions from it along the side before and
+/// the side after, and the turn of the outline there.
+type BossCorner = ([f64; 2], [f64; 2], [f64; 2], f64);
+
+/// The plate of a [`footed_boss`], from the origin.
+const FOOT_PLATE: [f64; 3] = [60.0, 46.0, 14.0];
+
+impl Boss {
+    /// The 30 x 20 boss, 18 high, in the middle of the plate, its last corner sharp or not.
+    fn block(last_is_round: bool) -> Self {
+        Self {
+            outline: vec![[15.0, 13.0], [45.0, 13.0], [45.0, 33.0], [15.0, 33.0]],
+            rounded: vec![true, true, true, last_is_round],
+            height: 18.0,
+        }
+    }
+
+    /// That boss with 8 x 8 cut off its first corner: two of its corners turn by 45 degrees.
+    fn cut_block() -> Self {
+        Self {
+            outline: vec![
+                [23.0, 13.0],
+                [45.0, 13.0],
+                [45.0, 33.0],
+                [15.0, 33.0],
+                [15.0, 21.0],
+            ],
+            rounded: vec![true; 5],
+            height: 18.0,
+        }
+    }
+
+    /// The corners of the outline.
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn corners(&self) -> Vec<BossCorner> {
+        let n = self.outline.len();
+        (0..n)
+            .map(|i| {
+                let p = self.outline[i];
+                let towards = |q: [f64; 2]| {
+                    let l = (q[0] - p[0]).hypot(q[1] - p[1]);
+                    [(q[0] - p[0]) / l, (q[1] - p[1]) / l]
+                };
+                let (a, b) = (
+                    towards(self.outline[(i + n - 1) % n]),
+                    towards(self.outline[(i + 1) % n]),
+                );
+                (p, a, b, PI - det::acos(a[0] * b[0] + a[1] * b[1]))
+            })
+            .collect()
+    }
+
+    /// `(A, P, K, Q)`: the outline moved out by `s` with sharp corners has the area
+    /// `A + P s + K s^2`, `A` and `P` its own area and length and `K` the sum of `tan(q / 2)`
+    /// over its turns `q` (each corner adds two right triangles of legs `s` and `s tan(q / 2)`);
+    /// rounding its rounded corners to the radius `p` then takes `Q p^2` off, `Q` the sum of
+    /// `tan(q / 2) - q / 2` over them (those two triangles of leg `p`, less the sector).
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn section(&self) -> (f64, f64, f64, f64) {
+        let (mut a, mut p, mut k, mut q) = (0.0, 0.0, 0.0, 0.0);
+        let n = self.outline.len();
+        for (i, (at, _, _, turn)) in self.corners().into_iter().enumerate() {
+            let next = self.outline[(i + 1) % n];
+            a += (at[0] * next[1] - next[0] * at[1]) / 2.0;
+            p += (next[0] - at[0]).hypot(next[1] - at[1]);
+            let t = (turn / 2.0).tan();
+            k += t;
+            if self.rounded[i] {
+                q += t - turn / 2.0;
+            }
+        }
+        (a, p, k, q)
+    }
+
+    /// The volume between the boss's outside moved in by `t` and the plane `t` under the plate's
+    /// top: the boss's own at `t = 0`, its hollow's else. `r` is the radius of its uprights, `f`
+    /// of its foot.
+    ///
+    /// The foot round is the tube of radius `f` about lines `f` outside the walls and `f` over the
+    /// plate, so its inset is the tube of radius `T = f + t` about them. At the depth `T sin(x)`
+    /// under those lines, `x` from 0 to a right angle, it stands `T cos(x)` inside them: the
+    /// section is the outline moved out by `f - T cos(x)`. Round a rounded upright the lines
+    /// are an arc of radius `R = r + f` about the upright's axis, and the section's corner has
+    /// the radius `R - T cos(x)` where that is positive. Where it is not, the tubes along the two
+    /// walls cross before they reach the axis, and the corner is sharp. With `C = T cos(x)` and
+    /// `du = T cos(x) dx`:
+    ///
+    /// `integral of (A + P (f - C) + K (f - C)^2 - Q max(R - C, 0)^2) T cos(x) dx`, where the
+    /// integrals of cos, cos^2 and cos^3 are 1, pi/4 and 2/3, and from `y` (`cos(y) = R / T`, or
+    /// 0) to the right angle `1 - sin(y)`, `(pi/2 - y)/2 - sin(2y)/4` and
+    /// `2/3 - sin(y) + sin(y)^3 / 3`.
+    ///
+    /// Over the lines it is a prism to `t` under the boss's top, its corners of radius
+    /// `r - t`, or sharp.
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn inside(&self, r: f64, f: f64, t: f64) -> f64 {
+        let (a, p, k, q) = self.section();
+        let (big, tube) = (r + f, f + t);
+        let y = if tube > big {
+            det::acos(big / tube)
+        } else {
+            0.0
+        };
+        let s = det::sin(y);
+        let rounded = [
+            1.0 - s,
+            (PI / 2.0 - y) / 2.0 - det::sin(2.0 * y) / 4.0,
+            2.0 / 3.0 - s + s * s * s / 3.0,
+        ];
+        let foot = tube
+            * ((a + p * f + k * f * f) - (p + 2.0 * k * f) * tube * PI / 4.0
+                + k * tube * tube * 2.0 / 3.0
+                - q * (big * big * rounded[0] - 2.0 * big * tube * rounded[1]
+                    + tube * tube * rounded[2]));
+        let corner = (r - t).max(0.0);
+        foot + (a - p * t + k * t * t - q * corner * corner) * (self.height - t - f)
+    }
+
+    /// The volume of the plate with the boss, shelled by `t`, its bottom open or not.
+    fn shelled(&self, r: f64, f: f64, t: f64, open: bool) -> f64 {
+        let [l, w, h] = FOOT_PLATE;
+        let floor = if open { t } else { 2.0 * t };
+        l * w * h + self.inside(r, f, 0.0)
+            - (l - 2.0 * t) * (w - 2.0 * t) * (h - floor)
+            - self.inside(r, f, t)
+    }
+
+    /// The faces, edges and vertices of that shell. The plate has 6, 12 and 8. A boss of `n`
+    /// corners, `m` rounded: `n + m` walls and as many foot faces, a top; `n + m` edges on each
+    /// of its three rings, up its walls and down its foot; `n + m` vertices on each ring. The
+    /// hollow has no upright rounds from `t = r` on (its walls and top have `n` sides), but
+    /// keeps the `m` corners of the foot, three-sided: past `t = r` a mitre runs from the foot of
+    /// each sharp upright down to the corner's apex, at `t = r` the two are one point.
+    fn counts(&self, r: f64, t: f64, open: bool) -> [usize; 3] {
+        let n = self.outline.len();
+        let m = self.rounded.iter().filter(|&&x| x).count();
+        let s = n + m;
+        let outside = [6 + 2 * s + 1, 12 + 5 * s, 8 + 3 * s];
+        let hollow = if t < r {
+            outside
+        } else {
+            let mitres = if t > r { m } else { 0 };
+            // the floor's ring; down the foot; the mitres; the walls' feet; the uprights; the top
+            [
+                6 + 2 * n + m + 1,
+                12 + s + (n + m) + mitres + 3 * n,
+                8 + s + mitres + 2 * n,
+            ]
+        };
+        let mut all = [0; 3];
+        for (sum, (x, y)) in all.iter_mut().zip(outside.into_iter().zip(hollow)) {
+            *sum = x + y;
+        }
+        // (an open bottom leaves a rim in place of two faces)
+        all[0] -= usize::from(open);
+        all
+    }
+}
+
+/// A plate with `boss` joined on it, the boss's chosen uprights rounded by `r`, then its foot by
+/// `f` all round.
+#[allow(clippy::disallowed_methods)] // the test body's pick points
+fn footed_boss(boss: &Boss, r: f64, f: f64) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let floor = FOOT_PLATE[2];
+    let n = boss.outline.len();
+    // (from inside the plate, so that the two overlap)
+    let lines: Vec<Curve> = (0..n)
+        .map(|i| {
+            let (p, q) = (boss.outline[i], boss.outline[(i + 1) % n]);
+            Curve::Line {
+                start: [p[0], p[1], floor - 2.0],
+                end: [q[0], q[1], floor - 2.0],
+            }
+        })
+        .collect();
+    let up = extrude(
+        &lines,
+        [0.0, 0.0, 1.0],
+        boss.height + 2.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let plate = make_box([0.0; 3], FOOT_PLATE).unwrap();
+    let body = crate::boolean::boolean(plate, up, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let corners = boss.corners();
+    let mut uprights = Vec::new();
+    let mut foot = Vec::new();
+    for (i, &(p, a, b, turn)) in corners.iter().enumerate() {
+        let q = boss.outline[(i + 1) % n];
+        foot.push([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, floor]);
+        if boss.rounded[i] {
+            uprights.push(edge_at(&body, [p[0], p[1], floor + 5.0]));
+            // the middle of the round's arc: `r / cos(turn / 2) - r` from the corner, towards
+            // the inside
+            let (x, y) = (a[0] + b[0], a[1] + b[1]);
+            let reach = r * (1.0 / det::cos(turn / 2.0) - 1.0) / x.hypot(y);
+            foot.push([p[0] + x * reach, p[1] + y * reach, floor]);
+        }
+    }
+    blend(&body, Blend::Round, &uprights, &[r], &[], Corners::Filled).unwrap();
+    let foot: Vec<usize> = foot.into_iter().map(|p| edge_at(&body, p)).collect();
+    blend(&body, Blend::Round, &foot, &[f], &[], Corners::Filled).unwrap();
+    body
+}
+
+/// Shells `boss` on its plate by each of `walls`, open at the bottom and closed, and compares the
+/// volume, the counts and the check with the closed forms of [`Boss`]. The misses.
+fn footed_boss_misses(
+    boss: &Boss,
+    r: f64,
+    f: f64,
+    turn: Option<&crate::affine::Matrix>,
+    walls: &[f64],
+) -> Vec<String> {
+    let mut misses = Vec::new();
+    let made = footed_boss(boss, r, f);
+    let [l, w, h] = FOOT_PLATE;
+    let whole = l * w * h + boss.inside(r, f, 0.0);
+    assert!(rel(volume(&made), whole) < 1e-9, "the boss: {whole}");
+    let first = order(&made);
+    for &t in walls {
+        for open in [true, false] {
+            let (body, o) = made.copy_with_order(&first).unwrap();
+            let bottom = body.face_at(&o, [30.0, 23.0, 0.0], 1.0).unwrap().unwrap();
+            if let Some(m) = turn {
+                body.transform(m).unwrap();
+            }
+            let opened = if open { vec![bottom] } else { Vec::new() };
+            if let Err(e) = shell(&body, &o, &opened, -t) {
+                misses.push(format!("wall {t}, open {open}: {e:?}"));
+                continue;
+            }
+            let (want, counts) = (boss.shelled(r, f, t, open), boss.counts(r, t, open));
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            let (got, found) = (volume(&body), body.counts().unwrap());
+            if !body.is_manifold_solid().unwrap()
+                || report.failures != 0
+                || rel(got, want) >= 1e-8
+                || found != counts
+            {
+                misses.push(format!(
+                    "wall {t}, open {open}: {got} for {want}, {found:?} for {counts:?}, {} \
+                     failures {}",
+                    report.failures, report.text
+                ));
+            }
+        }
+    }
+    misses
+}
+
+/// solidcraft#33240: a boss with rounded uprights and a rounded foot, shelled by a wall thinner
+/// than the uprights' radius, as thick, just thicker and much thicker. The hollow's uprights are
+/// sharp from there on, and the corners of its foot keep the part of their tube short of the
+/// uprights' axes ([`Boss::inside`]). The volume runs through the radius without a step: a
+/// wall 1e-4 either side of it changes the volume by the area of the hollow, some 1e4, times
+/// that at most.
+#[test]
+fn a_boss_with_a_rounded_foot_shells_past_its_upright_rounds() {
+    all_fixes();
+    let (boss, r, f) = (Boss::block(true), 4.0, 2.5);
+    let misses = footed_boss_misses(&boss, r, f, None, &[3.9, 4.0, 4.1, 5.5]);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    let [under, at, over] = [r - 1e-4, r, r + 1e-4].map(|t| boss.shelled(r, f, t, true));
+    assert!(
+        under < at && at < over && over - under < 2.0,
+        "{under} {at} {over}"
+    );
+    let misses = footed_boss_misses(&boss, r, f, None, &[r - 1e-4, r + 1e-4]);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    // turned off the axes
+    let turn = crate::affine::rotation([7.0, -3.0, 2.0], [0.48, 0.6, 0.64], 0.7).unwrap();
+    let misses = footed_boss_misses(&boss, r, f, Some(&turn), &[4.0, 5.5]);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// solidcraft#33240: the same with one sharp upright, whose foot is mitred outside and in, and
+/// with two uprights of 45 degrees.
+#[test]
+fn a_boss_with_a_sharp_or_a_slanted_upright_shells_past_its_rounds() {
+    all_fixes();
+    for (name, boss) in [
+        ("sharp", Boss::block(false)),
+        ("slanted", Boss::cut_block()),
+    ] {
+        let misses = footed_boss_misses(&boss, 4.0, 2.5, None, &[4.0, 5.5]);
+        assert!(misses.is_empty(), "{name}: {}", misses.join("\n"));
+    }
+}
+
+/// solidcraft#33240: a wall of 10.5 leaves no hollow in a boss 20 wide, but it does leave one in
+/// the plate under it. That shape is not made here: the shell is refused, and the body stays as
+/// it was.
+#[test]
+fn a_boss_with_a_rounded_foot_too_narrow_for_the_wall_is_left_as_it_is() {
+    all_fixes();
+    let body = footed_boss(&Boss::block(true), 4.0, 2.5);
+    let o = order(&body);
+    let bottom = body.face_at(&o, [30.0, 23.0, 0.0], 1.0).unwrap().unwrap();
+    let (was, counts) = (volume(&body), body.counts().unwrap());
+    assert!(shell(&body, &o, &[bottom], -10.5).is_err());
+    assert_eq!(body.counts().unwrap(), counts);
+    assert!(rel(volume(&body), was) < 1e-12);
+}
+
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
 /// and shelled inward by 3000 mm leaves 0.01 mm inner corner rounds that are 22 m tall.
 /// Re-recognising those inner cylinders through `Cone::is_nurb_surface_cylinder` must keep

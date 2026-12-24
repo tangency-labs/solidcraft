@@ -29,6 +29,7 @@ use super::super::consumed;
 use super::super::covered_recess::{edges_across, outward_normal};
 use crate::curve::curve::Curve;
 use crate::error::EntityRef;
+use crate::geom::attribute::Behavior;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
@@ -92,12 +93,33 @@ pub(super) struct Corner {
     pub(super) blocked: bool,
 }
 
-fn apex_height(rho: f64, d: f64) -> f64 {
+/// An arc whose tube pinches at its axis, as [`cornered`] puts its torus patch back: a rim of a
+/// [`Corner`] in an outset, or the corner of a boss's foot round in an inset
+/// (`foot_corner`), where the tube is the round's own.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::offset::offset_executive) struct PinchedArc {
+    /// The arc's centre on the axis.
+    pub(in crate::offset::offset_executive) centre: Point3,
+    /// The unit axis, from the arc towards the plane the tube touches.
+    pub(in crate::offset::offset_executive) out: Vec3,
+    /// The arc's ends.
+    pub(in crate::offset::offset_executive) ends: [Point3; 2],
+    /// The arc's radius.
+    pub(in crate::offset::offset_executive) rho: f64,
+    /// The tube's radius.
+    pub(in crate::offset::offset_executive) d: f64,
+    /// The face of the source whose attributes the patch carries.
+    pub(in crate::offset::offset_executive) patch: Option<FaceId>,
+}
+
+/// The height of the apex over the arc, `sqrt(d^2 - rho^2)`: where the tube of radius `d` about
+/// the arc of radius `rho` passes the axis.
+pub(in crate::offset::offset_executive) fn apex_height(rho: f64, d: f64) -> f64 {
     (d * d - rho * rho).max(0.0).sqrt()
 }
 
 /// The unit radial direction of `p` from the axis through `c` along unit `a`; `None` on it.
-fn radial(p: Point3, c: Point3, a: Vec3) -> Option<Vec3> {
+pub(in crate::offset::offset_executive) fn radial(p: Point3, c: Point3, a: Vec3) -> Option<Vec3> {
     let off = p - c;
     let w = off - a * off.dot(a);
     let l = w.length();
@@ -106,12 +128,17 @@ fn radial(p: Point3, c: Point3, a: Vec3) -> Option<Vec3> {
 
 /// The sharp corner `K` the arc of radius `rho` about `c` from direction `u0` to `u1` rounds:
 /// where the lines tangent at its ends meet.
-fn sharp_corner(c: Point3, rho: f64, u0: Vec3, u1: Vec3) -> Point3 {
+pub(in crate::offset::offset_executive) fn sharp_corner(
+    c: Point3,
+    rho: f64,
+    u0: Vec3,
+    u1: Vec3,
+) -> Point3 {
     c + (u0 + u1) * (rho / (1.0 + u0.dot(u1)))
 }
 
 /// Whether two boxes share no point.
-fn apart(a: &Extent3d, b: &Extent3d) -> bool {
+pub(in crate::offset::offset_executive) fn apart(a: &Extent3d, b: &Extent3d) -> bool {
     let (a0, a1, b0, b1) = (a.min(), a.max(), b.min(), b.max());
     a1.x < b0.x || b1.x < a0.x || a1.y < b0.y || b1.y < a0.y || a1.z < b0.z || b1.z < a0.z
 }
@@ -362,6 +389,8 @@ struct Edits {
     adds: Vec<(FaceId, EdgeId, Curve)>,
     /// Sheets sewn in.
     sheets: Vec<Brep>,
+    /// Whether the rebuilt faces keep the attributes of those they replace.
+    keep_attributes: bool,
 }
 
 /// The curve of edge `e` with `edits`' moves and swaps: `None` for an edge dropped.
@@ -531,6 +560,18 @@ fn try_chain(
     Ok(left.iter().all(Option::is_none).then_some(out))
 }
 
+/// Gives every face of `made` the attributes of face `f` of `b`, in whose place it is made.
+fn carry_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> Result<()> {
+    for g in bp1::faces(made, None)? {
+        for (_, a) in b.entity_attributes(EntityRef::Face(f)) {
+            if !matches!(a.behavior(), Behavior::Temp) {
+                made.add_attribute(EntityRef::Face(g), a.make_copy())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `b` with `edits` made: the faces to rebuild remade on their surfaces from their loops' edited
 /// curves, the faces to delete gone, the sheets merged, all sewn into a solid; `None` where it
 /// does not close into a manifold solid.
@@ -628,7 +669,7 @@ fn rebuild(k: &mut Kernel, b: &Brep, edits: Edits) -> Result<Option<Brep>> {
     // each rebuilt face made in a B-rep of its own (made in `x`, a loop's curves would go into
     // whichever face of `x` holds its first point), then merged with the sheets
     let mut sheets = Vec::new();
-    for (surface, loops, planar) in made {
+    for (&source, (surface, loops, planar)) in edits.rebuilt.iter().zip(made) {
         let mut fresh = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
         let tol_f = tol;
         fresh.set_editing_enabled(true);
@@ -668,6 +709,9 @@ fn rebuild(k: &mut Kernel, b: &Brep, edits: Edits) -> Result<Option<Brep>> {
         fresh.set_editing_enabled(false);
         fresh.refresh_cached_topology();
         built?;
+        if edits.keep_attributes {
+            carry_attributes(b, source, &mut fresh)?;
+        }
         sheets.push(fresh);
     }
     sheets.extend(edits.sheets);
@@ -811,128 +855,160 @@ fn piece_from(
     Ok(Some(c))
 }
 
-/// `o` (the outset of the sharpened body) with each corner's region added (see the module
-/// notes); `None` where any part of it is not found or it does not close.
+/// The arcs of `corners`' rims, in the outset by `d`.
+pub(super) fn rim_arcs(corners: &[Corner], d: f64) -> Vec<PinchedArc> {
+    let mut arcs = Vec::new();
+    for c in corners {
+        for rim in &c.rims {
+            arcs.push(PinchedArc {
+                centre: rim.centre,
+                out: rim.out,
+                ends: rim.ends,
+                rho: c.rho,
+                d,
+                patch: None,
+            });
+        }
+    }
+    arcs
+}
+
+/// `o` (the outset of the sharpened body, or a shell whose foot corners are mitred) with each
+/// arc's region added (see the module notes), its patch carrying the attributes of its face of
+/// `source`; `None` where any part of it is not found or it does not close.
 #[allow(clippy::too_many_lines)] // one construction, in order
-pub(super) fn cornered(
+pub(in crate::offset::offset_executive) fn cornered(
     k: &mut Kernel,
     o: &Brep,
-    corners: &[Corner],
-    d: f64,
+    arcs: &[PinchedArc],
+    source: Option<&Brep>,
 ) -> Result<Option<Brep>> {
     let tol = o.tolerance().max(1e-9);
-    let mut edits = Edits::default();
-    for c in corners {
-        let rho = c.rho;
+    let mut edits = Edits {
+        keep_attributes: source.is_some(),
+        ..Edits::default()
+    };
+    for rim in arcs {
+        let (rho, d) = (rim.rho, rim.d);
         let h_star = apex_height(rho, d);
         let v_star = det::acos((-rho / d).max(-1.0));
-        for rim in &c.rims {
-            let a = rim.out;
-            let (Some(u0), Some(u1)) = (
-                radial(rim.ends[0], rim.centre, a),
-                radial(rim.ends[1], rim.centre, a),
-            ) else {
-                return Ok(None);
+        let a = rim.out;
+        let (Some(u0), Some(u1)) = (
+            radial(rim.ends[0], rim.centre, a),
+            radial(rim.ends[1], rim.centre, a),
+        ) else {
+            return Ok(None);
+        };
+        let kk = sharp_corner(rim.centre, rho, u0, u1) + a * d;
+        let ends = [rim.ends[0] + a * d, rim.ends[1] + a * d];
+        let centre = rim.centre + a * d;
+        let apex = rim.centre + a * h_star;
+        // the vertex at the sharp corner of the top's offset and its three edges
+        let Some(vk) = o
+            .vertex_list()
+            .iter()
+            .copied()
+            .find(|&v| vertex::point(o, v).is_ok_and(|p| p.distance(kk) <= 10.0 * tol))
+        else {
+            return Ok(None);
+        };
+        let mut at_k: Vec<(EdgeId, Point3)> = Vec::new();
+        for &e in o.edge_list() {
+            let (x, y) = edge::start_end_vertices(o, e)?;
+            let (Some(x), Some(y)) = (x, y) else {
+                continue;
             };
-            let kk = sharp_corner(rim.centre, rho, u0, u1) + a * d;
-            let ends = [rim.ends[0] + a * d, rim.ends[1] + a * d];
-            let centre = rim.centre + a * d;
-            let apex = rim.centre + a * h_star;
-            // the vertex at the sharp corner of the top's offset and its three edges
-            let Some(vk) = o
-                .vertex_list()
-                .iter()
-                .copied()
-                .find(|&v| vertex::point(o, v).is_ok_and(|p| p.distance(kk) <= 10.0 * tol))
-            else {
-                return Ok(None);
-            };
-            let mut at_k: Vec<(EdgeId, Point3)> = Vec::new();
-            for &e in o.edge_list() {
-                let (x, y) = edge::start_end_vertices(o, e)?;
-                let (Some(x), Some(y)) = (x, y) else {
-                    continue;
-                };
-                if x == vk || y == vk {
-                    let other: VertexId = if x == vk { y } else { x };
-                    at_k.push((e, vertex::point(o, other)?));
-                }
+            if x == vk || y == vk {
+                let other: VertexId = if x == vk { y } else { x };
+                at_k.push((e, vertex::point(o, other)?));
             }
-            if at_k.len() != 3 {
-                return Ok(None);
-            }
-            // the lines along the top run from K' towards the arc's ends; the third edge, the
-            // cylinders' common one, runs down
-            let mut lines: [Option<EdgeId>; 2] = [None, None];
-            let mut down = None;
-            for &(e, p) in &at_k {
-                let dir = p - kk;
-                if dir.dot(a).abs() <= 10.0 * tol {
-                    for (slot, end) in lines.iter_mut().zip(ends) {
-                        if (end - kk).unitize()?.dot(dir.unitize()?) > 1.0 - 1e-9 {
-                            *slot = Some(e);
-                        }
-                    }
-                } else if dir.dot(a) < 0.0 {
-                    down = Some(e);
-                }
-            }
-            let ([Some(l0), Some(l1)], Some(bis)) = (lines, down) else {
-                return Ok(None);
-            };
-            // the faces: the top's offset (on both lines) and each line's cylinder
-            let f0 = edge::faces(o, l0, None)?;
-            let f1 = edge::faces(o, l1, None)?;
-            let Some(&top) = f0.iter().find(|f| f1.contains(f)) else {
-                return Ok(None);
-            };
-            let (Some(&cyl0), Some(&cyl1)) = (
-                f0.iter().find(|&&f| f != top),
-                f1.iter().find(|&&f| f != top),
-            ) else {
-                return Ok(None);
-            };
-            edits.moves.push((l0, kk, ends[0]));
-            edits.moves.push((l1, kk, ends[1]));
-            edits.swaps.push((bis, piece_from(k, o, bis, apex, kk)?));
-            edits
-                .adds
-                .push((top, l0, short_arc(centre, rho, ends[0], ends[1])?));
-            // the end meridians: the arcs of radius d about the arc's ends, from the top down
-            // to the apex
-            let meridian = |end: Point3, u: Vec3| -> Result<Curve> {
-                let mut frame = Axis2Placement::IDENTITY;
-                frame.set_canonical(end - a * d, a, u * -1.0)?;
-                Ok(Curve::from(BSplineCurve::create_circle_segment(
-                    3,
-                    &frame,
-                    d,
-                    0.0,
-                    (v_star - core::f64::consts::FRAC_PI_2).to_degrees(),
-                    NurbCircleParam::Quadratic,
-                )?))
-            };
-            edits.adds.push((cyl0, l0, meridian(ends[0], u0)?));
-            edits.adds.push((cyl1, l1, meridian(ends[1], u1)?));
-            for f in [top, cyl0, cyl1] {
-                if !edits.rebuilt.contains(&f) {
-                    edits.rebuilt.push(f);
-                }
-            }
-            // the torus patch: a meridian turned about the axis across the arc, from the end
-            // the turn about `a` leaves towards the other
-            let (from, u_from, to_u) = if a.cross(u0).dot(u1) > 0.0 {
-                (ends[0], u0, u1)
-            } else {
-                (ends[1], u1, u0)
-            };
-            let span = det::acos(u_from.dot(to_u).clamp(-1.0, 1.0)).to_degrees();
-            let section = [meridian(from, u_from)?];
-            let refs: Vec<Option<&Curve>> = section.iter().map(Some).collect();
-            edits
-                .sheets
-                .push(directed::revolve(k, &refs, rim.centre, a, span, false)?);
         }
+        if at_k.len() != 3 {
+            return Ok(None);
+        }
+        // the lines along the top run from K' towards the arc's ends; the third edge, the
+        // cylinders' common one, runs down
+        let mut lines: [Option<EdgeId>; 2] = [None, None];
+        let mut down = None;
+        for &(e, p) in &at_k {
+            let dir = p - kk;
+            if dir.dot(a).abs() <= 10.0 * tol {
+                for (slot, end) in lines.iter_mut().zip(ends) {
+                    // (as far as the arc's end at least)
+                    if (end - kk).unitize()?.dot(dir.unitize()?) > 1.0 - 1e-9
+                        && dir.length() >= end.distance(kk) - 10.0 * tol
+                    {
+                        *slot = Some(e);
+                    }
+                }
+            } else if dir.dot(a) < 0.0 && (p - apex).dot(a) <= 10.0 * tol {
+                // (as far as the apex at least)
+                down = Some((e, p));
+            }
+        }
+        let ([Some(l0), Some(l1)], Some((bis, high))) = (lines, down) else {
+            return Ok(None);
+        };
+        // the faces: the top's offset (on both lines) and each line's cylinder
+        let f0 = edge::faces(o, l0, None)?;
+        let f1 = edge::faces(o, l1, None)?;
+        let Some(&top) = f0.iter().find(|f| f1.contains(f)) else {
+            return Ok(None);
+        };
+        let (Some(&cyl0), Some(&cyl1)) = (
+            f0.iter().find(|&&f| f != top),
+            f1.iter().find(|&&f| f != top),
+        ) else {
+            return Ok(None);
+        };
+        edits.moves.push((l0, kk, ends[0]));
+        edits.moves.push((l1, kk, ends[1]));
+        // (none of it where the apex is its end)
+        let piece = if high.distance(apex) <= tol {
+            None
+        } else {
+            piece_from(k, o, bis, apex, kk)?
+        };
+        edits.swaps.push((bis, piece));
+        edits
+            .adds
+            .push((top, l0, short_arc(centre, rho, ends[0], ends[1])?));
+        // the end meridians: the arcs of radius d about the arc's ends, from the top down
+        // to the apex
+        let meridian = |end: Point3, u: Vec3| -> Result<Curve> {
+            let mut frame = Axis2Placement::IDENTITY;
+            frame.set_canonical(end - a * d, a, u * -1.0)?;
+            Ok(Curve::from(BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                d,
+                0.0,
+                (v_star - core::f64::consts::FRAC_PI_2).to_degrees(),
+                NurbCircleParam::Quadratic,
+            )?))
+        };
+        edits.adds.push((cyl0, l0, meridian(ends[0], u0)?));
+        edits.adds.push((cyl1, l1, meridian(ends[1], u1)?));
+        for f in [top, cyl0, cyl1] {
+            if !edits.rebuilt.contains(&f) {
+                edits.rebuilt.push(f);
+            }
+        }
+        // the torus patch: a meridian turned about the axis across the arc, from the end
+        // the turn about `a` leaves towards the other
+        let (from, u_from, to_u) = if a.cross(u0).dot(u1) > 0.0 {
+            (ends[0], u0, u1)
+        } else {
+            (ends[1], u1, u0)
+        };
+        let span = det::acos(u_from.dot(to_u).clamp(-1.0, 1.0)).to_degrees();
+        let section = [meridian(from, u_from)?];
+        let refs: Vec<Option<&Curve>> = section.iter().map(Some).collect();
+        let mut sheet = directed::revolve(k, &refs, rim.centre, a, span, false)?;
+        if let (Some(source), Some(patch)) = (source, rim.patch) {
+            carry_attributes(source, patch, &mut sheet)?;
+        }
+        edits.sheets.push(sheet);
     }
     rebuild(k, o, edits)
 }

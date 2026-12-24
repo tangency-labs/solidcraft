@@ -469,6 +469,20 @@ the band. A band whose sides do not come out in matching arcs, or beside another
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
 
+The corner of a boss's foot round goes past its own axis in an inset thicker than the round of the
+boss's upright edge (`offset_executive/foot_corner.rs`). The corner is a piece of the torus of
+radii R = r + f and f about the upright's axis, r the upright's radius and f the foot's. Its inset
+is the tube of radius T = f + d about the same arc, which reaches the axis at the depth
+h = √(T² − R²) under the arc's plane once d is past r. Above that depth the insets of the two foot
+cylinders beside it meet over the axis, in a mitre from the end of the sharp upright edge. Below it
+the tube is still nearer than that mitre, and a mitre alone would leave the wall thinner than d. So
+the corner is taken out for the inset, the two cylinders mated across it, and the piece of the tube
+from its apex on the axis down to the floor's inset is put back into the result
+(`tube_pinch/corners.rs`, as at a rounded outset's pinched rims). It is done only where no other
+face's inset can reach that piece, and the result is kept only where no wall measured in it is
+under d (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
+`solidcore-ops/src/offset/tests.rs`).
+
 A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
 edges, two opposite arcs on the corner's cylinder and on the bottom, two ends on the strips
 beside it. Its section is the band's, so it closes at the strips' distance; `rails` decides it on

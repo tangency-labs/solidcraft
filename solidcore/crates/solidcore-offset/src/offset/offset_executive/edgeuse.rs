@@ -1527,6 +1527,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn known_end(&self, vertex: Handle) -> Option<Point3> {
+        match vertex.object {
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
+                self.inner.known_ends.get(&v).copied()
+            }
+            _ => None,
+        }
+    }
+
     fn strip_rails(&self, face: Handle) -> Option<[Handle; 2]> {
         match face.object {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {

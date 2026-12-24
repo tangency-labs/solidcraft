@@ -4433,6 +4433,24 @@ impl OffsetExecutive {
             && self.operation() != OffsetOperation::LocalOperation
         {
             let unmoved = self.shell_faces().to_vec();
+            // Not upstream (solidcraft#33240): nor does the corner of a boss's foot round whose
+            // tube passes its axis, where the caller puts what is left of it back
+            if kernel.foot_corners.mitred() {
+                if let Some(mitred) = super::foot_corner::mitred(
+                    kernel,
+                    original,
+                    id,
+                    self.offset_distance(),
+                    &unmoved,
+                )? {
+                    self.collapsed_faces.push(id);
+                    self.eliminated_strips.insert(id, mitred.rails);
+                    for v in mitred.ends {
+                        self.known_ends.insert(v, mitred.foot);
+                    }
+                    return Ok(());
+                }
+            }
             if let Some(eliminated) = super::eliminated_strip::rails(
                 kernel,
                 original,
@@ -5463,6 +5481,64 @@ pub fn offset_brep_simple(
     original: &mut Brep,
     options: OffsetOptions,
 ) -> Result<Brep> {
+    let mitred = if options.extend_convex_edges {
+        with_foot_corners(kernel, &mut *original, options.distance, &[], |k, b| {
+            offset_brep_plain(k, b, options)
+        })?
+    } else {
+        None
+    };
+    match mitred {
+        Some(made) => Ok(made),
+        None => offset_brep_plain(kernel, original, options),
+    }
+}
+
+/// (not upstream, solidcraft#33240) The inward offset or shell of `original` by `distance`, the
+/// faces `open` left in place, that `make` makes, where a wall thicker than a boss's upright
+/// rounds takes the corners of its foot round past their axes (`foot_corner`): made with those
+/// corners mitred, then with the piece of each that is left put back. `None` where `original` has
+/// no such corner, or that does not go through; the caller then makes it as any other.
+///
+/// # Errors
+///
+/// A cancellation or spent fuel, from any step.
+fn with_foot_corners<B: std::borrow::Borrow<Brep>>(
+    kernel: &mut Kernel,
+    mut original: B,
+    distance: f64,
+    open: &[FaceId],
+    make: impl FnOnce(&mut Kernel, &mut B) -> Result<Brep>,
+) -> Result<Option<Brep>> {
+    // (a part of a body whose own caller puts the corners back)
+    if distance >= 0.0 || kernel.foot_corners.mitred() {
+        return Ok(None);
+    }
+    let arcs = super::foot_corner::foot_arcs(kernel, original.borrow(), -distance, open)?;
+    if arcs.is_empty() {
+        return Ok(None);
+    }
+    kernel.foot_corners.set_mitred(true);
+    let made = make(kernel, &mut original);
+    kernel.foot_corners.set_mitred(false);
+    let Some(made) = super::tube_pinch::or_none(made.map(Some))? else {
+        return Ok(None);
+    };
+    let whole =
+        super::foot_corner::restored(kernel, original.borrow(), &made, &arcs, -distance, open)?;
+    let Some(mut whole) = whole else {
+        return Ok(None);
+    };
+    let grown = update_result_tolerances(kernel, &mut whole);
+    Ok(super::tube_pinch::or_none(grown.map(Some))?.map(|()| whole))
+}
+
+/// [`offset_brep_simple`], every corner of a foot round taken as any other face.
+fn offset_brep_plain(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    options: OffsetOptions,
+) -> Result<Brep> {
     let saved_key = original.key();
     original.set_key(attributes::original_key(EntityRef::Brep(BrepId::from_index(0))).key);
     let mut records = attributes::simple_records(original);
@@ -5648,10 +5724,35 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    if options.offset.extend_convex_edges {
+        let mut seams = SeamReport::default();
+        let mitred =
+            with_foot_corners(kernel, original, options.offset.distance, faces, |k, b| {
+                let made = shell_taking_short_walls(k, b, options, faces)?;
+                seams = made.seams;
+                Ok(made.shell)
+            })?;
+        if let Some(shell) = mitred {
+            // (the faces of the result are numbered afresh)
+            seams.not_restored.clear();
+            return Ok(SimpleShell { shell, seams });
+        }
+    }
+    shell_taking_short_walls(kernel, original, options, faces)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, its foot corners taken as the kernel says: with
+/// the short walls of its inset taken out, then with them left to the merge.
+fn shell_taking_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
@@ -6959,6 +7060,70 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
     use crate::topology::{Faceuse, FaceuseId, Region, Shell};
+
+    /// solidcraft#33240: a boss 24 x 16 x 15 on a plate 50 x 40 x 10, its uprights rounded by 3 and
+    /// its foot by 2 all round, and a post 3 x 3 x 12 beside it where `post` is its corner.
+    fn boss_with_a_rounded_foot(k: &mut Kernel, post: Option<crate::math::Point3>) -> Brep {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::{edge, vertex};
+        let plate = create_box(k, Point3::ZERO, 50.0, 40.0, 10.0).unwrap();
+        let boss = create_box(k, Point3::new(13.0, 12.0, 5.0), 24.0, 16.0, 20.0).unwrap();
+        let mut b = boolean_union(k, plate, boss).unwrap();
+        // the edges strictly inside the plate's outline whose two ends `pick` accepts
+        let edges = |b: &Brep, pick: &dyn Fn(Point3, Point3) -> bool| -> Vec<EdgeId> {
+            b.edges()
+                .ids()
+                .filter(|&e| {
+                    let (s, t) = edge::start_end_vertices(b, e).unwrap();
+                    let [s, t] = [s, t].map(|v| vertex::point(b, v.unwrap()).unwrap());
+                    let inside = |p: Point3| p.x > 1.0 && p.x < 49.0 && p.y > 1.0 && p.y < 39.0;
+                    inside(s) && inside(t) && pick(s, t)
+                })
+                .collect()
+        };
+        let uprights = edges(&b, &|s, t| (s.z - t.z).abs() > 1.0);
+        assert_eq!(uprights.len(), 4);
+        fillet_edges(k, &mut b, &uprights, 3.0, 1, 1, 1.0).unwrap();
+        let foot = edges(&b, &|s, t| s.z.max(t.z) < 10.1);
+        assert_eq!(foot.len(), 8);
+        fillet_edges(k, &mut b, &foot, 2.0, 1, 1, 1.0).unwrap();
+        if let Some(p) = post {
+            let post = create_box(k, p, 3.0, 3.0, 15.0).unwrap();
+            b = boolean_union(k, b, post).unwrap();
+        }
+        b
+    }
+
+    /// solidcraft#33240: the foot corners an inset passes the axes of are found past the wall that
+    /// takes the uprights' rounds away (3), each as the arc of radius 3 + 2 about its upright's
+    /// axis, 2 over the plate, its tube of radius 2 + d. None is found where another face
+    /// may have an inset at one of them: a post 3 beside the first corner's foot.
+    #[test]
+    fn a_boss_foots_corners_are_found_once_the_wall_takes_its_upright_rounds() {
+        use crate::math::Point3;
+        use crate::offset::offset_executive::foot_corner::foot_arcs;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        for wall in [2.9, 3.0] {
+            assert!(foot_arcs(&k, &b, wall, &[]).unwrap().is_empty());
+        }
+        for wall in [3.1, 3.5] {
+            let found = foot_arcs(&k, &b, wall, &[]).unwrap();
+            assert_eq!(found.len(), 4, "wall {wall}");
+            for (x, y) in [(16.0, 15.0), (34.0, 15.0), (16.0, 25.0), (34.0, 25.0)] {
+                let c = Point3::new(x, y, 12.0);
+                let arc = found.iter().find(|a| a.centre.distance(c) < 1e-9);
+                let arc = arc.unwrap_or_else(|| panic!("wall {wall}: no corner at {x}, {y}"));
+                assert!((arc.rho - 5.0).abs() < 1e-9 && (arc.d - 2.0 - wall).abs() < 1e-9);
+                assert!(arc.out.distance(Vec3::new(0.0, 0.0, -1.0)) < 1e-9);
+            }
+        }
+        let b = boss_with_a_rounded_foot(&mut k, Some(Point3::new(6.0, 5.0, 9.0)));
+        assert!(foot_arcs(&k, &b, 3.5, &[]).unwrap().is_empty());
+    }
 
     /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
     /// 0.5 passes; asked again for the same face, base and distance it reads the kept pass

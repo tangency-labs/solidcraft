@@ -956,6 +956,13 @@ pub trait OffsetExecutive<O> {
     fn note_dropped_end(&mut self, original: O, vertex: O) {
         let _ = (original, vertex);
     }
+    /// Not upstream (solidcraft#33240): the point where the offsets of the edges at original
+    /// vertex `vertex` end, worked out ahead, where a face there is taken out and the offsets
+    /// that would cut them only touch them; `None` unless the adapter says so.
+    fn known_end(&self, vertex: O) -> Option<Point3> {
+        let _ = vertex;
+        None
+    }
     /// Not upstream: whether original face `face` is a face of two edges whose offset is
     /// empty, its neighbours' offsets mated across it (`empty_lens`); `false` unless the
     /// adapter says so.
@@ -7344,6 +7351,26 @@ impl OffsetGeometryCreation {
             let mut found = false;
             let mut found_dist = BIG_DOUBLE;
             let mut found_param = 0.0;
+
+            // Not upstream (solidcraft#33240): an end worked out ahead, where it is on the curve
+            if let Some(point) = executive.known_end(base_vertex) {
+                let tol_3d = self.this_approx_tol_3d * 10.0;
+                let known = Self::point_solve(
+                    k,
+                    brep,
+                    curve_3d,
+                    SolverOperation::Minimize,
+                    point,
+                    tol_3d,
+                    Some(tol_3d),
+                    SolutionRequested::All,
+                )?;
+                if !known.is_empty() {
+                    solutions = known;
+                    face_solutions.clear();
+                    crossing_surfaces.clear();
+                }
+            }
 
             // If we have no candidate TrimPoints found by intersecting the 3DCurve with other
             // geometry, get a candidate TrimPoint by dropping the Vertex->Point onto the 3DCurve
