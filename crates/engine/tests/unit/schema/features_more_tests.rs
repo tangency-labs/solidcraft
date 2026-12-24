@@ -94,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "clearance",
             "clearance2",
+            "copies_keep_side",
             "curves",
             "depth",
             "depth2",
