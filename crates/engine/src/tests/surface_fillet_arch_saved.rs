@@ -67,3 +67,68 @@ fn surface_fillets_of_an_arch_saved_by_0_70_0_with_one_foot_rounded_say_it_came_
         near(wall(&mut opened), rebuilt, "rebuilt as built here");
     }
 }
+
+/// The design of `surface-fillet-arch-round-alone-0.70.0.sc`: the arch above (Wall) over a sheet at
+/// z = 0 (Floor, x −8…8, y 2…8), rounded by 0.5 onto it, extended to meet it, with `trim: "none"`,
+/// so that the round is a body of its own beside both sheets; and a surface offset from the round at
+/// x < 0 by 0.1, away from its axis (Beside).
+fn arch_rounded_alone(s: &mut Session) {
+    for (name, curve, body) in [("SW", "w1", "Wall"), ("SF", "f1", "Floor")] {
+        run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        if curve == "w1" {
+            run(s, "sketch.arc.center_point", json!({"center": [0, 1], "start": [5, 1], "sweep": 185, "id": curve}));
+        } else {
+            run(s, "sketch.line", json!({"points": [[-8, 0], [8, 0]], "ids": [curve]}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": name, "curves": [curve], "distance": 6, "body_name": body}));
+    }
+    let (a, b) = (json!({"body": "Wall", "point": [0, 5, 6]}), json!({"body": "Floor", "point": [0, 5, 0]}));
+    run(s, "surface.fillet", json!({"a": a, "b": b, "radius": 0.5, "extend": true, "trim": "none"}));
+    run(s, "surface.offset", json!({"faces": [[-4.6, 5, 0.2]], "distance": 0.1, "body_name": "Beside"}));
+}
+
+/// SolidCraft 0.70.0 saved the fixture from the design above with one round, Body1, at the foot
+/// nearest the floor (x < 0). It turns through π/2 − t with t = asin(1/9), as above, along 6:
+/// 3 (π/2 − t). Beside is that at radius 0.6: 3.6 (π/2 − t). Now the other foot is rounded too
+/// (#36215), and the design is the same mirrored in x = 0 there, so that round has Body1's area; it
+/// is a second body. What 0.70.0 saved comes back as it was, the sheets, the round and what was made
+/// from it, so nothing came out differently and nothing is kept as saved: the open shows the four
+/// saved bodies at first, and the five of the rebuild once it is taken, with no step for Undo. No
+/// message names the body that was added, since the rebuild is compared with the saved bodies alone:
+/// that is so of any feature that makes one more body than it did.
+#[test]
+fn surface_fillet_beside_an_arch_saved_by_0_70_0_with_one_round_opens_with_the_second_added() {
+    let turn = PI / 2.0 - (1.0_f64 / 9.0).det_asin();
+    let saved = [("Beside", 3.6 * turn), ("Body1", 3.0 * turn), ("Floor", 96.0), ("Wall", 30.0 * PI * 185.0 / 180.0)];
+    // Every body's name, area and whether it lies at x > 0, by name.
+    let bodies = |s: &mut Session| -> Vec<(String, f64, bool)> {
+        let m = run(s, "inspect.measure", json!({}));
+        let of = |b: &Value| (b["name"].as_str().unwrap().to_string(), b["area_mm2"].as_f64().unwrap(), b["bbox"]["min"][0].as_f64().unwrap() > 0.0);
+        let mut all: Vec<_> = m["bodies"].as_array().unwrap().iter().map(of).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let check = |got: Vec<(String, f64, bool)>, second: Option<&str>, when: &str| {
+        let mut want: Vec<(&str, f64, bool)> = saved.iter().map(|&(name, area)| (name, area, false)).collect();
+        want.extend(second.map(|name| (name, 3.0 * turn, true)));
+        want.sort_by_key(|body| body.0);
+        let same = got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| g.0 == w.0 && rel(g.1, w.1) < 1e-5 && g.2 == w.2);
+        assert!(same, "{when}: {got:?} against {want:?}");
+    };
+
+    let mut fresh = Session::default();
+    arch_rounded_alone(&mut fresh);
+    check(bodies(&mut fresh), Some("Body2"), "built here");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-arch-round-alone-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    check(bodies(&mut opened), None, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "every saved body came back as it was: {said:?}");
+    // The design has one name for the feature's bodies, Body1, so the second is called after it.
+    check(bodies(&mut opened), Some("Body1 (2)"), "as rebuilt");
+    assert!(opened.execute("edit.undo", &json!({})).is_err(), "nothing was kept as saved, so there is no step to undo");
+    check(bodies(&mut opened), Some("Body1 (2)"), "still as rebuilt");
+}
