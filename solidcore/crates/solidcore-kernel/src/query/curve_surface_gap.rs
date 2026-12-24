@@ -3629,6 +3629,141 @@ pub fn curve_face_gap_bound_capped(
     })
 }
 
+/// The samples along each side of a face's domain that [`curve_face_side_gap_bound`] starts its
+/// search for a nearest point from.
+const SIDE_SAMPLES: usize = 1025;
+
+/// Golden-section steps [`curve_face_side_gap_bound`] takes between a nearest sample's
+/// neighbours: past the resolution of a distance's flat minimum.
+const SIDE_STEPS: usize = 40;
+
+/// An upper bound on the distance from `curve` over `range` to one side of the domain of `face`'s
+/// surface: the side (`u` or `v` at either end of the face's domain) nearest the curve, each
+/// curve point corresponding to its nearest point along that side. For a curve the surface was
+/// built to run along.
+///
+/// The side is part of the surface, so the bound holds for [`curve_face_gap_bound`]'s question
+/// too. That one takes the nearest point anywhere on the face: where the face turns back and
+/// passes by its own side, the nearest points jump between the side and the other sheet, the
+/// curve through them runs across the face in between, and the bound is far larger than the
+/// gap. `None` where the bound is not enclosed.
+///
+/// # Errors
+///
+/// As [`curve_face_gap_bound`].
+pub fn curve_face_side_gap_bound(
+    k: &Kernel,
+    brep: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+) -> Result<Option<f64>> {
+    const GOLDEN: f64 = 0.618_033_988_749_894_8;
+    use crate::curve::curve::Curve;
+    use crate::error::ignored;
+
+    let [lo, hi] = range;
+    if !(lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0) {
+        return Ok(None);
+    }
+    let rec = brep.face(face)?;
+    let Some(surface) = rec.surface.as_ref() else {
+        return Ok(None);
+    };
+    let surface = surface.clone_for_evaluation()?;
+    let domain = &rec.uv_domain;
+    let (min, max) = (domain.min(), domain.max());
+    if !(min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite()) {
+        return Ok(None);
+    }
+    let params = correspondence_params(range);
+    let evaluated = Curve::from(curve.clone_exact());
+    let mut points = Vec::new();
+    for &t in &params {
+        k.check_cancelled(OP)?;
+        let Some(p) =
+            ignored(evaluated.evaluate(k, t, 0, true, false))?.and_then(|d| d.into_iter().next())
+        else {
+            return Ok(None);
+        };
+        points.push(p);
+    }
+    // each side from one corner of the domain to another
+    let sides = [
+        (min, Point2::new(max.x, min.y)),
+        (Point2::new(min.x, max.y), max),
+        (min, Point2::new(min.x, max.y)),
+        (Point2::new(max.x, min.y), max),
+    ];
+    let along = |(a, b): (Point2, Point2), s: f64| {
+        Point2::new(a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s)
+    };
+    let step = 1.0 / ((SIDE_SAMPLES - 1) as f64);
+    // the side whose samples come nearest the curve's ends and points between them
+    let mut best: Option<(f64, (Point2, Point2), Vec<crate::math::Point3>)> = None;
+    for side in sides {
+        k.check_cancelled(OP)?;
+        let mut samples = Vec::new();
+        for i in 0..SIDE_SAMPLES {
+            let Some(q) = ignored(surface.evaluate_point(k, along(side, i as f64 * step)))? else {
+                return Ok(None);
+            };
+            samples.push(q);
+        }
+        let far = points
+            .iter()
+            .step_by(32)
+            .map(|&p| {
+                samples
+                    .iter()
+                    .map(|&q| (q - p).length())
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max);
+        if best.as_ref().is_none_or(|(d, ..)| far < *d) {
+            best = Some((far, side, samples));
+        }
+    }
+    let Some((_, side, samples)) = best else {
+        return Ok(None);
+    };
+    let mut uvs = Vec::new();
+    for &p in &points {
+        k.check_cancelled(OP)?;
+        let (mut at, mut near) = (0.0, f64::INFINITY);
+        for (i, &q) in samples.iter().enumerate() {
+            let d = (q - p).length();
+            if d < near {
+                (at, near) = (i as f64 * step, d);
+            }
+        }
+        let distance = |s: f64| -> Result<Option<f64>> {
+            Ok(ignored(surface.evaluate_point(k, along(side, s)))?.map(|q| (q - p).length()))
+        };
+        let (mut a, mut b) = ((at - step).max(0.0), (at + step).min(1.0));
+        for _ in 0..SIDE_STEPS {
+            let (c, d) = (b - GOLDEN * (b - a), a + GOLDEN * (b - a));
+            let (Some(at_c), Some(at_d)) = (distance(c)?, distance(d)?) else {
+                return Ok(None);
+            };
+            if at_c < at_d {
+                b = d;
+            } else {
+                a = c;
+            }
+        }
+        // (an end of the side is the nearest sample itself, which the search only nears)
+        let found = 0.5 * (a + b);
+        if distance(found)?.is_some_and(|d| d < near) {
+            at = found;
+        }
+        uvs.push(along(side, at));
+    }
+    on_one_side_of_the_seam(k, &surface, domain, &mut uvs)?;
+    gap_over_samples(k, &surface, curve, &params, &uvs, range, floor)
+}
+
 /// [`curve_face_gap_bound`]'s bound over the correspondence through the samples `uvs` at the
 /// curve parameters `params` ([`correspondence`]); `None` where the surface has no net for
 /// them, the interpolation fails or the gap is not enclosed.
@@ -6615,6 +6750,19 @@ fn interpolated_correspondence(params: &[f64], uvs: &[Point2]) -> Option<BSpline
     .ok()
 }
 
+/// The [`CORRESPONDENCE_POINTS`] equally spaced parameters of `[lo, hi]`.
+fn correspondence_params([lo, hi]: [f64; 2]) -> Vec<f64> {
+    (0..CORRESPONDENCE_POINTS)
+        .map(|i| {
+            if i + 1 == CORRESPONDENCE_POINTS {
+                hi
+            } else {
+                lo + (hi - lo) * (i as f64) / ((CORRESPONDENCE_POINTS - 1) as f64)
+            }
+        })
+        .collect()
+}
+
 /// The [`CORRESPONDENCE_POINTS`] equally spaced parameters of `curve` over `[lo, hi]` and the
 /// parameters in `domain` of their nearest points on `surface`; `None` where a nearest point is
 /// not found.
@@ -6635,15 +6783,7 @@ fn correspondence_samples(
     use crate::surface::surface::p5::DropPointOptions;
 
     let evaluated = Curve::from(curve.clone_exact());
-    let params: Vec<f64> = (0..CORRESPONDENCE_POINTS)
-        .map(|i| {
-            if i + 1 == CORRESPONDENCE_POINTS {
-                hi
-            } else {
-                lo + (hi - lo) * (i as f64) / ((CORRESPONDENCE_POINTS - 1) as f64)
-            }
-        })
-        .collect();
+    let params = correspondence_params([lo, hi]);
     // The nearest points are followed from the middle of the curve out to each end, each drop
     // started from its neighbour's: an end on a side of the net collapsed to one point (the apex
     // of a loft between curves that meet there) has every parameter of that side for its nearest
@@ -17422,6 +17562,62 @@ mod tests {
                     "{name} (transposed {transposed}): {g:e} against {d:e}"
                 );
             }
+        }
+    }
+
+    /// A side with a kink, and a face that turns back over it: the side is the polyline
+    /// (0,0,0), (5,0,0), (10,3,0); across `v` the face runs out to `y = 4`, up to the height
+    /// `h(u)` and back over its own side to `y = -4`, with `h` = -0.98, 0.02, 1.02 at the three
+    /// points. The curve is the side moved `d` = 0.02 up, on the same parameter, so it is at
+    /// most `d` from the face. At the middle the sheet coming back passes through the curve, so
+    /// the nearest points are there and not on the side: over them the bound is `|h(u) - d|`,
+    /// 1 at the ends, or larger where they jump back to the side. Bounded along the side, each
+    /// point has the point `d` below it: the answer is `d`. Moved 2 up, a real gap, it is 2.
+    #[test]
+    fn a_side_the_face_turns_back_over_is_bounded_along_the_side() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let floor = 1e-6;
+        let side = [[0.0, 0.0], [5.0, 0.0], [10.0, 3.0]];
+        let heights = [-0.98, 0.02, 1.02];
+        let rows = side
+            .iter()
+            .zip(heights)
+            .map(|(&[x, y], h)| {
+                [(0.0, 0.0), (4.0, 0.0), (4.0, h), (-4.0, h)]
+                    .iter()
+                    .map(|&(out, z)| CPoint::new(x, y + out, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let along = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let across = vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        let net = NlSurface::new(rows, 1, 1, along.clone(), across).unwrap();
+        let mut k = Kernel::default();
+        let (brep, face) = crate::topology::brep::sheet::sheet_on(
+            &mut k,
+            Surface::from(BSplineSurface::from_nurb(net, false)),
+            1e-5,
+        )
+        .unwrap();
+        let lifted = |d: f64| {
+            let points = side
+                .iter()
+                .map(|&[x, y]| CPoint::new(x, y, d, NOW))
+                .collect();
+            let c = NurbCurve::new(points, 1, along.clone()).unwrap();
+            BSplineCurve::from_nurb(c, 3, false)
+        };
+        let whole = curve_face_gap_bound(&k, &brep, face, &lifted(0.02), [0.0, 1.0], floor);
+        assert!(whole.unwrap().is_none_or(|g| g > 0.5));
+        for d in [0.02, 2.0] {
+            let g = curve_face_side_gap_bound(&k, &brep, face, &lifted(d), [0.0, 1.0], floor)
+                .unwrap()
+                .unwrap();
+            assert!(
+                g >= d && g <= d * (1.0 + 2.0 * CLOSE_RELATIVE) + 2.0 * floor,
+                "{g} against {d}"
+            );
         }
     }
 
