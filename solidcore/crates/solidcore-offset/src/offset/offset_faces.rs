@@ -5327,6 +5327,41 @@ impl OffsetFacesExecutive {
         r
     }
 
+    /// Move Draft faces onto their new surfaces ([`Self::move_draft_past_pockets`]).
+    ///
+    /// (solidcraft#38627) A draft that refuses with a cone that leaves a rim too small for the
+    /// body at one end is made again from the body as it was, that cone closed to its point
+    /// ([`closed_to_tips`]). That failing too, the first refusal stands.
+    ///
+    /// [`closed_to_tips`]: crate::offset::draft::closed_to_tips
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_draft_past_pockets`].
+    pub fn move_draft_onto(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+    ) -> Result<()> {
+        // without such a cone, the draft as it always was
+        let tips = match crate::offset::draft::closed_to_tips(k, b, faces, &surfaces) {
+            Ok(tips) => tips,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        let Some(tips) = tips else {
+            return self.move_draft_past_pockets(k, b, faces, surfaces);
+        };
+        self.or_second_try(
+            k,
+            b,
+            |me, k, b| me.move_draft_past_pockets(k, b, faces, surfaces),
+            |me, k, b| me.move_draft_past_pockets(k, b, faces, tips),
+        )
+    }
+
     /// Move Draft faces onto their new surfaces. A certified capped-cylinder
     /// rim transition is rebuilt by slicing instead of extending the old corner.
     ///
@@ -5340,7 +5375,7 @@ impl OffsetFacesExecutive {
     ///
     /// The selected route's error, or a reach refusal if slicing cannot preserve
     /// the input face ancestry and the neutral chord.
-    pub fn move_draft_onto(
+    fn move_draft_past_pockets(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
@@ -5358,11 +5393,28 @@ impl OffsetFacesExecutive {
         if !pockets {
             return self.move_draft_onto_once(k, b, faces, surfaces);
         }
-        let tried = b.with_rollback(
-            |b| self.move_draft_onto_once(k, b, faces, surfaces.clone()),
-            Result::is_ok,
-        );
-        let first = match tried {
+        self.or_second_try(
+            k,
+            b,
+            |me, k, b| me.move_draft_onto_once(k, b, faces, surfaces.clone()),
+            |me, k, b| me.draft_without_pockets(k, b, faces, &surfaces, tol),
+        )
+    }
+
+    /// `first` on the body, and where it refuses `second` on the body as it was. That failing
+    /// too, `first`'s refusal stands and the body is as it came in.
+    ///
+    /// # Errors
+    ///
+    /// `first`'s; a cancelled or unported `second`'s.
+    fn or_second_try(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        first: impl FnOnce(&mut Self, &mut Kernel, &mut Brep) -> Result<()>,
+        second: impl FnOnce(&mut Self, &mut Kernel, &mut Brep) -> Result<()>,
+    ) -> Result<()> {
+        let refused = match b.with_rollback(|b| first(self, k, b), Result::is_ok) {
             Ok(()) => return Ok(()),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(e) => e,
@@ -5371,17 +5423,14 @@ impl OffsetFacesExecutive {
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         self.followed = 0;
-        match b.with_rollback(
-            |b| self.draft_without_pockets(k, b, faces, &surfaces, tol),
-            Result::is_ok,
-        ) {
+        match b.with_rollback(|b| second(self, k, b), Result::is_ok) {
             Ok(()) => Ok(()),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
             Err(_) => {
                 self.refusal = refusal;
                 self.reason = reason;
                 self.followed = followed;
-                Err(first)
+                Err(refused)
             }
         }
     }

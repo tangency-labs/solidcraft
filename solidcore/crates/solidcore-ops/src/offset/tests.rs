@@ -11914,6 +11914,93 @@ mod drafts {
         assert_eq!(c.to_smb(false).unwrap(), before);
     }
 
+    /// solidcraft#38627: a cylinder drafted until its top is a point is a cone, whatever the
+    /// typed angle's rounding leaves there: the exact angle, a radius of a rounding, and one up to
+    /// twice the tolerance either side of 0. At the origin and far out (the issue's parts). Its
+    /// volume is pi R^2 H / 3; a top of radius r changes it by the ratio r / R at most.
+    #[test]
+    fn a_cylinder_drafted_to_a_point_is_a_cone() {
+        all_fixes();
+        let far = [-178_575.0, -200_000.0, -8523.0];
+        let mut wrong = Vec::new();
+        for (r, h, at) in [
+            (5.0, 10.0, [0.0; 3]),
+            (1.2372, 0.8818, [0.0; 3]),
+            (1.2372, 0.8818, [44_547.775, 50_000.0, 34_274.0]),
+            (3.1042, 2.9779, far),
+            (0.1977, 0.2118, [197_205.509, -200_000.0, -107_339.0]),
+            (26.2145, 11.6778, [-41_092.0, 200_000.0, 16_956.243]),
+        ] {
+            for top in [
+                0.0, 1e-12, 1e-10, 1e-8, 1e-6, 5e-6, -1e-12, -1e-8, -1e-6, -9e-6,
+            ] {
+                let c = make_cylinder(at, r, h).unwrap();
+                let o = order(&c);
+                let angle = ((r - top) / h).atan();
+                let made = draft(&c, &o, &[curved(&c, &o)], at, Z, Z, angle);
+                let faces = c.counts().unwrap()[2];
+                let failures = c.check(crate::CheckLevel::All).unwrap().failures;
+                let off = rel(volume(&c), PI * r * r * h / 3.0);
+                if made.is_err() || faces != 2 || failures != 0 || off > 1e-8 + 2.0 * top.abs() / r
+                {
+                    wrong.push(format!(
+                        "R {r} H {h} at {at:?}, top {top}: {made:?}, {faces} faces, {off}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// solidcraft#38627: the draft closes the end it leans in at, wherever that is: the bottom of a
+    /// blind hole, the foot of a boss drafted about its top, and a cone's narrow end.
+    #[test]
+    fn a_draft_to_a_point_closes_a_holes_floor_a_boss_and_a_cone() {
+        all_fixes();
+        let block = make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap();
+        let pin = make_cylinder([20.0, 20.0, 8.0], 3.0, 12.0).unwrap();
+        let block = crate::boolean::boolean(block, pin, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&block);
+        let hole = curved(&block, &o);
+        draft(
+            &block,
+            &o,
+            &[hole],
+            [0.0, 0.0, 20.0],
+            Z,
+            Z,
+            (3.0_f64 / 12.0).atan(),
+        )
+        .unwrap();
+        assert_eq!(block.counts().unwrap()[2], 7);
+        assert!(rel(volume(&block), 32_000.0 - PI * 9.0 * 12.0 / 3.0) < 1e-9);
+
+        let pin = make_cylinder([0.0; 3], 3.0, 12.0).unwrap();
+        let o = order(&pin);
+        draft(
+            &pin,
+            &o,
+            &[curved(&pin, &o)],
+            [0.0, 0.0, 12.0],
+            Z,
+            Z,
+            -(3.0_f64 / 12.0).atan(),
+        )
+        .unwrap();
+        assert_eq!(pin.counts().unwrap()[2], 2);
+        assert!(rel(volume(&pin), PI * 9.0 * 12.0 / 3.0) < 1e-9);
+
+        // r 10 at the base, 8 at the top, 20 tall: the generators turn from 1 in 10 to 1 in 2
+        let cone = make_cone([0.0; 3], 10.0, 8.0, 20.0).unwrap();
+        let o = order(&cone);
+        let turn = 0.5_f64.atan() - 0.1_f64.atan();
+        draft(&cone, &o, &[curved(&cone, &o)], [0.0; 3], Z, Z, turn).unwrap();
+        assert_eq!(cone.counts().unwrap()[2], 2);
+        assert!(rel(volume(&cone), PI * 100.0 * 20.0 / 3.0) < 1e-9);
+    }
+
     /// A cylinder along the pull z whose axis runs parallel to the neutral plane x = c is refused
     /// with what is wrong about it, whether the plane holds the axis (c = 0) or misses it (c = 10),
     /// in the words SolidCraft's draft has given (its `draft_a_cylinder_about_a_plane_*` cases),

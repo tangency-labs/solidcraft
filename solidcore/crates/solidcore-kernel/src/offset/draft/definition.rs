@@ -346,13 +346,13 @@ pub struct ConeDraft {
     pub along: Vec3,
     /// The centre of the cone's circle on the neutral plane.
     pub centre: Point3,
-    v0: f64,
+    pub(super) v0: f64,
     /// The radius on the neutral plane.
     pub r0: f64,
     /// The slope of the radius along the pull.
     pub slope: f64,
-    turned: f64,
-    sense: f64,
+    pub(super) turned: f64,
+    pub(super) sense: f64,
     /// Which way the drafted face leans: away from the axis (+1) or towards it (-1).
     pub lean: f64,
 }
@@ -519,7 +519,7 @@ pub fn cone_draft(
 
 /// Maps a net edit that fails with an operation failure (`SolidError::is_operation_failure`)
 /// to the refusal [`DraftRefusal::ConeCloses`]; any other error is passed on.
-fn cone_edit<T>(r: Result<T>) -> Result<std::result::Result<T, DraftRefusal>> {
+pub(super) fn cone_edit<T>(r: Result<T>) -> Result<std::result::Result<T, DraftRefusal>> {
     match r {
         Ok(v) => Ok(Ok(v)),
         Err(e) if e.is_operation_failure() => Ok(Err(DraftRefusal::ConeCloses)),
@@ -615,7 +615,7 @@ impl Cone {
     /// parameter conventions, but its fitted centres must not redefine that axis.
     /// Use the positive neutral circle as origin and certify both the implicit
     /// support and its UV parametrisation on the edited form.
-    fn drafted_on_source_axis(
+    pub(super) fn drafted_on_source_axis(
         &self,
         k: &Kernel,
         form: BSplineSurface,

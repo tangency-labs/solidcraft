@@ -446,6 +446,74 @@ fn finalize_draft_face(
     Ok(drafted)
 }
 
+/// Not upstream (solidcraft#38627): the face on `source` (a cone or cylinder) of `b` drafted by
+/// `draft` and closed to a point at the end where that leaves a radius within twice the body's
+/// tolerance of 0, with its definition; `None` where it does not come that near one
+/// ([`Cone::drafted_to_its_tip`]). Two points of a rim that small are within reach of each other
+/// at their tolerances: it is no edge the body can hold.
+///
+/// # Errors
+///
+/// Those of the surface's kind and of [`Cone::drafted_to_its_tip`], and those of the
+/// certification that are no failure of the construction.
+fn to_tip(
+    k: &Kernel,
+    b: &Brep,
+    source: &Surface,
+    outward: bool,
+    draft: &Draft,
+) -> Result<Option<Surface>> {
+    let SurfaceKind::Cone(cone) = source.kind_with_nurb(k)? else {
+        return Ok(None);
+    };
+    let reach = 2.0 * b.tolerance();
+    let Some((tipped, closing)) = cone.drafted_to_its_tip(k, outward, draft, reach)? else {
+        return Ok(None);
+    };
+    match finalize_draft_face(k, source, outward, &closing, Surface::from(tipped)) {
+        Ok(tipped) => Ok(Some(tipped)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Not upstream (solidcraft#38627): `surfaces`, those [`draft_surfaces`] gave `faces` of `b`, with
+/// each drafted cone that leaves a rim too small for the body closed to its point ([`to_tip`]);
+/// `None` where there is no such cone.
+///
+/// # Errors
+///
+/// Those of the surfaces' kinds and nets, and of [`to_tip`].
+pub(crate) fn closed_to_tips(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+) -> Result<Option<Vec<Surface>>> {
+    use crate::surface::procedural_blend::BlendRef;
+    let mut all = surfaces.to_vec();
+    let mut any = false;
+    for (&f, surface) in faces.iter().zip(&mut all) {
+        let Some(BlendRef::Draft { draft, .. }) = surface.procedural_blend() else {
+            continue;
+        };
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            continue;
+        };
+        let Some(source) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        if cone.ends_in_a_point()? {
+            continue;
+        }
+        if let Some(tipped) = to_tip(k, b, source, draft.outward(), draft.draft())? {
+            *surface = tipped;
+            any = true;
+        }
+    }
+    Ok(any.then_some(all))
+}
+
 fn prepare_draft_face(
     k: &Kernel,
     b: &Brep,
@@ -461,6 +529,11 @@ fn prepare_draft_face(
     let ready = match surf.kind_with_nurb(k)? {
         SurfaceKind::Cone(c) => match c.drafted_about_plane(k, outward, draft)? {
             Ok(cone) => Surface::from(cone),
+            // (solidcraft#38627) closed by no more than the rounding of its angle
+            Err(DraftRefusal::ConeCloses) => match to_tip(k, b, surf, outward, draft)? {
+                Some(tipped) => return Ok(Ok(PendingDraftFace::Ready(Box::new(tipped)))),
+                None => return Ok(Err(DraftRefusal::ConeCloses)),
+            },
             Err(refusal) => return Ok(Err(refusal)),
         },
         SurfaceKind::Plane(plane) => {
