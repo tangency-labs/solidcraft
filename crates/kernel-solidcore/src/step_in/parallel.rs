@@ -30,6 +30,16 @@ pub(super) enum Source {
     Oriented(Arc<Part>),
 }
 
+impl Source {
+    /// The solid item to read from the file; `None` for a part already read.
+    fn item(&self) -> Option<u64> {
+        match self {
+            Self::Item { item, .. } | Self::LegacyItem { item, .. } => Some(*item),
+            Self::Oriented(_) => None,
+        }
+    }
+}
+
 /// A solid item read and oriented where the file defines it, placed by each of its instances.
 #[derive(Clone)]
 pub(super) struct Part {
@@ -335,7 +345,16 @@ fn job_weight(ex: &Exchange, job: &Job) -> u64 {
     }
 }
 
+/// Read and place one job's body. A file reads the same for every design: always certified,
+/// whatever the design being evaluated on this thread asks for. The recent reads
+/// ([`super::recent`]) are shared between designs, and the queue's threads never had a design's
+/// rigor. Read with [`crate::rigor::Rigor::Fast`], a very inaccurate part got edge tolerances
+/// over the most a body may have, and could then not be measured or worked on.
 pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
+    crate::rigor::with_rigor(crate::rigor::Rigor::Certified, || prepare_certified(ex, job))
+}
+
+fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
     // On a worker thread: the span says which item of the file it reads (#22473); a part read
     // before is placed again, and the import's own span names the file's feature.
     let span = solidcraft_profile::span("import", "step.body");
@@ -688,7 +707,13 @@ fn renumbered() -> Failure {
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
     let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
-    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let (mut canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    // The kernel may answer with a tolerance past the most a record may carry, which would refuse the
+    // whole part for one loose vertex.
+    let raised = canonical.vertices.iter_mut().map(|v| &mut v.tolerance).chain(canonical.edges.iter_mut().map(|e| &mut e.tolerance));
+    for tolerance in raised {
+        *tolerance = tolerance.min(solidcraft_smlib::flat::MAX_TOLERANCE);
+    }
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {
         // Kept as the body's SMLib form, as its first use would make it.
@@ -1115,12 +1140,12 @@ impl Queue {
     }
 
     pub fn take(&mut self, ex: &Exchange, job: &Job) -> Prepared {
-        if let Source::Item { item, .. } = &job.source
-            && let Some(reply) = self.pending.remove(item)
+        if let Some(item) = job.source.item()
+            && let Some(reply) = self.pending.remove(&item)
         {
             // If no worker has started this item yet (e.g. workers are busy on heavier tail
             // parts), steal it from the queue and prepare it here rather than waiting behind them.
-            let stolen = self.shared.0.lock().ok().is_some_and(|mut shared| shared.steal(*item));
+            let stolen = self.shared.0.lock().ok().is_some_and(|mut shared| shared.steal(item));
             if !stolen && let Ok(made) = reply.recv() {
                 return made;
             }
@@ -1228,7 +1253,7 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
 /// next job when it is done with one, so one large late part does not run alone at the tail
 /// (#25383).
 pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepared> {
-    let to_orient = jobs.iter().filter(|j| matches!(j.source, Source::Item { .. })).count();
+    let to_orient = jobs.iter().filter(|j| j.source.item().is_some()).count();
     if to_orient > 1 && workers > 1 {
         let weights: Vec<u64> = jobs.iter().map(|job| job_weight(ex, job)).collect();
         let mut order: Vec<usize> = (0..jobs.len()).collect();
