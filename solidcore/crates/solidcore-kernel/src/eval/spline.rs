@@ -221,8 +221,16 @@ impl EvalCurve {
     /// Past the knot range by no more than rounding, `t` is the range's end; farther out,
     /// `None`.
     pub fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec3>> {
+        self.derivatives_from(t, order, false)
+    }
+
+    /// [`EvalCurve::derivatives`] from the side of `t` named where `t` is a knot: with `below`,
+    /// those of the span that ends there (the curve as it arrives at `t`), else of the span
+    /// that starts there. Elsewhere the two are the same.
+    #[must_use]
+    pub fn derivatives_from(&self, t: f64, order: usize, below: bool) -> Option<Vec<Vec3>> {
         let t = onto_knots(&self.knots, self.degree, self.ctrl.len(), t)?;
-        self.derivs_from(t, order, Side::Left)
+        self.derivs_from(t, order, if below { Side::Right } else { Side::Left })
     }
 
     /// The homogeneous Bézier control points of the curve's piece over `[ta, tb]`, which lies
@@ -263,10 +271,9 @@ impl EvalCurve {
         // The span `ta` lies in: from its start up to, not including, its end. Not the span
         // of the piece's middle: that rounds onto the next knot for a piece ending at it whose
         // start is the float below.
-        let mut span = degree;
-        while span + 1 < count && *knots.get(span + 1)? <= ta {
-            span += 1;
-        }
+        // Searched by halves: a curve is taken apart span by span, so a walk from its first knot
+        // would cost the square of its spans.
+        let mut span = degree + knots.get(degree + 1..count)?.partition_point(|k| *k <= ta);
         // `ta` at the interval's end (`tb` is then too): the last span with any width.
         while span > degree && *knots.get(span)? >= *knots.get(span + 1)? {
             span -= 1;
@@ -321,6 +328,129 @@ impl EvalCurve {
             })
             .collect()
     }
+
+    /// Whether the curve over `[ta, tb]` strays from the straight segment between its own ends
+    /// there by more than `tol`, anywhere. `chord` is that segment as the caller drew it: its
+    /// ends may be off the curve's by a vertex's tolerance, which does not count as straying.
+    ///
+    /// Every knot span is settled on its control points, not on points of the curve, so a bump
+    /// between any points looked at is found. A piece of positive weights lies within the convex
+    /// hull of its control points, and the distance to a segment is largest over a hull at one of
+    /// them: a piece whose control points are all within `tol` is within it. One that starts or
+    /// ends past `tol` strays. Any other is halved, and one still undecided after
+    /// [`MAX_CHORD_HALVINGS`] strays by `tol` to rounding and counts as within. `false` too where
+    /// the control points say nothing: a weight that is not positive, or malformed data.
+    #[must_use]
+    pub fn strays_from_chord(&self, [ta, tb]: [f64; 2], chord: [Vec3; 2], tol: f64) -> bool {
+        let (count, degree) = (self.ctrl.len(), self.degree);
+        if self.nl.is_none() || !(ta < tb) {
+            return false;
+        }
+        let Some(inner) = self.knots.get(degree..=count) else {
+            return false;
+        };
+        // The knot spans `[ta, tb]` runs through, the first and the last.
+        let first = degree + inner.partition_point(|k| *k <= ta).saturating_sub(1);
+        let last = degree + inner.partition_point(|k| *k < tb).saturating_sub(1);
+        let (first, last) = (first.min(count - 1), last.min(count - 1));
+        let Some(near) = self.ctrl.get(first - degree..=last.max(first)) else {
+            return false;
+        };
+        if near
+            .iter()
+            .any(|h| !(h[3] > 0.0 && h[3].is_finite() && h.iter().all(|x| x.is_finite())))
+        {
+            return false;
+        }
+        let within = |cp: &[[f64; 4]], chord: [Vec3; 2]| {
+            cp.iter().all(|h| to_segment(euclid(h), chord) <= tol)
+        };
+        if within(near, chord) {
+            return false;
+        }
+        let mut pieces: Vec<(Vec<[f64; 4]>, u32)> = Vec::new();
+        for span in first..=last {
+            let (Some(&a), Some(&b)) = (self.knots.get(span), self.knots.get(span + 1)) else {
+                continue;
+            };
+            let (a, b) = (a.max(ta), b.min(tb));
+            if !(a < b) {
+                continue;
+            }
+            let Some(piece) = self.bezier(a, b) else {
+                return false;
+            };
+            pieces.push((piece.into_iter().map(|(p, _)| p).collect(), 0));
+        }
+        let ends = [
+            pieces.first().and_then(|(cp, _)| cp.first()),
+            pieces.last().and_then(|(cp, _)| cp.last()),
+        ];
+        let [Some(from), Some(to)] = ends else {
+            return false;
+        };
+        let chord = [euclid(from), euclid(to)];
+        while let Some((cp, depth)) = pieces.pop() {
+            if within(&cp, chord) {
+                continue;
+            }
+            if [cp.first(), cp.last()]
+                .into_iter()
+                .flatten()
+                .any(|h| to_segment(euclid(h), chord) > tol)
+            {
+                return true;
+            }
+            if depth < MAX_CHORD_HALVINGS {
+                let (left, right) = halves(cp);
+                pieces.push((left, depth + 1));
+                pieces.push((right, depth + 1));
+            }
+        }
+        false
+    }
+}
+
+/// The most halvings [`EvalCurve::strays_from_chord`] makes of one knot span's piece.
+const MAX_CHORD_HALVINGS: u32 = 24;
+
+/// The point of a homogeneous control point.
+fn euclid(h: &[f64; 4]) -> Vec3 {
+    Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])
+}
+
+/// The distance from `p` to the segment between `a` and `b`.
+fn to_segment(p: Vec3, [a, b]: [Vec3; 2]) -> f64 {
+    let along = b - a;
+    let length2 = along.len2();
+    let t = if length2 > 0.0 {
+        ((p - a).dot(along) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + along * t)).len()
+}
+
+/// The control points of the two halves of the Bézier piece on `points` (de Casteljau's steps
+/// at the middle).
+fn halves(points: Vec<[f64; 4]>) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let mut level = points;
+    while let (Some(&first), Some(&last)) = (level.first(), level.last()) {
+        left.push(first);
+        right.push(last);
+        level = level
+            .iter()
+            .zip(level.iter().skip(1))
+            .map(|(a, b)| {
+                std::array::from_fn(|i| {
+                    0.5 * (a.get(i).copied().unwrap_or(0.0) + b.get(i).copied().unwrap_or(0.0))
+                })
+            })
+            .collect();
+    }
+    right.reverse();
+    (left, right)
 }
 
 /// A rational tensor B-spline: control point `(i, j)` is `ctrl[j·count[0] + i]`.
