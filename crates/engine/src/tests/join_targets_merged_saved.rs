@@ -27,7 +27,7 @@ fn targets_a_join_merged_in_0_70_0_come_apart_when_its_design_is_opened() {
     assert_eq!(names(&s), ["A"], "shown as saved");
     assert!(rel(volume(&s, "A"), a + b) < 1e-9, "shown as saved: {}", volume(&s, "A"));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("A came out differently"), "{said}");
+    assert!(said.contains("A came out differently") && !said.contains("was not in the design"), "{said}");
     assert_eq!(names(&s), ["A"], "kept as saved, without the rebuilt B beside it");
     assert!(rel(volume(&s, "A"), a + b) < 1e-9, "kept as saved: {}", volume(&s, "A"));
     run(&mut s, "edit.undo", json!({}));
@@ -42,6 +42,7 @@ fn targets_a_join_merged_in_0_70_0_come_apart_when_its_design_is_opened() {
     run(&mut s, "parameters.change", json!({"name": "d5", "expression": "8 mm"}));
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("A came out differently") && said.contains("edited before that was known"), "{said}");
+    assert_eq!(said.matches("was not in the design when it was saved").count(), 1, "B is shown, and said once: {said}");
     assert_eq!(names(&s), ["A", "B"], "shown as edited");
     assert!(rel(volume(&s, "A"), a) < 1e-9, "edited: A {} vs {a}", volume(&s, "A"));
     let lower = b - PI * 20.0 * 20.0 * 2.0;

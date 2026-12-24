@@ -1106,6 +1106,7 @@ fn a_body_that_failed_when_saved_stays_beside_the_kept_one() {
     s.execute("doc.open", &json!({"path": path})).unwrap();
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("Block came out differently"), "{said}");
+    assert!(said.contains("Other (125.000 mm³) was not in the design when it was saved"), "{said}");
     assert_eq!(volumes(&s).len(), 2, "{:?}", volumes(&s));
     assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6, "kept as saved, 40 tall");
     assert!((volume(&s, "Other") - 125.0).abs() < 1e-6);

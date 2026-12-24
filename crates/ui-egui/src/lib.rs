@@ -5942,6 +5942,17 @@ impl SolveApp {
         (self.asks_svg_placement(path) && quiet).then_some(id)
     }
 
+    /// Whether a file is being picked or read, or waits for a question or an open dialog that may
+    /// still read it. The browser keeps every file it was given until this is false.
+    pub fn imports_waiting(&self) -> bool {
+        !self.file_load.idle()
+            || self.file_picker_busy()
+            || self.file_question_open()
+            || self.dialog.is_some()
+            || self.insert_read.is_some()
+            || self.dropped_pick.is_some()
+    }
+
     /// A question is waiting whose answer opens, reloads or imports a file, and so could change
     /// the design shown: a file's import options or mesh unit (shown or waiting), an importer
     /// plugin's form or refusal, a plugin install review, a network access question, save changes,
