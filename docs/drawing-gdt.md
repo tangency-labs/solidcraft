@@ -241,7 +241,8 @@ of `annotation.check`. `suppressed` means that a suppressed or rolled back step 
 comes back with the step, and `lost` that the model no longer has it. A size on one edge then keeps
 the number it was saved with. A dimension between two places gives no number while either is gone,
 and `notes` says so: the design may since have saved one end where it is now and the other where it
-was. Where a later step cut the face or edge in pieces, asking for any piece finds what was saved on
+was. Two places on one face that was projected whole are saved together, so that number stays.
+Where a later step cut the face or edge in pieces, asking for any piece finds what was saved on
 the whole.
 
 The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window

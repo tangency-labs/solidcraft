@@ -17,9 +17,10 @@ use std::collections::BTreeMap;
 use cad_geom::loop_lines::parallel;
 use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension, missing};
-use solidcraft_doc::drawing::dimension::{EdgePick, Status};
+use solidcraft_doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
+use solidcraft_doc::model_ref::ModelEdge;
 use solidcraft_doc::{Document, PlaneRef};
 use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zone, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
@@ -812,6 +813,8 @@ pub struct PlaneNow {
     /// The plane's links whose names find nothing now, each with how it stands: lost, or away with a
     /// suppressed or failed feature.
     links: BTreeMap<String, Status>,
+    /// The dimensions no longer in `sketch`, each with what it was taken from and how that stands.
+    gone: BTreeMap<String, Vec<(ReferenceResult, Status)>>,
 }
 
 impl PlaneNow {
@@ -834,16 +837,24 @@ impl PlaneNow {
     /// A dimension of two is lost when one is: the other coming back with its feature wouldn't bring
     /// the dimension back.
     pub fn status(&self, constraint: &str) -> Status {
-        let Some(c) = self.sketch.constraints.iter().find(|c| c.id == constraint) else {
-            return if self.is_lost(constraint) { Status::Lost(GONE.into(), Vec::new()) } else { Status::Ok };
+        let away: Vec<&Status> = match self.sketch.constraints.iter().find(|c| c.id == constraint) {
+            Some(c) => dimension_links(&self.sketch, c).into_iter().filter_map(|l| self.links.get(&l.id)).collect(),
+            None => {
+                self.gone.get(constraint).into_iter().flatten().map(|(_, status)| status).filter(|status| !matches!(status, Status::Ok)).collect()
+            }
         };
-        let gone: Vec<&Status> = dimension_links(&self.sketch, c).into_iter().filter_map(|l| self.links.get(&l.id)).collect();
-        gone.iter().find(|status| matches!(status, Status::Lost(..))).or(gone.first()).map_or(Status::Ok, |status| (*status).clone())
+        let found = || if self.is_lost(constraint) { Status::Lost(GONE.into(), Vec::new()) } else { Status::Ok };
+        away.iter().find(|status| matches!(status, Status::Lost(..))).or(away.first()).map_or_else(found, |status| (*status).clone())
     }
 
-    /// Where the face or edge link `link` projects stands.
-    pub fn link_status(&self, link: &str) -> Status {
-        self.links.get(link).cloned().unwrap_or(Status::Ok)
+    /// The model faces, edges and corners dimension `constraint` measures, each with how it stands.
+    pub(super) fn measured(&self, constraint: &str) -> Vec<(ReferenceResult, Status)> {
+        if let Some(gone) = self.gone.get(constraint) {
+            return gone.clone();
+        }
+        let Some(c) = self.sketch.constraints.iter().find(|c| c.id == constraint) else { return Vec::new() };
+        let stands = |link: &solidcraft_sketch::Link| self.links.get(&link.id).cloned().unwrap_or(Status::Ok);
+        measured_references(&self.sketch, c).into_iter().map(|(reference, link)| (reference, stands(link))).collect()
     }
 
     /// What dimension `constraint` of `plane` measures now. One that is lost reads what its plane was
@@ -883,13 +894,34 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     for link in sketch.links.iter().filter(|l| l.lost) {
         links.entry(link.id.clone()).or_insert_with(|| stands(link, &link_reference(link).map(|r| r.name).unwrap_or_default()));
     }
-    let is_lost = |saved: &solidcraft_sketch::Constraint| match sketch.constraints.iter().find(|c| c.id == saved.id) {
-        Some(c) => dimension_links(&sketch, c).iter().any(|l| links.contains_key(&l.id)),
-        // What it measures went from an outline that is found again without it.
-        None => true,
+    // The face of a link that is found says nothing of one edge of its outline: the model does.
+    let has = |reference: &ReferenceResult| {
+        let ReferenceResult { body, name, path, .. } = reference.clone();
+        let edge = ModelEdge { origin_feature: body_maker(s, &body).unwrap_or_default(), body, name, path };
+        reference.kind != "edge" || s.doc.finds_one(&s.model, Reference::Edge(&edge))
     };
-    let lost = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && is_lost(c)).map(|c| c.id.clone()).collect();
-    let mut now = PlaneNow { sketch, lost, links };
+    let (mut lost, mut gone) = (Vec::new(), BTreeMap::new());
+    for saved in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+        if let Some(c) = sketch.constraints.iter().find(|c| c.id == saved.id) {
+            if dimension_links(&sketch, c).iter().any(|l| links.contains_key(&l.id)) {
+                lost.push(saved.id.clone());
+            }
+            continue;
+        }
+        // What it measures went from an outline that is found again without it.
+        let mut taken_from: Vec<(ReferenceResult, Status)> = Vec::new();
+        for (reference, link) in measured_references(&plane.sketch, saved) {
+            let status = match links.get(&link.id) {
+                Some(status) => status.clone(),
+                None if has(&reference) => Status::Ok,
+                None => stands(link, &reference.name),
+            };
+            taken_from.push((reference, status));
+        }
+        gone.insert(saved.id.clone(), taken_from);
+        lost.push(saved.id.clone());
+    }
+    let mut now = PlaneNow { sketch, lost, links, gone };
     // Every dimension on a plane is driven: each reads what it measures on the geometry as found
     // now, whether or not the refresh solved the sketch.
     let dimensions = now.sketch.constraints.iter().enumerate().filter(|(_, c)| c.driven && c.kind.is_dimension());
@@ -922,7 +954,7 @@ fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_ske
 /// The model faces, edges and corners dimension `c` of `sketch` measures, by persistent name, each
 /// with the link that projects it. Of a face projected whole it is the edges that `c` is taken from:
 /// a hole's rim there gives the hole's size and place, not the face's.
-pub(super) fn measured_references<'a>(
+fn measured_references<'a>(
     sketch: &'a solidcraft_sketch::Sketch,
     c: &solidcraft_sketch::Constraint,
 ) -> Vec<(ReferenceResult, &'a solidcraft_sketch::Link)> {

@@ -1533,6 +1533,70 @@ fn a_query_keeps_what_is_not_found_and_tells_a_suppressed_step_from_a_lost_one()
     assert!(ids(&hidden) == was && hidden["items"].as_array().unwrap().iter().all(|i| i["hidden"] == true), "{hidden}");
 }
 
+/// #36555: a hole that goes from a face projected whole leaves the face. What was taken from its rim
+/// there, its size and how far the next hole is, stays in the answer with the number it had, and so
+/// does the tolerance on the size: suppressed with the hole's step, lost with it, and found by the rim's
+/// name and by the step. What is on the other hole is as it was.
+#[test]
+fn a_query_keeps_what_is_on_a_face_projected_whole_when_its_hole_goes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box", "name": "Block"}));
+    for (x, radius, name) in [(20, 6, "Left"), (60, 5, "Right")] {
+        let bore = json!({"radius": radius, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": name});
+        run(&mut s, "solid.cylinder", bore);
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"face": [40, 0, 25], "body": "Box"}]}));
+    let rim = |radius: f64| {
+        let round = |c: &&solidcraft_sketch::Curve| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { r, .. } if (r - radius).abs() < 1e-6);
+        s.doc.annotations.planes[0].sketch.curves.iter().find(round).unwrap().id.clone()
+    };
+    let (left, right) = (rim(6.0), rim(5.0));
+    for (entities, kind, text_at) in [
+        (json!([left]), "diameter", [20, 40]),
+        (json!([right]), "diameter", [60, 40]),
+        (json!([format!("{left}.center"), format!("{right}.center")]), "auto", [40, -10]),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": text_at}));
+    }
+    let frames = ["k1", "k2"].map(|size| {
+        let straight =
+            json!({"plane": plane, "controls": {"dimension": size}, "at": [90, 10], "characteristic": "straightness", "tolerance_mm": 0.05});
+        format!("frame/{}", run(&mut s, "annotation.frame.add", straight)["id"])
+    });
+    let size = |k: u32| format!("dimension/{plane}/k{k}");
+    let on_the_left = [size(1), size(3), frames[0].clone()];
+    let name = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["references"][0]["name"].clone();
+    let step = s.doc.features.iter().find(|f| f.name == "Left").unwrap().id;
+    let was = ids(&run(&mut s, "annotation.query", json!({})));
+    assert_eq!(was, [size(1), size(2), size(3), frames[0].clone(), frames[1].clone()]);
+    for (command, word) in [("timeline.suppress", "suppressed"), ("timeline.delete", "lost")] {
+        run(&mut s, command, json!({"feature": "Left"}));
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({}))), was, "{word}");
+        let gone = run(&mut s, "annotation.query", json!({"status": word}));
+        assert_eq!(ids(&gone), on_the_left, "{gone}");
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({"status": "ok"}))), [size(2), frames[1].clone()], "{word}");
+        for item in gone["items"].as_array().unwrap() {
+            // Of the distance only the rim that went, not the other one.
+            let targets = item["targets"].as_array().unwrap();
+            assert_eq!(targets.len(), 1, "{item}");
+            let target = &targets[0];
+            assert_eq!((&target["name"], &target["status"], &target["made_by"]), (&name, &json!(word), &json!(step)), "{item}");
+        }
+        // The size of the hole, and 60 less 20 to the next one.
+        assert_eq!((&gone["items"][0]["nominal"], &gone["items"][1]["nominal"]), (&json!(12.0), &json!(40.0)), "{gone}");
+        for asked in [json!({"on": {"name": name}}), json!({"feature": step})] {
+            assert_eq!(ids(&run(&mut s, "annotation.query", asked.clone())), on_the_left, "{word}, {asked}");
+        }
+        // The other two readings say the same word.
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!(checked["counts"], json!([{"kind": word, "count": 3}]), "{checked}");
+        let listed = run(&mut s, "annotation.list", json!({}));
+        assert_eq!(listed["items"].as_array().unwrap().iter().filter(|i| i["status"] == word).count(), 3, "{listed}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 /// #36555: what is on a plane whose face went says so, each with the plane's finding.
 #[test]
 fn a_query_says_when_the_plane_is_what_is_gone() {

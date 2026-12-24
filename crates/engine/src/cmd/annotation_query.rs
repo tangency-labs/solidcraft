@@ -20,7 +20,7 @@ use solidcraft_doc::persistent_name::{EdgeName, FaceName, same_edge};
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 
 use super::CommandSpec;
-use super::annotation::{PlaneNow, body_maker, dimension_text, has_component, measured_references, plane_now, reference_status, references};
+use super::annotation::{PlaneNow, body_maker, dimension_text, has_component, plane_now, reference_status, references};
 use super::annotation_check::{kind_of, on_plane, plane_finding};
 use super::annotation_rules::faces_between;
 use crate::params::bad;
@@ -69,21 +69,17 @@ struct Row<'a> {
 impl Host<'_> {
     /// What is on the plane, in `annotation.list`'s order.
     fn records(&self) -> impl Iterator<Item = Record<'_>> {
-        let dimensions = self.now.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(Record::Dimension);
-        dimensions.chain(self.plane.datums.iter().map(Record::Datum)).chain(self.plane.frames.iter().map(Record::Frame))
+        self.dimensions().map(Record::Dimension).chain(self.plane.datums.iter().map(Record::Datum)).chain(self.plane.frames.iter().map(Record::Frame))
     }
 
-    fn dimension(&self, constraint: &str) -> Option<&Constraint> {
-        self.now.sketch.constraints.iter().find(|c| c.id == constraint)
+    /// The dimensions the plane was saved with, also one on an edge that is gone from a projected face.
+    fn dimensions(&self) -> impl Iterator<Item = &Constraint> {
+        let saved = self.plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
+        saved.filter_map(move |c| self.now.dimension(self.plane, &c.id).map(|(_, c)| c))
     }
 
     fn dimension_id(&self, constraint: &str) -> String {
         AnnotationId::Dimension { plane: self.plane.id, constraint: constraint.to_owned() }.to_string()
-    }
-
-    /// The model faces, edges and corners dimension `c` measures, each with how it stands.
-    fn measured(&self, c: &Constraint) -> Vec<(ReferenceResult, Status)> {
-        measured_references(&self.now.sketch, c).into_iter().map(|(reference, link)| (reference, self.now.link_status(&link.id))).collect()
     }
 }
 
@@ -167,7 +163,7 @@ impl Row<'_> {
     /// a dimension.
     fn targets(&self, s: &Session) -> Vec<(ReferenceResult, Status)> {
         match (self.record.constraint(), self.record.controls()) {
-            (Some(constraint), _) => self.host.dimension(constraint).map(|c| self.host.measured(c)).unwrap_or_default(),
+            (Some(constraint), _) => self.host.now.measured(constraint),
             (None, Some(controls)) => {
                 let status = reference_status(s, self.host.plane, &self.host.now, controls);
                 references(controls).into_iter().map(|r| (r, status.clone())).collect()
@@ -252,7 +248,7 @@ impl Asked {
     /// distance between two flat faces.
     fn is_measured(&self, s: &Session, host: &Host<'_>, c: &Constraint) -> bool {
         let saved_in = host.plane.component;
-        host.measured(c).iter().any(|(reference, _)| self.is(s, saved_in, reference))
+        host.now.measured(&c.id).iter().any(|(reference, _)| self.is(s, saved_in, reference))
             || (!self.parts.is_empty()
                 && faces_between(s, host.plane, &host.now, &c.id).iter().any(|face| {
                     let found = s.doc.reference_shape(&s.model, Reference::Face(face));
@@ -313,7 +309,7 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
         // The dimensions that measure it, so what is on one of them is asked once.
         let measured: BTreeSet<(u64, &str)> = hosts
             .iter()
-            .flat_map(|h| h.now.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(move |c| (h, c)))
+            .flat_map(|h| h.dimensions().map(move |c| (h, c)))
             .filter(|(h, c)| asked.is_measured(s, h, c))
             .map(|(h, c)| (h.plane.id, c.id.as_str()))
             .collect();

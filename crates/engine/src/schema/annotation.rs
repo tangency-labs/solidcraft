@@ -355,7 +355,7 @@ pub struct ItemResult {
 }
 
 /// One face, edge or corner an annotation references.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ReferenceResult {
     /// `face` or `edge`, or in `annotation.query` `vertex`, a corner a dimension is taken from.
     pub kind: String,
