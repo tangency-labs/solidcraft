@@ -989,6 +989,17 @@ fn helix(
     (knots, net)
 }
 
+/// Whether `p` is a point the motion (checked) leaves in place: one within `tolerance` of a
+/// turn's axis. A slide or a screw leaves none.
+#[must_use]
+pub fn stays(motion: &Motion, p: V, tolerance: f64) -> bool {
+    let Motion::Turn { point, axis, .. } = *motion else {
+        return false;
+    };
+    let r = sub(p, point);
+    norm(sub(r, mul(axis, dot(axis, r)))) <= tolerance
+}
+
 /// The path of `p` under `motion` (checked), on `[0, 1]`: a line for a slide, a rational arc
 /// for a turn, a rational path within `fit` (the body's tolerance) of the helix for a
 /// screw.
@@ -1003,8 +1014,7 @@ pub fn path(motion: &Motion, p: V, tolerance: f64, fit: f64) -> Result<Curve, Re
             end: add(p, by),
         }),
         Motion::Turn { point, axis, angle } => {
-            let r = sub(p, point);
-            if norm(sub(r, mul(axis, dot(axis, r)))) <= tolerance {
+            if stays(motion, p, tolerance) {
                 return Err(Refusal::OnAxis);
             }
             let (knots, homogeneous) = arc(point, axis, angle, p);

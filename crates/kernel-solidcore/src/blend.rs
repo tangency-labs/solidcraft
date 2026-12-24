@@ -301,6 +301,7 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::Over
     solidcraft_smlib::overflow_scope(match overflow {
         FilletOverflow::KeepEdges => solidcraft_smlib::Overflow::KeepEdges,
         FilletOverflow::RollPast => solidcraft_smlib::Overflow::RollPast,
+        FilletOverflow::RideEdges => solidcraft_smlib::Overflow::RideEdges,
     })
 }
 
@@ -697,7 +698,9 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 }
 
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
-/// ([`solidcore_ops::carry_on`]) on this body's operations.
+/// ([`solidcore_ops::carry_on`]) on this body's operations. Where no face builds and the blend with
+/// one carried on was refused for a pin or hole it would remove, that refusal: it names what is in
+/// the way, which the blend's own first failure may not.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
@@ -711,9 +714,18 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     }
     let rec = Faces::of(body)?;
     let steps = CarryOn { body, faces: Some((&rec, e)) };
+    let lost = std::cell::RefCell::new(None);
+    let blend = |carried: &Body| {
+        blend(carried).inspect_err(|e| {
+            let code = crate::failure::code_for(e);
+            if code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
+                lost.borrow_mut().get_or_insert_with(|| (e.clone(), code));
+            }
+        })
+    };
     match solidcore_ops::carry_on(&steps, body, &found, body.size(), blend) {
         Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
-        Ok(None) => Ok(None),
+        Ok(None) => lost.into_inner().map_or(Ok(None), |(e, code)| Err(crate::failure::remember(e, code))),
         Err(f) => Err(carried_on_failure(failed_step(f))),
     }
 }
