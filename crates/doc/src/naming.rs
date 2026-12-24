@@ -1297,16 +1297,33 @@ fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
 /// then the next: how the pieces of one face or edge are numbered, the same on every run
 /// whatever order the kernel gives them in.
 pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
+    let axes = spread_axes(&cs);
+    ordered_along(cs, axes)
+}
+
+/// The world axes, each first in its turn, as [`ordered_along`] takes them.
+pub(crate) const WORLD_AXES: [[[f64; 3]; 3]; 3] = [
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+    [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+];
+
+/// The one of [`WORLD_AXES`] with the longest spread of the centres `cs` first.
+pub(crate) fn spread_axes(cs: &[(usize, Vec3)]) -> [[f64; 3]; 3] {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let key = |c: Vec3| {
-        if ext.x >= ext.y && ext.x >= ext.z {
-            (c.x, c.y, c.z)
-        } else if ext.y >= ext.z {
-            (c.y, c.z, c.x)
-        } else {
-            (c.z, c.x, c.y)
-        }
-    };
+    let [x, y, z] = WORLD_AXES;
+    if ext.x >= ext.y && ext.x >= ext.z {
+        x
+    } else if ext.y >= ext.z {
+        y
+    } else {
+        z
+    }
+}
+
+/// The items of `cs` (index, centre) ordered along the first of `axes`, then the next.
+pub(crate) fn ordered_along(cs: Vec<(usize, Vec3)>, axes: [[f64; 3]; 3]) -> Vec<usize> {
+    let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
     let mut order = cs;
     // Pieces lying almost level along the sort axis differ only in the last bits of their centre:
     // the centre is the mean of a tessellated boundary, and that depends on where the loop's
@@ -1315,13 +1332,12 @@ pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     // keeps its number across runs (solidcraft#569).
     let tol = ext.x.max(ext.y).max(ext.z).max(1.0) * 1e-9;
     let bucket = |c: Vec3| {
-        let k = key(c);
         // Rounding onto the grid, rather than comparing with a tolerance, is what keeps this a
         // total order: `a` and `b` in one bucket and `b` and `c` in the next must not leave `a`
         // and `c` in different ones, or the sort has no order to work with. Since Rust 1.81
         // `sort_by` may panic on a comparator that is not one. Two pieces can still flip when
         // they straddle a bucket edge; that is the price of a key that ignores their low bits.
-        ((k.0 / tol).round() as i64, (k.1 / tol).round() as i64, (k.2 / tol).round() as i64)
+        axes.map(|axis| (cad_geom::vector::dot(c.into(), axis) / tol).round() as i64)
     };
     order.sort_by_key(|a| bucket(a.1));
     order.into_iter().map(|(j, _)| j).collect()
