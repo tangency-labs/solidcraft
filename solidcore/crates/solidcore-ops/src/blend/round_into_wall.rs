@@ -17,6 +17,8 @@
 //! solid (the part within a box round its foot, less the ball) is cut from the part, and carried
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
 
+use solidcore::blend::blend_refusal::chain_continuation;
+use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
     end_points, on_feet, plan, plan_on_spheres, run_no_further, sphere_faces, SphereWall,
     WallColumn, WallPiece,
@@ -100,7 +102,8 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 /// `leaning_only`: build only where a planned wall leans over its face (T-7242), for a blend
 /// refused for no room. `square_runs`: the last answer to the refusal, with the open runs of
 /// walls all square to the face planned too; `None` where none is planned (the build without
-/// them was tried first).
+/// them was tried first). `square_only`: with those runs alone, for a blend refused beside such
+/// a wall and not as running into one: the part's other walls, on which it may end, stay.
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -115,6 +118,7 @@ pub(super) fn blend_into_walls(
     leaning_only: bool,
     split: SplitEnds,
     square_runs: bool,
+    square_only: bool,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -146,7 +150,10 @@ pub(super) fn blend_into_walls(
                 return Ok(Ok(None));
             }
         }
-        let columns = plan(k, b, &picked, size, square_runs)?;
+        let mut columns = plan(k, b, &picked, size, square_runs)?;
+        if square_only {
+            columns.retain(|c| !c.half_spaces.is_empty() && !c.leans());
+        }
         // walls on a sphere: a round's only, and not where there was no room on a flat face. Not
         // in the last answer either: the call before it tried them
         let spheres = if kind == Blend::Round && !leaning_only && !square_runs {
@@ -209,6 +216,7 @@ pub(super) fn blend_into_walls(
         size,
         options,
         split,
+        square_only,
     ) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(Some(built)) => Ok(Some(built)),
@@ -253,6 +261,7 @@ pub(super) fn blend_into_walls(
                     size,
                     options,
                     split,
+                    square_only,
                 ) {
                     Err(e) if spheres.is_empty() => return Err(e),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -266,7 +275,17 @@ pub(super) fn blend_into_walls(
     // walls on a sphere, with the flat faces' columns: only where those alone do not build
     let built = match built {
         None if !spheres.is_empty() => build(
-            &snapshot, &columns, &spheres, &mids, ends, expect, kind, size, options, split,
+            &snapshot,
+            &columns,
+            &spheres,
+            &mids,
+            ends,
+            expect,
+            kind,
+            size,
+            options,
+            split,
+            square_only,
         )?,
         built => built,
     };
@@ -408,7 +427,10 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
 /// walls given back. The body built and the faces the blend made, by index in its face list;
 /// `None` where a sweep or a boolean gives nothing, a wall on a sphere is not carried on, the
 /// edges are not found again or the blend there is refused, or where an edge there runs on past
-/// `ends`, the picked edges' end points ([`run_no_further`]; not asked where `None`).
+/// `ends`, the picked edges' end points ([`run_no_further`]; not asked where `None`). With
+/// `square_only` ([`blend_into_walls`]) the blend must end by itself without the walls: `None`
+/// too where its edge runs on smoothly there (it would be capped square to the edge, not on the
+/// walls) or it cuts the material under them.
 #[allow(clippy::too_many_arguments)]
 fn build(
     snapshot: &Body,
@@ -421,6 +443,7 @@ fn build(
     size: f64,
     options: BlendOptions,
     split: SplitEnds,
+    square_only: bool,
 ) -> Result<Option<(Body, Vec<usize>)>> {
     #[cfg(test)]
     if FAIL_OPEN_RUNS.with(std::cell::Cell::get)
@@ -435,6 +458,8 @@ fn build(
     // what the part has within each column above the face
     let mut without = snapshot.copy()?;
     let mut back = Vec::new();
+    // the material under the walls, which the blend must leave whole (`square_only`)
+    let mut whole = Vec::new();
     // (T-7242) the pieces of the leaning walls' columns, joined to one another as they come
     // (small bodies) and joined to the part once at the end: one boolean with the whole part
     // in place of one per piece
@@ -534,6 +559,9 @@ fn build(
         }
         if let Some(over) = crate::boolean::boolean(snapshot.copy()?, above, BooleanOp::Intersect)?
         {
+            if square_only {
+                whole.push(over.copy()?);
+            }
             if column.half_spaces.is_empty() {
                 back.push(over);
             } else {
@@ -600,6 +628,9 @@ fn build(
                 return Ok(Ok(None));
             }
         }
+        if square_only && chain_continuation(k, b, &found, BAND_CHAIN_TANGENCY)?.is_some() {
+            return Ok(Ok(None));
+        }
         Ok(Ok(Some(at)))
     })??;
     let Some(at) = found else {
@@ -640,6 +671,11 @@ fn build(
         }
         Ok(Ok::<_, Error>(()))
     })??;
+    for under in whole {
+        if crate::boolean::boolean(under, without.copy()?, BooleanOp::Subtract)?.is_some() {
+            return Ok(None);
+        }
+    }
     // the part's material within each column given back
     let mut out = without;
     for kept in back.into_iter().chain(leaning) {

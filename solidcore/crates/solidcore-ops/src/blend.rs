@@ -5235,6 +5235,7 @@ fn blend_routes(
                 leaning_only,
                 split,
                 false,
+                false,
             ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
@@ -5617,20 +5618,33 @@ fn blend_routes(
             }
             // (tangency-labs/solidcore#3466) last, a blend running into an open run of walls
             // all square to its face, cut off by them ([`round_into_wall::blend_into_walls`]):
-            // after every other answer, which it would otherwise take the place of
+            // after every other answer, which it would otherwise take the place of. Beside
+            // such a wall that runs out into a foot round, the contact line leaves the face
+            // across that round's edge, or the blend fails at the wall
+            let beside = matches!(
+                refused,
+                Error::TooLarge {
+                    why: Some(RoomReason::RailLeavesFace),
+                    ..
+                } | Error::BlendFailed {
+                    class: solidcore::error::ErrorKind::Failed,
+                    ..
+                }
+            );
             let square_runs = matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
-                && matches!(
-                    refused,
-                    Error::FaceClosesToPoint { .. }
-                        | Error::TooLarge {
-                            why: Some(RoomReason::RunsIntoMaterial),
-                            ..
-                        }
-                );
+                && (beside
+                    || matches!(
+                        refused,
+                        Error::FaceClosesToPoint { .. }
+                            | Error::TooLarge {
+                                why: Some(RoomReason::RunsIntoMaterial),
+                                ..
+                            }
+                    ));
             if square_runs && !options.square_wall_runs {
                 SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             } else if square_runs {
@@ -5643,7 +5657,7 @@ fn blend_routes(
                     split,
                 };
                 match crate::attempts::run_opt("ops.blend.into_square_walls", || {
-                    square_walls(body, asked, kind, options)
+                    square_walls(body, asked, kind, options, beside)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(
@@ -7092,7 +7106,7 @@ fn full_round_in_turns(
 /// blend of its own on what the ones before it left, so the result is that of a feature per run:
 /// in the body's own edge order, whatever order they were picked in, else the other way round.
 /// `body` takes the result. `None`, `body` untouched, where no such walls are planned or a run
-/// is refused both ways.
+/// is refused both ways. `square_only`: as [`round_into_wall::blend_into_walls`]'s.
 ///
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -7102,6 +7116,7 @@ fn square_walls(
     asked: Asked<'_>,
     kind: Blend,
     options: BlendOptions,
+    square_only: bool,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -7120,7 +7135,16 @@ fn square_walls(
     };
     let Some(run_of) = round_into_wall::separate_square_runs(body, order, edges, size)? else {
         return Ok(round_into_wall::blend_into_walls(
-            body, order, kind, edges, each, options, false, split, true,
+            body,
+            order,
+            kind,
+            edges,
+            each,
+            options,
+            false,
+            split,
+            true,
+            square_only,
         )?
         .map(blended));
     };
