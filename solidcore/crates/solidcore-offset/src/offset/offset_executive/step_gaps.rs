@@ -32,6 +32,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::intersect::IntersectFailure;
 use crate::error::offset::OffsetFailure;
 use crate::error::{EntityRef, Failure, Result, Site, SolidError, TargetEdge, TargetFace};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -4357,11 +4358,12 @@ impl OffsetExecutive {
             Ok(sols.first().is_some_and(|s| s.solution_value <= tol))
         };
 
-        let inside_surf = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<bool> {
+        // how far `pt` is out of the surface along its outward normal
+        let depth = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<Option<f64>> {
             let (Some(ext), Some(dom), Some(&sign)) =
                 (exts.get(idx), doms.get(idx), outward_signs.get(idx))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let sols = global_point_solve_starts(
                 kernel,
@@ -4373,7 +4375,7 @@ impl OffsetExecutive {
                 SolutionRequested::Single,
             )?;
             let Some(sol) = sols.first() else {
-                return Ok(false);
+                return Ok(None);
             };
             let uv = Vec2::new(sol.parameters[0], sol.parameters[1]);
             let foot = ext.evaluate_point(kernel, uv)?;
@@ -4383,10 +4385,10 @@ impl OffsetExecutive {
                 crate::nurbs::knots::Side::Left,
                 crate::nurbs::knots::Side::Left,
             )?;
-            let Ok(n) = (n * sign).unitize() else {
-                return Ok(false);
-            };
-            Ok(n.dot(pt - foot) < -tol)
+            Ok((n * sign).unitize().ok().map(|n| n.dot(pt - foot)))
+        };
+        let inside_surf = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<bool> {
+            Ok(depth(kernel, idx, pt)?.is_some_and(|out| out < -tol))
         };
 
         let triple_point =
@@ -4483,6 +4485,82 @@ impl OffsetExecutive {
             }
             if inside_surf(kernel, d, t_b)? && inside_surf(kernel, bb, t_d)? {
                 return Ok(Some(CornerSplit { b: fb, t_b, t_d }));
+            }
+        }
+        // (#37063) A flat face `a` between two faces that run smoothly into it, and the face
+        // `c` across the corner: the smooth faces leave `a` too slowly for the search above
+        // to tell the two ends of the split apart, or to see either inside the other smooth
+        // face. A smooth edge moves with the flat face as it stands, though, and stays on
+        // both of its faces: each end is where that moved edge meets `c`.
+        for (a, c) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+            for (a, c) in [(a, c), (c, a)] {
+                let (Some(&fa), Some(&fc), Some(&sheet)) =
+                    (faces.get(a), faces.get(c), sheets.get(a))
+                else {
+                    continue;
+                };
+                if pairs.iter().any(|p| p.contains(&fa) && p.contains(&fc)) {
+                    continue;
+                }
+                let Some(SurfaceKind::Plane(plane)) =
+                    b.face(sheet)?.surface.as_ref().map(Surface::kind)
+                else {
+                    continue;
+                };
+                let (origin, normal, _) = plane.is_planar();
+                let Ok(normal) = normal.unitize() else {
+                    continue;
+                };
+                let shift = normal * (origin - p0).dot(normal);
+                let corner = p0 + shift;
+                let along = Axis2Placement::new(shift, Vec3::X, Vec3::Y);
+                if depth(kernel, c, corner)?.is_none_or(|out| out <= tol) {
+                    continue;
+                }
+                let mut ends: Vec<(FaceId, Point3)> = Vec::new();
+                for (&e, pair) in edges.iter().zip(&pairs) {
+                    let [f1, f2] = *pair;
+                    let side = match (f1 == fa, f2 == fa) {
+                        (true, false) => f2,
+                        (false, true) => f1,
+                        _ => continue,
+                    };
+                    let Some(at) = faces.iter().position(|&f| f == side) else {
+                        continue;
+                    };
+                    let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, original, e)?
+                    else {
+                        continue;
+                    };
+                    let mut moved = trimmed;
+                    moved.transform(kernel, &along, None)?;
+                    let ivl = moved.natural_interval();
+                    let mut smooth = true;
+                    for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                        let p = moved.evaluate_point(kernel, ivl.evaluate(t))?;
+                        smooth = smooth && on_surf(kernel, at, p)?;
+                    }
+                    let Some(across) = exts.get(c).filter(|_| smooth) else {
+                        continue;
+                    };
+                    let hits = match crate::intersect::api_intersectors::intersect_curve_surface(
+                        kernel, &moved, across,
+                    ) {
+                        Ok(hits) => hits,
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(_) => continue,
+                    };
+                    let nearest = (hits.points.iter().copied())
+                        .min_by(|p, q| p.distance(corner).total_cmp(&q.distance(corner)));
+                    if let Some(end) = nearest.filter(|p| p.distance(corner) > tol) {
+                        ends.push((side, end));
+                    }
+                }
+                if let [(fb, t_b), (_, t_d)] = ends[..] {
+                    if t_b.distance(t_d) > tol {
+                        return Ok(Some(CornerSplit { b: fb, t_b, t_d }));
+                    }
+                }
             }
         }
         Ok(None)
