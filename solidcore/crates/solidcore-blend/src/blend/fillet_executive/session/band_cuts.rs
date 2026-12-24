@@ -1763,8 +1763,8 @@ fn own_planes(target: &Brep, solver: &SolverObject) -> Result<Option<[FaceId; 2]
 }
 
 /// The sections at the ends of the edge (the stations are the middles of its steps), each taken
-/// only where its ball lies no farther from the station of `found` nearest it than that one from the
-/// next: a solve at a corner of the part can find another ball.
+/// only where its ball lies near that of the station of `found` nearest it, as in [`thin_stations`]:
+/// a solve at a corner of the part can find another ball.
 ///
 /// # Errors
 /// Those of the solves.
@@ -1793,8 +1793,8 @@ fn edge_end_sections(
             continue;
         };
         let [c, _, _] = section.at;
-        let ([n, _, _], [m, _, _]) = (near.at, next.at);
-        if c.distance(n) <= n.distance(m) + target.tolerance() {
+        let ([n, rail, _], [m, _, _]) = (near.at, next.at);
+        if c.distance(n) <= FOREIGN_REACH * n.distance(m) + n.distance(rail) {
             out.push(FoundSection {
                 t,
                 at: section.at,
