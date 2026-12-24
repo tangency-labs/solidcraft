@@ -843,7 +843,7 @@ fn recertify_in_frame(
     if let Some(far) = super::linear_ball::linear_ball_distance(pb)? {
         let achieved = far + shift;
         if achieved <= bound {
-            return Ok(Some((achieved, None)));
+            return Ok(Tried::Proved((achieved, None)));
         }
     }
     let d = pb.definition();
