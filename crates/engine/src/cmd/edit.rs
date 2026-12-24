@@ -5358,13 +5358,20 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
     }
 }
 
-/// A loft saved before its sections were spaced by points on them (`measured_spacing`, #33625)
-/// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
-/// an edit moves only what it changes. Making the loft again gives it the new spacing.
+/// A loft saved before its sections were spaced by points on them (`measured_spacing`, #33625), or
+/// before it always cut the last of two equally long curves (`steady_halves`, #38790), keeps how it
+/// was made, whatever a redefine changes, its sections and rails too, so an edit moves only what it
+/// changes. Making the loft again gives it the new ways.
 pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     match (before, after) {
-        (FeatureKind::Loft { measured_spacing: was, .. }, FeatureKind::Loft { measured_spacing, .. })
-        | (FeatureKind::SurfaceLoft { measured_spacing: was, .. }, FeatureKind::SurfaceLoft { measured_spacing, .. }) => *measured_spacing = *was,
+        (FeatureKind::Loft { measured_spacing: was, .. }, FeatureKind::Loft { measured_spacing, .. }) => *measured_spacing = *was,
+        (
+            FeatureKind::SurfaceLoft { measured_spacing: was, steady_halves: were, .. },
+            FeatureKind::SurfaceLoft { measured_spacing, steady_halves, .. },
+        ) => {
+            *measured_spacing = *was;
+            *steady_halves = *were;
+        }
         _ => {}
     }
 }

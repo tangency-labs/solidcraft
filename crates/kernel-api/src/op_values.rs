@@ -333,6 +333,11 @@ pub struct LoftShape {
     /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
     /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
     pub homogeneous_spacing: bool,
+    /// Where an open section has fewer curves than another, its longest is cut in half, and of two
+    /// equally long ones always the last. Off, the rounding of their lengths says which, as before
+    /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
+    /// Closed sections are matched the old way whatever it says.
+    pub steady_halves: bool,
 }
 
 impl Default for LoftShape {
@@ -343,6 +348,7 @@ impl Default for LoftShape {
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
             homogeneous_spacing: false,
+            steady_halves: false,
         }
     }
 }

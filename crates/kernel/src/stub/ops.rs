@@ -1609,6 +1609,7 @@ pub fn loft_sheet_square_ends(
     _continuity: [Continuity; 2],
     _crown: [f64; 2],
     _homogeneous_spacing: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }
@@ -2116,6 +2117,7 @@ pub fn loft_sheet_space_with_rails_joined(
     _rails: &[Vec<Vec3>],
     _fit: RailFit,
     _homogeneous_spacing: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails joined")
 }
@@ -2130,6 +2132,7 @@ pub fn loft_sheet_space_connected(
     _connectors: &[Vec<SpaceLoftPoint>],
     _faced: bool,
     _homogeneous_spacing: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet space connected")
 }
@@ -2150,6 +2153,7 @@ pub fn loft_space_shown(
     _sections: &[SpaceLoftSection],
     _joins: &[Vec<bool>],
     _connectors: &[Vec<SpaceLoftPoint>],
+    _steady: bool,
 ) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
     refused("loft space shown")
 }
@@ -2163,6 +2167,7 @@ pub fn loft_space_paired(
     _joins: &[Vec<bool>],
     _connectors: &[Vec<SpaceLoftPoint>],
     _on: (usize, usize, f64),
+    _steady: bool,
 ) -> Result<Option<Vec<SpaceLoftPoint>>> {
     refused("loft space paired")
 }

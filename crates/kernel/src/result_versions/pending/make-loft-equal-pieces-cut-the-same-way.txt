@@ -1,0 +1,1 @@
+make: a new surface loft that cuts one of two equally long curves of an open section to match its other sections always cuts the last, and curves without weights stay so when its sections are matched, whatever the rounding (#38790, #39427)

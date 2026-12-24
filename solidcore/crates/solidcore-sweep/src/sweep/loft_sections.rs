@@ -6721,7 +6721,7 @@ mod tests {
         let given = [at(0.0, first), at(40.0, second)];
         let point = |piece, fraction| SectionPoint { piece, fraction };
         let connectors = [vec![point(0, 0.5), point(0, 0.25)]];
-        let m = open::match_open_loft_sections(&given, &[], &connectors, 100).unwrap();
+        let m = open::match_open_loft_sections(&given, &[], &connectors, 100, false).unwrap();
         sound(&m.sections);
         // Three pieces each: [0, 30], [30, 60], [60, 100] and [0, 20], two halves of the rest.
         assert_eq!(m.sections[0].segs.len(), 3);
@@ -6752,7 +6752,7 @@ mod tests {
             piece: 0,
             fraction: 0.5,
         };
-        let paired = points::paired_points(&given, &[], &[], &[], 0, middle, 100)
+        let paired = points::paired_points(&given, &[], &[], &[], 0, middle, 100, true)
             .unwrap()
             .unwrap();
         assert_eq!(paired.len(), 2);
