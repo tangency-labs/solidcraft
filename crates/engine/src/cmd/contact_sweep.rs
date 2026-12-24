@@ -26,7 +26,9 @@ const MAX_TRIANGLES: usize = 50_000;
 const MAX_WORK: usize = 50_000_000;
 /// Give each pair at a placement a short solid search. Keep this allowance
 /// separate from the triangle work so it cannot use up main's sweep budget.
-const SOLID_GAP_POLLS: usize = 512;
+/// The existing cylinder, bore and box queries use up to about 1,100 polls in
+/// the regression cases. Leave room for placement and trim work.
+const SOLID_GAP_POLLS: usize = 1_536;
 /// Bound the sum of those searches across the sweep, independently of mesh work.
 const SWEEP_SOLID_GAP_POLLS: usize = 256 * 1024;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
