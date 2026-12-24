@@ -31073,6 +31073,8 @@ mod pattern_faces;
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
 mod pattern_members;
+#[path = "eval_pattern_overlap.rs"]
+mod pattern_overlap;
 pub use pattern_members::{pattern_member_catalogue, pattern_member_catalogue_at};
 
 fn pattern_source_at_faces(
@@ -31557,6 +31559,8 @@ struct ReplayBuilt {
     probe_boxes: Vec<Option<solidcraft_geom::Aabb3>>,
     /// Rays along a sketch normal used by [`sketch_hole_dir`]: must stay clear of pending cuts.
     probe_rays: Vec<(Vec3, Vec3)>,
+    /// The frame the copies are made in, when it is not the pattern's own.
+    frame: Option<Mat>,
 }
 
 /// The fewest copies worth blending together: one is blended on its own first, to learn how many
@@ -32612,6 +32616,7 @@ fn replay_planned(
             exits,
             probe_boxes,
             probe_rays,
+            frame,
         })
     }
 
@@ -32863,6 +32868,8 @@ fn replay_planned(
     };
 
     let mut pending: Option<ReplayCutBatch<'_>> = None;
+    // The instances of a Pattern on Path whose cuts overlap, in pairs.
+    let mut overlapping = std::collections::BTreeSet::new();
     // The copies joins of `plan` have joined so far, each with its box (`None`: not known).
     let mut joined: Vec<JoinedCopy> = Vec::new();
     // A pattern that joins its copies joins a new body's copies to it only after the replay
@@ -33651,6 +33658,21 @@ fn replay_planned(
             can_batch && pending.is_some(),
             sources,
         )?;
+        // Copies of a Pattern on Path that overlap where it bends (#31019). Not for a source a Move
+        // carried since: the material it was cut from is no longer where it was.
+        if op == Operation::Cut
+            && let FeatureKind::Pattern { pattern: pattern @ PatternKind::Path { .. }, .. } = &f.kind
+            && features.iter().any(|id| id.0 == src.id)
+            && mats.iter().all(|p| p.slot.transform == Some(p.transform))
+            && let Ok(before) = inputs.before(sources, src)
+        {
+            let _frames = ToolFrames::install(doc, src, st);
+            if let (Ok(before), Ok(now)) = (targets_as_shown(before, &scoped, &targets), targets_as_shown(st, &scoped, &targets)) {
+                let before: Vec<&ModelBody> = miss_scope(&before, &scoped, &targets).collect();
+                let now: Vec<&ModelBody> = miss_scope(&now, &scoped, &targets).collect();
+                overlapping.extend(pattern_overlap::overlapping_instances(pattern, vals, &built, mats, built.frame.as_ref(), &before, &now));
+            }
+        }
         if op == Operation::Join {
             let frame = tools_frame(doc, src);
             joined.extend(built.copies.iter().map(|t| JoinedCopy { bounds: tool_cut_box(&t.body, 0.0), frame, copy: t.clone() }));
@@ -33843,6 +33865,9 @@ fn replay_planned(
     record(&mut previous, &mut produced, st);
     if missed > 0 {
         append_warning(warning, format!("{missed} of {total} cut copies remove no material"));
+    }
+    if let Some(note) = pattern_overlap::overlap_note(&overlapping) {
+        append_warning(warning, note);
     }
     Ok(())
 }
