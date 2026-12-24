@@ -9,11 +9,14 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
 use solidcore::math::det;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::math::CPoint;
+use solidcore::nurbs::srf_basic::Direction;
+use solidcore::nurbs::srf_tool::p2::elevate_degree;
 use solidcore::surface::implicit::Implicit;
 use solidcore::surface::recognise::{analytic_of_form, torus_of, ProvedTorus};
 use solidcore::surface::surface::Surface;
@@ -34,6 +37,18 @@ const W: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// on one span, swept a quarter turn about the tilted axis through `origin`: rows along the
 /// meridian, columns the quarter circle.
 fn revolve(origin: Vec3, meridian: &[(f64, f64, f64)], degree: usize) -> BSplineSurface {
+    let mut u_knots = vec![0.0; degree + 1];
+    u_knots.extend(vec![1.0; degree + 1]);
+    revolve_on(origin, meridian, degree, u_knots)
+}
+
+/// [`revolve`] with the meridian's knots `u_knots`, of as many spans as they give.
+fn revolve_on(
+    origin: Vec3,
+    meridian: &[(f64, f64, f64)],
+    degree: usize,
+    u_knots: Vec<f64>,
+) -> BSplineSurface {
     let (x, y, z) = tilted();
     let rows: Vec<Vec<CPoint>> = meridian
         .iter()
@@ -48,8 +63,6 @@ fn revolve(origin: Vec3, meridian: &[(f64, f64, f64)], degree: usize) -> BSpline
                 .collect()
         })
         .collect();
-    let mut u_knots = vec![0.0; degree + 1];
-    u_knots.extend(vec![1.0; degree + 1]);
     let nurb = solidcore::nurbs::srf_basic::Surface::new(
         rows,
         degree,
@@ -191,7 +204,8 @@ fn a_lemon_form_is_its_torus_past_the_axis() {
     );
     let ring = revolve(centre, &arc(10.0, 0.0, 2.0), 2);
     for (form, major, minor, past) in [(lemon, 10.0, 24.0, true), (ring, 10.0, 2.0, false)] {
-        let found = torus_of(&k, &Surface::from(form)).unwrap();
+        let domain = form.natural_uv_domain();
+        let found = torus_of(&k, &Surface::from(form), &domain).unwrap();
         let Some(ProvedTorus {
             implicit:
                 Implicit::Torus {
@@ -214,6 +228,115 @@ fn a_lemon_form_is_its_torus_past_the_axis() {
     }
 }
 
+/// The torus of `form` over `domain`, as its centre, axis, ring and tube radii and its part.
+fn torus_over(
+    k: &Kernel,
+    form: BSplineSurface,
+    domain: &Extent2d,
+) -> Option<(Vec3, Vec3, f64, f64, bool)> {
+    match torus_of(k, &Surface::from(form), domain).unwrap() {
+        Some(ProvedTorus {
+            implicit:
+                Implicit::Torus {
+                    centre,
+                    axis,
+                    major,
+                    minor,
+                },
+            past_axis,
+        }) => Some((centre, axis, major, minor, past_axis)),
+        _ => None,
+    }
+}
+
+/// A torus's form raised by one degree along its meridian (u), along its turn (v) and along
+/// both is the same surface, so it is the same torus: the ring torus of
+/// `a_torus_form_is_its_torus` and the lemon of `a_lemon_form_is_its_torus_past_the_axis`,
+/// each with its own radii and part. Raising a degree only adds control points (the NURBS
+/// Book, A5.9), so the form at (3, 2), (2, 3) and (3, 3) holds the circles of degree 2 that
+/// the torus is read off, and the whole raised form is proved on it.
+#[test]
+fn a_torus_form_raised_in_degree_is_the_same_torus() {
+    let k = Kernel::default();
+    let centre = Vec3::new(5.0, -5.0, 100.0);
+    let (s30, c30) = det::sin_cos(30.0_f64.to_radians());
+    let lemon = [
+        (14.0, 0.0, 1.0),
+        (14.0, 24.0 * s30 / c30, c30),
+        (
+            -10.0 + 24.0 * (2.0 * c30 * c30 - 1.0),
+            48.0 * s30 * c30,
+            1.0,
+        ),
+    ];
+    for (meridian, major, minor, past) in [
+        (arc(10.0, 0.0, 2.0), 10.0, 2.0, false),
+        (lemon.to_vec(), 10.0, 24.0, true),
+    ] {
+        for (du, dv) in [(1, 0), (0, 1), (1, 1)] {
+            let mut nurb = revolve(centre, &meridian, 2).gw_nurb().unwrap().clone();
+            if du > 0 {
+                nurb = elevate_degree(&nurb, du, Direction::U).unwrap();
+            }
+            if dv > 0 {
+                nurb = elevate_degree(&nurb, dv, Direction::V).unwrap();
+            }
+            assert_eq!(nurb.degrees(), (2 + du, 2 + dv));
+            let form = BSplineSurface::from_nurb(nurb, true);
+            let domain = form.natural_uv_domain();
+            let found = torus_over(&k, form, &domain);
+            let Some((c, axis, m, n, past_axis)) = found else {
+                panic!("raised by ({du}, {dv}): not a torus");
+            };
+            assert!(
+                axis_along(axis) && (c - centre).length() <= 1e-8,
+                "raised by ({du}, {dv}): {found:?}"
+            );
+            assert!(
+                close(m, major, 10.0) && close(n, minor, 10.0) && past_axis == past,
+                "raised by ({du}, {dv}): {found:?}"
+            );
+        }
+    }
+}
+
+/// A form whose meridian is the torus's quarter circle on its first span and a straight run
+/// on its second (from (10, 2) on to (8, 2), across the axis's square at height 2: a flat
+/// ring, not on the torus), joined where the knot 1 is doubled, so each span is its own
+/// Bézier curve. A face on the first span alone, the parameter box u 0 to 1, is the ring
+/// torus of `a_torus_form_is_its_torus`; over the whole form, with the flat ring, it is none.
+#[test]
+fn a_face_on_the_torus_span_of_a_longer_form_is_that_torus() {
+    let k = Kernel::default();
+    let centre = Vec3::new(5.0, -5.0, 100.0);
+    let mut meridian = arc(10.0, 0.0, 2.0);
+    meridian.extend([(9.0, 2.0, 1.0), (8.0, 2.0, 1.0)]);
+    let form = || {
+        revolve_on(
+            centre,
+            &meridian,
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        )
+    };
+    let whole = form().natural_uv_domain();
+    assert_eq!((whole.min().x, whole.max().x), (0.0, 2.0));
+    assert!(torus_over(&k, form(), &whole).is_none());
+    let face = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+    let found = torus_over(&k, form(), &face);
+    let Some((c, axis, major, minor, past_axis)) = found else {
+        panic!("the face's span is not a torus");
+    };
+    assert!(
+        axis_along(axis) && (c - centre).length() <= 1e-8,
+        "{found:?}"
+    );
+    assert!(
+        close(major, 10.0, 10.0) && close(minor, 2.0, 10.0) && !past_axis,
+        "{found:?}"
+    );
+}
+
 /// A torus's form with the middle control point of its meridian moved 1e-6 out is a conic's
 /// arc turned about the axis, not a circle's: within a tolerance that covers the move it is
 /// the torus, and proved, it is none.
@@ -229,7 +352,8 @@ fn a_form_near_a_torus_is_no_torus() {
         !loose.exact && matches!(loose.implicit, Implicit::Torus { .. }),
         "{loose:?}"
     );
-    let proved = torus_of(&k, &Surface::from(form)).unwrap();
+    let domain = form.natural_uv_domain();
+    let proved = torus_of(&k, &Surface::from(form), &domain).unwrap();
     assert!(proved.is_none(), "{proved:?}");
 }
 

@@ -346,10 +346,10 @@ pub struct SplineTorus {
 
 /// The torus face `face` of `record` lies on, where the record holds its surface as a
 /// B-spline or NURBS surface: the kernel's
-/// [`torus_of`](solidcore::surface::recognise::torus_of), read off the surface's circles and
-/// proved on it to the rounding of its stored points. A surface that only comes near a torus
-/// is none. `None` for a face the record holds as another surface, and for a surface proved
-/// on no torus.
+/// [`torus_of`](solidcore::surface::recognise::torus_of) over the face's parameter box, read
+/// off the surface's circles and proved on that part of it to the rounding of its stored
+/// points. A surface that only comes near a torus is none. `None` for a face the record holds
+/// as another surface, and for a surface proved on no torus.
 ///
 /// # Errors
 ///
@@ -369,7 +369,7 @@ pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
     run("face_surface::spline_torus", move |k: &mut Kernel| {
         let made = face_surface(k, &label, None, domain, &[])?;
         Ok(
-            match solidcore::surface::recognise::torus_of(k, &made.surface)? {
+            match solidcore::surface::recognise::torus_of(k, &made.surface, &made.uv_domain)? {
                 Some(solidcore::surface::recognise::ProvedTorus {
                     implicit:
                         Implicit::Torus {

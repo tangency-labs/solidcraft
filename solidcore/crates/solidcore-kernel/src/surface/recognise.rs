@@ -39,12 +39,18 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use std::borrow::Cow;
+
 use crate::error::{Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::matrix::Matrix;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use crate::nurbs::bezier::{degree_reduce_coefs, reduce_degree};
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::surface::implicit::{lies_on, plane_of_net, AnalyticSupport, Implicit, SupportKind};
 use crate::surface::surface::Surface;
 
@@ -198,28 +204,38 @@ pub struct ProvedTorus {
     pub past_axis: bool,
 }
 
-/// The torus the surface `s` is: its NURBS form's own, the torus [`AnalyticSupport::derive`]
-/// reads off the form's rational quadratic circles, proved on the form to the rounding of
-/// its stored points ([`lies_on`]), with numbers within [`NUMBERS_REL`] of its size. These
-/// are [`analytic_of_form`]'s proof and bound for a torus, with no candidate fitted first:
-/// that fit takes only a ring radius above 0, and a lemon's meridian circle has its centre
-/// across the axis. A form that only comes near a torus is none, however near.
+/// The torus the surface `s` is over the parameter box `domain`: its NURBS form cut to the box
+/// ([`BSplineSurface::copy_sub_patch`], which only inserts knots, so the part is the same
+/// surface), and on that part the torus [`AnalyticSupport::derive`] reads off its rational
+/// quadratic circles, proved on it to the rounding of its stored points ([`lies_on`]), with
+/// numbers within [`NUMBERS_REL`] of its size. These are [`analytic_of_form`]'s proof and bound
+/// for a torus, with no candidate fitted first: that fit takes only a ring radius above 0, and
+/// a lemon's meridian circle has its centre across the axis. A form of a higher degree than
+/// (2, 2) has its circles read at degree 2 ([`circles_at_degree_two`]) and the torus read off
+/// them proved on the form itself. A form that only comes near a torus is none, however near;
+/// a box that covers part of a longer form is a torus where that part is one.
 ///
 /// The part of the torus the form lies on is read as the torus's own conventions read it
 /// (`Torus::conventions_on`): a point of the torus is on its tube centre's side exactly where
 /// its distance from the centre, squared, is above `r² − R²`, which is read at the form's
 /// sample point farthest from the axis, the one farthest from where the two parts meet.
 ///
-/// `None` for a surface with no NURBS form, a form with no torus's structure or off the
-/// torus read off it, one that spans no area, and a ring radius or a tube radius that is not
-/// above 0.
+/// `None` for a surface with no NURBS form, a box the form cannot be cut to, a form with no
+/// torus's structure or off the torus read off it, one that spans no area, and a ring radius or
+/// a tube radius that is not above 0.
 ///
 /// # Errors
 ///
 /// Those of making the form; [`SolidError::Unported`] and cancellation from the derivation;
 /// those of [`lies_on`] and of evaluating the form.
-pub fn torus_of(k: &Kernel, s: &Surface) -> Result<Option<ProvedTorus>> {
-    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+pub fn torus_of(k: &Kernel, s: &Surface, domain: &Extent2d) -> Result<Option<ProvedTorus>> {
+    let Some(whole) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+        return Ok(None);
+    };
+    let Ok(form) = whole.copy_sub_patch(domain) else {
+        return Ok(None);
+    };
+    let Some(circles) = circles_at_degree_two(&form)? else {
         return Ok(None);
     };
     let Some((
@@ -230,11 +246,15 @@ pub fn torus_of(k: &Kernel, s: &Surface) -> Result<Option<ProvedTorus>> {
             minor,
         },
         _,
-    )) = structural(k, SupportKind::Torus, &form)?
+    )) = structural(k, SupportKind::Torus, &circles)?
     else {
         return Ok(None);
     };
     if !(major.is_finite() && minor.is_finite() && major > 0.0 && minor > 0.0) {
+        return Ok(None);
+    }
+    // a torus read off circles brought down to degree 2 is proved on the form itself
+    if matches!(circles, Cow::Owned(_)) && !lies_on(&form, &implicit)? {
         return Ok(None);
     }
     let Some(samples) = Samples::of(k, &form)? else {
@@ -261,6 +281,86 @@ pub fn torus_of(k: &Kernel, s: &Surface) -> Result<Option<ProvedTorus>> {
         implicit,
         past_axis,
     }))
+}
+
+/// The form to read a torus's circles off at degree (2, 2): `form` itself where both its
+/// degrees are 2; where one is higher (a torus's form raised in degree, as a STEP file may hold
+/// it), its first Bézier patch with each direction brought down to degree 2 one degree at a
+/// time ([`reduce_degree`] on each row and column of homogeneous control points). The lowering
+/// gives the patch back exactly where the form is a raised degree-2 form, to its rounding; it
+/// is a reading, which [`torus_of`] proves on the form itself. `None` for a degree below 2 or
+/// a form of no weights (a polynomial form lies on no torus), and where the lowering refuses
+/// the form's degree.
+///
+/// # Errors
+///
+/// Those of the Bézier decomposition.
+fn circles_at_degree_two(form: &BSplineSurface) -> Result<Option<Cow<'_, BSplineSurface>>> {
+    let (p, q) = (form.degree(SurfParamType::U), form.degree(SurfParamType::V));
+    if p < 2 || q < 2 {
+        return Ok(None);
+    }
+    if p == 2 && q == 2 {
+        return Ok(Some(Cow::Borrowed(form)));
+    }
+    let Some(nurb) = form.gw_nurb().filter(|_| form.is_rational()) else {
+        return Ok(None);
+    };
+    let patches = decompose_to_bez(nurb)?;
+    let Some(first) = patches.first().and_then(|row| row.first()) else {
+        return Ok(None);
+    };
+    // the patch's own parameter range, at degree 2
+    let ends = |knots: &[f64]| {
+        let (a, b) = (*knots.first()?, *knots.last()?);
+        Some(vec![a, a, a, b, b, b])
+    };
+    let (Some(u_knots), Some(v_knots)) = (ends(first.u_knots()), ends(first.v_knots())) else {
+        return Ok(None);
+    };
+    // the rows run along v; each is brought to degree 2, then each column along u
+    let Some(rows) = first
+        .rows()
+        .map(|row| lowered(row.to_vec(), q))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let columns = (0..=2).map(|j| {
+        lowered(
+            rows.iter().filter_map(|row| row.get(j).copied()).collect(),
+            p,
+        )
+    });
+    let Some(columns) = columns.collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let net = (0..=2)
+        .map(|i| {
+            columns
+                .iter()
+                .filter_map(|column| column.get(i).copied())
+                .collect()
+        })
+        .collect();
+    let Ok(patch) = crate::nurbs::srf_basic::Surface::new(net, 2, 2, u_knots, v_knots) else {
+        return Ok(None);
+    };
+    Ok(Some(Cow::Owned(BSplineSurface::from_nurb(patch, true))))
+}
+
+/// The Bézier curve of homogeneous control points `points`, of degree `degree`, brought down
+/// to degree 2 ([`reduce_degree`], one degree at a time); `None` where the points are not
+/// `degree + 1` or the lowering refuses the degree.
+fn lowered(mut points: Vec<CPoint>, degree: usize) -> Option<Vec<CPoint>> {
+    if points.len() != degree.checked_add(1)? {
+        return None;
+    }
+    for d in (3..=degree).rev() {
+        let coefs = degree_reduce_coefs(d).ok()?;
+        points = reduce_degree(&points, d, &coefs).ok()?.qw;
+    }
+    Some(points)
 }
 
 /// Whether every point of a grid of at least four samples per control point (and [`GRID`])
