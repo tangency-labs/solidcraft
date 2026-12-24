@@ -855,37 +855,39 @@ fn a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made() {
     });
 }
 
-/// The live preview of that shell runs fast with no certified run behind it: it is refused there
-/// and marked for the preview's certified pass, which shows the body OK makes, never the other one.
+/// The live preview's fast pass has no certified run behind it. It refuses that shell, and the
+/// closed 2 mm shell of [`block_lofted_to_a_cylinder`] that only the rules for a touching wall
+/// build, and marks both refusals for the preview's certified pass (#29568). That pass shows the
+/// body OK makes: never the other one, and no refusal where OK builds.
 #[cfg(feature = "solidcore")]
 #[test]
-fn a_preview_leaves_that_shell_to_its_certified_pass() {
+fn a_preview_leaves_the_rules_for_a_touching_wall_to_its_certified_pass() {
     solidcraft_kernel::rigor::following_designs(|| {
         let (steps, shell) = block_under_a_turned_loft();
-        let s = script(steps);
-        assert!(!s.doc.certify_geometry);
-        let cmds = vec![("solid.shell".to_string(), shell)];
-        let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("the fast preview made the other body") };
-        assert!(fast.is_unretried(), "{fast}");
-        let mut certified = s.scratch();
-        certified.model.set_preview_certified(true);
-        certified.execute(&cmds[0].0, &cmds[0].1).unwrap();
-        let (volume, [_, edges, _]) = volume_and_counts(&certified.model.state());
-        assert!((volume - 18521.473303).abs() < 1e-6, "{volume}");
-        assert_eq!(edges, 46);
+        let closed = json!({"thickness": 2, "faces": [], "body": "A"});
+        for (steps, shell, want, within) in [(steps, shell, 18521.473303, 1e-6), (block_lofted_to_a_cylinder(), closed, 39188.344, 0.01)] {
+            let mut s = script(steps);
+            assert!(!s.doc.certify_geometry);
+            let cmds = vec![("solid.shell".to_string(), shell.clone())];
+            let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("{shell}: the fast preview made a body") };
+            assert!(fast.is_unretried(), "{shell}: {fast}");
+            let mut certified = s.scratch();
+            certified.model.set_preview_certified(true);
+            certified.execute("solid.shell", &shell).unwrap();
+            run(&mut s, "solid.shell", shell.clone());
+            let (shown, made) = (volume_and_counts(&certified.model.state()), volume_and_counts(&s.model.state()));
+            assert_eq!(shown, made, "{shell}: the preview shows what OK makes");
+            assert!((made.0 - want).abs() < within, "{shell}: {}, want {want}", made.0);
+        }
     });
 }
 
-/// The part of tangency-labs/solidcore#3776, a 20 x 47 x 54 block lofted over 30 to a cylinder of
-/// radius 21 whose circle stands off the block's middle, still shells 2 mm, closed and open at the
-/// block's top, with "Certify geometry" off: the fast run leaves the rules for a touching wall to
-/// the certified run and says so, or its refusal would be the last word. The volumes are the
-/// integrals over the part's own surfaces made outside the kernel (39188.344 and 37793.571).
+/// The part of tangency-labs/solidcore#3776: a 20 x 47 x 54 block lofted over 30 to a cylinder of
+/// radius 21 whose circle stands off the block's middle.
 #[cfg(feature = "solidcore")]
-#[test]
-fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_with_certify_off() {
+fn block_lofted_to_a_cylinder() -> Value {
     let plane = |x: f64| json!({"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
-    let steps = json!([
+    json!([
         {"command": "solid.box", "params": {"corner": [-20, 0, 0], "length": 20, "width": 47, "height": 54, "operation": "new", "body_name": "A"}},
         {"command": "sketch.create", "params": {"plane": plane(0.0), "name": "R"}},
         {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [47, 54]}},
@@ -898,10 +900,19 @@ fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_with_certify_off() {
         {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 21}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"sketch": "Z", "distance": 50, "operation": "join"}}
-    ]);
+    ])
+}
+
+/// [`block_lofted_to_a_cylinder`] still shells 2 mm, closed and open at the block's top, with
+/// "Certify geometry" off: the fast run leaves the rules for a touching wall to
+/// the certified run and says so, or its refusal would be the last word. The volumes are the
+/// integrals over the part's own surfaces made outside the kernel (39188.344 and 37793.571).
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_with_certify_off() {
     solidcraft_kernel::rigor::following_designs(|| {
         for (faces, want, shells) in [(json!([]), 39188.344, 2), (json!([[-10, 23.5, 54]]), 37793.571, 1)] {
-            let mut s = script(steps.clone());
+            let mut s = script(block_lofted_to_a_cylinder());
             assert!(!s.doc.certify_geometry);
             run(&mut s, "solid.shell", json!({"thickness": 2, "faces": faces, "body": "A"}));
             let (volume, [_, _, made]) = volume_and_counts(&s.model.state());
