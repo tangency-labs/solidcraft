@@ -24,7 +24,10 @@
 //! neighbours meet across the piece. At the corner where the open part ends the three insets
 //! cross at a fraction
 //! of a degree, so the point is worked out from all three here ([`Splits::corners`]) and every
-//! edge there ends at it. A part so short, or so narrow, that the neighbours' insets run on past
+//! edge there ends at it. Where a face at a strip's end is a strip between the same two neighbours
+//! too, as the four-sided end of a three-sided prism with one corner cut off is, both close at the
+//! edge between them; that is one event, and only the strip whose rails run side by side is split
+//! there ([`count_once`]). A part so short, or so narrow, that the neighbours' insets run on past
 //! it meet within the tolerance of the strip's has no face of its own and counts as closed
 //! ([`Shape::is_thin`]). The body the cavity is taken from keeps its strip in one piece.
 //!
@@ -69,7 +72,7 @@ use crate::topology::brep::p5::{make_edge_in_face_with_uv_curve, EdgeInFace};
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const OP: &str = "offset::offset_executive::closing_strips";
 
@@ -376,6 +379,8 @@ struct End {
     lean: Vec3,
     /// How far a wall 1 thick moves the plane.
     moved: Vec3,
+    /// The strip's edge on that face; `None` where the section square to the rail stands for it.
+    edge: Option<EdgeId>,
 }
 
 impl End {
@@ -384,6 +389,7 @@ impl End {
     const SQUARE: Self = Self {
         lean: Vec3::ZERO,
         moved: Vec3::ZERO,
+        edge: None,
     };
 
     /// The end of `strip` at the start of its first rail `path`, or at its end (`last`).
@@ -441,6 +447,7 @@ impl End {
                 } else {
                     inward
                 },
+                edge: Some(end.edge),
             })
         } else {
             Ok(Self::SQUARE)
@@ -672,6 +679,41 @@ impl Shape {
         [&self.own, n1, n2]
             .into_iter()
             .all(|side| matches!(side.surface.kind(), SurfaceKind::Plane(_)))
+    }
+
+    /// How nearly the strip's two rails run side by side at the end of the first, or at its start:
+    /// the cosine of the angle between them there, 0 where one has no direction.
+    fn side_by_side(&self, k: &Kernel, last: bool) -> Result<f64> {
+        let [first, second] = &self.rails;
+        let at = if last {
+            first.span.max()
+        } else {
+            first.span.min()
+        };
+        let (Some((p, along)), Some((q0, d0)), Some((q1, d1))) = (
+            first.at(k, at)?,
+            second.at(k, second.span.min())?,
+            second.at(k, second.span.max())?,
+        ) else {
+            return Ok(0.0);
+        };
+        let beside = if p.distance(q0) <= p.distance(q1) {
+            d0
+        } else {
+            d1
+        };
+        Ok(match (along.unitize(), beside.unitize()) {
+            (Ok(a), Ok(b)) => a.dot(b).abs(),
+            _ => 0.0,
+        })
+    }
+
+    /// Whether the strip is still one of the copy `b`: a strip split before may have taken an edge
+    /// of it in two.
+    fn is_whole(&self, k: &Kernel, b: &mut Brep, open: &[FaceId], tan_tol: f64) -> Result<bool> {
+        let edges = |strip: &Strip| (strip.rails.map(|r| r.edge), strip.ends.map(|r| r.edge));
+        let now = strips(k, b, self.strip.face, open, tan_tol)?;
+        Ok(now.iter().any(|strip| edges(strip) == edges(&self.strip)))
     }
 
     /// Whether the strip's inset by `wall` is no wider than a sliver between the sections `from`
@@ -944,20 +986,78 @@ pub(super) fn split(
     wall: f64,
     tan_tol: f64,
 ) -> Result<Option<Splits>> {
-    let mut out = Splits::default();
+    let mut found = Vec::new();
     for f in b.face_list().to_vec() {
         for strip in strips(k, b, f, open, tan_tol)? {
             k.check_cancelled(OP)?;
-            let Some((shape, runs)) = closing(k, b, strip, open, wall)? else {
-                continue;
-            };
-            if !shape.split(k, b, wall, &runs, &mut out)? {
-                return Ok(None);
-            }
-            break;
+            found.extend(closing(k, b, strip, open, wall)?);
         }
     }
+    count_once(k, &mut found)?;
+    let mut out = Splits::default();
+    // a face is split along one of its two pairs of rails
+    let mut done = BTreeSet::new();
+    for (shape, runs) in &found {
+        let face = shape.strip.face;
+        if runs.is_empty() || done.contains(&face) || !shape.is_whole(k, b, open, tan_tol)? {
+            continue;
+        }
+        if !shape.split(k, b, wall, runs, &mut out)? {
+            return Ok(None);
+        }
+        done.insert(face);
+    }
     Ok((!out.closed.is_empty()).then_some(out))
+}
+
+/// Takes the closed parts out of `found` that tell an event another strip tells too (#39522).
+///
+/// Where the edge between two strips closes to nothing between the insets of the same two
+/// neighbours, those meet in its place: one event of the straight skeleton's kind (the edge event of
+/// the module's description), and a closed part that ends at that edge in both strips. In a prism on
+/// a triangle with one upright corner cut off, the cut is one strip and the prism's end, a face of
+/// four edges, the other: its inset is a triangle, closed from the cut's to the point where the
+/// neighbours' meet. Split in both, the neighbours were mated twice across the same place, and the
+/// shell was refused with a gap in its loops.
+///
+/// The ridge the neighbours' insets meet in runs along the strip whose rails run more nearly side
+/// by side ([`Shape::side_by_side`]), so that one keeps its part; of two alike the first does. A
+/// strip closed along its whole length has no inset at all and keeps its part too.
+/// Pinned by `an_edge_that_closes_between_two_strips_is_split_in_one`.
+fn count_once(k: &Kernel, found: &mut [(Shape, Vec<Extent1d>)]) -> Result<()> {
+    let mut held: BTreeMap<(EdgeId, [FaceId; 2]), (f64, usize)> = BTreeMap::new();
+    let mut told = Vec::new();
+    for (i, (shape, runs)) in found.iter().enumerate() {
+        let [p, q] = shape.strip.rails.map(|r| r.beside);
+        let beside = [p.min(q), p.max(q)];
+        let [start, end] = shape.ends;
+        let from_start = runs.first().is_some_and(|r| r.min() <= 0.0);
+        let to_end = runs.last().is_some_and(|r| r.max() >= 1.0);
+        for (at, closed, last) in [(start, from_start, false), (end, to_end, true)] {
+            let (true, Some(edge)) = (closed, at.edge) else {
+                continue;
+            };
+            let along = shape.side_by_side(k, last)?;
+            let best = held.entry((edge, beside)).or_insert((along, i));
+            if along > best.0 {
+                *best = (along, i);
+            }
+            told.push((i, last, (edge, beside)));
+        }
+    }
+    for (i, last, event) in told {
+        if held.get(&event).is_none_or(|&(_, keeps)| keeps == i) {
+            continue;
+        }
+        if let Some((_, runs)) = found.get_mut(i) {
+            runs.retain(|r| {
+                let (from_start, to_end) = (r.min() <= 0.0, r.max() >= 1.0);
+                let ends_there = if last { to_end } else { from_start };
+                !ends_there || (from_start && to_end)
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether the inset by `wall` of a strip of `original` closes along a part of its length or all
@@ -1509,6 +1609,51 @@ pub(super) mod tests {
             assert!(corner.distance(want) < 20.0 * b.tolerance(), "{corner:?}");
             let at = b.vertex(v).unwrap().point;
             assert!((at.x - x).abs() < 0.5, "{at:?}");
+        }
+    }
+
+    /// #39522: the block with its widening chamfer, cut off by the plane `y + z = 30`, is a prism on a
+    /// triangle, and its ends are faces of four edges, between the same two faces `y = 0` and `z = 0`
+    /// as the chamfer. Where a 5 mm wall closes the chamfer's inset at the end `x = 0`, it closes
+    /// that end's inset from the chamfer to `y = z = 5` too: one edge that closes, told by both. The
+    /// chamfer alone is split, at the corner `(18.4903, 5, 5)`, and the end stays whole. At 8 mm
+    /// the chamfer closes along all of it, at both ends, and nothing is split.
+    #[test]
+    fn an_edge_that_closes_between_two_strips_is_split_in_one() {
+        for (wall, gained, corners) in [(5.0, [1, 3, 2], 2), (8.0, [0; 3], 0)] {
+            let mut k = Kernel::default();
+            let b = widening_chamfer(&mut k);
+            let outline = [
+                Point3::new(-1.0, 40.0, -10.0),
+                Point3::new(-1.0, 40.0, 40.0),
+                Point3::new(-1.0, -10.0, 40.0),
+            ];
+            let [p, q, r] = outline;
+            let sides = [(p, q), (q, r), (r, p)]
+                .map(|(a, b)| Curve::from(create_line_segment(a, b).unwrap()));
+            let refs = [0, 1, 2].map(|i| Some(&sides[i]));
+            let along = Vec3::new(1.0, 0.0, 0.0);
+            let cutter = create_linear_sweep(&mut k, &refs, along, 42.0, true).unwrap();
+            let b = boolean_difference(&mut k, b, cutter).unwrap();
+            let count = |b: &Brep| {
+                [
+                    bp1::faces(b, None).unwrap().len(),
+                    bp1::edges(b, None).unwrap().len(),
+                    bp1::vertices(b, None).unwrap().len(),
+                ]
+            };
+            assert_eq!(count(&b), [6, 12, 8], "a prism with one corner cut off");
+            let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
+            let made = split(&mut k, &mut copy, &[], wall, SMOOTH)
+                .unwrap()
+                .unwrap();
+            let [f, e, v] = count(&copy);
+            assert_eq!([f - 6, e - 12, v - 8], gained, "wall {wall}");
+            assert_eq!((made.closed.len(), made.corners.len()), (1, corners));
+            let want = Point3::new(closes_at(wall), wall, wall);
+            for &(_, corner) in &made.corners {
+                assert!(corner.distance(want) < 20.0 * b.tolerance(), "{corner:?}");
+            }
         }
     }
 

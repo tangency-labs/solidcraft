@@ -1104,6 +1104,95 @@ fn shell_the_dome_at_every_wall() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// What the prism of [`a_prism_with_a_widening_chamfer_on_a_flat_net_keeps_its_wall`] holds inside
+/// its planes moved in by `t`: the triangle `x, y >= t`, `x + y <= 60 - t sqrt(2)` (60 where the
+/// `side` is open), from the bottom `z = tilt u / 60`, moved in, up to `lid`, less the chamfer
+/// `u < 2 + z / 20` (`gain` 0.05) or `u < 4 - z / 20` (-0.05), moved in. All of it depends on
+/// `u = x + y` alone, and between `u` and `u + du` lie `(u - 2 t) du` of the triangle: a cubic
+/// between the breaks, which Simpson's rule takes exactly.
+fn chamfered_prism(t: f64, tilt: f64, gain: f64, lid: f64, side: bool) -> f64 {
+    let far = if side { 60.0 } else { 60.0 - t * 2.0_f64.sqrt() };
+    let (slope, up) = (tilt / 60.0, t * (1.0 + 2.0 * (tilt / 60.0) * (tilt / 60.0)).sqrt());
+    let foot = if gain > 0.0 { 2.0 } else { 4.0 } + t * (2.0 + gain * gain).sqrt();
+    let height = |u: f64| {
+        let (floor, cut) = (slope * u + up, (u - foot) / gain);
+        let (from, to) = if gain > 0.0 { (floor, lid.min(cut)) } else { (floor.max(cut), lid) };
+        (to - from).max(0.0) * (u - 2.0 * t)
+    };
+    // where the chamfer meets the lid, and the bottom
+    let mut breaks = vec![2.0 * t, foot + gain * lid, (foot + gain * up) / (1.0 - gain * slope), far];
+    breaks.retain(|u| (2.0 * t..=far).contains(u));
+    breaks.sort_by(f64::total_cmp);
+    breaks.windows(2).map(|w| (w[1] - w[0]) / 6.0 * (height(w[0]) + 4.0 * height(0.5 * (w[0] + w[1])) + height(w[1]))).sum()
+}
+
+/// #39522, beside #37932: a prism 40 tall on the triangle (0, 0), (60, 0), (0, 60), its upright
+/// corner at (0, 0) cut off by a plane that leans by 1 in 20, shelled at 5 mm. The inset of that
+/// chamfer closes along a part of its length, 18.5 mm from its narrow end, and the prism's ends
+/// are faces of four edges between the same two walls, so the edge between the chamfer and the end
+/// closes in both. Closed, the shell was refused for it: "an edge of the wall closes to nothing".
+/// Open at the top or at the far side it was built, without the split.
+///
+/// The bottom has a freeform net of two by two points drawn to a point, at the cut corner or away
+/// from it, and is flat: raised by 1e-7, or by `(x + y) / 60`. It has to give the wall a plane
+/// gives: the volume is that of the planes ([`chamfered_prism`]), and a point 1 mm above the
+/// cavity's floor is 1 mm from the body beside each corner of the triangle, so the wall under it is
+/// 5 mm thick there.
+#[test]
+fn a_prism_with_a_widening_chamfer_on_a_flat_net_keeps_its_wall() {
+    let (wall, half) = (5.0, 0.5_f64.sqrt());
+    let nets = [([[0, 0], [60, 0], [0, 60]], [1, 1], 1e-7), ([[0, 0], [60, 0], [0, 60]], [1, 1], 1.0), ([[60, 0], [0, 0], [0, 60]], [0, 0], 1e-7)];
+    let mut failures = Vec::new();
+    for (corners, at, tilt) in nets {
+        for gain in [0.05, -0.05] {
+            for (open, faces) in [("nowhere", json!([])), ("at the top", json!([[20, 20, 40]])), ("at the side", json!([[30, 30, 20]]))] {
+                let case = format!("net from {:?}, raised by {tilt}, chamfer {gain}, open {open}", corners[0]);
+                let mut s = crate::session();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "P"}));
+                // the net's corners that are not at (0, 0)
+                let moved = if at == [1, 1] { vec![[1, 0], [1, 1]] } else { vec![[0, 0], [0, 1], [1, 1]] };
+                let moves: Vec<_> = moved.into_iter().map(|at| json!({"at": at, "by": [0, 0, tilt]})).collect();
+                run(&mut s, "surface.edit_face", json!({"face": [20, 20, 0], "body": "P", "moves": moves, "freeform": true}));
+                let cut = |z: f64| (if gain > 0.0 { 2.0 } else { 4.0 } + gain * z) * half;
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [half, half, 0], "y_dir": [0, 0, 1]}, "name": "C"}));
+                run(&mut s, "sketch.line", json!({"points": [[cut(-5.0), -5], [cut(45.0), 45], [-10, 45], [-10, -5]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "C", "distance": 40, "direction": "symmetric", "operation": "cut", "targets": ["P"]}));
+                if let Err(e) = s.execute("solid.shell", &json!({"body": "P", "faces": faces, "thickness": wall, "direction": "inside"})) {
+                    failures.push(format!("{case}: refused: {e}"));
+                    continue;
+                }
+                let lid = if open == "at the top" { 40.0 } else { 40.0 - wall };
+                let want = chamfered_prism(0.0, tilt, gain, 40.0, false) - chamfered_prism(wall, tilt, gain, lid, open == "at the side");
+                let got = volume(&s);
+                if !((got - want).abs() < 1e-4) {
+                    failures.push(format!("{case}: {got} mm^3, want {want}"));
+                }
+                let (faces, wanted) = (s.model.state().bodies[0].body.face_count(), if open == "nowhere" { 12 } else { 11 });
+                if faces != wanted {
+                    failures.push(format!("{case}: {faces} faces, want {wanted}"));
+                }
+                // 1 mm above the floor, over a point of the bottom beside each corner of the hollow
+                let slope = tilt / 60.0;
+                let up = (wall + 1.0) / (1.0 + 2.0 * slope * slope).sqrt();
+                let above = |[x, y]: [f64; 2]| [x - slope * up, y - slope * up, slope * (x + y) + up];
+                let points = [[6.5, 6.5], [44.5, 6.5], [6.5, 44.5]].map(above);
+                let told = s.execute("inspect.distance_to_body", &json!({"body": "P", "points": points})).unwrap();
+                for (i, point) in points.iter().enumerate() {
+                    let off = told["results"][i]["distance_mm"].as_f64().unwrap();
+                    if !((off - 1.0).abs() < 1e-6) {
+                        failures.push(format!("{case}: {off} mm from the wall at {point:?}, want 1"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// The end faces of #20595's loft that a shell opens.
 const ROUND_END: &[[i32; 3]] = &[[0, 0, 30]];
 const BOTH_ENDS: &[[i32; 3]] = &[[0, 0, 30], [0, 80, 30]];
