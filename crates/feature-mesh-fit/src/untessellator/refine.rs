@@ -451,6 +451,271 @@ fn line_round(s: &Surface) -> Option<(V3, V3)> {
     }
 }
 
+/// Edges that bend less than this (degrees) are inside one flat face.
+const FLAT_EDGE: f64 = 0.5;
+/// A flat face stands this many times further off a curved surface than that one's own facets do, or it may be one of
+/// them. The flat that closes a ball at its pole, a step wide each way, stands twice as far off as the ball's rows.
+const FLAT_OFF: f64 = 2.5;
+
+/// The flat pieces of `tris`, each with how far it stands off `s`, the nearest first.
+fn flat_pieces(tris: &[usize], mesh: &Mesh, s: &Surface) -> Vec<(f64, Vec<usize>)> {
+    let mut left: BTreeSet<usize> = tris.iter().copied().collect();
+    let mut parts = Vec::new();
+    while let Some(first) = left.pop_first() {
+        let mut part = vec![first];
+        let mut i = 0;
+        while let Some(&t) = part.get(i) {
+            i += 1;
+            part.extend(mesh.adjacency[t].iter().filter(|e| e.angle < FLAT_EDGE && left.remove(&e.neighbor)).map(|e| e.neighbor));
+        }
+        part.sort_unstable();
+        let off = middle_off(&part, mesh, s);
+        parts.push((off, part));
+    }
+    parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    parts
+}
+
+/// The facets of `parts` together.
+fn together(parts: Vec<(f64, Vec<usize>)>) -> Vec<usize> {
+    let mut tris: Vec<usize> = parts.into_iter().flat_map(|(_, part)| part).collect();
+    tris.sort_unstable();
+    tris
+}
+
+/// A flat piece as a face; None for the two triangles of a row's step.
+fn flat_face(part: &[usize], mesh: &Mesh) -> Option<Band> {
+    (part.len() > 2).then(|| holding(part, mesh, mesh.exact(), &[Kind::Plane])).flatten().map(|plane| (part.to_vec(), plane))
+}
+
+/// The corners of `part` are all on one circle round the axis of `s`, a surface no facet reaches across the axis of: a
+/// cylinder, a cone, or a ring about a circle. (A ball has facets at its poles, and so has a ring about a point.)
+fn across_the_axis(part: &[usize], mesh: &Mesh, s: &Surface) -> bool {
+    let tol = mesh.exact();
+    let about_a_point = matches!(*s, Surface::Torus { major, .. } if major.abs() <= tol);
+    line_round(s).filter(|_| !about_a_point).is_some_and(|(origin, axis)| {
+        // the point on the axis is one circle, so the corners are on one other
+        two_circles(facets(part, mesh).flatten().chain([origin]), origin, axis, tol).is_some()
+    })
+}
+
+/// The flat faces among `tris`, whose corners are on the curved surface `s` though they stand far off it, and the rest.
+fn flats_on(tris: &[usize], mesh: &Mesh, s: &Surface) -> Option<(Vec<Band>, Vec<usize>)> {
+    let tol = mesh.exact();
+    if middle_off(tris, mesh, s) <= tol {
+        return None;
+    }
+    let (mut flats, mut parts) = (Vec::new(), Vec::new());
+    for (off, part) in flat_pieces(tris, mesh, s) {
+        match flat_face(&part, mesh).filter(|_| off > tol && across_the_axis(&part, mesh, s)) {
+            Some(flat) => flats.push(flat),
+            None => parts.push((off, part)),
+        }
+    }
+    // the surface's own facets stand about alike off it: past the first gap, each is a flat face, or none is
+    if let Some(gap) = parts.windows(2).position(|w| w[1].0 > tol && w[1].0 > FLAT_OFF * w[0].0) {
+        let far: Option<Vec<Band>> = parts.iter().skip(gap + 1).map(|(_, part)| flat_face(part, mesh)).collect();
+        if let Some(far) = far {
+            flats.extend(far);
+            parts.truncate(gap + 1);
+        }
+    }
+    (!flats.is_empty() && !parts.is_empty()).then(|| (flats, together(parts)))
+}
+
+/// `tris`, on the cone or cylinder `s`, without the flat ends among them.
+pub(crate) fn without_flat_ends(tris: &[usize], mesh: &Mesh, s: &Surface) -> Vec<usize> {
+    flats_on(tris, mesh, s).map_or_else(|| tris.to_vec(), |(_, rest)| rest)
+}
+
+/// As flats_on, where the other facets stand far off `s` as well: a long wall does, off the ball or ring through its
+/// circles. So every flat face counts, but only where the rest is one row (one_row) or two uneven ones (rows_on_round),
+/// so that `s` is not their surface: a coarse ball with a flat at its pole has more rows, or even ones.
+fn flats_beside_rows(tris: &[usize], mesh: &Mesh, s: &Surface) -> Option<(Vec<Band>, Vec<usize>)> {
+    let tol = mesh.exact();
+    if tube_radius(s).is_none() || middle_off(tris, mesh, s) <= tol {
+        return None;
+    }
+    let (mut flats, mut parts) = (Vec::new(), Vec::new());
+    for (off, part) in flat_pieces(tris, mesh, s) {
+        match flat_face(&part, mesh).filter(|_| off > tol) {
+            Some(flat) => flats.push(flat),
+            None => parts.push((off, part)),
+        }
+    }
+    if flats.is_empty() || parts.is_empty() {
+        return None;
+    }
+    let rest = together(parts);
+    let uneven = || rows_on_round(&rest, mesh, s).is_some_and(|rows| rows.off_round(tol));
+    (one_row(&rest, mesh, s).is_some() || uneven()).then_some((flats, rest))
+}
+
+/// The cone, ball or ring a group is on; None for one on another surface or none, or in a supergroup, which keeps its
+/// surface.
+fn bent(g: &Group) -> Option<Surface> {
+    let s = g.fit?.surface;
+    let bends = matches!(s, Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. });
+    (bends && g.supergroup.is_none() && !g.tris.is_empty()).then_some(s)
+}
+
+/// The thin triangles at the rim of a flat end hardly stand off the round beside it, so the round can hold a few while
+/// the rest of the end is a plane already. Facets that go on flat from a plane beside them, on it and off their own
+/// group's surface, are given to it. Returns how many groups gave some. `owner` follows.
+fn end_slivers(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
+    let tol = mesh.exact();
+    let mut gave = 0;
+    for gi in 0..groups.len() {
+        let Some(s) = groups.get(gi).and_then(bent) else { continue };
+        if middle_off(&groups[gi].tris, mesh, &s) <= tol {
+            continue;
+        }
+        let (mut rest, mut given) = (Vec::new(), BTreeMap::<usize, Vec<usize>>::new());
+        for (off, part) in flat_pieces(&groups[gi].tris, mesh, &s) {
+            let plane = |t: usize| {
+                let on = |h: &usize| {
+                    groups.get(*h).is_some_and(|g| {
+                        let plane = g.fit.map(|f| f.surface).filter(|p| matches!(p, Surface::Plane { .. }));
+                        g.supergroup.is_none() && plane.is_some_and(|p| holds(&part, mesh, &p, tol))
+                    })
+                };
+                mesh.adjacency[t].iter().filter(|e| e.angle < FLAT_EDGE).filter_map(|e| usize::try_from(owner[e.neighbor]).ok()).find(on)
+            };
+            match part.iter().find_map(|&t| plane(t)).filter(|_| off > tol) {
+                Some(h) => given.entry(h).or_default().extend(part),
+                None => rest.push((off, part)),
+            }
+        }
+        if given.is_empty() || rest.is_empty() {
+            continue;
+        }
+        given.insert(gi, together(rest));
+        for (h, mut tris) in given {
+            let g = &groups[h];
+            let (Some(on), painted, typed_by) = (g.fit.map(|f| f.surface), g.painted, g.typed_by) else { continue };
+            if h != gi {
+                tris.extend(&g.tris);
+                tris.sort_unstable();
+            }
+            put_face(mesh, groups, owner, h, (tris, on), painted, typed_by);
+        }
+        gave += 1;
+    }
+    gave
+}
+
+/// A FLAT END IS NO CONE'S. All corners of a flat end are on the circle where the row beside it ends, so the cone, ball
+/// or ring of that row holds them, however the end is cut into triangles; as one face the two would run on to a point.
+/// A flat face across the axis of such a group, or much further off its surface than its other facets (flats_on), or
+/// one that closes rows that are not on that surface either (flats_beside_rows), becomes a group of its own, and what
+/// such a group holds of a flat end beside it goes to that end (end_slivers). Groups in a supergroup keep its surface.
+/// Returns how many groups gave one. `owner` follows.
+pub fn flat_ends(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
+    let mut gave = end_slivers(mesh, groups, owner);
+    let found = par_map(groups.len(), |i| {
+        let g = &groups[i];
+        let s = bent(g)?;
+        let (flats, rest) = flats_on(&g.tris, mesh, &s).or_else(|| flats_beside_rows(&g.tris, mesh, &s))?;
+        Some((s, flats, rest))
+    });
+    for (gi, found) in found.into_iter().enumerate() {
+        let Some((s, flats, rest)) = found else { continue };
+        let (painted, typed_by) = (groups[gi].painted, groups[gi].typed_by);
+        for (k, part) in mesh.parts(&rest).into_iter().enumerate() {
+            let id = if k == 0 { gi } else { groups.len() };
+            put_face(mesh, groups, owner, id, (part, s), painted, typed_by);
+        }
+        for flat in flats {
+            put_face(mesh, groups, owner, groups.len(), flat, Some(Kind::Plane), "flat: far off the surface through its rim");
+        }
+        gave += 1;
+    }
+    gave
+}
+
+/// The plane, cylinder or cone that `tris`, on a sphere or a ring without a hole, are one row of facets of: their
+/// corners are on two circles round its axis, and it runs much nearer to them than the sphere, which misses them by
+/// more than the tolerance.
+fn one_row(tris: &[usize], mesh: &Mesh, sphere: &Surface) -> Option<Surface> {
+    let tol = mesh.exact();
+    let far = middle_off(tris, mesh, sphere);
+    if far <= tol {
+        return None;
+    }
+    [Kind::Plane, Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
+        let s = fit_region_as(k, tris, mesh)?.surface;
+        let row = match line_round(&s) {
+            Some((origin, axis)) => two_circles(facets(tris, mesh).flatten(), origin, axis, tol).is_some() && determined(mesh, tris, &s, &[], tol),
+            None => true,
+        };
+        (row && holds(tris, mesh, &s, tol) && 2.0 * middle_off(tris, mesh, &s) < far).then_some(s)
+    })
+}
+
+/// ONE ROW IS NO BALL. Any two circles round one axis lie on a sphere, so the corners of a single row of facets do,
+/// whatever it is a row of; and a few facets of a long wall pin a sphere down where they leave a cone's axis open, or
+/// its apex further off than is plausible. A ring without a hole is held no better. Groups on one such surface, touching
+/// or in one supergroup, are taken together: where all of them are one row (one_row), they take the plane, cylinder or
+/// cone it lies along, those that touch as one group. Where there are other rows of the ball, it stands. Groups given
+/// away are left empty and leave their supergroup, for the caller to drop. Returns how many rows were found. `owner`
+/// follows.
+pub fn single_rows(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64]) -> usize {
+    let tol = mesh.exact();
+    // a ring without a hole is a ball too, to the rounding of the corners when its middle is a point
+    let ball = |s: &Surface| match *s {
+        Surface::Sphere { .. } => true,
+        Surface::Torus { major, minor, .. } => major < minor,
+        Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => false,
+    };
+    let sphere = |g: &Group| g.fit.map(|f| f.surface).filter(|s| ball(s) && !g.tris.is_empty());
+    let mut done = vec![false; groups.len()];
+    let mut sets: Vec<(Vec<usize>, Surface)> = Vec::new();
+    for gi in 0..groups.len() {
+        let Some(s) = sphere(&groups[gi]).filter(|_| !done[gi]) else { continue };
+        done[gi] = true;
+        let mut set = vec![gi];
+        let mut i = 0;
+        while let Some(&g) = set.get(i) {
+            i += 1;
+            let family = (0..groups.len()).filter(|&h| groups[g].supergroup.is_some() && groups[h].supergroup == groups[g].supergroup);
+            for h in next_to(mesh, owner, &groups[g].tris, g).into_iter().chain(family) {
+                if !done[h] && sphere(&groups[h]).is_some() && worst_distance(&groups[h].tris, mesh, &s, tol) <= tol {
+                    done[h] = true;
+                    set.push(h);
+                }
+            }
+        }
+        set.sort_unstable();
+        sets.push((set, s));
+    }
+    let found = par_map(sets.len(), |i| {
+        let (set, s) = &sets[i];
+        let mut tris: Vec<usize> = set.iter().flat_map(|&g| groups[g].tris.iter().copied()).collect();
+        tris.sort_unstable();
+        one_row(&tris, mesh, s).filter(|_| mesh.parts(&tris).len() <= set.len()).map(|straight| (tris, straight))
+    });
+    let mut rows = 0;
+    for ((set, _), row) in sets.iter().zip(found) {
+        let Some((tris, s)) = row else { continue };
+        for &h in set {
+            groups[h].tris.clear();
+            groups[h].supergroup = None;
+        }
+        // a slot across the row leaves it in parts, each a face
+        for (part, &h) in mesh.parts(&tris).into_iter().zip(set) {
+            for &t in &part {
+                owner[t] = h as i64;
+            }
+            let (fit, max_deviation) = fit_on(&part, mesh, &s);
+            let g = &mut groups[h];
+            (g.tris, g.kind, g.fit, g.max_deviation) = (part, Some(s.kind()), Some(fit), max_deviation);
+            g.typed_by = "one row of facets: straight, not a ball";
+        }
+        rows += 1;
+    }
+    rows
+}
+
 /// `tris` in the parts that are joined other than across its sharpest edges.
 fn parted_at_sharpest(tris: &[usize], mesh: &Mesh) -> Vec<Vec<usize>> {
     let mut left: BTreeSet<usize> = tris.iter().copied().collect();
@@ -613,7 +878,7 @@ enum Reading {
     Undecided,
 }
 
-/// Every sphere or torus that is two bands of a cylinder or cone (uneven_bands) becomes those two faces: painting
+/// Every sphere or torus that is two bands of a cylinder or cone (rows_on_round) becomes those two faces: painting
 /// takes two bands as one group where their rim bends less than it takes for a crease, and the arc through their
 /// three circles can stand far out from both. Not when a round goes on past one of them (Rows::goes_on): then the
 /// sphere or torus is the wrong one, two cones are too, and round_beside_bands could not read the round, so the

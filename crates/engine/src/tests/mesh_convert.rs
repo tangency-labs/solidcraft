@@ -2932,3 +2932,213 @@ fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
         }
     }
 }
+
+/// The volume between the circles of `rings` (height, radius): `π h (a² + a b + b²) / 3` for each pair.
+#[cfg(feature = "mesh-convert")]
+fn frusta(rings: &[(f64, f64)]) -> f64 {
+    rings.windows(2).map(|w| PI * (w[1].0 - w[0].0) * (w[0].1 * w[0].1 + w[0].1 * w[1].1 + w[1].1 * w[1].1) / 3.0).sum()
+}
+
+/// `part` ([`turned_part`], `n` round) with its flat ends cut into triangles from one corner, not from their middle.
+#[cfg(feature = "mesh-convert")]
+fn ends_from_a_corner(mut part: MeshData, n: u32) -> MeshData {
+    let middle = part.positions.len() as u32 / 3 - 2;
+    let mut triangles: Vec<u32> = Vec::new();
+    for facet in part.triangles.as_chunks::<3>().0 {
+        match facet.iter().position(|&v| v >= middle) {
+            None => triangles.extend(facet),
+            Some(at) => {
+                let (a, b) = (facet[(at + 1) % 3], facet[(at + 2) % 3]);
+                let corner = a - a % n;
+                if a != corner && b != corner {
+                    triangles.extend([corner, a, b]);
+                }
+            }
+        }
+    }
+    part.positions = part.positions[..3 * middle as usize].to_vec().into();
+    part.triangles = triangles.into();
+    part
+}
+
+/// `rings` converted with Reconstruct at `tolerance`, either way up, is one valid solid: its volume, its
+/// faces by their kind, and whether it says that bands it reads could also be one round face, the only message it may
+/// have. Its flat ends are cut into triangles from the middle or `from_a_corner`.
+#[cfg(feature = "mesh-convert")]
+fn converted_part(
+    rings: &[(f64, f64)],
+    n: u32,
+    tolerance: Option<&str>,
+    from_a_corner: bool,
+) -> [(f64, std::collections::BTreeMap<String, usize>, bool); 2] {
+    [false, true].map(|upside_down| {
+        let mut doc = Document::default();
+        let part = turned_part(rings, n, upside_down);
+        let meshes = vec![if from_a_corner { ends_from_a_corner(part, n) } else { part }];
+        doc.add_feature(FeatureKind::MeshImport { file: "part.stl".into(), meshes }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        let mut params = json!({"body": "Mesh", "method": "reconstruct"});
+        if let Some(t) = tolerance {
+            params["tolerance"] = json!(t);
+        }
+        run(&mut s, "mesh.convert", params);
+        assert_no_errors(&s);
+        let faces = {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "{rings:?}, upside down {upside_down}: {:?}", solid.validity());
+            let measurement = solidcraft_kernel::measure(solid).unwrap();
+            measurement.merged.face_types.iter().map(|(kind, &count)| (kind.to_string(), count)).collect()
+        };
+        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        let also_round = notes.iter().any(|n| n.contains("could also be one round face"));
+        assert_eq!(notes.len(), usize::from(also_round), "{rings:?}, upside down {upside_down}: {notes:?}");
+        (volume(&mut s), faces, also_round)
+    })
+}
+
+/// #39152: a long, slightly sloping wall and one row of the round beside it have three circles, and any two circles
+/// round one axis are on a sphere: the wall came back as a ball, bulging up to 10 mm out between its two circles, with
+/// no message.
+///
+/// The first part's wall is a cone, `π 57.9401 (33.0242² + 33.0242 30.1639 + 30.1639²) / 3` = 181817.74 mm³. Its round's
+/// three circles are on a ring of radius 4.56891 about (25.60056, 57.71459), which between them holds 11599.43 mm³:
+/// 193417.16 together, where the ball made it 295509.58. The circles' four decimals leave at most 0.00005 mm over 12723
+/// mm² of side, 0.64 mm³. A round of two rows is not always seen as one; its rows then hold what is between the
+/// circles, or a little more, so the least is `frusta` = 193151.69.
+///
+/// The second part's rows are a round's too, seen as one or not: from what is between its circles, 10281.78, up to the
+/// 10418 mm³ of the part it was made of, whose circles' rounding leaves 0.1 mm³. The third part's rows are each a cone,
+/// what is between their circles; turned over, its wall came back as a ring with a hole of 0.01 mm, 107284.20 mm³ for
+/// 16633.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_a_sloping_wall_beside_a_round_as_a_cone() {
+    let rings = [(0.0, 33.0242), (57.9401, 30.1639), (61.024, 28.7506), (62.2835, 25.6008)];
+    let least = frusta(&rings);
+    assert!((least - 193_151.69).abs() < 0.01, "{least}");
+    for (got, faces, _) in converted_part(&rings, 48, Some("0.01 mm"), false) {
+        assert!(got > least - 0.65 && got < 193_417.16 + 0.65, "{got}");
+        assert!(faces.contains_key("cone") && faces.get("plane") == Some(&2), "{faces:?}");
+    }
+    let rings = [(0.0, 8.5542), (1.4117, 12.0545), (4.8567, 13.5959), (18.1799, 14.0941)];
+    let least = frusta(&rings);
+    assert!((least - 10_281.78).abs() < 0.01, "{least}");
+    for (got, faces, _) in converted_part(&rings, 48, None, false) {
+        assert!(got > least - 0.1 && got < 10_418.0 + 0.1, "{got}");
+        assert!(faces.contains_key("cone") && faces.get("plane") == Some(&2), "{faces:?}");
+    }
+    let rings = [(0.0, 10.6953), (55.715, 8.5676), (56.6483, 8.2501), (57.2556, 7.4734)];
+    let exact = frusta(&rings);
+    for (got, faces, _) in converted_part(&rings, 96, Some("0.01 mm"), false) {
+        assert!((got - exact).abs() < 0.2, "{got} against {exact}");
+        assert_eq!((faces.get("cone"), faces.get("plane"), faces.values().sum()), (Some(&3), Some(&2), 5), "{faces:?}");
+    }
+}
+
+/// A wall so near a cylinder that the kernel's check refuses it as a cone beside its round converted as a ball's zone,
+/// 0.1 mm off the mesh, and still does: the painting before is tried when the check refuses one.
+///
+/// Its circles hold `frusta` = 79980.81 mm³ between them. The mesh is inside the part it was made of, whose faces rise
+/// over it by less than 0.1 mm on a side of 3558 mm²: at most 356 mm³ more.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_still_converts_a_wall_the_check_refuses_as_a_cone() {
+    let rings = [(0.0, 48.2359), (6.0345, 48.3639), (8.8613, 47.7347), (11.0772, 45.87)];
+    let least = frusta(&rings);
+    assert!((least - 79_980.81).abs() < 0.01, "{least}");
+    for (got, _, _) in converted_part(&rings, 96, Some("0.01 mm"), false) {
+        assert!(got > least && got < least + 356.0, "{got} against {least}");
+    }
+}
+
+/// #39152: two shafts with a round of two rows, their flat ends cut into triangles from one corner, as many programs do.
+/// All corners of an end are on the circle where the round's last row ends, so that row's cone took the end in and ran
+/// on to its point: the shaft of #38777 ended 5.4 mm too high, 505 mm³ too big, and the other was 6432 mm³ too big, with
+/// no message.
+///
+/// The first is radius 20, straight for 10, a round of 7: 20144.72 mm³, worked out in
+/// `reconstruct_reads_a_shaft_and_the_round_at_its_end_as_two_faces`. The circles are exact, so 0.5 mm³ is for the fit's
+/// own precision. The second is radius 30, straight for 25, a round of 5, its centre 25 out: `π 30² 25` = 70685.83 and
+/// `π (25² 5 + 25 π 5² / 2 + 2 5³ / 3)` = 13163.53. The third stands on its round, which goes on straight for 55: radius
+/// 17, a round of 5, its centre 12 out: `π 17² 55` = 49935.61 and `π (12² 5 + 12 π 5² / 2 + 2 5³ / 3)` = 4004.19. Their
+/// two rows can also be read as cones, so their volume may be anything from the one between the circles to the true one.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_flat_end_cut_from_one_corner() {
+    for (radius, straight, round, n, volume) in [(20.0, 10.0, 7.0, 64, 20_144.72), (30.0, 25.0, 5.0, 48, 83_849.36), (17.0, 55.0, 5.0, 32, 53_939.80)]
+    {
+        let exact = PI * radius * radius * straight + quarter_round(radius - round, round);
+        assert!((exact - volume).abs() < 0.01, "{exact}");
+        let half = round * std::f64::consts::FRAC_1_SQRT_2;
+        let rings = [(0.0, radius), (straight, radius), (straight + half, radius - round + half), (straight + round, radius - round)];
+        for (got, faces, also_round) in converted_part(&rings, n, Some("0.05 mm"), true) {
+            assert!(!also_round, "radius {radius}");
+            let least = if n == 64 { exact } else { frusta(&rings) };
+            assert!(got > least - 0.5 && got < exact + 0.5, "radius {radius}: {got}, not from {least} to {exact}");
+            assert_eq!((faces.get("cylinder"), faces.get("plane")), (Some(&1), Some(&2)), "radius {radius}: {faces:?}");
+            if n == 64 {
+                assert_eq!((faces.get("other"), faces.values().sum::<usize>()), (Some(&1), 4), "{faces:?}");
+            }
+        }
+    }
+}
+
+/// #39152: flat ends cut into triangles from one corner, beside a round of more rows: they went with it, or a few of
+/// their thin triangles did, with no message.
+///
+/// The first is a ring's: at the angle a, 14 + 40 cos a from the axis and 40 sin a up, in three rows of 0.5 from
+/// a = -0.4. With u = 40 sin a its volume is the difference of
+/// `π ((14² + 40²) u - u³/3 + 14 (u √(40² - u²) + 40² asin(u/40)))` at its ends. The second is a ball's zone,
+/// `π h (3 a² + 3 b² + h²)/6`. The fits hold the corners to the 32-bit precision of the mesh, so 1 mm³ is for that.
+/// The last two are a wall and three rows of a round. Their circles hold `frusta` between them, and the round rises less
+/// than 1 % of that over it; the solids were 2 % and 3 % over.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_flat_end_cut_from_one_corner_beside_a_round_of_more_rows() {
+    let at = |i: u32| (0.5 * f64::from(i) - 0.4).det_sin_cos();
+    let rings: Vec<(f64, f64)> = (0..4).map(at).map(|(sin, cos)| (40.0 * sin, 14.0 + 40.0 * cos)).collect();
+    let up_to = |u: f64| 1796.0 * u - u.powi(3) / 3.0 + 14.0 * (u * (1600.0 - u * u).sqrt() + 1600.0 * (u / 40.0).det_asin());
+    let exact = PI * (up_to(rings[3].0) - up_to(rings[0].0));
+    let zone = [(0.0, 9.7477), (5.4758, 17.4511), (13.506, 22.4355)];
+    let (a, b, h) = (zone[0].1, zone[2].1, zone[2].0);
+    let ball = PI * h * (3.0 * a * a + 3.0 * b * b + h * h) / 6.0;
+    for (rings, n, tolerance, exact) in [(&rings[..], 64, "0.05 mm", exact), (&zone[..], 24, "0.01 mm", ball)] {
+        for (got, faces, _) in converted_part(rings, n, Some(tolerance), true) {
+            assert!((got - exact).abs() < 1.0, "{got} against {exact}");
+            assert_eq!((faces.get("plane"), faces.values().sum::<usize>()), (Some(&2), 3), "{faces:?}");
+        }
+    }
+    let walls = [
+        ([(0.0, 38.5836), (16.4899, 38.8126), (17.1966, 38.6998), (17.8238, 38.3553), (18.298, 37.8193)], None),
+        ([(0.0, 16.7099), (6.0728, 16.1617), (8.0057, 15.4849), (9.3872, 13.9731), (9.8875, 11.9872)], Some("0.05 mm")),
+    ];
+    for (rings, tolerance) in walls {
+        let least = frusta(&rings);
+        for (got, faces, _) in converted_part(&rings, 24, tolerance, true) {
+            assert!(got > least * 0.9999 && got < least * 1.01, "{got} against {least}");
+            assert_eq!(faces.get("plane"), Some(&2), "{faces:?}");
+        }
+    }
+}
+
+/// The four sides of a square plate stay flat under a shaft whose end is cut into triangles from one corner: the long
+/// sides of those triangles are no steps round the shaft, which would make the part look as coarse as the plate. It came
+/// back as a round plate, 14 % too big, with no message. The plate is 117 wide and 10 thick: 136890 mm³. The shaft on it
+/// is radius 45, straight for 55, a round of 8 in two rows of 48 facets, which can also be read as cones.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_plate_under_a_shaft_with_its_end_cut_from_one_corner() {
+    let half = 8.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let corner = 58.5 * std::f64::consts::SQRT_2;
+    let (low, high) = (ring(4, corner, 0.0), ring(4, corner, 10.0));
+    let outline = [(0.0, 45.0), (55.0, 45.0), (55.0 + half, 37.0 + half), (63.0, 37.0)];
+    let rings = outline.map(|(z, r)| ring(48, r, 10.0 + z));
+    let end: Vec<[[f64; 3]; 3]> = (1..47).map(|i| [rings[3][0], rings[3][i], rings[3][i + 1]]).collect();
+    let shaft = rings.windows(2).flat_map(|w| side(&w[0], &w[1], false)).collect();
+    let part = [side(&low, &high, false), flat(&low, &[], false), flat(&high, &rings[0], true), shaft, end].concat();
+    let (planes, cylinders, _, got) = reconstructed(&part, "shaft on a plate");
+    assert_eq!((planes, cylinders), (7, 1), "shaft on a plate");
+    let (least, most) = (136_890.0 + frusta(&outline), 136_890.0 + PI * 45.0 * 45.0 * 55.0 + quarter_round(37.0, 8.0));
+    assert!(got > least - 0.5 && got < most + 0.5, "shaft on a plate: {got}, not from {least} to {most}");
+}

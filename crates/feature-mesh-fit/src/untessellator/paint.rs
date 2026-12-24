@@ -442,9 +442,10 @@ pub struct Painted {
     pub joined: usize,
     /// Groups that lie on one surface, each set with that surface (supergroup.rs).
     pub supergroups: Vec<SuperGroup>,
-    /// The same painting without the rounds read by the rows of facets beside them (refine::round_beside_bands), when
-    /// one was read so.
-    pub without_rounds_beside: Option<Box<Painted>>,
+    /// The next choice, for a caller whose kernel does not build this one: the same painting without the rounds read by
+    /// the rows of facets beside them (refine::round_beside_bands), then without the single rows read as straight
+    /// (refine::single_rows), where a step changed something.
+    pub or_else: Option<Box<Painted>>,
 }
 
 /// Paint every facet the seeds reach, best seed first; then unpainted islands of up to ABSORB_UP_TO facets join the
@@ -658,14 +659,25 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     // a group on a surface of no plausible size (a torus of a thousand on a small hole) takes a plausible type
     let (mut out_groups, mut supergroups) = (out_groups, supergroups);
     super::refine::plausible_types(mesh, &mut out_groups);
+    // the paintings before each of the next two steps that changes something
+    let mut earlier = Vec::new();
+    // a flat end, its rim on the last circle of the row beside it: no choice after this one, for a row running on over
+    // the flat end is not the mesh's shape
+    super::refine::flat_ends(mesh, &mut out_groups, &mut owner);
     // two rows of vertices round one axis lie on a sphere too: a band whose facets cut across that sphere is the
-    // cylinder or cone they lie along
-    super::refine::ruled_bands(mesh, &mut out_groups);
+    // cylinder or cone they lie along, and so are groups on one sphere, or on a ring without a hole, that together are
+    // one row
+    let before = (out_groups.clone(), supergroups.clone(), owner.clone());
+    if super::refine::ruled_bands(mesh, &mut out_groups) + super::refine::single_rows(mesh, &mut out_groups, &mut owner) > 0 {
+        earlier.push(before);
+        leave_supergroups(&mut out_groups, &mut supergroups);
+        drop_empty(&mut out_groups, &mut supergroups, &mut owner);
+    }
     // a shaft and the first row of the round at its end are on one torus too, though not on the round's: the rows of
     // the groups beside it tell
     let before = (out_groups.clone(), supergroups.clone(), owner.clone());
-    let read_beside = super::refine::round_beside_bands(mesh, &mut out_groups, &mut owner) > 0;
-    if read_beside {
+    if super::refine::round_beside_bands(mesh, &mut out_groups, &mut owner) > 0 {
+        earlier.push(before);
         drop_empty(&mut out_groups, &mut supergroups, &mut owner);
     }
     let finished = |mut groups: Vec<Group>, supergroups: Vec<SuperGroup>, mut owner: Vec<i64>| {
@@ -673,12 +685,16 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
         // bands are the cones, and a torus that may as well be two is marked for the conversion to say so
         super::refine::part_uneven_bands(mesh, &mut groups, &mut owner);
         let unpainted = owner.iter().filter(|o| **o < 0).count();
-        Painted { groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups, without_rounds_beside: None }
+        Painted { groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups, or_else: None }
     };
     let mut painted = finished(out_groups, supergroups, owner);
-    if read_beside {
-        let (groups, supergroups, owner) = before;
-        painted.without_rounds_beside = Some(Box::new(finished(groups, supergroups, owner)));
+    // the latest is the next choice
+    for (groups, supergroups, owner) in earlier {
+        let or_else = Some(Box::new(finished(groups, supergroups, owner)));
+        let next = std::mem::replace(&mut painted.or_else, or_else);
+        if let Some(choice) = painted.or_else.as_deref_mut() {
+            choice.or_else = next;
+        }
     }
     pass(21)?;
     Ok(painted)

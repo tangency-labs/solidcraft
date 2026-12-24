@@ -53,18 +53,27 @@ pub struct Reconstruction {
     /// How far the middles of the sides of those tori's facets are from them, at most (mm).
     pub also_bands_off: f64,
     mesh: mesh::Mesh,
-    /// The painting without the rounds read by the rows of facets beside them, when one was read so.
-    plain: Option<Box<paint::Painted>>,
+    /// The next painting to try ([`Reconstruction::or_else`]).
+    or_else: Option<Box<paint::Painted>>,
 }
 
 impl Reconstruction {
-    /// The same mesh with no round read by the rows of facets beside it ([`refine::round_beside_bands`]): a second
-    /// choice, for a caller whose kernel does not build [`Reconstruction::brep`]. None when no round was read so.
+    /// The same mesh in the next choice of faces, for a caller whose kernel does not build [`Reconstruction::brep`]:
+    /// with no round read by the rows of facets beside it ([`refine::round_beside_bands`]), then with single rows of
+    /// facets left on the spheres they were fitted ([`refine::single_rows`]). None when there is no other.
+    ///
+    /// A choice may stand further off the mesh than the ones before it, so its volume may differ from the mesh's by no
+    /// more than theirs may.
     ///
     /// # Errors
     /// As [`reconstruct_watched`].
-    pub fn without_rounds_beside(self, watch: &watch::Watch) -> Result<Option<Self>, watch::Error> {
-        self.plain.map(|painted| joined(self.mesh, *painted, watch)).transpose()
+    pub fn or_else(self, watch: &watch::Watch) -> Result<Option<Self>, watch::Error> {
+        let gap = self.brep.volume_gap;
+        let next = self.or_else.map(|painted| joined(self.mesh, *painted, watch)).transpose()?;
+        Ok(next.map(|mut next| {
+            next.brep.volume_gap = next.brep.volume_gap.min(gap);
+            next
+        }))
     }
 }
 
@@ -89,7 +98,7 @@ fn joined(mesh: mesh::Mesh, mut painted: paint::Painted, watch: &watch::Watch) -
         also_round,
         also_bands: also_bands.len(),
         also_bands_off: also_bands.into_iter().fold(0.0, f64::max),
-        plain: painted.without_rounds_beside.take(),
+        or_else: painted.or_else.take(),
         mesh,
     })
 }

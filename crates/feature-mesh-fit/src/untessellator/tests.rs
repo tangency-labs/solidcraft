@@ -103,7 +103,7 @@ fn build_with_bare_facets(bare: &Facets, parts: &[(&Facets, super::surface::Surf
         unpainted: 0,
         joined: 0,
         supergroups: Vec::new(),
-        without_rounds_beside: None,
+        or_else: None,
     };
     brep::build(&mesh, &painted).unwrap()
 }

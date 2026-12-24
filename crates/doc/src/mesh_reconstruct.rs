@@ -52,22 +52,26 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
         Error::Refused(why) => KernelError::Invalid(why),
     };
-    let fitted = solidcraft_kernel::guard("mesh fitting", || reconstruct_watched(&points, triangles, tolerance, &watch).map_err(refused))?;
-    let first = built(&fitted);
-    if first.is_ok() || cancelled() {
-        return first;
-    }
-    // A round read by the rows of facets beside it can give faces the kernel's check refuses. The
-    // mesh is then built without such rounds, as it was before they were read, so that what
-    // converted still does. The bar has run its course.
+    let mut fitted = solidcraft_kernel::guard("mesh fitting", || reconstruct_watched(&points, triangles, tolerance, &watch).map_err(refused))?;
+    // The kernel's check refuses some solids of the right shape: a round read by the rows of facets
+    // beside it, or a wall read as a cone. The mesh is then built without such a reading, as it was
+    // before there was one, so that what converted still does. The bar has run its course.
     let quiet = |_: Stage, _: usize, _: usize| {};
     let again = Watch::new(&cancelled, &quiet);
-    let second = match solidcraft_kernel::guard("mesh fitting", || fitted.without_rounds_beside(&again).map_err(refused)) {
-        Ok(Some(plain)) => built(&plain),
-        Ok(None) => return first,
-        Err(e) => Err(e),
-    };
-    if cancelled() { second } else { second.or(first) }
+    let mut refusal = None;
+    loop {
+        // the first choice is the likeliest, so what is said of it is what the user reads
+        let why = match built(&fitted) {
+            Err(why) if !cancelled() => refusal.take().unwrap_or(why),
+            made => return made,
+        };
+        fitted = match solidcraft_kernel::guard("mesh fitting", || fitted.or_else(&again).map_err(refused)) {
+            Ok(Some(other)) => other,
+            Err(e) if cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Err(why),
+        };
+        refusal = Some(why);
+    }
 }
 
 /// The fitter's solid as a body, with what was read of the mesh.
