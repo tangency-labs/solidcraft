@@ -5116,16 +5116,15 @@ fn blend_routes(
                 && corners == Corners::Filled
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
-                && matches!(
-                    refused,
-                    Error::FaceClosesToPoint { .. }
-                        | Error::NoRoom
-                        | Error::SetbackUncertified { .. }
-                        | Error::TooLarge {
-                            why: Some(RoomReason::RunsIntoMaterial),
-                            ..
-                        }
-                ) =>
+                && (refused.is_no_room()
+                    || matches!(
+                        refused,
+                        Error::FaceClosesToPoint { .. }
+                            | Error::TooLarge {
+                                why: Some(RoomReason::RunsIntoMaterial),
+                                ..
+                            }
+                    )) =>
         {
             let note = crate::session::note();
             let leaning_only = refused.is_no_room();
@@ -5171,14 +5170,13 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
+                && !failed.is_no_room()
                 && !matches!(
                     failed,
                     Error::Cancelled
                         | Error::OutOfFuel { .. }
                         | Error::ChangedMeanwhile
                         | Error::TooLarge { .. }
-                        | Error::NoRoom
-                        | Error::SetbackUncertified { .. }
                 ) =>
         {
             let note = crate::session::note();
