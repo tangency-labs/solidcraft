@@ -314,8 +314,8 @@ fn compute_validation(
     input: Option<Arc<FormInput>>,
 ) -> Value {
     let result = solidcraft_engine::schema::run_read_query_checked(level, params, FORM_VALIDATION, || {
-        let args: solidcraft_engine::schema::forms_prototype::Validate =
-            serde_json::from_value(params.clone()).map_err(|error| solidcraft_engine::EngineError::Other(error.to_string()))?;
+        // The refusal the command gives, in the same words (the command and the parameter named).
+        let args: solidcraft_engine::schema::forms_prototype::Validate = solidcraft_engine::schema::check::read(FORM_VALIDATION, params)?;
         let input = input.ok_or_else(|| solidcraft_engine::EngineError::Other("create a Form first".into()))?;
         Ok(json!(input.check(&args)?))
     });
@@ -498,6 +498,11 @@ fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: Cont
 }
 
 /// Engine commands that only read the design or the open documents.
+/// Commands that mutate session/view state (`inspect.interference` via `exclude_pairs`,
+/// `inspect.thickness`, `inspect.draft`, `inspect.curvature_comb`, `inspect.curvature_map`,
+/// `inspect.compare` with `color`), write files (`inspect.compare_picture`), scan disk
+/// (`inspect.where_used`), or run heavy geometry checks with caches (`inspect.clearance`) are
+/// intentionally excluded.
 const READ_ONLY_COMMANDS: &[&str] = &[
     "document.inspect",
     "document.list",
@@ -508,20 +513,26 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "engine.describe",
     "body.list",
     "body.topology",
+    "browser.find",
     "component.list",
     "component.links",
     "feature.list",
     "timeline.list",
+    "timeline.inspect",
     "parameter.list",
+    "parameters.list",
     "material.list",
+    "material.inspect",
     "joint.list",
     "joint.inspect",
     "configuration.list",
     "view.list",
     "inspect.measure",
+    "model.body_features",
     "model.edges",
     "model.faces",
     "model.select",
+    "model.threads",
     "sketch.inspect",
 ];
 
@@ -2146,6 +2157,7 @@ impl SolveApp {
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
                 return;
             }
+            let revision_before = self.session.design_revision();
             let mut stale_revision = None;
             let mut plugin_refusal = None;
             let result = if self.file_load_holds()
@@ -2240,6 +2252,9 @@ impl SolveApp {
                 reply["param_check"] = json!(level.name());
             }
             crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
+            if reply["ok"] == true {
+                crate::plugin_menu::run_landed(self, job.req.serial, revision_before);
+            }
             let _ = job.req.reply.send(reply);
             ctx.request_repaint();
             return;
@@ -4414,7 +4429,7 @@ mod tests {
     fn a_batch_passes_over_every_read_only_command() {
         let none = json!({});
         let mut engine = 0;
-        for command in READ_ONLY_COMMANDS.iter().copied().chain(["browser.find"]) {
+        for command in READ_ONLY_COMMANDS.iter().copied() {
             let Some(id) = spec_id(command) else { continue };
             engine += 1;
             assert_eq!(solidcraft_engine::control_pending::command_effect(id, &none), solidcraft_control::Effect::ReadsOnly, "{id}");

@@ -3,7 +3,8 @@
 //!
 //! Write `S` for what the polygon sweeps, `R` for the region the loops bound and `d` for the
 //! distance they may differ by along the loops ([`Limits::near`]). Every point of `S`'s
-//! boundary is a *candidate*: on the polygon where it starts or ends, on a corner's path, or a
+//! boundary is a *candidate*: on the polygon where it starts or ends or where the motion's
+//! velocity jumps, on a corner's path, or a
 //! point an edge passes while its velocity there runs along the edge (`e × v = 0`); at any
 //! other point of an edge the sweep is one-to-one about it, so the point is inside `S`. What
 //! is checked:
@@ -390,6 +391,12 @@ impl Alone {
             .sum()
     }
 
+    /// Whether the loop goes round `p`.
+    #[cfg(test)]
+    pub(super) fn around(&self, p: P2) -> bool {
+        self.outline.winding(p) != 0
+    }
+
     /// Whether `other`, which does not cross this loop, lies in it: by the winding about the
     /// point of `other` furthest from it. `None` where that is no further than the chords may
     /// be from the loop.
@@ -583,7 +590,10 @@ impl<'a> Cover<'a> {
                 k += 1;
             }
             if (first == 0 || at(first - 1) < at(first)) && at(k + 1) < at(k) {
-                if k == first {
+                // so is a break of the motion: up to it an edge may slide along itself for less than
+                // a place, and only then turn
+                let breaks = self.flat.breaks().contains(&self.instant(k));
+                if k == first && !breaks {
                     peaks.push((at(k), [k.saturating_sub(1), k + 1]));
                 } else {
                     peaks.push((at(first), [first.saturating_sub(1), first]));
@@ -1333,7 +1343,9 @@ fn shown(check: &mut Check<'_, '_>, polygon: &[P2], grid: &[f64]) -> Option<()> 
     let flat = check.cover.flat;
     for (i, &a) in polygon.iter().enumerate() {
         let b = *polygon.get(after(i, n))?;
-        for t in [0.0, 1.0] {
+        // where the velocity jumps, a point of an edge may turn back without its velocity ever
+        // running along the edge: all of the edge there
+        for &t in [0.0, 1.0].iter().chain(flat.breaks()) {
             check.segment([flat.at(a, t), flat.at(b, t)], 0.0)?;
         }
         check.path(a, grid)?;
@@ -1380,6 +1392,7 @@ mod tests {
             }],
         };
         let grid: Vec<f64> = (0..=24).map(|k| f64::from(k) / 24.0).collect();
+        let moves = moves.rigid().unwrap();
         let flat = Flat::new(&moves, PLANE);
         let limits = Limits {
             near: 1e-5,
@@ -1623,7 +1636,7 @@ mod tests {
                     1e-7 * case.size,
                 )
                 .unwrap();
-                let moves = case.moves.checked().unwrap();
+                let moves = case.moves.rigid().unwrap();
                 let flat = Flat::new(&moves, PLANE);
                 let grid: Vec<f64> = (0..=96).map(|k| f64::from(k) / 96.0).collect();
                 let passed = let_through(&flat, &case.polygon, &grid, (&loops, case.size), faults);
@@ -1810,5 +1823,76 @@ mod tests {
     #[test]
     fn a_slit_right_through_or_a_bridge_over_a_hole_is_not_shown() {
         all_refused(&["ring", "two holes", "slid square"], cut_faults);
+    }
+
+    /// A block carried along a line, a tight arc and a line: a point of its lower edge just behind
+    /// its front is on that edge until the arc begins, and inside only for some 6e-5 of the motion
+    /// after. (A case of a search over random paths; its region was refused.)
+    #[test]
+    fn a_point_inside_only_just_after_the_path_bends_is_found_inside() {
+        use super::super::moves::Framed;
+        let (along, bent) = (157.491_969_265_808_08, 163.113_471_306_989_8);
+        let end = 389.215_327_207_453_5;
+        let points = [
+            [0.0, 0.0, 1.0],
+            [78.745_984_632_904_04, 0.0, 1.0],
+            [along, 0.0, 1.0],
+            [160.450_018_121_716_25, 0.0, 0.926_953_282_826_421_6],
+            [162.575_331_194_561_04, -2.057_449_240_281_445_5, 1.0],
+            [243.800_701_962_176_48, -80.689_195_081_715_75, 1.0],
+            [325.026_072_729_791_9, -159.320_940_923_150_06, 1.0],
+        ]
+        .map(|[x, y, w]| [x, y, 0.0, w]);
+        let knots = [0.0, 0.0, 0.0, along, along, bent, bent, end, end, end];
+        let f = Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).unwrap();
+        let (l, r, low, high) = (-0.982_952_8, 108.986_358_4, -63.268_228_6, 17.759_268_6);
+        let block = [[l, low], [r, low], [r, high], [l, high]];
+        let (loops, _) =
+            super::super::planar::region_loops_of(&f, PLANE, &block, 3.9e-5, &|| false).unwrap();
+        assert_eq!(loops.len(), 1);
+    }
+
+    /// The same faults made of what a key sweeps carried along a line, a quarter arc and a line,
+    /// 10 across and 1000 across.
+    #[test]
+    fn a_wrong_region_of_a_key_carried_along_a_curve_is_not_shown() {
+        use super::super::moves::{Framed, Rigid};
+        for size in [10.0, 1000.0] {
+            let r = 0.6;
+            let w = det::sqrt(0.5);
+            let points = [
+                [0.0, 0.0, 1.0],
+                [0.4, 0.0, 1.0],
+                [0.8, 0.0, 1.0],
+                [0.8 + r, 0.0, w],
+                [0.8 + r, r, 1.0],
+                [0.8 + r, r + 0.4, 1.0],
+                [0.8 + r, r + 0.8, 1.0],
+            ]
+            .map(|[x, y, w]| [x * size, y * size, 0.0, w]);
+            let quarter = 0.25 * TAU * r;
+            let (a, b, c) = (0.8, 0.8 + quarter, 1.6 + quarter);
+            let knots = [0.0, 0.0, 0.0, a, a, b, b, c, c, c];
+            let f = Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).unwrap();
+            let key = [[-0.5, -0.25], [0.5, -0.25], [0.5, 0.25], [-0.5, 0.25]]
+                .map(|p| [p[0] * size, p[1] * size]);
+            let far = 2.0 * size;
+            let (loops, _) =
+                super::super::planar::region_loops_of(&f, PLANE, &key, 1e-7 * far, &|| false)
+                    .unwrap();
+            let flat = Flat::new(&f, PLANE);
+            let grid = f.intervals().unwrap();
+            for faults in [
+                loop_faults as Faults,
+                extra_faults,
+                moved_faults,
+                piece_faults,
+                fin_faults,
+                cut_faults,
+            ] {
+                let passed = let_through(&flat, &key, &grid, (&loops, far), faults);
+                assert!(passed.is_empty(), "{size}: {passed:#?}");
+            }
+        }
     }
 }
