@@ -626,7 +626,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "name": string("sdf: the model's name (default: the folder's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
                     "gravity": {"type": "boolean", "description": "sdf: false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down (default true)"},
-                    "model_uris": {"type": "boolean", "description": "sdf: name files as model://<folder>/<file> (default false: relative to model.sdf)"},
+                    "mesh_uris": {"type": "string", "enum": ["relative", "model", "file", "both"], "description": "sdf: how model.sdf names its meshes and images: relative to model.sdf (default), model://<folder>/<file> for Gazebo, file:// and the model folder's full path for RViz, or both (model.sdf with model://, model_file_uris.sdf with file://)"},
+                    "model_uris": {"type": "boolean", "description": "sdf, older: true is mesh_uris: model, false relative; refused when it disagrees with mesh_uris"},
+                    "simple_collisions": {"type": "boolean", "description": "sdf with kinematics: each closed body whose collision shape is Automatic collides as the box, cylinder or sphere that fits it best (default false: as its mesh)"},
                     "expand_linked": {"type": "boolean", "description": "urdf, mjcf and sdf: read the designs linked components name and put their links, joints, motion links, joint dynamics and mass overrides in the robot, each element named behind its placement path, instead of one welded block each (default false; a design that cannot be read stays welded, its reason in the reply's report; sdf: implies kinematics)"},
                     "pose": {"type": "string", "enum": ["current", "reference"], "description": "urdf, mjcf and sdf: the joint values the file is written at: current (default) or reference, every joint at its zero moved into its limits (a urdf has no starting pose: both give the same file)"},
                     "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics instead of one link, as File > Export SDF Model does: a link per placement, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links (default false; static then defaults to false)"},
@@ -2545,7 +2547,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "name",
                     "static",
                     "gravity",
+                    "mesh_uris",
                     "model_uris",
+                    "simple_collisions",
                     "expand_linked",
                     "pose",
                     "kinematics",
@@ -2969,7 +2973,9 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "name",
                     "static",
                     "gravity",
+                    "mesh_uris",
                     "model_uris",
+                    "simple_collisions",
                     "expand_linked",
                     "pose",
                     "kinematics",
@@ -3458,6 +3464,8 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.send_to_slicer"
             | "file.open_in_easyprint"
             | "component.extract"
+            | "component.save_part"
+            | "component.split_all"
             | "doc.recovery_discard"
             | "drawing.export"
             | "drawing.print"

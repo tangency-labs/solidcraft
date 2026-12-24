@@ -1,0 +1,230 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 12.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                35.0,
+                -6.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                -6.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                35.0,
+                6.0,
+                0.0
+              ],
+              "start": [
+                35.0,
+                -6.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                6.0,
+                0.0
+              ],
+              "start": [
+                35.0,
+                6.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                -6.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                6.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b9"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "blend",
+        "kind": 6,
+        "operation": "blend::fillet_executive::session::finish"
+      },
+      "inputs": [
+        "b9"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b900"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 13
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          2.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "36240-round-a-rib-s-top-edge-at-a-boss-seam-r2",
+  "expected": {
+    "body_count": 1,
+    "method": "Boss 2000 pi + the rib outside the boss, 24 int_0^6 (35 - sqrt(100 - y^2)) dy, less the round's corner, the integral over y from 4 to 6 of (35 - sqrt(100 - y^2)) (2 - sqrt(2^2 - (y - 4)^2)): one-dimensional integrals, taken numerically to 1e-9.",
+    "shells": 1,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#36240"
+    ],
+    "tolerance": {
+      "rel": 1e-08
+    },
+    "valid": true,
+    "volume_mm3": 9952.06828752324,
+    "what": "a rib 12 wide running into a round boss R10, one top edge of the rib rounded 2 mm, the boss's seam between that edge's corner on the boss and the end of the round's contact line: it builds as its mirror image does"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "36240-round-a-rib-s-top-edge-at-a-boss-seam-r2.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b900"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#36240"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "a rib 12 wide running into a round boss R10, one top edge of the rib rounded 2 mm, the boss's seam between that edge's corner on the boss and the end of the round's contact line: it builds as its mirror image does",
+  "why_not": []
+}
