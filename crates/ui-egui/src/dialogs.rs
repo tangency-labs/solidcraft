@@ -7032,8 +7032,10 @@ fn missing_edge_label(s: &Session, p: Vec3) -> String {
     tr!("ui.fillet_missing_edge", point = &at)
 }
 
-pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
-    use crate::tool_form::{Accessory, Content, Field, render, render_region};
+/// The notes that end a dialog's form. The refusal itself is drawn under the form
+/// ([`refusal_rows`]), where it stays in view.
+pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+    use crate::tool_form::{Content, Field, render_region};
     if matches!(d.kind, Kind::SketchModify(_))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
@@ -7070,6 +7072,28 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     if let Some(note) = parting_draft_core_note(app, d) {
         render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
     }
+    let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() else { return };
+    // Where the remedy sits by a field, the form scrolls to it once: on OK at once, for a
+    // preview's error once no field is being typed in (so the field never moves away while it is
+    // typed in). An unknown name's is by its editor; Edit Joint says what to pick again beside its
+    // picks, above or below (#32614).
+    let typing = ui.ctx().memory(|m| m.focused().is_some());
+    if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
+        let lost_pick = crate::dialogs_assembly::names_lost_pick(d, &error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten();
+        if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
+            ui.scroll_to_rect(offer, Some(egui::Align::Center));
+        } else if let Some(line) = lost_pick {
+            ui.scroll_to_rect(line, None);
+        }
+        ui.data_mut(|m| m.insert_temp(shown_id, error));
+    }
+}
+
+/// Why the dialog refuses, with what helps, held in view between its form and its buttons: under
+/// the fields it was below the fold (#8454), and a preview's stayed there while a field had the
+/// keyboard (#39149).
+pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
+    use crate::tool_form::{Accessory, Content, Field, render, render_actions};
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.
@@ -7092,14 +7116,12 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let message = crate::refused_part::message(&part, operation.as_deref());
             let (mut repair, mut show) = (false, false);
             let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
-            let mut fields = vec![
-                Field::content("error", Content::Error(&message)),
-                Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"),
-            ];
+            let mut actions = vec![Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part")];
             if part.face.is_some() {
-                fields.push(Field::action("show_face", tr!("refused.show_face"), true, &mut show).target("dialog:show_face"));
+                actions.push(Field::action("show_face", tr!("refused.show_face"), true, &mut show).target("dialog:show_face"));
             }
-            render(ui, fields);
+            render(ui, [message_field(&message, None)]);
+            render_actions(ui, actions);
             if repair {
                 crate::refused_part::repair(app, &part.body);
             }
@@ -7113,15 +7135,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // design, so there is nothing to report (#10181).
         // A pick or drag that a hole's reference edge cannot follow is refused with what to do
         // instead: guidance as well.
-        let rect = if missing_pick(&error) {
-            render_region(ui, [Field::hint("missing_pick", &shown_error(&error))])
+        if missing_pick(&error) {
+            render(ui, [Field::hint("missing_pick", &shown_error(&error))]);
         } else if error == MISSING_EDGES {
             // Saved edges an upstream edit removed: what to do, and the one click that does it
             // (#26245). Guidance, not a failure of the design: nothing to report.
             let count = d.missing_edges.len().to_string();
             let message = tr!("ui.fillet_missing_edges", count = &count);
             let mut drop = false;
-            let rect = render_region(
+            render(
                 ui,
                 [
                     Field::hint("missing_edges", &message).target("dialog:missing_edges"),
@@ -7134,17 +7156,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 d.refused = None;
                 d.confirm = true;
                 ctx.request_repaint();
-                return;
             }
-            rect
         } else if error == crate::hole_place::HELD_OFF_ITS_LINE {
-            render_region(ui, [Field::hint("held_off_its_line", &shown_error(&error))])
+            render(ui, [Field::hint("held_off_its_line", &shown_error(&error))]);
         } else if context_refusal(app, d, &error) {
-            render_region(ui, [Field::hint("context", &shown_error(&error))])
+            render(ui, [Field::hint("context", &shown_error(&error))]);
         } else if matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) && crate::dialogs_sheet::hardware_refusal(&error) {
             // A sheet too thin for the hardware, a size the table lacks: what to change, not a failure
             // of the design, so there is nothing to report.
-            render_region(ui, [Field::content("hardware_refusal", Content::Error(&shown_error(&error)))])
+            render(ui, [Field::content("hardware_refusal", Content::Error(&shown_error(&error)))]);
         } else {
             // A fillet's refusal reads in plain words, or not at all where its Setback field already
             // says what is wrong; the kernel's own text stays in the hover text, Copy Details and the
@@ -7170,17 +7190,17 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 None => Some(detail.clone()),
             };
             let (mut apply_fit, mut copy, mut repair, mut report) = (false, false, false, false);
-            // A refusal of faces lists them, one group per reason, in a list that scrolls past a
-            // few rows; the face under the pointer is ringed in the view.
+            // A refusal of faces lists them, one group per reason, below the buttons, so a long list
+            // doesn't push those out of view; the face under the pointer is ringed in the view.
             let mut listed = refused_list(app, &error);
             let readouts: Vec<Vec<solidcraft_ui_intent::form::Readout>> =
                 listed.iter_mut().flat_map(|l| l.groups.iter_mut()).map(|g| std::mem::take(&mut g.rows)).collect();
             let mut hovered: Vec<Option<usize>> = vec![None; listed.as_ref().map_or(0, |l| l.groups.len())];
             let mut chosen: Vec<Option<usize>> = hovered.clone();
-            let mut fields = Vec::new();
+            let mut rows = Vec::new();
+            let mut message = None;
             if let Some(list) = &listed {
-                fields.push(Field::content("refused_head", Content::Error(&list.head)).with_help(&detail));
-                let mut rows = Vec::new();
+                message = Some(Field::content("refused_head", Content::Error(&list.head)).with_help(&detail));
                 for (((group, readout), hover), choice) in list.groups.iter().zip(readouts).zip(hovered.iter_mut()).zip(chosen.iter_mut()) {
                     rows.push(Field::content(&group.heading_id, Content::Heading(&group.reason)));
                     rows.push(Field::content(&group.advice_id, Content::Note(&group.advice)));
@@ -7196,20 +7216,20 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         },
                     ));
                 }
-                fields.push(Field::accessory("refused_faces", Accessory::Scroll { visible_rows: REFUSED_ROWS, children: rows }));
-            } else if let Some(message) = &msg {
-                fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
+            } else if let Some(text) = &msg {
+                message = Some(message_field(text, Some(&detail)));
             }
+            let mut actions = Vec::new();
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
             if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
-                fields.push(
+                actions.push(
                     Field::action("use_fit_size", label, true, &mut apply_fit)
                         .target("dialog:use_fit_size")
                         .with_help(tr!("ui.fillet_use_fit_size_tip")),
                 );
             }
             if plain.is_some() {
-                fields.push(
+                actions.push(
                     Field::action("copy_details", tr!("ui.copy_details"), true, &mut copy)
                         .target("dialog:copy_details")
                         .with_help(tr!("ui.copy_details_tip")),
@@ -7218,11 +7238,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             if !matches!(plain, Some(FilletRefusal::InField)) {
                 if repair_operand.is_some() {
                     let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
-                    fields.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
+                    actions.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
                 }
-                fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
+                actions.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
             }
-            let rect = render_region(ui, fields);
+            render(ui, message);
+            render_actions(ui, actions);
+            render(ui, rows);
             if let Some(list) = &listed {
                 for (group, hover) in list.groups.iter().zip(&hovered) {
                     if let Some((face, name)) = hover.and_then(|i| group.faces.get(i))
@@ -7252,35 +7274,24 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 d.refused = None;
                 app.preview.error = None;
                 ctx.request_repaint();
-                return;
             }
-            rect
-        };
-        // The refusal comes last in the dialog, under the fold when the fields fill it: only its
-        // first line showed, or none, and no Create Issue (#8454). The dialog scrolls a new one
-        // into view once: on OK at once, a preview's once no field is being typed in (so the
-        // field never moves away while it is typed in).
-        let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
-            // The remedy for an unknown name sits by its editor. Scrolling to the
-            // bottom error instead can hide both the editor and its action on Enter. Edit Joint
-            // says what to pick again beside its picks: that line is brought into view instead,
-            // from above or below (#32614).
-            let lost_pick = crate::dialogs_assembly::names_lost_pick(d, &error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten();
-            if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
-                ui.scroll_to_rect(offer, Some(egui::Align::Center));
-            } else if let Some(line) = lost_pick {
-                ui.scroll_to_rect(line, None);
-            } else {
-                ui.scroll_to_rect(rect, None);
-            }
-            ui.data_mut(|m| m.insert_temp(shown_id, error));
         }
     }
 }
 
-/// How many rows of a refusal's face list show before it scrolls.
-const REFUSED_ROWS: usize = 8;
+/// A refusal's message. A long one scrolls in its own few lines, so the buttons under it stay in view.
+fn message_field<'a>(text: &'a str, help: Option<&'a str>) -> crate::tool_form::Field<'a> {
+    use crate::tool_form::{Accessory, Content, Field};
+    let message = Field::content("error", Content::Error(text));
+    let message = match help {
+        Some(help) => message.with_help(help),
+        None => message,
+    };
+    Field::accessory("error_text", Accessory::Scroll { visible_rows: MESSAGE_ROWS, children: vec![message] })
+}
+
+/// How many rows' height of a refusal's message show before it scrolls.
+const MESSAGE_ROWS: usize = 3;
 
 /// A refusal of faces as the dialog lists it ([`refused_list`]).
 struct RefusedList {
@@ -7615,8 +7626,8 @@ fn refused_operand(app: &SolveApp, d: &Dialog) -> Option<crate::refused_part::Re
     crate::refused_part::refused_among(&app.session.model.state(), names.iter().map(String::as_str))
 }
 
-/// Whether a dialog scrolls `error` into view this frame: once per refusal, a refusal on OK at once
-/// and a preview's once no field is typed in.
+/// Whether a dialog scrolls the remedy for `error` into view this frame: once per refusal, a refusal
+/// on OK at once and a preview's once no field is typed in.
 fn reveal_refusal(on_ok: bool, typing: bool, shown: Option<&str>, error: &str) -> bool {
     (on_ok || !typing) && shown != Some(error)
 }
@@ -8753,7 +8764,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
             let mut symbol_clicked = false;
-            let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
+            let mut body = |ui: &mut egui::Ui, app: &mut SolveApp, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
                 let error = d.error.as_deref().or(app.preview.error.as_deref());
@@ -8777,20 +8788,23 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
             };
-            let (closed, action) = if weld {
-                let dialog = std::cell::RefCell::new(&mut d);
-                host.with_diagram(
-                    ui,
-                    |ui| body(ui, &mut dialog.borrow_mut()),
-                    (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
-                        if let Kind::Weld(state) = &dialog.borrow().kind {
-                            symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
-                        }
-                    }),
-                )
-            } else {
-                host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
+            // The form, the refusal under it and Weld's symbol are drawn one after the other.
+            let shared = std::cell::RefCell::new((&mut *app, &mut d));
+            let form = |ui: &mut egui::Ui| {
+                let (app, d) = &mut *shared.borrow_mut();
+                body(ui, app, d)
             };
+            let refusal = |ui: &mut egui::Ui| {
+                let (app, d) = &mut *shared.borrow_mut();
+                refusal_rows(app, ctx, d, ui);
+            };
+            let symbol = |ui: &mut egui::Ui| {
+                if let Kind::Weld(state) = &shared.borrow().1.kind {
+                    symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
+                }
+            };
+            let symbol = weld.then_some((crate::weld_panel::diagram_height(&t), symbol));
+            let (closed, action) = host.with_notice(ui, manager.then_some(&mut collapsed), form, refusal, symbol);
             // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
             // the symbol editor through the panel
             if symbol_clicked {
@@ -19029,11 +19043,21 @@ mod awaiting_selection_tests {
         assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "no Create Issue for a missing pick");
     }
 
-    /// A long refusal sits under the fold of a dialog its fields fill, so only its first line
-    /// showed, or none, and no Create Issue (#8454). The dialog scrolls it into view once: a
-    /// refusal on OK at once, a preview's once no field is typed in.
+    /// The refusal shown under the form, above OK, both inside the card.
+    fn refusal_above_ok(h: &crate::scenario::Harness) -> egui::Rect {
+        let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        let (body, notice, ok) = (rect("dialog:body:viewport"), rect("dialog:notice"), rect("dialog:ok"));
+        let card = h.app.viewport.dialog_rect.expect("the card");
+        assert!(body.bottom() <= notice.top() + 0.5 && notice.bottom() <= ok.top() + 0.5, "{notice:?} between {body:?} and {ok:?}");
+        assert!(card.contains_rect(notice) && card.contains_rect(ok), "{notice:?} and {ok:?} in {card:?}");
+        notice
+    }
+
+    /// A long refusal was the last row of a dialog its fields fill, so only its first line showed,
+    /// or none, and no Create Issue (#8454). It is held between the form and the buttons, its text
+    /// scrolling in a few lines, so the buttons stay in view and the field in use keeps its place.
     #[test]
-    fn a_long_refusal_scrolls_into_view_with_its_issue_button() {
+    fn a_long_refusal_shows_above_ok_with_its_issue_button() {
         let reason = "boolean Cut: the operation failed: no result; the operation failed: not supported yet: the exact fallback for \
                       where the bodies meet (faces that touch, or cross at a shallow angle) takes planar faces only, and the target \
                       has 24 curved faces (cylinder, torus) and the tool has 8 curved faces (cylinder); "
@@ -19041,21 +19065,95 @@ mod awaiting_selection_tests {
         let mut h = crate::scenario::Harness::new();
         h.step(&serde_json::json!({"start":"solid.extrude"})).unwrap();
         h.frames(2);
-        let field = crate::scenario::rect_of("dialog:control:Distance").expect("the Distance field").center();
-        h.step(&serde_json::json!({"click": [field.x, field.y]})).unwrap();
+        assert!(crate::scenario::rect_of("dialog:notice").is_none(), "nothing to say, no room taken");
+        let field = || crate::scenario::rect_of("dialog:control:Distance").expect("the Distance field");
+        let before = field();
+        h.step(&serde_json::json!({"click": [before.center().x, before.center().y]})).unwrap();
         if let Some(d) = h.app.dialog.as_mut() {
-            d.error = Some(reason.clone());
+            d.error = Some(reason);
         }
-        // The scroll is animated.
         h.frames(30);
-        let viewport = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+        let notice = refusal_above_ok(&h);
         let issue = crate::scenario::handle_at("dialog:create_issue").expect("Create Issue");
         let error = crate::scenario::rect_of("dialog:report:error").expect("the refusal");
-        assert!(viewport.contains(issue) && viewport.contains_rect(error), "{error:?} and Create Issue at {issue:?} in {viewport:?}");
-        assert!(reveal_refusal(true, true, None, &reason), "a refusal on OK, while a field is typed in");
-        assert!(!reveal_refusal(false, true, None, &reason), "a preview's error waits while a field is typed in");
-        assert!(reveal_refusal(false, false, None, &reason), "and shows once no field is");
-        assert!(!reveal_refusal(true, false, Some(&reason), &reason), "once: the user may scroll away from it");
+        assert!(notice.contains(issue) && notice.contains(error.left_top()), "{error:?} and Create Issue at {issue:?} in {notice:?}");
+        assert_eq!(field(), before, "the field being typed in stays where it is");
+    }
+
+    /// #39149: a radius too large for the edge names the size that fits. The preview says so while
+    /// the next field already has the keyboard; the reason and Use … used to wait below the fold.
+    #[test]
+    fn a_preview_refusal_and_its_fix_show_while_a_field_has_the_keyboard() {
+        // The preview runs on a worker thread, which `settle` does not wait for.
+        let previewed = |h: &mut crate::scenario::Harness| {
+            h.settle();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while h.app.preview.busy {
+                assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+                h.frame();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            h.frames(4);
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", serde_json::json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", serde_json::json!({"length": 80, "width": 50, "height": 12})).unwrap();
+        h.app.session.selection = vec![super::edge_sel(&h.app.session, super::Vec3::new(40.0, 0.0, 12.0)).unwrap()];
+        h.step(&serde_json::json!({"start":"solid.fillet"})).unwrap();
+        h.frames(3);
+        crate::test_support::click(&mut h, "dialog:Radius");
+        h.step(&serde_json::json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&serde_json::json!({"text": "900"})).unwrap();
+        h.step(&serde_json::json!({"key": "Tab"})).unwrap();
+        previewed(&mut h);
+        assert!(h.app.preview.error.is_some(), "the preview refuses the radius");
+        assert!(h.ctx.memory(|m| m.focused()).is_some(), "a field is in use");
+        let whole = |h: &crate::scenario::Harness, button: &str| {
+            let (notice, at) = (refusal_above_ok(h), crate::scenario::rect_of(button).unwrap_or_else(|| panic!("{button}")));
+            assert!(notice.contains_rect(at), "{button} at {at:?} in {notice:?}");
+        };
+        for button in ["dialog:use_fit_size", "dialog:copy_details", "dialog:create_issue"] {
+            whole(&h, button);
+        }
+        h.call("ui.resize", serde_json::json!({"width": 900, "height": 560}));
+        h.frames(10);
+        whole(&h, "dialog:use_fit_size");
+        crate::test_support::click(&mut h, "dialog:use_fit_size");
+        previewed(&mut h);
+        assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+        assert!(crate::scenario::rect_of("dialog:notice").is_none(), "the message goes with its reason");
+    }
+
+    /// #39149: OK with no face picked says so under the form, and the empty pick field stays in
+    /// view: the form used to scroll it away to show the message.
+    #[test]
+    fn a_missing_pick_keeps_its_field_in_view() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", serde_json::json!({"width": 1280, "height": 720}));
+        h.step(&serde_json::json!({"start":"solid.thread"})).unwrap();
+        h.frames(3);
+        crate::test_support::click(&mut h, "dialog:ok");
+        h.frames(30);
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.as_deref()), Some("select a cylindrical face first"));
+        let notice = refusal_above_ok(&h);
+        let hint = crate::scenario::rect_of("dialog:hint:missing_pick").expect("the hint");
+        assert!(notice.contains_rect(hint), "{hint:?} in {notice:?}");
+        let body = crate::scenario::rect_of("dialog:body:viewport").expect("the form");
+        let pick = crate::scenario::rect_of("dialog:control:Cylindrical face").expect("the pick field");
+        assert!(body.contains_rect(pick), "{pick:?} in {body:?}");
+    }
+
+    /// The form scrolls to a remedy beside a field once: a refusal on OK at once, a preview's once
+    /// no field is typed in.
+    #[test]
+    fn a_remedy_in_the_form_is_revealed_once() {
+        let reason = "unknown parameter `w`";
+        assert!(reveal_refusal(true, true, None, reason), "a refusal on OK, while a field is typed in");
+        assert!(!reveal_refusal(false, true, None, reason), "a preview's error waits while a field is typed in");
+        assert!(reveal_refusal(false, false, None, reason), "and shows once no field is");
+        assert!(!reveal_refusal(true, false, Some(reason), reason), "once: the user may scroll away from it");
     }
 
     /// A missing-pick hint reads in the user's language: the dialogs return it as English text,

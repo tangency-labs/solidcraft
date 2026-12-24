@@ -2491,3 +2491,71 @@ fn a_card_wants_only_the_height_its_room_cut_off() {
     assert_eq!(draw(&|p| p.body_height(Some(80.0)), false), 0.0, "a body held to a set height");
     assert_eq!(draw(&|p| p.body_rows(3.0), false), 0.0, "a body held to a row count");
 }
+
+/// A message between the form and the buttons (#39149) takes its height from the form, never from
+/// the buttons, scrolls when it needs more than three fifths of the room, takes none while it says nothing,
+/// and leaves the field being typed in in view.
+#[test]
+fn feature_notice_stays_between_the_form_and_its_buttons() {
+    const ROW: f32 = 28.0;
+    let ctx = crate::test_support::context();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
+    let last_in_view = egui::Id::unique("notice_test_field");
+    let draw = |message: f32| {
+        let field = std::cell::Cell::new(egui::Rect::NOTHING);
+        for frame in 0..30 {
+            registry::clear_handles();
+            let input = egui::RawInput { screen_rect: Some(vp), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+            let _ = crate::test_support::raw_frame(&ctx, input, |_| {
+                DialogButtons::Bottom.publish(&ctx);
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let panel =
+                    Panel::new("Hole", egui::Id::unique("notice"), anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side));
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Hole",
+                        drag_key: "notice",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: None,
+                    };
+                    let form = |ui: &mut egui::Ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for row in 0..20 {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, ROW), egui::Sense::hover());
+                            if row == 8 {
+                                ui.interact(rect, last_in_view, egui::Sense::click()).request_focus();
+                                field.set(rect);
+                            }
+                        }
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    };
+                    let notice = |ui: &mut egui::Ui| {
+                        if message > 0.0 {
+                            ui.allocate_exact_size(egui::vec2(ui.available_width(), message), egui::Sense::hover());
+                        }
+                    };
+                    panel.feature_with_notice(ui, heading, (false, true), None, form, notice, None::<(f32, fn(&mut egui::Ui))>);
+                });
+            });
+        }
+        let rect = |name: &str| registry::rect_of(name);
+        (rect("dialog:body:viewport").unwrap(), rect("dialog:notice"), rect("dialog:ok").unwrap(), field.get())
+    };
+    let (form, none, ok, field) = draw(0.0);
+    assert_eq!(none, None, "no message, no room");
+    assert!(form.contains_rect(field), "{field:?} in {form:?}");
+    let (short, notice, below, field) = draw(100.0);
+    let notice = notice.expect("the message");
+    assert_eq!(below, ok, "the buttons stay where they are");
+    assert!(short.bottom() <= notice.top() && notice.bottom() <= ok.top(), "{notice:?} between {short:?} and {ok:?}");
+    assert!((notice.height() - 100.0 - Tokens::get().space_12).abs() < 1.0, "the whole message shows: {notice:?}");
+    assert!(short.contains_rect(field), "the field in use stays in view: {field:?} in {short:?}");
+    let (rest, notice, below, _) = draw(2000.0);
+    let notice = notice.expect("the message");
+    assert_eq!(below, ok, "a long one does not push the buttons either");
+    assert!(notice.height() <= form.height() * 0.6 + 1.0 && rest.height() >= form.height() * 0.3, "{notice:?} and {rest:?} of {form:?}");
+    assert_eq!(draw(0.0).0, form, "gone, the form has its room back");
+}

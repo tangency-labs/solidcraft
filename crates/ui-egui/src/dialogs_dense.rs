@@ -876,7 +876,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         Kind::Material { .. } => {
@@ -884,7 +884,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             if let Kind::Material { index, editor } = &mut d.kind {
                 crate::material_editor::rows(app, ui, index, editor);
             }
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         _ => {}
@@ -904,7 +904,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     if let Kind::Sheet(sheet) = &mut d.kind {
         crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
-    error_rows(app, ctx, d, ui);
+    note_rows(app, d, ui);
     enter
 }
 

@@ -1044,8 +1044,12 @@ fn the_rule_managers_card_fits_its_90_degree_labels() {
     let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dialog", "SHEET METAL RULES")))).map(|r| r.width());
     let plain = card(&h).expect("the rules card");
     for (choice, label) in [(1, "Bend Deduction at 90°"), (2, "Bend Allowance at 90°")] {
-        if let Some(Kind::Sheet(Sm::Rules { unfold, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        // The dropdown fills the value in with the choice; without it the dialog says what is missing.
+        if let Some(Kind::Sheet(Sm::Rules { unfold, values, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
             *unfold = choice;
+            if let Some(value) = values.last_mut() {
+                *value = "4 mm".into();
+            }
         }
         h.frames(4);
         let drawn: Vec<String> = h

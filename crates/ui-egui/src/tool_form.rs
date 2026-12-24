@@ -37,6 +37,27 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
     render_fields(ui, fields, None)
 }
 
+/// Draw buttons side by side, going on in the next row where one doesn't fit, each with its own
+/// target and help.
+pub(crate) fn render_actions<'a>(ui: &mut egui::Ui, actions: impl IntoIterator<Item = Field<'a>>) {
+    let mut actions = actions.into_iter().peekable();
+    if actions.peek().is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (index, action) in actions.enumerate() {
+            // Each is drawn in a scope of its own, which would cut the label to what is left of the row.
+            if index > 0
+                && let Element::Action { label, .. } = &action.element
+                && kit::ContentWidth::button(ui, label) > ui.available_size_before_wrap().x
+            {
+                ui.end_row();
+            }
+            render(ui, [action]);
+        }
+    });
+}
+
 /// Only offer to define the name the feature actually refused. The editor also checks
 /// its current text, since a preview can finish after the user has edited the field.
 pub(crate) fn unknown_variable(doc: &solidcraft_engine::doc::Document, error: Option<&str>) -> Option<String> {
