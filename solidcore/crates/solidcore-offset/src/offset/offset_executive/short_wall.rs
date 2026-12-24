@@ -43,8 +43,10 @@
 //!
 //! **Over which heights.** The piece stands between the caps of the hole's wall, moved: from
 //! `d` above the underside of a closed plate, from the opening itself where that side is open,
-//! and from `d` below its floor where the hole is blind. A wall covers it if it stands over those
-//! heights, and it goes on for `d` below its own floor (or above its own ceiling), where the
+//! and from `d` below its floor where the hole is blind. It is missing only as high as the side
+//! beyond the corner stands, moved too: under the moved floor of a blind pocket the hole's circle
+//! is whole. A wall covers it if it stands over those heights, and it goes on for `d` below its
+//! own floor (or above its own ceiling), where the
 //! moved floor is ([`stretches`]). Which end is up plays no part: a cap moves against its normal.
 //!
 //! Nor is the piece lost where a part of the arc that nothing holds ends where the hole meets another wall
@@ -515,8 +517,9 @@ fn stretches(section: Section, rims: &[Rim], [from, to]: [f64; 2], tol: f64) -> 
         if first[0] + 2.0 * PI - last[1] <= step {
             let joined = [last[0], first[1] + 2.0 * PI];
             out.pop();
-            out.remove(0);
-            out.push(joined);
+            if let Some(start) = out.first_mut() {
+                *start = joined;
+            }
         }
     }
     out
@@ -1062,7 +1065,13 @@ pub(super) fn cut_open(
         reach,
         d,
     };
-    let heights = walls.heights(hole_face, hole)?;
+    // Past the ends of the side, moved, the hole's circle is whole and nothing is missing there.
+    let heights = match (walls.heights(hole_face, hole)?, walls.heights(side, next)?) {
+        (Some([low, high]), Some([from, to])) if from.max(low) < to.min(high) - tol => {
+            Some([from.max(low), to.min(high)])
+        }
+        (hole_heights, _) => hole_heights,
+    };
     let Covers {
         mut regions,
         more,
@@ -1111,9 +1120,9 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Walls<'_, F> {
         [(q - self.origin).dot(x), (q - self.origin).dot(y)]
     }
 
-    /// The heights the missing piece of the hole's wall stands over: between the caps of the
-    /// wall `own` that face `f` is part of, once moved, taken all round it. `None` where its
-    /// other edges are not all on such caps, or don't tell its height.
+    /// The heights the wall `own` that face `f` is part of stands over beside the piece: between
+    /// its caps, once moved, taken all along it. `None` where its other edges are not all on such
+    /// caps, or don't tell its height.
     fn heights(&self, f: FaceId, own: Section) -> Result<Option<[f64; 2]>> {
         let tol = self.b.tolerance();
         let [low, high] = self.reach;
