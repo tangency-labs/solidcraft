@@ -633,6 +633,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   sides are straight and do not coincide, the faces next to it are made to meet on its middle line
   (`centre_closed_strip`), so each lies at most half the width off the ridge they share. A strip
   with a curved side is deleted without that.
+  A gap within ten times the edges' tolerance is left, and the corner's tolerance grows over it.
+  Where a sharp inward shell of a solid is then refused because a merged vertex reaches another
+  one (`BooleanFailure::MergedVertexReaches`), it is offset once more with every gap past the
+  edges' own tolerance closed (`LoopGaps::PastTolerance`, `run_shell_offset`); where that makes no
+  solid, the first refusal stands. Test: the engine's
+  `a_shell_beside_a_slight_turn_builds_at_every_wall`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).

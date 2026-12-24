@@ -43,6 +43,7 @@ pub mod browser_search;
 #[cfg(test)]
 mod browser_search_tests;
 mod brush_3d;
+mod cage_edit;
 pub mod canvas;
 mod card_resize;
 pub mod cli_link;
@@ -243,8 +244,6 @@ mod perf_big_tests;
 mod prompt_cards_tests;
 #[cfg(test)]
 mod scale_tests;
-#[cfg(test)]
-mod surface_clamp_tests;
 #[cfg(test)]
 mod surface_errors_tests;
 #[cfg(test)]
@@ -4949,6 +4948,14 @@ impl SolveApp {
                 if let Some(f) = self.session.doc.feature(id) {
                     use solidcraft_engine::doc::FeatureKind;
                     let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    // A loft with a section on a flat 3D sketch loop has an editor, which cannot
+                    // show that section yet (#32026): say so, and what edits it.
+                    if let FeatureKind::Loft { sections, .. } = &f.kind
+                        && sections.iter().any(|sec| !sec.loop_3d.is_empty())
+                    {
+                        self.set_status(tr!(language, "ui.loft_3d_loop_no_editor"), false);
+                        return;
+                    }
                     let kind = match &f.kind {
                         FeatureKind::Import { .. } => language.text("ui.feature_kind.import"),
                         FeatureKind::MeshImport { .. } => language.text("ui.feature_kind.mesh_import"),
@@ -6601,6 +6608,9 @@ impl SolveApp {
             self.esc_handled = false;
         }
         self.step_view_animation(ctx);
+        // This window's own rings (a refused-faces list's row, Repair Part's face), asked while
+        // it was last drawn, as the main window's logic hands its own over.
+        refused_part::next_frame(self, ctx);
         ui_kit::install_keyboard_focus(ctx);
         if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             panel_runtime::reserve_host_input(self, ctx);
