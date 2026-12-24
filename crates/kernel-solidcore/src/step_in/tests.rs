@@ -8403,6 +8403,9 @@ fn a_face_styled_apart_on_its_two_sides_takes_its_outside() {
     }
     assert_eq!(read(&(usage(80, "BOTH", "0.6", Some("0.25")) + &inside), "#80,#90"), (0.6, 0.75), "both sides, then the inside again");
     assert_eq!(read(&inside, "#90"), (0.9, 0.5), "the inside alone");
+    // The inside styled by an item of its own, after the outside's.
+    let apart = format!("#75=STYLED_ITEM('',(#76),{face});\n#76=PRESENTATION_STYLE_ASSIGNMENT((#90));\n");
+    assert_eq!(read(&(apart + &both), "#80"), (0.6, 1.0), "two styled items: the outside, which is not see-through");
 }
 
 /// A body an `INVISIBILITY` record names, through its styled item, its representation or a

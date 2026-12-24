@@ -327,7 +327,7 @@ struct MappedItem {
 
 /// The side of a surface a style is looked for on: a file can style a face's outside and its
 /// inside apart (`SURFACE_STYLE_USAGE`'s `.POSITIVE.` and `.NEGATIVE.`, `.BOTH.` for the two).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Side {
     Outside,
     /// The inside's style too, for an item that has no other.
@@ -585,6 +585,7 @@ impl Reader {
         let mut repeated = false;
         let mut solid_items = 0;
         let mut faced: Vec<u64> = Vec::new(); // tessellated solids and shells
+        let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
             if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
@@ -651,13 +652,19 @@ impl Reader {
                         && let Some((c, name, side)) =
                             [Side::Outside, Side::Any].into_iter().find_map(|side| self.find_colour(p.get(1), side).map(|(c, name)| (c, name, side)))
                     {
-                        if !self.colors.contains_key(&item)
-                            && let Some(name) = name
-                        {
-                            self.color_names.insert(item, name);
+                        if !self.colors.contains_key(&item) {
+                            if let Some(name) = name {
+                                self.color_names.insert(item, name);
+                            }
+                            if side == Side::Outside {
+                                outside_coloured.insert(item);
+                            }
                         }
                         self.colors.entry(item).or_insert(c);
-                        if let Some(t) = self.find_transparency(p.get(1), side) {
+                        // An outside colour is not made see-through by another style's inside.
+                        if (side == Side::Outside || !outside_coloured.contains(&item))
+                            && let Some(t) = self.find_transparency(p.get(1), side)
+                        {
                             self.opacity.entry(item).or_insert((1.0 - t).clamp(0.0, 1.0));
                         }
                     }
