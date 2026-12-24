@@ -694,7 +694,7 @@ fn recertify_near_tangent(
             Err(e) if passes(&e) => return Err(e),
             made => made.unwrap_or(Tried::Refused(None)),
         };
-        doubted.set(tried.doubt().or(doubted.get()));
+        doubted.set(tried.doubt().or_else(|| doubted.get()));
         Ok(tried)
     };
     let here = match tried_in(pb, 0.0, None)? {

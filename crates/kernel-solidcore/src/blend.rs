@@ -1208,7 +1208,10 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// About where the largest equal chamfer of these edges lies, where solidcore works it out from
 /// their faces ([`solidcore_ops::chamfer_size_estimate`]).
 fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
-    let (picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    // several picks along one edge are that edge once
+    picked.sort_unstable();
+    picked.dedup();
     let form = body.ops_body()?;
     let (ops, order) = &*form;
     solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()

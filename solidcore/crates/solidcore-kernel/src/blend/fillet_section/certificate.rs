@@ -3926,17 +3926,22 @@ fn floor_terms(e4: &Enclosure, h: f64, n: usize) -> ([[f64; MAX_E + 1]; 2], [f64
     (m4, uv)
 }
 
-/// Folds piece `p`'s floor terms into the level's (#14405): its terms as held where they
-/// are final (its feet's Taylor models taken, or none to take), else [`floor_terms`] from
-/// its middle's point enclosure.
-fn piece_floor(acc: &mut LevelAcc, p: &CertifiedPiece, l_jets: usize) {
-    let (m4, uv) = if let Some(inp) = p.inputs.as_deref() {
+/// Piece `p`'s floor terms (#14405): its terms as held where they are final (its feet's
+/// Taylor models taken, or none to take), else [`floor_terms`] from its middle's point
+/// enclosure.
+fn floor_of(p: &CertifiedPiece, l_jets: usize) -> ([[f64; MAX_E + 1]; 2], [f64; 2]) {
+    if let Some(inp) = p.inputs.as_deref() {
         let [s0, s1] = p.s;
         floor_terms(&inp.e4, s1 - s0, l_jets)
     } else {
         let (m4, uv, _, _, _, _) = p.tight.as_deref().map_or(&p.fourth, |t| &t.fourth);
         (*m4, *uv)
-    };
+    }
+}
+
+/// Folds piece `p`'s floor terms ([`floor_of`]) into the level's.
+fn piece_floor(acc: &mut LevelAcc, p: &CertifiedPiece, l_jets: usize) {
+    let (m4, uv) = floor_of(p, l_jets);
     for (af, pf) in acc.m4_floor.iter_mut().zip(&m4) {
         for (a, &v) in af.iter_mut().zip(pf).take(l_jets + 1) {
             *a = cmax(*a, v);
@@ -4719,22 +4724,32 @@ fn certified_piece(
     }
 }
 
-/// The middle of the piece that keeps a level over its target: the one that is not proved, or,
-/// where all are, the one with the largest bound of its own ([`jets_uv_bound`], and the arc's
-/// rows as [`close_level`] takes them). A guess of where the next level fails, which decides
-/// nothing but where it is looked at first ([`level_over_at`]).
+/// The middle of the piece that keeps a level over its target. Where the level's floor is over
+/// it ([`piece_floor`]), that is the piece with the largest floor: the pieces before it may be
+/// pending still, but nothing they take is what stops the level, and the interval terms of a
+/// piece not tightened say more of its enclosure's width than of its derivatives. Else it is the
+/// piece that is not proved, or, where all are, the one with the largest bound of its own
+/// ([`jets_uv_bound`], and the arc's rows as [`close_level`] takes them). A guess of where the
+/// next level fails, which decides nothing but where it is looked at first ([`level_over_at`]).
 fn worst_middle(acc: &LevelAcc, pieces: &[CertifiedPiece], ctx: &LevelCtx) -> Option<f64> {
     let k4 = ctx.h * ctx.h * ctx.h * ctx.h / 384.0;
-    let worst = if acc.proved {
+    let floor_over = jets_uv_bound(ctx, &acc.m4_floor, &acc.uv4_floor) > ctx.target;
+    let worst = if floor_over || acc.proved {
         let mut most: Option<(f64, &CertifiedPiece)> = None;
         for (p, held) in pieces.iter().zip(&acc.pieces) {
-            let (m4, uv4, ..) = p.tight.as_deref().map_or(&p.fourth, |t| &t.fourth);
-            let mut size = jets_uv_bound(ctx, m4, uv4);
-            if let Some(arc) = &held.arc {
-                for ((&x, &y), &w) in arc.x.iter().zip(&arc.y).zip(&arc.w_lo) {
-                    size = cmax(size, k4 * (x + y * arc.r) / (w - k4 * y));
+            let size = if floor_over {
+                let (m4, uv4) = floor_of(p, ctx.l_jets);
+                jets_uv_bound(ctx, &m4, &uv4)
+            } else {
+                let (m4, uv4, ..) = p.tight.as_deref().map_or(&p.fourth, |t| &t.fourth);
+                let mut size = jets_uv_bound(ctx, m4, uv4);
+                if let Some(arc) = &held.arc {
+                    for ((&x, &y), &w) in arc.x.iter().zip(&arc.y).zip(&arc.w_lo) {
+                        size = cmax(size, k4 * (x + y * arc.r) / (w - k4 * y));
+                    }
                 }
-            }
+                size
+            };
             if most.is_none_or(|(m, _)| size > m) {
                 most = Some((size, p));
             }
@@ -4743,7 +4758,9 @@ fn worst_middle(acc: &LevelAcc, pieces: &[CertifiedPiece], ctx: &LevelCtx) -> Op
     } else {
         // the pieces are folded in until one is not proved
         let pending = acc.pieces.iter().position(|held| held.pending);
-        pending.and_then(|i| pieces.get(i)).or(pieces.last())
+        pending
+            .and_then(|i| pieces.get(i))
+            .or_else(|| pieces.last())
     };
     worst.map(|p| 0.5 * (p.s[0] + p.s[1]))
 }
@@ -7164,15 +7181,25 @@ mod tests {
     /// The ball of [`a_span_over_its_least_values_stops_at_its_first_piece`], its feet alone
     /// (n = 0). The plane's foot is the centre line's `(x, y)`, so its parameters' term is at
     /// least `k4 (|x| + |y|)`, `k4 = h^4 / 384`. The arc is even about s = 0.5 (45
-    /// degrees) and the sum is largest there: call it `m`. A piece `[0.5, 0.5 + p]` takes each
-    /// parameter in its Taylor form at the piece's middle, `|x| + |x'| p / 2` and more,
-    /// and x and y change opposite ways along the arc, so the two derivatives of order five do
-    /// not cancel: worked out from the arc's rational form, the term is 1.049 m, 1.025 m and
-    /// 1.012 m at least with p the span's 16th, 32nd and 64th part. To a target of 1.005 m no
-    /// level up to [`SPAN_MAX_LEVEL`] certifies the span, and the piece beside s = 0.5 says so
-    /// each time: the levels 4, 5 and 6 are ruled out without their other 14, 30 and 62 pieces,
-    /// and the finest level taken whole is one of the first four. The least values are at most
-    /// m, so the span is left to deeper levels, which go on as a run of all of them does.
+    /// degrees) and the sum is largest there: call it `m`. (The cylinder's foot turns with the
+    /// centre line, both a quarter's or less of a circle whose middle is at 45 degrees, so its
+    /// parameter is linear in s and has no term.) A piece takes each parameter in its Taylor
+    /// form at the piece's middle, at least the fourth derivatives there and the fifth ones times
+    /// half its length, and x and y change opposite ways along the arc, so the two fifth ones do
+    /// not cancel. With `L_xy = 4 e^(i 45) (2 / (1 - i a (2 s - 1)) - 1)`, `a = tan 17.5`, that
+    /// is worked out in closed form.
+    ///
+    /// Over `[0.5, 0.75]` the first piece of a level is its worst: 1.0243 m, 1.0122 m and
+    /// 1.0061 m at the levels 4, 5 and 6. To a target of 1.002 m no level up to
+    /// [`SPAN_MAX_LEVEL`] certifies the span, and that piece says so each time: the three are
+    /// ruled out without their other 14, 30 and 62 pieces, and the finest level taken whole is
+    /// one of the first four. The least values are at most m, so the span is left to deeper
+    /// levels, which go on as a run of all of them does.
+    ///
+    /// Over `[0.25, 0.75]` the first pieces of a level are under a target of 1.005 m (0.81 m and
+    /// 0.94 m at the level 3) and the ones that keep it over lie further on (1.040 m and 1.092 m,
+    /// the third and the fourth). The level 4 is looked at there, not at its start, where it
+    /// would be taken whole: the halves of those pieces have 1.011 m and 1.048 m.
     #[test]
     fn a_level_over_the_target_is_ruled_out_by_two_of_its_pieces() {
         let k = Kernel::default();
@@ -7189,13 +7216,11 @@ mod tests {
             let (u, v) = nearest_uv(n1, fc);
             station(&k, [f0, f1], &leader, s, [pu, pv, u, v], rr, side)
         };
-        let (sa, sb) = (0.25, 0.75);
-        let (a, b) = (station_at(sa), station_at(sb));
-        let h = sb - sa;
         let d4 = leader.evaluate(0.5, 4, true, false).unwrap()[4];
-        let m = h * h * h * h / 384.0 * (d4.x.abs() + d4.y.abs());
-        let target = 1.005 * m;
-        let certify = |deeper: u32, resume: Option<SpanRanOut>| {
+        let certify = |[sa, sb]: [f64; 2], over: f64, deeper: u32, resume: Option<SpanRanOut>| {
+            let (a, b) = (station_at(sa), station_at(sb));
+            let h = sb - sa;
+            let target = over * h * h * h * h / 384.0 * (d4.x.abs() + d4.y.abs());
             let mut reuse = SpanReuse {
                 to_target: true,
                 deeper,
@@ -7220,20 +7245,26 @@ mod tests {
                 &mut reuse,
             )
             .unwrap();
+            if deeper == 0 {
+                assert!(bound > target, "{bound} {target}");
+            }
             let taken = reuse.kept.map(|l| l.level);
             (bound, reuse.ran_out, reuse.ruled_out, taken)
         };
-        let (bound, ran_out, ruled_out, taken) = certify(0, None);
-        assert!(bound > target, "{bound} {target}");
+        let (span, over) = ([0.5, 0.75], 1.002);
+        let (_, ran_out, ruled_out, taken) = certify(span, over, 0, None);
         assert_eq!(ruled_out, 3);
         assert!(taken.is_none_or(|l| l < 4), "{taken:?}");
         let at = ran_out.expect("the span is left to deeper levels");
-        assert!(at.worst.is_some_and(|s| (s - 0.5).abs() < h / 64.0));
-        let (whole, whole_out, whole_ruled_out, _) = certify(2, None);
-        let (rest, rest_out, rest_ruled_out, _) = certify(2, Some(at));
+        assert!(at.worst.is_some_and(|s| (s - 0.5).abs() < 0.25 / 64.0));
+        let (whole, whole_out, whole_ruled_out, _) = certify(span, over, 2, None);
+        let (rest, rest_out, rest_ruled_out, _) = certify(span, over, 2, Some(at));
         assert_eq!(rest.to_bits(), whole.to_bits(), "{rest} {whole}");
         assert_eq!(rest_out.is_some(), whole_out.is_some());
         assert_eq!(whole_ruled_out, 3 + rest_ruled_out);
+        // the worst pieces past the level's first ones
+        let (_, _, ruled_out, _) = certify([0.25, 0.75], 1.005, 0, None);
+        assert!(ruled_out >= 1, "the level 4 is taken whole");
     }
 
     /// A cone of `bot` radius at z = 0 to `top` at z = `height` about the z axis, a whole
