@@ -2011,7 +2011,7 @@ fn laddered(
             last,
             notifications,
             Attempt::NetsReadAsTori,
-            rounded_seam_joined,
+            choices,
         ) {
             Ok(Some(swallowed)) => return Ok(swallowed),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
