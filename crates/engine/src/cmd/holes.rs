@@ -791,7 +791,10 @@ fn one_hole(
     };
     let thread_depth = thread.as_ref().and_then(|t| {
         let size = solidcraft_doc::read_thread(&t.designation).ok().map(|s| (s.major_diameter, s.pitch));
-        threaded_depth(threads, entry, into, hi - lo, dmin, size).map(round)
+        // The record outlives a later cut into its wall: only what is left of the narrowest
+        // wall counts.
+        let walls: Vec<[f64; 2]> = profile.steps.iter().filter(|s| same_width(s.d, dmin)).map(|s| [s.from, s.to]).collect();
+        threaded_depth(threads, &walls, entry, into, hi - lo, dmin, size).map(round)
     });
     let hole = Hole {
         body: b.name.clone(),
@@ -1041,9 +1044,18 @@ fn thread_from_state(
 }
 
 /// How much of a hole's depth the thread records on its axis cover, in mm: each record's stretch
-/// cut to the hole, stretches that overlap counted once, so a gap (a cross hole) is left out.
+/// cut to `walls` (the runs of the hole's threadable wall, as depths from the entry), stretches
+/// that overlap counted once, so a gap between records or walls is left out.
 /// With `size` (major diameter and pitch, mm), only threads of that size. `None` with no record.
-fn threaded_depth(threads: &[(&ThreadInfo, bool)], entry: Vec3, into: Vec3, depth: f64, diameter: f64, size: Option<(f64, f64)>) -> Option<f64> {
+fn threaded_depth(
+    threads: &[(&ThreadInfo, bool)],
+    walls: &[[f64; 2]],
+    entry: Vec3,
+    into: Vec3,
+    depth: f64,
+    diameter: f64,
+    size: Option<(f64, f64)>,
+) -> Option<f64> {
     let hole_axis = (arr(entry), arr(into), (0.0, depth));
     let mut runs: Vec<(f64, f64)> = threads
         .iter()
@@ -1058,8 +1070,10 @@ fn threaded_depth(threads: &[(&ThreadInfo, bool)], entry: Vec3, into: Vec3, dept
             let from = along(entry, into, t.axis_point);
             let way = cosine(t.axis.vec(), into).signum();
             let (a, c) = (from + way * t.start, from + way * t.end);
-            Some((a.min(c).max(0.0), a.max(c).min(depth)))
+            Some((a.min(c), a.max(c)))
         })
+        .flat_map(|(a, c)| walls.iter().map(move |&[from, to]| (a.max(from), c.min(to))))
+        .filter(|(from, to)| to > from)
         .collect();
     runs.sort_by(|a, c| a.0.total_cmp(&c.0));
     let (mut total, mut reached) = (None, 0.0_f64);

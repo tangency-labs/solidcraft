@@ -1161,3 +1161,22 @@ fn a_thread_depth_past_the_wall_is_reported_as_the_wall() {
     let groups = r["groups"].as_array().cloned().unwrap_or_default();
     assert!(groups.iter().any(|g| g["holes"] == json!(right) && g["quantity"] == 2), "{r}");
 }
+
+/// A thread's record stays as it was when a later cut takes some of its wall away: the depth
+/// reported is what is left, whether the cut opens the hole's mouth or a groove inside it.
+#[test]
+fn a_thread_depth_leaves_out_wall_a_later_cut_removed() {
+    let mut s = crate::session();
+    plate(&mut s);
+    for x in [15, 45] {
+        run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "thread": "M6"}));
+    }
+    for (x, z, height) in [(15, 7, 3), (45, 4, 2)] {
+        run(&mut s, "solid.cylinder", json!({"diameter": 11, "height": height, "base": [x, 20, z], "operation": "cut", "targets": ["Plate"]}));
+    }
+    let r = run(&mut s, "inspect.holes", json!({}));
+    for (x, depth) in [(15.0, 7.0), (45.0, 8.0)] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["depth"], 10.0) && close(&h["thread_depth"], depth), "{h}");
+    }
+}
