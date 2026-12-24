@@ -82,6 +82,18 @@ pub fn loft_sheet_space_with_rails_joined(
     solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_sheet_space_connected`], marking the Loft operation's family used.
+pub fn loft_sheet_space_connected(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SpaceLoftPoint>],
+    faced: bool,
+    homogeneous_spacing: bool,
+) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_sheet_space_with_rails_legacy_sides(

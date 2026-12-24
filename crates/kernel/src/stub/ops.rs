@@ -6,13 +6,23 @@
 
 use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
-use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
+use solidcraft_kernel_api::op_values::{
+    Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
+};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
+
+/// Whether a run supported just inside a curve leaves the part at its tip.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn leaves_support_edge<'a>(_solids: impl IntoIterator<Item = &'a Body>, _probes: cad_geom::plane_geom::EdgeRunProbes) -> Result<bool> {
+    refused("edge support")
+}
 
 /// Fit tools outside the supports and unite them.
 ///
@@ -761,6 +771,12 @@ pub fn curve_chain_of_edges(_body: &Body, _edges: &[usize], _angle: f64) -> Resu
     refused("curve chain of edges")
 }
 
+/// The open loop edge `edge` of `body` lies on: every edge of one face running on from it round to
+/// it again. Never in the stub build, which has no record to walk: a pick takes the edge alone.
+pub fn open_loop_of_edge(_body: &Body, _edge: usize) -> Option<Vec<usize>> {
+    None
+}
+
 /// Choose the per-profile axis sign whose positive rotation follows the sketch normal.
 ///
 /// # Errors
@@ -1500,6 +1516,16 @@ pub fn loft_section_closed(_chain: &[Seg2]) -> bool {
     unanswered("loft_section_closed", false)
 }
 
+/// The flat region closed 3D sketch loops bound: their plane, the region there, which segments
+/// run on from the one before as one curve, and the drawn curve each segment of each loop comes
+/// from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn flat_space_region(_outer: &PointPath, _holes: &[PointPath]) -> Result<(Plane, Region2, Vec<bool>, Vec<Vec<usize>>)> {
+    refused("flat space region")
+}
+
 /// Whether a section of a loft through 3D sketch curves is closed: a planar one whose ends
 /// meet at the sketch chain's join tolerance, a 3D one whose path ends where it starts.
 ///
@@ -2018,6 +2044,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
     refused("piece spans")
 }
 
+/// The points of `point_path_points`, each with its piece and the fraction of it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn point_path_outline(_path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
+    refused("point path outline")
+}
+
 /// The path as one polyline: the first piece's points, then each next piece's after its first.
 ///
 /// Unanswered in the stub build ([`super::unanswered`]).
@@ -2048,6 +2082,53 @@ pub fn loft_sheet_space_with_rails_joined(
     _homogeneous_spacing: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails joined")
+}
+
+/// `loft_sheet_space_with_rails_joined` without rails, with connectors given as points in space.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_space_connected(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+    _faced: bool,
+    _homogeneous_spacing: bool,
+) -> Result<Body> {
+    refused("loft sheet space connected")
+}
+
+/// The point at a fraction of a 3D sketch curve, as a loft connector's point on it is placed.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn space_loft_curve_point(_path: &PointPath, _fraction: f64) -> Result<Option<Vec3>> {
+    refused("space loft curve point")
+}
+
+/// The connectors a surface loft through open 3D sketch sections shows, points in space.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_space_shown(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
+    refused("loft space shown")
+}
+
+/// The points a surface loft through open 3D sketch sections pairs with one on a section.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_space_paired(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+    _on: (usize, usize, f64),
+) -> Result<Option<Vec<SpaceLoftPoint>>> {
+    refused("loft space paired")
 }
 
 /// `loft_sheet_space_with_rails_joined` as designs saved before `faced` built it.
@@ -2560,6 +2641,11 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// `f` as it is: the stub refuses every round before any size is named.
+pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
 
 /// `f` as it is: the stub refuses every blend.
