@@ -4939,6 +4939,22 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
 }
 
 #[test]
+fn a_bend_notes_radius_reads_in_the_designs_unit_as_the_flat_views_does() {
+    // The same part in a millimetre and an inch design: the rule's 1 mm radius is `R1` in the one
+    // and 1 / 25.4 = `R0.0394` in the other (4 decimals, as the flat pattern's note writes it), not
+    // a bare millimetre number beside inches. The angle is unchanged.
+    let note_text = |units: &str| {
+        let mut s = shop_bend(90.0, None);
+        run(&mut s, "document.units", json!({"units": units}));
+        run(&mut s, "sheet.bend_notes.add", json!({}));
+        run(&mut s, "bend_note.list", json!({}))["notes"][0]["text"].as_str().map(str::to_string)
+    };
+    assert_eq!(note_text("mm").as_deref(), Some("B1 UP 90° R1"));
+    assert_eq!(note_text("in").as_deref(), Some("B1 UP 90° R0.0394"));
+    assert_eq!(note_text("cm").as_deref(), Some("B1 UP 90° R0.1"));
+}
+
+#[test]
 fn a_bend_note_moves_and_is_deleted_alone_and_is_kept_lost_when_its_bend_goes() {
     let mut s = shop_bend(90.0, None);
     let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");
