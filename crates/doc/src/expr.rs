@@ -2021,8 +2021,6 @@ mod tests {
         ParamDef { name: n.into(), expr: e.into(), unit: u.into() }
     }
 
-    /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts
-    /// them, so it can't be left out of `ALL` (where `of_dims` would never find it).
     /// What an expression means without the design's unit, whatever the values are: a number that
     /// makes no difference now (`max(w, 1)`, the branch not taken, two lengths compared first)
     /// still needs its unit, and a count, a factor and a 0 don't.
@@ -2054,6 +2052,8 @@ mod tests {
         }
     }
 
+    /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts
+    /// them, so it can't be left out of `ALL` (where `of_dims` would never find it).
     #[test]
     fn every_kind_is_listed_once() {
         let kinds = |k: Kind| match k {
