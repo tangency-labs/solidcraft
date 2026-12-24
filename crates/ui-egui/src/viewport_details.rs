@@ -3,10 +3,11 @@ use crate::{
     SolveApp,
     ui_kit::{DetailEvent, DetailFinding, DetailKey, DetailSetting, DetailValue, Details},
 };
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::{
     Sel,
-    geom::Vec3,
+    geom::prelude::*,
     status_details::ContinuityDetail,
     status_items::{StatusItem, StatusSetting},
 };
