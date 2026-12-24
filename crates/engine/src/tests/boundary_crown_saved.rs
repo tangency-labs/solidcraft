@@ -74,10 +74,10 @@ fn opened(name: &str) -> Session {
 
 /// #38810: `boundary-crown-narrow-loop-0.70.0.sc`, saved by SolidCraft 0.70.0, holds a Boundary
 /// Surface with crown 0.02 through the lines (0, 0), (29.18519, 50.48365), (12.39874, 31.77571),
-/// (0.30116, 20.51877): a narrow loop with an inward corner. Its edges and corners state a
-/// tolerance of 0.678 mm, though they lie on the face within 0.00001 mm. Along the loop's 120 mm
-/// that much allows more area than the face has, so 0.70.0's lumpy crown passed for this build's
-/// smooth one, and the design changed shape with nothing said.
+/// (0.30116, 20.51877): a narrow loop with an inward corner. Its saved edges and corners state a
+/// tolerance of 0.678 mm (a surface made now states 0.0002), though they lie on the face within
+/// 0.00001 mm. Along the loop's 120 mm that much allows more area than the face has, so 0.70.0's
+/// lumpy crown passed for this build's smooth one, and the design changed shape with nothing said.
 ///
 /// 0.70.0 measures its own surface as 303.204 mm² (#38810). It is kept, and said to be.
 #[test]
@@ -96,10 +96,10 @@ fn a_crowned_narrow_loop_saved_by_0_70_0_is_kept_as_saved() {
 }
 
 /// A dome (crown 0.01) stitched into the hole of a flat 55 x 70 plate, over a 30 x 40 rectangle or
-/// (`-loose`) the narrow loop above with its tolerance of 0.678 mm. The saved model is this build's
-/// shape with the plate's face first; rebuilt, the dome's comes first. The plate holds the dome's
-/// edges, so it was taken for the flat side the dome had been, though the dome lies over its hole.
-/// The shape is the same, so nothing is said and nothing is added to the timeline.
+/// (`-loose`) the narrow loop above, its saved body stating 0.678 mm too. The saved model is this
+/// build's shape with the plate's face first; rebuilt, the dome's comes first. The plate holds the
+/// dome's edges, so it was taken for the flat side the dome had been, though the dome lies over its
+/// hole. The shape is the same, so nothing is said and nothing is added to the timeline.
 #[test]
 fn a_dome_in_a_plate_with_its_faces_in_another_order_opens_with_no_message() {
     for name in ["boundary-crown-in-plate-faces-reordered.sc", "boundary-crown-in-plate-faces-reordered-loose.sc"] {
