@@ -155,6 +155,12 @@ pub enum PlaneRef {
         /// reference: use its XZ instead whenever the current axis is square to XY.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         auto_base: bool,
+        /// `line` is a sketch line, and the plane turns about it the way it is drawn (`true`) or the
+        /// other way (`false`): whichever it was made with, so the plane keeps its tilt as the line
+        /// turns (#38476). Absent in older designs, where the way is read from the line's direction
+        /// on each evaluation ([`crate::construct::canonical_dir`]) and changes as it passes 135°.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along_line: Option<bool>,
     },
     /// A construction plane feature (by id).
     Construction {
@@ -2295,6 +2301,13 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// An end above g0 between two circles leaves at speeds measured between points on them
+        /// (#38055), as in every loft made since, so about one axis the loft is round. Off in a
+        /// loft saved before: its speeds are its control points', which crease it at the quarters,
+        /// so its shape stays as it was (`format/pending/loft-measured-ends.rs`), whatever an edit
+        /// changes: only a loft made anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_ends: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2519,6 +2532,11 @@ pub enum FeatureKind {
         /// splits leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drawn_polylines: bool,
+        /// With `sketch`: each spline cuts flat faces as one edge where it can, not one per
+        /// span. Off in designs saved before this, so that what is built on a span's edge or
+        /// face still finds it; new splits turn it on, and an edit keeps what the split had.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
         /// With 3D curves and no `direction`: a closed curve lying on the faces cuts them
         /// everywhere its sweep meets them (the far side of a cylinder too), not along itself
         /// only. Only designs saved before that set it, so they rebuild as they were saved; new
@@ -4345,6 +4363,13 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// An end above g0 between two circles leaves at speeds measured between points on them
+        /// (#38055), as in every loft made since, so about one axis the loft is round. Off in a
+        /// loft saved before: its speeds are its control points', which crease it at the quarters,
+        /// so its shape stays as it was (`format/pending/loft-measured-ends.rs`), whatever an edit
+        /// changes: only a loft made anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_ends: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -5439,6 +5464,11 @@ pub struct TrimCurves {
     /// the sketch lies. `direction` then has no say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub face_normal: bool,
+    /// Each spline cuts a flat sheet as one edge where it can, not one per span. Off in designs
+    /// saved before this, so that what is built on a span's edge or face still finds it; new
+    /// trims turn it on, and an edit keeps what the trim had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_curves: bool,
 }
 
 /// What of the tool body cuts in a Split Body by a face (#9305).
@@ -11228,13 +11258,13 @@ impl Document {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 Ok(b.offset(length(distance)?))
             }
-            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis, auto_base } => {
+            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis, auto_base, along_line } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
                 let (axis_origin, axis_dir) = match line {
                     Some(g) => {
                         let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
-                        crate::construct::model_axis_in(Some(self), st, g, component)?
+                        crate::construct::turning_axis_in(self, st, g, component, *along_line)?
                     }
                     None => {
                         let [x, y, z] = axis_origin;

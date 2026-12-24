@@ -1890,6 +1890,15 @@ pub enum Unsoundness {
         /// The largest tolerance its certificate allows.
         bound: f64,
     },
+    /// A face of the body has a parameter domain of no area (a point, or no width in u or v),
+    /// on a surface of the kind `surface` names ("cylinder", "plane", ...): no record of the
+    /// body is valid (solidcraft#35746).
+    FaceWithoutArea {
+        /// The face's surface kind, in words.
+        surface: &'static str,
+    },
+    /// An edge of the body has an empty parameter interval: no record of the body is valid.
+    EdgeWithoutInterval,
 }
 
 impl std::fmt::Display for Unsoundness {
@@ -1904,6 +1913,8 @@ impl std::fmt::Display for Unsoundness {
             Unsoundness::NotManifoldSolid => K::NotManifoldSolid,
             Unsoundness::VolumeNotPositive => K::VolumeNotPositive,
             Unsoundness::VolumeUndecided => K::VolumeUndecided,
+            Unsoundness::FaceWithoutArea { surface } => K::FaceWithoutArea { surface },
+            Unsoundness::EdgeWithoutInterval => K::EdgeWithoutInterval,
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,
