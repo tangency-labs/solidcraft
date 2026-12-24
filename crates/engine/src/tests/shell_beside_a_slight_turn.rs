@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 /// A bar 16 wide along x, its top flat to y = 0.79 and bent up from there (or, `curved`, one spline
 /// right across, a little bent at y = -8 already), its +x end cut off `lean` from square and the
@@ -88,12 +89,14 @@ fn a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow() {
 }
 
 /// #38322: a chamfer that the wall has used up on one part of its edge and not on the next built
-/// before, and still does.
+/// before with "Certify geometry" off, as in the app, and still does.
 #[test]
 fn a_wall_that_uses_up_a_chamfer_on_one_part_of_its_edge_still_builds() {
-    let mut s = leaning_bar(true, 3.0, 3.0);
-    run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg"}));
-    run(&mut s, "solid.shell", json!({"faces": [[-20, 0, 4]], "thickness": 0.5}));
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = leaning_bar(true, 3.0, 3.0);
+        run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg"}));
+        run(&mut s, "solid.shell", json!({"faces": [[-20, 0, 4]], "thickness": 0.5}));
+    });
 }
 
 /// `shell-after-a-distance-angle-chamfer-0.70.0.sc` was saved by SolidCraft 0.70.0 (#38322): the
@@ -102,13 +105,15 @@ fn a_wall_that_uses_up_a_chamfer_on_one_part_of_its_edge_still_builds() {
 /// opens with the body it was saved with, and keeps it once checked.
 #[test]
 fn a_shell_after_a_distance_angle_chamfer_saved_by_0_70_0_opens_as_saved() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-after-a-distance-angle-chamfer-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let saved = 542.7055677601305;
-    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.70.0 saved it");
-    let said = s.settle_recheck(true).join(" ");
-    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
-    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.70.0 saved it: {said}; {failed:?}");
-    assert!(failed.is_empty(), "{said}; {failed:?}");
+    solidcraft_kernel::rigor::following_designs(|| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-after-a-distance-angle-chamfer-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = 542.7055677601305;
+        assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.70.0 saved it");
+        let said = s.settle_recheck(true).join(" ");
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(failed.is_empty(), "{said}; {failed:?}");
+        assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.70.0 saved it: {said}");
+    });
 }
