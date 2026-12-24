@@ -25,7 +25,7 @@
 //! outer loop runs counter-clockwise), and whether the face's side is that normal.
 
 use crate::vec::Vec3Geom as _;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
@@ -1583,8 +1583,10 @@ impl<'t> Assembly<'t> {
                 "face #{origin}: its loops touch at ({x}, {y}, {z}) mm and are left as written{more}: they make no single loop through that point (three or more of their edges' ends meet there, or the loops touch at another point as well). A face whose loops share a vertex fails the body's check, so features on the body are refused until the loops are moved apart in the source model"
             ));
         }
+        let mut parted = 0;
+        let mut sharing = BTreeSet::new();
         if matches!(kind, Kind::Surface | Kind::Model) {
-            let parted = self.part_stacked_faces(&shells, &pcs, &face_forms)?;
+            (parted, sharing) = self.part_stacked_faces(&shells, &pcs, &face_forms)?;
             if parted > 0 {
                 notes.push(format!(
                     "{parted} edges shared by faces that lie on each other copied, so that each such face, or each closed shell with such a wall, has its own there and is separate along it"
@@ -1917,6 +1919,12 @@ impl<'t> Assembly<'t> {
                         notes.push("solid turned outward: its shells faced inward".to_string());
                     }
                 }
+            }
+        } else if kind == Kind::Model && parted > 0 {
+            let solids = stacked::turn_solids_outward(&mut brep, &sharing)?;
+            if solids > 0 {
+                flipped_shells = true;
+                notes.push(format!("{solids} closed shells turned outward: their faces faced inward"));
             }
         }
         if reoriented || flipped_shells {

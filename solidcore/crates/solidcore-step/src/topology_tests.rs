@@ -4512,19 +4512,15 @@ fn faces_of_a_surface_that_lie_on_each_other_are_separate_along_their_edge() {
     }
 }
 
-/// Two boxes 10 by 10, one 5 and one 7 high, the second on the first, as two closed shells of one
-/// surface model: the wall between them is listed in each, facing opposite ways, on the same four
-/// edges. Each edge of the wall had four faces with no order round it, so the model was refused, and
-/// read face by face it lost one copy of the wall. Each shell is a solid of its own now: 500 + 700
-/// mm3, 12 + 12 edges, on 12 corners.
-#[test]
-fn two_closed_shells_that_share_a_wall_are_two_solids() {
-    let mut w = W::default();
-    let at = |i: usize| [if i & 1 == 0 { 0.0 } else { 10.0 }, if i & 2 == 0 { 0.0 } else { 10.0 }, [0.0, 5.0, 12.0][i >> 2]];
-    let corners: Vec<(u64, V)> = (0..12).map(|i| (w.vertex(at(i)), at(i))).collect();
+/// Boxes standing on one another, each a closed shell: `side` by `side` from the corner `low` in x
+/// and y, between the heights `zs`. Neighbours list the wall between them each, on the same four
+/// edges. A box that is `inward` is written inside out.
+fn stacked_boxes(w: &mut W, low: [f64; 2], side: f64, zs: &[f64], inward: &[bool]) -> Vec<u64> {
+    let at = |i: usize| [low[0] + if i & 1 == 0 { 0.0 } else { side }, low[1] + if i & 2 == 0 { 0.0 } else { side }, zs[i >> 2]];
+    let corners: Vec<(u64, V)> = (0..4 * zs.len()).map(|i| (w.vertex(at(i)), at(i))).collect();
     let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
     let mut shells = Vec::new();
-    for low in [0, 4] {
+    for (storey, &inward) in inward.iter().enumerate() {
         let mut faces = Vec::new();
         // each face's corners, counter-clockwise seen from outside, and its normal
         for (ring, z, x) in [
@@ -4535,7 +4531,12 @@ fn two_closed_shells_that_share_a_wall_are_two_solids() {
             ([0, 4, 6, 2], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
             ([1, 3, 7, 5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         ] {
-            let ring = ring.map(|i| i + low);
+            let mut ring = ring.map(|i| i + 4 * storey);
+            let mut z = z;
+            if inward {
+                ring.reverse();
+                z = z.map(|c: f64| -c);
+            }
             let mut uses = Vec::new();
             for (k, &p) in ring.iter().enumerate() {
                 let q = ring[(k + 1) % 4];
@@ -4547,17 +4548,52 @@ fn two_closed_shells_that_share_a_wall_are_two_solids() {
             let plane = w.plane(at(ring[0]), z, x);
             faces.push(w.face(&[bound], plane, true));
         }
-        shells.push(closed_shell(&mut w, &faces));
+        shells.push(closed_shell(w, &faces));
     }
-    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    shells
+}
+
+/// The one body of a surface model of `shells`, and its volume.
+fn model_of(mut w: W, shells: &[u64]) -> (Solid, f64) {
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(shells)));
     let s = one_solid(&w.file(&[model]));
-    assert!(!s.sheet);
-    assert_eq!(counts(&s.brep), [3, 2, 12, 24, 12]);
-    assert!(s.brep.edges.iter().all(|e| e.uses.len() == 2));
-    assert!(s.notes.iter().any(|n| n.starts_with("4 edges shared by faces that lie on each other")), "{:?}", s.notes);
     let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
     let volume = body.volume(1e-9).unwrap();
-    assert!((volume - 1200.0).abs() < 1e-6, "{volume}");
+    (s, volume)
+}
+
+/// Two boxes 10 by 10, one 5 and one 7 high, the second on the first, as two closed shells of one
+/// surface model: the wall between them is listed in each, on the same four edges. Each edge of
+/// the wall had four faces with no order round it, so the model was refused, and read face by face
+/// it lost one copy of the wall. Each shell is a solid of its own now, whichever way round the file
+/// writes it: 500 + 700 mm3, 12 + 12 edges, on 12 corners.
+#[test]
+fn two_closed_shells_that_share_a_wall_are_two_solids() {
+    for inward in [[false, false], [true, false], [false, true], [true, true]] {
+        let mut w = W::default();
+        let shells = stacked_boxes(&mut w, [0.0, 0.0], 10.0, &[0.0, 5.0, 12.0], &inward);
+        let (s, volume) = model_of(w, &shells);
+        assert!(!s.sheet, "{inward:?}");
+        assert_eq!(counts(&s.brep), [3, 2, 12, 24, 12], "{inward:?}");
+        assert!(s.brep.edges.iter().all(|e| e.uses.len() == 2), "{inward:?}");
+        assert!(s.notes.iter().any(|n| n.starts_with("4 edges shared by faces that lie on each other")), "{:?}", s.notes);
+        let turned = inward.iter().filter(|i| **i).count();
+        assert_eq!(s.notes.iter().any(|n| n.starts_with(&format!("{turned} closed shells turned outward"))), turned > 0, "{:?}", s.notes);
+        assert!((volume - 1200.0).abs() < 1e-6, "{inward:?}: {volume}");
+    }
+}
+
+/// The two boxes with a third shell written inside out: 2 by 2 by 2 inside the lower box it is a
+/// cavity and stays one, 1200 - 8 mm3, and 5 by 5 by 4 beside them it is a solid, 1200 + 100 mm3.
+#[test]
+fn a_cavity_beside_a_shared_wall_stays_a_cavity() {
+    for (low, side, zs, want) in [([4.0, 4.0], 2.0, [1.0, 3.0], 1192.0), ([20.0, 0.0], 5.0, [0.0, 4.0], 1300.0)] {
+        let mut w = W::default();
+        let mut shells = stacked_boxes(&mut w, [0.0, 0.0], 10.0, &[0.0, 5.0, 12.0], &[false, false]);
+        shells.extend(stacked_boxes(&mut w, low, side, &zs, &[true]));
+        let (_, volume) = model_of(w, &shells);
+        assert!((volume - want).abs() < 1e-6, "{volume} against {want}");
+    }
 }
 
 /// A closed box with its top face written twice, in a surface model: the second lies on the first

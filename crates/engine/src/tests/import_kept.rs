@@ -117,3 +117,16 @@ fn two_solids_that_share_a_wall_misread_by_0_71_0_say_that_they_came_out_differe
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 600.0).abs() < 1e-6, "rebuilt: {rebuilt}");
 }
+
+/// #39017, review: a tube in a tube, two closed shells of one surface model that share the round
+/// wall between them, the inner one written inside out. By hand: 1.5716 mm long, between radius
+/// 3.0234 and 11.0139, is 553.796 mm³. The inner tube was taken away from the outer one, 326.734.
+#[test]
+fn a_tube_written_inside_out_in_another_tube_is_added_to_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-two-tubes-one-inside-out.step");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - 553.796).abs() < 1e-3, "{got}");
+}
