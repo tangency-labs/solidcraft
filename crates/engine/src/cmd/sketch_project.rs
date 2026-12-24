@@ -1742,6 +1742,10 @@ pub(super) fn relink<T>(
 ) -> Result<(LinkMade, T, Option<String>)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
+        // As stored: a curve the model has lost since goes with the refresh, and is said and lets its
+        // constraints go as one that goes with the change.
+        let wire_ids = |sk: &Sketch| sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect::<Vec<_>>();
+        let before = wire_ids(sk);
         refresh(s, doc, id, sk);
         let old = match sk.link(link) {
             Some(l) if is_kind(&l.source) => l.clone(),
@@ -1776,7 +1780,6 @@ pub(super) fn relink<T>(
         if !r.geom.is_empty() {
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
-        let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         // Another pick on the same faces makes some of the same curves, which keep their ids: they
         // are found by what the link read until now, in the same model. A frozen link's curves are
         // from an earlier one, so what it reads now is first told against them.
@@ -1810,7 +1813,7 @@ pub(super) fn relink<T>(
         }
         sk.set_link_lost(link, false);
         sk.set_link_wire_curves(link, &r.exact)?;
-        let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+        let wires = wire_ids(sk);
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
         // constraints on the pieces that went would name curves the sketch no longer has.
         for gone in before.iter().filter(|w| !wires.contains(w)) {

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::det::DetMath;
-use cad_geom::vec_geom::{ends_apart_3d, laid_end_to_end, length_along_polyline, polyline_length_3d};
+use cad_geom::vec_geom::{distance_along_polyline, ends_apart_3d, laid_end_to_end, length_along_polyline, polyline_length_3d};
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -503,10 +503,10 @@ fn same_place(a: &WirePieces, b: &WirePieces, read: Reading) -> Option<Common> {
 }
 
 /// What two curves have in common, told by their points: how much of the shorter runs along the
-/// other, to a hundredth of the longer's length and a tenth of its own. Both are parts of one
-/// offset, which does not come back beside itself so near, and that is well past what its fit and its
-/// points are off by. One beside the end of the other, however small the gap between them, has no
-/// more than that tenth near it, not the half it takes ([`Common`]).
+/// other, to a hundredth of the longer's length and a tenth of its own. That is well past what the
+/// fit of an offset and its points are off by; where an offset comes back beside itself as near,
+/// [`lies_where`] tells its two sides apart. One beside the end of the other, however small the gap
+/// between them, has no more than that tenth near it, not the half it takes ([`Common`]).
 fn same_line(a: &[Vec3], b: &[Vec3]) -> Option<Common> {
     let [of_a, of_b] = [a, b].map(polyline_length_3d);
     let (short, long) = if of_a <= of_b { (a, b) } else { (b, a) };
@@ -515,10 +515,30 @@ fn same_line(a: &[Vec3], b: &[Vec3]) -> Option<Common> {
     Common::of(shared, least, shared)
 }
 
+/// How near two curves are to each other, for half of the shorter one.
+fn apart(a: &[Vec3], b: &[Vec3]) -> f64 {
+    let (short, long) = if polyline_length_3d(a) <= polyline_length_3d(b) { (a, b) } else { (b, a) };
+    distance_along_polyline(short, long)
+}
+
 /// Which of the curves `was` each of `now` lies where it did, told by their points alone
-/// ([`same_line`]).
+/// ([`same_line`]). Two of the curves of one list can lie beside each other so near that a curve of
+/// the other list is in the place of both (an offset round a long narrow slot, cut in its two sides):
+/// it is only in that of the nearer.
 fn lies_where(was: &[&[Vec3]], now: &[&[Vec3]]) -> Vec<Option<usize>> {
-    goes_on_where(was.len(), now.len(), |i, j| same_line(was.get(i)?, now.get(j)?))
+    let mut on: BTreeMap<(usize, usize), Common> = BTreeMap::new();
+    for (i, a) in was.iter().enumerate() {
+        on.extend(now.iter().enumerate().filter_map(|(j, b)| Some(((i, j), same_line(a, b)?))));
+    }
+    let off = |(i, j): (usize, usize)| was.get(i).zip(now.get(j)).map_or(f64::INFINITY, |(a, b)| apart(a, b));
+    let nearer = |at: (usize, usize), other: (usize, usize), two: Option<(&&[Vec3], &&[Vec3])>| {
+        at != other && on.contains_key(&other) && two.is_some_and(|(a, b)| same_line(a, b).is_some()) && off(other) < off(at)
+    };
+    let beside = |(i, j): (usize, usize)| {
+        (0..was.len()).any(|k| nearer((i, j), (k, j), was.get(i).zip(was.get(k))))
+            || (0..now.len()).any(|k| nearer((i, j), (i, k), now.get(j).zip(now.get(k))))
+    };
+    goes_on_where(was.len(), now.len(), |i, j| on.get(&(i, j)).copied().filter(|_| !beside((i, j))))
 }
 
 /// The curves of `all` that have a part of `piece`, by their place in it, and those parts.
@@ -774,10 +794,12 @@ fn ids_of_unread(held: &[&Wire], wires: &[Vec<Vec3>], now: &[WirePieces], gone: 
     let was: Vec<&[Vec3]> = left.iter().filter_map(|i| held.get(*i)).map(|w| w.pts.as_slice()).collect();
     let is: Vec<&[Vec3]> = open.iter().filter_map(|j| wires.get(*j)).map(Vec::as_slice).collect();
     let mut on = lies_where(&was, &is);
-    // with the source gone and none where one was, the link is pointed elsewhere: its one curve is
-    // its one curve, and several those laid out as they were
+    // with the source gone and none of them where one was, the link is pointed elsewhere: its one
+    // curve is its one curve, and several those laid out as they were. With some still there it is
+    // not, and one that comes beyond them is not the one that went
     let fresh = open.iter().filter_map(|j| now.get(*j)).all(|pieces| !said.iter().any(|s| s.keys().any(|piece| pieces.contains_key(piece))));
-    if gone && fresh && was.len() == is.len() && on.iter().all(Option::is_none) && (was.len() == 1 || laid_alike(&was, &is)) {
+    let nowhere = found.iter().chain(&on).all(Option::is_none);
+    if gone && fresh && nowhere && was.len() == is.len() && (was.len() == 1 || laid_alike(&was, &is)) {
         on = (0..was.len()).map(Some).collect();
     }
     for (j, i) in open.into_iter().zip(on) {
@@ -1982,6 +2004,33 @@ mod tests {
         }
     }
 
+    /// The offset round a slot 300 long, cut at the slot's ends, is its two sides, w1 at y = 0 and w2 at
+    /// y = 2, nearer each other than a hundredth of their length (3). Read again:
+    /// - w1's side gone and the other in two, x from 0 to 130 and 150 to 300: the longer is w2, and
+    ///   neither is w1. So with the other whole, and with all of it moved by 0.5 towards w1's.
+    /// - Of a link with the side at y = 2 alone, and the other one come before it: the one there is w1.
+    /// - Both parted, each part is its own side's.
+    #[test]
+    fn of_two_curves_side_by_side_the_nearer_is_the_one_that_was_there() {
+        let sides = |at: &[[f64; 3]]| at.iter().map(|[y, from, to]| vec![Vec3::new(*from, *y, 0.0), Vec3::new(*to, *y, 0.0)]).collect::<Vec<_>>();
+        let both = [[0.0, 0.0, 300.0], [2.0, 0.0, 300.0]];
+        let cases: [(&[[f64; 3]], &[[f64; 3]], &str); 5] = [
+            (&both, &[[2.0, 0.0, 130.0], [2.0, 150.0, 300.0]], "w3 w2"),
+            (&both, &both[1..], "w2"),
+            (&both, &[[1.5, 0.0, 300.0]], "w2"),
+            (&both[1..], &both, "w2 w1"),
+            (&both, &[[0.0, 0.0, 130.0], [0.0, 150.0, 300.0], [2.0, 0.0, 200.0], [2.0, 250.0, 300.0]], "w3 w1 w2 w4"),
+        ];
+        for (was, now, kept) in cases {
+            let mut sk = Sketch::new();
+            let source = LinkSource::Edge { body: "B".into(), at: Vec3::ZERO };
+            let link = sk.add_link_with_wires(LinkKind::Include, source, &[], &sides(was)).unwrap();
+            let sources = vec![WireSource::default(); now.len()];
+            assert_eq!(sk.reread_link_wires(&link, &sides(now), &sources).unwrap(), Reread::There);
+            assert_eq!(ids(&sk).join(" "), kept, "{was:?} {now:?}");
+        }
+    }
+
     /// A link on the edge A in two curves, w1 and w2, picked on the edge B. Known to be A's, they go on
     /// in order. Told only by where along what the link reads now they say they are, A may be another
     /// edge than theirs: neither goes on to B's.
@@ -2064,8 +2113,8 @@ mod tests {
     /// - on D, which runs on along B: B's keeps w2, and D's has the pick's id, w1;
     /// - on B, now joined with C: the curve has as much of w2 as of w3, and is w2; A's is w1.
     ///
-    /// With nothing known of the curves but what they say, B's and C's are found still, and A's has
-    /// the pick's id, the only one left.
+    /// With nothing known of the curves but what they say, B's and C's are found still. The third may
+    /// be A's or that of an edge past C: nothing says it is the one the pick had, and w1 goes.
     #[test]
     fn a_link_picked_anew_keeps_the_ids_of_the_curves_still_there() {
         let (made, link) = link_of_pieces(&["", "B", "C"]);
@@ -2087,7 +2136,7 @@ mod tests {
         assert_eq!(repicked(&known, &["", "B"], &["D", "B"]), "w1 w2");
         assert_eq!(repicked(&known, &["B", ""], &["B", "D"]), "w2 w1");
         assert_eq!(repicked(&known, &["", "A"], &["BC", "A"]), "w2 w1");
-        assert_eq!(repicked(&[], &["", "A", "C"], &["B", "A", "C"]), "w2 w1 w3");
+        assert_eq!(repicked(&[], &["", "A", "C"], &["B", "A", "C"]), "w2 w4 w3");
         let mut sk = made.clone();
         sk.set_link_wires_from(&link, &at_xs(3), &names(&["", "A", "C"])).unwrap();
         assert_eq!(ids(&sk), ["w1", "w4", "w3"]);
