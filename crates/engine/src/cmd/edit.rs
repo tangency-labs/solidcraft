@@ -553,6 +553,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
+        id: snap.id,
         part: snap.part,
         numbers: snap.numbers.clone(),
         steps: snap.steps,
@@ -2887,7 +2888,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             Some(exprs) => {
                 let mut v = [0.0; 3];
                 for (slot, e) in v.iter_mut().zip(exprs.iter()) {
-                    *slot = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
+                    *slot = crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length)
+                        .map_err(|err| bad(cmd, format!("`at`: {err}")))?;
                 }
                 v.into()
             }
@@ -5966,17 +5968,22 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A hole's and a primitive's `targets` are the bodies it takes part in: an edit that names
     // them changes them (#17623), rather than the old participants overriding them. An explicitly
     // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
-    let targets_are_participants = matches!(
-        old.kind,
-        FeatureKind::Hole { .. }
-            | FeatureKind::Box { .. }
-            | FeatureKind::Cylinder { .. }
-            | FeatureKind::Sphere { .. }
-            | FeatureKind::Torus { .. }
-            | FeatureKind::Cone { .. }
-            | FeatureKind::Wedge { .. }
-    ) && params.get("participants").is_none()
-        && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+    // A hole's `body` given alone is the one body drilled, as `solid.hole` reads it (#36994).
+    let hole_body = matches!(old.kind, FeatureKind::Hole { .. })
+        && params.get("participants").is_none()
+        && params.get("body").and_then(Value::as_str).is_some_and(|b| !b.trim().is_empty());
+    let targets_are_participants = hole_body
+        || matches!(
+            old.kind,
+            FeatureKind::Hole { .. }
+                | FeatureKind::Box { .. }
+                | FeatureKind::Cylinder { .. }
+                | FeatureKind::Sphere { .. }
+                | FeatureKind::Torus { .. }
+                | FeatureKind::Cone { .. }
+                | FeatureKind::Wedge { .. }
+        ) && params.get("participants").is_none()
+            && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
     // touches: the old participants are no scope of its, and none are kept.
     let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)

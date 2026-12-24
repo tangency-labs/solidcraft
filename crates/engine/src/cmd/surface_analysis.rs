@@ -651,7 +651,7 @@ fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
 /// Expression `e` as a length in mm, a bare number in the design's length unit.
 fn expr_mm(s: &Session, e: &str) -> std::result::Result<f64, String> {
     let typed: solidcraft_doc::Expr = s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length).into();
-    let v = s.doc.eval(&typed, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string())?;
+    let v = crate::cmd::features::typed_value(&s.doc, &typed, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string())?;
     if v.is_finite() { Ok(v) } else { Err("not a finite length".to_string()) }
 }
 
