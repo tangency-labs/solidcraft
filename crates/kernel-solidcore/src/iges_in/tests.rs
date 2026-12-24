@@ -1380,6 +1380,8 @@ fn trim_gap_closed_by_later_unions_is_not_reported_open() {
         composites: Vec::new(),
         splines: Vec::new(),
         curves: HashMap::new(),
+        whole: false,
+        unclear: Default::default(),
     };
     let mut sw = Sewer { tol: t.tol, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
     // A--B is 0.150 mm; A--C and C--B are each 0.075 mm. All incident
