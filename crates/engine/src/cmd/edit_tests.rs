@@ -1048,7 +1048,10 @@ fn deleting_the_last_feature_behind_the_marker_lets_things_move_into_a_component
             _ => json!({"occurrence": part["occurrence"], "parent": other["component"]}),
         };
         let refused = s.execute(command, &params).unwrap_err().to_string();
-        assert!(refused.contains("finish timeline rollback"), "{command}: BoxC is still behind the marker: {refused}");
+        assert!(
+            refused.contains("finish timeline rollback") && refused.contains("timeline.roll_to_end"),
+            "{command}: BoxC is still behind the marker: {refused}"
+        );
         run(&mut s, "timeline.delete", json!({"feature": "BoxC"}));
         assert_eq!(s.doc.marker, Some(s.doc.features.len()), "{command}: the marker stays at the end of the history");
         let reply = run(&mut s, command, params);
