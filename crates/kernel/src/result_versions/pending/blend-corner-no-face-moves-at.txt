@@ -1,1 +1,0 @@
-blend: the fillet run-out fill moves faces with Offset Face, which now leaves a corner no face moves at as it is (#34784)
