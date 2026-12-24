@@ -4557,7 +4557,9 @@ fn stacked_boxes(w: &mut W, low: [f64; 2], side: f64, zs: &[f64], inward: &[bool
 fn model_of(mut w: W, shells: &[u64]) -> (Solid, f64) {
     let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(shells)));
     let s = one_solid(&w.file(&[model]));
-    let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+    // As the app imports it: the record as read. The healer may change where one solid fills
+    // another's cavity, and then names no face.
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, true).unwrap();
     let volume = body.volume(1e-9).unwrap();
     (s, volume)
 }
