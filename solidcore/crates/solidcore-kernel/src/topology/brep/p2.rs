@@ -2470,7 +2470,13 @@ fn ray_fire_split_vote<'e>(
 
     // check all solutions to find closest one with lowest dimensional object
     let mut best = *first;
-    let scaled_zero = EFF_ZERO_SQRT * 100.0 * (1.0 + radius);
+    let mut scaled_zero = EFF_ZERO_SQRT * 100.0 * (1.0 + radius);
+    // Not upstream (#34987): in a body smaller than that distance, a cone's tip 3e-5 wide, the
+    // hits on its far side tied with the nearest one, and a vertex there gave the region behind
+    // it. Such a body's hits are told apart to the same share of its own radius.
+    if scaled_zero > radius {
+        scaled_zero = EFF_ZERO_SQRT * 100.0 * radius;
+    }
     let mut min_distance = best.start.solution_value;
     for ii in 1..solutions.len() {
         let this = *solutions.get(ii).ok_or(null_deref("solution index"))?;
@@ -2524,7 +2530,6 @@ fn ray_fire_split_vote<'e>(
     // Not upstream: a ray that meets the B-rep on a boundary shared by faces is classified
     // against that boundary, not against one of the faces it ends.
     if let EntityRef::Face(face) = hit {
-        let scaled_zero = EFF_ZERO_SQRT * 100.0 * (1.0 + radius);
         let others: Vec<FaceId> = (0..solutions.len())
             .filter_map(|ii| solutions.get(ii))
             .filter(|this| {

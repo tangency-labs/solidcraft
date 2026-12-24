@@ -24,6 +24,8 @@
 //! errors that have no upstream status (unported, stale id, pending preparation, any
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback.
+//! Not upstream (#34987): where its rays at the edges all fail, it fires at a point inside
+//! each face before it gives up.
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -177,6 +179,7 @@ pub fn find_infinite_region(
 ) -> Result<Option<RegionId>> {
     use crate::intersect::point_class::PointClassification;
     use crate::topology::brep_cache::CacheObject;
+    use crate::topology::face::p2::calculate_an_internal_point_snapshot;
     use crate::topology::shell::{ShellRayInput, ShellRayState};
     let brep_id = query.identity().brep_id;
     let mut shell_to_test = shell;
@@ -402,7 +405,26 @@ pub fn find_infinite_region(
                     let point = curve.evaluate_point(k, interval.evaluate(0.189))?;
                     let start = bounds.min() - (bounds.max() - bounds.min()) * 0.5;
                     if !fire(b, start, point - start)? {
-                        return Err(failure(TopologyFailure::RayFoundNoRegion));
+                        // Not upstream (#34987): an edge that turns within a few tolerances,
+                        // the rim of a cone's tip 2e-5 high, is grazed by every ray at it
+                        // (`ray_grazes_edge`). The rays at the faces' insides are left.
+                        let faces = b.face_list().to_vec();
+                        let mut found = false;
+                        'faces: for face in faces {
+                            let inside = calculate_an_internal_point_snapshot(k, b, face);
+                            let Some(point) = crate::query::face::p1::probe(inside)? else {
+                                continue;
+                            };
+                            for start in [ray_start, start] {
+                                if fire(b, start, point - start)? {
+                                    found = true;
+                                    break 'faces;
+                                }
+                            }
+                        }
+                        if !found {
+                            return Err(failure(TopologyFailure::RayFoundNoRegion));
+                        }
                     }
                 }
             }
@@ -3907,6 +3929,28 @@ mod tests {
             find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
             outside
         );
+    }
+
+    /// #34987: every ray at a rim of radius 1.5e-5 grazes it to the tolerance 1e-5, as the
+    /// rim of a cone's tip 2e-5 high: the rays at the faces' insides find the outside. On a
+    /// body as low as that tip a hit on the far side is no tie with the nearest.
+    #[test]
+    fn a_body_whose_rims_every_ray_grazes_has_its_exterior() {
+        let mut k = Kernel::default();
+        let at = Point3::new(30.0, 20.0, 20.0);
+        for height in [1.0, 2e-5] {
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, at, 1.5e-5, height)
+                    .unwrap();
+            let outside = b.infinite_region();
+            assert!(outside.is_some());
+            let query = BrepQuery::of_brep(&b);
+            assert_eq!(
+                find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+                outside,
+                "{height}"
+            );
+        }
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
