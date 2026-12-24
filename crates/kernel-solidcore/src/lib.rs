@@ -295,6 +295,7 @@ pub use blend::BlendFit;
 pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;
+pub use blend::MAX_BLEND_EDGES;
 pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;

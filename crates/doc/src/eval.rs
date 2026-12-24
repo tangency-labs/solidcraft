@@ -31757,8 +31757,8 @@ struct ReplayBuilt {
 const FILLET_COPIES_TOGETHER: usize = 3;
 
 /// The most edge picks one blend call of the kernel takes (`fillet_each` and its kin in
-/// `crates/kernel-solidcore/src/blend.rs` refuse more: "select 1…1000 edges").
-const KERNEL_MAX_PICKS: usize = 1000;
+/// `crates/kernel-solidcore/src/blend.rs` refuse more: "select 1…4096 edges", #35335).
+const KERNEL_MAX_PICKS: usize = kernel::MAX_BLEND_EDGES;
 
 #[cfg(test)]
 thread_local! {

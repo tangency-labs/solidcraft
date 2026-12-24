@@ -4333,9 +4333,10 @@ mod tests {
         h.frames(3);
     }
 
-    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (two faces of a
-    /// plate with many slots, 1368 edges) says so before OK, the count and the limit in the words,
-    /// and OK waits; 1001 points along one edge reach the same refusal cheaply.
+    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (the faces of a
+    /// plate with very many slots) says so before OK, the count and the limit in the words, and OK
+    /// waits; one point more than the limit (4096 since #35335) along one edge reaches the same
+    /// refusal cheaply.
     #[test]
     fn a_chamfer_of_more_edges_than_one_feature_takes_says_how_many_before_ok() {
         let mut h = Harness::new();
@@ -4359,7 +4360,7 @@ mod tests {
         }
         h.frames(2);
         let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone()).unwrap_or_default();
-        assert!(shown.contains("1001 edges") && shown.contains("at most 1000"), "the count and the limit before OK: {shown:?}");
+        assert!(shown.contains("4097 edges") && shown.contains("at most 4096"), "the count and the limit before OK: {shown:?}");
         assert!(!h.app.viewport.corner_ok, "OK waits for fewer edges");
     }
 
