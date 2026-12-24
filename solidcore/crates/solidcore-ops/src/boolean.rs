@@ -94,7 +94,9 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// ([`shrink_folded_faces`]): a sweep round a bend tighter than its profile folds through
 /// itself on the side towards the bend, and a cut that keeps only the wall's other side (its
 /// fold outside the body it cuts, inside a hole or in open space) then keeps a surface that
-/// does not fold. Faces whose surfaces pass are left alone. Then the tolerance update
+/// does not fold. Faces whose surfaces pass are left alone. Then the result's tolerance is raised
+/// to allow the edges an operand brought ([`CarriedTolerance::cover_edges`]), so that their
+/// vertices can grow as wide as they need, and the tolerance update runs
 /// ([`update_tolerances_after_boolean`]): a vertex a grazing cut left wider than the check
 /// allows is centred on its edges' ends, then marginal edge/vertex, vertex/face and edge/face
 /// gaps are covered by growing tolerances. Only a vertex wider than the check allows moves;
@@ -105,6 +107,7 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// ([`CarriedTolerance::cover`]).
 fn after_boolean(k: &mut Kernel, r: &mut Brep, carried: CarriedTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
+    carried.cover_edges(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     carried.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
@@ -1742,6 +1745,99 @@ mod tests {
             Err(_) => true,
         };
         assert!(refused);
+    }
+
+    /// A 20 mm cube at `at` with body tolerance 1e-4, each of its edges bowed out by `bow` in the
+    /// plane of one of its two faces (so it lies `bow` off the other), at a tolerance a
+    /// thousandth over `2 bow` with its corners: a record's tolerance is twice the kernel's, so
+    /// each edge just covers its gap, as a file read at 1e-4 gives it.
+    fn cube_with_bowed_edges(at: [f64; 3], bow: f64) -> Body {
+        let (mut r, _) = make_box(at, [20.0; 3]).unwrap().to_record().unwrap();
+        let points: Vec<[f64; 3]> = r.vertices.iter().map(|v| v.point).collect();
+        let width = 2.002 * bow;
+        for e in &mut r.edges {
+            let [p, q] = e.vertices.map(|v| points[v as usize]);
+            let across = usize::from((p[0] - q[0]).abs() > 1.0);
+            let out = if p[across] > at[across] + 10.0 {
+                bow
+            } else {
+                -bow
+            };
+            // the middle control point of a parabola lies twice as far out as its middle
+            let mut mid = [0, 1, 2].map(|i| (p[i] + q[i]) / 2.0);
+            mid[across] += 2.0 * out;
+            let [t0, t1] = e.interval;
+            e.curve = solidcore_record::brep::Curve::Spline {
+                knots: vec![t0, t0, t0, t1, t1, t1],
+                points: vec![p, mid, q],
+            };
+            e.nurbs = None;
+            e.tolerance = width;
+        }
+        r.vertices.iter_mut().for_each(|v| v.tolerance = width);
+        r.tolerance = 1e-4;
+        Body::from_record(&r, true).unwrap().0
+    }
+
+    /// A 20 mm cube whose edges bow 0.0363, 0.02 or 0.006 mm off a face, each just covered by
+    /// its own tolerance, stands with one corner 12 x 11 x 10 mm deep in a 20 mm box: box less
+    /// cube 8000 - 1320 = 6680, both 1320, either 8000 + 8000 - 1320 = 14680. The boolean built a
+    /// trim on each edge and raised it to twice its gap, past what the box's 2e-5 (and at 0.0363
+    /// the cube's 1e-4) allows, and the check refused the result
+    /// (tangency-labs/solidcraft#38224). No edge comes out wider than it went in. (With the cube
+    /// first, its own tolerance allows the raise of the two smaller bows, which stays.)
+    ///
+    /// Bound on the volume: a bow moves a face's outline by `bow` at most, so the areas of the
+    /// faces across one axis by `bow` times the length of the edges round them, and the volume by
+    /// that times the result's length on the axis. The edges the result can have on the cube are
+    /// its own, 240 long, and as much again for the crossing; the result is 30 long at most:
+    /// `480 x 30 = 14400` bows. For the shared corner, `4 x (12 + 11 + 10) x 12 = 1584` bows.
+    #[test]
+    fn an_edge_that_covers_its_gap_is_no_wider_after_a_boolean() {
+        use BooleanOp::{Intersect, Subtract, Union};
+        all_fixes();
+        let block = || make_box([0.0; 3], [20.0; 3]).unwrap();
+        let mut wrong = Vec::new();
+        for (bow, box_first, op, volume, within) in [
+            (0.0363, true, Subtract, 6680.0, 14400.0),
+            (0.0363, true, Intersect, 1320.0, 1584.0),
+            (0.0363, true, Union, 14680.0, 14400.0),
+            (0.0363, false, Subtract, 6680.0, 14400.0),
+            (0.0363, false, Intersect, 1320.0, 1584.0),
+            (0.0363, false, Union, 14680.0, 14400.0),
+            (0.02, true, Subtract, 6680.0, 14400.0),
+            (0.02, true, Intersect, 1320.0, 1584.0),
+            (0.006, true, Subtract, 6680.0, 14400.0),
+            (0.006, true, Union, 14680.0, 14400.0),
+        ] {
+            let what = format!("{op:?}, bow {bow}, box first {box_first}");
+            let part = cube_with_bowed_edges([8.0, 9.0, 10.0], bow);
+            assert_eq!(part.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+            let (a, b) = if box_first {
+                (block(), part)
+            } else {
+                (part, block())
+            };
+            let r = match boolean(a, b, op) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    wrong.push(format!("{what}: nothing left"));
+                    continue;
+                }
+                Err(e) => {
+                    wrong.push(format!("{what}: {e}"));
+                    continue;
+                }
+            };
+            let check = r.check(CheckLevel::All).unwrap();
+            let v = r.volume(1e-6).unwrap();
+            let (record, _) = r.to_record().unwrap();
+            let widest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+            if check.failures > 0 || (v - volume).abs() > within * bow || widest > 2.003 * bow {
+                wrong.push(format!("{what}: {v}, widest edge {widest}, {check}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The vertices of a record as points, sorted, with their tolerances.

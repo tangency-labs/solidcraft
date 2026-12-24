@@ -14071,3 +14071,43 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
         assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
     });
 }
+
+/// #38224, `issue_38224.step`: a 45 x 58.504805 x 41.5471 mm block whose twelve edges bow
+/// 0.0363 mm off one of their faces, in a file of 0.0001 mm accuracy, and a box of
+/// 35.603 x 39.547 x 38.625 mm with a corner at (29.204, 19.425, 20.171), which holds one corner of
+/// the block and parts of three of its edges. Each edge is read just wide enough to cover its gap.
+/// The boolean raised it to twice the gap, past what the box's tolerance allows, and the check
+/// refused the cut, the join and the intersection. Now they build, and no edge is wider than read.
+///
+/// By hand, the two share `15.796 x 39.079805 x 21.3761 = 13195.564855`. A bow moves a face's
+/// outline by 0.0363 at most, so the areas of the faces across one axis by 0.0363 times the length
+/// of the edges round them, and the volume by that times the body's length on the axis. The
+/// result's edges on the block are at most its own, `4 x 145.051905`, and a second set as long for
+/// the crossing: under `0.0363 x 1160.5 = 42.13 mm²`, times 58.505: 2465 mm³ for a join of 150570.
+/// For the shared corner, `4 x 76.252 = 305.01 mm` of edges and its longest side of 39.08: 433 mm³.
+/// The cut keeps the same corner's outline, and the box is straight: 39.547 for 39.08, 438 mm³.
+#[test]
+fn a_block_with_edges_bowed_off_its_faces_is_cut_joined_and_intersected() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/issue_38224.step")).unwrap();
+    let part = &imp.bodies[0].body;
+    let widest = |b: &solidcore_record::brep::Brep| b.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let read = widest(part.record());
+    assert!(read > 2.0 * 0.0363 && read < 2.1 * 0.0363, "read just over twice the gap, as a record holds it: {read}");
+    let far = Vec3::new(29.204 + 35.603, 19.425 + 39.547, 20.171 + 38.625);
+    let block = box_solid(Vec3::new(29.204, 19.425, 20.171), far).unwrap();
+    let (boxed, whole) = (35.603 * 39.547 * 38.625, 45.0 * 58.504805 * 41.5471);
+    let shared = (45.0 - 29.204) * (58.504805 - 19.425) * (41.5471 - 20.171);
+    for (what, a, b, op, volume, within) in [
+        ("box - part", &block, part, BoolOp::Cut, boxed - shared, 438.0),
+        ("part - box", part, &block, BoolOp::Cut, whole - shared, 2465.0),
+        ("box + part", &block, part, BoolOp::Union, boxed + whole - shared, 2465.0),
+        ("part + box", part, &block, BoolOp::Union, boxed + whole - shared, 2465.0),
+        ("box & part", &block, part, BoolOp::Intersect, shared, 433.0),
+        ("part & box", part, &block, BoolOp::Intersect, shared, 433.0),
+    ] {
+        let made = boolean(a, b, op).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        let v = measure(&made).unwrap().volume;
+        assert!((v - volume).abs() < within, "{what}: {v} against {volume}");
+        assert!(widest(made.record()) <= read * (1.0 + 1e-12), "{what}: {} against {read}", widest(made.record()));
+    }
+}

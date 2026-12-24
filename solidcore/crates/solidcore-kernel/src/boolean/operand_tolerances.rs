@@ -29,7 +29,8 @@ use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::p2::{cover_widest_tolerance, widest_tolerance};
+use crate::topology::brep::p1::edges as brep_edges;
+use crate::topology::brep::p2::{cover_widest_tolerance, set_tolerance, widest_tolerance};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
@@ -807,6 +808,29 @@ impl CarriedTolerance {
             }
         }
         Ok(Self(most))
+    }
+
+    /// Raises the tolerance of the result `r` to cover its widest edge's, by a hundredth more,
+    /// where an operand brought one that wide, before the result's tolerances are updated
+    /// ([`update_tolerances_after_boolean`]).
+    ///
+    /// The check wants a vertex twice as wide as its gap to an edge or a face, and an edge only
+    /// as wide as its own. A vertex the boolean makes on an edge that lies off its face needs up
+    /// to twice that edge's tolerance, which the update gives it only up to twice what the
+    /// result's tolerance allows an edge (`GROWTH_PAST_RATIO`): enough once that allows the edge
+    /// (tangency-labs/solidcraft#38224).
+    ///
+    /// # Errors
+    /// Those of the entity walks and [`set_tolerance`].
+    pub fn cover_edges(self, k: &Kernel, r: &mut Brep) -> Result<()> {
+        let mut widest = 0.0_f64;
+        for e in brep_edges(r, None)? {
+            widest = widest.max(r.edge(e)?.tolerance);
+        }
+        if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest <= self.0 {
+            set_tolerance(k, r, widest * 1.01 / LARGE_SMALL_SIZE_RATIO, true, true)?;
+        }
+        Ok(())
     }
 
     /// Raises the tolerance of the result `r` to cover its widest entity's

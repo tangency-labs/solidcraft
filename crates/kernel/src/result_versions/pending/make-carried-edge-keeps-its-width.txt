@@ -1,0 +1,1 @@
+make: a Boolean no longer raises an edge that covers its gap past what the result allows, so a part whose edges lie off their faces is cut, joined and intersected where it was refused (#38224)
