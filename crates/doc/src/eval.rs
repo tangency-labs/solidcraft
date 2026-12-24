@@ -25237,28 +25237,24 @@ fn feature_tools_with_constructor(
             let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
             let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
             let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
-            // A sweep that keeps the profile's turn to a direction follows an equation curve
-            // that traces a helix as that helix (#29376).
-            let helices = matches!(orientation, crate::SweepOrientation::Direction(_)) && twist.is_none() && scale.is_none() && rails.is_empty();
-            let points = path_points_from(&curves, start, helices)?.map(|(path, _)| path);
+            let points = path_points_from(&curves, start)?;
             let segs = match points {
                 Some(_) => Vec::new(),
                 None => path_segments_at(&curves, start, Some(&ss.plane))?,
             };
             let path_start = points
                 .as_ref()
-                .and_then(|p| kernel::point_path_points(p).first().copied())
+                .and_then(|(p, _)| kernel::point_path_points(p).first().copied())
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
             let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
             let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
             // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
-            if let Some(path) = points {
-                let plane = match ctl.orientation {
-                    kernel::SweepOrientation::Direction(axis) if helices => plane_square_to_helix(&ss.plane, &curves, start, &path, axis)?,
-                    _ => ss.plane,
-                };
-                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&plane, r, &path, &ctl)?))).collect();
+            if let Some((path, from)) = points {
+                if let Some(bodies) = sweep_along_equation_helix(&ss.plane, &regions, &curves, &path, &from, &ctl)? {
+                    return Ok(regions.iter().zip(bodies).map(|(r, body)| tool(r, body)).collect());
+                }
+                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, &path, &ctl)?))).collect();
             }
             regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
         }
@@ -25531,25 +25527,97 @@ fn start_of_path(path: &kernel::PointPath) -> Result<(Vec3, Vec3)> {
     Ok((a, b - a))
 }
 
-/// The plane of a profile swept along `path`, in which an equation curve that traces a helix is
-/// that helix ([`equation_helix`]), its turn fixed by `axis`. The curve is drawn as a spline that
-/// runs straight at its ends, so it starts a degree or two off the helix's direction, and a plane
-/// made square to it there is as far off. Such a plane is turned to stand square to the helix, as
-/// it stood to the curve: a sweep along the drawn curve turns the profile back as it goes, but a
-/// screw motion would carry the lean all the way (#29376). Any other plane is kept.
-fn plane_square_to_helix(plane: &Plane, curves: &[PathCurve], start: Vec3, path: &kernel::PointPath, axis: Vec3) -> Result<Plane> {
+/// The screw sweeps of `regions` on `plane` along `path` (the chain of `curves` that `from` gives,
+/// [`path_points_from`]), one body each, when the path is 3D equation curves whose formulas trace
+/// one helix and the profile's turn is fixed by the helix's axis: each profile is then carried by
+/// the helix's screw motion (#29376). The curves are drawn as splines that stray from the formulas
+/// by up to their tolerance (0.01 mm by default), and walls skinned along those weave about the
+/// screw surfaces they should lie on; the formulas' own points lie on the helix to their rounding
+/// ([`cad_geom::helix::helix_through`]).
+///
+/// `None` where it does not apply (another orientation, a twist, an end scale or guide rails, a
+/// profile with holes, any other path, a plane the path does not start on) and where any of the
+/// profiles would sweep over itself or the kernel refuses its screw sweep: the caller then sweeps
+/// all of them along the path as drawn, from the plane as given.
+fn sweep_along_equation_helix(
+    plane: &Plane,
+    regions: &[Region2],
+    curves: &[PathCurve],
+    path: &kernel::PointPath,
+    from: &[(usize, bool)],
+    ctl: &kernel::SweepOptions,
+) -> Result<Option<Vec<Body>>> {
+    let kernel::SweepOrientation::Direction(direction) = ctl.orientation else { return Ok(None) };
+    if ctl.varies() || regions.iter().any(|r| !r.holes.is_empty()) {
+        return Ok(None);
+    }
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let Some(points) = equation_curve_points(curves, from) else { return Ok(None) };
+    let Some(helix) = cad_geom::helix::helix_through_sized(&points, 1e-9, 1e-12) else { return Ok(None) };
+    let (origin, axis, pitch, turns) = cad_geom::helix::screw_motion(&helix);
+    if !cad_geom::helix::along_axis(arr(direction), axis, 1e-6) {
+        return Ok(None);
+    }
+    let (at, drawn) = start_of_path(path)?;
+    let plane = plane_square_to_helix(plane, at, drawn, cad_geom::helix::screw_tangent(arr(at), origin, axis, pitch), axis);
+    if plane.height(at).abs() > 1e-6 {
+        return Ok(None);
+    }
+    let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    // A profile that would sweep over itself makes a body the kernel's check refuses only later.
+    let swept = |r: &Region2| {
+        kernel::require_unfolded_screw_section(&plane, r, vec(origin), vec(axis), pitch)?;
+        kernel::sweep_helix(&plane, r, vec(origin), vec(axis), pitch, turns)
+    };
+    let screw = |r: &Region2| match swept(r) {
+        Ok(body) => Some(body),
+        Err(e) => {
+            log::debug!("a sweep along an equation curve's helix as its screw sweep: {e}; swept along the drawn curve instead");
+            None
+        }
+    };
+    Ok(regions.iter().map(screw).collect())
+}
+
+/// The formulas' points along a chain of 3D equation curves, in the order and direction `from`
+/// gives, the point where two meet once. `None` when any curve is not one of the sketch's own
+/// equation curves.
+fn equation_curve_points(curves: &[PathCurve], from: &[(usize, bool)]) -> Option<Vec<[f64; 3]>> {
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    for &(curve, reversed) in from {
+        let c = curves.get(curve)?;
+        let wire = c.ss.sketch.wires.get(c.ss.sketch.wire_index(&c.id)?)?;
+        if wire.link.is_some() || !c.ss.sketch.equations.iter().any(|e| e.curve == wire.id) {
+            return None;
+        }
+        let along = wire.fit.iter().map(|p| [p.x, p.y, p.z]);
+        let after_joint = usize::from(!points.is_empty());
+        if reversed {
+            points.extend(along.rev().skip(after_joint));
+        } else {
+            points.extend(along.skip(after_joint));
+        }
+    }
+    Some(points)
+}
+
+/// The plane of a profile swept along a helix about `axis` that an equation curve traces, the
+/// path starting at `at`. The curve is drawn as a spline that runs straight at its ends, so it
+/// leaves along `drawn`, a degree or two off the helix's `tangent`, and a plane made square to it
+/// there is as far off. Such a plane is turned to stand square to the helix, as it stood to the
+/// curve: a sweep along the drawn curve turns the profile back as it goes, but a screw motion
+/// would carry the lean all the way (#29376). Any other plane is kept.
+fn plane_square_to_helix(plane: &Plane, at: Vec3, drawn: Vec3, tangent: [f64; 3], axis: [f64; 3]) -> Plane {
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-    let Some(drawn) = path_points(curves, start)? else { return Ok(*plane) };
-    let ((_, drawn), (at, tangent)) = (start_of_path(&drawn)?, start_of_path(path)?);
-    // The first curve is no helix, or is drawn as the helix runs; or the plane is not at its start.
-    if cad_geom::helix::along_axis(arr(drawn), arr(tangent), 1e-12) || plane.height(at).abs() > 1e-6 {
-        return Ok(*plane);
+    // The curve is drawn as the helix runs, or the plane is not at its start.
+    if cad_geom::helix::along_axis(arr(drawn), tangent, 1e-12) || plane.height(at).abs() > 1e-6 {
+        return *plane;
     }
     let square = [arr(plane.origin), arr(plane.x), arr(plane.y)];
-    let turned = cad_geom::helix::turned_with_tangent(square, arr(at), arr(drawn), arr(tangent), arr(axis))
-        .and_then(|[origin, x, y]| Plane::new(vec(origin), vec(x), vec(y)));
-    Ok(turned.unwrap_or(*plane))
+    cad_geom::helix::turned_with_tangent(square, arr(at), arr(drawn), tangent, axis)
+        .and_then(|[origin, x, y]| Plane::new(vec(origin), vec(x), vec(y)))
+        .unwrap_or(*plane)
 }
 
 /// A pipe's section: a circle of radius `r`, hollow when it has a wall.
@@ -25814,25 +25882,6 @@ pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::Point
     })
 }
 
-/// A 3D equation curve whose formulas trace a helix, as that helix's path segments: the kernel's
-/// helix ([`kernel::helix_curve`], within a millionth of its size), where the drawn curve is a
-/// spline through the formulas' points that strays from them up to its tolerance (0.01 mm by
-/// default). The formulas' points lie on the helix to their rounding, a billionth of their size
-/// here ([`cad_geom::helix::helix_through`]); a sweep along it can then follow its screw motion
-/// (#29376). `None` for any other curve, and where the kernel makes no such helix: the curve is
-/// then the spline it is drawn as.
-fn equation_helix(sketch: &solidcraft_sketch::Sketch, wire: &solidcraft_sketch::Wire) -> Option<kernel::PointPiece> {
-    if wire.link.is_some() || !sketch.equations.iter().any(|e| e.curve == wire.id) {
-        return None;
-    }
-    let points: Vec<[f64; 3]> = wire.fit.iter().map(|p| [p.x, p.y, p.z]).collect();
-    let placement = cad_geom::helix::helix_through_sized(&points, 1e-9, 1e-12)?;
-    let (curve, interval) = kernel::helix_curve(&placement).ok()?;
-    // No more spans than a sweep's path takes.
-    let spans = kernel::curve_path(&curve, interval).ok().filter(|s| s.len() <= 1000)?;
-    Some(kernel::PointPiece::Spans(spans))
-}
-
 /// A path that uses 3D sketch curves (wires), as one chain of pieces put in order from the end
 /// nearest `start` (no start: the first curve runs toward the second): each drawn 3D spline as
 /// its fit points (the kernel has its exact curve), each curve held exactly (a planar sketch
@@ -25841,15 +25890,13 @@ fn equation_helix(sketch: &solidcraft_sketch::Sketch, wire: &solidcraft_sketch::
 /// linked curve known only as points as those points ([`wire_piece`]). `None` when the path is all
 /// planar curves.
 fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::PointPath>> {
-    Ok(path_points_from(curves, start, false)?.map(|(path, _)| path))
+    Ok(path_points_from(curves, start)?.map(|(path, _)| path))
 }
 
 /// [`path_points`], with the curve each piece of the path is (its place in `curves`) and whether
-/// the path runs against its drawn direction. With `helices`, each 3D equation curve that traces a
-/// helix is taken as that helix ([`equation_helix`]): for a sweep whose profile keeps its turn to a
-/// direction, which along a helix about it follows the helix's screw motion.
+/// the path runs against its drawn direction.
 #[allow(clippy::type_complexity)]
-fn path_points_from(curves: &[PathCurve], start: Vec3, helices: bool) -> Result<Option<(kernel::PointPath, Vec<(usize, bool)>)>> {
+fn path_points_from(curves: &[PathCurve], start: Vec3) -> Result<Option<(kernel::PointPath, Vec<(usize, bool)>)>> {
     if !curves.iter().any(|c| c.ss.sketch.wire_index(&c.id).is_some()) {
         return Ok(None);
     }
@@ -25859,10 +25906,7 @@ fn path_points_from(curves: &[PathCurve], start: Vec3, helices: bool) -> Result<
     let mut pieces: Vec<kernel::PointPiece> = Vec::with_capacity(curves.len());
     for c in curves {
         if let Some(wire) = c.ss.sketch.wire_index(&c.id).and_then(|wi| c.ss.sketch.wires.get(wi)) {
-            match equation_helix(&c.ss.sketch, wire).filter(|_| helices) {
-                Some(helix) => pieces.push(helix),
-                None => pieces.push(wire_piece(wire)?),
-            }
+            pieces.push(wire_piece(wire)?);
         } else {
             let ci = c.ss.sketch.curve_index(&c.id).ok_or_else(|| DocError::Unknown(format!("path curve `{}`", c.id)))?;
             let segs = c.ss.sketch.exact_segs(ci).unwrap_or_else(|| c.ss.sketch.segs(ci));

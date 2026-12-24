@@ -1120,3 +1120,45 @@ fn a_bead_swept_along_a_helix_equation_curve_joins_the_cylinder_it_winds_on() {
         assert!(joined_volume > core + 0.5 * bead && joined_volume < core + bead, "r{radius} h{height}: {joined_volume} (core {core}, bead {bead})");
     }
 }
+
+/// A sweep along a helix equation curve that the screw sweep does not make is the sweep along the
+/// curve as drawn, from the plane as given: the same as along a drawn 3D spline through the
+/// curve's own points. A profile with a hole, a turn fixed by a direction off the axis or across
+/// it, and a profile reaching past the axis, which a screw motion would sweep over itself.
+#[test]
+fn a_sweep_the_screw_sweep_does_not_make_follows_the_equation_curve_as_drawn() {
+    let axis = json!([0, 0, 1]);
+    for (name, helix_radius, turns, circles, orientation) in [
+        ("a hole", 20.0, 1.5, vec![2.0, 1.0], axis.clone()),
+        ("a hole, off the axis", 20.0, 1.5, vec![2.0, 1.0], json!([0, 0.176, 1])),
+        ("off the axis", 20.0, 1.5, vec![2.0], json!([0, 0.176, 1])),
+        ("a hair off the axis", 20.0, 1.5, vec![2.0], json!([0, 1e-4, 1])),
+        ("across the axis", 20.0, 1.5, vec![2.0], json!([1, 0, 0])),
+        ("past the axis", 3.0, 2.0, vec![4.0], axis),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create3d", json!({"name": "H"}));
+        run(
+            &mut s,
+            "sketch.equation_curve",
+            json!({"sketch": "H", "x": format!("{helix_radius} * cos(t * 360)"), "y": format!("{helix_radius} * sin(t * 360)"), "z": "8 * t", "start": 0, "end": turns}),
+        );
+        let fit = s.world_state().unwrap().sketches.iter().flat_map(|k| &k.sketch.wires).find(|w| w.id == "w1").unwrap().fit.clone();
+        run(&mut s, "sketch.create3d", json!({"name": "D"}));
+        let points: Vec<[f64; 3]> = fit.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let drawn = run(&mut s, "sketch.spline3d", json!({"sketch": "D", "points": points}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "construct.plane.along_path", json!({"name": "p0", "path": {"curve": "w1", "sketch": "H"}, "t": 0}));
+        run(&mut s, "sketch.create", json!({"plane": "p0", "name": "C"}));
+        for radius in &circles {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let mut along = |sketch: &str, curve: &str, body: &str| {
+            let p = json!({"sketch": "C", "path_sketch": sketch, "path": [{"curve": curve, "sketch": sketch}], "operation": "new", "body_name": body, "orientation": orientation.clone(), "profiles": [0]});
+            run(&mut s, "solid.sweep", p);
+            measure(&s, body).volume
+        };
+        let (equation, drawn) = (along("H", "w1", "Equation"), along("D", &drawn, "Drawn"));
+        assert!((equation - drawn).abs() < 1e-12 * drawn, "{name}: {equation} vs {drawn}");
+    }
+}

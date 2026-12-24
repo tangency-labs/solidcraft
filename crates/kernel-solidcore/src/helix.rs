@@ -109,8 +109,8 @@ pub(crate) fn helical_path(path: &[crate::PathSeg]) -> Option<(Vec3, Vec3, f64, 
 /// on their screw surfaces, where a sweep at stations skins them through sections, and a
 /// fitted path's walls wander about the surfaces they should lie on (#29376). Only for a profile
 /// without holes on a plane the path starts on (a profile drawn away from the path's start is
-/// carried there by the sweep at stations). `None` where it does not apply, or the screw sweep
-/// refuses the profile: the caller sweeps at stations.
+/// carried there by the sweep at stations). `None` where it does not apply, the profile would
+/// sweep over itself, or the screw sweep refuses it: the caller sweeps at stations.
 pub(crate) fn screw_along_path(plane: &Plane, region: &Region2, path: &[crate::PathSeg], direction: Vec3) -> Option<Body> {
     if !region.holes.is_empty() {
         return None;
@@ -124,7 +124,10 @@ pub(crate) fn screw_along_path(plane: &Plane, region: &Region2, path: &[crate::P
     if !cad_geom::helix::along_axis([direction.x, direction.y, direction.z], [axis.x, axis.y, axis.z], 1e-6) {
         return None;
     }
-    match sweep_helix(plane, region, origin, axis, pitch, turns) {
+    // A profile that would sweep over itself makes a body the check refuses only later.
+    let swept =
+        require_unfolded_screw_section(plane, region, origin, axis, pitch).and_then(|()| sweep_helix(plane, region, origin, axis, pitch, turns));
+    match swept {
         Ok(body) => Some(body),
         Err(e) => {
             log::debug!(target: "smlib", "a sweep along a helix as its screw sweep: {e}; swept at stations instead");

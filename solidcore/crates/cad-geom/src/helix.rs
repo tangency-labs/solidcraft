@@ -15,7 +15,7 @@
 //! turns nearest it that ends at the end angle. [`HelixPlacement`] gives the turns and pitch made.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, scaled, sub, unit};
+use crate::vector::{add, cross, dot, length_and_unit, scaled, sub, unit};
 
 /// The most turns asked for, before the kernel's own bound on the turns of one curve.
 pub const MAX_HELIX_TURNS: f64 = 1.0e4;
@@ -505,6 +505,16 @@ pub fn screw_motion(h: &HelixPlacement) -> ([f64; 3], [f64; 3], f64, f64) {
     }
 }
 
+/// The direction (of any length) in which the screw motion about the unit `axis` through `origin`,
+/// turning right-handed and rising `pitch` along it per turn, carries the point `p`.
+#[must_use]
+pub fn screw_tangent(p: [f64; 3], origin: [f64; 3], axis: [f64; 3], pitch: f64) -> [f64; 3] {
+    add(
+        scaled(cross(axis, sub(p, origin)), std::f64::consts::TAU),
+        scaled(axis, pitch),
+    )
+}
+
 /// Whether `direction` runs along `axis`, either way, within an angle whose sine is `sine`.
 /// `false` for a direction or an axis of no length.
 #[must_use]
@@ -577,7 +587,8 @@ fn bend_axis(local: &[[f64; 3]]) -> Option<[f64; 3]> {
         [b0, b1] => add(s, cross(*b0, *b1)),
         _ => s,
     });
-    unit(sum)
+    // The sum goes with the inverse square of the points' size: no length is too small for it.
+    length_and_unit(sum).map(|(_, axis)| axis)
 }
 
 /// A circle and a line of rise fitted to points seen along an axis ([`fit_about_axis`]).
@@ -1209,6 +1220,49 @@ mod tests {
         assert!(helix_through_sized(&moved, 1e-6, 1e-9).is_none());
         assert!(helix_through_sized(&moved, 1e-3, 1e-9).is_some());
         assert!(helix_through_sized(&[[f64::NAN; 3]; 10], 1e-6, 1e-9).is_none());
+    }
+
+    #[test]
+    fn a_helix_is_found_at_any_size() {
+        let tau = std::f64::consts::TAU;
+        let k = unit([0.3, -0.2, 1.0]).unwrap();
+        for scale in [1.0, 1e-3, 1e5, 1e7] {
+            let (r, pitch) = (30.0 * scale, 4.0 * scale);
+            let points = helix_points([0.0; 3], k, r, pitch / tau, &uneven_angles(0.0, 1.37 * tau));
+            let h = helix_through_sized(&points, 1e-9, 1e-12).unwrap_or_else(|| panic!("{scale}"));
+            assert!(
+                (h.radius_start / r - 1.0).abs() < 1e-8 && (h.pitch / pitch - 1.0).abs() < 1e-8,
+                "{scale} {h:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screw_carries_a_point_along_its_helix() {
+        let tau = std::f64::consts::TAU;
+        for (rise, from, to) in [(0.7, 0.0, 9.0), (0.7, 9.0, 0.0), (-0.7, 0.0, 9.0)] {
+            let angles = uneven_angles(from, to);
+            let points = helix_points([5.0, -7.0, 2.0], [0.0, 0.0, 1.0], 30.0, rise, &angles);
+            let (origin, axis, pitch, _) = screw_motion(&helix_through(&points, 1e-9).unwrap());
+            assert!(near(pitch.abs(), 0.7 * tau), "{pitch}");
+            // Along the helix from the first point, the way its points run.
+            let (s, c) = from.det_sin_cos();
+            let way = (to - from).signum();
+            let k = [0.0, 0.0, 1.0];
+            let (u, v) = (
+                angle_reference(k).unwrap(),
+                cross(k, angle_reference(k).unwrap()),
+            );
+            let want = add(
+                add(scaled(u, -30.0 * s * way), scaled(v, 30.0 * c * way)),
+                scaled(k, rise * way),
+            );
+            let got = screw_tangent(points[0], origin, axis, pitch);
+            assert!(
+                along_axis(got, want, 1e-9) && dot(got, want) > 0.0,
+                "{got:?} {want:?}"
+            );
+        }
     }
 
     #[test]

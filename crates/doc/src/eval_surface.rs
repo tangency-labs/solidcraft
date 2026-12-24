@@ -3248,7 +3248,7 @@ pub(super) fn space_section_path(
     let raw = loft_section_sketch(doc, st, sec)?;
     let mapped = path_in_frame(doc, raw, component)?;
     let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
-    let (path, from) = super::path_points_from(&curves_in(mapped.as_ref(), &sec.curves), nowhere, false)?.ok_or_else(loft_section_chain_error)?;
+    let (path, from) = super::path_points_from(&curves_in(mapped.as_ref(), &sec.curves), nowhere)?.ok_or_else(loft_section_chain_error)?;
     let curves = from.into_iter().filter_map(|(c, reversed)| Some((sec.curves.get(c)?.clone(), reversed))).collect();
     Ok((path, curves))
 }
