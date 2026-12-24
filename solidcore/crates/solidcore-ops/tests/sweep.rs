@@ -1383,6 +1383,44 @@ fn screw_sweep_pitch_within_tolerance_of_section_height_builds() {
     }
 }
 
+/// Regression for #38452: a 1 x h section (r in [20, 21]) whose pitch p is well under h, coiled
+/// fewer turns than h / p, so the walls of the first and last turn are cut at different heights
+/// where they meet. Over N >= 1 turns, the half-plane at one angle holds n = floor(N) or
+/// floor(N) + 1 copies of the section, each p above the last: together one rectangle
+/// h + (n - 1) p tall. n averages N around a turn, so the union is h + (N - 1) p tall on average,
+/// and its volume is that height times 2 pi times the integral of r dr from 20 to 21 (20.5),
+/// which is 41 pi (h + (N - 1) p).
+#[test]
+fn screw_sweep_of_deeply_overlapping_turns_builds_their_union() {
+    for (h, pitch, turns) in [
+        (10.0_f64, 1.0_f64, 1.5_f64),
+        (10.0, 4.0, 1.0),
+        (10.0, 4.99, 1.5),
+        (10.0, 3.0, 2.0),
+        (1.0, 0.3, 1.0),
+    ] {
+        let section = polygon(&[
+            [20.0, 0.0, 0.0],
+            [21.0, 0.0, 0.0],
+            [21.0, 0.0, h],
+            [20.0, 0.0, h],
+        ]);
+        let body = screw_sweep(&section, [0.0; 3], Z, pitch, turns, None, 1e-4)
+            .unwrap_or_else(|e| panic!("h {h} pitch {pitch} turns {turns}: {e:?}"));
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "h {h} pitch {pitch} turns {turns}: not a manifold solid"
+        );
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let want = 41.0 * PI * (h + (turns - 1.0) * pitch);
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "h {h} pitch {pitch} turns {turns}: volume {got} vs expected {want}"
+        );
+    }
+}
+
 macro_rules! cases {
     ($($m:ident),* $(,)?) => {$(
         #[test]
