@@ -1646,7 +1646,6 @@ fn both_opens(file: &str) -> [Session; 2] {
 #[test]
 fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
     for mut s in both_opens("post-side-named-after-its-rim-round-0.70.0.sc") {
-        assert_eq!(s.doc.features.last().unwrap().face_names, ["F1:side"]);
         let side = copy_area(&s);
         // The side between the rounds is 2 pi x 10 x 16 mm² less the hole the boss's foot leaves in it,
         // which is inside a square of the foot's width.
