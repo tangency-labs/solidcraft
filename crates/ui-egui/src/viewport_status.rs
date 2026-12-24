@@ -374,10 +374,15 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     let mut edits = Vec::new();
     let key_contents = |ui: &mut egui::Ui, id: &str| {
         if let Some((_, description)) = descriptions.iter().find(|(owner, _)| owner == id) {
+            // A list of findings or values can be long and scrolls in part of the view. Settings and a
+            // colour key are short, and a key cut off leaves a colour unexplained (#39158): they get
+            // all the room below the pill, less the card's lower margin and a gap.
+            let part = free.height() * 0.6;
+            let listed = !description.findings.is_empty() || !description.readout.is_empty();
+            let below = free.bottom() - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
+            let max_height = if listed { part } else { part.max(below) };
             ui.push_id(session_uid, |ui| {
-                edits.extend(
-                    ui_kit::details(ui, id, description, free.height() * 0.6, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)),
-                );
+                edits.extend(ui_kit::details(ui, id, description, max_height, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
             });
         }
     };
