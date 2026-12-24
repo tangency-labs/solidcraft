@@ -491,6 +491,7 @@ type Way<'a> = &'a (dyn Fn() -> Result<Body> + Sync);
 /// A cancel and spent fuel; where no way builds, the last way's.
 fn first_that_builds(ways: &[Way]) -> Result<Body> {
     use crate::cancel::{within, CancelToken};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     /// How a way ended, and what stops it.
     #[derive(Default)]
     struct Run {
@@ -500,7 +501,9 @@ fn first_that_builds(ways: &[Way]) -> Result<Body> {
     let runs: Vec<Run> = ways.iter().map(|_| Run::default()).collect();
     let begun = ways.iter().zip(&runs).enumerate().collect();
     let ran = crate::session::map_parallel(begun, |(n, (way, run))| {
-        let swept = within(&run.stop, way);
+        // a panic outside a kernel call fails this way alone, as one inside a call does
+        let swept = catch_unwind(AssertUnwindSafe(|| within(&run.stop, way)))
+            .unwrap_or_else(|_| Err(Error::Internal("a way to a swept volume".into())));
         let done = swept.as_ref().map_or_else(stops, |_| true);
         *run.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(swept);
         if done {
@@ -516,7 +519,7 @@ fn first_that_builds(ways: &[Way]) -> Result<Body> {
         match run.end.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(Err(e)) if !stops(&e) => last = Err(e),
             Some(swept) => return swept,
-            // a way that panicked left no end: its error is `map_parallel`'s
+            // never begun, for one before it ended the search
             None => {}
         }
     }
@@ -3431,6 +3434,18 @@ mod tests {
         let made = first_that_builds(&[&unbuilt, &slow, &endless]).unwrap();
         assert!((made.volume(1e-10).unwrap() - 8.0).abs() < 1e-9);
         assert!(!crate::cancel::is_cancelled());
+    }
+
+    /// A way that panics is one that does not build, wherever it stands.
+    #[test]
+    fn a_way_that_panics_leaves_the_others_to_run() {
+        let panics = || -> Result<Body> { panic!("a way's own fault") };
+        for _ in 0..20 {
+            let made = first_that_builds(&[&panics, &unbuilt, &|| cube(2.0)]).unwrap();
+            assert!((made.volume(1e-10).unwrap() - 8.0).abs() < 1e-9);
+        }
+        let refused = first_that_builds(&[&unbuilt, &panics]).err();
+        assert!(matches!(refused, Some(Error::Internal(_))));
     }
 
     /// A cancel is the answer, not a reason to give another way's solid or refusal.
