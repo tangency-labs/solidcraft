@@ -22,8 +22,7 @@ pub type VertexAt = ([f64; 3], f64);
 ///
 /// Each comes with the sum of the two vertices' tolerances. The result's vertex lies on or in the
 /// other operand to its own tolerance, so one farther from it than that sum is a vertex the
-/// boolean should not have kept. A cut whose edge passes a corner by 1.3e-4 mm may be drawn
-/// through that corner, with a vertex whose tolerance says so.
+/// boolean should not have kept.
 ///
 /// # Errors
 ///

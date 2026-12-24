@@ -29,6 +29,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::region_material;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::kept_vertices::kept_vertices;
 use solidcore::query::self_intersection::{
@@ -43,6 +44,7 @@ use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::topology::{vertex, VertexId};
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
@@ -788,7 +790,16 @@ impl Witnesses {
         if self.0.is_empty() {
             return Ok(None);
         }
-        let has = vertices(k, result)?;
+        // A result may still list what was taken off it, as faces with void on both sides, which
+        // are left out where the solid is read (tangency-labs/solidcraft#19602): the corner of a
+        // block a cylinder cuts away stayed on such faces, and the cut was right.
+        let has: Vec<([f64; 3], f64)> = result
+            .vertex_list()
+            .iter()
+            .zip(vertices(k, result)?)
+            .filter(|(&v, _)| bounds_material(result, v))
+            .map(|(_, at)| at)
+            .collect();
         for check in &self.0 {
             // `material` is the side on which a vertex belongs to the result
             let near = (!check.material).then_some(&check.against);
@@ -896,6 +907,15 @@ impl Held {
             None => Done::Body(result, outward),
         }
     }
+}
+
+/// Whether a region of `b` that vertex `v` bounds has material.
+fn bounds_material(b: &Brep, v: VertexId) -> bool {
+    vertex::regions(b, v).is_ok_and(|regions| {
+        regions
+            .into_iter()
+            .any(|r| matches!(region_material(b, r), Ok(true)))
+    })
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
