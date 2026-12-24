@@ -16,7 +16,8 @@
 //! between. It is smooth to the first derivative across a section, not the second.
 
 use crate::error::{Result, SolidError};
-use crate::math::{det, Point3, Vec3};
+use crate::kernel::Kernel;
+use crate::math::{det, Point3, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
@@ -30,12 +31,38 @@ use crate::sweep::skin_ends::prepared;
 
 const OP: &str = "sweep::skin_through_stack";
 
-/// Contours are looked at this many times in each knot span across the sections, first and, where
-/// that shows a wall wrong, to confirm it: a contour is joined up straight between two rows, so
-/// what only the coarser rows show is theirs and not the wall's.
-const ROWS_PER_SPAN: [usize; 2] = [24, 96];
-/// Points on a contour, at most.
-const MOST_COLUMNS: usize = 96;
+/// Why a loft is refused whose wall runs through itself however it is made, and what to do.
+pub const WALLS_CROSS: &str = "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart";
+
+/// How finely a wall is sampled.
+#[derive(Debug, Clone, Copy)]
+struct Grid {
+    /// Rows in each knot span across the sections.
+    rows: usize,
+    /// Columns inside each curved span along them, at least.
+    columns_between: usize,
+}
+
+/// The grids a wall is looked at on, first and, where that shows it wrong, to confirm it: a
+/// contour is joined up straight between two columns and two rows, so what only the coarser grid
+/// shows is the grid's and not the wall's.
+const GRIDS: [Grid; 2] = [
+    Grid {
+        rows: 24,
+        columns_between: 0,
+    },
+    Grid {
+        rows: 96,
+        columns_between: 3,
+    },
+];
+/// Columns along the sections, where their spans are fewer.
+const COLUMNS: usize = 96;
+/// The heights contours are made at together.
+const HEIGHTS_AT_ONCE: usize = 64;
+/// The most points a wall is looked at on. A wall of more keeps the skin it has: 50 sections of
+/// 440 corners, or 8 of 3000, are within it.
+const MOST_POINTS: usize = 1 << 21;
 /// What a contour must be wrong by to count, over its own size: above what sampling can invent.
 const MARGIN: f64 = 1e-3;
 /// What a wall must pass the first or last plane by to count, over the gap to the next plane.
@@ -61,6 +88,8 @@ pub(crate) struct Stack<'a> {
 }
 
 type Flat = (f64, f64);
+/// Samples of the wall across its sections: each point and its height.
+type Column = Vec<(Flat, f64)>;
 
 /// Twice the signed area of the triangle `a`, `b`, `c`.
 fn turn(a: Flat, b: Flat, c: Flat) -> f64 {
@@ -140,11 +169,32 @@ fn crosses_itself(polygon: &[Flat]) -> bool {
     let (w, h) = extent(polygon);
     let least = MARGIN * w * h;
     let whole = area(polygon);
-    for (i, first) in sides(polygon).enumerate() {
-        for (j, second) in sides(polygon).enumerate().skip(i + 2) {
-            if !cross(first, second) {
+    // Each side with its place, in order of where it starts along the longer way: only the sides
+    // that start before one ends can cross it.
+    let span = |a: f64, b: f64| (a.min(b), a.max(b));
+    let mut in_order: Vec<(usize, Flat, Flat, (Flat, Flat))> = sides(polygon)
+        .enumerate()
+        .map(|(i, (a, b))| {
+            let (x, y) = (span(a.0, b.0), span(a.1, b.1));
+            if w >= h {
+                (i, x, y, (a, b))
+            } else {
+                (i, y, x, (a, b))
+            }
+        })
+        .collect();
+    in_order.sort_by(|p, q| p.1 .0.total_cmp(&q.1 .0));
+    let mut rest = in_order.iter();
+    while let Some(&(i, reach, across, one)) = rest.next() {
+        for &(j, _, other_across, other) in rest.clone().take_while(|other| other.1 .0 <= reach.1) {
+            if other_across.0 > across.1 || other_across.1 < across.0 || !cross(one, other) {
                 continue;
             }
+            let ((i, first), (j, second)) = if i < j {
+                ((i, one), (j, other))
+            } else {
+                ((j, other), (i, one))
+            };
             let (c, d) = second;
             let (p, q) = (turn(first.0, first.1, c), turn(first.0, first.1, d));
             let t = p / (p - q);
@@ -272,32 +322,42 @@ fn stations(knots: &[f64], degree: usize, between: usize) -> Vec<f64> {
 }
 
 /// The wall sampled on a grid, column by column (a column runs across the sections): each point
-/// in the planes' own coordinates and its height over the last plane's. `rows` in each knot span
-/// across the sections.
+/// in the planes' own coordinates and its height over the last plane's. Every span along the
+/// sections has a column at both ends: a contour without one of a section's corners can cross
+/// itself where the wall does not. `None` where that takes more than [`MOST_POINTS`].
 fn columns_of(
+    k: &Kernel,
     surface: &BSplineSurface,
     stack: &Stack<'_>,
-    rows: usize,
-) -> Result<Vec<Vec<(Flat, f64)>>> {
+    grid: Grid,
+) -> Result<Option<Vec<Column>>> {
     let (_, _, points) = surface.control_points()?;
     let Some(net) = surface.gw_nurb() else {
         return Err(SolidError::invalid_input(OP, "a skin without its net"));
     };
     let (across, along) = net.knot_vectors()?;
     let (across, along) = (across.knots().to_vec(), along.knots().to_vec());
-    let across_at = stations(&across, net.p(), rows.saturating_sub(1));
+    let across_at = stations(&across, net.p(), grid.rows.saturating_sub(1));
     let spans = stations(&along, net.q(), 0).len().saturating_sub(1).max(1);
-    let mut along_at = stations(
-        &along,
-        net.q(),
-        (MOST_COLUMNS / spans).saturating_sub(1).min(7),
-    );
+    // (straight between two of them where the sections are polygons)
+    let between = if net.q() == 1 {
+        0
+    } else {
+        COLUMNS
+            .checked_div(spans)
+            .map_or(0, |each| each.saturating_sub(1))
+            .min(7)
+            .max(grid.columns_between)
+    };
+    let columns = spans.saturating_mul(between.saturating_add(1));
+    if columns.saturating_mul(across_at.len()) > MOST_POINTS {
+        return Ok(None);
+    }
+    let mut along_at = stations(&along, net.q(), between);
     // (the wall is closed: its last column is its first)
     along_at.pop();
-    let every = along_at.len().div_ceil(MOST_COLUMNS).max(1);
     let along_basis = along_at
         .into_iter()
-        .step_by(every)
         .map(|v| basis_at(&along, net.q(), v))
         .collect::<Result<Vec<_>>>()?;
 
@@ -308,18 +368,24 @@ fn columns_of(
     };
     let x = (x - stack.unit * stack.unit.dot(x)).unitize()?;
     let y = stack.unit.cross(x);
-    let mut columns = vec![Vec::with_capacity(across_at.len()); along_basis.len()];
+    let mut columns: Vec<Column> = vec![Vec::new(); along_basis.len()];
     let count = net.m() + 1;
+    let mut lines: Vec<Vec<CPoint>> = vec![Vec::new(); net.n() + 1];
+    for (i, p) in points.iter().enumerate() {
+        if let Some(line) = i.checked_div(count).and_then(|i| lines.get_mut(i)) {
+            line.push(*p);
+        }
+    }
     for u in across_at {
+        k.check_cancelled(OP)?;
         let (from, basis) = basis_at(&across, net.p(), u)?;
         let row: Vec<CPoint> = (0..count)
             .map(|j| {
-                let line: Vec<CPoint> = points
+                let line: Vec<CPoint> = lines
                     .iter()
-                    .skip(from * count + j)
-                    .step_by(count)
+                    .skip(from)
                     .take(basis.len())
-                    .copied()
+                    .filter_map(|line| line.get(j).copied())
                     .collect();
                 combined(&line, 0, &basis)
             })
@@ -329,13 +395,13 @@ fn columns_of(
             column.push(((x.dot(d), y.dot(d)), stack.unit.dot(d) / stack.last));
         }
     }
-    Ok(columns)
+    Ok(Some(columns))
 }
 
 /// Whether the wall shrinks to a point and opens again on the far side of it between two
 /// neighbouring rows of samples: about their own middles, the rows' points lie opposite each
 /// other.
-fn pinches(columns: &[Vec<(Flat, f64)>]) -> bool {
+fn pinches(columns: &[Column]) -> bool {
     let rows = columns.first().map_or(0, Vec::len);
     let centred = |i: usize| -> Vec<Flat> {
         let row: Vec<Flat> = columns
@@ -362,40 +428,61 @@ fn pinches(columns: &[Vec<(Flat, f64)>]) -> bool {
     })
 }
 
-/// The wall's contours at `height`, in order across the sections, each with whether the wall
-/// rises through it; `None` where some columns pass that height more often than others.
-fn contours_at(columns: &[Vec<(Flat, f64)>], height: f64) -> Option<Vec<(Vec<Flat>, bool)>> {
-    let mut contours: Vec<(Vec<Flat>, bool)> = Vec::new();
+/// The contours at one height, in order across the sections, each with whether the wall rises
+/// through it; `None` where some columns pass that height more often than others.
+type Contours = Option<Vec<(Vec<Flat>, bool)>>;
+
+/// The wall's contours at each of `heights`.
+fn contours_at_each(columns: &[Column], heights: &[f64]) -> Vec<Contours> {
+    let mut found: Vec<Contours> = vec![Some(Vec::new()); heights.len()];
+    // The heights in order, each with its place in `heights`.
+    let mut order: Vec<(f64, usize)> = heights.iter().copied().zip(0..).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (i, column) in columns.iter().enumerate() {
-        let mut count = 0;
+        let mut counts = vec![0_usize; heights.len()];
         for (&(p, a), &(q, b)) in column.iter().zip(column.iter().skip(1)) {
-            if (a <= height) == (b <= height) {
-                continue;
+            // (from the lower end, not itself crossed, to the upper, crossed)
+            let first = order.partition_point(|(h, _)| *h < a.min(b));
+            for &(height, at) in order.iter().skip(first).take_while(|(h, _)| *h < a.max(b)) {
+                let (Some(slot), Some(count)) = (found.get_mut(at), counts.get_mut(at)) else {
+                    continue;
+                };
+                let t = (height - a) / (b - a);
+                let point = (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1));
+                if let Some(contours) = slot {
+                    if i == 0 {
+                        contours.push((vec![point], b > a));
+                    } else if let Some((contour, _)) = contours.get_mut(*count) {
+                        contour.push(point);
+                    } else {
+                        *slot = None;
+                    }
+                }
+                *count += 1;
             }
-            let t = (height - a) / (b - a);
-            let at = (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1));
-            if i == 0 {
-                contours.push((vec![at], b > a));
-            } else {
-                contours.get_mut(count)?.0.push(at);
-            }
-            count += 1;
         }
-        if count != contours.len() {
-            return None;
+        for (slot, count) in found.iter_mut().zip(counts) {
+            if slot.as_ref().is_some_and(|c| c.len() != count) {
+                *slot = None;
+            }
         }
     }
-    Some(contours)
+    found
 }
 
 /// Whether the closed wall `surface` (its sections U isoparameters) through the sections of
 /// `stack` is shown to be no wall of a solid through them: it passes the first or last plane by
 /// more than [`PAST`] of the gap beside it, folds through another section's plane ([`FOLD`]),
 /// shrinks to a point between sections, or its contour at some height crosses itself or bounds
-/// an inside turned out ([`MARGIN`]). `false` proves nothing.
-pub(crate) fn stack_skin_is_wrong(surface: &BSplineSurface, stack: &Stack<'_>) -> Result<bool> {
-    for rows in ROWS_PER_SPAN {
-        if !is_wrong_on(surface, stack, rows)? {
+/// an inside turned out ([`MARGIN`]). `false` proves nothing: a wall of more than
+/// [`MOST_POINTS`] is not looked at.
+pub(crate) fn stack_skin_is_wrong(
+    k: &Kernel,
+    surface: &BSplineSurface,
+    stack: &Stack<'_>,
+) -> Result<bool> {
+    for grid in GRIDS {
+        if !is_wrong_on(k, surface, stack, grid)? {
             return Ok(false);
         }
     }
@@ -403,8 +490,15 @@ pub(crate) fn stack_skin_is_wrong(surface: &BSplineSurface, stack: &Stack<'_>) -
 }
 
 /// [`stack_skin_is_wrong`] on one grid.
-fn is_wrong_on(surface: &BSplineSurface, stack: &Stack<'_>, rows: usize) -> Result<bool> {
-    let columns = columns_of(surface, stack, rows)?;
+fn is_wrong_on(
+    k: &Kernel,
+    surface: &BSplineSurface,
+    stack: &Stack<'_>,
+    grid: Grid,
+) -> Result<bool> {
+    let Some(columns) = columns_of(k, surface, stack, grid)? else {
+        return Ok(false);
+    };
     let heights = || columns.iter().flatten().map(|(_, h)| *h);
     if columns.len() < 3 || !heights().all(f64::is_finite) {
         return Ok(false);
@@ -429,8 +523,14 @@ fn is_wrong_on(surface: &BSplineSurface, stack: &Stack<'_>, rows: usize) -> Resu
         .zip(gaps.iter().skip(1))
         .zip(stack.heights.iter().skip(1))
     {
+        k.check_cancelled(OP)?;
         let margin = FOLD * below.min(*above);
-        let folds = |h: f64| contours_at(&columns, h).is_some_and(|c| c.len() > 1);
+        let folds = |h: f64| {
+            contours_at_each(&columns, &[h])
+                .into_iter()
+                .flatten()
+                .any(|c| c.len() > 1)
+        };
         if folds(at - margin) && folds(at + margin) {
             return Ok(true);
         }
@@ -453,9 +553,21 @@ fn is_wrong_on(surface: &BSplineSurface, stack: &Stack<'_>, rows: usize) -> Resu
     let Some(line) = columns.first() else {
         return Ok(false);
     };
-    Ok(line.iter().zip(line.iter().skip(1)).any(|(a, b)| {
-        contours_at(&columns, a.1.midpoint(b.1)).is_some_and(|c| contours_are_wrong(&c, outward))
-    }))
+    let middles: Vec<f64> = line
+        .iter()
+        .zip(line.iter().skip(1))
+        .map(|(a, b)| a.1.midpoint(b.1))
+        .collect();
+    // A few heights at a time, so that the contours of a tall stack are never all held at once.
+    for some in middles.chunks(HEIGHTS_AT_ONCE) {
+        k.check_cancelled(OP)?;
+        for contours in contours_at_each(&columns, some).into_iter().flatten() {
+            if contours_are_wrong(&contours, outward) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The harmonic mean of two steps of one sign, 0 where they differ in sign.
@@ -507,7 +619,12 @@ pub(crate) fn skinned_surface_through_stack(
         .zip(ts.iter().skip(1))
         .map(|(a, b)| b - a)
         .collect();
-    if gaps.is_empty() || !gaps.iter().all(|g| *g > 0.0 && g.is_finite()) {
+    // (a surface spreads knots closer than this apart, which its net then does not fit)
+    if gaps.is_empty()
+        || !gaps
+            .iter()
+            .all(|g| *g > 2.0 * EFF_ZERO_PARAM && g.is_finite())
+    {
         return Err(bad("sections of a stack in order"));
     }
     let first = curves.first().ok_or_else(|| bad("an end section"))?;
@@ -582,7 +699,7 @@ pub(crate) fn skinned_surface_through_stack(
         let steep = (g.max(*h) / stack.last.abs()).sqrt();
         let lean = ease * sideways(slope) / g.min(*h);
         let most = if lean > 0.0 { 3.0 / lean } else { 3.0 };
-        slopes.push(leaning(slope, steep.min(most).clamp(1.0, MOST_ROUNDING)));
+        slopes.push(leaning(slope, steep.min(most).min(MOST_ROUNDING).max(1.0)));
     }
     slopes.push(leaning(&end(steps.last(), inner.last()), 1.0));
 

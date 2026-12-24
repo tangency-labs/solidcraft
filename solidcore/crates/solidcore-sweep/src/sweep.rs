@@ -23,6 +23,7 @@ pub mod screw;
 pub mod section_blend;
 pub mod segments;
 pub use solidcore_kernel::sweep::skin_ends;
+pub use solidcore_kernel::sweep::skin_through_stack;
 pub mod skin_flat_walls;
 pub mod skin_planar_g1;
 pub mod skin_round_walls;

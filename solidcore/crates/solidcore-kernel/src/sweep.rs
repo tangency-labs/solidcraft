@@ -6,6 +6,6 @@ pub mod analytic_revolution;
 pub mod rotational_sweep_geometry;
 pub mod section_blend;
 pub mod skin_ends;
-pub(crate) mod skin_through_stack;
+pub mod skin_through_stack;
 pub mod topology_sweep;
 pub mod trans_sweep_geometry;

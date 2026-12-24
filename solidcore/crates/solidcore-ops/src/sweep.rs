@@ -67,6 +67,7 @@ use solidcore::sweep::segments::{
 };
 use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
+use solidcore::sweep::skin_through_stack::WALLS_CROSS;
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::topology::brep::p4::stitch_faces;
@@ -76,7 +77,9 @@ use solidcore::topology::brep::p8::{
     create_planar_faces_with_3d_curves, FaceBuildEnv,
 };
 use solidcore::topology::brep::planar_section::{PlanarSectionOptions, SectionOutputs};
-use solidcore::topology::brep::validation::update_tolerances_after_boolean;
+use solidcore::topology::brep::validation::{
+    check_brep, update_tolerances_after_boolean, CheckLevel,
+};
 use solidcore::topology::{Brep, FaceId};
 use solidcore::SolidError;
 use solidcore_convert as convert;
@@ -2666,12 +2669,34 @@ fn skinned_loft(
             }
         }
         let curves = made.refs();
-        let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
-        match skin {
+        let (skin, remade) = k.with_loft_walls_noted(|k| {
+            create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts)
+        });
+        let stopped = matches!(&skin, Err(e) if e.is_unported_or_cancelled());
+        let done = match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
+        };
+        if remade && !stopped {
+            return checked_remade(k, done?);
         }
+        done
     })
+}
+
+/// A loft whose wall the kernel made again, as the first ran through itself
+/// (tangency-labs/solidcraft#38194). Between sections it can only just join up, the new wall turns on
+/// too sharp a rim or doubles back; the body is then no solid or fails the check, whose words
+/// say nothing of the sections. Such a loft is refused with what to do about them.
+fn checked_remade(k: &mut Kernel, made: Out<Brep>) -> solidcore::Result<Out<Brep>> {
+    if let Ok(mut b) = made {
+        match check_brep(k, &mut b, CheckLevel::Level2) {
+            Ok(c) if c.pointers.is_passed() && c.assert_valid == Some(true) => return Ok(Ok(b)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(Err(status(SolidError::invalid_input("loft", WALLS_CROSS))))
 }
 
 /// A loft of two sections of lines in equal number (three or more), each one closed loop,

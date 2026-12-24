@@ -4330,6 +4330,41 @@ fn a_loft_between_circles_that_neither_folds_nor_pinches_is_as_it_was() {
     assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
 }
 
+/// A thin zigzag band of 142 corners on five planes, each section the same outline times its half
+/// width `h`. With every second corner left out the outline crosses itself 40 times, and a wall
+/// looked at so was taken for one that runs through itself. This one does not, and keeps the
+/// skin it had: the outline's area at half width 1, `0.144`, times the integral of `h(t)^2 z'(t)`
+/// over the cubic through the five `h` and `z`, spaced by the mean distance the corners move,
+/// solved apart from the kernel (main built 8131.98 of the corners rounded to 1e-6).
+#[test]
+fn a_loft_of_thin_sections_with_many_corners_is_as_it_was() {
+    rig_fixes();
+    let z = [0.0, 32.5913, 68.7281, 89.97, 118.7136];
+    let h = [12.4595, 19.7268, 30.4562, 17.0861, 27.4571];
+    let middle = |i: u32| {
+        let i = f64::from(i);
+        [-1.0 + i / 35.0, 0.7 * det::sin(1.3 * i)]
+    };
+    let outline: Vec<[f64; 2]> = (0..=70)
+        .map(|i| (i, 0.036))
+        .chain((0..=70).rev().map(|i| (i, -0.036)))
+        .map(|(i, up)| [middle(i)[0], middle(i)[1] + up])
+        .collect();
+    assert_eq!(outline.len(), 142);
+    let sections: Vec<Vec<Curve>> = z
+        .iter()
+        .zip(h)
+        .map(|(&z, h)| {
+            let corners: Vec<[f64; 3]> = outline.iter().map(|p| [h * p[0], h * p[1], z]).collect();
+            polygon(&corners)
+        })
+        .collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let v = b.volume(1e-9).unwrap();
+    let truth = 8132.0248;
+    assert!((v - truth).abs() < 2e-5 * truth, "{v} against {truth}");
+}
+
 /// The sections of tangency-labs/solidcore#3457 on the planes x = 0, 100, 200 and 300, each
 /// in the sketch frame (y, z): a circle of radius 40, an upright ellipse (half axes 25 across,
 /// 80 up), a flat slot (arc centres at y = -50 and 50, width 70) and a small upright ellipse

@@ -97,7 +97,9 @@ use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
-use crate::sweep::skin_through_stack::{skinned_surface_through_stack, stack_skin_is_wrong, Stack};
+use crate::sweep::skin_through_stack::{
+    skinned_surface_through_stack, stack_skin_is_wrong, Stack, WALLS_CROSS,
+};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -832,6 +834,7 @@ enum ThroughStack {
 /// the sections as their neighbours have them, or, where that is wrong too, stand square there.
 fn through_stack(
     a: &impl PrimitiveAccess,
+    k: &crate::kernel::Kernel,
     faces: &[FaceRef],
     surfaces: &[MappedSkin],
     layer_curves: &[Vec<BSplineCurve>],
@@ -848,7 +851,7 @@ fn through_stack(
     };
     let wrong = |skins: &[MappedSkin]| -> Result<bool> {
         for (s, _) in skins {
-            if stack_skin_is_wrong(s, &stack)? {
+            if stack_skin_is_wrong(k, s, &stack)? {
                 return Ok(true);
             }
         }
@@ -1449,13 +1452,20 @@ impl PrimitiveCreation {
         // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
         // the way there keeps the skins as they are.
         if free_ends && degree >= 3 {
-            match through_stack(&*a, faces, &surfaces, &layer_curves, want_maps) {
-                Ok(ThroughStack::Again(again)) => surfaces = again,
+            match through_stack(
+                &*a,
+                a.kernel(brep)?,
+                faces,
+                &surfaces,
+                &layer_curves,
+                want_maps,
+            ) {
+                Ok(ThroughStack::Again(again)) => {
+                    surfaces = again;
+                    a.kernel(brep)?.note_loft_walls_remade();
+                }
                 Ok(ThroughStack::AllWrong) => {
-                    return Err(SolidError::invalid_input(
-                        OP,
-                        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
-                    ));
+                    return Err(SolidError::invalid_input(OP, WALLS_CROSS));
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Ok(ThroughStack::AsTheyAre) | Err(_) => {}

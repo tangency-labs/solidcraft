@@ -69,6 +69,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::skin_flat_walls::wall_flatness;
+use crate::sweep::skin_through_stack::WALLS_CROSS;
 use crate::topology::{Brep, FaceId};
 
 const OP_SKIN_PRIMITIVE: &str = "sweep::api_surfaces::create_skin_primitive";
@@ -469,10 +470,7 @@ fn refuse_crossing_walls(
             let forward = width > 0.0;
             if let Some((earlier, was)) = before {
                 if was != forward && same_side(earlier)? && same_side(station)? {
-                    return Err(SolidError::invalid_input(
-                        OP_SKIN_PRIMITIVE,
-                        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
-                    ));
+                    return Err(SolidError::invalid_input(OP_SKIN_PRIMITIVE, WALLS_CROSS));
                 }
             }
             before = Some((station, forward));
