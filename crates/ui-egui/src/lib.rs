@@ -2828,6 +2828,15 @@ impl SolveApp {
                     forms_prototype::opened(self);
                 }
             }
+            // A step brought back that an older version may have built on another piece (#38721). An open says
+            // it with its own warnings.
+            if id != "doc.open" {
+                for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    if w.contains(solidcraft_engine::cmd::STEPS_TO_CHECK) {
+                        self.set_status(w.to_string(), false);
+                    }
+                }
+            }
             match id {
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),

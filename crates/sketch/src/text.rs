@@ -1654,14 +1654,16 @@ mod tests {
     }
 
     /// A letter's direction has no part in whether it needs a corner, so turned copies share the
-    /// upright letter's answer and are cut as it is.
+    /// upright letter's answer and are cut as it is. The font's one letter is an arch as wide as it
+    /// is high that turns within a 600th of its width in the middle of its curve, so the kernel
+    /// refuses it as drawn: a turn beside a curve's end is no such case, that curve is cut in two.
     #[test]
     fn turned_copies_of_a_letter_share_one_answer() {
-        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-tight-curves.otf");
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-tight-arch.otf");
         let data = crate::fonts::font_data(Some(font)).unwrap();
-        let (height, style) = (5.0, TextStyle::default());
+        let (height, style) = (12.0, TextStyle::default());
         let lay = |degrees: f64| {
-            let (geom, ..) = lay_text_in(&[], &data, false, "M", Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap();
+            let (geom, ..) = lay_text_in(&[], &data, false, "A", Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap();
             let source = LinkSource::Text {
                 text: String::new(),
                 at: Vec2::ZERO,
@@ -1679,11 +1681,11 @@ mod tests {
         };
         let before = text_corners::WORKED_OUT.get();
         let (curves, area) = lay(0.0);
-        // As drawn M has thirteen segments: corners add to them.
-        assert!(curves > 13, "{curves}");
+        // As drawn A is one arch and its foot line: corners add to them.
+        assert!(curves > 2, "{curves}");
         for degrees in [17.0, 45.0, 90.0, 137.0, 180.0, -60.0] {
             let (turned_curves, turned_area) = lay(degrees);
-            assert!(turned_curves > 13, "{degrees}: {turned_curves}");
+            assert!(turned_curves > 2, "{degrees}: {turned_curves}");
             assert!((turned_area - area).abs() < 1e-4 * area, "{degrees}: {turned_area} (upright {area})");
         }
         assert_eq!(text_corners::WORKED_OUT.get() - before, 1);
@@ -1738,6 +1740,36 @@ mod tests {
         }
         assert_eq!(ob.loops[0].len(), 5);
         assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
+    }
+
+    /// A block 12 high whose left side starts with a handle turned back on it: just past the turn its
+    /// radius is 0.00048, under its limit of 0.0012 (the box diagonal, 12.2, over 10000), and the
+    /// kernel refuses it as drawn. The contour ends 4e-7 from where it began, as a font's rounded
+    /// steps leave it, so a line that long closes it there. The curve before that line meets the
+    /// side all the same, so it is none that the corner has to stay clear of.
+    #[test]
+    fn a_tight_curve_where_the_contour_closes_a_rounding_error_off_gets_its_corner() {
+        let v = Vec2::new;
+        for gap in [0.0, 4e-7] {
+            let mut ob = Outline {
+                replacements: Vec::new(),
+                loops: vec![vec![]],
+                start: Vec2::ZERO,
+                cur: Vec2::ZERO,
+                noise: 12.0 / 500.0,
+                map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+            };
+            ob.cubic(v(-0.05, 0.06), v(-0.2, -8.0), v(-2.0, -12.0));
+            ob.line(v(3.0, -12.0));
+            ob.line(v(3.0, -1.0));
+            ob.cubic(v(2.0, 0.3), v(1.0, 0.2), v(0.0, gap));
+            ob.line(Vec2::ZERO);
+            ob.finish();
+            assert_eq!(ob.loops[0].len(), if gap > 0.0 { 5 } else { 4 });
+            assert!(matches!(ob.loops[0][0], Seg2::Cubic { .. }), "the side bends too far to be a line");
+            let how = text_corners::corner_for(&ob.loops, ob.noise, 12.0).unwrap();
+            assert!(how.is_some(), "no corner with a gap of {gap}");
+        }
     }
 
     #[test]

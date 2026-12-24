@@ -700,13 +700,22 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
 }
 
 /// #37253: a design the first build that stores the names saved without them is looked at again, and
-/// one it saved with them is left alone, with nothing said.
+/// one it saved with them is left alone, with nothing said. One with the later record
+/// alone says what to check (#38829): that step may be one made after the join nobody looked at.
 #[test]
 fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them() {
     let dir = tempfile::tempdir().unwrap();
     let (plain, _) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": plain}));
+    // A join that build made later, which has a record, says nothing of the ones before it.
+    run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Aside"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [205, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "join", "targets": ["Aside"], "name": "Later"}),
+    );
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Later").unwrap().name_kept_by, Some(Vec::new()));
     let saved = dir.path().join("saved.json");
     run(&mut s, "file.save_as", json!({"path": saved}));
     let mut design: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
@@ -729,8 +738,10 @@ fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them
         "surface-chamfer-up",
         "tangent-draft",
     ]);
-    // With both records, with the pattern's alone (the join's came out of the later one), with none.
-    for (without, stored) in [(None, true), (Some("J"), true), (Some("Pat"), false)] {
+    // With both records, with the pattern's alone, with none.
+    let on_them = "J splits Wheel into Wheel and Wheel (1)";
+    let on_one = "check that Mv, made on one of them";
+    for (without, said) in [(None, None), (Some("J"), Some(on_them)), (Some("Pat"), Some(on_one))] {
         for f in design["features"].as_array_mut().unwrap() {
             if without.is_some_and(|name| f["name"] == name) {
                 f.as_object_mut().unwrap().remove("name_kept_by");
@@ -740,7 +751,10 @@ fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them
         std::fs::write(&first, design.to_string()).unwrap();
         let mut opened = Session::default();
         let reply = run(&mut opened, "doc.open", json!({"path": first}));
-        assert_eq!(reply["warnings"].to_string().contains("check that Mv, made on one of them"), !stored, "{reply}");
+        match said {
+            Some(said) => assert!(reply["warnings"].to_string().contains(said) && reply["warnings"].to_string().contains("Mv"), "{reply}"),
+            None => assert!(reply.get("warnings").is_none(), "{reply}"),
+        }
         assert!(names_stored(&opened) && !opened.is_dirty());
     }
 }
@@ -803,6 +817,173 @@ fn a_wheel_saved_while_its_checks_ran_keeps_the_name_and_the_move_on_the_rim() {
         for count in [10, 8] {
             run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
             on_the_rim(&reopened, &format!("stepped {stepped}, {count} spokes"));
+        }
+    }
+}
+
+/// #38829: 0.71.0 could open the wheel without looking at the names of its pieces, and save it again.
+/// `spoked-wheel-9-unasked-0.71.0.sc` is that wheel as 0.71.0 saved it, less the join's and the
+/// pattern's `name_kept_by` (and the hash of the design in its cache redone): the hub is `Wheel` and moved, though 0.69.0 moved the rim. Its saved bodies
+/// agree with the rebuild, so only the missing records tell. The step to check is said once, in a
+/// window's `doc.open`, in its steps and with no window, and the names are stored.
+#[test]
+fn a_wheel_0_71_0_saved_again_without_asking_names_the_step_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-unasked-0.71.0.sc");
+    let (_, stale) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("its saved bodies are read");
+    assert!(stale.final_state().unwrap().body("Wheel").is_some_and(|hub| hub.body.face_count() == 3), "saved with the hub as Wheel");
+    let dir = tempfile::tempdir().unwrap();
+    for (window, stepped) in [(true, false), (true, true), (false, false)] {
+        let when = format!("window {window}, stepped {stepped}");
+        let mut s = Session::default();
+        if window {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        let reply = if stepped {
+            let mut steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().expect("a design");
+            while steps.step() {}
+            steps.finish(&mut s).unwrap()
+        } else {
+            run(&mut s, "doc.open", json!({"path": path}))
+        };
+        let said = format!("{} {}", reply["warnings"], s.settle_recheck(true).join(" "));
+        assert_eq!(said.matches("check that Mv, made on one of them").count(), 1, "{when}: {said}");
+        assert!(names_stored(&s) && !s.is_dirty() && s.undo.is_empty(), "{when}");
+        let again = dir.path().join(format!("{window}-{stepped}.sc"));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let reply = run(&mut reopened, "doc.open", json!({"path": again}));
+        assert!(reply.get("warnings").is_none(), "{when}: {reply}");
+        for count in [10, 8] {
+            run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            let [(hub, up), (rim, low)] = hub_and_rim(&reopened);
+            assert!(
+                hub == "Wheel" && (up - 10.0).abs() < 1e-6 && rim == "Wheel (1)" && low.abs() < 1e-6,
+                "{when}, {count}: {hub} at {up}, {rim} at {low}"
+            );
+        }
+    }
+}
+
+/// `pattern-splits-two-0.71.0.sc`, made in 0.71.0: a pattern splits two bodies at once, which that build
+/// stores no record for, and B is moved 30 up after it. It stores one for the joins before the pattern, so the
+/// pattern is its own, and nothing is to be checked: B is the post at 110 that moved, as saved.
+#[test]
+fn a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-splits-two-0.71.0.sc");
+    for window in [true, false] {
+        let mut s = Session::default();
+        if window {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        assert!(run(&mut s, "doc.open", json!({"path": path})).get("warnings").is_none(), "window {window}");
+        assert_eq!(s.settle_recheck(true), Vec::<String>::new(), "window {window}");
+        let pattern = s.doc.features.iter().find(|f| f.name == "Pat").unwrap();
+        let before: Vec<bool> =
+            s.doc.features.iter().filter(|f| ["Low", "High", "Bar"].contains(&f.name.as_str())).map(|f| f.name_kept_by.is_some()).collect();
+        assert!(before == [true; 3] && pattern.name_kept_by.as_ref().is_none_or(|kept| kept.len() == 2), "{:?}", pattern.name_kept_by);
+        let moved = s.model.state().body("B").unwrap().body.exact_bounds().unwrap();
+        assert!((moved.min.y - 110.0).abs() < 1e-6 && (moved.min.z - 30.0).abs() < 1e-6, "{moved:?}");
+        assert!(!s.is_dirty() && s.undo.is_empty());
+    }
+}
+
+/// #38721: the join and the pattern of an older wheel, suppressed or after the history marker when it
+/// opens, brought back at once or once saved here. The step to check is said then, once, and the names
+/// are stored, so they stay when the count changes and through Undo and Redo.
+#[test]
+fn joins_of_an_older_design_brought_back_store_the_names_and_say_the_step_to_check() {
+    const CHECK: &str = "check that Mv, made on one of them";
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, _) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&plain).unwrap()).unwrap();
+    let at = |name: &str| whole["features"].as_array().unwrap().iter().position(|f| f["name"] == name).unwrap();
+    let (join, pattern) = (at("J"), at("Pat"));
+    for rolled in [false, true] {
+        for saved in [false, true] {
+            let mut design = whole.clone();
+            if rolled {
+                design["marker"] = json!(join);
+            } else {
+                for k in [join, pattern] {
+                    design["features"][k]["suppressed"] = json!(true);
+                }
+            }
+            let mut path = dir.path().join(format!("off-{rolled}-{saved}.json"));
+            std::fs::write(&path, design.to_string()).unwrap();
+            let mut s = Session::default();
+            let reply = run(&mut s, "doc.open", json!({"path": path}));
+            assert!(!reply.to_string().contains(CHECK), "{reply}");
+            if saved {
+                path = dir.path().join(format!("saved-{rolled}.json"));
+                run(&mut s, "file.save_as", json!({"path": path}));
+                s = Session::default();
+                run(&mut s, "doc.open", json!({"path": path}));
+            }
+            let case = format!("rolled back {rolled}, saved {saved}");
+            let steps = s.undo.len();
+            let reply = if rolled {
+                run(&mut s, "timeline.rollback", json!({"position": "end"}))
+            } else {
+                run(&mut s, "timeline.suppress", json!({"features": ["J", "Pat"], "suppressed": false}))
+            };
+            assert_eq!(reply["warnings"].to_string().matches(CHECK).count(), 1, "{case}: {reply}");
+            assert!(names_stored(&s), "{case}");
+            assert!(s.undo.len() <= steps + 1, "{case}");
+            let named = hub_and_rim(&s).map(|(name, _)| name);
+            for count in [10, 8] {
+                let reply = run(&mut s, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+                assert!(!reply.to_string().contains(CHECK), "{case}: {reply}");
+                assert_eq!(hub_and_rim(&s).map(|(name, _)| name), named, "{case}, {count} spokes");
+                run(&mut s, "edit.undo", json!({}));
+            }
+            if !rolled {
+                run(&mut s, "edit.undo", json!({}));
+                let reply = run(&mut s, "edit.redo", json!({}));
+                assert!(names_stored(&s) && !reply.to_string().contains(CHECK), "{case}: {reply}");
+            }
+        }
+    }
+}
+
+/// #38721: a window evaluates a command ahead on a copy of the design, and its results, taken from the
+/// cache, have no history of their faces. SolidCraft 0.70.0 saved this wheel with J and Spokes
+/// suppressed. Switched on so, from its file and from one saved here, they store the names and say the
+/// step to check, and the hub (432 pi) has the name, as in 0.70.0, also when the count changes. The file
+/// saved here keeps its results: opened, the spoke the pattern copies comes without a history.
+#[test]
+fn joins_switched_on_in_a_window_store_the_names_and_say_the_step_to_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, here) = (dir.path().join("off.sc"), dir.path().join("off-here.sc"));
+    std::fs::write(&old, include_bytes!("fixtures/spoked-wheel-12-off-0.70.0.sc")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": old}));
+    run(&mut s, "file.save_as", json!({"path": here}));
+    let ahead = |s: &mut Session, id: &str, params: serde_json::Value| {
+        let evaluated = s.ahead().evaluate(&[(id.to_string(), params.clone())]).unwrap();
+        s.prime(&evaluated);
+        let reply = run(s, id, params);
+        s.unprime();
+        reply
+    };
+    let on_hub = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let wheel = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Wheel").and_then(|b| b["volume_mm3"].as_f64()).unwrap();
+        (wheel - 432.0 * std::f64::consts::PI).abs() < 1e-3
+    };
+    for path in [old, here] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty() && !s.doc.pieces_named_before, "{said:?}");
+        let reply = ahead(&mut s, "timeline.suppress", json!({"features": ["J", "Spokes"], "suppressed": false}));
+        let stored = |name: &str| s.doc.features.iter().any(|f| f.name == name && f.name_kept_by.as_ref().is_some_and(|r| !r.is_empty()));
+        assert!(stored("J") && stored("Spokes"), "{}: {reply}", path.display());
+        assert_eq!(reply["warnings"].to_string().matches("check that Lift, made on one of them").count(), 1, "{reply}");
+        assert_eq!(s.model.last_recomputed, 0, "{}: the window evaluates nothing itself", path.display());
+        assert!(on_hub(&mut s), "{}", path.display());
+        for count in [13, 11] {
+            ahead(&mut s, "timeline.edit", json!({"feature": "Spokes", "set": {"pattern.count": count}}));
+            assert!(on_hub(&mut s), "{}, {count} spokes", path.display());
         }
     }
 }
