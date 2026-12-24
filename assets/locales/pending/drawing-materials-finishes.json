@@ -184,14 +184,7 @@
     "drawing.paper.material.stainless_steel": "Ruostumaton teräs",
     "drawing.paper.material.steel": "Teräs",
     "drawing.paper.material.titanium": "Titaani",
-    "ui.finish.common.anodized_black": "Anodisoitu, musta",
-    "ui.finish.common.anodized_clear": "Anodisoitu, väritön",
-    "ui.finish.common.brushed": "Harjattu, #4, hiontasuunta pituussuunnassa",
-    "ui.finish.common.galvanized": "Kuumasinkitty",
-    "ui.finish.common.passivated": "Passivoitu",
-    "ui.finish.common.powder_coat_gloss": "Jauhemaalattu, RAL 9016, kiiltävä",
-    "ui.finish.common.powder_coat_matt": "Jauhemaalattu, RAL 9005, matta",
-    "ui.finish.common.zinc_plate": "Sähkösinkitty, kirkas"
+    "ui.finish.common.galvanized": "Kuumasinkitty"
   },
   "fr": {
     "drawing.paper.material.abs": "Plastique ABS",
@@ -623,16 +616,7 @@
     "drawing.paper.material.polycarbonate": "Polykarbonat",
     "drawing.paper.material.stainless_steel": "Rostfritt stål",
     "drawing.paper.material.steel": "Stål",
-    "drawing.paper.material.titanium": "Titan",
-    "ui.finish.common.anodized_black": "Anodiserad, svart",
-    "ui.finish.common.anodized_clear": "Anodiserad, naturell",
-    "ui.finish.common.brushed": "Borstad, #4, slipriktning längs",
-    "ui.finish.common.galvanized": "Varmförzinkad",
-    "ui.finish.common.mill": "Valsblank",
-    "ui.finish.common.passivated": "Passiverad",
-    "ui.finish.common.powder_coat_gloss": "Pulverlackerad, RAL 9016, blank",
-    "ui.finish.common.powder_coat_matt": "Pulverlackerad, RAL 9005, matt",
-    "ui.finish.common.zinc_plate": "Elförzinkad, klar"
+    "drawing.paper.material.titanium": "Titan"
   },
   "tr": {
     "drawing.paper.material.abs": "ABS plastik",

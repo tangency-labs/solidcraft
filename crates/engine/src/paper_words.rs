@@ -107,7 +107,7 @@ pub fn default_name<'m>(text: &str, message: impl FnOnce(&'static str) -> Option
 
 /// SolidCraft's own materials, each by the name its library gives it, which the design saves, and the
 /// message that says it in a language (#22084).
-const MATERIAL_NAMES: [(&str, &str); 13] = [
+const MATERIAL_NAMES: &[(&str, &str)] = &[
     ("Steel", "drawing.paper.material.steel"),
     ("Stainless Steel", "drawing.paper.material.stainless_steel"),
     ("Aluminum", "drawing.paper.material.aluminum"),
@@ -328,7 +328,7 @@ pub(crate) fn install_test_catalogs() {
     let locales = LOCALES.get_or_init(|| {
         let numbered = NUMBERED_NAMES.map(|(prefix, id)| (id, format!("{prefix}{NUMBER}")));
         let english = MESSAGES.iter().map(|(id, english)| (*id, english.to_string())).chain([(UNTITLED.1, UNTITLED.0.to_string())]).chain(numbered);
-        let english = english.chain(MATERIAL_NAMES.map(|(name, id)| (id, name.to_string())));
+        let english = english.chain(MATERIAL_NAMES.iter().map(|(name, id)| (*id, name.to_string())));
         let wrapped: BTreeMap<&str, String> = english.map(|(id, english)| (id, format!("{PSEUDO_OPEN}{english}{PSEUDO_CLOSE}"))).collect();
         let json = serde_json::to_string(&wrapped).unwrap_or_default();
         let pseudo = WRAPPED.get_or_init(|| Catalog::new(PSEUDO, "Pseudo", Box::leak(json.into_boxed_str())));
@@ -457,7 +457,7 @@ mod tests {
     fn every_library_material_has_its_message() {
         use solidcraft_doc::MATERIALS;
         let library: Vec<&str> = MATERIALS.iter().map(|(name, ..)| *name).filter(|name| *name != DEFAULT_MATERIAL).collect();
-        assert_eq!(MATERIAL_NAMES.map(|(name, _)| name).as_slice(), library);
+        assert_eq!(MATERIAL_NAMES.iter().map(|(name, _)| *name).collect::<Vec<_>>(), library);
         let ids: std::collections::BTreeSet<&str> = MATERIAL_NAMES.iter().map(|(_, id)| *id).collect();
         assert_eq!(ids.len(), MATERIAL_NAMES.len());
     }

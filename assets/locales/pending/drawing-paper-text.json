@@ -923,8 +923,7 @@
     "drawing.paper.template.part_type": "Piezaren planoa",
     "drawing.paper.view_label.detail": "XEHETASUNA",
     "drawing.paper.view_label.scale": "ESKALA",
-    "drawing.paper.view_label.view": "BISTA",
-    "revision.first_issue": "Lehen jaulkipena"
+    "drawing.paper.view_label.view": "BISTA"
   },
   "fi": {
     "drawing.paper.bend.down": "ALAS",
@@ -1911,8 +1910,7 @@
     "drawing.paper.template.part_type": "Detaljritning",
     "drawing.paper.view_label.detail": "DETALJ",
     "drawing.paper.view_label.scale": "SKALA",
-    "drawing.paper.view_label.view": "VY",
-    "revision.first_issue": "Första utgåva"
+    "drawing.paper.view_label.view": "VY"
   },
   "tr": {
     "drawing.paper.bend.down": "AŞAĞI",

@@ -359,7 +359,7 @@ pub fn lay(
             }
             // The room for a second row is the value's, down to one row of its smallest letters.
             let below = if matches!(cell.kind, CellKind::Text(_)) { value_box.size().y - LEAST_CAP_MM } else { 0.0 };
-            let (lines, up) = label_rows(&words, cap_mm, Vec2::new(width, below), side, fonts, &mut notes)?;
+            let (lines, up) = label_rows(&words, cap_mm, [width, below], side, fonts, &mut notes)?;
             let at = at + Vec2::new(0.0, up);
             value_box.max.y -= (lines.pitch * lines.lines.len().saturating_sub(1) as f64 - up).max(0.0);
             Ok((lines, at))
@@ -374,7 +374,7 @@ pub fn lay(
         {
             // Rows that run down from the label start as far under it as a single one does in the rows beside theirs,
             // or halfway down the room they leave when that is less.
-            let spare = at.y - lines.pitch * lines.lines.len().saturating_sub(1) as f64 - value_box.min.y;
+            let spare = (*at - value_box.min).y - lines.pitch * lines.lines.len().saturating_sub(1) as f64;
             at.y -= (spare / 2.0).clamp(0.0, UNDER_A_SMALL_LABEL_MM);
         }
         if let (CellKind::Text(text), Some(shown), Some(Ok((lines, at)))) = (&cell.kind, shown_in(&cell.name), &mut value)
@@ -572,7 +572,7 @@ fn fitted(
     // The length is that of its rows end to end, which have one space for each run of them.
     let end_to_end = fonts.rows(value, cap_mm, ONE_ROW_MM, style)?;
     let (long, pitch) = (end_to_end.lines.iter().map(|(_, wide)| wide).sum::<f64>().max(EPS) / cap_mm, own.pitch / cap_mm);
-    let filled = (width * pitch + ((width * pitch).powi(2) + 4.0 * pitch * long * width * value_box.size().y).sqrt()) / (2.0 * pitch * long);
+    let filled = cad_geom::label_place::filling_height(long, pitch, value_box.size());
     let mut high = (filled * 1.25).min(least);
     let rows = loop {
         let low = (high / 2.0).max(FLOOR_CAP_MM.min(high));
@@ -600,13 +600,13 @@ const ONE_ROW_MM: f64 = 1e9;
 /// less than 0.01 mm from it.
 const FIT_TRIES: u32 = 9;
 
-/// A label's rows at `cap_mm`, by the rule a value's text has ([`fitted`]), in `room`: its cell's width, and what
-/// a second row may take under the first. Also how much higher than a label's the first row stands: two rows of
+/// A label's rows at `cap_mm`, by the rule a value's text has ([`fitted`]), in its cell's width, and with what
+/// a second row may take under the first (`below`). Also how much higher than a label's the first row stands: two rows of
 /// smaller letters start where the label's capitals would.
 fn label_rows(
     text: &str,
     cap_mm: f64,
-    room: Vec2,
+    [width, below]: [f64; 2],
     side: HAlign,
     fonts: &PaperFonts,
     notes: &mut Vec<Note>,
@@ -614,13 +614,13 @@ fn label_rows(
     let style = TextStyle { align: text_align(side), ..TextStyle::default() };
     // The box its rows fill, down from the top of its capitals. A second row takes the value's room, so it is
     // there only when one of the smallest letters doesn't do.
-    let rows = |high: f64| Aabb2 { min: Vec2::ZERO, max: Vec2::new(room.x, cap_mm + high) };
+    let rows = |high: f64| Aabb2 { min: Vec2::ZERO, max: Vec2::new(width, cap_mm + high) };
     let mut said = Vec::new();
     let mut set = (fitted(rows(0.0), fonts, text, cap_mm, true, side, &style, &mut said)?.0, 0.0);
-    if said.contains(&Note::Fit(Warning::TooLong)) && room.y > 0.0 {
+    if said.contains(&Note::Fit(Warning::TooLong)) && below > 0.0 {
         said.clear();
-        let (lines, at) = fitted(rows(room.y), fonts, text, cap_mm, true, side, &style, &mut said)?;
-        let up = if lines.lines.len() > 1 { at.y - room.y } else { 0.0 };
+        let (lines, at) = fitted(rows(below), fonts, text, cap_mm, true, side, &style, &mut said)?;
+        let up = if lines.lines.len() > 1 { at.y - below } else { 0.0 };
         set = (lines, up);
     }
     notes.append(&mut said);
