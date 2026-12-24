@@ -52,7 +52,9 @@ pub fn level_ends(
     }
     let space = Space::new(degree, knots.to_vec()).map_err(|_| bad("the knots are not clamped"))?;
     if points.len() != space.count() || !points.iter().all(usable) {
-        return Err(bad("control points of positive finite weights, one per basis function"));
+        return Err(bad(
+            "control points of positive finite weights, one per basis function",
+        ));
     }
     let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
         return Err(bad("no control points"));
@@ -187,7 +189,10 @@ mod tests {
         let (knots, out) = level_ends(1, &[0.0, 0.0, 1.0, 1.0], &points).unwrap();
         assert_eq!(knots, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         for (got, want) in out.iter().zip([[0.0, 1.0], [12.0, 2.125], [6.0, 1.0]]) {
-            assert!((got[0] - want[0]).abs() <= 1e-14 && (got[3] - want[1]).abs() <= 1e-15, "{out:?}");
+            assert!(
+                (got[0] - want[0]).abs() <= 1e-14 && (got[3] - want[1]).abs() <= 1e-15,
+                "{out:?}"
+            );
         }
     }
 
@@ -218,20 +223,39 @@ mod tests {
             let (raised, out) = level_ends(degree, &knots, &points).unwrap();
             assert_eq!(raised.len(), out.len() + degree + 2);
             for (x, m) in inner {
-                assert_eq!(raised.iter().filter(|k| **k == x).count(), m + 1, "degree {degree}");
+                assert_eq!(
+                    raised.iter().filter(|k| **k == x).count(),
+                    m + 1,
+                    "degree {degree}"
+                );
             }
             assert_eq!(out[0], points[0]);
             assert_eq!(out[out.len() - 1][3], points[0][3]);
             let least = points.iter().map(|p| p[3]).fold(f64::MAX, f64::min);
-            assert!(out.iter().all(|p| p[3] >= least * (2.0 / 5.0) * (1.0 - 1e-9)), "{out:?}");
+            assert!(
+                out.iter()
+                    .all(|p| p[3] >= least * (2.0 / 5.0) * (1.0 - 1e-9)),
+                "{out:?}"
+            );
             for i in 0..=200 {
                 let t = 0.1 + 0.6 * f64::from(i) / 200.0;
                 let t = t.min(0.7);
-                let ((p, w), (q, v)) = (at(degree, &knots, &points, t), at(degree + 1, &raised, &out, t));
-                let off = p.iter().zip(q).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                let ((p, w), (q, v)) = (
+                    at(degree, &knots, &points, t),
+                    at(degree + 1, &raised, &out, t),
+                );
+                let off = p
+                    .iter()
+                    .zip(q)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max);
                 assert!(off <= 1e-10, "degree {degree} at {t}: {p:?} {q:?}");
                 let f = ((0.7 - t) + 2.0 / 5.0 * (t - 0.1)) / 0.6;
-                assert!((v - f * w).abs() <= 1e-11, "degree {degree} at {t}: weight {v} for {}", f * w);
+                assert!(
+                    (v - f * w).abs() <= 1e-11,
+                    "degree {degree} at {t}: weight {v} for {}",
+                    f * w
+                );
             }
         }
     }
@@ -246,10 +270,18 @@ mod tests {
         assert!(level_ends(1, &[0.0, 0.0, 1.0], &ok).is_err());
         assert!(level_ends(1, &[0.0, 0.0, f64::NAN, 1.0], &ok).is_err());
         for w in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(level_ends(1, &knots, &[ok[0], [1.0, 0.0, 0.0, w]]).is_err(), "{w}");
+            assert!(
+                level_ends(1, &knots, &[ok[0], [1.0, 0.0, 0.0, w]]).is_err(),
+                "{w}"
+            );
         }
         // The ratio of the ends is past what a float holds.
-        assert!(level_ends(1, &knots, &[[0.0, 0.0, 0.0, 1e300], [0.0, 0.0, 0.0, 1e-300]]).is_err());
+        assert!(level_ends(
+            1,
+            &knots,
+            &[[0.0, 0.0, 0.0, 1e300], [0.0, 0.0, 0.0, 1e-300]]
+        )
+        .is_err());
         // Degree 16 is the most a spline may have.
         let p = MAX_SPLINE_DEGREE;
         let mut knots = vec![0.0; p + 1];

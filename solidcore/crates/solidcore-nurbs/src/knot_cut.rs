@@ -335,7 +335,9 @@ pub fn gather_knots<T>(
     let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
         return false;
     };
-    let count = degree.checked_add(1).and_then(|d| d.checked_add(points.len()));
+    let count = degree
+        .checked_add(1)
+        .and_then(|d| d.checked_add(points.len()));
     let fits = degree >= 1 && points.len() > degree && count == Some(knots.len());
     let ordered = knots.iter().all(|k| k.is_finite())
         && !knots.windows(2).any(|w| matches!(w, [a, b] if b < a));
@@ -474,14 +476,38 @@ mod unsupported_knot_tests {
         // (degree, knots, what they become)
         let cases: [(usize, Vec<f64>, Vec<f64>); 6] = [
             // One knot just under the place, and one just over it.
-            (2, vec![0., 0., 0., 0.5 - e, 1., 1., 1.], vec![0., 0., 0., 0.5, 1., 1., 1.]),
-            (2, vec![0., 0., 0., 0.5 + e, 1., 1., 1.], vec![0., 0., 0., 0.5, 1., 1., 1.]),
+            (
+                2,
+                vec![0., 0., 0., 0.5 - e, 1., 1., 1.],
+                vec![0., 0., 0., 0.5, 1., 1., 1.],
+            ),
+            (
+                2,
+                vec![0., 0., 0., 0.5 + e, 1., 1., 1.],
+                vec![0., 0., 0., 0.5, 1., 1., 1.],
+            ),
             // Two that meet there, within the degree and past it.
-            (2, vec![0., 0., 0., 0.5 - e, 0.5 + e, 1., 1., 1.], vec![0., 0., 0., 0.5, 0.5, 1., 1., 1.]),
-            (1, vec![0., 0., 0.5 - e, 0.5 + e, 1., 1.], vec![0., 0., 0.5, 1., 1.]),
+            (
+                2,
+                vec![0., 0., 0., 0.5 - e, 0.5 + e, 1., 1., 1.],
+                vec![0., 0., 0., 0.5, 0.5, 1., 1., 1.],
+            ),
+            (
+                1,
+                vec![0., 0., 0.5 - e, 0.5 + e, 1., 1.],
+                vec![0., 0., 0.5, 1., 1.],
+            ),
             // Beside the start and the end.
-            (2, vec![0., 0., 0., e, 0.3, 1., 1., 1.], vec![0., 0., 0., 0.3, 1., 1., 1.]),
-            (1, vec![0., 0., 0.3, 1. - 2. * e, 1. - e, 1., 1.], vec![0., 0., 0.3, 1., 1.]),
+            (
+                2,
+                vec![0., 0., 0., e, 0.3, 1., 1., 1.],
+                vec![0., 0., 0., 0.3, 1., 1., 1.],
+            ),
+            (
+                1,
+                vec![0., 0., 0.3, 1. - 2. * e, 1. - e, 1., 1.],
+                vec![0., 0., 0.3, 1., 1.],
+            ),
         ];
         for (degree, knots, want) in cases {
             // Points of a curve whose control polygon's steps shrink with the spans, as a
@@ -491,13 +517,19 @@ mod unsupported_knot_tests {
                 .map(|i| 1.0 + 3.0 * knots[i + 1..=i + degree].iter().sum::<f64>() / degree as f64)
                 .collect();
             let (mut k, mut p) = (knots.clone(), points.clone());
-            assert!(gather_knots(degree, &mut k, &mut p, &[0.5], 1e-12), "{knots:?}");
+            assert!(
+                gather_knots(degree, &mut k, &mut p, &[0.5], 1e-12),
+                "{knots:?}"
+            );
             assert_eq!(k, want);
             assert_eq!(k.len(), p.len() + degree + 1);
             assert_eq!((p.first(), p.last()), (points.first(), points.last()));
             for s in 0..=64 {
                 let t = f64::from(s) / 64.0;
-                assert!((at(degree, &k, &p, t) - (1.0 + 3.0 * t)).abs() <= 1e-11, "{knots:?} at {t}");
+                assert!(
+                    (at(degree, &k, &p, t) - (1.0 + 3.0 * t)).abs() <= 1e-11,
+                    "{knots:?} at {t}"
+                );
             }
         }
     }
@@ -520,11 +552,17 @@ mod unsupported_knot_tests {
             vec![0., 0., 0., 1e-13, 2e-13, 2e-13, 2e-13],
         ] {
             let (mut k, mut p) = (bad.clone(), points.clone());
-            assert!(!gather_knots(2, &mut k, &mut p, &[0.25 + 1e-13], 1e-12), "{bad:?}");
+            assert!(
+                !gather_knots(2, &mut k, &mut p, &[0.25 + 1e-13], 1e-12),
+                "{bad:?}"
+            );
             assert_eq!(p, points);
         }
         // A spline that jumps at 0.5 keeps its jump.
-        let (mut k, mut p) = (vec![0., 0., 0.5, 0.5, 0.5 + 1e-13, 1., 1.], vec![0, 1, 2, 3, 4]);
+        let (mut k, mut p) = (
+            vec![0., 0., 0.5, 0.5, 0.5 + 1e-13, 1., 1.],
+            vec![0, 1, 2, 3, 4],
+        );
         assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12));
         assert_eq!(p.len(), 5);
     }
