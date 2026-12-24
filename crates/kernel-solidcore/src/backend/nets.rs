@@ -8,13 +8,13 @@ use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSh
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, FieldLock as OpsLock,
     FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
-    RemovedKnot as OpsRemoved, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves,
-    offset_field,
+    OffsetField, RemovedKnot as OpsRemoved, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face,
+    field_of_moves, field_plus as ops_field_plus, offset_field,
 };
 use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FieldLock, FieldLocks, GapLaw, GapOutlier,
     GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetShape, NetSheet,
-    NetSheetRefused, PointMove, RemovedKnot, RunGap,
+    NetSheetRefused, PointMove, RemovedKnot, RunGap, WeightedMove,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -380,14 +380,33 @@ fn moves_field(body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks)
         .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
     // the kernel's own refusal of a move (outside the net, not finite, held by a lock) is passed
     // on in its words
-    let field = made.map_err(field_refused(body, face))?;
+    made.map(face_field_of).map_err(field_refused(body, face))
+}
+
+/// solidcore's field as the interface's.
+fn face_field_of(field: OffsetField) -> FaceField {
     let count = [field.vectors.len(), field.vectors.first().map_or(0, Vec::len)];
-    Ok(FaceField {
+    FaceField {
         degree: [field.degrees.0, field.degrees.1],
         count,
         knots: [field.u_knots, field.v_knots],
         vectors: field.vectors.into_iter().flatten().map(|v| [v.x, v.y, v.z]).collect(),
-    })
+    }
+}
+
+/// `field` with each of `moves` added, in the interface's words.
+fn moves_added(field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+    if moves.is_empty() {
+        return Ok(field.clone());
+    }
+    let mut sum = offset_field(field.degree, field.knots.clone(), field.count, &field.vectors)
+        .map_err(|_| NetEditRefused::Argument("the field's displacements are not its net"))?;
+    for m in moves {
+        let points: Vec<((usize, usize), f64)> = m.points.iter().map(|&([i, j], weight)| ((i, j), weight)).collect();
+        // the kernel's own refusal (outside the net, not finite) is passed on in its words
+        sum = ops_field_plus(&sum, &points, m.by).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+    }
+    Ok(face_field_of(sum))
 }
 
 impl ControlNets for Solidcore {
@@ -401,6 +420,10 @@ impl ControlNets for Solidcore {
 
     fn face_field(&self, body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
         moves_field(body, face, moves, locks)
+    }
+
+    fn field_plus(&self, field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+        moves_added(field, moves)
     }
 
     fn edit_nets(&self, body: &Body, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Body, NetEdited), NetEditRefused> {

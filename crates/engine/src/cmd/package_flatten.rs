@@ -254,6 +254,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.appearances.faces.retain(|f| keep(&f.body));
     let v = &mut flat.visibility;
     v.hidden_sketches.clear();
+    v.hidden_sketch_copies.clear();
     v.shown_sketches.clear();
     v.hidden_profiles.clear();
     v.shown_dimensions.clear();

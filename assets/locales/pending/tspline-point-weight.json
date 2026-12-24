@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.surface.tspline.weight": "Weight T-spline Points",
+    "cmd.surface.tspline.weight_range": "Read T-spline Weight Range",
+    "ui.tspline.weight_clamped": "The weights can't go further here: the surface next to its edge or a star point holds them.",
+    "ui.tspline.weight_hint": "Drag out to pull the surface toward this point, in to loosen it. It snaps to 1. Double-click to reset to 1.",
+    "ui.tspline.weight_limit": "Weights go from 1/8 to 8.",
+    "ui.tspline.weight_locked": "This point follows the attached side, so its weight is fixed. Detach the side to change it.",
+    "ui.tspline.weight_value": "Weight {weight}"
+  },
+  "ja": {
+    "cmd.surface.tspline.weight": "Tスプラインの点の重み",
+    "cmd.surface.tspline.weight_range": "Tスプラインの重みの範囲を読み取る",
+    "ui.tspline.weight_clamped": "ここでは重みをこれ以上変えられません。エッジやスター点の近くのサーフェスが重みを制限しています。",
+    "ui.tspline.weight_hint": "外へドラッグするとサーフェスがこの点に引き寄せられ、内へドラッグすると緩みます。1 にスナップします。ダブルクリックで 1 に戻します。",
+    "ui.tspline.weight_limit": "重みは 1/8 から 8 までです。",
+    "ui.tspline.weight_locked": "この点は接続された辺に従うため、重みは固定されています。変更するには辺の接続を解除してください。",
+    "ui.tspline.weight_value": "重み {weight}"
+  },
+  "zh": {
+    "cmd.surface.tspline.weight": "T 样条点权重",
+    "cmd.surface.tspline.weight_range": "读取 T 样条权重范围",
+    "ui.tspline.weight_clamped": "权重在此无法再改变：靠近边界或星点的曲面限制了它们。",
+    "ui.tspline.weight_hint": "向外拖动使曲面靠向此点，向内拖动使其放松。会吸附到 1。双击可重置为 1。",
+    "ui.tspline.weight_limit": "权重范围为 1/8 到 8。",
+    "ui.tspline.weight_locked": "此点随连接的边界变化，因此其权重固定。断开该边界即可更改。",
+    "ui.tspline.weight_value": "权重 {weight}"
+  },
+  "de": {
+    "cmd.surface.tspline.weight": "T-Spline-Punkte gewichten",
+    "cmd.surface.tspline.weight_range": "Gewichtsbereich der T-Spline lesen",
+    "ui.tspline.weight_clamped": "Die Gewichte können hier nicht weiter: Die Fläche neben ihrem Rand oder einem Sternpunkt hält sie.",
+    "ui.tspline.weight_hint": "Nach außen ziehen zieht die Fläche zu diesem Punkt, nach innen lockert sie. Sie rastet bei 1 ein. Doppelklick setzt sie auf 1 zurück.",
+    "ui.tspline.weight_limit": "Gewichte reichen von 1/8 bis 8.",
+    "ui.tspline.weight_locked": "Dieser Punkt folgt der angebundenen Seite, daher ist sein Gewicht fest. Lösen Sie die Seite, um es zu ändern.",
+    "ui.tspline.weight_value": "Gewicht {weight}"
+  },
+  "ko": {
+    "cmd.surface.tspline.weight": "T-스플라인 점 가중치",
+    "cmd.surface.tspline.weight_range": "T-스플라인 가중치 범위 읽기",
+    "ui.tspline.weight_clamped": "여기서는 가중치를 더 바꿀 수 없습니다. 모서리나 스타 점 근처의 서피스가 가중치를 제한합니다.",
+    "ui.tspline.weight_hint": "바깥으로 끌면 서피스가 이 점 쪽으로 당겨지고, 안으로 끌면 느슨해집니다. 1에 맞춰집니다. 두 번 클릭하면 1로 되돌립니다.",
+    "ui.tspline.weight_limit": "가중치는 1/8에서 8까지입니다.",
+    "ui.tspline.weight_locked": "이 점은 연결된 변을 따르므로 가중치가 고정되어 있습니다. 바꾸려면 변 연결을 해제하세요.",
+    "ui.tspline.weight_value": "가중치 {weight}"
+  },
+  "ar": {
+    "cmd.surface.tspline.weight": "وزن نقاط T-spline",
+    "cmd.surface.tspline.weight_range": "قراءة مدى أوزان T-spline",
+    "ui.tspline.weight_clamped": "لا يمكن أن تذهب الأوزان أبعد من ذلك هنا: السطح بجانب حافته أو نقطة نجمية يقيّدها.",
+    "ui.tspline.weight_hint": "اسحب للخارج لجذب السطح نحو هذه النقطة، وللداخل لإرخائه. ينجذب إلى 1. انقر نقرًا مزدوجًا لإعادته إلى 1.",
+    "ui.tspline.weight_limit": "تتراوح الأوزان من 1/8 إلى 8.",
+    "ui.tspline.weight_locked": "تتبع هذه النقطة الجانب المربوط، لذا وزنها ثابت. افصل الجانب لتغييره.",
+    "ui.tspline.weight_value": "الوزن {weight}"
+  },
+  "he": {
+    "cmd.surface.tspline.weight": "משקל נקודות T-spline",
+    "cmd.surface.tspline.weight_range": "קריאת טווח המשקלים של T-spline",
+    "ui.tspline.weight_clamped": "המשקלים לא יכולים להתרחק יותר כאן: המשטח ליד הקצה שלו או ליד נקודת כוכב מגביל אותם.",
+    "ui.tspline.weight_hint": "גררו החוצה כדי למשוך את המשטח לעבר נקודה זו, פנימה כדי לרפות אותו. נצמד ל-1. לחיצה כפולה מאפסת ל-1.",
+    "ui.tspline.weight_limit": "המשקלים נעים בין 1/8 ל-8.",
+    "ui.tspline.weight_locked": "נקודה זו עוקבת אחרי הצד המחובר, ולכן המשקל שלה קבוע. נתקו את הצד כדי לשנות אותו.",
+    "ui.tspline.weight_value": "משקל {weight}"
+  },
+  "vi": {
+    "cmd.surface.tspline.weight": "Trọng số điểm T-spline",
+    "cmd.surface.tspline.weight_range": "Đọc phạm vi trọng số T-spline",
+    "ui.tspline.weight_clamped": "Trọng số không thể đi xa hơn ở đây: bề mặt cạnh biên của nó hoặc một điểm sao giữ chúng lại.",
+    "ui.tspline.weight_hint": "Kéo ra ngoài để kéo bề mặt về phía điểm này, kéo vào để nới lỏng nó. Giá trị bám vào 1. Nhấp đúp để đặt lại về 1.",
+    "ui.tspline.weight_limit": "Trọng số từ 1/8 đến 8.",
+    "ui.tspline.weight_locked": "Điểm này đi theo cạnh đã gắn nên trọng số của nó cố định. Tháo cạnh ra để thay đổi.",
+    "ui.tspline.weight_value": "Trọng số {weight}"
+  }
+}
