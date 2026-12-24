@@ -13290,4 +13290,26 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!((plate(&opened) - 800.0).abs() < 1e-3, "rebuilt: {}", plate(&opened));
     }
+
+    /// `plate-beside-a-touch-0.70.0.sc`, saved by the 0.70.0 release with its model: a 6.711 x 2.2
+    /// rectangle, a line down from (5.900222482760112, 2.2), a second line on the top side from
+    /// (5.89954953470425, 2.2), and a circle of radius 0.3422 touching the side where the first
+    /// line starts, with every region extruded 1 mm. By hand: the rectangle less one half of the
+    /// disc, which 0.70.0 does not find, 14.7642 - pi x 0.3422^2 / 2 = 14.580258. The rebuild on
+    /// open finds the same regions, so nothing is said to come out differently, and 2 mm thick
+    /// the plate has twice the volume: no part of it is lost.
+    #[test]
+    fn a_plate_beside_a_touch_saved_by_0_70_0_keeps_all_its_regions() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-beside-a-touch-0.70.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
+        let expected = 6.711 * 2.2 - std::f64::consts::PI * 0.3422 * 0.3422 / 2.0;
+        let plate = |s: &Session| volumes(s).iter().map(|(_, volume)| volume).sum::<f64>();
+        assert!((plate(&opened) - expected).abs() < 1e-3, "as saved: {}", plate(&opened));
+
+        opened.execute("parameters.change", &json!({"name": "d1", "expression": "2 mm"})).unwrap();
+        assert!((plate(&opened) - 2.0 * expected).abs() < 1e-3, "2 mm thick: {}", plate(&opened));
+    }
 }

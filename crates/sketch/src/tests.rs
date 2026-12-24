@@ -1404,6 +1404,138 @@ fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
     }
 }
 
+/// A curve of [`rectangle_with`]: a line from point to point, or a circle's centre and radius.
+#[derive(Clone, Copy)]
+enum Drawn {
+    Line(Vec2, Vec2),
+    Circle(Vec2, f64),
+}
+
+/// A rectangle from `lo` to `hi`, with lines and circles drawn after it in the order given.
+fn rectangle_with(lo: Vec2, hi: Vec2, lines_and_circles: &[Drawn]) -> Sketch {
+    let mut sk = Sketch::new();
+    let corners = [lo, v(hi.x, lo.y), hi, v(lo.x, hi.y)].map(|p| sk.add_point(p, None).unwrap());
+    for i in 0..4 {
+        sk.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
+    }
+    for curve in lines_and_circles {
+        match *curve {
+            Drawn::Line(a, b) => {
+                let (a, b) = (sk.add_point(a, None).unwrap(), sk.add_point(b, None).unwrap());
+                sk.add_line_pts(a, b, None).unwrap();
+            }
+            Drawn::Circle(c, r) => {
+                let c = sk.add_point(c, None).unwrap();
+                sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+            }
+        }
+    }
+    sk
+}
+
+/// The regions at `at` have these areas.
+fn assert_areas_at(sk: &Sketch, at: &[(Vec2, f64)], case: &str) {
+    let ps = find_profiles(sk);
+    let areas: Vec<f64> = ps.iter().map(|p| p.area).collect();
+    for (at, area) in at {
+        let found = ps.iter().find(|p| p.contains(*at)).unwrap_or_else(|| panic!("{case}: no region at {at:?}, only {areas:?}"));
+        assert!((found.area - area).abs() < 1e-4, "{case}: area {} at {at:?}, not {area}", found.area);
+    }
+}
+
+/// A circle touches the top side, a line runs down from the touch, and a second line on the side
+/// starts 0.0007 mm (0.0009 mm in the second sketch) before the touch. The side is not cut where
+/// the second line starts, so with that line's piece standing for the circle's beside it too, the
+/// region to the left would be lost. It stays, as 0.70.0 finds it.
+///
+/// By hand, with half the disc h = pi r^2 / 2:
+/// - r = 0.3422: h = 0.18394157. Left of the line 5.90022248 x 2.2 - h = 12.79654789, right of it
+///   (6.711 - 5.90022248) x 2.2 - h = 1.59976897. With one half disc 14.58025843 in all.
+/// - r = 0.9302: h = 1.35916614. Left 1.81028251 x 5.6 - h = 8.77841590, right
+///   3.68971749 x 5.6 - h = 19.30325181.
+///
+/// The left half disc is not asked for: a region is missing there in 0.70.0 too.
+#[test]
+fn a_second_line_starting_before_a_touch_keeps_the_region_beside_the_circle() {
+    struct Case {
+        lo: Vec2,
+        hi: Vec2,
+        touch: f64,
+        r: f64,
+        center_y: f64,
+        start: f64,
+        left: f64,
+        right: f64,
+    }
+    let cases = [
+        Case {
+            lo: v(0.0, 0.0),
+            hi: v(6.711, 2.2),
+            touch: 5.900222482760112,
+            r: 0.3422,
+            center_y: 1.8578,
+            start: 5.89954953470425,
+            left: 12.79654789,
+            right: 1.59976897,
+        },
+        Case {
+            lo: v(-222.44740646058426, -178.90402351922955),
+            hi: v(-216.94740646058426, -173.30402351922956),
+            touch: -220.6371239522649,
+            r: 0.9302,
+            center_y: -174.23422351922954,
+            start: -220.63806191371893,
+            left: 8.7784159,
+            right: 19.30325181,
+        },
+    ];
+    for c in cases {
+        let half = std::f64::consts::PI * c.r * c.r / 2.0;
+        let down = Drawn::Line(v(c.touch, c.hi.y), v(c.touch, c.lo.y));
+        let second = Drawn::Line(v(c.start, c.hi.y), c.hi);
+        let circle = Drawn::Circle(v(c.touch, c.center_y), c.r);
+        let at = [(v(c.lo.x + 0.1, c.lo.y + 0.1), c.left), (v(c.hi.x - 0.1, c.lo.y + 0.1), c.right), (v(c.touch + c.r / 2.0, c.center_y), half)];
+        for (order, curves) in
+            [("circle last", [down, second, circle]), ("line last", [second, circle, down]), ("line second", [second, down, circle])]
+        {
+            let sk = rectangle_with(c.lo, c.hi, &curves);
+            assert_areas_at(&sk, &at, &format!("r {}, {order}", c.r));
+        }
+    }
+}
+
+/// Two more lines on the side, starting 0.0007 mm and 0.0017 mm left of the touch, and a circle
+/// 6e-8 mm under the side. The plate less the disc is the region 0.70.0 finds and stays:
+/// 6.6 x 3.1 - pi x 0.7121^2 = 20.46 - 1.59306 = 18.86694. The disc is not asked for: it is
+/// missing in 0.70.0 too.
+#[test]
+fn two_lines_starting_beside_a_touch_keep_the_plate_around_the_disc() {
+    let circle = Drawn::Circle(v(2.3612530231031177, 2.3878999381447366), 0.7121);
+    let first = Drawn::Line(v(2.3606011143124768, 3.099999928051718), v(6.6, 3.099999954742438));
+    let second = Drawn::Line(v(2.3595725346672554, 3.1), v(2.3683740355847154, 3.1));
+    let plate = 6.6 * 3.1 - std::f64::consts::PI * 0.7121 * 0.7121;
+    for (order, curves) in [("circle first", [circle, first, second]), ("circle last", [first, second, circle])] {
+        let sk = rectangle_with(v(0.0, 0.0), v(6.6, 3.1), &curves);
+        assert_areas_at(&sk, &[(v(5.0, 1.0), plate)], order);
+    }
+}
+
+/// Two circles touch one side: joining the side and the arc gives the left circle its disc, and
+/// at the right one, with a line down from the touch, it would lose the plate between them. Only
+/// the right touch keeps its pieces apart. By hand on 40 x 20 with r = 4: the left disc is 16 pi,
+/// the plate left of the line 30 x 20 - 16 pi - 8 pi, right of it 10 x 20 - 8 pi.
+#[test]
+fn a_touch_that_would_lose_a_region_leaves_the_other_touch_its_disc() {
+    let pi = std::f64::consts::PI;
+    let left = [Drawn::Line(v(10.0, 20.0), v(15.0, 20.0)), Drawn::Circle(v(10.0, 16.000_003), 4.0)];
+    let right = [Drawn::Line(v(30.0, 20.0), v(30.0, 0.0)), Drawn::Line(v(29.9993, 20.0), v(35.0, 20.0)), Drawn::Circle(v(30.0, 16.0), 4.0)];
+    for (order, curves) in [("left first", [&left[..], &right[..]].concat()), ("right first", [&right[..], &left[..]].concat())] {
+        let sk = rectangle_with(v(0.0, 0.0), v(40.0, 20.0), &curves);
+        let at = [(v(10.0, 13.0), 16.0 * pi), (v(20.0, 5.0), 600.0 - 24.0 * pi), (v(38.0, 5.0), 200.0 - 8.0 * pi)];
+        assert_areas_at(&sk, &at, order);
+    }
+}
+
 /// An arc over its chord bounds a region with it, also where it rises only 8 millionths of a
 /// millimetre: it leaves the line at one end and comes back at the other. Over a chord 100 mm long
 /// it leaves the line by less than the angle that counts as one direction, at both ends alike.
