@@ -1280,9 +1280,7 @@ fn offsets_of_a_midsurface_stay_on_their_ribs_when_these_trade_places() {
             // 5 to one side of its rib: which side is the sheet's own.
             let beside = (at.x - x).abs();
             assert!((got - area).abs() < 1e-6 && (beside - 5.0).abs() < 1e-6, "X0 = {x0}, X1 = {x1}: {name} is {got} mm² at {at:?}");
-            // The number alone tells it from the rib now at its point, or the plate nearer to it.
-            let said = off_warning(&s, name);
-            assert!(said.contains("check that this is still on the right sheet"), "X0 = {x0}, X1 = {x1}: {name} says {said:?}");
+            assert_eq!(off_warning(&s, name), "", "X0 = {x0}, X1 = {x1}: {name} is told by its walls");
         }
     }
 }
@@ -1292,6 +1290,49 @@ fn off_warning(s: &Session, name: &str) -> String {
     let state = s.model.state();
     let made = state.body(name).unwrap_or_else(|| panic!("no body {name}")).feature;
     s.model.result(made).and_then(|r| r.warning.clone()).unwrap_or_default()
+}
+
+/// #39192, from the review of its fix: two ribs of one size, 25 long and 20 high at x = 15 and
+/// x = 30 on a plate 130 x 60 x 3. Made 25 high, the second's sheet (25 x 26.5) comes before the
+/// first's, so the numbers trade places and nothing but the walls tells the two apart. A rib then
+/// moved, and one cut short of its Offset's saved point (#39456), keep theirs too.
+#[test]
+fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
+    let picks = [("OffFirst", [16.0, 12.0, 14.0]), ("OffSecond", [31.0, 20.0, 14.0]), ("OffPlate", [100.0, 40.0, 1.5])];
+    let edits: [&[(&str, f64)]; 5] =
+        [&[("H1", 25.0)], &[("H0", 25.0)], &[("X0", 45.0)], &[("X1", 45.0), ("X0", 30.0)], &[("H1", 25.0), ("L1", 15.0), ("X1", 60.0)]];
+    for edit in edits {
+        let mut size = std::collections::BTreeMap::from([("X0", 15.0), ("X1", 30.0), ("L0", 25.0), ("L1", 25.0), ("H0", 20.0), ("H1", 20.0)]);
+        let mut commands: Vec<(&str, Value)> =
+            size.iter().map(|(name, value)| ("parameters.add", json!({"name": name, "value": value.to_string()}))).collect();
+        commands.push(("solid.box", json!({"corner": [0, 0, 0], "length": 130, "width": 60, "height": 3, "body_name": "P"})));
+        for k in 0..2 {
+            commands.push((
+                "solid.box",
+                json!({"corner": [format!("X{k}"), 0, 3], "length": 2, "width": format!("L{k}"), "height": format!("H{k}"), "operation": "join", "targets": ["P"]}),
+            ));
+        }
+        commands.push(("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})));
+        commands.extend(picks.iter().map(|(name, at)| ("surface.offset", json!({"faces": [at], "distance": 5, "body_name": name}))));
+        let mut s = design(&commands);
+        for (name, value) in edit {
+            size.insert(name, *value);
+            s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let off = |name: &str| {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("{edit:?}: no body {name}"));
+            body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"))
+        };
+        for (name, x, long, high) in [("OffFirst", "X0", "L0", "H0"), ("OffSecond", "X1", "L1", "H1")] {
+            let ((area, at), want) = (off(name), size[long] * (size[high] + 1.5));
+            assert!((area - want).abs() < 1e-6, "{edit:?}: {name} is {area} mm², not {want}");
+            assert!(((at.x - size[x] - 1.0).abs() - 5.0).abs() < 1e-6, "{edit:?}: {name} is at {at:?}");
+            assert_eq!(off_warning(&s, name), "", "{edit:?}: {name}");
+        }
+        let (area, at) = off("OffPlate");
+        assert!((area - 7800.0).abs() < 1e-6 && ((at.z - 1.5).abs() - 5.0).abs() < 1e-6, "{edit:?}: the plate's is {area} mm² at {at:?}");
+    }
 }
 
 /// #39192: a wall cut shorter than the saved point is not the one picked there, though the two are

@@ -2426,7 +2426,7 @@ fn numbered_sheet_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> 
 
 /// The id of the feature a face is numbered among the faces of (`F7:face:2` is 7): `None` for any
 /// other name.
-fn numbered_face_feature(name: &str) -> Option<u64> {
+pub(crate) fn numbered_face_feature(name: &str) -> Option<u64> {
     numbered_face_name(name)?.strip_prefix('F')?.parse().ok()
 }
 
@@ -2677,12 +2677,100 @@ fn settled_midsurface_face(st: &ModelState, name: &str, p: Vec3, hit: FaceHit) -
 /// What a feature on the Midsurface's sheet `hit` says when an edit put another of its sheets at
 /// the saved point `p`, or no farther from it, and the number alone chose between them.
 pub(crate) fn moved_sheet_note(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> Option<String> {
-    let (maker, SheetNow::Unsure) = midsurface_sheet_now(st, name, p, hit)? else { return None };
-    Some(format!(
-        "the sheets of {} moved, and another of them is now where `{}` was picked, or as near to it: check that this is still on the right sheet, and select the sheet again if it is not",
-        maker.name,
+    match midsurface_sheet_now(st, name, p, hit)? {
+        (maker, SheetNow::Unsure) => Some(doubtful_sheet(&maker.name, name)),
+        _ => None,
+    }
+}
+
+/// What is said of the sheet `name` of the Midsurface called `maker` where only its number was
+/// left to find it by.
+pub(crate) fn doubtful_sheet(maker: &str, name: &str) -> String {
+    format!(
+        "the sheets of {maker} moved, and another of them is now where `{}` was picked, or as near to it: check that this is still on the right sheet, and select the sheet again if it is not",
         quoted(name)
-    ))
+    )
+}
+
+/// The sheet of a Midsurface saved as `name` (`F3:face:0`) at the point `p`, found by its walls:
+/// `saved` are the two points on the walls of each sheet that the Midsurface was made with, and
+/// `now` where those are in this state, the walls found again by their own names. `None` where
+/// that does not tell, and the number and the point have to.
+///
+/// Both `saved` and `p` are of the design as it was drawn, whatever was edited since, so the sheet
+/// picked is the one halfway between the two walls that `p` was halfway between (#39192). The
+/// number, its place in the kernel's face order, may be another sheet's by now, and so may the
+/// place where `p` is. Two walls in line (two ribs, or a plate parted by a rib) have one halfway
+/// plane: there the number stands when it is of one of those sheets, and otherwise the one the
+/// point went to with its walls.
+///
+/// The number stands as well where its sheet still holds `p`: the sheet may have been picked after
+/// an edit had moved the walls. The boolean says that the number was right about the plane but
+/// that the point went to another sheet in it.
+pub(crate) fn midsurface_sheet_by_walls(
+    st: &ModelState,
+    body: Option<&str>,
+    name: &str,
+    p: Vec3,
+    saved: &[Vec3],
+    now: &[Vec3],
+) -> Option<(FaceHit, bool)> {
+    let fid = numbered_face_feature(name)?;
+    let of_maker = |b: &ModelBody| -> Vec<usize> {
+        let names = naming::names(b);
+        (0..names.faces.len()).filter(|&f| names.faces.get(f).is_some_and(|own| numbered_face_feature(own) == Some(fid))).collect()
+    };
+    let small = |b: &ModelBody| !b.body.is_mesh() && b.body.face_count() <= MAX_PROJECTION_RECOVERY_FACES;
+    let mut holders = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| small(b) && body.is_none_or(|owner| b.name == owner))
+        .map(|(i, b)| (i, b, of_maker(b)))
+        .filter(|(_, _, sheets)| !sheets.is_empty());
+    let (at, b, sheets) = holders.next()?;
+    if holders.next().is_some() || !p.is_finite() || saved.len() != now.len() {
+        return None;
+    }
+    let tol = saved_point_tolerance(b);
+    let on = |face: usize, q: Vec3| b.body.point_lies_on_face(face, q, tol).ok().flatten().is_some();
+    let names = naming::names(b);
+    let numbered = sheets.iter().copied().find(|&f| names.faces.get(f).is_some_and(|own| own == name));
+    if numbered.is_some_and(|f| on(f, p)) {
+        return None;
+    }
+    // Each sheet halfway between the walls the point was halfway between, and whether it reaches
+    // the place the point went to with them.
+    let mut found: Vec<(usize, bool)> = Vec::new();
+    for &face in &sheets {
+        let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, face) else { continue };
+        let (n, origin) = (normal.vec(), Vec3::from(point));
+        let above = |q: Vec3| (q - origin).dot(n);
+        for (was, is) in saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0) {
+            let ([a, c], [a_now, c_now]) = (*was, *is);
+            let between = above(a_now).abs() > tol && (above(a_now) + above(c_now)).abs() <= tol;
+            let picked = ((p - a).dot(n) + (p - c).dot(n)).abs() <= 2.0 * tol;
+            if between && picked && [a_now, c_now].into_iter().any(|q| on(face, q - n * above(q))) {
+                let reaches = on(face, p - n * above(p));
+                found.push((face, reaches));
+                break;
+            }
+        }
+    }
+    let hit = |face: usize| {
+        let (_, point) = nearest_on_face(&b.mesh(), face, p)?;
+        Some(FaceHit { body: at, face, point, verified: names.verified(face), on_point: false })
+    };
+    let mut reached = found.iter().filter(|(_, reaches)| *reaches).map(|(face, _)| *face);
+    let (first, second) = (reached.next(), reached.next());
+    match numbered.and_then(|f| found.iter().find(|(face, _)| *face == f)) {
+        Some(&(face, reaches)) => Some((hit(face)?, !reaches && first.is_some())),
+        None => match (found.as_slice(), first, second) {
+            ([(face, _)], ..) => Some((hit(*face)?, false)),
+            (_, Some(face), None) => Some((hit(face)?, false)),
+            _ => None,
+        },
+    }
 }
 
 /// Whether faces `f` and `g` of `b` both lie in planes, and those are not parallel.

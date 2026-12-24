@@ -30258,8 +30258,26 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             }
             (hit, ..) => hit,
         };
-        // A Midsurface's sheets are numbered: an edit can leave the number doubtful (#39192).
-        notes.extend(hit.as_ref().and_then(|hit| crate::name_lookup::moved_sheet_note(input, n, from, hit)));
+        // A Midsurface's sheets are numbered, and an edit can change their order: the walls a sheet
+        // is halfway between still tell which was picked (#39192).
+        let walls = crate::name_lookup::numbered_face_feature(n).and_then(|id| {
+            let maker = doc.feature(id).filter(|m| matches!(m.kind, FeatureKind::SurfaceMidsurface { .. }))?;
+            let now = state.named_faces.get(&id)?;
+            let found = crate::name_lookup::midsurface_sheet_by_walls(input, body, n, from, &maker.kind.face_points(), now)?;
+            Some((found, maker))
+        });
+        let hit = match walls {
+            Some(((found, doubtful), maker)) => {
+                if doubtful {
+                    notes.push(crate::name_lookup::doubtful_sheet(&maker.name, n));
+                }
+                Some(found)
+            }
+            None => {
+                notes.extend(hit.as_ref().and_then(|hit| crate::name_lookup::moved_sheet_note(input, n, from, hit)));
+                hit
+            }
+        };
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
             // such points named none (#12968), stays where it is: the name would move it into the
