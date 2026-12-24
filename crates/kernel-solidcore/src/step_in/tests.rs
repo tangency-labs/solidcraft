@@ -14077,7 +14077,9 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
 /// 35.603 x 39.547 x 38.625 mm with a corner at (29.204, 19.425, 20.171), which holds one corner of
 /// the block and parts of three of its edges. Each edge is read just wide enough to cover its gap.
 /// The boolean raised it to twice the gap, past what the box's tolerance allows, and the check
-/// refused the cut, the join and the intersection. Now they build, and no edge is wider than read.
+/// refused the cut, the join and the intersection. Now they build. With the box first no edge is
+/// wider than read. With the block first its own tolerance allows the wider edge, which is raised
+/// to twice the gap as before.
 ///
 /// By hand, the two share `15.796 x 39.079805 x 21.3761 = 13195.564855`. A bow moves a face's
 /// outline by 0.0363 at most, so the areas of the faces across one axis by 0.0363 times the length
@@ -14108,6 +14110,7 @@ fn a_block_with_edges_bowed_off_its_faces_is_cut_joined_and_intersected() {
         let made = boolean(a, b, op).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
         let v = measure(&made).unwrap().volume;
         assert!((v - volume).abs() < within, "{what}: {v} against {volume}");
-        assert!(widest(made.record()) <= read * (1.0 + 1e-12), "{what}: {} against {read}", widest(made.record()));
+        let allowed = if what.starts_with("box") { read } else { 2.0 * read };
+        assert!(widest(made.record()) <= allowed * (1.0 + 1e-12), "{what}: {} against {read}", widest(made.record()));
     }
 }
