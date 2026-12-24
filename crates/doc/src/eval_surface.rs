@@ -1401,7 +1401,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Ok(());
             }
             if !plain && tangent_end.is_none() {
-                if !sketch_only && let Some((body, corners)) = closed_edge_loft(st, f, sections, *continuity, *crown, doc)? {
+                let mut mixed = None;
+                if !sketch_only && let Some((body, corners)) = closed_edge_loft(st, f, sections, *continuity, *crown, doc, &mut mixed)? {
                     if corners {
                         append_warning(
                             warning,
@@ -1416,6 +1417,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     return Ok(());
                 }
                 loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                if let Some(note) = mixed {
+                    append_warning(warning, note);
+                }
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
@@ -3320,7 +3324,12 @@ fn loft_blend(
 }
 
 /// The surface through sections that all close, one of them at least a body's edges, and whether
-/// one has a corner. `None` when every section is open: those are blended as they are drawn.
+/// one has a corner. `None` where a section is open: they are blended as they are drawn, and where
+/// another section closes, `mixed` gets what to say of it.
+///
+/// # Errors
+/// An open section beside a closed one where a section is drawn in a 3D sketch: `loft_blend` does
+/// not take those together.
 fn closed_edge_loft(
     st: &ModelState,
     f: &Feature,
@@ -3328,6 +3337,7 @@ fn closed_edge_loft(
     continuity: [kernel::Continuity; 2],
     crown: [f64; 2],
     doc: &Document,
+    mixed: &mut Option<String>,
 ) -> Result<Option<(Body, bool)>> {
     /// A section read: a body with the points picked on its edges, or a sketch's curves with
     /// [`section_chords`] of a planar one.
@@ -3366,14 +3376,18 @@ fn closed_edge_loft(
             *closed = *closed || kernel::space_loft_section_meets(section);
         }
     }
-    // An open section has no place round a closed one to start at. Only this refuses the pair: to
-    // blend it as it is drawn instead, return `Ok(None)` here.
+    // An open section has no place round a closed one to start at. `loft_blend` joins the pair
+    // from where each is drawn, but not with a section of a 3D sketch: refused here, where the
+    // sections can be named.
     if let Some(first_open) = closed.iter().position(|c| !*c) {
-        return Err(DocError::Invalid(format!(
-            "the loft sections must be all open or all closed: section {} is open and section {} is closed. Close the open curve, or pick open curves for every section",
-            first_open.saturating_add(1),
-            first_closed.saturating_add(1)
-        )));
+        let which = format!("section {} is open and section {} is closed", first_open.saturating_add(1), first_closed.saturating_add(1));
+        if sections.iter().any(|s| section_in_space(st, s)) {
+            return Err(DocError::Invalid(format!(
+                "the loft sections must be all open or all closed: {which}. Close the open curve, or pick open curves for every section"
+            )));
+        }
+        *mixed = Some(format!("{which}, so the surface does not go all the way round. Close the open curve to make it go all the way round"));
+        return Ok(None);
     }
     let taken: Vec<kernel::ClosedLoftSection<'_, Body>> = read
         .iter()

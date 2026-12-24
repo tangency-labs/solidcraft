@@ -13838,30 +13838,49 @@ mod tests {
             }
         }
 
-        /// An open curve, flat or of a 3D sketch, has no way round to match a closed edge's. The
-        /// loft is refused in either order, says which section is open and what to do, and leaves no
-        /// body.
+        /// An open curve has no way round to match a closed edge's. A flat one is blended as it is
+        /// drawn, in either order, through both sections. The command says which section is open,
+        /// which is closed and what to do. One of a 3D sketch is refused with the same facts, and
+        /// leaves no body.
         #[test]
-        fn an_open_curve_and_a_closed_edge_are_refused() {
-            let (mut s, edge) = ring(HOME);
-            let flat = spline(&mut s, HOME, &[[0.0, 60.0], [65.0, 5.0], [5.0, -70.0]], false);
-            run(&mut s, "sketch.create3d", json!({"name": "Space"}));
-            let made = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[0, 60, 20], [65, 5, 30], [40, -50, 25], [5, -70, 20]]}));
-            run(&mut s, "sketch.finish", json!({}));
-            let space = json!({"sketch": "Space", "curves": made["curves"]});
-            for open in [&flat, &space] {
-                for g in ["g0", "g1"] {
-                    let cases = [
-                        ([open, &edge], ["g0", g], "section 1 is open and section 2 is closed"),
-                        ([&edge, open], [g, "g0"], "section 2 is open and section 1 is closed"),
-                    ];
-                    for (sections, ends, which) in cases {
-                        let e = loft(&mut s, sections, ends).expect_err("an open and a closed section").to_string();
-                        for says in ["all open or all closed", which, "Close the open curve"] {
-                            assert!(e.contains(says), "{ends:?} {sections:?}: {e}");
-                        }
-                        assert!(s.world_state().unwrap().body("L").is_none(), "{ends:?} {sections:?}");
+        fn a_flat_open_curve_and_a_closed_edge_build_with_a_warning_and_a_3d_one_is_refused() {
+            let through = [[0.0, 60.0], [65.0, 5.0], [5.0, -70.0]];
+            let mut held = through.map(|[x, y]| [x, y, 20.0]).to_vec();
+            held.extend(round(HOME, RIM));
+            for g in ["g0", "g1"] {
+                for edge_first in [false, true] {
+                    let (mut s, edge) = ring(HOME);
+                    let flat = spline(&mut s, HOME, &through, false);
+                    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+                    let made =
+                        run(&mut s, "sketch.spline3d.control_point", json!({"points": [[0, 60, 20], [65, 5, 30], [40, -50, 25], [5, -70, 20]]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    let space = json!({"sketch": "Space", "curves": made["curves"]});
+                    let mut build = |open: &Value| {
+                        if edge_first { loft(&mut s, [&edge, open], [g, "g0"]) } else { loft(&mut s, [open, &edge], ["g0", g]) }
+                    };
+                    let what = format!("{g}, edge first: {edge_first}");
+                    let which = if edge_first { "section 2 is open and section 1 is closed" } else { "section 1 is open and section 2 is closed" };
+
+                    let e = build(&space).expect_err("an open 3D curve and a closed edge").to_string();
+                    for says in ["all open or all closed", which, "Close the open curve"] {
+                        assert!(e.contains(says), "{what}: {e}");
                     }
+                    let reply = build(&flat).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let warning = reply["warning"].as_str().unwrap_or_default();
+                    for says in [which, "Close the open curve to make it go all the way round"] {
+                        assert!(warning.contains(says), "{what}: {reply}");
+                    }
+                    assert!(!warning.contains("must be"), "{what}: a loft that builds is not refused: {warning}");
+
+                    // One sheet, the only `L`, which does not close: four sides. Both sides that run
+                    // from the open curve's ends reach the edge where it starts, so three corners.
+                    let st = s.world_state().unwrap();
+                    assert_eq!(st.bodies.iter().filter(|b| b.name.starts_with('L')).count(), 1, "{what}");
+                    let sheet = st.body("L").unwrap().body.record();
+                    assert_eq!((sheet.faces.len(), sheet.edges.len(), sheet.vertices.len()), (1, 4, 3), "{what}");
+                    let off = furthest(&s, HOME, &held);
+                    assert!(off < SAMPLING, "{what}: a section is {off} off the sheet");
                 }
             }
         }
