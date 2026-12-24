@@ -8125,11 +8125,8 @@ mod strip_step {
         let made =
             round(part, side, B, order, turn, case.r).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         assert_definition(&what, &made, side, case.volume, 1e-5, case.vertices);
-        assert_eq!(
-            no_gouge(&what, part, side, B, case.r, &made),
-            supports,
-            "{what}"
-        );
+        let found = no_gouge(&what, part, side, B, case.r, &made);
+        assert!(on_supports(&found, supports), "{what}: {found:?}");
     }
 
     const SPLIT: [Support; 4] = [
@@ -8139,6 +8136,14 @@ mod strip_step {
         Support::Slant,
     ];
     const UNSPLIT: [Support; 3] = [Support::Wall, Support::Strip, Support::Slant];
+
+    /// Whether `made` is the round on `supports`. The strip's two faces U and L are one cylinder,
+    /// so the ball that rolls on S over both runs on one torus: its pieces over U and over L lie
+    /// on the same surface, and the blend may give them as one face or as two (since
+    /// solidcraft#35230 one, by the order of the picks). The body is the same.
+    fn on_supports(made: &[Support], supports: &[Support]) -> bool {
+        made == supports || (supports == SPLIT.as_slice() && made == UNSPLIT.as_slice())
+    }
 
     /// #24318, part 1. Past the chain's event the side rail of the round of S/U crosses the
     /// smooth edge L|P onto the slanted plane before the round's end on E. The round is built
@@ -8335,11 +8340,8 @@ mod strip_step {
         let made = round(part, side, case.chain, order, turn, case.r)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         assert_definition(&what, &made, side, case.volume, 1e-5, case.vertices);
-        assert_eq!(
-            no_gouge(&what, part, side, case.chain, case.r, &made),
-            supports,
-            "{what}"
-        );
+        let found = no_gouge(&what, part, side, case.chain, case.r, &made);
+        assert!(on_supports(&found, supports), "{what}: {found:?}");
     }
 
     /// The end face crosses the ball section at a smooth edge of the side once: the round
