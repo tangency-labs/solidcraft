@@ -1775,14 +1775,14 @@ fn a_hole_naming_no_body_snaps_onto_the_active_components_bodies() {
     assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole still names no bodies");
 }
 
-/// #34880 review: a `participants` list given empty is the hole's scope, as it is stored, ahead of
-/// `targets`. On the scene above (B in the root, A of part P 10 mm above it, the root active) the
-/// hole names no participants and targets A, from (10, 8, 40) with the origin offset (30, 20). It
-/// is stored naming no bodies, so it cuts the root's B, and it is placed on B: drilled at (30, 20)
-/// from B's top. Before, the placement took `targets`: the start went onto A's top, and the
-/// centre (30, 20), off A, was refused.
+/// #34880 review: a hole is placed on the bodies it is stored to cut. An empty `participants` names
+/// none, so the `targets` count, for both (#36994). On the scene above (B in the root, its top at
+/// z = 10, A of part P 10 mm above it, x from 0 to 20, the root active) the hole names no
+/// participants and targets A, from (10, 8, 40) with the origin offset (12, 25). It is stored cutting
+/// A and placed on A: drilled at (12, 25) from A's top, z = 30, and B is left whole. Placed as a hole
+/// that names no bodies, its start would go through to B's top.
 #[test]
-fn an_empty_participants_list_places_the_hole_on_the_bodies_it_is_stored_to_cut() {
+fn an_empty_participants_list_places_the_hole_on_the_targets_it_is_stored_to_cut() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "B"}));
     run(&mut s, "component.create", json!({"name": "P"}));
@@ -1791,11 +1791,13 @@ fn an_empty_participants_list_places_the_hole_on_the_bodies_it_is_stored_to_cut(
     let r = run(
         &mut s,
         "solid.hole",
-        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "participants": [], "targets": ["A"], "references": [{"origin": true, "offset": [30, 20]}]}),
+        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "participants": [], "targets": ["A"], "references": [{"origin": true, "offset": [12, 25]}]}),
     );
-    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
-    bore_at(&s, 30.0, 20.0, 10.0);
-    assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole is stored naming no bodies");
+    assert_eq!(r["changed_bodies"], json!(["A"]), "{r}");
+    bore_at(&s, 12.0, 25.0, 30.0);
+    assert_eq!(s.doc.features.last().unwrap().participants, ["A"], "the hole is stored cutting its target");
+    let b = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
+    assert!((b - 50.0 * 40.0 * 10.0).abs() < 1e-6, "B is not drilled: {b}");
 }
 
 /// Part P's plate A (20 x 40 x 10, made first) and the root's plate B (50 x 40 x 10), both from
