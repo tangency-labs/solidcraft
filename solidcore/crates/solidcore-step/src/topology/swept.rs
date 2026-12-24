@@ -978,9 +978,12 @@ pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurfa
     let (o, k) = (v3(axis.origin), v3(axis.direction).normalized()?);
     let centre = v3(position.origin);
     let ends = [v3(basis.point(lo)?), v3(basis.point(hi)?)];
+    // On the axis to a billionth of the ball, and to the rounding of coordinates as large as the
+    // ones subtracted: where along the axis its point was written does not matter otherwise.
+    let rounding = 16.0 * f64::EPSILON * (o.len() + centre.len() + radius);
     let on_axis = |p: Vec3| {
         let d = p - o;
-        (d - k * d.dot(k)).len() <= 1e-9 * (1.0 + d.len())
+        (d - k * d.dot(k)).len() <= 1e-9 * radius + rounding
     };
     if !(on_axis(centre) && ends.iter().all(|p| on_axis(*p))) {
         return None;

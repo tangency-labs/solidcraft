@@ -5966,6 +5966,29 @@ fn a_turned_half_circle_with_openings_beside_its_axis_is_the_ball_less_its_caps(
     }
 }
 
+/// A half circle turned about a line 0.0001 beside its ends is no ball: half a turn on, its middle
+/// is 0.0002 off one. It is told from a ball wherever along the line the axis was written.
+#[test]
+fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_written() {
+    let circle = Curve::Circle { position: Placement { origin: [0.0; 3], axis: [0.0, 1.0, 0.0], ref_direction: [1.0, 0.0, 0.0] }, radius: 6.5 };
+    let half = Curve::Trimmed {
+        basis: std::sync::Arc::new(circle),
+        trim_1: vec![crate::geom::Trim::Parameter(0.0)],
+        trim_2: vec![crate::geom::Trim::Parameter(PI)],
+        sense: true,
+        preference: crate::geom::TrimPreference::Parameter,
+    };
+    let is_ball = |along: f64, beside: f64| {
+        let axis = crate::geom::Axis1 { origin: [along, 0.0, beside], direction: [1.0, 0.0, 0.0] };
+        let turned = crate::geom::Surface::Revolution { profile: std::sync::Arc::new(half.clone()), axis };
+        swept::turned_ball(&turned, &swept::Extent::default(), 1e-7).is_some()
+    };
+    for along in [0.0, -40.0, 1e6] {
+        assert!(is_ball(along, 0.0), "about its ends, written at {along}");
+        assert!(!is_ball(along, 1e-4), "0.0001 beside them, written at {along}");
+    }
+}
+
 #[test]
 fn surfaces_of_extrusion_read_as_splines_or_cylinders() {
     // A half elliptic prism: the ellipse (6 by 3) from −y round +x to +y, extruded 5 up, cut
