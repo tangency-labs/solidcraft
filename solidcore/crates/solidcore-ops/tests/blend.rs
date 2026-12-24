@@ -7822,13 +7822,24 @@ fn plate_with(raised: Vec<Body>, cut: Vec<Body>) -> Body {
     b
 }
 
-/// The footprints of the bosses on the top z = 10 of [`plate_with`]'s plate, the top's front edge
-/// the one left out.
-fn footprints(b: &Body) -> Vec<[f64; 3]> {
+/// The footprints on the top z = 10 of [`plate_with`]'s plate, the top's front edge the one left
+/// out.
+fn all_footprints(b: &Body) -> solidcore_ops::BossFootprints {
     let order = b.own_order();
     let top = b.face_at(&order, [1.0, 1.0, 10.0], 1e-4).unwrap().unwrap();
     let front = edge_at(b, [20.0, 0.0, 10.0]);
     b.boss_footprints(&order, top, front).unwrap()
+}
+
+/// The footprints of the bosses with no hole in them alone.
+fn footprints(b: &Body) -> Vec<[f64; 3]> {
+    all_footprints(b).bosses
+}
+
+/// Whether `at` lies on the circle of `radius` round (`x`, `y`) in the plate's top.
+fn on_the_foot(at: [f64; 3], [x, y]: [f64; 2], radius: f64) -> bool {
+    let from_axis = (at[0] - x) * (at[0] - x) + (at[1] - y) * (at[1] - y);
+    (from_axis - radius * radius).abs() < 1e-6 && (at[2] - 10.0).abs() < 1e-6
 }
 
 /// A boss of radius 4 and height 4 on the axis x = 20, y = 15 of a plate's top, and a bore of
@@ -7931,6 +7942,64 @@ fn a_boss_with_a_hole_in_it_has_no_footprint_however_its_faces_are_split() {
         (12.0 - 1e-6..15.0 + 1e-6).contains(&left) && (25.0 - 1e-6..28.0 + 1e-6).contains(&right),
         "{found:?}"
     );
+}
+
+/// Steps on a boss are part of it, whatever they are: a step on a step, a cone, and a step whose
+/// own foot is rounded, whose edges turn in or run on smoothly. So is a round at the boss's foot,
+/// radius 0.5 round a boss of radius 4, which meets the plate 4.5 from the axis. A pocket whose
+/// rim is rounded has a loop as smooth as that one, and goes down from it: it is in neither list
+/// (tangency-labs/solidcraft#38278).
+#[test]
+fn a_boss_with_steps_or_a_rounded_foot_has_its_footprint() {
+    all_fixes();
+    let at = |z: f64, r: f64, h: f64| make_cylinder([20.0, 15.0, z], r, h).unwrap();
+    let boss = || at(9.0, 4.0, 5.0);
+    let cone = make_cone([20.0, 15.0, 14.0], 2.0, 1.0, 3.0).unwrap();
+    let stepped = plate_with(vec![boss(), at(13.0, 2.0, 4.0)], vec![]);
+    let rounded_step = rounded_together(&stepped, &[(&[[20.0, 13.0, 14.0]], 0.5)], "the step");
+    let plain = plate_with(vec![boss()], vec![]);
+    let rounded_foot = rounded_together(&plain, &[(&[[20.0, 11.0, 10.0]], 0.5)], "the foot");
+    let two_steps = vec![boss(), at(13.0, 2.0, 4.0), at(16.0, 1.0, 3.0)];
+    for (what, b, foot) in [
+        ("two steps", plate_with(two_steps, vec![]), 4.0),
+        ("a cone", plate_with(vec![boss(), cone], vec![]), 4.0),
+        ("a step with a rounded foot", rounded_step, 4.0),
+        ("a rounded foot", rounded_foot, 4.5),
+    ] {
+        let found = all_footprints(&b);
+        assert!(found.others.is_empty(), "{what}: {found:?}");
+        let [point] = found.bosses[..] else {
+            panic!("{what}: {found:?}")
+        };
+        assert!(on_the_foot(point, [20.0, 15.0], foot), "{what}: {found:?}");
+    }
+    let pin = make_cylinder([33.0, 15.0, 9.0], 2.0, 3.0).unwrap();
+    let pocketed = plate_with(vec![pin], vec![at(6.0, 4.0, 5.0)]);
+    let pocketed = rounded_together(&pocketed, &[(&[[20.0, 11.0, 10.0]], 0.5)], "the rim");
+    let found = all_footprints(&pocketed);
+    let [point] = found.bosses[..] else {
+        panic!("the pin alone: {found:?}")
+    };
+    assert!(on_the_foot(point, [33.0, 15.0], 2.0), "{found:?}");
+    assert!(found.others.is_empty(), "a pocket is no boss: {found:?}");
+}
+
+/// A bored boss beside a plain pin and a hole right through the plate: the pin's footprint may be
+/// closed, the bored boss's is named apart, and the hole is in neither list.
+#[test]
+fn a_bored_boss_beside_a_plain_one_is_named_apart() {
+    all_fixes();
+    let upright = |x: f64, z: f64, r: f64, h: f64| make_cylinder([x, 15.0, z], r, h).unwrap();
+    let b = plate_with(
+        vec![upright(20.0, 9.0, 4.0, 5.0), upright(33.0, 9.0, 2.0, 3.0)],
+        vec![upright(20.0, 11.0, 2.0, 5.0), upright(7.0, -1.0, 2.0, 12.0)],
+    );
+    let found = all_footprints(&b);
+    let ([pin], [bored]) = (&found.bosses[..], &found.others[..]) else {
+        panic!("{found:?}")
+    };
+    assert!(on_the_foot(*pin, [33.0, 15.0], 2.0), "{found:?}");
+    assert!(on_the_foot(*bored, [20.0, 15.0], 4.0), "{found:?}");
 }
 
 /// A boss of 70 sides has 71 faces beside the plate's 6, more than the 64 the walk over them once

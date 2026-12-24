@@ -168,8 +168,34 @@ pub fn is_knife_edge(
 /// `SM_ERR` for an edge with no loop edge use on the material side; those of the
 /// sector test.
 pub fn is_concave_edge(k: &Kernel, target: &mut Brep, edge_id: EdgeId) -> Result<bool> {
+    turns_out_by_no_more(k, target, edge_id, 0.0)
+}
+
+/// [`is_concave_edge`], or an edge its faces meet at smoothly: whether at no sample the faces
+/// turn away from each other by more than `smooth_deg` degrees, as at a cliff's rim.
+///
+/// # Errors
+///
+/// Those of [`is_concave_edge`].
+pub fn is_concave_or_smooth_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    edge_id: EdgeId,
+    smooth_deg: f64,
+) -> Result<bool> {
+    turns_out_by_no_more(k, target, edge_id, smooth_deg)
+}
+
+/// `IsConvexRadialSector(10)` of the edge's first use on the material side, `tol_deg` its
+/// tolerance.
+fn turns_out_by_no_more(
+    k: &Kernel,
+    target: &mut Brep,
+    edge_id: EdgeId,
+    tol_deg: f64,
+) -> Result<bool> {
     match material_use(target, edge_id)? {
-        Some(use_) => eu2::is_convex_radial_sector(k, target, use_, 10, false, 0.0),
+        Some(use_) => eu2::is_convex_radial_sector(k, target, use_, 10, false, tol_deg),
         None => Err(SolidError::blend_solver(
             OP,
             SolverFailure::EdgeBoundsNoMaterial { edge: edge_id },

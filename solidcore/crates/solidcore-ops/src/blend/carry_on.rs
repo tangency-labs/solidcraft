@@ -25,6 +25,17 @@ pub enum CarryOnBool {
     Intersect,
 }
 
+/// A carried face's sheet as [`carry_on`] keeps the added material over it
+/// ([`CarryOnOps::face_sheet`]).
+#[derive(Clone, Debug)]
+pub struct FaceOutline<B> {
+    /// The sheet, the footprints of the bosses standing on the face closed.
+    pub sheet: B,
+    /// Where bosses are closed in `sheet` and something else standing on the face is not (a boss
+    /// with a hole in it): the face's own sheet, and the one with those footprints closed too.
+    pub left_out: Option<[B; 2]>,
+}
+
 /// The operations [`carry_on`] and [`fill_past_rim`] run on an application's bodies. `body` in
 /// each step is the body the blend was asked on.
 pub trait CarryOnOps {
@@ -70,11 +81,17 @@ pub trait CarryOnOps {
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
     /// The sheet of the asked body's face `face`, the footprints of the bosses standing on it
-    /// closed ([`crate::Body::boss_footprints`]): a round runs on above a boss it covers.
+    /// closed ([`crate::Body::boss_footprints`]): a round runs on above a boss it covers. With
+    /// it, where one is closed and another left out, what [`FaceOutline::left_out`] holds.
     ///
     /// # Errors
     /// The application's.
-    fn face_sheet(&self, face: usize) -> Result<Self::Body, Self::Error>;
+    fn face_sheet(&self, face: usize) -> Result<FaceOutline<Self::Body>, Self::Error>;
+    /// The separate solids of `b`, one body each.
+    ///
+    /// # Errors
+    /// The application's.
+    fn lumps(&self, b: &Self::Body) -> Result<Vec<Self::Body>, Self::Error>;
     /// One sheet of the asked body's faces `faces`.
     ///
     /// # Errors
@@ -139,6 +156,9 @@ pub enum StepCause<E> {
     Kernel(crate::Error),
     /// The result has no more material than the asked body.
     AddsNone,
+    /// The added material covers a boss whose footprint can't be closed (it has a hole in it),
+    /// and would have a hollow above it.
+    CoversLeftOut,
 }
 
 /// A step of [`carry_on`] or [`fill_past_rim`] that failed: what the step does, and why.
@@ -227,6 +247,31 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
         .any(|s| matches!(ops.boolean(added, s, CarryOnBool::Intersect), Ok(Some(_))))
 }
 
+/// Whether the added material `fill` covers a boss left out of `kept`, the carried face's outline
+/// as a prism; `all` is the prism with those bosses' footprints closed too. It covers one where a
+/// solid of it lies partly over the boss's footprint and partly beside it: cut at `kept` it would
+/// have a wall there, and a hollow above the boss. Beside a boss that stands out of the round the
+/// added material ends at the boss, and what the round fills inside its bore lies over the
+/// footprint whole, apart from the rest: neither covers it.
+fn covers_left_out<O: CarryOnOps>(
+    ops: &O,
+    fill: &O::Body,
+    kept: &O::Body,
+    all: &O::Body,
+) -> Result<bool, O::Error> {
+    let Some(over) = ops.boolean(all, kept, CarryOnBool::Cut)? else {
+        return Ok(false);
+    };
+    for lump in ops.lumps(fill)? {
+        if ops.boolean(&lump, &over, CarryOnBool::Intersect)?.is_some()
+            && ops.boolean(&lump, &over, CarryOnBool::Cut)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
 /// built with that face carried on, for each of `found` (the edge's carried faces, as
 /// [`super::carried_faces`] gives them) in turn until one builds: `blend` of the edge on `body`
@@ -246,8 +291,14 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
 /// ([`fills_behind_other`]), gives way to the next. `Ok(None)` where no face builds and none
 /// failed at a later step.
 ///
+/// Where the face's outline has bosses closed and another left out (it has a hole in it), a
+/// blend that covers the one left out ([`covers_left_out`]) is refused, and no further face is
+/// tried: with every boss open, the outline gave a hollow above each covered one, or no body.
+/// Where that can't be told, the face's own outline is kept to, every boss open.
+///
 /// # Errors
-/// The first face's failed step, where every face failed and one did so at a later step.
+/// The first face's failed step, where every face failed and one did so at a later step;
+/// [`StepCause::CoversLeftOut`].
 pub fn carry_on<O: CarryOnOps>(
     ops: &O,
     body: &O::Body,
@@ -289,7 +340,7 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&rounded, &carried, CarryOnBool::Cut)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let sheet = ops
+        let outline = ops
             .face_sheet(c.face)
             .map_err(failed("taking the flat face's sheet"))?;
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
@@ -302,9 +353,26 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
-        let prism = ops
-            .thicken_both_sides(&sheet, room.thickness)
-            .map_err(failed("thickening the flat face's sheet"))?;
+        let thickened = |sheet: &O::Body| {
+            ops.thicken_both_sides(sheet, room.thickness)
+                .map_err(failed("thickening the flat face's sheet"))
+        };
+        let mut prism = thickened(&outline.sheet)?;
+        if let Some([own, all]) = &outline.left_out {
+            let covers = ops
+                .thicken_both_sides(all, room.thickness)
+                .and_then(|all| covers_left_out(ops, &fill, &prism, &all));
+            match covers {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(Some(StepFailure {
+                        what: "keeping the added material within the face's outline",
+                        cause: StepCause::CoversLeftOut,
+                    }))
+                }
+                Err(_) => prism = thickened(own)?,
+            }
+        }
         // Past the edge's line the fill stands over the other face, not over the flat face's
         // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
         let what = "building the box past the edge's line";
@@ -387,6 +455,7 @@ pub fn carry_on<O: CarryOnOps>(
         match carry(c) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}
+            Err(Some(f)) if matches!(f.cause, StepCause::CoversLeftOut) => return Err(f),
             Err(Some(f)) => {
                 first.get_or_insert(f);
             }

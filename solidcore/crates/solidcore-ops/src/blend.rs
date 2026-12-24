@@ -134,9 +134,10 @@ mod round_into_wall;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::BandFeatureKind;
+pub use boss_footprints::BossFootprints;
 pub use carry_on::{
-    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
-    StepFailure,
+    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, FaceOutline,
+    StepCause, StepFailure,
 };
 pub use past_voids::with_voids_kept;
 pub use resize::{

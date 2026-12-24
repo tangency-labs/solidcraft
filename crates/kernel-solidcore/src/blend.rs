@@ -808,18 +808,29 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::boolean(a, b, op)
     }
 
-    fn face_sheet(&self, face: usize) -> Result<Body> {
+    fn face_sheet(&self, face: usize) -> Result<solidcore_ops::FaceOutline<Body>> {
         let (rec, e) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
         // the footprints of bosses closed: the round runs on above one it covers (#38278)
         let what = "checking what stands on the carried face";
         let form = self.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
-        let bosses = form.0.boss_footprints(&form.1, face, e).map_err(|err| crate::body::ops_failure(what, err))?;
-        if bosses.is_empty() {
-            // the face itself, by its index, for its sheet
-            return crate::surfaces::taken(self.body, &rec.rec, &[(face, false)]);
+        let found = form.0.boss_footprints(&form.1, face, e).map_err(|err| crate::body::ops_failure(what, err))?;
+        // the face itself, by its index, for its sheet
+        let own = || crate::surfaces::taken(self.body, &rec.rec, &[(face, false)]);
+        if found.bosses.is_empty() {
+            return Ok(solidcore_ops::FaceOutline { sheet: own()?, left_out: None });
         }
-        let at: Vec<Vec3> = bosses.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
-        crate::surface_untrim::untrim(self.body, face, crate::UntrimHoles::At(&at), false, false)
+        let mut at: Vec<Vec3> = found.bosses.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+        let closed = |at: &[Vec3]| crate::surface_untrim::untrim(self.body, face, crate::UntrimHoles::At(at), false, false);
+        let sheet = closed(&at)?;
+        if found.others.is_empty() {
+            return Ok(solidcore_ops::FaceOutline { sheet, left_out: None });
+        }
+        at.extend(found.others.iter().map(|&[x, y, z]| Vec3::new(x, y, z)));
+        Ok(solidcore_ops::FaceOutline { sheet, left_out: Some([own()?, closed(&at)?]) })
+    }
+
+    fn lumps(&self, b: &Body) -> Result<Vec<Body>> {
+        b.lumps()
     }
 
     fn faces_sheet(&self, faces: &[usize]) -> Result<Body> {
@@ -874,6 +885,11 @@ fn failed_step(f: solidcore_ops::StepFailure<KernelError>) -> FailedStep {
         solidcore_ops::StepCause::Kernel(err) => because(KernelError::Failed(err.to_string())),
         solidcore_ops::StepCause::Nothing => (f.what, "it gave no body".to_owned(), None),
         solidcore_ops::StepCause::AddsNone => (f.what, "it adds none".to_owned(), None),
+        solidcore_ops::StepCause::CoversLeftOut => (
+            f.what,
+            "it covers a boss with a hole in it, or one that joins the part elsewhere too, and would leave a hollow above that boss".to_owned(),
+            None,
+        ),
     }
 }
 
