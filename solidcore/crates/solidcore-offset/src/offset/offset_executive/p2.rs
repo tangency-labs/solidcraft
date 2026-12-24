@@ -141,6 +141,47 @@ fn face_trims(
     Ok(out)
 }
 
+/// Not upstream (#37063): the tolerances of the edges of face `f` and of their vertices, for
+/// [`put_tolerances_back`].
+fn tolerances_beside(b: &Brep, f: FaceId) -> Result<(Vec<(EdgeId, f64)>, Vec<(VertexId, f64)>)> {
+    let mut edges = Vec::new();
+    let mut vertices = Vec::new();
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        edges.push((e, b.edge(e)?.tolerance));
+        for v in [
+            crate::topology::edge::start_vertex(b, e)?,
+            crate::topology::edge::end_vertex(b, e)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            vertices.push((v, b.vertex(v)?.tolerance));
+        }
+    }
+    Ok((edges, vertices))
+}
+
+/// Not upstream (#37063): the tolerances of [`tolerances_beside`] again where a trim dropped on a
+/// face's extension raised them past what the check accepts. That trim is gone once the face is
+/// moved, and the check measures the gap of the one that takes its place.
+fn put_tolerances_back(
+    b: &mut Brep,
+    (edges, vertices): &(Vec<(EdgeId, f64)>, Vec<(VertexId, f64)>),
+) -> Result<()> {
+    use crate::topology::edgeuse::p3::raise_leaves_a_limit;
+    for &(e, was) in edges {
+        if raise_leaves_a_limit(b, was, b.edge(e)?.tolerance) {
+            b.edge_mut(e)?.tolerance = was;
+        }
+    }
+    for &(v, was) in vertices {
+        if raise_leaves_a_limit(b, was, b.vertex(v)?.tolerance) {
+            b.vertex_mut(v)?.tolerance = was;
+        }
+    }
+    Ok(())
+}
+
 /// Not upstream (#26520): attaches each of `trims` ([`face_trims`]) to its edge use again,
 /// raising no tolerance: each was attached, and its edge raised for it, before.
 ///
@@ -5062,6 +5103,7 @@ impl OffsetExecutive {
                     )??;
                 put_trims_back(&mut temporary, &kept_trims)?;
                 put_trims_back(&mut temporary, &extension_trims)?;
+                let within = tolerances_beside(&temporary, id)?;
                 let trim_domain =
                     crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
                         kernel,
@@ -5072,6 +5114,7 @@ impl OffsetExecutive {
                         false,
                     )?
                     .domain;
+                put_tolerances_back(&mut temporary, &within)?;
                 let original_surface =
                     present(original_surface, OP_EXTENDED, OLD_SURFACE_NOT_KEPT)?;
                 let round_trims = if self.has_thread_reach()
