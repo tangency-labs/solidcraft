@@ -30,7 +30,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
-use crate::offset::offset_executive::reach::smooth_openings;
+use crate::offset::offset_executive::reach::{smooth_openings, SmoothOpening};
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
@@ -321,6 +321,51 @@ impl FaceSet {
         }
         let (r, _) = self.nearest(k, live, p)?;
         Ok(r.is_finite() && r >= h)
+    }
+
+    /// The faces nearer to `p` than `h`, each with its nearest point. A face whose solve ends in
+    /// an operation failure is skipped, as in `nearest`.
+    fn nearer_than(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+    ) -> Result<Vec<(FaceId, Point3)>> {
+        let mut found = Vec::new();
+        for ((&f, shape), bx) in self.faces.iter().zip(&self.shapes).zip(&self.boxes) {
+            if box_distance(bx, p) >= h {
+                continue;
+            }
+            match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
+                Ok(c) if c.distance < h => found.push((f, c.point)),
+                Err(e) if !e.is_operation_failure() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and every one of them
+    /// only at an edge where it runs into an open face, one of `smooth` ([`on_smooth_rim`]).
+    #[allow(clippy::too_many_arguments)]
+    fn thin_out(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+        smooth: &[SmoothOpening],
+        within: f64,
+    ) -> Result<bool> {
+        let near = self.nearer_than(k, live, p, h)?;
+        for &(f, foot) in &near {
+            if !on_smooth_rim(k, b, smooth, f, foot, within)? {
+                return Ok(false);
+            }
+        }
+        Ok(!near.is_empty())
     }
 }
 
@@ -831,6 +876,10 @@ pub(crate) fn opening_lost(
 /// is not open. A hollow has sharp corners, so each of its points is the wall or more from all
 /// of them. Where a wall of it is cut in the wrong place, the piece too many ends nearer.
 ///
+/// Where a wall runs smoothly into an open face, as a round into an open side, the hollow ends
+/// square to that face along their common edge and the wall there thins out to nothing. So a
+/// point of the hollow whose nearest point on a wall is on such an edge may be nearer.
+///
 /// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
 /// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
 /// the hollow's. `false` where one of them cannot be measured.
@@ -851,6 +900,11 @@ pub(crate) fn wall_kept(
         }
     }
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let smooth = match smooth_openings(k, &mut read, open, SMOOTH_RIM) {
+        Ok(found) => found,
+        Err(e) if e.is_operation_failure() => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let query = BrepQuery::of_brep(&read);
     let identity = query.effective_identity();
     let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
@@ -870,7 +924,10 @@ pub(crate) fn wall_kept(
         let mut points = edge_points(k, made, f)?;
         points.push(inside);
         for p in points {
-            if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+            if walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+                continue;
+            }
+            if !walls.thin_out(k, b, &objects, p, wall - on, &smooth, on)? {
                 return Ok(false);
             }
         }
@@ -888,12 +945,43 @@ pub(crate) fn wall_kept(
         for p in edge_points(k, b, f)? {
             k.check_cancelled(OP)?;
             // (a point of an edge the opening shares is a point of the wall like any other)
-            if !hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+            if hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+                continue;
+            }
+            let near = hollow.nearer_than(k, &result_objects, p, wall - on)?;
+            if near.is_empty() {
                 return Ok(false);
+            }
+            for (_, q) in near {
+                if !walls.thin_out(k, b, &objects, q, wall - on, &smooth, on)? {
+                    return Ok(false);
+                }
             }
         }
     }
     Ok(true)
+}
+
+/// The angle in degrees up to which [`wall_kept`] takes a wall as running smoothly into an open
+/// face.
+const SMOOTH_RIM: f64 = 0.1;
+
+/// Whether `foot`, a point of the wall `f` of `b`, lies to `within` on an edge where that wall
+/// runs into an open face, one of `smooth`.
+fn on_smooth_rim(
+    k: &Kernel,
+    b: &Brep,
+    smooth: &[SmoothOpening],
+    f: FaceId,
+    foot: Point3,
+    within: f64,
+) -> Result<bool> {
+    for at in smooth.iter().filter(|at| at.wall == f) {
+        if closest_point(k, b, at.edge, foot)?.is_some_and(|c| c.distance <= within) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.
