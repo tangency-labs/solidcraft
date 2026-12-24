@@ -35,7 +35,9 @@ use solidcraft_ui_egui::SolveApp;
 use solidcraft_ui_egui::prefs::SpaceMouseDriver;
 #[cfg(target_os = "linux")]
 use solidcraft_ui_egui::space_mouse::DriversPresent;
-use solidcraft_ui_egui::space_mouse::{Axes, AxisRule, Calibration, DriverMapping, WheelGuard, calibrated, calibration, navigate_frame};
+use solidcraft_ui_egui::space_mouse::{
+    Axes, AxisRule, Calibration, DriverMapping, Settle, WheelGuard, calibration, moving_as_navigated, navigate_frame,
+};
 
 /// The fastest the window repaints for the device's reports: a device sends them faster than anyone
 /// sees, and each one used to be a frame of its own.
@@ -43,9 +45,34 @@ const REPAINT_EVERY: Duration = Duration::from_millis(16);
 
 const STALE_AFTER: Duration = Duration::from_millis(150);
 /// How long a held (spacenavd) reading that is nearly at rest may go without a new record before
-/// it reads as rest: spacenavd sends no final record when the cap springs back, only the last
-/// small leftover. Longer than `STALE_AFTER` so a light, steady hold gets a moment before it ends.
-const HELD_SETTLE_AFTER: Duration = Duration::from_millis(500);
+/// it reads as rest, when its last record didn't come as the cap sprang back: spacenavd sends no
+/// final record when the cap springs back, only the last small leftover, and a release is told
+/// apart by its fall (`RELEASED_SETTLE_AFTER`). This is the fallback for a leftover whose fall wasn't
+/// seen; a light, steady hold that sends nothing new for this long ends with it, so it is long
+/// enough not to cut a hold (it was half a second, which cut slow, steady moves short: #32226).
+const HELD_SETTLE_AFTER: Duration = Duration::from_millis(1000);
+/// How long a held reading whose last record came as the cap sprang back towards rest
+/// (`Reading::released`) may go without a new record before it reads as rest: the leftover of a
+/// release drifts only briefly.
+const RELEASED_SETTLE_AFTER: Duration = Duration::from_millis(100);
+/// How far back the records go that a record's fall is measured against (`Reading::note_held`): a
+/// cap let go springs back to rest in a few tens of milliseconds, a hand easing off takes longer.
+#[cfg(target_os = "linux")]
+const RELEASE_WINDOW: Duration = Duration::from_millis(200);
+/// A held record smaller than this many tenths of the largest record of the `RELEASE_WINDOW` before
+/// it came as the cap sprang back. The last records of real releases fell to under half of what was
+/// held (tangency-labs/solidcraft#3523: 129 at most, after full pushes); a hand holding steady
+/// wavers by far less.
+#[cfg(target_os = "linux")]
+const RELEASE_FALL_TENTHS: u32 = 6;
+/// How many held records `Reading::recent` keeps: more than the `RELEASE_WINDOW` holds at
+/// spacenavd's rate while the cap moves.
+#[cfg(target_os = "linux")]
+const RECENT_RECORDS: usize = 32;
+/// The longest the frame's mean of the reading reaches back (`Reading::take_mean`): after a longer
+/// gap (the window idle while the cap rested) only what came since counts, so the first frame of a
+/// push is not diluted by the rest before it.
+const MEAN_WINDOW: Duration = Duration::from_millis(50);
 /// How far from rest (raw units, full deflection is 350) every axis of a held reading must be for
 /// it to settle. The dead zone is 20, but the last records of real releases reach 129 on one axis
 /// (tangency-labs/solidcraft#3523), so this sits well above it. A firmer push is a deliberate
@@ -267,8 +294,9 @@ struct Reading {
     /// The source sends a record only when the values change, so a reading stays until the next
     /// one: a steady hold can go seconds without one. It never says when the cap springs back,
     /// though, so a reading within `HELD_SETTLE_BAND` of rest on every axis settles after
-    /// `HELD_SETTLE_AFTER`. A HID device repeats its report while the cap is held, so it ages out
-    /// per axis instead.
+    /// `RELEASED_SETTLE_AFTER` when its last record came as the cap sprang back (`released`), else
+    /// after `HELD_SETTLE_AFTER`. A HID device repeats its report while the cap is held, so it ages
+    /// out per axis instead.
     held: bool,
     /// The buttons that are down, by number from 1 (spacenavd's, which count from 0, plus one).
     buttons: ButtonSet,
@@ -295,6 +323,24 @@ struct Reading {
     /// Which connection of the reader this reading belongs to; it changes at every connect, so a look
     /// that missed a whole disconnect and reconnect of the same device can tell it was one.
     generation: u32,
+    /// The reading over the whole frame, not only its last report (#32226): each axis's value summed
+    /// over time (raw units × seconds) from its `mean_from`, counted up to `counted_from`
+    /// (`take_mean`). A device reports several times between two frames, and the last report alone
+    /// carried its noise straight into the frame's motion. `since` is when the frame's mean began.
+    sum: [f64; 6],
+    counted_from: [Instant; 6],
+    since: Instant,
+    /// Where each axis's mean starts: `None` until the axis has reported since the source connected,
+    /// as the 0 it starts at is no reading of the device's; a device resting at 100 would average
+    /// that 0 into its first frame and move the view (#32226).
+    mean_from: [Option<Instant>; 6],
+    /// The size of the last held records (their largest axis, raw units) and when each came, newest
+    /// last, to tell a release (the cap springing back) from a hold (`note_held`).
+    #[cfg(target_os = "linux")]
+    recent: [Option<(Instant, u16)>; RECENT_RECORDS],
+    /// The held reading's last record came as the cap sprang back towards rest: let go, not held, so
+    /// its leftover settles after `RELEASED_SETTLE_AFTER`.
+    released: bool,
 }
 
 impl Reading {
@@ -334,7 +380,111 @@ impl Reading {
             arrived: false,
             buttons_known: true,
             generation: 0,
+            sum: [0.0; 6],
+            counted_from: [now; 6],
+            since: now,
+            mean_from: [None; 6],
+            #[cfg(target_os = "linux")]
+            recent: [None; RECENT_RECORDS],
+            released: false,
         }
+    }
+
+    /// A new value of one axis (0 to 5: X, Y, Z, Rx, Ry, Rz), arrived at `now`: the old value is
+    /// counted into the frame's mean up to `now` (from the axis's first report on), and the axis is
+    /// fresh.
+    fn record(&mut self, axis: usize, value: i16, now: Instant) {
+        if now.saturating_duration_since(self.since) > MEAN_WINDOW {
+            self.restart_mean(now);
+        }
+        self.count_until(axis, now);
+        if let (Some(from), Some(&counted)) = (self.mean_from.get_mut(axis), self.counted_from.get(axis))
+            && from.is_none()
+        {
+            *from = Some(counted);
+        }
+        let mut values: [i16; 6] = self.axes.into();
+        if let (Some(slot), Some(at)) = (values.get_mut(axis), self.at.get_mut(axis)) {
+            *slot = value;
+            *at = now;
+        }
+        self.axes = values.into();
+    }
+
+    /// A new value of all six axes, arrived at `now` ([`Reading::record`]). Only the spacenavd, smed
+    /// and 3Dconnexion driver paths send all six together; Windows reads per axis, so there it
+    /// would be dead code (#34814).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn record_all(&mut self, axes: Axes, now: Instant) {
+        let values: [i16; 6] = axes.into();
+        for (axis, value) in values.into_iter().enumerate() {
+            self.record(axis, value, now);
+        }
+    }
+
+    /// Counts axis `axis`'s value into the sum up to `now`, once the axis has reported.
+    fn count_until(&mut self, axis: usize, now: Instant) {
+        let values: [i16; 6] = self.axes.into();
+        let reported = self.mean_from.get(axis).is_some_and(Option::is_some);
+        if let (Some(&value), Some(sum), Some(from)) = (values.get(axis), self.sum.get_mut(axis), self.counted_from.get_mut(axis)) {
+            if reported {
+                *sum += f64::from(value) * now.saturating_duration_since(*from).as_secs_f64();
+            }
+            *from = (*from).max(now);
+        }
+    }
+
+    /// Starts the frame's mean afresh at `now`.
+    fn restart_mean(&mut self, now: Instant) {
+        self.sum = [0.0; 6];
+        self.counted_from = [now; 6];
+        self.since = now;
+        self.mean_from = self.mean_from.map(|from| from.map(|_| now));
+    }
+
+    /// The mean of each axis over the time since the frame last took it (at most `MEAN_WINDOW` back),
+    /// and the start of the next frame's: what the device reported over the frame, every report
+    /// weighted by how long it stood, rather than whichever report came last. An axis with no time
+    /// yet, or no report since the source connected: its latest value.
+    ///
+    /// The frame's clock is read before it takes the reading's lock, so a report may have come
+    /// after `now`: the mean then runs to that report, so the time summed and the time divided by
+    /// are the same, and the next frame's mean never starts before a report already counted.
+    fn take_mean(&mut self, now: Instant) -> Axes {
+        let now = self.counted_from.iter().fold(now, |now, &at| now.max(at));
+        for axis in 0..6 {
+            self.count_until(axis, now);
+        }
+        let latest: [i16; 6] = self.axes.into();
+        let mean: [i16; 6] = std::array::from_fn(|axis| {
+            let span = self.mean_from[axis].map_or(0.0, |from| now.saturating_duration_since(from).as_secs_f64());
+            // Within the values summed, so within i16.
+            if span > 0.0 { (self.sum[axis] / span).round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16 } else { latest[axis] }
+        });
+        self.restart_mean(now);
+        mean.into()
+    }
+
+    /// Notes a held record of `axes` arriving at `now`, and returns whether it came as the cap sprang
+    /// back towards rest: smaller than `RELEASE_FALL_TENTHS` of the largest record of the
+    /// `RELEASE_WINDOW` before it.
+    #[cfg(target_os = "linux")]
+    fn note_held(&mut self, axes: Axes, now: Instant) -> bool {
+        let values: [i16; 6] = axes.into();
+        let size = values.iter().map(|value| value.unsigned_abs()).max().unwrap_or(0);
+        let peak = self
+            .recent
+            .iter()
+            .flatten()
+            .filter(|(at, _)| now.saturating_duration_since(*at) <= RELEASE_WINDOW)
+            .map(|&(_, size)| size)
+            .max()
+            .unwrap_or(0);
+        self.recent.rotate_left(1);
+        if let Some(last) = self.recent.last_mut() {
+            *last = Some((now, size));
+        }
+        u32::from(size) * 10 < u32::from(peak) * RELEASE_FALL_TENTHS
     }
 
     /// The axes at `now`. One with nothing fresh reads as `rest`: the device's own rest when it
@@ -355,7 +505,9 @@ impl Reading {
             let values = axes.translation.into_iter().chain(axes.rotation);
             let rests = rest.translation.into_iter().chain(rest.rotation);
             let near_rest = band.is_some_and(|band| values.zip(rests).all(|(value, rest)| value.abs_diff(rest) <= band));
-            if near_rest && now.duration_since(self.at[0]) >= HELD_SETTLE_AFTER {
+            // A cap that sprang back is let go and settles at once; anything else may be a hold.
+            let after = if self.released { RELEASED_SETTLE_AFTER } else { HELD_SETTLE_AFTER };
+            if near_rest && now.duration_since(self.at[0]) >= after {
                 return rest;
             }
         } else {
@@ -403,11 +555,9 @@ fn is_3d_mouse(info: &DeviceInfo) -> bool {
 /// wired devices) or one (its wireless ones and most homemade devices).
 fn decode_report(report: &[u8], layout: Layout, reading: &mut Reading, now: Instant) -> bool {
     let Some(decoded) = layout.decode(report) else { return false };
-    let values = reading.axes.translation.iter_mut().chain(reading.axes.rotation.iter_mut());
-    for ((value, at), new) in values.zip(reading.at.iter_mut()).zip(decoded.axes) {
+    for (axis, new) in decoded.axes.into_iter().enumerate() {
         if let Some(new) = new {
-            *value = new;
-            *at = now;
+            reading.record(axis, new, now);
         }
     }
     // A report that carries buttons says which are down, all up included.
@@ -439,8 +589,16 @@ fn publish(ctx: &Context, shared: &Mutex<Reading>, layout: Layout, report: &[u8]
 /// Publishes the cap's position from spacenavd.
 #[cfg(target_os = "linux")]
 fn publish_held(ctx: &Context, shared: &Mutex<Reading>, axes: Axes) {
+    publish_held_at(ctx, shared, axes, Instant::now());
+}
+
+/// [`publish_held`] for a record that arrived at `now`.
+#[cfg(target_os = "linux")]
+fn publish_held_at(ctx: &Context, shared: &Mutex<Reading>, axes: Axes, now: Instant) {
     if let Ok(mut reading) = shared.lock() {
         reading.heard();
+        let released = reading.note_held(axes, now);
+        reading.record_all(axes, now);
         *reading = Reading {
             device: reading.device,
             axes,
@@ -452,7 +610,13 @@ fn publish_held(ctx: &Context, shared: &Mutex<Reading>, axes: Axes) {
             lock: reading.lock,
             arrived: true,
             generation: reading.generation,
-            ..Reading::new(Instant::now())
+            sum: reading.sum,
+            counted_from: reading.counted_from,
+            since: reading.since,
+            mean_from: reading.mean_from,
+            recent: reading.recent,
+            released,
+            ..Reading::new(now)
         };
         ctx.request_repaint_after(REPAINT_EVERY);
     }
@@ -481,8 +645,7 @@ fn publish_button(ctx: &Context, shared: &Mutex<Reading>, button: u32, down: boo
 #[cfg(target_os = "linux")]
 fn publish_smed_motion(ctx: &Context, shared: &Mutex<Reading>, axes: Axes) {
     if let Ok(mut reading) = shared.lock() {
-        reading.axes = axes;
-        reading.at = [Instant::now(); 6];
+        reading.record_all(axes, Instant::now());
         reading.held = false;
         reading.arrived = true;
         ctx.request_repaint_after(REPAINT_EVERY);
@@ -1396,9 +1559,7 @@ fn start_driver_client(ctx: &Context, shared: &Arc<Mutex<Reading>>) {
             }
             Event::Axes { translation, rotation } => {
                 if let Ok(mut reading) = shared.lock() {
-                    let now = Instant::now();
-                    reading.axes = Axes { translation, rotation };
-                    reading.at = [now; 6];
+                    reading.record_all(Axes { translation, rotation }, Instant::now());
                     reading.arrived = true;
                     ctx.request_repaint_after(REPAINT_EVERY);
                 }
@@ -1432,9 +1593,10 @@ pub struct SpaceMouse {
     /// Drops 3DxWare's emulated wheel while the cap moves (#1380).
     wheel: WheelGuard,
     started: Instant,
-    /// The calibration as of the last frame and the device it is for, for the wheel filter, which
-    /// runs before the app sees the frame.
+    /// The calibration as of the last frame and the device it is for, and navigation's settle as
+    /// that frame left it, for the wheel filter, which runs before the app sees the frame.
     calibration: Option<(Source, Calibration)>,
+    settle: Settle,
 }
 
 impl SpaceMouse {
@@ -1453,6 +1615,7 @@ impl SpaceMouse {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         }
     }
 
@@ -1502,6 +1665,7 @@ impl SpaceMouse {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         }
     }
 
@@ -1521,7 +1685,10 @@ impl SpaceMouse {
             .map(|reading| {
                 // Only the calibration of the device being read: another's would misjudge it.
                 let calibration = self.calibration.filter(|(source, _)| Some(*source) == reading.device).map(|(_, calibration)| calibration);
-                calibrated(reading.current_with(now, at_rest(calibration), settle_band(calibration)), calibration).moving()
+                // Moving as navigation reads it, with its settle and its dead zone (#32226): a lean
+                // navigation has settled doesn't hold the user's wheel.
+                let axes = reading.current_with(now, at_rest(calibration), settle_band(calibration));
+                moving_as_navigated(axes, calibration, self.settle, reading.device.map(Source::key).as_deref())
             })
             .unwrap_or(false);
         self.wheel.filter(moving, now.duration_since(self.started).as_secs_f64(), &mut raw.events);
@@ -1590,12 +1757,13 @@ impl SpaceMouse {
             }
         }
         // What the reader has published, and whether anything arrived since the last frame (taken, so
-        // the next frame sees only what comes after).
-        let reading = {
+        // the next frame sees only what comes after), with the mean of the axes over the frame.
+        let (reading, mean) = {
             let Ok(mut shared) = self.shared.lock() else { return };
             let seen = *shared;
+            let mean = shared.take_mean(now);
             shared.arrived = false;
-            seen
+            (seen, mean)
         };
         app.space_mouse.device = reading.device.map(Source::key);
         // One line per connect or reconnect: which device, which read path, and what is saved for it.
@@ -1629,7 +1797,11 @@ impl SpaceMouse {
         let calibrating = app.space_mouse.calibrating.as_ref().is_some_and(|(device, _)| app.space_mouse.device.as_ref() == Some(device));
         let rest = if calibrating { Axes::default() } else { at_rest(calibration) };
         app.space_mouse.retained = !reading.arrived;
+        // The view moves by the frame's mean (#32226); calibration measures the device's own noise, so
+        // it gets the reports as they come.
+        let reading = if calibrating { reading } else { Reading { axes: mean, ..reading } };
         navigate_frame(app, ctx, self.driver_mapping, reading.current_with(now, rest, settle_band(calibration)), seconds);
+        self.settle = app.space_mouse.settle;
     }
 }
 
@@ -2291,6 +2463,50 @@ mod tests {
         assert_eq!(twist(band + 1).current(later, Axes::default()).rotation, [0, 0, band + 1]);
     }
 
+    /// spacenavd sends no record once the cap is back, only the last leftover. A release (the cap
+    /// springing back, the records falling fast) settles at once; a steady hold, sending nothing new
+    /// because nothing changes, isn't cut for a full second: it was cut after half a second, which
+    /// stopped slow, steady moves (#32226).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spacenavd_a_release_settles_at_once_and_a_steady_hold_is_kept() {
+        let ctx = Context::default();
+        let ms = |n| Duration::from_millis(n);
+        let read = |shared: &Mutex<Reading>, at: Instant| shared.lock().unwrap().current(at, Axes::default());
+        let twist = |value| Axes { translation: [0; 3], rotation: [0, 0, value] };
+        // Held at 300 for 100 ms, then let go: the cap springs back, the last record 129.
+        let shared = Mutex::new(Reading::new(Instant::now()));
+        let t0 = Instant::now();
+        for step in 0..12 {
+            publish_held_at(&ctx, &shared, twist(300), t0 + ms(8 * step));
+        }
+        let mut last = t0 + ms(88);
+        for value in [250, 180, 129] {
+            last += ms(8);
+            publish_held_at(&ctx, &shared, twist(value), last);
+        }
+        assert!(shared.lock().unwrap().released, "the fall is a release");
+        assert_eq!(read(&shared, last + ms(50)), twist(129), "a moment of leftover");
+        assert_eq!(read(&shared, last + RELEASED_SETTLE_AFTER), Axes::default(), "then rest, quickly");
+        // A steady, gentle hold: 120 with a wobble of 2, then nothing new (nothing changed).
+        let shared = Mutex::new(Reading::new(Instant::now()));
+        let mut last = t0;
+        for step in 0..40 {
+            last = t0 + ms(8 * step);
+            publish_held_at(&ctx, &shared, twist(if step % 2 == 0 { 120 } else { 118 }), last);
+        }
+        assert!(!shared.lock().unwrap().released);
+        assert_eq!(read(&shared, last + ms(500)), twist(118), "half a second of steady hold is still a hold");
+        assert_eq!(read(&shared, last + HELD_SETTLE_AFTER), Axes::default(), "a leftover whose fall wasn't seen still settles");
+        // Easing off slowly, from 140 to 100 over a second, is not a release at any record.
+        let shared = Mutex::new(Reading::new(Instant::now()));
+        for step in 0..=125_u16 {
+            let value = 140 - i16::try_from(step * 40 / 125).unwrap();
+            publish_held_at(&ctx, &shared, twist(value), t0 + ms(8 * u64::from(step)));
+            assert!(!shared.lock().unwrap().released, "step {step}: {value}");
+        }
+    }
+
     #[test]
     fn applies_3dxware_axis_swaps_and_reversals() {
         let profile = br#"
@@ -2364,6 +2580,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         };
         // A window that has run a frame with focus, as the app's always has by now.
         let ctx = Context::default();
@@ -2373,6 +2590,92 @@ mod tests {
         let DeviceMotion { motion, seconds } = app.viewport.device_motion.expect("the frame hands the page its motion");
         assert_eq!(motion, Motion { translation: [0.0; 3], rotation: [0.0, 0.0, -1.0] });
         assert!(seconds > 0.0);
+    }
+
+    /// A frame moves by the mean of what the device reported over it, every report weighted by how
+    /// long it stood, not by whichever report came last (#32226).
+    #[test]
+    fn a_frame_takes_the_mean_of_the_reports_in_it() {
+        let t0 = Instant::now();
+        let ms = |n| Duration::from_millis(n);
+        let mut reading = Reading::new(t0);
+        reading.record(0, 100, t0);
+        reading.record(3, 0, t0);
+        reading.record(0, 200, t0 + ms(8));
+        assert_eq!(reading.take_mean(t0 + ms(16)).translation[0], 150, "half the frame at 100, half at 200");
+        // The next frame starts where that one ended: the 200 stood through all of it.
+        assert_eq!(reading.take_mean(t0 + ms(32)).translation[0], 200);
+        // Rotation in its own report counts from when it came: 0 for 4 ms, then -80 for 12.
+        reading.record(3, -80, t0 + ms(36));
+        let mean = reading.take_mean(t0 + ms(48));
+        assert_eq!((mean.translation[0], mean.rotation[0]), (200, -60));
+        // After an idle spell (nothing took the reading for longer than the window), the first frame
+        // of a push isn't diluted by the rest before it.
+        reading.record(0, 0, t0 + ms(50));
+        reading.record(0, 300, t0 + ms(1000));
+        assert_eq!(reading.take_mean(t0 + ms(1010)).translation[0], 300);
+        // No time at all: the latest values.
+        assert_eq!(reading.take_mean(t0 + ms(1010)).translation[0], 300);
+    }
+
+    /// The 0 an axis starts at is no reading of the device's: a device resting at 100 whose first
+    /// report comes partway through the frame reads 100 for that frame, not 50, and an axis that
+    /// hasn't reported reads as it stands (#32226).
+    #[test]
+    fn a_frames_mean_starts_at_each_axis_first_report() {
+        let t0 = Instant::now();
+        let ms = |n| Duration::from_millis(n);
+        let mut reading = Reading::new(t0);
+        reading.record(0, 100, t0 + ms(8));
+        let mean = reading.take_mean(t0 + ms(16));
+        assert_eq!(mean.translation, [100, 0, 0]);
+        // Reported values still average: 100 for 8 ms, then 200 for 8.
+        reading.record(0, 200, t0 + ms(24));
+        assert_eq!(reading.take_mean(t0 + ms(32)).translation[0], 150);
+        // An axis set without a report (a source that publishes whole readings): as it stands.
+        reading.axes.rotation = [0, 350, 0];
+        assert_eq!(reading.take_mean(t0 + ms(48)).rotation, [0, 350, 0]);
+    }
+
+    /// The frame reads its clock before it takes the reading, so a report can come after the
+    /// frame's time: the mean runs to that report, so a steady reading stays itself, and the next
+    /// frame's mean starts there rather than before a report already counted (#32226).
+    #[test]
+    fn a_report_later_than_the_frames_clock_does_not_inflate_the_mean() {
+        let t0 = Instant::now();
+        let ms = |n| Duration::from_millis(n);
+        let mut reading = Reading::new(t0);
+        reading.record(0, 100, t0);
+        // The frame read its clock at 20 ms; the reader recorded at 25 ms before the frame took the lock.
+        reading.record(0, 100, t0 + ms(25));
+        assert_eq!(reading.take_mean(t0 + ms(20)).translation[0], 100);
+        assert_eq!(reading.since, t0 + ms(25), "the next mean starts at the report, not behind it");
+        reading.record(0, 200, t0 + ms(33));
+        assert_eq!(reading.take_mean(t0 + ms(41)).translation[0], 150);
+    }
+
+    /// The view gets the frame's mean; the calibration window, which measures the device's own
+    /// noise, gets the reports as they come.
+    #[test]
+    fn the_view_gets_the_frames_mean_and_calibration_the_latest_report() {
+        use solidcraft_space_mouse::{Kind, Wizard};
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for calibrating in [false, true] {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+            app.home.open = false;
+            let t0 = Instant::now();
+            let mut reading = Reading { device: Some(DEVICE), ..Reading::new(t0) };
+            reading.record(1, 100, t0);
+            reading.record(1, 300, t0 + Duration::from_millis(10));
+            if calibrating {
+                app.space_mouse.calibrating = Some((DEVICE.key(), Wizard::new(Kind::ReturnToCenter)));
+            }
+            let mut mouse = mouse(reading, t0);
+            mouse.tick_at(&mut app, &ctx, t0 + Duration::from_millis(20));
+            let want = if calibrating { 300 } else { 200 };
+            assert_eq!(app.space_mouse.raw.translation[1], want, "calibrating {calibrating}");
+        }
     }
 
     fn wheel() -> egui::Event {
@@ -2397,6 +2700,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         }
     }
 
@@ -2436,6 +2740,65 @@ mod tests {
         assert!(wheel_kept(Some((DEVICE, resting_at_100()))));
         // Another device's calibration, kept from the last frame, isn't used for this one.
         assert!(!wheel_kept(Some((Source::Hid(Some((0x256f, 0xc63a))), resting_at_100()))));
+    }
+
+    /// A hand leaning on a calibrated cap, held still, that navigation has settled leaves the wheel
+    /// the user's: the filter judges the cap with navigation's settle as the last frame left it, not
+    /// only its dead zone, which a calibrated device doesn't add (#32226). A new push still drops it.
+    #[test]
+    fn a_lean_navigation_has_settled_leaves_the_wheel_alone() {
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.home.open = false;
+        // Raw 14 past a measured dead zone of 12: calibrated to 1, under every dead zone but none.
+        let calibration = Calibration {
+            dead_zone_share: 0.0,
+            kind: solidcraft_space_mouse::Kind::ReturnToCenter,
+            axes: std::array::from_fn(|source| solidcraft_space_mouse::AxisCalibration {
+                source,
+                reversed: false,
+                rest: 0,
+                dead_zone: 12,
+                full: [350; 2],
+            }),
+        };
+        app.preferences.space_mouse_calibrations.insert(DEVICE.key(), calibration);
+        let t0 = Instant::now();
+        let mut reading = Reading::new(t0);
+        reading.device = Some(DEVICE);
+        let mut mouse = mouse(reading, t0);
+        let report = |mouse: &SpaceMouse, x, at| mouse.shared.lock().unwrap().record(0, x, at);
+        let wheel_kept = |mouse: &mut SpaceMouse, at| {
+            let mut raw = egui::RawInput { events: vec![wheel()], ..Default::default() };
+            mouse.raw_input_hook_at(true, &mut raw, at);
+            raw.events.len() == 1
+        };
+        let ms = |n| Duration::from_millis(n);
+        // A frame before the lean, as the app runs them from the moment a device connects: the
+        // frame is where the filter learns the device's calibration.
+        mouse.tick_at(&mut app, &ctx, t0);
+        // The device repeats the lean, so it never goes stale, frame after frame. Fresh, it is a
+        // push: a calibrated device adds no dead zone, so its 1 is motion until it has held still.
+        let mut at = t0 + ms(16);
+        report(&mouse, 14, at);
+        assert!(!wheel_kept(&mut mouse, at), "a fresh lean");
+        for _ in 0..40 {
+            at += ms(16);
+            report(&mouse, 14, at);
+            mouse.tick_at(&mut app, &ctx, at);
+        }
+        // Wheel turns, frame after frame, with the lean still reported: each one is the user's.
+        for _ in 0..3 {
+            at += ms(16);
+            report(&mouse, 14, at);
+            assert!(wheel_kept(&mut mouse, at), "the settled lean doesn't hold the wheel");
+            mouse.tick_at(&mut app, &ctx, at);
+        }
+        // A gentle new push is motion again, before any frame has seen it.
+        at += ms(16);
+        report(&mouse, 40, at);
+        assert!(!wheel_kept(&mut mouse, at));
     }
 
     #[test]
@@ -2778,6 +3141,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: Instant::now(),
             calibration: None,
+            settle: Settle::default(),
         };
         while mouse.buttons().lock != Some(false) {
             assert!(Instant::now() < until, "the lock never changed");
@@ -3034,6 +3398,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         };
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
@@ -3219,6 +3584,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         };
         (mouse, shared, drivers)
     }
@@ -3279,6 +3645,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         };
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
@@ -3460,6 +3827,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: now,
             calibration: None,
+            settle: Settle::default(),
         };
         // Button 1 goes down on the daemon and stays down.
         fake.daemon_sends([1, 0, 0, 0, 0, 0, 0, 0]);
@@ -3518,6 +3886,7 @@ mod tests {
                 wheel: WheelGuard::default(),
                 started: start,
                 calibration: None,
+                settle: Settle::default(),
             };
             let ctx = Context::default();
             ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
@@ -3604,6 +3973,7 @@ mod tests {
             wheel: WheelGuard::default(),
             started: Instant::now(),
             calibration: None,
+            settle: Settle::default(),
         };
         let escapes = |app: &mut SolveApp, mouse: &SpaceMouse| {
             let mut raw = egui::RawInput { focused: true, ..Default::default() };
@@ -3752,6 +4122,7 @@ mod tests {
                 wheel: WheelGuard::default(),
                 started: now,
                 calibration: None,
+                settle: Settle::default(),
             };
             let ctx = Context::default();
             ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();

@@ -13,6 +13,7 @@ pub(crate) use accessory::register_model_preview;
 #[cfg(test)]
 pub(crate) use catalog::fitted;
 pub(crate) use catalog::register_image;
+pub(crate) use geometry_pick::pick_colour;
 pub(crate) mod motion_controls;
 mod numeric;
 mod palette;
@@ -41,7 +42,7 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
 pub(crate) fn unknown_variable(doc: &solidcraft_engine::doc::Document, error: Option<&str>) -> Option<String> {
     let (_, rest) = error?.split_once("unknown parameter `")?;
     let (name, _) = rest.split_once('`')?;
-    if solidcraft_engine::doc::Document::param_name_problem(name).is_some() || doc.free_param_name(name) != name {
+    if doc.user_parameter_namespace(name).is_err() || doc.free_param_name(name) != name {
         return None;
     }
     Some(name.to_owned())

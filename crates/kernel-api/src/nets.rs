@@ -318,6 +318,78 @@ pub enum NetEdit {
     },
 }
 
+/// An offset field over a face's normalised `[0, 1] x [0, 1]` parameter box (Edit Face,
+/// [`ControlNets::field_face`]): a B-spline displacement kept apart from the surface it was made
+/// on, so it can be added to that face again after the face changed upstream. `vectors` holds
+/// `count[0] * count[1]` displacements, row by row (the u index first); `knots` are the u and v
+/// knots on `[0, 1]`. A side whose rows are zero (one row for G0, two for G1, three for G2) keeps
+/// its edge, and the continuity across it to that order.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FaceField {
+    pub degree: [usize; 2],
+    pub count: [usize; 2],
+    pub knots: [Vec<f64>; 2],
+    pub vectors: Vec<[f64; 3]>,
+}
+
+impl FaceField {
+    /// Whether the field moves nothing.
+    pub fn is_zero(&self) -> bool {
+        self.vectors.iter().all(|v| v.iter().all(|c| *c == 0.0))
+    }
+
+    /// The displacement of net point `(i, j)`, `None` past the net.
+    pub fn vector(&self, i: usize, j: usize) -> Option<[f64; 3]> {
+        if i >= self.count[0] || j >= self.count[1] {
+            return None;
+        }
+        self.vectors.get(i.checked_mul(self.count[1])?.checked_add(j)?).copied()
+    }
+}
+
+/// What an Edit Face keeps still along one side of a face's box ([`ControlNets::face_field`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldLock {
+    /// The side moves with the edit.
+    #[default]
+    Free,
+    /// The side's edge stays where it is (its row of points does not move).
+    G0,
+    /// The side's edge and the tangent across it stay (two rows do not move).
+    G1,
+    /// The side's edge, tangent and curvature across it stay (three rows do not move).
+    G2,
+}
+
+/// The locks on a face's four sides: `u_min` the side at the first u knot (net row 0), `u_max`
+/// the last row, `v_min` the first column, `v_max` the last column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FieldLocks {
+    pub u_min: FieldLock,
+    pub u_max: FieldLock,
+    pub v_min: FieldLock,
+    pub v_max: FieldLock,
+}
+
+/// One control point moved by an Edit Face: its `(u, v)` index in the face's net and the
+/// displacement, in the body's units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointMove {
+    pub at: [usize; 2],
+    pub by: [f64; 3],
+}
+
+/// Control points moved together by one displacement, each by its weight of it: what an Edit Face
+/// adds to its field for a move that follows an expression ([`ControlNets::field_plus`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeightedMove {
+    /// Each point's `(u, v)` index in the field's net and its weight: 1 moves it all the way.
+    pub points: Vec<([usize; 2], f64)>,
+    /// The displacement, in the body's units.
+    pub by: [f64; 3],
+}
+
 /// One face's edit: its index in the body's record and the edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaceEdit {
@@ -445,14 +517,15 @@ pub enum NetEditRefused {
     /// its own, a trimmed face, periodic or unclamped knots, a body with no exact faces.
     #[error("face {face}: {why}")]
     Net { face: usize, why: NetRefused },
-    /// The face is on a rational B-spline surface: the kernel's certified bound takes polynomial
-    /// surfaces only, so how far a refit moved could not be said.
-    #[error("face {face} is on a rational surface, whose refit has no certified bound yet")]
+    /// The face is on a rational surface, which the edit does not take yet: an Edit Face field
+    /// that is not on the rational net's own. Rebuild Surface takes rational faces.
+    #[error("face {face} is on a rational surface, which this edit does not take yet")]
     Rational { face: usize },
     /// The kernel could not certify the face's refit within the tolerance: `bound` is its
     /// certified bound of how far the face moved, an upper bound (the largest distance between
-    /// matching Bézier control points, with rounding allowed), which can exceed the tolerance
-    /// though every point of the refit lies within it. It is neither the distance the face moved
+    /// matching Bézier control points, or for a face on a rational surface the farthest Bézier
+    /// point of the difference over the face's weights, with rounding allowed), which can exceed
+    /// the tolerance though every point of the refit lies within it. It is neither the distance the face moved
     /// nor the best a fit at these degrees and spans could do.
     #[error("face {face}'s refit could not be certified within the tolerance: its certified bound is {bound:.3e}")]
     PastTolerance { face: usize, bound: f64 },
@@ -482,6 +555,12 @@ pub enum NetEditRefused {
     /// where not even G0 was met at a station: the faces would come apart there.
     #[error("edge {edge} would go from G{before} to {} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)", reached(*.after))]
     ContinuityLost { edge: usize, before: u8, after: Option<u8>, angle_before_deg: f64, angle_after_deg: f64 },
+    /// An offset field ([`ControlNets::field_face`]) moves a side of face `face`, whose control net
+    /// is no longer the one the field was made on, and another face uses that side's edge (or the
+    /// face uses it twice), so the neighbour's points that move with it cannot be named. An edge of
+    /// this face alone follows the new net. Make the edit again on the face as it is now.
+    #[error("face {face}'s control net changed since its edit was made, and the edit moves one of its sides")]
+    NetChanged { face: usize },
     /// The fit would sample more points, or its certified bound cut the surfaces into more patch
     /// points, than the kernel takes, for one face or for the whole edit.
     #[error("the fit or its certificate would take {samples} points, more than the {max} it takes")]
@@ -515,11 +594,132 @@ impl NetEditRefused {
             NetEditRefused::CornerHeld { .. } => "corner_held",
             NetEditRefused::SideSplit { .. } => "side_split",
             NetEditRefused::ContinuityLost { .. } => "continuity_lost",
+            NetEditRefused::NetChanged { .. } => "net_changed",
             NetEditRefused::TooManySamples { .. } => "too_many_samples",
             NetEditRefused::Argument(_) => "argument",
             NetEditRefused::Unsupported => "unsupported",
             NetEditRefused::Failed(_) => "failed",
             NetEditRefused::Stopped(_) => "stopped",
+        }
+    }
+}
+
+/// The most control points a given net has along u or v ([`ControlNets::sheet_from_net`]): a
+/// face of more cannot be picked (the spline ray-pick bound).
+pub const MAX_NET_LINE_POINTS: usize = 16_384;
+
+/// A tensor-product B-spline surface given as data ([`ControlNets::sheet_from_net`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetInput {
+    /// The degrees along u and v.
+    pub degree: [usize; 2],
+    /// The full knot vectors along u and v, each count + degree + 1 long; `None`: clamped
+    /// uniform (`degree + 1` zeros, `i / (count − degree)`, `degree + 1` ones).
+    pub knots: Option<[Vec<f64>; 2]>,
+    /// `points[i][j]`: the control point of u index `i` and v index `j`.
+    pub points: Vec<Vec<[f64; 3]>>,
+    /// Each point's weight, laid out as `points`, for a rational surface.
+    pub weights: Option<Vec<Vec<f64>>>,
+}
+
+/// A side of a face's parameter box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BoxSide {
+    UMin,
+    UMax,
+    VMin,
+    VMax,
+}
+
+impl BoxSide {
+    /// The side's stable code, for a reply a client reads.
+    pub const fn code(self) -> &'static str {
+        match self {
+            BoxSide::UMin => "u_min",
+            BoxSide::UMax => "u_max",
+            BoxSide::VMin => "v_min",
+            BoxSide::VMax => "v_max",
+        }
+    }
+}
+
+/// An interior knot repeated `degree` times or more along `direction` (0: u, 1: v): the surface
+/// may be only position-continuous across it (a crease).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetCrease {
+    pub direction: usize,
+    pub value: f64,
+    pub multiplicity: usize,
+}
+
+/// What a sheet made on a given net is ([`ControlNets::sheet_from_net`]), read back from what
+/// was built.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetSheet {
+    /// Whether the surface is rational.
+    pub rational: bool,
+    /// The face's degrees, control-point counts and knots along u and v (after clamping).
+    pub degree: [usize; 2],
+    pub count: [usize; 2],
+    pub knots: [Vec<f64>; 2],
+    /// Whether the knots given along u and v were not clamped at the domain's ends, so the
+    /// face's net there is the clamped net of the same surface (knot insertion: no refit, the
+    /// same surface up to rounding).
+    pub clamped_input: [bool; 2],
+    /// Whether the face closes on itself along u and along v (a seam edge used twice).
+    pub closed: [bool; 2],
+    /// The sides of the face's box collapsed to a point: no edge runs along them.
+    pub poles: Vec<BoxSide>,
+    /// The face's creases ([`NetCrease`]).
+    pub creases: Vec<NetCrease>,
+    /// How many of the body check's findings are kinks, which a sheet may have.
+    pub kink_findings: usize,
+    pub edges: usize,
+    pub vertices: usize,
+}
+
+/// Why a kernel does not make a sheet on a given net ([`ControlNets::sheet_from_net`]). Nothing is
+/// made when one is refused; `why` is the kernel's sentence for it.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NetSheetRefused {
+    /// The net, its knots, degrees or weights are not a surface the kernel takes: `code` is the
+    /// stable code of the reason (`too_many_points`, `count`, `degree`, `knot_count`, `knots`,
+    /// `empty_domain`, `point`, `weight`, `ragged`, `knots_too_close`, `split_knot`).
+    #[error("{why}")]
+    Net { code: &'static str, why: String },
+    /// The surface spans no area: its control points lie on one point or one curve.
+    #[error("{0}")]
+    Degenerate(String),
+    /// The control net collapses to a point inside the surface (an internal pole).
+    #[error("{0}")]
+    InternalPole(String),
+    /// The kernel's body check fails the sheet other than by kinks: the checks that fail.
+    #[error("{0}")]
+    Invalid(String),
+    /// The kernel makes no sheets from nets.
+    #[error("this kernel does not make surfaces from control nets")]
+    Unsupported,
+    /// The kernel failed: why.
+    #[error("the sheet failed: {0}")]
+    Failed(String),
+    /// The work stopped before it gave an answer (cancelled, or out of fuel): not a refusal of the
+    /// net, so a caller passes it on as the kernel's stopped work rather than as an answer.
+    #[error("the sheet was stopped: {0}")]
+    Stopped(String),
+}
+
+impl NetSheetRefused {
+    /// The refusal's stable code, for a reply a client reads.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            NetSheetRefused::Net { code, .. } => code,
+            NetSheetRefused::Degenerate(_) => "degenerate",
+            NetSheetRefused::InternalPole(_) => "internal_pole",
+            NetSheetRefused::Invalid(_) => "invalid_sheet",
+            NetSheetRefused::Unsupported => "unsupported",
+            NetSheetRefused::Failed(_) => "failed",
+            NetSheetRefused::Stopped(_) => "stopped",
         }
     }
 }
@@ -533,6 +733,17 @@ pub trait ControlNets: Backend {
     /// [`NetRefused`]: no such face, a face not on a B-spline surface of its own, a net of more
     /// than `max_points` points, a body with no exact faces, a surface the kernel does not read.
     fn face_net(&self, body: &Self::Form, face: usize, max_points: usize) -> Result<FaceNet, NetRefused>;
+
+    /// The control net an Edit Face moves on face `face` of `body` ([`ControlNets::face_field`]):
+    /// a B-spline face's own, as [`ControlNets::face_net`] reads it, or, since Edit Face is asked
+    /// for, an analytic face's exact NURBS form over the face, which the edit then keeps
+    /// (`same_sense` `None`). A kernel that edits B-spline faces only reads their nets.
+    ///
+    /// # Errors
+    /// As [`ControlNets::face_net`]; an analytic face with no exact NURBS form over it by its kind.
+    fn edit_net(&self, body: &Self::Form, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
+        self.face_net(body, face, max_points)
+    }
 
     /// The findings on the control net of the B-spline surface face `face` of `body` lies on:
     /// nearly coincident control points, uneven crease runs, and the knots that can be removed
@@ -557,6 +768,71 @@ pub trait ControlNets: Backend {
     /// neither taken, held nor shared, a lost continuity, an argument out of range.
     fn edit_nets(&self, body: &Self::Form, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Self::Form, NetEdited), NetEditRefused> {
         let _ = (body, edits, limits);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
+    /// natural box: its sides are its edges, a side collapsed to a point has none, a closed
+    /// direction has one seam edge used twice, and the face faces the surface's natural normal
+    /// (`∂S/∂u × ∂S/∂v`). A polynomial net's knots and points are the face's exactly; a rational
+    /// one's are `[x·w, y·w, z·w, w]`; unclamped knots are clamped first (knot
+    /// insertion, no refit), so the face's net is then the clamped net of the same surface up to
+    /// rounding. The sheet
+    /// passes the kernel's body check; kinks (a crease at a knot) are allowed. With the sheet,
+    /// what it is.
+    ///
+    /// A kernel without it refuses every net ([`NetSheetRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetSheetRefused`]: a net that is not a surface the kernel takes (sizes past
+    /// [`MAX_NET_POINTS`] or [`MAX_NET_LINE_POINTS`] among them), a surface of no area, an
+    /// internal pole, a sheet that fails the body check otherwise.
+    fn sheet_from_net(&self, net: &NetInput) -> Result<(Self::Form, NetSheet), NetSheetRefused> {
+        let _ = net;
+        Err(NetSheetRefused::Unsupported)
+    }
+
+    /// `body` with face `face` (its index in the body's record) displaced in place by `field`
+    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops in
+    /// the same order. The face must be on a B-spline surface of its own and be that surface's
+    /// whole box; an analytic face is refused (not supported yet). A side the field does not move
+    /// keeps its edge exactly; a side it moves is followed by the face across it.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a face the edit does not take, a field that does not fit its knots, a
+    /// moved side the faces across it cannot follow.
+    fn field_face(&self, body: &Self::Form, face: usize, field: &FaceField) -> Result<Self::Form, NetEditRefused> {
+        let _ = (body, face, field);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// The offset field of face `face` of `body` (its index in the body's record) with the control
+    /// points `moves` names moved and every other point still: the field an Edit Face keeps,
+    /// over the face's normalised parameter box, at the face's own degrees and knots. A point
+    /// `locks` holds may not move.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a face the edit does not take, a move outside the net, not finite, or
+    /// held by a lock.
+    fn face_field(&self, body: &Self::Form, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
+        let _ = (body, face, moves, locks);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// `field` with each of `moves` added: its points displaced by its displacement, each by its
+    /// weight of it. No moves give the field back as it is.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a field that is not its net, a point outside it, a weight or
+    /// displacement that is not finite.
+    fn field_plus(&self, field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+        let _ = (field, moves);
         Err(NetEditRefused::Unsupported)
     }
 }
@@ -615,6 +891,7 @@ mod tests {
             NetEditRefused::Rational { face: 0 },
             NetEditRefused::PastTolerance { face: 0, bound: 0.5 },
             NetEditRefused::SpansDiffer { edge: 1, faces: [0, 2] },
+            NetEditRefused::NetChanged { face: 4 },
             NetEditRefused::HeldEdge { edge: 1, neighbour: 3 },
             NetEditRefused::CornerHeld { edge: 1, faces: [0, 2] },
             NetEditRefused::SideSplit { face: 0, edge: 1 },
@@ -638,6 +915,31 @@ mod tests {
         kind_codes.dedup();
         assert_eq!(kind_codes.len(), kinds.len());
         assert_eq!(Continuity::default(), Continuity::Keep, "an edit keeps what smoothness it found unless told otherwise");
+    }
+
+    #[test]
+    fn net_sheet_refusals_have_their_own_codes() {
+        let all = [
+            NetSheetRefused::Degenerate("flat".into()),
+            NetSheetRefused::InternalPole("pinched".into()),
+            NetSheetRefused::Invalid("checks".into()),
+            NetSheetRefused::Unsupported,
+            NetSheetRefused::Failed("why".into()),
+            NetSheetRefused::Stopped("cancelled".into()),
+        ];
+        let mut codes: Vec<&str> = all.iter().map(NetSheetRefused::code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+        // a net's own reason keeps its code and its sentence
+        let net = NetSheetRefused::Net { code: "split_knot", why: "along u: the interior knot 0.5 is repeated 2 times".into() };
+        assert_eq!(net.code(), "split_knot");
+        assert!(net.to_string().contains("0.5"));
+        let sides = [BoxSide::UMin, BoxSide::UMax, BoxSide::VMin, BoxSide::VMax];
+        let mut side_codes: Vec<&str> = sides.iter().map(|s| s.code()).collect();
+        side_codes.sort_unstable();
+        side_codes.dedup();
+        assert_eq!(side_codes.len(), 4);
     }
 
     /// solidcraft#32946's review: an edge that would not even meet (G0) says so; it is not read

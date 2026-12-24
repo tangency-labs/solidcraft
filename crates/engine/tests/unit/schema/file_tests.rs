@@ -15,15 +15,29 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp", "structure"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStepParams>(),
+        &[
+            "bodies",
+            "face_names",
+            "instance_suffix",
+            "named_selections",
+            "path",
+            "persistent_face_names",
+            "pmi",
+            "stamp",
+            "structure",
+            "visible_only",
+        ],
+    );
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -33,7 +47,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ExportSdfParams>(),
         &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
     );
-    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
+    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose", "tendons"]);
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
@@ -48,6 +62,7 @@ fn schemas_and_the_key_check_agree() {
             "gravity",
             "hierarchy",
             "images",
+            "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
@@ -68,7 +83,9 @@ fn schemas_and_the_key_check_agree() {
             "solids",
             "stamp",
             "static",
+            "tendons",
             "velocity",
+            "visible_only",
             "writer",
         ],
     );
@@ -77,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_index",
             "color",
+            "component_bodies",
             "components",
             "copper",
             "folder",
@@ -92,14 +110,17 @@ fn schemas_and_the_key_check_agree() {
             "origin",
             "overwrite",
             "path",
+            "pmi",
             "read_only",
             "reader",
             "representation",
             "reuse_import",
             "silkscreen",
+            "solder_mask",
             "split_folder",
             "split_to_files",
             "structure",
+            "svg_placement",
             "tab",
             "thickness",
             "units",
@@ -231,6 +252,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
@@ -248,6 +270,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: None,
         newer_file: Some(NewerFileReport {
             format: 99,
