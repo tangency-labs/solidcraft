@@ -55,7 +55,8 @@
 //! its void flags follow the nesting): upstream's union that seals a void left the
 //! void's shell first and failed `SmBrep::AssertValid` test 12 (the fork's fix,
 //! tangency-labs/smlib `abastran/void-shell-check`; WR-265,
-//! `WR-265`). Own design
+//! `WR-265`), while regions that are untouched or come from an internal solid-solid
+//! partition on either operand keep step 7's void flags (#33520). Own design
 //! (WR-619): a union whose step 6 deletes a face between the infinite region and a solid
 //! region, and after which that solid's side (the uses of its faces that stay) no longer lies
 //! in a solid region (the solid merged into the outside), is refused with `SM_ERR` (the face
@@ -66,7 +67,7 @@
 //! within the intersection tolerance (`crate::boolean::wall_strips`), takes the class of the
 //! material just inside that wall (`strip_region`), at a common edge before the radial sector
 //! and among the remaining faces before the edge points (docs/booleans.md §6). So does the band
-//! between the two circles a cone and a ball centred on its axis cross in (#29896).
+//! between the two circles two coaxial surfaces of revolution cross in (#29896, #34750).
 //! Own design, not upstream: in step 6 a region that a deleted face joins to another, neither
 //! with merge data (no face of the other body was copied into them, as when a union fills a
 //! void exactly), takes the class a deleted face has on both sides ([`deleted_face_sides`]);
@@ -2406,8 +2407,8 @@ fn witness(
 /// it crosses by a hair past the contact tolerance, its distance from that wall proved within
 /// the tolerance ([`strip_witness`], docs/booleans.md §6), the region of `opposite` it lies in:
 /// the region of the point just inside that wall, classified with the boundary solve. `None`
-/// where `f` is no such strip, or the point finds no region. A band between the two circles a
-/// cone and a ball centred on its axis cross in is read the same way (#29896).
+/// where `f` is no such strip, or the point finds no region. A band between the two circles two
+/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750).
 ///
 /// # Errors
 ///
@@ -3027,6 +3028,12 @@ fn classify_remaining(
 /// Differences only: a union or an intersection keeps the earlier passes'
 /// selection, where an undecided face of the primary stays and one of the other
 /// operand is not copied.
+///
+/// Of two coincident faces a difference keeps one copy at most ([`coincident_keep`]). A pair no
+/// common edge mated is not merged into one face, so with both kept the result has that wall
+/// twice. The primary's is the copy that stays, decided here or not, as in
+/// [`resolve_tangent_patches`]; the other operand's is made only where the primary's is deleted
+/// (tangency-labs/solidcraft#38338: a hole's column less a part whose pin touches the hole's wall).
 fn decide_live_faces(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
@@ -3039,7 +3046,8 @@ fn decide_live_faces(
         return Ok(());
     }
     for (pending, reverse) in candidates.iter().zip([false, true]) {
-        let (source, opposite, source_k, opposite_k, keep, delete) = if reverse {
+        // `gone`: the partners that are deleted, for a face of the other operand
+        let (source, opposite, source_k, opposite_k, keep, delete, gone) = if reverse {
             (
                 &mut *other,
                 &mut *primary,
@@ -3047,6 +3055,7 @@ fn decide_live_faces(
                 &*kernels.primary,
                 &mut faces.other_keep,
                 &mut faces.other_delete,
+                Some(&faces.delete),
             )
         } else {
             (
@@ -3056,6 +3065,7 @@ fn decide_live_faces(
                 kernels.other(),
                 &mut faces.keep,
                 &mut faces.delete,
+                None,
             )
         };
         let pending: Vec<_> = pending
@@ -3132,12 +3142,16 @@ fn decide_live_faces(
                             };
                             let first_equal = a0 == b0;
                             let second_equal = a1 == b1;
-                            coincident_keep(
+                            let keep_copy = coincident_keep(
                                 operation,
                                 first_equal && second_equal,
                                 first_equal && !second_equal,
                                 None,
-                            )
+                            );
+                            match gone {
+                                Some(gone) => keep_copy.map(|k| k && gone.contains(&partner)),
+                                None => keep_copy,
+                            }
                         }
                         _ => None,
                     };
@@ -3923,6 +3937,27 @@ fn put_outer_shells_first(
     Ok(())
 }
 
+/// Regions of `b` that share a face with another distinct solid region of `b` (an internal
+/// solid-solid partition, #33520): alternating nesting parity is wrong for those regions.
+fn adjacent_solid_regions(
+    b: &Brep,
+    is_other: bool,
+    intersector: &impl ManifoldIntersector,
+) -> Result<BTreeSet<ObjectKey>> {
+    let mut keys = BTreeSet::new();
+    for f in bp::faces(b, None)? {
+        let Some(fu) = face::faceuses(b, f)?.0 else {
+            continue;
+        };
+        let (r1, r2) = region_pair(b, fu)?;
+        if r1 != r2 && void(b, r1)? == 0 && void(b, r2)? == 0 {
+            keys.insert(intersector.object_key(is_other, MergeEntity::Region(r1)));
+            keys.insert(intersector.object_key(is_other, MergeEntity::Region(r2)));
+        }
+    }
+    Ok(keys)
+}
+
 fn find_and_set_infinite(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
@@ -4059,6 +4094,8 @@ fn editing_stages(
     // Record the operand contract before selection and deletion change topology.
     let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
         && crate::topology::brep::p2::is_manifold_solid(other)?;
+    let primary_adjacent_solids = adjacent_solid_regions(primary, false, intersector)?;
+    let other_adjacent_solids = adjacent_solid_regions(other, true, intersector)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
     let mut settled = false;
     for _ in 0..10 {
@@ -4298,26 +4335,40 @@ fn editing_stages(
             None,
         )?;
     }
-    // Not upstream (tangency-labs/solidcraft#33520): the regions the merge left untouched (no
-    // merge data, joined to none) are the first operand's own, whose flags are right; the
-    // nesting's alternation below is wrong for a body of more than one solid region (a solid
-    // region inside another, their shared faces bounding material on both sides), so their
-    // flags are kept.
-    let untouched: Vec<(RegionId, i32)> = bp::regions(primary, None)?
+    // Not upstream (tangency-labs/solidcraft#33520): the nesting pass below sets void flags
+    // by alternating parity from the infinite region, which flips inner solid regions of a
+    // multi-region operand (two adjacent solid regions sharing a face) into voids. Preserve
+    // step 7's void flags for untouched primary regions (no merge data, joined to none) and
+    // for regions coming from an internal solid-solid partition on either operand.
+    let preserved: Vec<(RegionId, i32)> = bp::regions(primary, None)?
         .into_iter()
         .filter(|&r| {
-            merge_data(
+            if primary.infinite_region() == Some(r) {
+                return false;
+            }
+            match merge_data(
                 attributes,
                 intersector.object_key(false, MergeEntity::Region(r)),
-            )
-            .is_none()
-                && !joined.contains(&r)
-                && primary.infinite_region() != Some(r)
+            ) {
+                None => !joined.contains(&r),
+                Some(data) => {
+                    (!primary_adjacent_solids.is_empty()
+                        && data
+                            .this_regions()
+                            .iter()
+                            .any(|k| primary_adjacent_solids.contains(k)))
+                        || (!other_adjacent_solids.is_empty()
+                            && data
+                                .other_regions()
+                                .iter()
+                                .any(|k| other_adjacent_solids.contains(k)))
+                }
+            }
         })
         .map(|r| Ok((r, void(primary, r)?)))
         .collect::<Result<_>>()?;
     put_outer_shells_first(kernels, primary, operation)?;
-    for (r, flag) in untouched {
+    for (r, flag) in preserved {
         primary.region_mut(r)?.set_is_void(flag);
     }
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
@@ -5027,6 +5078,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!((faces.keep, faces.other_keep), before);
+    }
+
+    /// #38338: two boxes that share a face, both faces undecided. Cut from each other they face
+    /// opposite ways, so the difference keeps one copy: the primary's, whether it was decided or
+    /// left undecided (it then stays), and the other's only where the primary's is deleted. With
+    /// both kept the wall would be there twice. Two that face the same way both go.
+    #[test]
+    fn a_coincident_pair_left_undecided_keeps_one_copy() {
+        use crate::primitive::api_primitives::create_box;
+        // the face of `b` in the plane x = 10
+        let at_ten = |k: &Kernel, b: &Brep| -> FaceId {
+            let faces = bp::faces(b, None).unwrap();
+            let on = |f: &FaceId| {
+                let points = face_boundary_points(k, b, *f).unwrap();
+                points.iter().all(|p| (p.x - 10.0).abs() < 1e-9)
+            };
+            faces.into_iter().find(on).unwrap()
+        };
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut beside = create_box(&mut k, Point3::new(10.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let mut inside = create_box(&mut k, Point3::new(5.0, 0.0, 0.0), 5.0, 10.0, 10.0).unwrap();
+        let (fa, fb, fi) = (at_ten(&k, &a), at_ten(&k, &beside), at_ten(&k, &inside));
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let mut decided = |other: &mut Brep, candidates: [Vec<FaceId>; 2], mut faces: Faces| {
+            decide_live_faces(
+                &kernels,
+                &mut a,
+                other,
+                BooleanOperation::Difference,
+                &mut faces,
+                &candidates,
+            )
+            .unwrap();
+            faces
+        };
+
+        let both = decided(&mut beside, [vec![fa], vec![fb]], Faces::default());
+        assert_eq!(both.keep, vec![fa]);
+        assert!(both.delete.is_empty() && both.other_keep.is_empty());
+        assert_eq!(both.other_delete, vec![fb]);
+
+        let left = decided(&mut beside, [Vec::new(), vec![fb]], Faces::default());
+        assert!(left.keep.is_empty() && left.other_keep.is_empty());
+        assert_eq!(left.other_delete, vec![fb]);
+
+        let deleted = Faces {
+            delete: vec![fa],
+            ..Faces::default()
+        };
+        let made = decided(&mut beside, [vec![fa], vec![fb]], deleted);
+        assert_eq!((made.delete, made.other_keep), (vec![fa], vec![fb]));
+        assert!(made.keep.is_empty() && made.other_delete.is_empty());
+
+        let same = decided(&mut inside, [vec![fa], vec![fi]], Faces::default());
+        assert!(same.keep.is_empty() && same.other_keep.is_empty());
+        assert_eq!((same.delete, same.other_delete), (vec![fa], vec![fi]));
     }
 
     #[test]

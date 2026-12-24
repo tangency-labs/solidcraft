@@ -1099,6 +1099,24 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert_eq!(p["symbol_standard"], "aws_a2_4_2020");
 }
 
+/// W42 (#24180): a design with a weld standard of its own starts the panel on it, whatever the
+/// preference; without one, the preference as before.
+#[test]
+fn a_design_s_weld_standard_starts_the_panel_over_the_preference() {
+    let mut app = app();
+    crate::prefs::control(&mut app, &json!({"weld_symbol_standard":"iso2553_2019_b"})).unwrap();
+    let standard = |app: &SolveApp| {
+        let (kind, _) = start(app, "weld.create").unwrap();
+        let Kind::Weld(dialog) = kind else { panic!() };
+        dialog.panel.symbol_standard
+    };
+    assert_eq!(standard(&app), "iso2553_2019_b");
+    app.session.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+    assert_eq!(standard(&app), "aws_a2_4_2020");
+    app.session.execute("weld.standard", &json!({"clear":true})).unwrap();
+    assert_eq!(standard(&app), "iso2553_2019_b");
+}
+
 /// A row of spots by command, 10 mm in from the long edge of the upper of two sheets (100 x 40 x 2), by
 /// `rule` (its count `n` or its pitch `e`), the lower sheet picked under it: its identity.
 fn spot_row_weld(h: &mut crate::scenario::Harness, rule: &Value) -> u64 {
@@ -1296,6 +1314,39 @@ fn a_weld_with_a_face_on_each_half_is_edited_as_saved() {
     assert_eq!((state.panel.face, state.panel.face2), (Face::Convex, Face::Concave));
     let p = params(state).unwrap();
     assert_eq!((&p["face2"], &p["size"]["h"], &p["size"]["h2"]), (&json!("concave"), &json!("0.7"), &json!("0.9")));
+}
+
+/// A fillet made by command with only a leg keeps it when it is opened and OK is pressed with
+/// nothing changed, without `size_by_leg` too (#37345): it came back as the 3 mm throat the panel
+/// opens with. One with only a throat keeps that, and one with both the one its flag names.
+#[test]
+fn a_fillet_saved_with_only_a_leg_or_a_throat_keeps_its_size() {
+    for (size, by_leg, key, other) in [
+        (json!({"z": 4}), false, "z", "a"),
+        (json!({"z": 4}), true, "z", "a"),
+        (json!({"a": 2.5}), true, "a", "z"),
+        (json!({"a": 2.5}), false, "a", "z"),
+        (json!({"a": 2.5, "z": 4}), false, "a", "z"),
+        (json!({"a": 2.5, "z": 4}), true, "z", "a"),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        let mut d = Dialog::for_command(&h.app, "weld.create").unwrap();
+        d.inputs[0].items = tee(&mut h.app, 0);
+        let mut weld = request(&d).unwrap();
+        weld["size"] = size.clone();
+        weld["size_by_leg"] = json!(by_leg);
+        let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+        let saved = h.app.session.doc.welds[0].settings.size.clone();
+        edit(&mut h.app, id);
+        h.app.dialog.as_mut().expect("the Weld panel is open").confirm = true;
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{size} {by_leg}: OK closes the panel");
+        assert_eq!(h.app.session.doc.welds.len(), 1);
+        let kept = &h.app.session.doc.welds[0].settings;
+        assert_eq!(kept.size.get(key), saved.get(key), "{size} {by_leg}: {:?}", kept.size);
+        assert_eq!(kept.size.get(other), None, "{size} {by_leg}: {:?}", kept.size);
+        assert_eq!(kept.size_by_leg, key == "z", "{size} {by_leg}");
+    }
 }
 
 /// A flat half's leftover height does not block Apply (#29353): a 0 typed in a half's height, then

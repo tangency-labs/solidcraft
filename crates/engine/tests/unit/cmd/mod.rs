@@ -102,6 +102,7 @@ pub(crate) mod features {
     mod lineage_face_tests;
     mod loft_centerline_tests;
     mod loft_rails_tests;
+    mod loft_shell_tests;
     mod loft_spacing_tests;
     mod model_axis_tests;
     mod offset_chain_tangent_tests;
@@ -119,6 +120,7 @@ pub(crate) mod features {
     mod stacked_face_tests;
     mod sweep_options_tests;
     mod sweep_rails_tests;
+    mod thickened_loft_round_tests;
     mod thin_extrude_tests;
 }
 #[path = "."]

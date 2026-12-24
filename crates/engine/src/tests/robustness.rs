@@ -189,6 +189,30 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
     assert!(v.ok() && matches!(v.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{v:?}");
 }
 
+/// `shell-in-line-slots-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): an 80 x 60 x 40 plate with two slots 10 wide (x 35..45) through it along y, at
+/// z 8..14 and 20..26, shelled open at x = 0. Its wall was changed from 2 mm to 3.5 mm, more
+/// than half the 6 mm bridge, which 0.69.0 refused: the saved plate is the slotted block,
+/// 80·60·40 - 2·10·60·6 = 184800. Opened, that is shown, the rebuild says the plate came out
+/// differently and keeps it, and Undo shows it shelled. The grown slots (z 4.5..17.5 and
+/// 16.5..29.5) overlap, one post 17 x 53 from z 4.5 to 29.5 across the cavity 76.5 x 53 x 33, so
+/// the cavity is 53 (76.5·33 - 17·25) = 111273.5 and the plate 73526.5.
+#[test]
+fn shell_of_in_line_slots_refused_by_0_69_0_builds_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-in-line-slots-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let slotted = 184800.0;
+    assert!((total_volume(&s) - slotted).abs() < 1e-6, "shown as 0.69.0 saved it: {}", total_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo"), "{said}");
+    assert!((total_volume(&s) - slotted).abs() < 1e-6, "kept as saved: {}", total_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((total_volume(&s) - 73526.5).abs() < 1e-6, "{}", total_volume(&s));
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
 /// The steps of a 60 x 60 x 20 plate with a dome on top: a loft from a half disc of radius `r`
 /// to a point `h` over the middle of its straight side, its `tip` smooth ("tangent") or pointed.
 fn domed_plate(r: f64, h: f64, smooth: bool) -> Session {
@@ -760,4 +784,26 @@ fn a_closed_hollow_of_a_tiny_lens_builds_and_measures() {
         let want = lens_volume(0.5, 0.6) - lens_volume(0.5 - wall, 0.6 - wall);
         assert!((m.volume - want).abs() < 1e-9 * want, "{wall}: {} mm3, the lens less its offset {want}", m.volume);
     }
+}
+
+/// #36433: a spline side straight but for one raised control point has a bump 0.2 high and four
+/// 0.04 spans wide, between any few points of it. The display mesh the viewport draws and picks on
+/// has the bump: its faces' triangles, and the lines of the side's two edges.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_narrow_bump_in_a_spline_side_is_in_the_display_mesh() {
+    let points: Vec<[f64; 2]> = (0..=200).map(|i| [f64::from(i) * 0.04, if i == 90 { 0.3 } else { 0.0 }]).collect();
+    let s = script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.spline.control_point", "params": {"points": points}},
+        {"command": "sketch.line", "params": {"points": [[8, 0], [8, -4], [0, -4], [0, 0]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 10}},
+    ]));
+    let state = s.model.state();
+    let mesh = state.bodies.first().unwrap().mesh();
+    let top = mesh.bounds().max.y;
+    assert!((top - 0.2).abs() < 0.02, "the faces reach y {top}");
+    let bumped = mesh.edges.iter().filter(|e| e.iter().any(|p| (p.y - 0.2).abs() < 0.02)).count();
+    assert_eq!(bumped, 2, "the side's top and bottom edges");
 }
