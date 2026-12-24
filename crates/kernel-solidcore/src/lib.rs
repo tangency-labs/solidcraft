@@ -755,6 +755,7 @@ pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
 pub use step_in::records::records_noted;
+pub use step_in::records::records_stating_their_gaps;
 pub use step_in::records::records_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;

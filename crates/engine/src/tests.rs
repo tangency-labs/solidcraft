@@ -1817,6 +1817,60 @@ fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
     assert!((wheel - HUB).abs() < 1e-3 && hub > 8285.0, "rebuilt: Wheel {wheel}, Wheel (1) {hub}");
 }
 
+/// #39228: three cylinders whose whole rim has a smooth variable round, saved by SolidCraft 0.71.0.
+/// This version's check finds a gap of a few thousandths of a millimetre at the round's edge and
+/// refuses to build it. Each still opens with its round, says that it was kept as it was saved, and
+/// is the same when it is saved and opened again.
+#[test]
+fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
+    let shape = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        (body.face_count(), solidcraft_kernel::measure(body).unwrap().volume)
+    };
+    // The saved bodies' volumes, as 0.71.0 measures them.
+    for (file, volume) in [
+        ("smooth-rim-round-issue-0.71.0.sc", 40_488.575_231_447_65),
+        ("smooth-rim-round-573-0.71.0.sc", 4_186.086_178_648_481),
+        ("smooth-rim-round-589-0.71.0.sc", 4_674.375_405_075_381),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        let same = |(faces, now): (usize, f64)| faces == 4 && (now - volume).abs() < 1e-6 * volume;
+        assert!(same(shape(&s)), "{file}: {:?}, {said}", shape(&s));
+        assert!(said.contains("The body as it was saved is kept"), "{file}: {said}");
+        assert!(!said.contains("could not be kept"), "{file}: {said}");
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-rim-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let again = dir.join(file);
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": again}));
+        s.settle_recheck(true);
+        assert!(same(shape(&s)), "{file}, saved and opened again: {:?}", shape(&s));
+        // The kept body can be worked on. A round of 0.2 mm on its bottom rim takes the corner beside
+        // the quarter circle, (1 - pi/4) r^2, round the axis at its centroid, (10 - 3 pi) / (12 - 3 pi) r
+        // inside the wall.
+        let max = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().bbox.max;
+        let (radius, height, pi) = (max.x, max.z, std::f64::consts::PI);
+        run(&mut s, "solid.fillet", json!({"body": "B", "radius": 0.2, "edges": [[radius * 1.1_f64.cos(), radius * 1.1_f64.sin(), 0]]}));
+        let inside = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi) * 0.2;
+        let volume = volume - (1.0 - pi / 4.0) * 0.04 * 2.0 * pi * (radius - inside);
+        let (_, now) = shape(&s);
+        assert!((now - volume).abs() < 1e-6 * volume, "{file}, rounded: {now}, want {volume}");
+        // A hole of 1 mm radius along its axis, through its whole height.
+        run(&mut s, "solid.cylinder", json!({"radius": 1.0, "height": height + 2.0, "base": [0, 0, -1], "operation": "cut"}));
+        let drilled = volume - pi * height;
+        let (_, now) = shape(&s);
+        assert!((now - drilled).abs() < 1e-6 * volume, "{file}, drilled: {now}, want {drilled}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
