@@ -279,7 +279,8 @@ pub struct ItemResult {
     pub component: u64,
     /// The record as saved.
     pub record: Value,
-    /// A frame's text (`⌖ ⌀0.1 Ⓜ | A | B | C`), a datum's letters, a dimension's tolerance.
+    /// A frame's text (`⌖ ⌀0.1 Ⓜ | A | B | C`, its tolerance in mm), a datum's letters, a dimension's
+    /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The persistent names of the faces and edges it references, as `model.faces` gives them.

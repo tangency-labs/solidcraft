@@ -1,0 +1,149 @@
+use super::*;
+use solidcraft_derive::json;
+
+/// The radius of the round at the foot of the wall.
+const R: f64 = 2.0;
+/// The radius of the pins and holes.
+const PIN: f64 = 0.4;
+/// How far their middles stand from the wall before it moves: clear of the round.
+const OFF: f64 = 2.45;
+
+/// The body `name` at `x`: a block 20 x 30 x 12 with a wall 9 tall and 10 thick along its back,
+/// `feature` made on the block's top in front of it (its middle at `x + 10`, [`OFF`] from the
+/// wall), and the wall's foot (y -10, z 12) rounded [`R`].
+fn walled(s: &mut Session, x: f64, name: &str, feature: Feature) {
+    run(s, "solid.box", json!({"corner": [x, -30, 0], "length": 20, "width": 30, "height": 12, "operation": "new", "body_name": name}));
+    run(s, "solid.box", json!({"corner": [x, -10, 12], "length": 20, "width": 10, "height": 9, "operation": "join"}));
+    let (from, height, operation) = match feature {
+        Feature::Pin(h) => (10.0, h + 2.0, "join"),
+        Feature::Hole(h) => (12.0 - h, h + 1.0, "cut"),
+        Feature::Through => (-1.0, 14.0, "cut"),
+    };
+    run(
+        s,
+        "solid.cylinder",
+        json!({"radius": PIN, "height": height, "base": [x + 10.0, -10.0 - OFF, from], "axis": [0, 0, 1], "operation": operation}),
+    );
+    run(s, "solid.fillet", json!({"edges": [[x + 1.0, -10, 12]], "radius": R}));
+}
+
+/// What stands on, or is cut in, the block's top.
+#[derive(Clone, Copy, Debug)]
+enum Feature {
+    /// A pin this tall.
+    Pin(f64),
+    /// A blind hole this deep.
+    Hole(f64),
+    /// A hole right through the block.
+    Through,
+}
+
+/// The part of the round over the circle of radius [`PIN`] whose middle is `off` from the wall,
+/// up to `cap` above the block's top: the round is `R - sqrt(R^2 - (R - t)^2)` high at `t` from
+/// the wall (0 past `R`), over the circle's chord there, summed over its half angle.
+fn under_round(off: f64, cap: f64) -> f64 {
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let t = off - PIN * a.det_cos();
+            let height = if t < R { R - (R * R - (R - t) * (R - t)).sqrt() } else { 0.0 };
+            2.0 * PIN * PIN * a.det_sin() * a.det_sin() * height.min(cap) * step
+        })
+        .sum()
+}
+
+/// The block and its wall moved out by `d`, its foot rounded, and nothing on it: the wall's
+/// `20 (10 + d) 9` and the round's spandrel.
+fn bare(d: f64) -> f64 {
+    7200.0 + 180.0 * (10.0 + d) + (1.0 - PI / 4.0) * R * R * 20.0
+}
+
+/// [`bare`] with `feature`: a pin adds what of it stands clear of the round, a hole takes its own
+/// depth and its way up through the round.
+fn with(feature: Feature, d: f64) -> f64 {
+    let circle = PI * PIN * PIN;
+    let off = OFF - d;
+    bare(d)
+        + match feature {
+            Feature::Pin(h) => circle * h - under_round(off, h),
+            Feature::Hole(h) => -circle * h - under_round(off, f64::MAX),
+            Feature::Through => -circle * 12.0 - under_round(off, f64::MAX),
+        }
+}
+
+/// A wall moved out until its round rolls over a pin or a hole keeps it: a tall pin and a hole
+/// go right through the round, and a pin 0.3 high stands clear of it only on its far side (at 1.4:
+/// where the round is lower than 0.3, from 0.946 of the wall on). Up to 0.69.0 the pins and the
+/// blind holes went without a word from 1.0 on, and the through hole was refused.
+#[test]
+fn a_round_that_follows_a_wall_over_a_pin_or_a_hole_keeps_it() {
+    for feature in [Feature::Pin(6.0), Feature::Pin(0.3), Feature::Hole(4.0), Feature::Through] {
+        for d in [0.6, 1.0, 1.4, 1.8] {
+            let mut s = Session::default();
+            walled(&mut s, 0.0, "B", feature);
+            run(&mut s, "solid.offset_face", json!({"faces": [[1, -10, 18]], "distance": d}));
+            let (got, want) = (volume(&mut s), with(feature, d));
+            assert!((got - want).abs() < 1e-4, "{feature:?} at {d}: {got} against {want}");
+        }
+    }
+}
+
+/// A pin the round covers whole (0.3 high, all of it under the round once the wall has moved 2)
+/// is inside the round: nothing of it is lost, and it does not stop the move.
+#[test]
+fn a_low_pin_the_round_covers_whole_is_inside_it() {
+    let mut s = Session::default();
+    walled(&mut s, 0.0, "B", Feature::Pin(0.3));
+    run(&mut s, "solid.offset_face", json!({"faces": [[1, -10, 18]], "distance": 2.0}));
+    let got = volume(&mut s);
+    assert!((got - bare(2.0)).abs() < 1e-5, "{got}");
+}
+
+/// A pin that ends up touching the round's edge exactly (its far side 2 from the wall) isn't
+/// built yet: refused, naming it, and the part stays as it was.
+#[test]
+fn a_move_that_would_lose_a_pin_is_refused_and_names_it() {
+    let mut s = Session::default();
+    walled(&mut s, 0.0, "B", Feature::Pin(6.0));
+    let before = volume(&mut s);
+    let d = OFF + PIN - R;
+    let e = s.execute("solid.offset_face", &json!({"faces": [[1, -10, 18]], "distance": d})).unwrap_err().to_string();
+    assert!(e.contains("would remove the boss at (10.000, -12.450, 12.000)"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+}
+
+/// The volume of the body called `name`.
+fn volume_of(s: &mut Session, name: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{name}: {m}"));
+    body["volume_mm3"].as_f64().unwrap()
+}
+
+/// `offset-lost-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
+/// "Pinned" and "Drilled" of [`walled`] with a pin 6 tall and a hole 4 deep, each wall moved out
+/// by 1, saved with no error as [`bare`], the pin gone and the hole filled. Opened, both are
+/// shown as saved; the rebuild says both came out differently and keeps the saved ones. Undo
+/// shows the rebuild, with the pin and the hole.
+#[test]
+fn offsets_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-lost-pin-and-hole-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    for name in ["Pinned", "Drilled"] {
+        let got = volume_of(&mut s, name);
+        assert!((got - bare(1.0)).abs() < 1e-5, "{name} as saved: {got}");
+    }
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Pinned") && said.contains("Drilled") && said.contains("came out differently"), "{said}");
+    for name in ["Pinned", "Drilled"] {
+        let got = volume_of(&mut s, name);
+        assert!((got - bare(1.0)).abs() < 1e-5, "{name} kept: {got}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    for (name, feature) in [("Pinned", Feature::Pin(6.0)), ("Drilled", Feature::Hole(4.0))] {
+        let got = volume_of(&mut s, name);
+        assert!((got - with(feature, 1.0)).abs() < 1e-4, "{name} rebuilt: {got}");
+    }
+}

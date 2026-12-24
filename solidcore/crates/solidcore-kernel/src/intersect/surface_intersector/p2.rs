@@ -102,7 +102,9 @@ use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
-use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
+use super::p1::{
+    flush_crv, span_speed, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt,
+};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
 
@@ -573,19 +575,34 @@ impl SurfaceIntersector<'_> {
             };
 
             // load Surface eval matrix into the point
-            let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
-                Ok(m) => m,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(e) => {
-                    // upstream evaluates into the point's matrix before the zero
-                    // tangent replacement fails: those exact derivatives stay
-                    if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
-                        copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
+            let mut fast = [[Vec3::ZERO; 3]; 3];
+            if let Ok(true) = self
+                .surface(s)
+                .second_partials_fast_into(k, uv, u_side, v_side, true, &mut fast)
+            {
+                let dst = point.srf_eval_matrix_mut(s);
+                for (i, (drow, frow)) in dst.iter_mut().zip(&fast).enumerate() {
+                    for (j, (d, f)) in drow.iter_mut().zip(frow).enumerate() {
+                        if i + j <= 2 {
+                            *d = *f;
+                        }
                     }
-                    return Err(e);
                 }
-            };
-            copy_upper_half(point.srf_eval_matrix_mut(s), &m, 2);
+            } else {
+                let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
+                    Ok(m) => m,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) => {
+                        // upstream evaluates into the point's matrix before the zero
+                        // tangent replacement fails: those exact derivatives stay
+                        if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
+                            copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
+                        }
+                        return Err(e);
+                    }
+                };
+                copy_upper_half(point.srf_eval_matrix_mut(s), &m, 2);
+            }
 
             // store a unitized surface normal
             let mut norm = point.srf_du(s).cross(point.srf_dv(s));
@@ -1122,7 +1139,7 @@ impl SurfaceIntersector<'_> {
             // 2. the segment's Hermite end points and tangents (scaled by the span)
             let p1 = prev.crv_pos();
             let p4 = curr.crv_pos();
-            let scale = curr.curve_parameter - prev.curve_parameter;
+            let scale = span_speed(prev, curr);
             let d1 = prev.crv_deriv() * scale;
             let d2 = curr.crv_deriv() * scale;
 
@@ -1298,8 +1315,16 @@ impl SurfaceIntersector<'_> {
     /// Not upstream (#30534): drops interior trace points bounding any cubic Hermite span whose
     /// four Bezier control points all lie within `SmBSplineCurve::Test #15`'s internal-pole
     /// tolerance (`ZONE_TOL_3D / 10`), whenever merging the sub-pole span into an adjacent span
-    /// passes [`Self::run_span_keeps_accuracy`]. Endpoints and C0 corner marks (`#18488`) are
-    /// never dropped, and traces with no sub-pole span are returned unchanged.
+    /// passes [`Self::run_span_keeps_accuracy`]. Endpoints are never dropped, and traces with no
+    /// sub-pole span are returned unchanged.
+    ///
+    /// A C0 corner mark (`#18488`) is dropped only with the whole sub-pole span between two
+    /// corners (#37162: an imported wall with two triple knots 2e-9 apart, where the curve turned
+    /// a corner on each knot line, 8e-8 mm apart): the two corners become one, which comes in as
+    /// the first does and goes out as the second does. The spans on either side stay as they were
+    /// traced; the second one now starts at the first corner, no farther than the pole tolerance
+    /// from where it did, and that distance joins the deviation. Two corners whose one would be a
+    /// kink stay two ([`Self::corners_merge`]).
     ///
     /// # Errors
     ///
@@ -1315,12 +1340,20 @@ impl SurfaceIntersector<'_> {
         while pnts.len() >= 3 {
             k.check_cancelled(OP_FLUSH)?;
             let mut drop_idx: Option<usize> = None;
+            let mut merged_corner: Option<usize> = None;
             let last_idx = pnts.len() - 1;
             for i in 0..last_idx {
                 let (Some(a), Some(b)) = (pnts.get(i), pnts.get(i + 1)) else {
                     break;
                 };
                 if b.corner || !span_is_internal_pole(a, b, pole_tol) {
+                    continue;
+                }
+                if i > 0 && a.corner && pnts.get(i + 2).is_some_and(|next| next.corner) {
+                    if self.corners_merge(k, &pnts, i)? {
+                        merged_corner = Some(i);
+                        break;
+                    }
                     continue;
                 }
                 // Prefer dropping the interior end of this sub-pole span that merges cleanly
@@ -1343,16 +1376,26 @@ impl SurfaceIntersector<'_> {
                     }
                 }
             }
-            let Some(idx) = drop_idx else {
-                break;
+            let removed = match (merged_corner, drop_idx) {
+                (Some(i), _) => i..=i + 1,
+                (None, Some(i)) => i..=i,
+                (None, None) => break,
             };
-            if let Some(removed) = pnts.get(idx) {
-                deviation = deviation.max(removed.deviation);
-                angle = angle.max(removed.tangent_plane_angle_rad);
+            for p in pnts.get(removed.clone()).unwrap_or_default() {
+                deviation = deviation.max(p.deviation);
+                angle = angle.max(p.tangent_plane_angle_rad);
+            }
+            if let Some(i) = merged_corner {
+                // the two points of a corner share their curve parameter
+                let first = pnts.get(i - 1).map(|p| (p.curve_parameter, p.crv_pos()));
+                if let (Some((parameter, at)), Some(second)) = (first, pnts.get_mut(i + 2)) {
+                    deviation = deviation.max(at.distance(second.crv_pos()));
+                    second.curve_parameter = parameter;
+                }
             }
             let mut next_pnts = Vec::new();
             for (i, p) in pnts.into_iter().enumerate() {
-                if i != idx {
+                if !removed.contains(&i) {
                     next_pnts.push(p);
                 }
             }
@@ -1360,6 +1403,53 @@ impl SurfaceIntersector<'_> {
             dropped += 1;
         }
         Ok((pnts, deviation, angle, dropped))
+    }
+
+    /// Whether the corners on either side of the sub-pole span from `pnts[i]` to `pnts[i + 1]` can
+    /// be one ([`Self::collapse_pole_spans`]): neither the curve nor its trims, each on its
+    /// surface, have a kink there, as the check of a B-spline curve reads it (tests 7 and 8). A
+    /// trim that meets the two knot lines aslant can: it arrives as before the first line and
+    /// leaves as after the second, and at the one point they now share the surface's other side is
+    /// the strip between the lines, whose speed may be neither's.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and unported operations from the surfaces.
+    fn corners_merge(&self, k: &Kernel, pnts: &[TsectPnt], i: usize) -> Result<bool> {
+        use crate::nurbs::b_spline_curve::p3::{turn_on_surface, COSINE_TOL};
+        let (Some(first), Some(second), Some(next)) = (
+            i.checked_sub(1).and_then(|at| pnts.get(at)),
+            pnts.get(i + 2),
+            pnts.get(i + 3),
+        ) else {
+            return Ok(false);
+        };
+        // the span after the corner as it is flushed: from the first corner's point to the control
+        // point its second end's tangent gives
+        let mut start = second.clone();
+        start.curve_parameter = first.curve_parameter;
+        let third = span_speed(&start, next) / 3.0;
+        let leaving = second.crv_pos() + second.crv_deriv() * third - first.crv_pos();
+        let straight = |a: Vec3, b: Vec3| match (a.unitize(), b.unitize()) {
+            (Ok(a), Ok(b)) => a.dot(b) > COSINE_TOL,
+            _ => false,
+        };
+        if !straight(first.crv_deriv(), leaving) {
+            return Ok(false);
+        }
+        for s in [SrfIndex::First, SrfIndex::Second] {
+            let at = first.uv_pos(s);
+            let arriving = first.uv_deriv(s);
+            let leaving = second.uv_pos(s) + second.uv_deriv(s) * third - at;
+            if straight(Vec3::from(arriving), Vec3::from(leaving)) {
+                continue;
+            }
+            let turn = turn_on_surface(k, self.surface(s), at, [arriving, leaving])?;
+            if !turn.is_some_and(|turn| turn > COSINE_TOL) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`SurfaceIntersector::span_keeps_accuracy`] for a run: an error other than cancellation or
@@ -1377,7 +1467,7 @@ impl SurfaceIntersector<'_> {
 /// all lie within `pole_tol` of `p1` (the exact condition checked by
 /// `BSplineCurve::has_internal_pole` / `SmBSplineCurve::Test #15 Bad Repeated CPts`).
 fn span_is_internal_pole(a: &TsectPnt, b: &TsectPnt, pole_tol: f64) -> bool {
-    let scale = b.curve_parameter - a.curve_parameter;
+    let scale = span_speed(a, b);
     if !scale.is_finite() {
         return false;
     }
@@ -2558,6 +2648,73 @@ mod tests {
             }
             let id = si.alloc_point(p);
             si.add_point_to_curve(id).unwrap();
+        }
+    }
+
+    /// Two points `chord` apart, both with the unit tangent -z and the UV tangent -v, the
+    /// step between them as long as the chord (as the trace counts it).
+    fn flushed_span(chord: Vec3) -> TsectCurves {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        for (at, t) in [(Vec3::ZERO, 0.0), (chord, chord.length())] {
+            let mut p = TsectPnt::new();
+            p.curve_pv = [at, Vec3::new(0.0, 0.0, -1.0)];
+            for uv in &mut p.uv_curve_pv {
+                *uv = [Vec2::new(at.x, at.z), Vec2::new(0.0, -1.0)];
+            }
+            p.point_type = IntersectionPointType::Crossing;
+            p.curve_parameter = t;
+            let id = si.alloc_point(p);
+            si.add_point_to_curve(id).unwrap();
+        }
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        out
+    }
+
+    /// A step that lands 4e-3 to the side of its tangents and only 5e-4 along them (the start
+    /// of the G2 round of radius 9 at a boss foot, whose wall it nearly touches there) runs
+    /// down all the way, in 3D and in UV. With derivatives as long as the step, z is
+    /// `-A (3t² - 2t³) - L (t - 3t² + 2t³)` for the advance A and the step L: -4.7e-4 at a
+    /// quarter of the way and back at -3e-5 at three quarters.
+    #[test]
+    fn a_span_that_lands_beside_its_tangents_does_not_double_back() {
+        let k = &Kernel::default();
+        let (across, down) = (4.149e-3, 5e-4);
+        let out = flushed_span(Vec3::new(across, 0.0, -down));
+        let length = Vec3::new(across, 0.0, -down).length();
+        let (mut z, mut v) = (0.0, 0.0);
+        for i in 1..=64 {
+            let t = length * f64::from(i) / 64.0;
+            let p = out.curves_3d[0].evaluate_point(k, t).unwrap();
+            assert!(p.z < z, "z {} after {z} at {t}", p.z);
+            z = p.z;
+            for uv in &out.uv_curves {
+                let q = uv[0].evaluate_point(k, t).unwrap();
+                assert!(
+                    (q.x - p.x).abs() < 1e-15 && (q.y - p.z).abs() < 1e-15,
+                    "{q:?} {p:?}"
+                );
+            }
+            v = p.x;
+        }
+        assert!((z + down).abs() < 1e-15 && (v - across).abs() < 1e-15);
+    }
+
+    /// A span whose tangents run along its chord, or up to three times off it, keeps the
+    /// derivatives of its step's length, bit for bit.
+    #[test]
+    fn a_span_that_follows_its_tangents_keeps_its_derivatives() {
+        for chord in [Vec3::new(0.0, 0.0, -1.0), Vec3::new(2.0, 0.0, -1.0)] {
+            let out = flushed_span(chord);
+            let crate::curve::curve::CurveKind::BSpline(c) = out.curves_3d[0].kind() else {
+                panic!("not a B-spline");
+            };
+            let second = c.nurb_ref().unwrap().cpts()[1];
+            assert_eq!((second.x, second.y), (0.0, 0.0));
+            assert_eq!(second.z.to_bits(), (0.0 + -chord.length() / 3.0).to_bits());
         }
     }
 

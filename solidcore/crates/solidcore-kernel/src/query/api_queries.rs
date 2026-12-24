@@ -27,6 +27,7 @@
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
 //! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
+//! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
 //! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
 //! | `solution_point` (private) | `SmSolution::GetPoint` |
@@ -930,10 +931,84 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
-    x.expand_absolute(
-        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
-    );
+    x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
+}
+
+/// The margin used by [`face_reach_box`], shared with other conservative face bounds.
+///
+/// # Errors
+/// [`SolidError::NotFound`] for a dangling face id.
+pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
+    Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
+}
+
+/// A cylinder band from the built surface, enclosing its boundary witnesses too.
+/// Unproved curves or nonanalytic surfaces supply no bound.
+///
+/// # Errors
+/// Those of the topology queries and certified curve residual bound.
+pub fn face_cylinder_band(
+    brep: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+    use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
+    use cad_geom::interval::Interval as I;
+    let Some(surface) = crate::topology::face::surface(brep, face)? else {
+        return Ok(None);
+    };
+    let Some(support @ AnalyticSupport::Cylinder { placement, radius }) =
+        AnalyticSupport::of(surface)
+    else {
+        return Ok(None);
+    };
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let origin = array(placement.origin());
+    let axis = array(placement.x_axis().cross(placement.y_axis()));
+    let mut boundary = 0.0_f64;
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        let Some(curve) = edge::curve(brep, e)? else {
+            return Ok(None);
+        };
+        let Some(form) = curve.b_spline_base() else {
+            return Ok(None);
+        };
+        let Some(bound) = curve_off_bound(form, &support.implicit())? else {
+            return Ok(None);
+        };
+        let tolerance = edge::tolerance(brep, e)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(bound).max(tolerance);
+    }
+    for vertex in crate::topology::face::p4::vertices(brep, face, None, false, None)? {
+        let p = array(crate::topology::vertex::point(brep, vertex)?);
+        let Some(d) = cad_geom::cylinder::box_axis_distances(origin, axis, p, p) else {
+            return Ok(None);
+        };
+        let off = d.sub(I::point(radius));
+        let tolerance = crate::topology::vertex::tolerance(brep, vertex)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(off.lo.abs()).max(off.hi.abs()).max(tolerance);
+    }
+    let reach = face_reach_tolerance(brep, face)?;
+    if !tol.is_finite() || tol < 0.0 || !reach.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let margin = I::point(tol).add(I::point(reach)).add(I::point(boundary));
+    let range = I::point(radius).add(I {
+        lo: -margin.hi,
+        hi: margin.hi,
+    });
+    Ok(range.is_finite().then_some(cad_geom::cylinder::RadiusBand {
+        origin,
+        axis,
+        range,
+    }))
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
@@ -1235,14 +1310,45 @@ pub fn closest_to_points(
 ) -> Result<Vec<Result<MembersClosest>>> {
     let face_keys: Vec<FaceKey> = faces.iter().map(|f| (id, *f)).collect();
     let shape = Shape::new(k, &(id, &*brep), &[], &face_keys, &[], &[])?;
+    solve_each(k, brep, points.iter().map(|&point| (&shape, point)))
+}
+
+/// [`closest_to_members`] of each pair of `pairs`, its point against its one face (not upstream):
+/// the search objects, which read the whole B-rep, are made once for all the pairs, where a call
+/// a pair makes them again each time, so many faces of one body cost its size once and not once a
+/// face. Answers and errors are each pair's own, as in [`closest_to_points`].
+///
+/// # Errors
+///
+/// As [`closest_to_points`].
+pub fn closest_on_faces(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    pairs: &[(FaceId, Point3)],
+) -> Result<Vec<Result<MembersClosest>>> {
+    let mut shapes = Vec::new();
+    for &(face, point) in pairs {
+        k.check_cancelled(OP)?;
+        let shape = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[])?;
+        shapes.push((shape, point));
+    }
+    solve_each(k, brep, shapes.iter().map(|(shape, point)| (shape, *point)))
+}
+
+/// The closest points of each shape of `brep` and its point, over one set of search objects.
+fn solve_each<'s>(
+    k: &Kernel,
+    brep: &mut Brep,
+    probes: impl Iterator<Item = (&'s Shape, Point3)>,
+) -> Result<Vec<Result<MembersClosest>>> {
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
-    let k = &*k;
     let mut found = Vec::new();
-    for &point in points {
+    for (shape, point) in probes {
         let options = solve_options(k, SolutionRequested::Single);
-        let one = TopologySolver::shape_point_solve(k, &objects, &shape, point, options).and_then(
+        let one = TopologySolver::shape_point_solve(k, &objects, shape, point, options).and_then(
             |solutions| first_members_closest(k, &objects, &solutions, 0, Probe::Point(point)),
         );
         match one {
@@ -2411,6 +2517,91 @@ pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<
         .ok_or_else(|| SolidError::invalid_input(OP, "non-finite point"))
 }
 
+/// The farthest of the points `from` from the plane through `origin` square to `normal` (any
+/// length): how long an extension from them must be, at the least, to reach the plane from
+/// each, a path on a surface being never shorter than the straight distance (not upstream).
+/// 0 for no points. The normal is made unit first, scaled, so a normal however long or short
+/// does not overflow a distance that is itself a double; the reduction is the open maths crate's
+/// ([`cad_geom::plane_geom::farthest_from_plane`]).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, a normal of no length, or a
+/// distance that is not a finite double.
+pub fn farthest_from_plane(from: &[Point3], origin: Point3, normal: Vec3) -> Result<f64> {
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    // the direction scaled by its largest coordinate first: any finite non-zero length
+    let unit = normal.length_and_unit().map(|(_, unit)| unit);
+    let (Some(unit), true) = (unit, from.iter().all(|p| finite(*p)) && finite(origin)) else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "non-finite point or a normal of no length",
+        ));
+    };
+    if from.is_empty() {
+        return Ok(0.0);
+    }
+    match cad_geom::plane_geom::farthest_from_plane(
+        cad_values::Vec3::from(origin),
+        cad_values::Vec3::from(unit),
+        from.iter().map(|&p| cad_values::Vec3::from(p)),
+    ) {
+        Some((d, _, _)) if d.is_finite() => Ok(d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a distance from the plane too large for a double",
+        )),
+    }
+}
+
+/// The farthest of the points `from` from the box with opposite corners `a` and `b` (0 for a
+/// point inside it): how long an extension from them must be, at the least, to reach anything
+/// within the box from each ([`farthest_from_plane`]; not upstream). 0 for no points.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, or a distance that is not a
+/// finite double. Each distance is the length of its gaps scaled by the largest first
+/// ([`cad_geom::vector::length_and_unit`]), so it does not overflow where it is itself a
+/// double. [`Extent3d::min_distance`] squares unscaled and is left as it is: its many callers'
+/// results would move by a rounding.
+pub fn farthest_from_box(from: &[Point3], a: Point3, b: Point3) -> Result<f64> {
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !from.iter().all(|p| finite(*p)) || !finite(a) || !finite(b) {
+        return Err(SolidError::invalid_input(OP, "non-finite point"));
+    }
+    let target = Extent3d::from_points(a, b);
+    // how far `v` lies outside `lo..hi` (0 within)
+    let gap = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
+    let far = from
+        .iter()
+        .map(|p| {
+            let g = [
+                gap(p.x, target.min.x, target.max.x),
+                gap(p.y, target.min.y, target.max.y),
+                gap(p.z, target.min.z, target.max.z),
+            ];
+            let [gx, gy, gz] = g;
+            let m = gx.max(gy).max(gz);
+            if !m.is_finite() {
+                // a gap past the largest double (refused below)
+                return m;
+            }
+            // the gaps' length, scaled by the largest first (the open maths crate's); none
+            // for no gap: inside
+            cad_geom::vector::length_and_unit(g).map_or(0.0, |(length, _)| length)
+        })
+        .fold(0.0, f64::max);
+    if far.is_finite() {
+        Ok(far)
+    } else {
+        Err(SolidError::invalid_input(
+            OP,
+            "a distance from the box too large for a double",
+        ))
+    }
+}
+
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
 /// upstream; the point picks' vertex distance).
 ///
@@ -3205,6 +3396,49 @@ mod tests {
             let alone =
                 closest_to_members(&mut k, &mut b, id, &faces, &[], Probe::Point(point)).unwrap();
             assert_eq!(found, alone);
+        }
+    }
+
+    /// Each point is measured against its own face alone, all in one call; a stop is the call's
+    /// error, never one pair's.
+    #[test]
+    fn closest_on_faces_measures_each_point_against_its_own_face() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        // From (4, 6, 7) the six faces of the 1 x 2 x 3 box are nearest at the corner (1, 2, 3)
+        // or, on the three faces through the origin, at the corner of that face nearest it.
+        let far = Point3::new(4.0, 6.0, 7.0);
+        let pairs: Vec<_> = faces.iter().map(|f| (*f, far)).collect();
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let found = closest_on_faces(&mut k, &mut b, id, &pairs).unwrap();
+        let polls = count.polls().unwrap();
+        assert_eq!(found.len(), 6);
+        let mut squared: Vec<f64> = Vec::new();
+        for (face, found) in faces.iter().zip(found) {
+            let found = found.unwrap();
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &[*face], &[], Probe::Point(far)).unwrap();
+            assert_eq!(found, alone);
+            squared.push(found.distance * found.distance);
+        }
+        // 9 + 16 + 16 at the corner; the far faces add 4^2 - 3^2, 6^2 - 4^2 and 7^2 - 4^2.
+        squared.sort_by(f64::total_cmp);
+        for (got, want) in squared.iter().zip([41.0, 41.0, 41.0, 48.0, 61.0, 74.0]) {
+            assert!((got - want).abs() <= 1e-8, "{squared:?}");
+        }
+        // A stop is the call's error, never one pair's.
+        for n in 1..=polls {
+            k.set_cancel_token(CancelToken::after_polls(n));
+            match closest_on_faces(&mut k, &mut b, id, &pairs) {
+                Err(e) => assert!(e.is_cancelled(), "poll {n}: {e}"),
+                Ok(found) => assert!(found.iter().all(Result::is_ok), "poll {n}: {found:?}"),
+            }
         }
     }
 
@@ -4906,5 +5140,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Three points off the plane x = 2 (normal given 3 long), the farthest 5 from it; off the box
+    /// [0, 1]³, the farthest the corner point (4, 5, 1), 5 from (1, 1, 1); a point inside is 0.
+    #[test]
+    fn the_farthest_point_from_a_plane_or_a_box() {
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(7.0, 1.0, 1.0),
+            Point3::new(3.0, 9.0, -9.0),
+        ];
+        let d = farthest_from_plane(&pts, Point3::new(2.0, 4.0, 4.0), Vec3::new(3.0, 0.0, 0.0))
+            .unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        let off = [
+            Point3::new(0.5, 0.5, 0.5),
+            Point3::new(4.0, 5.0, 1.0),
+            Point3::new(1.0, 2.0, 1.0),
+        ];
+        let d = farthest_from_box(&off, hi, lo).unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        assert_eq!(farthest_from_box(&off[..1], lo, hi).unwrap(), 0.0);
+        assert_eq!(
+            farthest_from_plane(&[], lo, Vec3::new(0.0, 0.0, 1.0)).unwrap(),
+            0.0
+        );
+        assert!(farthest_from_plane(&pts, lo, Vec3::ZERO).is_err());
+        assert!(farthest_from_box(&[Point3::new(f64::NAN, 0.0, 0.0)], lo, hi).is_err());
+    }
+
+    /// A distance that is itself a double is given though its square or the dot product with a
+    /// long normal is not: 1e200 from the plane x = 0 with a normal 1e150 long, and 1e200 past
+    /// the box [0, 1]³ along x (its gaps 1e200 - 1, which rounds to 1e200); a distance past the
+    /// largest double is refused.
+    #[test]
+    fn a_far_distance_does_not_overflow() {
+        let far = [Point3::new(1e200, 0.0, 0.0)];
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let d = farthest_from_plane(&far, lo, Vec3::new(1e150, 0.0, 0.0)).unwrap();
+        // the unit normal within a rounding or two of (1, 0, 0)
+        assert!((d / 1e200 - 1.0).abs() < 1e-15, "{d}");
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        assert_eq!(farthest_from_box(&far, lo, hi).unwrap(), 1e200 - 1.0);
+        let corner = [Point3::new(1e200, 1e200, 0.0)];
+        let d = farthest_from_box(&corner, lo, hi).unwrap();
+        assert!((d / 1e200 - std::f64::consts::SQRT_2).abs() < 1e-15, "{d}");
+        // a normal 1e200 or 1e-200 long: its square passes the doubles, its direction does not
+        let one = [Point3::new(1.0, 0.0, 0.0)];
+        for n in [1e200, 1e-200] {
+            let d = farthest_from_plane(&one, lo, Vec3::new(n, 0.0, 0.0)).unwrap();
+            assert_eq!(d, 1.0, "normal {n} long");
+        }
+        // coordinates the largest double apart along x, 1 apart along the normal: 1
+        let wide = [Point3::new(f64::MAX, 1.0, 0.0)];
+        let d = farthest_from_plane(&wide, Point3::new(-f64::MAX, 0.0, 0.0), Vec3::Y).unwrap();
+        assert_eq!(d, 1.0);
+        let apart = [Point3::new(f64::MAX, 0.0, 0.0)];
+        assert!(farthest_from_plane(&apart, Point3::new(-f64::MAX, 0.0, 0.0), Vec3::X).is_err());
+        assert!(farthest_from_box(
+            &apart,
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(-f64::MAX, 1.0, 1.0)
+        )
+        .is_err());
     }
 }
