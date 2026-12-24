@@ -1246,11 +1246,11 @@ fn mix4(a: [f64; 4], b: [f64; 4], f: impl Fn(f64, f64) -> f64) -> [f64; 4] {
 }
 
 /// Bézier pieces with their knot spans: each span and its homogeneous control points.
-type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
+pub(crate) type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
 
 /// De Casteljau's split of the homogeneous Bézier `net` at `s` (any real `s`): the nets over
 /// `[0, s]` and `[s, 1]`, so `s` past `[0, 1]` continues the curve's own polynomial.
-fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+pub(crate) fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
     let mut level = net.to_vec();
     let mut left: Vec<[f64; 4]> = level.first().copied().into_iter().collect();
     let mut right: Vec<[f64; 4]> = level.last().copied().into_iter().collect();
@@ -1272,7 +1272,7 @@ fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
 /// The Bézier pieces of a clamped NURBS of degree `p` (homogeneous points) with their knot
 /// spans, by knot insertion [The NURBS Book, A5.6]. `None` for a knot vector that is not
 /// clamped or does not match the points.
-fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
+pub(crate) fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
     let kn = |i: usize| knots.get(i).copied();
     let m = knots.len().checked_sub(1)?;
     if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {
