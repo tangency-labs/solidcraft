@@ -3954,6 +3954,45 @@ fn a_round_patterned_to_a_hole_of_another_size_rounds_its_rim() {
     assert!((v - want).abs() < 1e-3, "{v} {want}");
 }
 
+/// #37045: a round of r = 0.5 patterned 10 along to a hole 10.2 along, so its point passes 0.17 from
+/// that hole's rim, takes the rim: no other edge that runs the same way is near. The box
+/// 30 × 20 × 10 has two holes of radius R = 2 through it: 6000 − 80π. A round takes 2π (r² (R + r / 2)
+/// − (π r² / 4)(R + r − 4r / 3π)) off a rim, by Pappus: 0.7118 mm³. It leaves 5747.249.
+#[test]
+fn a_round_patterned_to_a_hole_off_its_spacing_rounds_its_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 30, "width": 20, "height": 10}));
+    for x in [0.0, 10.2] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, -1], "radius": 2, "height": 12, "operation": "cut"}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 10]], "radius": 0.5}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10}));
+    let round = 2.0 * PI * (0.25 * 2.25 - PI / 16.0 * (2.5 - 2.0 / (3.0 * PI)));
+    let want = 6000.0 - 80.0 * PI - 2.0 * round;
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
+}
+
+/// #37045: a round or chamfer of 1 mirrored onto a corner that has a chamfer of 0.2 is refused: the
+/// chamfer's two edges run the same way, one on each side of the old corner and as far from it. The
+/// part stays the box of 8000 less that chamfer, 0.2 × 0.2 / 2 × 10, and the first blend, a prism of
+/// 1 × 1 / 2 × 10 or (1 − π / 4) × 10.
+#[test]
+fn a_blend_mirrored_onto_a_corner_with_a_small_chamfer_is_refused() {
+    for (command, size, each, verb) in [("solid.chamfer", "distance", 5.0, "chamfer"), ("solid.fillet", "radius", 10.0 - 2.5 * PI, "round")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[20, -10, 5]], "distance": 0.2, "name": "Small"}));
+        let mut blend = json!({"edges": [[-20, -10, 5]], "name": "Blend"});
+        blend[size] = json!(1);
+        run(&mut s, command, blend);
+        let why = s.execute("solid.mirror", &json!({"features": ["Blend"], "plane": "YZ"})).unwrap_err().to_string();
+        assert!(why.contains(&format!("Blend has no edge at (20.000, -10.000, 5.000) to {verb}")), "{why}");
+        let v = volume(&mut s);
+        assert!((v - (8000.0 - 0.2 - each)).abs() < 1e-3, "{command}: {v}");
+    }
+}
+
 /// #37045: a round or chamfer of 1 on an upright edge, mirrored in a plane 0.01 off the middle of
 /// the box, lands 0.02 off the edge across from it and still takes that edge. Each chamfer takes a
 /// prism of 1 × 1 / 2 × 10 off the box of 8000, each round (1 − π / 4) × 10.

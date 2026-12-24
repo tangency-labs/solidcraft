@@ -95,8 +95,6 @@ pub struct EdgeSought {
     pub at: Vec3,
     /// How the copied edge runs there, moved with it; `None` where that is not known.
     pub along: Option<EdgeBeside>,
-    /// How far across from `at` the edge may be.
-    pub across: f64,
 }
 
 /// What one field of a split tool is, which says what its two sides are called.

@@ -551,28 +551,10 @@ pub fn corner_setback(prev: Vec3, at: Vec3, next: Vec3) -> Option<f64> {
     })
 }
 
-/// The least a chamfer `distance` back along one face, at `angle` (radians) to it, can reach along
-/// the other, whatever angle θ the faces meet at. The law of sines gives `distance sin(angle) /
-/// sin(θ + angle)`, never below `distance sin(angle)`, which is no more than `distance` either.
-#[must_use]
-pub fn chamfer_least_setback(distance: f64, angle: f64) -> f64 {
-    distance * crate::det::sin(angle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::det::{asin, cos, sin};
-
-    /// 30° sets back at least half the distance; at 45° between square faces it is the distance,
-    /// above the bound of 1/√2 of it.
-    #[test]
-    fn a_chamfer_sets_back_at_least_the_sine_of_its_angle() {
-        let half = chamfer_least_setback(2.0, std::f64::consts::FRAC_PI_6);
-        assert!((half - 1.0).abs() < 1e-15, "{half}");
-        let square = chamfer_least_setback(2.0, std::f64::consts::FRAC_PI_4);
-        assert!((square - 2.0f64.sqrt()).abs() < 1e-15, "{square}");
-    }
 
     /// A right angle sets back one radius (tan 45°), 60° a third of √3, 120° √3; straight on
     /// and an anchor on its neighbour give none, a fold-back an infinite setback.

@@ -1797,17 +1797,22 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 /// own hole's axis turns by less while it is moved by no more than half its radius.
 const SAME_WAY: f64 = 0.866_025_403_784_438_6;
 
+/// How many times as far across as the nearest edge the next one has to be for the nearest to be
+/// the one sought ([`blend_edges_along`]).
+const CLEARLY_FURTHER: f64 = 2.0;
+
 /// The edge a copied blend takes for each edge of `sought`, and the point to blend it at. That is
 /// the edge [`blend_edges`] takes at the point sought, blended there, where it runs through that
 /// point and the same way. Otherwise it is the edge nearest across it, its line or circle
 /// continued past its ends, of the edges that:
 /// - run the same way there ([`SAME_WAY`]) and are no seam and no smooth join;
-/// - are within [`EdgeSought::across`] of it, and within a blend's reach of a pick;
+/// - are within a blend's reach of a pick;
 /// - lie beside some of the copied edge, not wholly past its end, where the next edge along one
 ///   line begins.
 ///
 /// Of edges along one line it is the nearer, and it is blended at its middle. `None` where there
-/// is no such edge. Picks near no edge at all are refused, as [`blend_edges`] refuses them.
+/// is no such edge, and where another is less than [`CLEARLY_FURTHER`] times as far across: a
+/// corner that is chamfered already leaves two, one on each side of where it was. Picks near no edge at all are refused, as [`blend_edges`] refuses them.
 pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
     let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
     let mut found = Vec::with_capacity(sought.len());
@@ -1848,14 +1853,27 @@ fn nearest_across(body: &Body, among: &[usize], s: &EdgeSought) -> Result<Option
     for &e in among {
         let Some(b) = crate::curvature_comb::edge_beside(body, e, s.at)? else { continue };
         let beside = b.past <= tie || s.along.and_then(|a| a.to_end).is_none_or(|end| b.past + tie < end);
-        if b.across <= s.across && beside && same_way(&b, s) {
+        if beside && same_way(&b, s) {
             fit.push((e, b));
         }
     }
-    let across = fit.iter().map(|(_, b)| b.across).fold(f64::INFINITY, f64::min);
-    let nearest = fit.iter().filter(|(_, b)| b.across <= across + tie).min_by(|a, b| a.1.past.total_cmp(&b.1.past));
-    let Some(&(e, _)) = nearest else { return Ok(None) };
-    Ok(crate::curvature_comb::edge_middle(body, e)?.map(|middle| (e, middle)))
+    let Some(&(nearest, near)) = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)) else { return Ok(None) };
+    let (mut taken, mut past) = (nearest, near.past);
+    for &(e, b) in fit.iter().filter(|(e, _)| *e != nearest) {
+        // another piece of the nearest edge's own line or circle, else an edge of its own
+        let on_its_line = match crate::curvature_comb::edge_middle(body, e)? {
+            Some(middle) => crate::curvature_comb::edge_beside(body, nearest, middle)?.is_some_and(|m| m.across <= tie),
+            None => false,
+        };
+        if on_its_line {
+            if b.past < past {
+                (taken, past) = (e, b.past);
+            }
+        } else if b.across < CLEARLY_FURTHER * near.across {
+            return Ok(None);
+        }
+    }
+    Ok(crate::curvature_comb::edge_middle(body, taken)?.map(|middle| (taken, middle)))
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet

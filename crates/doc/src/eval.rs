@@ -26719,31 +26719,23 @@ fn copied_edge_missing(e: DocError, src: &Feature, f: &Feature) -> DocError {
     )))
 }
 
-/// How far across from its image a copied blend's edge may be, as a share of the blend's size. The
-/// two edges a round or a chamfer of about that size leaves where the corner was lie further off,
-/// so a corner that is already blended is no hit.
-const COPIED_EDGE_ACROSS: f64 = 0.25;
-
 /// The edges of a fillet or chamfer copied without the geometry it blends, as they were before it
 /// ran: what each copy looks for where its edges land (#37045).
 struct CopiedEdges {
     /// How each edge runs at its middle; `None` where that can't be told.
     along: Vec<Option<kernel::EdgeBeside>>,
-    /// How far across from its image each edge's copy may be.
-    across: Vec<f64>,
 }
 
 impl CopiedEdges {
-    /// The edges at `found`, their middles, on the bodies of `before`; `size(i)` is the blend's
-    /// least size at edge `i`.
-    fn new(before: Option<&ModelState>, preferred: Option<&str>, found: &[Vec3], size: impl Fn(usize) -> f64) -> CopiedEdges {
+    /// The edges at `found`, their middles, on the bodies of `before`.
+    fn new(before: Option<&ModelState>, preferred: Option<&str>, found: &[Vec3]) -> CopiedEdges {
         let along = |p: &Vec3| {
             let st = before?;
             let b = &st.bodies.get(body_on_edge_preferring(st, preferred, *p)?)?.body;
             let edge = *kernel::blend_edges(b, &[*p]).ok()?.first()?;
             kernel::edge_beside(b, edge, *p).ok().flatten()
         };
-        CopiedEdges { along: found.iter().map(along).collect(), across: (0..found.len()).map(|i| size(i) * COPIED_EDGE_ACROSS).collect() }
+        CopiedEdges { along: found.iter().map(along).collect() }
     }
 
     /// The edges of `body` that are the copies of these ones, each given by its number, the
@@ -26752,7 +26744,6 @@ impl CopiedEdges {
         let sought = |&(i, m, at): &(usize, Mat, Vec3)| kernel::EdgeSought {
             at,
             along: self.along.get(i).copied().flatten().map(|a| kernel::EdgeBeside { direction: crate::apply_vector(&m, a.direction), ..a }),
-            across: self.across.get(i).copied().unwrap_or(0.0),
         };
         kernel::blend_edges_along(body, &images.iter().map(sought).collect::<Vec<_>>())
     }
@@ -26773,34 +26764,6 @@ impl CopiedEdges {
         };
         images.iter().zip(edges).map(at).collect()
     }
-}
-
-/// The least size of the fillet or chamfer `kind`, whose radius or distance is `r`: how near the
-/// corner it blends the edges it leaves can lie. A radius of 0 at one end of a round is no size.
-fn least_blend_size(vals: &BTreeMap<String, Value>, kind: &FeatureKind, r: f64) -> Result<f64> {
-    let mut sizes = vec![r];
-    match kind {
-        FeatureKind::Fillet { style: crate::FilletStyle::TwoDistance { distance2, .. }, .. }
-        | FeatureKind::Chamfer { distance2: Some(distance2), .. } => {
-            sizes.push(val(vals, distance2, Kind::Length)?);
-        }
-        FeatureKind::Chamfer { angle: Some(angle), .. } => {
-            sizes.push(kernel::ChamferSide::Angle(val(vals, angle, Kind::Angle)?).least_setback(r));
-        }
-        FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, mid, .. }, .. } => {
-            sizes.push(val(vals, radius2, Kind::Length)?);
-            for (_, e) in mid {
-                sizes.push(val(vals, e, Kind::Length)?);
-            }
-        }
-        FeatureKind::Fillet { style: crate::FilletStyle::Spline { radii, .. }, .. } => {
-            for e in radii {
-                sizes.push(val(vals, e, Kind::Length)?);
-            }
-        }
-        _ => {}
-    }
-    Ok(sizes.into_iter().filter(|s| *s > 0.0).min_by(f64::total_cmp).unwrap_or(0.0))
 }
 
 /// Move a copy using the same record checks as any other transform, with advice for the pattern
@@ -32807,14 +32770,8 @@ fn replay_planned(
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
             // Only the edges found are exact points on them; a pick may lie off its edge.
-            let copied = if blends_only && st.blend_edges.contains_key(&src.id) {
-                let least = least_blend_size(vals, &src.kind, r)?;
-                let used = st.fitted.get(&src.id).or(each_r.as_ref());
-                let size = |i: usize| used.and_then(|u| u.get(i)).map_or(least, |u| u.min(least));
-                Some(CopiedEdges::new(inputs.before(sources, src).ok(), body.as_deref(), &found, size))
-            } else {
-                None
-            };
+            let copied = (blends_only && st.blend_edges.contains_key(&src.id))
+                .then(|| CopiedEdges::new(inputs.before(sources, src).ok(), body.as_deref(), &found));
             let picks = PickFrames::new(doc, st, own, src);
             let per_instance = instance_body_targets(doc, st, f.id, src.id, body, mats, true);
             // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
