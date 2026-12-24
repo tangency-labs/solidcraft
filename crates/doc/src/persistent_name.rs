@@ -403,7 +403,8 @@ fn nested_edge_role(role: &str) -> Option<(&str, &str)> {
 
 impl Role {
     /// The role with the names inside it mapped as [`FaceName::map`] does: the edge a sheet's relief
-    /// wall or converted rim is named after, and the rim a panel was bent up from.
+    /// wall or converted rim is named after, the rim a panel was bent up from, and the face a role
+    /// is written after (`bottom:F2:top`, a converted sheet's side opposite the face it was).
     fn map_in(
         &self,
         place: Place,
@@ -420,6 +421,17 @@ impl Role {
             && rim.made_by().is_some()
         {
             return Some(Role::Other(format!("edge:{}", rim.map_in(place, &mut *f, &mut *body)?)));
+        }
+        // A face named after a feature that has no copy keeps the name it was written with.
+        let after = text.match_indices(':').find_map(|(at, _)| {
+            let (role, rest) = text.split_at_checked(at + 1)?;
+            let face = FaceName::parse(rest).ok().filter(|face| matches!(face.base, Base::Made { .. }))?;
+            Some((role, face))
+        });
+        if let Some((role, face)) = after
+            && let Some(face) = face.map_in(place, &mut *f, &mut *body)
+        {
+            return Some(Role::Other(format!("{role}{face}")));
         }
         Some(self.clone())
     }

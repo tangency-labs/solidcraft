@@ -183,6 +183,10 @@ fn a_converted_rim_and_the_wing_on_it_are_copied_with_the_features_inside_them()
     assert_eq!(copied(rim).as_deref(), Some("F13:side(F12:side:l2|F12:top)"));
     assert_eq!(copied(&wing).as_deref(), Some("F14:top#[F14:edge:F13:side(F12:side:l2|F12:top)]"));
     assert_eq!(copied("F4:relief(F2:side:l1|F2:side:l2)#1").as_deref(), Some("F14:relief(F12:side:l1|F12:side:l2)#1"));
+    // The side of a converted sheet opposite the face it was.
+    assert_eq!(copied("F3:bottom:F2:top").as_deref(), Some("F13:bottom:F12:top"));
+    assert_eq!(copied("F3:bottom:F2:top#[F3:side(F2:side:l2|F2:top)]").as_deref(), Some("F13:bottom:F12:top#[F13:side(F12:side:l2|F12:top)]"));
+    assert_eq!(copied("F3:bottom:F9:top").as_deref(), Some("F13:bottom:F9:top"), "no copy of F9: as written");
     // A name inside them that has no copy leaves the whole without one.
     assert_eq!(copied("F3:side(F9:side:l2|F2:top)"), None);
 }
