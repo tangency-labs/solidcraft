@@ -1,0 +1,1 @@
+offset: a crossing curve found twice where two faces touch counts once, so a shelled loft's wall no longer follows the wrong one of two crossings (#37584)

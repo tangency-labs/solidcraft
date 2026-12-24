@@ -336,13 +336,15 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         })
         .0
     };
-    // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
-    // with that drawing (#36869); the refusal shown is the first.
+    // Each edge's offset is the crossing beside the edge (#37584, #37881). A refused wall whose
+    // intersections could be drawn otherwise where two faces touch is tried with that drawing
+    // (#36869), and one where such a crossing was changed is made without the change: what that
+    // gives, a refusal too, is the answer.
     let attempt = |t: f64| {
         let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
             done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
         };
-        solidcore_ops::session::settling_node_ends(|| once(t), stands)
+        solidcore_ops::session::settling_offset_crossings(|| once(t), stands)
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,

@@ -156,3 +156,84 @@ fn a_wall_never_follows_the_wrong_one_of_two_crossings() {
         assert!((got - 670.3364).abs() < 0.01, "{got} mm³");
     }
 }
+
+/// #37584: `loft-shell-wrong-wall-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI, a loft
+/// from a slot through a circle to a pentagon with a 0.4604091 mm wall. 0.70.0 closed the wall
+/// along the wrong one of two crossings, up to 0.089 mm too thick there, and the solid came out
+/// 0.4567 mm³ (0.11%) too large with nothing said. Opened, the part is shown as saved; the rebuild
+/// says it came out differently, and Undo shows the right wall. The right volumes were measured
+/// on the solids: every point of the inside lies one wall from the outside.
+#[test]
+fn a_wall_built_along_the_wrong_crossing_by_0_70_0_is_right_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shell-wrong-wall-0.70.0.sc");
+    let mut s = crate::session();
+    let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
+    let volume = |s: &mut crate::Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let saved = volume(&mut s);
+    assert!((saved - 413.3898).abs() < 2e-4, "{saved}");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 412.9331).abs() < 2e-4, "{rebuilt}");
+    // the issue's other walls that came out wrong the first time, and one 0.70.0 refuses
+    for (wall, want) in [(0.4536383, 407.1733), (0.4649229, 416.7678), (0.442, 397.2513)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": wall}}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 2e-4, "{wall} mm: {got} mm³, not {want}");
+    }
+}
+
+/// #37881: two lofts whose shells SolidCraft 0.70.0 built with part of a wall too thick, by up to
+/// 0.040 and 0.029 mm, with nothing said. Along the seam of two of the walls their angle changes
+/// sign, and past that their inside faces cross three times side by side; the intersection did not
+/// give the crossing at the seam, the right one. `loft-shell-seam-crossing-0.70.0.sc`, saved by the
+/// 0.70.0 release CLI, is shown as saved, and the rebuild behind Undo is right;
+/// `loft-shell-seam-crossing.sc` has only its history, and 0.70.0 gives it 482.1529 mm³. Walls
+/// beside them are right too. The right volumes were measured on the solids: every point of the
+/// inside lies one wall from the outside.
+#[test]
+fn a_wall_built_beside_its_seam_by_0_70_0_is_right_when_rebuilt() {
+    let volume = |s: &mut crate::Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    for (file, saved, want, others) in [
+        ("loft-shell-seam-crossing-0.70.0.sc", Some(1324.7206), 1324.4569, [(0.77787, 1312.1934), (0.79, 1331.4059)]),
+        // (0.70.0 refuses 0.3 mm)
+        ("loft-shell-seam-crossing.sc", None, 482.0339, [(0.3, 455.6913), (0.33, 499.5338)]),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = crate::session();
+        let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
+        if let Some(saved) = saved {
+            let shown = volume(&mut s);
+            assert!((shown - saved).abs() < 2e-4, "{file}: {shown}");
+            assert!(said.contains("came out differently") && said.contains("Undo"), "{file}: {said}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let rebuilt = volume(&mut s);
+        assert!((rebuilt - want).abs() < 2e-4, "{file}: {rebuilt}");
+        for (wall, want) in others {
+            run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": wall}}));
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 2e-4, "{file}, {wall} mm: {got} mm³, not {want}");
+        }
+    }
+}
+
+/// Two lofts found beside #37584 and #37881 that 0.70.0 builds and must go on building. The first
+/// shell is refused with an edge's offset redrawn from its seam (the redrawn end is 0.067 mm off
+/// its neighbours'), and is then made as the intersection gave the edges. The second, a sheet
+/// thickened by 0.052866 mm, is refused with a crossing found twice counted once (it bends too
+/// tightly where the two halves join), so only a shell's edges are taken that way.
+#[test]
+fn a_shell_refused_with_a_redrawn_edge_is_made_as_before() {
+    for (file, want) in [("loft-shell-redrawn-edge-refused.json", 2199.9138), ("loft-sheet-thickened-0.0529.json", 41.2457)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let steps: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut s = crate::session();
+        for step in &steps {
+            run(&mut s, step["command"].as_str().unwrap(), step["params"].clone());
+        }
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let got = said["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 2e-4, "{file}: {got} mm³, not {want}");
+    }
+}

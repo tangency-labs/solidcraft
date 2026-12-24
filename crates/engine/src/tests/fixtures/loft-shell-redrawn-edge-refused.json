@@ -1,0 +1,16 @@
+[
+  {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0.0], "x_dir": [1.0, 0.0, 0], "y_dir": [-0.0, 1.0, 0]}, "name": "LB0"}},
+  {"command": "sketch.spline.fit_point", "params": {"points": [[11.88217051317116, 0.0], [8.401963345078167, 7.8604317122858145], [7.275731042939061e-16, 11.11632913362217], [-8.401963345078165, 7.860431712285815], [-11.88217051317116, 1.361357689175886e-15], [-8.401963345078167, -7.8604317122858145], [-2.182719312881718e-15, -11.11632913362217], [8.401963345078164, -7.860431712285817], [11.88217051317116, 0.0]]}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "sketch.create", "params": {"plane": {"origin": [0, 1.2895053022741507, 6.297362903345022], "x_dir": [1.0, 0.0, 0], "y_dir": [-0.0, 1.0, 0]}, "name": "LB1"}},
+  {"command": "sketch.line", "params": {"points": [[-3.521468769649777, -4.930056277509688], [3.521468769649777, -4.930056277509688]]}},
+  {"command": "sketch.arc.three_point", "params": {"start": [3.521468769649777, -4.930056277509688], "through": [8.451525047159464, 0], "end": [3.521468769649777, 4.930056277509688]}},
+  {"command": "sketch.line", "params": {"points": [[3.521468769649777, 4.930056277509688], [-3.521468769649777, 4.930056277509688]]}},
+  {"command": "sketch.arc.three_point", "params": {"start": [-3.521468769649777, 4.930056277509688], "through": [-8.451525047159464, 0], "end": [-3.521468769649777, -4.930056277509688]}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "sketch.create", "params": {"plane": {"origin": [2.6060241728228446, 0, 12.594725806690043], "x_dir": [1.0, 0.0, 0], "y_dir": [-0.0, 1.0, 0]}, "name": "LB2"}},
+  {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 13.76975044527438}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "solid.loft", "params": {"sections": [{"sketch": "LB0"}, {"sketch": "LB1"}, {"sketch": "LB2"}], "operation": "new", "body_name": "B"}},
+  {"command": "solid.shell", "params": {"faces": [[0.3, 0.1, 12.594725806690043], [0.1, 0.1, 0]], "thickness": 2.9821931}}
+]

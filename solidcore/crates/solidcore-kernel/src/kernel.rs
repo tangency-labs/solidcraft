@@ -167,14 +167,29 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
-/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// Which crossing of two offset faces becomes the offset of the edge between them, where they
+/// cross more than once near it (not upstream, tangency-labs/solidcraft#37584, #37881).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OffsetCrossings {
+    /// The one chosen among the curves of the intersection, as given.
+    #[default]
+    AsTraced,
+    /// The one beside the edge: a curve the intersection gives twice counts once, and where the
+    /// chosen curve is another crossing the one at the edge is drawn from the edge. For an
+    /// operation that is done again by [`OffsetCrossings::AsTraced`] where its result is refused.
+    BesideEdge,
+}
+
+/// The [`ContactReading`], [`NodeEnds`] and [`OffsetCrossings`] an operation's intersections use,
+/// and what was in doubt: which readings [`ContactReading::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether
+/// [`OffsetCrossings::BesideEdge`] changed an edge's offset. A clone notes into the same record, so
 /// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    crossings: OffsetCrossings,
     given: Arc<AtomicU8>,
 }
 
@@ -183,6 +198,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const CROSSING_CHANGED: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -200,6 +216,31 @@ impl ContactReadings {
             node_ends,
             ..Self::default()
         }
+    }
+
+    /// These with the offsets of edges taken by `crossings`.
+    #[must_use]
+    pub fn taking(self, crossings: OffsetCrossings) -> Self {
+        Self { crossings, ..self }
+    }
+
+    /// Which crossing becomes an edge's offset.
+    #[must_use]
+    pub const fn crossings(&self) -> OffsetCrossings {
+        self.crossings
+    }
+
+    /// Notes that [`OffsetCrossings::BesideEdge`] changed an edge's offset, or tried to.
+    pub fn note_crossing_changed(&self) {
+        self.given
+            .fetch_or(Self::CROSSING_CHANGED, Ordering::Relaxed);
+    }
+
+    /// Whether [`OffsetCrossings::BesideEdge`] changed an edge's offset, so an operation that
+    /// failed with it may succeed without.
+    #[must_use]
+    pub fn changed_a_crossing(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::CROSSING_CHANGED != 0
     }
 
     /// How ends at nodes are drawn.

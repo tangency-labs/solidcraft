@@ -1,0 +1,1 @@
+offset: an edge's offset is the crossing beside that edge where the two faces cross more than once, so a shelled loft's wall no longer follows another one beside its seam (#37881)
