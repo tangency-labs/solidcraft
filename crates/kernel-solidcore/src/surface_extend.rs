@@ -509,98 +509,120 @@ fn continued(
         .into());
     }
     let distances = if has_corner(r, &grow)? { corner_distances(body, r, &grow, distance, mode)? } else { BTreeMap::new() };
-    let mut shells = Vec::new();
-    // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
-    // it); every edge the body had stays one edge, each side two faces shared shared again.
-    let mut added = 0usize;
-    let mut grew = Vec::new();
-    for (faces, kept) in groups.iter().zip(rests) {
-        let mut pieces = Vec::new();
-        for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
-            let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
-            let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
-            // measured at the side's middle: the sides then run on as the surfaces' own
-            // parameter lines, where `grown` and the corner solve find them
-            let (longer, _) = match distances.get(&f) {
-                // a face moved on to meet its neighbour at a corner: refused as too far, it is
-                // refused at the distance asked, naming no distance of its own to build at
-                Some(&d) => one_face(&alone, &points, d, mode, Measure::AtMiddle, true).map_err(|r| match r {
-                    Refusal::TooFar { at, why, .. } => Refusal::TooFar { at, distance, why, largest: None },
-                    r => r,
-                })?,
-                None => one_face(&alone, &points, distance, mode, Measure::AtMiddle, true)?,
-            };
-            added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
-            pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
-            // The face's own edges it grew past, picked on it alone as `one_face` picked them. The
-            // sewing below moves no face, so `longer` is the face as the result keeps it. Where
-            // they cannot be picked the face cannot be tested, which the caller says.
-            if exact {
-                let picked = picked_edges(alone.record(), alone.size(), &points);
-                grew.push(Grew { was: alone, now: longer, picked });
+    // Try extending and sewing without keeping side splits first, matching `main` so multi-face
+    // bodies that already sew cleanly (such as a cylinder wall with a lid) keep their exact face
+    // order and face names. Retry with `keep_side_splits = true` only when the faces part or the
+    // edge count comes up short (#34349).
+    let attempt = |keep_side_splits: bool| -> std::result::Result<(Body, Vec<usize>, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>), (Refusal, bool)> {
+        let mut shells = Vec::new();
+        // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
+        // it); every edge the body had stays one edge, each side two faces shared shared again.
+        let mut added = 0usize;
+        let mut grew = Vec::new();
+        for (faces, kept) in groups.iter().zip(rests.iter()) {
+            let mut pieces = Vec::new();
+            for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
+                let alone = crate::surfaces::taken(body, r, &[(f, false)]).map_err(|e| (e.into(), false))?;
+                let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>().map_err(|e| (e.into(), false))?;
+                // measured at the side's middle: the sides then run on as the surfaces' own
+                // parameter lines, where `grown` and the corner solve find them
+                let (longer, _) = match distances.get(&f) {
+                    // a face moved on to meet its neighbour at a corner: refused as too far, it is
+                    // refused at the distance asked, naming no distance of its own to build at
+                    Some(&d) => one_face(&alone, &points, d, mode, Measure::AtMiddle, keep_side_splits).map_err(|r| {
+                        let r = match r {
+                            Refusal::TooFar { at, why, .. } => Refusal::TooFar { at, distance, why, largest: None },
+                            r => r,
+                        };
+                        (r, false)
+                    })?,
+                    None => one_face(&alone, &points, distance, mode, Measure::AtMiddle, keep_side_splits).map_err(|e| (e, false))?,
+                };
+                added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
+                pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+                // The face's own edges it grew past, picked on it alone as `one_face` picked them. The
+                // sewing below moves no face, so `longer` is the face as the result keeps it. Where
+                // they cannot be picked the face cannot be tested, which the caller says.
+                if exact {
+                    let picked = picked_edges(alone.record(), alone.size(), &points);
+                    grew.push(Grew { was: alone, now: longer, picked });
+                }
             }
+            pieces.extend(kept.iter().cloned());
+            shells.push(pieces);
         }
-        pieces.extend(kept);
-        shells.push(pieces);
-    }
-    // Only faces that shared an edge are sewn together: an extension that reaches another part
-    // of the body leaves the two as they are, each face its own.
-    if !free.is_empty() {
-        // A side running on free past a corner is longer than the edge it was sewn along: it is
-        // split where the corner lies on it, then sewn.
-        let tol = 10.0 * body.tolerance();
-        let mut joined = Vec::new();
-        for pieces in shells {
-            if pieces.len() > 1 {
-                joined.push(crate::surfaces::sewn_split_within(pieces, tol)?);
-            } else {
-                joined.extend(pieces);
-            }
-        }
-        let out = crate::surfaces::sheet_of(joined, false, &[body])?;
-        // Each side running on free past a corner adds the one edge past that corner, besides
-        // those a grown face adds of its own.
-        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added + free.len()) {
-            return Err(parted().into());
-        }
-        return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new(), grew));
-    }
-    if along.is_empty() {
-        let out = if shells.len() == 1 {
-            crate::surfaces::sheet_of(shells.into_iter().flatten().collect(), true, &[body])?
-        } else {
+        // Only faces that shared an edge are sewn together: an extension that reaches another part
+        // of the body leaves the two as they are, each face its own.
+        if !free.is_empty() {
+            // A side running on free past a corner is longer than the edge it was sewn along: it is
+            // split where the corner lies on it, then sewn.
+            let tol = 10.0 * body.tolerance();
             let mut joined = Vec::new();
             for pieces in shells {
                 if pieces.len() > 1 {
-                    joined.push(crate::surfaces::sewn(pieces)?);
+                    joined.push(crate::surfaces::sewn_split_within(pieces, tol).map_err(|e| (e.into(), true))?);
                 } else {
                     joined.extend(pieces);
                 }
             }
-            crate::surfaces::sheet_of(joined, false, &[body])?
-        };
-        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
-            return Err(parted().into());
-        }
-        return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew));
-    }
-    let (out, splits) = if shells.len() == 1 {
-        crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body])?
-    } else {
-        let (mut joined, mut splits) = (Vec::new(), Vec::new());
-        for pieces in shells {
-            if pieces.len() > 1 {
-                let (piece, made) = crate::surfaces::sewn_split(pieces)?;
-                joined.push(piece);
-                splits.extend(made);
-            } else {
-                joined.extend(pieces);
+            let out = crate::surfaces::sheet_of(joined, false, &[body]).map_err(|e| (e.into(), true))?;
+            // Each side running on free past a corner adds the one edge past that corner, besides
+            // those a grown face adds of its own.
+            if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added + free.len()) {
+                return Err((parted().into(), true));
             }
+            return Ok((out, grow.keys().copied().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new(), grew));
         }
-        (crate::surfaces::sheet_of(joined, false, &[body])?, splits)
+        if along.is_empty() {
+            let out = if shells.len() == 1 {
+                crate::surfaces::sheet_of(shells.into_iter().flatten().collect(), true, &[body]).map_err(|e| (e.into(), true))?
+            } else {
+                let mut joined = Vec::new();
+                for pieces in shells {
+                    if pieces.len() > 1 {
+                        joined.push(crate::surfaces::sewn(pieces).map_err(|e| (e.into(), true))?);
+                    } else {
+                        joined.extend(pieces);
+                    }
+                }
+                crate::surfaces::sheet_of(joined, false, &[body]).map_err(|e| (e.into(), true))?
+            };
+            if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
+                return Err((parted().into(), true));
+            }
+            return Ok((out, grow.keys().copied().collect(), BTreeSet::new(), Vec::new(), grew));
+        }
+        let (out, splits) = if shells.len() == 1 {
+            crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body]).map_err(|e| (e.into(), true))?
+        } else {
+            let (mut joined, mut splits) = (Vec::new(), Vec::new());
+            for pieces in shells {
+                if pieces.len() > 1 {
+                    let (piece, made) = crate::surfaces::sewn_split(pieces).map_err(|e| (e.into(), true))?;
+                    joined.push(piece);
+                    splits.extend(made);
+                } else {
+                    joined.extend(pieces);
+                }
+            }
+            (crate::surfaces::sheet_of(joined, false, &[body]).map_err(|e| (e.into(), true))?, splits)
+        };
+        sewn_along(body, &out, &along, &grow, &splits).map_err(|e| (e.into(), true))?;
+        Ok((out, grow.keys().copied().collect(), BTreeSet::new(), Vec::new(), grew))
     };
-    sewn_along(body, &out, &along, &grow, &splits)?;
-    Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew))
+    match attempt(false) {
+        Ok(res) => Ok(res),
+        Err((first_err, retryable)) => {
+            if retryable && !crate::watch::cancelled() {
+                match attempt(true) {
+                    Ok(res) => return Ok(res),
+                    Err((retry_err, _)) if crate::watch::cancelled() => return Err(retry_err),
+                    Err(_) => {}
+                }
+            }
+            Err(first_err)
+        }
+    }
 }
 
 /// A face of a body of several, extended alone by [`continued`]: `was`, the face as it was (a
@@ -5951,5 +5973,97 @@ mod tests {
         assert!(crate::validity(&cap).ok(), "{:?}", crate::validity(&cap));
         assert_eq!(cap.face_count(), 1);
         assert!(rel(area(&cap), 25.0 * PI) < 1e-3);
+    }
+
+    #[test]
+    fn issue_34349_lidded_wall_curvature_extend_keeps_main_face_order() {
+        let r = 5.3248_f64;
+        let h = 19.609_f64;
+        let a_free = (-25.1_f64).to_radians();
+        let a_lid = (-26.1_f64).to_radians();
+        let (xf, yf) = (r * a_free.det_cos(), r * a_free.det_sin());
+        let (xl, yl) = (r * a_lid.det_cos(), r * a_lid.det_sin());
+        let step = format!(
+            "ISO-10303-21;\nHEADER;\n\
+             FILE_DESCRIPTION((''),'2;1');\n\
+             FILE_NAME('lidded.step','2026-01-01',(''),(''),'','','');\n\
+             FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n\
+             ENDSEC;\nDATA;\n\
+             #1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #2=DIRECTION('',(0.,0.,1.));\n\
+             #3=DIRECTION('',(1.,0.,0.));\n\
+             #4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+             #5=CYLINDRICAL_SURFACE('',#4,{r});\n\
+             #6=CARTESIAN_POINT('',(0.,0.,{h}));\n\
+             #7=AXIS2_PLACEMENT_3D('',#6,#2,#3);\n\
+             #8=PLANE('',#7);\n\
+             #11=CARTESIAN_POINT('',({xl:.12},{yl:.12},{h}));\n\
+             #12=VERTEX_POINT('',#11);\n\
+             #13=CARTESIAN_POINT('',({xf:.12},{yf:.12},0.));\n\
+             #14=VERTEX_POINT('',#13);\n\
+             #15=CIRCLE('',#7,{r});\n\
+             #16=CIRCLE('',#4,{r});\n\
+             #17=EDGE_CURVE('',#12,#12,#15,.T.);\n\
+             #18=EDGE_CURVE('',#14,#14,#16,.T.);\n\
+             #19=ORIENTED_EDGE('',*,*,#17,.F.);\n\
+             #20=EDGE_LOOP('',(#19));\n\
+             #21=FACE_BOUND('',#20,.T.);\n\
+             #22=ORIENTED_EDGE('',*,*,#18,.T.);\n\
+             #23=EDGE_LOOP('',(#22));\n\
+             #24=FACE_BOUND('',#23,.T.);\n\
+             #25=ADVANCED_FACE('',(#21,#24),#5,.T.);\n\
+             #26=ORIENTED_EDGE('',*,*,#17,.T.);\n\
+             #27=EDGE_LOOP('',(#26));\n\
+             #28=FACE_OUTER_BOUND('',#27,.T.);\n\
+             #29=ADVANCED_FACE('',(#28),#8,.T.);\n\
+             #30=OPEN_SHELL('',(#25,#29));\n\
+             #31=SHELL_BASED_SURFACE_MODEL('Shell',(#30));\n\
+             #32=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#31),#40);\n\
+             #40=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#41))GLOBAL_UNIT_ASSIGNED_CONTEXT((#42,#43,#44))REPRESENTATION_CONTEXT('',''));\n\
+             #41=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#42,'','');\n\
+             #42=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n\
+             #43=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
+             #44=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
+             ENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        let imp = crate::step_import(&step).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let stitched = &imp.bodies[0].body;
+        assert_eq!(stitched.face_count(), 2);
+        let opp = (154.9_f64).to_radians();
+        let free_rim = Vec3::new(r * opp.det_cos(), r * opp.det_sin(), 0.0);
+        let wall_pt = Vec3::new(r * opp.det_cos(), r * opp.det_sin(), h * 0.5);
+        let lid_pt = Vec3::new(0.0, 0.0, h);
+        let d = 7.8436_f64;
+        let opts = with(ExtendMode::Curvature, ExtendLimit::Distance(d), false);
+        let out = extend_surface(stitched, &[free_rim], &opts).unwrap();
+        assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+        assert_eq!(out.face_count(), 2);
+        assert_eq!(out.edge_count(), 4);
+        assert!(rel(area(&out) - area(stitched), 2.0 * PI * r * d) < 1e-3);
+
+        // Compare directly against `main`'s no-split assembly: the wall and lid must stay at the
+        // exact same face indices (and not flip order as unconditional `keep_side_splits = true` did).
+        let cyl_in = stitched.face_at(wall_pt, 1e-3).unwrap();
+        let lid_in = stitched.face_at(lid_pt, 1e-3).unwrap();
+        let alone = crate::surfaces::taken(stitched, stitched.record(), &[(cyl_in, false)]).unwrap();
+        let (longer_main, _) = one_face(&alone, &[free_rim], d, ExtendMode::Curvature, Measure::AtMiddle, false).unwrap();
+        let kept = kept_piece(stitched.record(), &[(lid_in, false)]).unwrap();
+        let expected = crate::surfaces::sheet_of(
+            vec![(longer_main.record().clone(), vec![record::from_face(0, cyl_in, Change::Modified)]), kept],
+            true,
+            &[stitched],
+        )
+        .unwrap();
+        assert_eq!(
+            out.face_at(wall_pt, 1e-3).unwrap(),
+            expected.face_at(wall_pt, 1e-3).unwrap(),
+            "lidded cylinder wall face index must match main's no-split extend"
+        );
+        assert_eq!(
+            out.face_at(lid_pt, 1e-3).unwrap(),
+            expected.face_at(lid_pt, 1e-3).unwrap(),
+            "lidded cylinder lid face index must match main's no-split extend"
+        );
     }
 }

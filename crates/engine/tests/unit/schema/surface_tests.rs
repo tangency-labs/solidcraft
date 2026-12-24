@@ -945,3 +945,28 @@ fn a_curved_surface_extend_with_split_far_rim_saved_by_0_69_0_open_and_rechecks_
     let (a1, f1, e1) = measure(&mut opened);
     assert!((a1 - saved_area).abs() < 1e-6 && f1 == 3 && e1 == 10, "recheck unchanged: area={a1} faces={f1} edges={e1}");
 }
+
+/// Regression for #34349 review: an imported cylinder (r = 5.3248, h = 19.609, free rim vertex at
+/// -25.1 deg, lid vertex at -26.1 deg) extended 7.8436 mm with Curvature and then Offset on the
+/// wall, saved by 0.70.0. Trying the no-split extend first preserves `main`'s face order and names
+/// so `OffsetSurface1` rebuilds cleanly with no warning.
+#[test]
+fn a_lidded_cylinder_curvature_extend_and_offset_saved_by_0_70_0_opens_without_warning() {
+    let shell_area = 1007.5486747993177;
+    let offset_area = 1090.9633160419376;
+    let measure = |s: &mut Session, body: &str| {
+        let m = s.execute("inspect.measure", &json!({"bodies": [body]})).unwrap();
+        let b = &m["bodies"][0];
+        (b["area_mm2"].as_f64().unwrap(), b["kernel"]["faces"].as_u64().unwrap(), b["kernel"]["edges"].as_u64().unwrap())
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-lidded-wall-offset-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "lidded cylinder curvature extend + offset saved by 0.70.0 must open without warning: {said:?}");
+    let (sa, sf, se) = measure(&mut opened, "Shell");
+    assert!((sa - shell_area).abs() < 1e-6 && sf == 2 && se == 4, "Shell changed: area={sa} faces={sf} edges={se}");
+    let (oa, of, oe) = measure(&mut opened, "Body1");
+    assert!((oa - offset_area).abs() < 1e-6 && of == 1 && oe == 4, "Offset Body1 changed: area={oa} faces={of} edges={oe}");
+}
