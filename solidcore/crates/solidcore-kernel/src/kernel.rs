@@ -37,7 +37,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
 use crate::geom::context::Context;
@@ -151,27 +151,159 @@ pub enum ContactReading {
     Exact,
 }
 
-/// The [`ContactReading`] an operation's intersections use, and which readings
-/// [`ContactReading::Measured`] gave. A clone notes into the same record, so what an
-/// operation's worker threads read is known to the caller that made it.
+/// How an intersection draws the last span of a crossing curve into a node, a point where the two
+/// surfaces touch and crossing curves meet (not upstream, tangency-labs/solidcraft#36869). An
+/// offset joins the pieces of a branch that runs through a node by their directions there. Where
+/// patches of a surface join at the node, a traced piece bends onto its branch's line in its last
+/// step, and drawn without that step it can arrive tens of degrees off it: a shell may build from
+/// one drawing and not from the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NodeEnds {
+    /// Along the direction the curve has clear of the node.
+    #[default]
+    Straight,
+    /// As traced where drawing it straight would turn two pieces that run on into each other
+    /// apart, or a third onto their line; straight elsewhere.
+    Paired,
+}
+
+/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
+/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
+/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    node_ends: NodeEnds,
     given: Arc<AtomicU8>,
+    crossings: AddedCrossings,
+}
+
+/// The crossings of a plane that a curve's solve left out and that are read from the curve's
+/// control points instead (`surface::surface::plane_crossings`, not upstream,
+/// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
+/// they added any. An operation whose result is refused with them is done again without. A clone
+/// notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct AddedCrossings {
+    left_out: bool,
+    added: Arc<AtomicBool>,
+    dips: Arc<Mutex<Vec<Dip>>>,
+}
+
+/// A place where a curve of one body that goes through a plane of the other, by a crossing that was
+/// added, is farthest from that plane between two crossings: the pieces of the bodies there are to
+/// lie on the side it is on ([`AddedCrossings::dips`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dip {
+    /// The point of the curve.
+    pub at: [f64; 3],
+    /// How many times the tolerance of the solve it is away from the plane.
+    pub tolerances: f64,
+}
+
+impl AddedCrossings {
+    /// Such crossings stay left out, as the solve left them.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// As these, with a record of its own.
+    #[must_use]
+    pub fn watched(&self) -> Self {
+        Self {
+            left_out: self.left_out,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that some crossing was added.
+    pub fn note(&self) {
+        self.added.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes where the curves a crossing was added to are farthest from the plane.
+    pub fn note_dips(&self, dips: &[Dip]) {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(dips);
+    }
+
+    /// Where the curves a crossing was added to are farthest from the plane, between each two of
+    /// their crossings.
+    #[must_use]
+    pub fn dips(&self) -> Vec<Dip> {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl ContactReadings {
     const COINCIDENT: u8 = 1;
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
+    const PAIR_TURNED: u8 = 8;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
         Self {
             reading,
-            given: Arc::default(),
+            ..Self::default()
         }
+    }
+
+    /// These readings, adding crossings as `crossings` says and noting them there.
+    #[must_use]
+    pub fn with_crossings(self, crossings: &AddedCrossings) -> Self {
+        Self {
+            crossings: crossings.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the crossings a curve's solve left out.
+    #[must_use]
+    pub const fn crossings(&self) -> &AddedCrossings {
+        &self.crossings
+    }
+
+    /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
+    pub(crate) const fn adds_crossings(&self) -> bool {
+        !self.crossings.left_out
+    }
+
+    /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.
+    #[must_use]
+    pub fn drawing(node_ends: NodeEnds) -> Self {
+        Self {
+            node_ends,
+            ..Self::default()
+        }
+    }
+
+    /// How ends at nodes are drawn.
+    #[must_use]
+    pub const fn node_ends(&self) -> NodeEnds {
+        self.node_ends
+    }
+
+    /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
+    pub(crate) fn note_pair_turned(&self) {
+        self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
     }
 
     /// How contacts are read.
@@ -217,6 +349,13 @@ impl ContactReadings {
         .into_iter()
         .filter(move |(bit, _)| given & bit != 0)
         .map(|(_, other)| other)
+    }
+
+    /// Whether an end was drawn straight that [`NodeEnds::Paired`] leaves as traced, so an
+    /// operation that failed with these may succeed with that drawing.
+    #[must_use]
+    pub fn turned_a_pair(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
     }
 }
 
@@ -381,6 +520,64 @@ const COUNTERS: usize = 92;
 /// worked out beside the caller (`crate::beside`), so it holds only what that work counted.
 #[derive(Debug, Default)]
 pub(crate) struct Counted(Vec<(u8, u64)>);
+
+/// Not upstream (tangency-labs/solidcraft#37129): whether the insets of two plane faces that share
+/// an edge are cut where they cross again further along its line, and whether any were. Only a
+/// shell asks for it: one that cut some and is refused is made again without those cuts.
+#[derive(Debug, Default)]
+pub struct InsetCrossings {
+    cut: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl InsetCrossings {
+    /// Whether such crossings are cut.
+    #[must_use]
+    pub fn cut(&self) -> bool {
+        self.cut.get()
+    }
+
+    /// Notes that one was cut.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Cuts them from here on, or not. Whether one was cut since this was last called.
+    pub fn set_cut(&self, cut: bool) -> bool {
+        self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#37233): whether an inset leaves alone the short walls
+/// that close up between a corner of the void and one of the material, and whether it met any
+/// that it did not. Only a shell asks for it: one that was refused after such a wall was taken
+/// out is made again with those walls left to the merge.
+#[derive(Debug, Default)]
+pub struct ShortWalls {
+    left_alone: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl ShortWalls {
+    /// Whether such walls are left alone.
+    #[must_use]
+    pub fn left_alone(&self) -> bool {
+        self.left_alone.get()
+    }
+
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Leaves them alone from here on, or not. Whether one was taken out since this was last
+    /// called.
+    pub fn leave_alone(&self, leave: bool) -> bool {
+        self.left_alone.set(leave);
+        self.met.replace(false)
+    }
+}
 
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
@@ -2680,11 +2877,25 @@ pub struct Kernel {
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
     pub work_counters: WorkCounters,
+    /// Not upstream (tangency-labs/solidcraft#37129): how a shell's insets of two plane faces
+    /// that share an edge are taken where they cross again further along it.
+    pub inset_crossings: InsetCrossings,
+    /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
+    /// up beside a corner of the void.
+    pub short_walls: ShortWalls,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
     /// definition. `None` (the default) marks and keeps nothing; it changes no result.
     pub blend_face_log: Option<crate::blend::definition_check::BlendFaceLog>,
+    /// Not upstream: while a round's seam split pass runs (`blend::contact_crossings`), the
+    /// creases of the round's faces that the ball's contacts lie past, each edge with its turn
+    /// (radians) as the roll-over's tangency test measures it. That test takes such an edge as
+    /// tangent where the faces turn by no more than that ([`crate::blend::fillet_solver::p1`]);
+    /// the corners at the rolled rails' ends ask the same test, so they take these creases as
+    /// tangent too, as the rails that end there do. Every other edge keeps its tolerance. Empty
+    /// (the default) changes nothing.
+    pub rolled_creases: Vec<(crate::topology::EdgeId, f64)>,
     /// Not upstream; diagnostic, tests only: while `Some`, each Coons corner patch made
     /// tangent to its sides appends the record of its refinement (every candidate, its
     /// stations and side angles, and the one kept), for tests that replay the choice.
@@ -2882,8 +3093,13 @@ impl Kernel {
             )),
             // (building cache trees does none of the counted work)
             work_counters: WorkCounters::default(),
+            // (building cache trees insets no face)
+            inset_crossings: InsetCrossings::default(),
+            short_walls: ShortWalls::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
+            // (building cache trees rolls no round)
+            rolled_creases: Vec::new(),
             // (building cache trees makes no corner patches)
             coons_tangency_log: RefCell::new(None),
             // (the caller's profiler: the copy's scopes record into its tree)
@@ -3024,7 +3240,10 @@ impl Kernel {
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
+            inset_crossings: InsetCrossings::default(),
+            short_walls: ShortWalls::default(),
             blend_face_log: None,
+            rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
             #[cfg(feature = "profile")]
             profiler: crate::profile::Profiler::default(),

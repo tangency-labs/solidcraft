@@ -609,6 +609,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
+| `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
 | `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |

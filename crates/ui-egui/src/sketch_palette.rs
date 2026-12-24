@@ -231,7 +231,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     };
     let rest: Vec<String> = curves.iter().filter(|c| !lines.contains(c)).cloned().collect();
     // Part of the drawing's own undo step.
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     if !lines.is_empty() {
         let line_type = if m == 3 { "sketch.infinite" } else { "sketch.centerline" };
         let _ = app.session.execute(line_type, &json!({ "curves": lines, "value": true }));
@@ -239,7 +239,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
     }
-    app.session.undo.truncate(depth);
+    start.join(&mut app.session.undo);
 }
 
 /// A sketch just made starts with the Sketch Grid choice made last (#28838), in the undo step
@@ -249,9 +249,9 @@ pub fn apply_grid_choice(app: &mut SolveApp, id: &str) {
         return;
     }
     let Some(sketch) = app.session.active_sketch else { return };
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let _ = app.session.execute("sketch.options", &json!({ "sketch": sketch, "grid": false }));
-    app.session.undo.truncate(depth);
+    start.join(&mut app.session.undo);
 }
 
 /// Selected curves of the active sketch.
@@ -1536,6 +1536,27 @@ mod tests {
             assert!(sketch.curves.iter().all(|c| c.construction), "{command}");
             h.app.run("edit.undo", json!({})).unwrap();
             assert!(h.app.session.world_state().unwrap().sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty());
+            set_mode(&mut h.app, 0);
+        }
+    }
+
+    /// #37132: with the undo history full, a line drawn as construction, or as a centerline, is
+    /// still one undo step.
+    #[test]
+    fn a_line_type_joins_the_drawn_lines_undo_step_with_a_full_history() {
+        for m in [1, 2] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.fill_undo_history();
+            set_mode(&mut h.app, m);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            h.app.run("sketch.line", json!({"points":[[0,0],[20,10]],"infer":false})).unwrap();
+            let curves = |h: &crate::scenario::Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().curves.clone();
+            assert!(curves(&h).iter().any(|c| if m == 1 { c.construction } else { c.centerline }), "mode {m}: the line has its type");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(curves(&h).is_empty(), "mode {m}: one undo takes the line away");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "mode {m}: the step under the line is the one made before it");
             set_mode(&mut h.app, 0);
         }
     }
