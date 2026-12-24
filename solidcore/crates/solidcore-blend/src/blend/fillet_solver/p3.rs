@@ -471,7 +471,7 @@ impl FilletSolver {
             if solver_type == FilletSolverType::ConstDist {
                 // Implicit radius at the boundary: the chord or setback of the
                 // crossing's two rails.
-                let stationwise = ops.solver().station_setbacks().is_some();
+                let stationwise = ops.solver().station_size().is_some();
                 let target_distance = ops.constant_distance()?;
                 let mut efo = FindClippedRadiusEfo::new(
                     ops.solver_mut(),
@@ -511,7 +511,7 @@ impl FilletSolver {
                     *next.uv_pos_mut(SrfIndex::First) = uv[0];
                     *next.uv_pos_mut(SrfIndex::Second) = uv[1];
                     next.user_doubles[0] = radius_found;
-                    ops.solver_mut().stamp_station_ratio(k, next)?;
+                    ops.solver_mut().stamp_station_weights(k, next)?;
                 }
             } else {
                 // explicit radius functions
@@ -792,7 +792,7 @@ impl FilletSolver {
                     *slot = v;
                 }
             }
-            ops.solver_mut().stamp_station_ratio(k, next)?;
+            ops.solver_mut().stamp_station_weights(k, next)?;
         }
 
         Ok(())
