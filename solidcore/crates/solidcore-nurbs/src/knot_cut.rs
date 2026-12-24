@@ -318,11 +318,17 @@ pub fn drop_unsupported_knots<T>(degree: usize, knots: &mut Vec<f64>, points: &m
 /// For knots that a map of the parameter left a rounding error beside the place they belong on.
 /// Moving a knot by at most `tol` moves the curve by at most about `tol` times its speed. Knots
 /// that meet on one place can repeat there more often than a continuous spline's may (`degree`
-/// times inside, `degree + 1` at an end). The spans between them had shrunk to `tol`, so the
-/// control points those spans had to themselves are one point to the same rounding: the extra
-/// knots go with those points, the curve's own first and last points always kept.
+/// times inside, `degree + 1` at an end). The spans between them had shrunk to `tol`, so on a curve
+/// of bounded speed the control points those spans had to themselves are one point to the same
+/// rounding: the extra knots go with those points, the curve's own first and last points always
+/// kept. A curve can also run a real distance within so short a span (a corner drawn in `1e-13`
+/// of the parameter). Then a point is there to be lost, and nothing is gathered. Measured by
+/// `apart`, the distance of two control points (of homogeneous ones, with the weight): each point
+/// that goes must be within `2 degree tol / (hi - lo)` times the length of the control polygon of
+/// the one kept for it, twice what the curve's mean speed (at most `degree` steps of the polygon
+/// per span) covers in `tol`.
 ///
-/// Returns whether anything changed. Left alone: counts that do not match the degree, knots that
+/// Returns whether anything changed. Left alone: such a curve, counts that do not match the degree, knots that
 /// are not finite, descend or are not clamped, a domain not wider than `4 tol`, and a vector that
 /// already repeats a knot more often than that (a spline that may truly jump there).
 pub fn gather_knots<T>(
@@ -331,6 +337,7 @@ pub fn gather_knots<T>(
     points: &mut Vec<T>,
     places: &[f64],
     tol: f64,
+    apart: impl Fn(&T, &T) -> f64,
 ) -> bool {
     let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
         return false;
@@ -348,7 +355,8 @@ pub fn gather_knots<T>(
         return false;
     }
     let mut changed = false;
-    for k in knots.iter_mut() {
+    let mut moved = knots.clone();
+    for k in &mut moved {
         let to = if *k - lo <= tol {
             lo
         } else if hi - *k <= tol {
@@ -372,14 +380,26 @@ pub fn gather_knots<T>(
     // passes through at the run's left is `at - 1`, and the `n` after it have no span left. At
     // the start the curve's own first point is point 0, and at the end its own last one is the
     // one kept instead.
+    let length: f64 = points
+        .windows(2)
+        .map(|w| if let [a, b] = w { apart(a, b) } else { 0.0 })
+        .sum();
+    let near = 2.0 * degree as f64 * tol / (hi - lo) * length;
     let mut drop_knots = vec![false; knots.len()];
     let mut drop_points = vec![false; points.len()];
-    for (at, end, n) in excess_knots(degree, knots) {
-        let from = match end {
-            Some(RunEnd::Start) => 1,
-            Some(RunEnd::Finish) => at.saturating_sub(1),
-            None => at,
+    for (at, end, n) in excess_knots(degree, &moved) {
+        let (from, kept) = match end {
+            Some(RunEnd::Start) => (1, 0),
+            Some(RunEnd::Finish) => (at.saturating_sub(1), points.len() - 1),
+            None => (at, at.saturating_sub(1)),
         };
+        let one_point = points.get(kept).is_some_and(|kept| {
+            let mut going = points.iter().skip(from).take(n);
+            going.all(|p| apart(p, kept) <= near)
+        });
+        if n > 0 && !one_point {
+            return false;
+        }
         for flag in drop_knots.iter_mut().skip(at).take(n) {
             *flag = true;
         }
@@ -387,6 +407,7 @@ pub fn gather_knots<T>(
             *flag = true;
         }
     }
+    *knots = moved;
     let mut flags = drop_knots.into_iter();
     knots.retain(|_| !flags.next().unwrap_or(false));
     let mut flags = drop_points.into_iter();
@@ -518,7 +539,7 @@ mod unsupported_knot_tests {
                 .collect();
             let (mut k, mut p) = (knots.clone(), points.clone());
             assert!(
-                gather_knots(degree, &mut k, &mut p, &[0.5], 1e-12),
+                gather_knots(degree, &mut k, &mut p, &[0.5], 1e-12, |a, b| (a - b).abs()),
                 "{knots:?}"
             );
             assert_eq!(k, want);
@@ -538,11 +559,12 @@ mod unsupported_knot_tests {
     /// spline, or has nothing beside a place, is left as it is.
     #[test]
     fn gathering_leaves_the_ends_and_what_it_cannot_take() {
+        let apart = |a: &i32, b: &i32| f64::from((a - b).abs());
         let knots = vec![0., 0., 0., 0.25, 1., 1., 1.];
         let points = vec![1, 2, 3, 4];
         for places in [&[1e-13, 1.0 - 1e-13][..], &[], &[0.5]] {
             let (mut k, mut p) = (knots.clone(), points.clone());
-            assert!(!gather_knots(2, &mut k, &mut p, places, 1e-12));
+            assert!(!gather_knots(2, &mut k, &mut p, places, 1e-12, apart));
             assert_eq!((&k, &p), (&knots, &points));
         }
         for bad in [
@@ -553,7 +575,7 @@ mod unsupported_knot_tests {
         ] {
             let (mut k, mut p) = (bad.clone(), points.clone());
             assert!(
-                !gather_knots(2, &mut k, &mut p, &[0.25 + 1e-13], 1e-12),
+                !gather_knots(2, &mut k, &mut p, &[0.25 + 1e-13], 1e-12, apart),
                 "{bad:?}"
             );
             assert_eq!(p, points);
@@ -563,8 +585,31 @@ mod unsupported_knot_tests {
             vec![0., 0., 0.5, 0.5, 0.5 + 1e-13, 1., 1.],
             vec![0, 1, 2, 3, 4],
         );
-        assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12));
+        assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12, apart));
         assert_eq!(p.len(), 5);
+    }
+
+    /// A line that goes up to 1 within 1e-13 of the parameter and down again over the rest: at
+    /// the start, at the end and inside, the corner is no rounding and stays, knots and points
+    /// as they were. The same knots on a line of even speed lose the extra point.
+    #[test]
+    fn a_corner_within_a_rounding_error_of_a_place_is_kept() {
+        let e = 1e-13;
+        let cases = [
+            (vec![0., 0., e, 1., 1.], vec![0., 1., 0.]),
+            (vec![0., 0., 1. - e, 1., 1.], vec![0., 1., 0.]),
+            (vec![0., 0., 0.5, 0.5 + e, 1., 1.], vec![0., 0., 1., 0.]),
+        ];
+        for (knots, points) in cases {
+            let apart = |a: &f64, b: &f64| (a - b).abs();
+            let (mut k, mut p) = (knots.clone(), points.clone());
+            assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12, apart));
+            assert_eq!((&k, &p), (&knots, &points));
+            // Degree 1: point i is at the knot i + 1.
+            let mut even: Vec<f64> = knots[1..knots.len() - 1].to_vec();
+            assert!(gather_knots(1, &mut k, &mut even, &[0.5], 1e-12, apart));
+            assert_eq!((k.len(), even.len()), (knots.len() - 1, points.len() - 1));
+        }
     }
 
     #[test]
