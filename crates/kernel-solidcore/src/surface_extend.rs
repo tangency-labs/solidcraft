@@ -3045,11 +3045,13 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
 /// from one extension's far end to the other's, both ends off `body`, but along the face's side as
 /// it was, its middle on that face (#36215): it is no far edge, and the cut keeps it. A middle on
 /// another face says nothing: a far edge can lie across one the extension never comes to, past the
-/// target. `faces` are the faces that grew, each with the face of `body` it is (an extension's
-/// [`grown_in`]), or with none (a strip's every face, new): a face that did not grow lies
-/// on `body`, edges and all, so it holds no far edge. Only their edges are asked whether they
-/// end on `body`, each a query over all its faces: asked of every edge of `long`, a sheet of many
-/// faces cost their square.
+/// target. Nor does a point of an extension's far edge that lies on `body`: `cut` holds the rest
+/// of the surface too, so the point is on it wherever the extension ends. `faces` are the faces
+/// that grew, each with the face of `body` it is (an extension's [`grown_in`]), or with none (a
+/// strip's every face, new; its `cut` holds nothing else): a face that did not grow lies on
+/// `body`, edges and all, so it holds no far edge. Only their edges are asked whether they end on
+/// `body`, each a query over all its faces: asked of every edge of `long`, a sheet of many faces
+/// cost their square.
 fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeMap<usize, Option<usize>>, cut: &Body, tol: f64) -> Result<bool> {
     let r = long.record();
     // Each edge of those faces, with the faces of `body` they are.
@@ -3071,7 +3073,8 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeMap<usize, Option<usize
         if !was.is_empty() && body.faces_within(e.mid, tol)?.iter().any(|(f, _)| was.contains(f)) {
             continue;
         }
-        if e.points.iter().chain([&e.mid]).any(|p| cut.face_at(*p, 2.0 * tol).is_some()) {
+        let on = |x: &Body, p: Vec3| x.face_at(p, 2.0 * tol).is_some();
+        if e.points.iter().chain([&e.mid]).any(|p| on(cut, *p) && (was.is_empty() || !on(body, *p))) {
             return Ok(true);
         }
     }
@@ -3475,17 +3478,19 @@ mod tests {
         assert!(largest < 100.0, "a control point {largest} mm away");
     }
 
-    /// An Angle strip up to a slanted wall comes to it all along its edge, though another face of
-    /// the same sheet lies across its far edge on the way (#36215). A channel along y 0…20: a lip
+    /// An extension up to a slanted wall comes to it all along its edge, though another face of the
+    /// same sheet lies across its far edge on the way (#36215), an Angle strip and a natural one. A channel along y 0…20: a lip
     /// x 0…10 at z = 0, a web down to z = −20, a floor to x = 60, a web back up to z = 0, and there a
     /// second lip x 22.5…60, y 5…12. The first lip's end x = 10 is extended level (0°) up to the
     /// wall over the line x = 12 + 0.8y, which passes the second lip by (x = 21.6 at y = 12): a
     /// strip x 10…12 at y = 0 and 10…28 at y = 20, 20 (2 + 18)/2 = 200. The strip tried 13.27 long
     /// ends at x = 23.27, short of the wall from y = 14.08 on, and the middle of its far edge,
     /// (23.27, 10, 0), lies on the second lip: taken for a side of the sheet, it left the strip
-    /// that long, 200 − (28 − 23.27)²/1.6 = 186.
+    /// that long, 200 − (28 − 23.27)²/1.6 = 186. Tried twice as long the wall cuts it all along, but
+    /// the middle, (36.53, 10, 0), is on the second lip still: taken for a far edge kept, the natural
+    /// extension was refused.
     #[test]
-    fn a_strip_whose_far_edge_lies_across_another_face_still_reaches_its_target() {
+    fn an_extension_whose_far_edge_lies_across_another_face_still_reaches_its_target() {
         let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let v = Vec2::new;
         let line = |p: [Vec2; 2]| Seg2::Line { a: p[0], b: p[1] };
@@ -3499,8 +3504,10 @@ mod tests {
         assert!(rel(area(&sheet), was) < 1e-9, "{}", area(&sheet));
         let wall = crate::extrude_sheet(&Plane::XY, &[vec![line([v(12.0, 0.0), v(28.0, 20.0)])]], -5.0, 5.0).unwrap();
         let tool = SplitTool::Face { body: &wall, face: 0 };
-        let up = extend_surface(&sheet, &[Vec3::new(10.0, 10.0, 0.0)], &with(ExtendMode::Law, ExtendLimit::UpTo(&tool), true)).unwrap();
-        assert!(rel(area(&up), was + 200.0) < 1e-9, "{} against {}", area(&up), was + 200.0);
+        for mode in [ExtendMode::Law, ExtendMode::Natural] {
+            let up = extend_surface(&sheet, &[Vec3::new(10.0, 10.0, 0.0)], &with(mode, ExtendLimit::UpTo(&tool), true)).unwrap();
+            assert!(rel(area(&up), was + 200.0) < 1e-9, "{mode:?}: {} against {}", area(&up), was + 200.0);
+        }
     }
 
     /// The default (natural, by a distance, neighbours lengthened) on a plane's straight edges
