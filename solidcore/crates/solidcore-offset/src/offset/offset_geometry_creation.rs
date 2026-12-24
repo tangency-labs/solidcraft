@@ -2993,12 +2993,26 @@ fn continues_through_tangent_point(
     if a.outward.dot(b.outward) >= 0.0 {
         return Ok(false);
     }
-    let mut normals = [Vec3::ZERO; 2];
-    for ((surface, normal), (ua, ub)) in surfaces
-        .iter()
-        .zip(normals.iter_mut())
-        .zip(a.uv.iter().zip(b.uv.iter()))
-    {
+    if !uv_points_agree(k, surfaces, a, b, tol)? {
+        return Ok(false);
+    }
+    let [s1, s2] = surfaces;
+    let [ua1, ua2] = a.uv;
+    let n1 = s1.evaluate_normal(k, ua1, Side::Right, Side::Right)?;
+    let n2 = s2.evaluate_normal(k, ua2, Side::Right, Side::Right)?;
+    Ok(n1.cross(n2).length() <= sine)
+}
+
+/// Whether the UV points of the ends `a` and `b` agree on each surface within `tol` at first
+/// order (`|Δu| |S_u| + |Δv| |S_v|`).
+fn uv_points_agree(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    a: &PieceEnd,
+    b: &PieceEnd,
+    tol: f64,
+) -> Result<bool> {
+    for (surface, (ua, ub)) in surfaces.iter().zip(a.uv.iter().zip(b.uv.iter())) {
         let d = surface.evaluate(k, *ua, 1, 1, EvaluateFlags::default())?;
         let (Some(su), Some(sv)) = (
             d.get(1).and_then(|r| r.first()),
@@ -3010,10 +3024,43 @@ fn continues_through_tangent_point(
         if moved > tol || moved.is_nan() {
             return Ok(false);
         }
-        *normal = surface.evaluate_normal(k, *ua, Side::Right, Side::Right)?;
     }
-    let [n1, n2] = normals;
-    Ok(n1.cross(n2).length() <= sine)
+    Ok(true)
+}
+
+/// Whether the pieces of the ends `a` and `b`, one point of both surfaces, are one curve found
+/// twice: their other ends are one point too, in 3D and on both surfaces, and the one's points
+/// lie on the other ([`curve_lies_on`]), all within `tol`. The intersection traces a branch from
+/// each start it finds, and one that ends in a tangent point of the surfaces can come out once
+/// for each (solidcraft#38839).
+fn is_one_piece_twice(
+    k: &Kernel,
+    ssi: &SurfaceIntersection,
+    surfaces: [&Surface; 2],
+    ends: &[PieceEnd],
+    a: &PieceEnd,
+    b: &PieceEnd,
+    tol: f64,
+) -> Result<bool> {
+    let other = |e: &PieceEnd| (ends.iter()).find(|o| o.piece == e.piece && o.last != e.last);
+    let (Some(far_a), Some(far_b)) = (other(a), other(b)) else {
+        return Ok(false);
+    };
+    let gap = far_a.point.distance(far_b.point);
+    if gap > tol || gap.is_nan() || !uv_points_agree(k, surfaces, far_a, far_b, tol)? {
+        return Ok(false);
+    }
+    let (Some(ca), Some(cb)) = (ssi.curves_3d.get(a.piece), ssi.curves_3d.get(b.piece)) else {
+        return Ok(false);
+    };
+    curve_lies_on(
+        k,
+        ca,
+        &ca.natural_interval(),
+        cb,
+        &cb.natural_interval(),
+        tol,
+    )
 }
 
 /// Not upstream (#17210): the pieces of the intersection of two surfaces that meet end to
@@ -3024,7 +3071,8 @@ fn continues_through_tangent_point(
 /// one curve comes out as two pieces; an edge whose end lies past the tangent point
 /// (its offset vertex on the far piece) found no trim on either. An end is joined only
 /// to the one other end that continues it ([`continues_through_tangent_point`]); an
-/// end with none, or more than one, is left. The three curves of the two pieces are
+/// end with none, or more than one, is left. Pieces that are one curve found more than once
+/// ([`is_one_piece_twice`]) count as one: the first is joined and the others are dropped. The three curves of the two pieces are
 /// joined alike ([`BSplineCurve::create_by_joining`]: the first keeps its parameters,
 /// the second follows on), so the joined 3D and UV curves keep one parameter. Before the
 /// join, each of the second piece's three curves has its end control point at the joint
@@ -3060,13 +3108,20 @@ fn join_through_tangent_points(
         }
         let mut join = None;
         'ends: for a in &ends {
-            let mut found = None;
+            let mut found: Option<PieceEnd> = None;
+            // the pieces found again, of `a`'s and of the one that continues it
+            let mut again = Vec::new();
             for b in ends.iter().filter(|b| b.piece != a.piece) {
                 if continues_through_tangent_point(k, surfaces, a, b, tol, sine)? {
-                    if found.is_some() {
-                        continue 'ends;
+                    match &found {
+                        None => found = Some(*b),
+                        Some(first) => {
+                            if !is_one_piece_twice(k, ssi, surfaces, &ends, first, b, tol)? {
+                                continue 'ends;
+                            }
+                            again.push(b.piece);
+                        }
                     }
-                    found = Some(*b);
                 }
             }
             let Some(b) = found else {
@@ -3078,13 +3133,16 @@ fn join_through_tangent_points(
                 .filter(|c| c.piece != b.piece && (c.piece, c.last) != (a.piece, a.last))
             {
                 if continues_through_tangent_point(k, surfaces, &b, c, tol, sine)? {
-                    continue 'ends;
+                    if !is_one_piece_twice(k, ssi, surfaces, &ends, a, c, tol)? {
+                        continue 'ends;
+                    }
+                    again.push(c.piece);
                 }
             }
-            join = Some((*a, b));
+            join = Some((*a, b, again));
             break;
         }
-        let Some((a, b)) = join else {
+        let Some((a, b, mut again)) = join else {
             return Ok(());
         };
         // the piece whose last end joins goes first; the other runs on from its joined end
@@ -3166,11 +3224,16 @@ fn join_through_tangent_points(
         if let Some(d) = ssi.deviations.get_mut(keep) {
             *d = worst;
         }
-        drop_index(&mut ssi.surface1_uv_curves, drop);
-        drop_index(&mut ssi.surface2_uv_curves, drop);
-        drop_index(&mut ssi.curves_3d, drop);
-        drop_index(&mut ssi.curve_types, drop);
-        drop_index(&mut ssi.deviations, drop);
+        again.push(drop);
+        again.sort_unstable();
+        again.dedup();
+        for &drop in again.iter().rev() {
+            drop_index(&mut ssi.surface1_uv_curves, drop);
+            drop_index(&mut ssi.surface2_uv_curves, drop);
+            drop_index(&mut ssi.curves_3d, drop);
+            drop_index(&mut ssi.curve_types, drop);
+            drop_index(&mut ssi.deviations, drop);
+        }
     }
     Ok(())
 }
@@ -13666,7 +13729,8 @@ mod tests {
     /// out as two pieces that end there. The pieces of each line are joined into one curve
     /// (one of them given backwards), whose 3D and UV curves keep one parameter, and the two
     /// lines, which cross there, are not joined to each other. Pieces that meet where the
-    /// surfaces cross are not joined.
+    /// surfaces cross are not joined. A piece found more than once counts as one
+    /// (solidcraft#38839).
     #[test]
     fn intersection_pieces_through_a_tangent_point_are_one_curve() {
         let k = Kernel::default();
@@ -13695,9 +13759,13 @@ mod tests {
         };
         let uv = |x: f64, y: f64| p(0.5 * (x + 1.0), 0.5 * (y + 1.0), 0.0);
         let mut ssi = SurfaceIntersection::default();
-        // y = 0 from x = −1 in, from x = 1 in (backwards), x = 0 from y = −1 in and out to 1
+        // y = 0 from x = −1 in, twice more (once backwards), from x = 1 in (backwards) twice,
+        // x = 0 from y = −1 in and out to 1
         for (a, b) in [
             ((-1.0, 0.0), (0.0, 0.0)),
+            ((-1.0, 0.0), (0.0, 0.0)),
+            ((0.0, 0.0), (-1.0, 0.0)),
+            ((1.0, 0.0), (0.0, 0.0)),
             ((1.0, 0.0), (0.0, 0.0)),
             ((0.0, -1.0), (0.0, 0.0)),
             ((0.0, 0.0), (0.0, 1.0)),

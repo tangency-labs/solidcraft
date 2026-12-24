@@ -65,6 +65,14 @@ fn a_loft_from_an_octagon_to_a_circle_still_shells() {
     shells_to(&[(Polygon(8, 10.0), Circle(9.0), 25.0, 0.4, false, 677.2039), (Polygon(8, 10.0), Circle(8.6), 25.0, 0.36, false, 600.369)]);
 }
 
+/// #38839: 0.69.0 builds this wall, with this volume. The insides of two neighbouring sides touch
+/// 0.024 mm below the open top, and the edge along which they meet was found three times below that
+/// point, so none of the three was joined to the piece above it.
+#[test]
+fn a_loft_whose_walls_touch_just_below_the_open_top_shells() {
+    shells_to(&[(Polygon(8, 10.0), Circle(8.6), 23.0, 0.4, false, 619.9712)]);
+}
+
 /// Shells the loft from the first section to the second, `height` above it, to a wall inside it,
 /// open at the top and, where asked, at the bottom, and compares the volume.
 fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
