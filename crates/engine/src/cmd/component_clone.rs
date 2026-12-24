@@ -985,7 +985,10 @@ fn build_to(
     if component == 0 && into.is_some() {
         occurrences.insert(0, root_occurrence);
     }
-    for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent)) {
+    // Break Link leaves the design's configurations behind, and a placement the active one
+    // suppresses would show without them.
+    let left_out = if into.is_some() { suppressed_placements(source) } else { BTreeSet::new() };
+    for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent) && !left_out.contains(&o.id)) {
         let child = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing child definition"))?;
         let owner = *components.get(&old.parent).ok_or_else(|| bad(CMD, "missing parent definition"))?;
         let pose = origin.pending_moves.get(&old.id).copied().unwrap_or(old.transform);
@@ -1807,6 +1810,9 @@ fn build_to(
             link.offset_expr = None;
         }
     }
+    notices.extend(source.occurrences.iter().filter(|o| left_out.contains(&o.id)).map(|o| {
+        format!("placement {} was left out: the linked design's configuration suppresses it, and its configurations don't come in", o.name)
+    }));
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
         left_out_face_appearances
@@ -2388,6 +2394,28 @@ fn seed_cloned_capture_bases(
     Ok(())
 }
 
+/// The placements the active configuration of `doc` suppresses, of the components it places
+/// elsewhere too.
+fn suppressed_placements(doc: &Document) -> BTreeSet<u64> {
+    let suppressed = &doc.configs.suppressed_occurrences;
+    if suppressed.is_empty() {
+        return BTreeSet::new();
+    }
+    let placed: BTreeSet<u64> = doc.active_occurrences().map(|o| o.component).collect();
+    // A value the table has no column for suppresses nothing.
+    let columns: BTreeSet<u64> = doc
+        .configs
+        .columns
+        .iter()
+        .filter_map(|c| match c {
+            solidcraft_doc::config::Column::SuppressOccurrence(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let out = |id: &u64| suppressed.contains(id) && columns.contains(id);
+    doc.occurrences.iter().filter(|o| out(&o.id) && placed.contains(&o.component)).map(|o| o.id).collect()
+}
+
 /// A copied body transfer moves its bodies between the copies of its components; one from
 /// outside the copy is where the copy starts (it stays in place, in its destination).
 fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
@@ -2404,9 +2432,10 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         for id in patterned.iter_mut() {
             *id = *components.get(id).ok_or_else(|| bad(CMD, "patterned component is outside the copied graph"))?;
         }
-        // Occurrence ids are of the source design; the copy's reconcile makes its own copies, from
-        // the copies of the placements it copied from.
-        copies.clear();
+        // The copies the pattern placed are copied like every other placement, and are its copies
+        // here too: with none, the copy's reconcile would place them a second time, and one of a
+        // suppressed pattern would show.
+        *copies = copies.iter().map(|id| occurrences.get(id).copied()).collect::<Option<_>>().unwrap_or_default();
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }
