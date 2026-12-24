@@ -4726,8 +4726,12 @@ pub fn local_extension_reach_across(
             Some(s) => match exact_class(k, s, tolerance)? {
                 // (solidcraft#11377) a swept wall the move keeps, a spring's flank beside
                 // a moved wall: the executive extends its net
-                None if !is_moved(Some(face)) => net::Net::of_kept_sweep(k, s, tolerance)?
-                    .map(|n| Exact::Net(std::rc::Rc::new(n))),
+                // and a rolling ball's blend it keeps, which the executive extends as its net
+                None if !is_moved(Some(face)) => match net::Net::of_kept_sweep(k, s, tolerance)? {
+                    None => net::Net::of_kept_blend(k, s, tolerance)?,
+                    swept => swept,
+                }
+                .map(|n| Exact::Net(std::rc::Rc::new(n))),
                 found => found,
             },
             None => None,

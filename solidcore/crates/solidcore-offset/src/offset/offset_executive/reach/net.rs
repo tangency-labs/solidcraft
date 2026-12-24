@@ -298,6 +298,25 @@ impl Net {
         Self::of_bare(k, surface, tolerance, true)
     }
 
+    /// The net of a rolling ball's blend that a local operation keeps where it is, `None` for any
+    /// other surface: the executive extends the blend as its net
+    /// ([`super::super::p1::extension_of`]), so the net is the surface the neighbours' new
+    /// surfaces meet, past the face too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Net::of`].
+    pub(super) fn of_kept_blend(
+        k: &Kernel,
+        surface: &Surface,
+        tolerance: f64,
+    ) -> Result<Option<Self>> {
+        let SurfaceKind::ProceduralBlend(blend) = surface.kind() else {
+            return Ok(None);
+        };
+        Self::of_bare(k, &Surface::from(blend.net.clone()), tolerance, true)
+    }
+
     /// [`Net::of`] for a surface that is no offset surface. A swept wall's definition
     /// ([`Surface::procedural_sweep`]) rides on its net, which is only within the
     /// definition's bound of the swept surface, so the net itself stands for a wall only
