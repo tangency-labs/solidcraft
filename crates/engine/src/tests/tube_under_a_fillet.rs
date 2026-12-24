@@ -123,11 +123,13 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
 /// are rounded by `r` at once, 2 `r` being more than `h`: the top edge's round takes the wall's
 /// upper part away, and the round at its foot rolls onto that round, behind the wall's plane. The
 /// two circles touch halfway up, their centres 2 `r` apart. The foot's round runs past the block's
-/// front, which cuts it off. SolidCraft 0.70.0 built these; main refused them for the material
-/// behind the wall's plane.
+/// front, which cuts it off. SolidCraft 0.70.0 built the first two; main refused them for the
+/// material behind the wall's plane. In the last two the rounds touch 0.003 and 0.001 behind that
+/// plane, and 0.70.0 built them 14.9 and 2.9 mm³ short: it read the foot's round against the wall
+/// there, not against the round it touches, and carried the wall on instead.
 #[test]
 fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
-    for (w, h, r) in [(1.742_f64, 7.558_f64, 4.355_f64), (2.409, 6.598, 4.818)] {
+    for (w, h, r) in [(1.742_f64, 7.558_f64, 4.355_f64), (2.409, 6.598, 4.818), (1.107, 4.857, 2.595), (0.278, 2.067, 1.079)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
         run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
@@ -254,4 +256,44 @@ fn a_slot_beside_a_step_s_top_round_is_not_filled() {
     assert_eq!(errors.len(), 1, "the fillet is refused: {errors:?}");
     let rebuilt = volume(&mut s);
     assert!((rebuilt - before).abs() < 1e-6, "{rebuilt} against {before}");
+}
+
+/// The same step with its top sloped along the wall, 5.23 high at one end and 8.371 at the other,
+/// both long edges of the wall rounded by 3.598: the round at the foot rolls on over the top edge's
+/// round, which rises along it. 10323.685 mm³ is the volume under a ball of that radius rolled along
+/// the step's foot, summed over a grid of 2800 by 600 (its own error is under 0.1). SolidCraft 0.70.0
+/// carried the wall on, kept the round only as high as its flat part, and was 30 mm³ short.
+#[test]
+fn a_sloped_step_s_foot_is_rounded_onto_the_round_above_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-0.921, 0, 0], "length": 20.921, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 10], [30, 18.371], [0, 15.23]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 5, 10], [0, 5, 15.7535]], "radius": 3.598}));
+    let built = volume(&mut s);
+    assert!((built - 10_323.685).abs() < 0.15, "{built}");
+}
+
+/// A hole of radius 0.294 down through a low step 0.361 behind its wall, both long edges of the wall
+/// rounded by 6.252. The round at the foot can't be built with the floor carried on, and with the
+/// wall carried on it was kept only beside the wall's flat part, 25.4 mm³ too much with no message.
+/// It is refused, and the part stays as it was.
+#[test]
+fn a_hole_beside_a_step_s_top_round_does_not_cut_the_foot_s_round_off() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 7.451, 10], "length": 30, "width": 12.549, "height": 8.243, "operation": "join", "targets": ["A"]}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 0.294, "height": 60, "base": [17, 8.106, -20], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+    );
+    let before = volume(&mut s);
+    assert!(s.execute("solid.fillet", &json!({"edges": [[5, 7.451, 10], [5, 7.451, 18.243]], "radius": 6.252})).is_err());
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }

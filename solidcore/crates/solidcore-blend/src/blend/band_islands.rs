@@ -14,9 +14,10 @@ use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::{
-    edge_closest_point, face_internal_point, face_normal_at_edge, face_normal_at_point,
+    edge_closest_point, face_internal_point, face_normal_at_edge, face_normal_at_edge_in,
+    face_normal_at_point,
 };
-use crate::query::brep::BrepClassifier;
+use crate::query::brep::{BrepClassifier, LazyBrep};
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 /// How much wider than the band at the edge's middle a feature's rim may lie and still be
@@ -50,41 +51,33 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
 /// other: half the kernel's angle tolerance (0.25 degrees).
 const SMOOTH: f64 = 1e-5;
 
-/// The faces `face` runs on into smoothly across an edge of its own that comes nearer than `width`
-/// to the picked edge `e` (the round of a wall's top edge): a round of `e` that reaches past `face`
-/// there rolls on over them.
-fn runs_on_into(
+/// The faces `face` runs on into smoothly (the round of a wall's top edge), each with an edge the
+/// two share. A face without a normal there is left out.
+pub(crate) fn runs_on_into(
     k: &Kernel,
-    b: &mut Brep,
+    b: &mut LazyBrep<'_>,
     face: FaceId,
-    e: EdgeId,
-    width: f64,
-) -> Result<Vec<FaceId>> {
-    let mut out = Vec::new();
-    let Some(own) = crate::topology::face::p2::outer_faceuse(b, face)? else {
+) -> Result<Vec<(EdgeId, FaceId)>> {
+    let mut out: Vec<(EdgeId, FaceId)> = Vec::new();
+    let Some(own) = crate::topology::face::p2::outer_faceuse(b.get(), face)? else {
         return Ok(out);
     };
-    for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
-        if g == e {
-            continue;
-        }
-        for next in edge::faces(b, g, None)? {
-            if next == face || out.contains(&next) {
+    for g in crate::topology::face::p4::edges(b.get(), face, None, false, None)? {
+        for next in edge::faces(b.get(), g, None)? {
+            if next == face {
                 continue;
             }
-            let Some(fu) = crate::topology::face::p2::outer_faceuse(b, next)? else {
+            let Some(fu) = crate::topology::face::p2::outer_faceuse(b.get(), next)? else {
                 continue;
             };
             let (Ok(one), Ok(other)) = (
-                face_normal_at_edge(k, b, g, face, own),
-                face_normal_at_edge(k, b, g, next, fu),
+                face_normal_at_edge_in(k, b, g, face, own),
+                face_normal_at_edge_in(k, b, g, next, fu),
             ) else {
                 continue;
             };
-            if one.normal.value.dot(other.normal.value) >= 1.0 - SMOOTH
-                && rim_in_band(k, b, &[g], e, width)?
-            {
-                out.push(next);
+            if one.normal.value.dot(other.normal.value) >= 1.0 - SMOOTH {
+                out.push((g, next));
             }
         }
     }
@@ -147,8 +140,9 @@ pub fn islands_in_band(
         }
         let mut rolled = edge::faces(b, e, None)?;
         for face in rolled.clone() {
-            for next in runs_on_into(k, b, face, e, width)? {
-                if !rolled.contains(&next) {
+            // a round of `e` that reaches past `face` there rolls on over them
+            for (g, next) in runs_on_into(k, &mut (&mut *b).into(), face)? {
+                if g != e && !rolled.contains(&next) && rim_in_band(k, b, &[g], e, width)? {
                     rolled.push(next);
                 }
             }
