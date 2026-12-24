@@ -7562,7 +7562,9 @@ impl OffsetGeometryCreation {
             // ends at the one of the two cuts its offset reaches first coming from its
             // other end. Of four edges with one unlike the rest (#10333), the edge across
             // the vertex from that one ends at the cut it reaches last, the others at the
-            // first. With other mixes the nearest point stays.
+            // first. Where a face moves (solidcraft#39608), two concave edges across the vertex
+            // from each other end at the last, the two convex ones between them at the first.
+            // With other mixes the nearest point stays.
             if found && face_solutions.len() == 2 {
                 if let Some(param) = self.first_cut_from_far_end(
                     k,
@@ -7576,6 +7578,7 @@ impl OffsetGeometryCreation {
                     &solutions,
                     &face_solutions,
                     tan_tol_deg,
+                    executive.is_local_operation(),
                 )? {
                     found_param = param;
                     found_twin = false;
@@ -8035,7 +8038,9 @@ impl OffsetGeometryCreation {
     /// first trim point again round a closed curve, [`is_first_point_again`]), and the two
     /// cuts are apart, the one nearer along the
     /// curve to where the base edge's middle drops onto it; for the edge across the vertex
-    /// from the unlike one, the other. `None` keeps the nearest.
+    /// from the unlike one, the other. So too in a local operation (`moves`) where two concave
+    /// edges face each other across the vertex between two convex ones (solidcraft#39608): the
+    /// other for the concave ones. `None` keeps the nearest.
     #[allow(clippy::too_many_arguments)]
     fn first_cut_from_far_end<O: ClassObject + SolutionObject>(
         &self,
@@ -8050,6 +8055,7 @@ impl OffsetGeometryCreation {
         solutions: &SolutionArray<O>,
         face_solutions: &[(usize, usize)],
         tan_tol_deg: f64,
+        moves: bool,
     ) -> Result<Option<f64>> {
         // an open edge's second trim point is never the first one again reached round a
         // closed 3D curve (WR-673, [`is_first_point_again`], as in `trim_extended_edge_ends`)
@@ -8071,6 +8077,7 @@ impl OffsetGeometryCreation {
             }
         }
         let mut kinds: Vec<(bool, bool)> = Vec::new();
+        let mut base_convex = None;
         let mut sided = true;
         for &e in &v_edges {
             let mut side: Option<O> = None;
@@ -8095,7 +8102,11 @@ impl OffsetGeometryCreation {
                 sided = false;
                 break;
             }
-            kinds.push((brep.edgeuse_is_convex_radial_sector(k, side, 10)?, touches));
+            let convex = brep.edgeuse_is_convex_radial_sector(k, side, 10)?;
+            if e == base_edge {
+                base_convex = Some(convex);
+            }
+            kinds.push((convex, touches));
         }
         // Whether the edge ends at the cut its offset reaches last from its other end:
         // with every edge convex (or every one concave) the first. Of four edges with one
@@ -8103,7 +8114,13 @@ impl OffsetGeometryCreation {
         // of the two faces away from the odd edge with the union (intersection) of the
         // two at it: an edge whose faces both meet the odd edge only on the far side has
         // its offset bounded by the union (intersection) and ends at the last cut, every
-        // other edge at the first. Other mixes keep the nearest.
+        // other edge at the first. Of two concave edges and two convex ones by turns (an inside
+        // corner of two walls under a top that dips where they meet), the solid is the union of
+        // the two faces at one concave edge, intersected with that of the two at the other: each
+        // concave edge runs on to its last cut, so both creases stay where they were, and each
+        // convex one ends at its first. By the nearest cut the four edges could disagree, or
+        // agree on a solid where one face runs on past the crease beside it. Only where a face
+        // moves; an offset or a shell, and other mixes, keep the nearest.
         let convex_count = kinds.iter().filter(|&&(convex, _)| convex).count();
         let last = if !sided {
             None
@@ -8115,6 +8132,12 @@ impl OffsetGeometryCreation {
                 .iter()
                 .find(|&&(convex, _)| convex == odd)
                 .map(|&(_, touches)| !touches)
+        } else if moves && kinds.len() == 4 && convex_count == 2 {
+            // by turns: the edge across the vertex is as the base edge is
+            let across = kinds.iter().find(|&&(_, touches)| !touches);
+            base_convex
+                .filter(|&convex| across.is_some_and(|&(other, _)| other == convex))
+                .map(|convex| !convex)
         } else {
             None
         };
