@@ -1870,6 +1870,20 @@ pub fn make_wedge(
     .map(Body::new)
 }
 
+/// The tetrahedron with its corners at `corners`, in either order round.
+///
+/// # Errors
+/// [`Error::Argument`] for a corner that is not finite; [`Error::Refused`] for corners in one
+/// plane.
+pub fn make_tetrahedron(corners: [[f64; 3]; 4]) -> Result<Body> {
+    let [p, q, r, s] = corners;
+    let corners = [point(p)?, point(q)?, point(r)?, point(s)?];
+    run("create_tetrahedron", |k| {
+        primitives::create_tetrahedron(k, corners)
+    })
+    .map(Body::new)
+}
+
 /// A cylinder about +Z from its base centre, radius and height positive (`SmApiCreateCylinder`).
 ///
 /// # Errors
