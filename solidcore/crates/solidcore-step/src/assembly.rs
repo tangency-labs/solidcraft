@@ -1136,7 +1136,9 @@ impl<'t> Assembly<'t> {
     /// raises it ([`TRIMMED_GAP_FACTOR`]; tangency-labs/solidcraft#38418). That is from a quarter to
     /// a third of `LARGE_SMALL_SIZE_RATIO` times the file's tolerance, so the body's grows by about a
     /// third at most. From [`REFUSED_GAP_RATIO`] on the note asks for a better file, and the body
-    /// keeps the file's.
+    /// keeps the file's. So it does where the raised edge would pass [`MAX_TOLERANCE`], the most a
+    /// record may hold: a coarser body can't help there, and steps that work at the file's tolerance
+    /// were refused. In a file that states 0.001 mm the range starts at that very gap, 0.25 mm.
     ///
     /// The kernel's trim is raised to the edge's distance from the face ([`Self::off_a_face`]), not to
     /// its gap from the pcurve at the same parameter, which on a cylinder's rim is about half as much
@@ -1144,7 +1146,7 @@ impl<'t> Assembly<'t> {
     /// and refused in some cuts at a coarser one.
     fn tolerance_for_loose_edges(&self) -> f64 {
         let widest = self.raised_edges.values().fold(0.0, |a: f64, &gap| a.max(gap));
-        if widest >= REFUSED_GAP_RATIO * self.tol {
+        if widest >= REFUSED_GAP_RATIO * self.tol || TRIMMED_GAP_FACTOR * self.off_a_face > MAX_TOLERANCE {
             return self.tol;
         }
         self.tol.max(LOOSE_EDGE_MARGIN * TRIMMED_GAP_FACTOR * self.off_a_face / solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO)

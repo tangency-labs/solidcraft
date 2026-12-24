@@ -117,7 +117,29 @@ fn a_loose_cylinder_the_check_takes_at_its_files_accuracy_is_cut_in_half() {
     cut_a_loose_cylinder_in_half(&far, 0.2, 0.5 * (most - least));
 }
 
-/// The cylinder of the test above from the STEP text `step`, its wall and top `off` the rim, cut in
+/// #38516, review: `loose-box.step` is a box 18.1573 x 15.7673 x 18.4637 mm in a file stating
+/// 0.001 mm, its plane at x = 0 standing 0.265 mm off its edges. Four times that gap is over the
+/// 1 mm a record may hold, so a coarser accuracy can't help it, and at one the intersect with a
+/// box in its corner was refused. By hand 4.73019^2 x 18.4637 = 413.120 mm^3 are left.
+#[test]
+fn a_loose_box_in_a_file_of_a_micrometre_keeps_its_corner() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loose-box.step");
+    solidcraft_kernel::rigor::following_designs(|| {
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 0, 0], "length": 4.73019, "width": 4.73019, "height": 29.54192, "operation": "intersect", "targets": ["box"]}),
+        );
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let left = volume(&mut s);
+        assert!((left - 4.73019 * 4.73019 * 18.4637).abs() < 1e-3, "{left}");
+    });
+}
+
+/// The cylinder of the first test above from the STEP text `step`, its wall and top `off` the rim, cut in
 /// half: the half left is half of the whole, to `give`.
 fn cut_a_loose_cylinder_in_half(step: &str, off: f64, give: f64) {
     let path = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-loose-cylinder-{off}-{}.step", std::process::id()));
