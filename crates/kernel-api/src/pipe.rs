@@ -15,11 +15,31 @@ pub struct CagePiece {
     pub faces: Vec<Vec<usize>>,
 }
 
+/// How an end of an open swept path is finished. Every closed end is one grid of quads on the
+/// end ring whose middle point has four edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeEnd {
+    /// No cap: the end ring stays open, for a junction or an open tube.
+    Open,
+    /// A flat grid whose rim the surface rounds off.
+    Soft,
+    /// The flat grid behind a sharp rim, so the surface ends in a flat face.
+    Flat,
+    /// The grid on a half sphere of the pipe's radius.
+    Round,
+    /// The grid drawn into a cone one radius long, to a tip.
+    Point,
+}
+
 /// A swept cage with the two ordered end rings and their forward path tangents.
 pub struct SweptCage {
     pub cage: CagePiece,
     pub ends: [Vec<usize>; 2],
     pub tangents: [Vec3; 2],
+    /// Cage edges that stay sharp: the rims of flat ends.
+    pub sharp_edges: Vec<[usize; 2]>,
+    /// Cage points to crease: the tips of pointed ends. How sharp is the caller's choice.
+    pub sharp_points: Vec<usize>,
 }
 
 /// A swept branch's ring and direction at a multi-way junction.
@@ -45,8 +65,8 @@ pub trait PipeGeometry {
     fn clearance(&self, chords: &[([Vec3; 2], f64)]) -> Result<f64, PipeRefused>;
     /// Trim the path by the specified distances from each end.
     fn trim(&self, points: &[Vec3], start: f64, end: f64) -> Result<Vec<Vec3>, PipeRefused>;
-    /// Sweep the path and optionally cap each end.
-    fn sweep(&self, points: &[Vec3], radius: f64, density: usize, closed: bool, caps: [bool; 2]) -> Result<SweptCage, PipeRefused>;
+    /// Sweep the path and finish each end of an open one as `ends` says.
+    fn sweep(&self, points: &[Vec3], radius: f64, density: usize, closed: bool, ends: [PipeEnd; 2]) -> Result<SweptCage, PipeRefused>;
     /// Orient a terminal tangent away from its junction.
     fn outward_port(&self, tangent: Vec3, end: usize) -> Result<Vec3, PipeRefused>;
     /// Build the additional controls and faces joining a set of existing branch rings.

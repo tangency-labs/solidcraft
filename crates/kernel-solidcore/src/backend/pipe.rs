@@ -2,7 +2,7 @@
 use super::Solidcore;
 use solidcore_ops::form_pipe;
 use solidcraft_kernel_api::Vec3;
-use solidcraft_kernel_api::pipe::{CagePiece, JunctionPort, PipeGeometry, PipeRefused, PreparedPaths, SweptCage};
+use solidcraft_kernel_api::pipe::{CagePiece, JunctionPort, PipeEnd, PipeGeometry, PipeRefused, PreparedPaths, SweptCage};
 
 fn refused(error: impl std::fmt::Display) -> PipeRefused {
     PipeRefused(error.to_string())
@@ -26,9 +26,22 @@ impl PipeGeometry for Solidcore {
         form_pipe::trim(points, start, end).map_err(refused)
     }
 
-    fn sweep(&self, points: &[Vec3], radius: f64, density: usize, closed: bool, caps: [bool; 2]) -> Result<SweptCage, PipeRefused> {
-        let sweep = form_pipe::sweep(points, radius, density, closed, caps).map_err(refused)?;
-        Ok(SweptCage { cage: CagePiece { points: sweep.cage.points, faces: sweep.cage.faces }, ends: sweep.ends, tangents: sweep.tangents })
+    fn sweep(&self, points: &[Vec3], radius: f64, density: usize, closed: bool, ends: [PipeEnd; 2]) -> Result<SweptCage, PipeRefused> {
+        let ends = ends.map(|end| match end {
+            PipeEnd::Open => form_pipe::End::Open,
+            PipeEnd::Soft => form_pipe::End::Soft,
+            PipeEnd::Flat => form_pipe::End::Flat,
+            PipeEnd::Round => form_pipe::End::Round,
+            PipeEnd::Point => form_pipe::End::Point,
+        });
+        let sweep = form_pipe::sweep(points, radius, density, closed, ends).map_err(refused)?;
+        Ok(SweptCage {
+            cage: CagePiece { points: sweep.cage.points, faces: sweep.cage.faces },
+            ends: sweep.ends,
+            tangents: sweep.tangents,
+            sharp_edges: sweep.sharp_edges,
+            sharp_points: sweep.sharp_points,
+        })
     }
 
     fn outward_port(&self, tangent: Vec3, end: usize) -> Result<Vec3, PipeRefused> {

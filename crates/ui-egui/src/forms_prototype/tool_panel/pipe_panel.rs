@@ -2,11 +2,23 @@
 use super::*;
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::forms::{Generator, PipeSource};
-use solidcraft_feature_forms::pipe_network::PipeSettings;
+use solidcraft_feature_forms::pipe_network::{EndShape, PipeSettings};
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
 
 // An out-of-range selection leaves the kit dropdown blank until the user chooses a source.
 const UNRESOLVED: usize = usize::MAX;
+/// The shapes of a free end in the order the Start and End rows offer them, with their labels.
+const END_SHAPES: [(EndShape, &str); 5] = [
+    (EndShape::Soft, "forms.prototype.pipe_end_soft"),
+    (EndShape::Flat, "forms.prototype.pipe_end_flat"),
+    (EndShape::Round, "forms.prototype.pipe_end_round"),
+    (EndShape::Point, "forms.prototype.pipe_end_point"),
+    (EndShape::Open, "forms.prototype.pipe_end_open"),
+];
+/// The row of `shape` in [`END_SHAPES`].
+fn end_row(shape: EndShape) -> usize {
+    END_SHAPES.iter().position(|(s, _)| *s == shape).unwrap_or(0)
+}
 
 /// Form Extrude's fields. The source rows above them are the pipe's.
 struct Extrude {
@@ -32,6 +44,8 @@ pub(super) struct Inputs {
     pub(super) diameter: String,
     density: String,
     samples: String,
+    /// The rows of [`END_SHAPES`] chosen for the free ends where segments start and end.
+    ends: [usize; 2],
     branch: usize,
     pub(super) overrides: std::collections::BTreeMap<String, [String; 2]>,
     pub(super) all_edges: bool,
@@ -95,6 +109,7 @@ impl Inputs {
             diameter: settings.diameter.to_string(),
             density: settings.section_density.to_string(),
             samples: settings.path_samples.to_string(),
+            ends: [end_row(settings.start), end_row(settings.end)],
             branch: 0,
             overrides: settings
                 .overrides
@@ -191,6 +206,16 @@ pub(super) fn highlight(state: &State, edge: usize) -> bool {
 pub(super) fn set_regenerate_for_test(state: &mut State) {
     state.pipe.as_mut().unwrap().regenerate = true;
 }
+/// The shapes the Start and End rows show.
+#[cfg(test)]
+pub(super) fn ends_for_test(state: &State) -> [EndShape; 2] {
+    state.pipe.as_ref().unwrap().ends.map(|row| END_SHAPES[row].0)
+}
+/// Chooses `ends` in the Start and End rows.
+#[cfg(test)]
+pub(super) fn set_ends_for_test(state: &mut State, ends: [EndShape; 2]) {
+    state.pipe.as_mut().unwrap().ends = ends.map(end_row);
+}
 #[cfg(test)]
 pub(super) fn set_extrude_distance_for_test(state: &mut State, distance: &str) {
     state.pipe.as_mut().unwrap().extrude.as_mut().unwrap().distance = distance.into();
@@ -266,7 +291,9 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
             overrides.push(json!({"segment":key,"diameter":d,"samples":n}));
         }
     }
-    let mut given = json!({"diameter":diameter,"section_density":density,"path_samples":samples,"overrides":overrides,"regenerate":p.regenerate});
+    let [start, end] = p.ends.map(|row| END_SHAPES.get(row).map_or(EndShape::Soft, |(shape, _)| *shape));
+    let mut given = json!({"diameter":diameter,"section_density":density,"path_samples":samples,"overrides":overrides,"start":start,"end":end,
+        "regenerate":p.regenerate});
     source(app, state, p, &mut given)?;
     Ok(json!({"pipe":given}))
 }
@@ -421,6 +448,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             ] {
                 crate::ui_kit::expr_row(ui, app.tr_by_id(key), value);
             }
+            let options: Vec<_> = END_SHAPES.iter().map(|(_, key)| app.tr_by_id(key)).collect();
+            for (index, (label, handle)) in
+                [(tr!(app, "forms.prototype.pipe_start"), "forms_pipe_start"), (tr!(app, "forms.prototype.pipe_end"), "forms_pipe_end")]
+                    .into_iter()
+                    .enumerate()
+            {
+                let r = crate::ui_kit::choice_row(ui, label, handle, &mut p.ends[index], &options);
+                crate::scenario::publish_handle(handle, r.rect.center());
+            }
+            ui.add(egui::Label::new(tr!(app, "forms.prototype.pipe_ends_help")).wrap());
         }
         if p.extrude.is_none()
             && let Some(form) = &app.session.forms_prototype
@@ -470,6 +507,15 @@ pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State)
         if let (Some(a), Some(b)) = (proj.to_screen(form.world_point(pair[0])), proj.to_screen(form.world_point(pair[1]))) {
             ui.painter().line_segment([a, b], Stroke::new(2.5, Tokens::get().accent));
         }
+    }
+    // A dot where the segment starts, the end the Start row shapes. A closed loop, whose path
+    // returns to its first point, has no start.
+    let closed = matches!((segment.path.first(), segment.path.last()), (Some(a), Some(b)) if segment.path.len() > 2 && {
+        let d = *a - *b;
+        d.x * d.x + d.y * d.y + d.z * d.z < 1e-12
+    });
+    if !closed && let Some(start) = segment.path.first().and_then(|p| proj.to_screen(form.world_point(*p))) {
+        ui.painter().circle_filled(start, 5.0, Tokens::get().accent);
     }
 }
 /// Outlines the loop chosen of a sketch's several, as the viewport outlines a profile: the
