@@ -3578,7 +3578,7 @@ fn a_box_with_an_edge_on_the_axis_is_turned() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// What a box from `corner` of `size` passes through as it turns by `angle` about the unit `axis`
+/// What a box from `corner` of `size` passes through as it turns by `angle` about `axis`
 /// through the origin. A ring about the axis lies in the box over a few arcs, each found from the
 /// planes of the box's six faces, and the turn carries each arc on by `angle` or up to the next.
 /// Counted at the middles of 500 by 500 rings.
@@ -3594,6 +3594,7 @@ fn box_turned(corner: [f64; 3], size: [f64; 3], axis: [f64; 3], angle: f64) -> f
         ]
     };
     let unit = |a: [f64; 3]| a.map(|x| x / dot(a, a).sqrt());
+    let axis = unit(axis);
     let aside = if axis[0].abs() < 0.8 {
         [1.0, 0.0, 0.0]
     } else {
@@ -3773,9 +3774,7 @@ fn boxes_turned_about_a_slanting_line_are_whole() {
             60.0,
         ),
     ] {
-        let along = axis
-            .map(|x: f64| x / (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt());
-        let expected = box_turned(corner, size, along, degrees(turned));
+        let expected = box_turned(corner, size, axis, degrees(turned));
         let motion = Motion::Turn {
             point: [0.0; 3],
             axis,
