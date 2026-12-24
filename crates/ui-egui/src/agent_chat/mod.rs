@@ -424,6 +424,9 @@ struct Turn {
     /// The notes the agent wrote in this turn (`design_notes.add`): its reasons, which join the turn's
     /// own entry when it ends. By id and time: an id is free again once its note is deleted.
     made_notes: HashSet<(u64, u64)>,
+    /// The notes of this turn's time that others wrote: seen in the design, or in a step of its
+    /// history, before one of the agent's requests. One that Undo or Redo brings back stays theirs.
+    other_notes: HashSet<(u64, u64)>,
     /// When it was sent, and when the agent last said or did something (ms since the epoch).
     began: f64,
     heard: f64,
@@ -2266,10 +2269,13 @@ pub(crate) fn with_tool_request_on<T>(
     let own = active.is_some_and(|active| {
         active.load(std::sync::atomic::Ordering::Relaxed) && chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active))
     });
-    let before =
-        chat.turn.as_ref().filter(|_| own).map(|t| (session.doc.clone(), session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+    let before = chat
+        .turn
+        .as_ref()
+        .filter(|_| own)
+        .map(|t| (session.doc.clone(), session.document_id.clone(), t.start.clone(), t.start_undo.clone(), notes_since(session, t.began)));
     let result = run(session);
-    if let Some((doc, document, start, start_undo)) = before
+    if let Some((doc, document, start, start_undo, notes)) = before
         && let Some(turn) = chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
     {
@@ -2277,11 +2283,11 @@ pub(crate) fn with_tool_request_on<T>(
             turn.start = start;
             turn.start_undo = start_undo;
         } else if document == session.document_id {
-            record_feature_changes(turn, &document, &doc, &session.doc);
+            record_feature_changes(turn, &document, &doc, &session.doc, &notes);
         } else if !turn.start.same(&start)
             && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
         {
-            record_feature_changes(turn, &session.document_id, &new_start, &session.doc);
+            record_feature_changes(turn, &session.document_id, &new_start, &session.doc, &[]);
         }
     }
     result
@@ -2324,18 +2330,16 @@ pub(crate) fn with_tool_request<T>(
     let any_turn = active.filter(|active| turn_belongs_to_any_chat(app, active)).cloned();
     // A batch may replace the design and then roll back to its checkpoint. Keep the turn's
     // original undo boundary when that happens, including edits made before the batch.
-    let before = app
-        .agent_chat
-        .turn
-        .as_ref()
-        .filter(|_| own)
-        .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab));
+    let before = app.agent_chat.turn.as_ref().filter(|_| own).map(|t| {
+        let notes = notes_since(&app.session, t.began);
+        (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab, notes)
+    });
     let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
     let result = run(app);
     app.agent_chat.following_document = previous;
     app.agent_chat.active_tool_turn = previous_turn;
-    if let Some((doc, document, start, start_undo, target_tab)) = before
+    if let Some((doc, document, start, start_undo, target_tab, notes)) = before
         && let Some(turn) = app.agent_chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
     {
@@ -2345,13 +2349,13 @@ pub(crate) fn with_tool_request<T>(
                 turn.start_undo = start_undo;
             }
         } else if document == app.session.document_id {
-            record_feature_changes(turn, &document, &doc, &app.session.doc);
+            record_feature_changes(turn, &document, &doc, &app.session.doc, &notes);
         } else if !turn.start.same(&start)
             && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
         {
             // A batch can start a new design and make edits in it. The new design's
             // initial features came from the file, so compare only the steps since it opened.
-            record_feature_changes(turn, &app.session.document_id, &new_start, &app.session.doc);
+            record_feature_changes(turn, &app.session.document_id, &new_start, &app.session.doc, &[]);
         }
     }
     result
@@ -3601,6 +3605,7 @@ fn start_turn_with_on(
         made_features: HashSet::new(),
         made_params: HashSet::new(),
         made_notes: HashSet::new(),
+        other_notes: HashSet::new(),
         began: now,
         heard: now,
         current_stage: None,
@@ -4188,9 +4193,25 @@ pub(crate) fn delete_saved_notes(app: &mut SolveApp) {
     }
 }
 
+/// The design's notes dated `began` (ms) or later, by id and time, as it is and in the steps Undo
+/// and Redo go to: a note the user wrote and deleted since the agent's last request is only there.
+fn notes_since(session: &solidcraft_engine::Session, began: f64) -> Vec<(u64, u64)> {
+    let since = began.max(0.0) as u64;
+    let steps = session.undo.iter().chain(&session.redo).map(|step| &step.doc);
+    let notes = steps.chain([&session.doc]).flat_map(|doc| &doc.design_notes.entries);
+    notes.map(|e| (e.id, e.at)).filter(|note| note.1 >= since).collect()
+}
+
 /// Collect only the features written by this request. Human edits that happened while the
-/// command computed are already part of `before`, taken on the window thread at commit time.
-fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcraft_engine::doc::Document, after: &solidcraft_engine::doc::Document) {
+/// command computed are already part of `before`, taken on the window thread at commit time;
+/// `notes` are those of the design and its history then ([`notes_since`]).
+fn record_feature_changes(
+    turn: &mut Turn,
+    document: &str,
+    before_doc: &solidcraft_engine::doc::Document,
+    after: &solidcraft_engine::doc::Document,
+    notes: &[(u64, u64)],
+) {
     let (recorded_document, features) = &mut turn.feature_changes;
     if recorded_document != document {
         recorded_document.clear();
@@ -4199,6 +4220,7 @@ fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcra
         turn.made_features.clear();
         turn.made_params.clear();
         turn.made_notes.clear();
+        turn.other_notes.clear();
     }
     let before: HashMap<_, _> = before_doc.features.iter().map(|feature| (feature.id, feature)).collect();
     let present: HashSet<_> = after.features.iter().map(|feature| feature.id).collect();
@@ -4213,11 +4235,14 @@ fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcra
     turn.made_features.extend(before.keys().filter(|id| !present.contains(*id)));
     let made = solidcraft_engine::doc::design_notes::parameter_changes(before_doc, after);
     turn.made_params.extend(made.into_iter().map(|p| p.name));
-    // The notes it wrote: new ones dated in this turn. An older one that is back was undone, not
-    // written. (A note's time is in whole milliseconds.)
-    let had: HashSet<(u64, u64)> = before_doc.design_notes.entries.iter().map(|e| (e.id, e.at)).collect();
+    // The notes it wrote: new ones dated in this turn (in whole milliseconds). One that was there
+    // before a request of the agent's, and that it had not written, is someone else's, also when
+    // Undo brings it back; so is an older one.
+    let had = before_doc.design_notes.entries.iter().map(|e| (e.id, e.at)).chain(notes.iter().copied());
+    turn.other_notes.extend(had.filter(|note| !turn.made_notes.contains(note)));
     let since = turn.began.max(0.0) as u64;
-    turn.made_notes.extend(after.design_notes.entries.iter().map(|e| (e.id, e.at)).filter(|note| note.1 >= since && !had.contains(note)));
+    let new = after.design_notes.entries.iter().map(|e| (e.id, e.at)).filter(|note| note.1 >= since && !turn.other_notes.contains(note));
+    turn.made_notes.extend(new);
 }
 
 /// The card's model targets are still present and evaluated at the end of the message.
