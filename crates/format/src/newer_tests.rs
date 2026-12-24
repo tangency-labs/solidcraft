@@ -44,11 +44,11 @@ fn unknown_fields_go_into_a_section_written_since() {
     );
 }
 
-/// A record of another kind made here since is not mixed with the file's, and neither is a list:
-/// what is written here stays as it is, and the file's is named as not kept.
+/// A record of another kind made here since is not mixed with the file's: what is written here
+/// stays as it is, and the file's is named as not kept.
 #[test]
 fn a_section_that_clashes_with_the_one_written_since_is_named() {
-    for (theirs, ours) in [(json!({"type": "new", "x": 1}), json!({"type": "old", "y": 2})), (json!([1]), json!([2])), (json!({"x": 1}), json!(3))] {
+    for (theirs, ours) in [(json!({"type": "new", "x": 1}), json!({"type": "old", "y": 2})), (json!({"x": 1}), json!(3))] {
         let mut said = NewerFile::new("App", &newer());
         said.compare(&json!({"name": "A", "part": theirs}), &json!({"name": "A"}), "placeholder", &[]);
         let mut written = json!({"name": "A", "part": ours});

@@ -624,8 +624,9 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
                         object.insert(key.clone(), v.clone());
                     }
                     // Left out when the file was read, and written here since: the two go together,
-                    // or the file's is named.
-                    (Kept::Field(v @ (Value::Object(_) | Value::Array(_))), Some(written)) => {
+                    // or the file's is named. (Elements that share an id share a partner, so a
+                    // value or a list met here is often one put back for an element before.)
+                    (Kept::Field(v @ Value::Object(_)), Some(written)) => {
                         if goes_with(v, written) {
                             put_beside(v, written);
                         } else {
