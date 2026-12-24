@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use solidcore::eval::plan::{EvalCurve, EvalSurface};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{BooleanOp, make_box, make_cylinder, make_sphere, make_torus};
+use solidcore_ops::{BooleanOp, make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use solidcore_record::Vec3 as P;
 use solidcore_record::brep;
 
@@ -2831,5 +2831,31 @@ fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
         }
 // A tenth over the chord: the farthest point may lie between the places looked at.
         assert!(worst.0 <= 1.1 * tol, "{what}: {} off the side at {:?}", worst.0, worst.1);
+    }
+}
+
+/// #33085 on the mesh path: a disc 40 mm across whose rim is cut off 0.02 mm wide and high (a
+/// cylinder and a cone frustum joined). A side of the outer circle 11 degrees long has its chord
+/// 0.09 mm inside the circle, past the inner circle's nodes, so the facet between them faced into
+/// the body: 26 facets of the rim did at a chord of 0.25 mm, and 18 at 0.5 and 1 mm, the largest
+/// 1.16 mm² (the ball screw's journal end has the same two, #36459). Those sides are halved until
+/// the chord clears the strip: at each chord every facet lies on its surface's side, and the mesh
+/// is closed.
+#[test]
+fn a_rim_thinner_than_its_chords_sag_has_no_facet_turned_over_on_the_mesh_path() {
+    let (radius, height, rim) = (20.0, 5.0, 0.02);
+    let disc = make_cylinder([0.0; 3], radius, height - rim).expect("disc");
+    let cut = make_cone([0.0, 0.0, height - rim], radius, radius - rim, rim).expect("rim");
+    let b = record(&boolean(disc, cut, BooleanOp::Union).expect("join").expect("a body"));
+    let size = (2.0 * det::powi(2.0 * radius, 2) + det::powi(height, 2)).sqrt();
+    for chord in [0.25, 0.5, 1.0] {
+        let what = format!("thin rim at chord {chord}");
+        let (plan, _) = meshed(&b, &MeshSpec::chord(chord), size, None);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_nothing_folds(&m, &what);
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_closed(&w, &what);
     }
 }

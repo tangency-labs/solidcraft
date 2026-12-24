@@ -650,6 +650,30 @@ fn a_boundary_side_whose_chord_passes_a_node_inside_is_asked_to_be_halved() {
     assert!(turned_sides(&face, &plan(0.9)).is_empty());
 }
 
+/// An export asks for no node where a triangle is turned by next to nothing (#33085): on a flat ring
+/// 3 mm out, a node 0.00001 mm past the chord of a side turns a triangle of that height. Its side is
+/// asked for when every turned triangle counts, and not when one has to be 0.0001 mm high. A node
+/// 0.05 mm past the chord is asked for either way.
+#[test]
+fn a_triangle_turned_by_less_than_the_least_height_asks_for_no_node() {
+    let face = poles::Face::new(
+        EvalSurface::Revolved {
+            profile: solidcore::eval::plan::EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[2.0, 0.0, 0.0, 1.0], [3.0, 0.0, 0.0, 1.0]] },
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap: false,
+        },
+        1e-6,
+    );
+    let point = |u: f64, v: f64| face.derivs(u, v).expect("evaluates").0;
+    let fixed = [point(1.0, 0.0), point(1.0, 0.4)];
+    // The chord's middle lies at radius 3 cos 0.2; u is the radius less 2.
+    let chord = 3.0 * det::cos(0.2) - 2.0;
+    let asked = |past: f64, least: f64| turned_sides_of(&face, &fixed, &[[1.0, 0.0], [1.0, 0.4], [chord + past, 0.2]], &[[0, 1, 2]], least).len();
+    assert_eq!([asked(1e-5, 0.0), asked(1e-5, 1e-4), asked(0.05, 0.0), asked(0.05, 1e-4)], [1, 0, 1, 1]);
+}
+
 /// A flat face asks for no size: a box's faces are meshed as their boundary alone, two
 /// triangles each (#13266), at the display and the export tolerance alike.
 #[test]
