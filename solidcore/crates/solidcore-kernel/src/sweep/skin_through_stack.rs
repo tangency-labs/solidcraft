@@ -699,7 +699,8 @@ pub(crate) fn skinned_surface_through_stack(
         let steep = (g.max(*h) / stack.last.abs()).sqrt();
         let lean = ease * sideways(slope) / g.min(*h);
         let most = if lean > 0.0 { 3.0 / lean } else { 3.0 };
-        slopes.push(leaning(slope, steep.min(most).min(MOST_ROUNDING).max(1.0)));
+        let by = steep.min(most).min(MOST_ROUNDING);
+        slopes.push(leaning(slope, if by > 1.0 { by } else { 1.0 }));
     }
     slopes.push(leaning(&end(steps.last(), inner.last()), 1.0));
 
