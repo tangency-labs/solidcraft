@@ -1836,14 +1836,16 @@ pub enum UncertifiedWhy {
     ConvexFill,
     /// The setback whose patch is certified does not fit on the corner's edges.
     PastRoom,
-    /// At no setback with a certified patch is the piece it takes out of each face shown to hold
-    /// no other edge or loop of that face.
+    /// At no setback tried with a certified patch is the piece it takes out of each face shown
+    /// to hold no other edge or loop of that face.
     PieceHoldsEdge,
-    /// At no setback with a certified patch is the patch's border shown to stay on its faces.
+    /// At no setback tried with a certified patch is the patch's border shown to stay on its
+    /// faces.
     SpringLeaves,
     /// No patch is certified up to where a corner at the other end of an edge cuts its round.
     RailsReach {
-        /// The longest setback that reach leaves.
+        /// The longest setback that reach leaves: the least of them where it stops more than one
+        /// edge.
         reach: f64,
     },
 }
@@ -1862,13 +1864,13 @@ impl UncertifiedWhy {
                 "the setback the patch needs does not fit on the corner's edges"
             }
             UncertifiedWhy::PieceHoldsEdge => {
-                "no certified patch keeps clear of the other edges of the faces beside it"
+                "no certified patch tried keeps clear of the other edges of the faces beside it"
             }
             UncertifiedWhy::SpringLeaves => {
-                "no certified patch keeps its border on the faces beside it"
+                "no certified patch tried keeps its border on the faces beside it"
             }
             UncertifiedWhy::RailsReach { .. } => {
-                "no patch is certified within the setbacks that the corner at the other end of an edge limits"
+                "no patch tried is certified within the setbacks that the corner at the other end of an edge limits"
             }
         }
     }
@@ -2408,7 +2410,7 @@ impl std::fmt::Display for Error {
                 write!(f, "the setback at vertex {vertex} does not fit: below {largest} fits")
             }
             Error::SetbackUncertified { vertex, why, .. } => {
-                write!(f, "no setback builds the corner")?;
+                write!(f, "no setback tried builds the corner")?;
                 if let Some(vertex) = vertex {
                     write!(f, " at vertex {vertex}")?;
                 }
@@ -3260,11 +3262,11 @@ mod no_answer_tests {
         assert!(!Error::Argument.is_no_room());
         assert_eq!(
             e(Some(2), UncertifiedWhy::ConvexFill).to_string(),
-            "no setback builds the corner at vertex 2: no patch tried is certified to be convex"
+            "no setback tried builds the corner at vertex 2: no patch tried is certified to be convex"
         );
         assert_eq!(
             e(None, UncertifiedWhy::RailsReach { reach: 4.5 }).to_string(),
-            "no setback builds the corner: no patch is certified within the setbacks that the corner at the other end of an edge limits to 4.5"
+            "no setback tried builds the corner: no patch tried is certified within the setbacks that the corner at the other end of an edge limits to 4.5"
         );
     }
 
