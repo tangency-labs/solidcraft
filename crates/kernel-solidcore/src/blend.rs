@@ -1331,7 +1331,8 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
 /// By an angle the candidates are sampled, not proved ([`solidcore_ops::session::trying_sizes`]):
 /// near the largest that fits the proof takes seconds a strip, and the search builds about ten.
 /// The first that builds and is proved of the sizes 1, 2 and 5% below the one found is the answer;
-/// where none does, the search runs proved throughout. The one found itself is not tried: that near
+/// where none does, the search runs proved throughout. Where no size builds even sampled, none is
+/// proved either, and the search ends there. The one found itself is not tried: that near
 /// the limit its proof ran half a minute to two minutes and failed.
 pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<FitSearch> {
     let first = first.into();
@@ -1372,7 +1373,7 @@ pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f
 /// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the one found proved.
 fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     let tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
-    if let Some((largest, _)) = tried.found {
+    if let Some((largest, _)) = &tried.found {
         let step = solidcore_ops::fit_step(1.0);
         for back in [0.99, 0.98, 0.95] {
             let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
@@ -1386,8 +1387,10 @@ fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitS
                 Err(e) => return Err(e),
             }
         }
+        return largest_that_fits(1.0, None, build);
     }
-    largest_that_fits(1.0, None, build)
+    // sampling accepts what the proof does and more: where no size passes it, none is proved
+    Ok(tried)
 }
 
 /// One candidate of a search, checked as it is built whatever the evaluation's validation mode
