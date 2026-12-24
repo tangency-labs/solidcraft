@@ -129,7 +129,11 @@ pub(crate) fn collapsed_in_corner(app: &SolveApp, view: Rect, extent: f32) -> Op
     // The view runs on behind the ribbon: the corner is that of the room the panels have.
     let room = crate::panel_runtime::egui_rect(frame.layout.capacity).intersect(view);
     let corner = Rect::from_min_max(pos2(room.right() - extent, room.top()), pos2(room.right(), room.top() + extent));
-    let collapsed = frame.layout.sections.iter().filter(|section| section.collapsed).map(|section| crate::panel_runtime::egui_rect(section.outer));
+    // Open, a float is grabbed a little beyond its edges, and the axis view keeps clear of that too.
+    let reach = |zone| if zone == solidcraft_engine::panels::Zone::Floating { frame.layout.metrics.floating_grab_reach } else { 0.0 };
+    let collapsed = (frame.layout.sections.iter())
+        .filter(|section| section.collapsed)
+        .map(|section| crate::panel_runtime::egui_rect(section.outer).expand2(egui::vec2(reach(section.zone), 0.0)));
     collapsed.filter(|bounds| bounds.intersect(corner).is_positive()).reduce(|a, b| if b.left() < a.left() { b } else { a })
 }
 
