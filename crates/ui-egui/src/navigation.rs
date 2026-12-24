@@ -6515,10 +6515,13 @@ mod tests {
                 h.app.viewport.spin_pivot = Some(pivot);
                 h.app.viewport.spin_pivot_at = Some(at);
                 let velocity = h.app.viewport.freecad_throw.unwrap().velocity;
-                super::with_camera(&mut h.app, &mut super::Camera::default(), |app| {
+                let check_isolated = |app: &mut crate::SolveApp| {
+                    assert!(!app.viewport.spin);
                     assert!(app.viewport.freecad_throw.is_none());
                     assert!(app.viewport.spin_pivot.is_none() && app.viewport.spin_pivot_at.is_none());
-                });
+                };
+                super::with_camera(&mut h.app, &mut super::Camera::default(), check_isolated);
+                crate::render_workspace::with_result_camera(&mut h.app, check_isolated);
                 assert!(h.app.viewport.spin);
                 assert_eq!(h.app.viewport.freecad_throw.unwrap().velocity, velocity);
                 assert_eq!(h.app.viewport.spin_pivot, Some(pivot));
