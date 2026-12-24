@@ -885,6 +885,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.sketch_placements = new.sketch_placements;
         // The new source is a link of its own, not the attachment face's border.
         l.auto_face = new.auto_face;
+        l.scan_fit = new.scan_fit;
         l.lost = false;
         l.frozen = false;
         // Deleted members were edges of the old source.
@@ -894,7 +895,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     // The repaired reference may be another edge, where a place along the old one says nothing: the
     // ids go by the pieces and their order alone.
     let placeless: Vec<_> = sources.iter().map(|s| solidcraft_sketch::WireSource { piece: s.piece.clone(), spans: Vec::new() }).collect();
-    sk.set_link_wires_from(&link, &wires, &placeless)?;
+    sk.set_link_wires_from(&link, &wires, &placeless, &[])?;
     sk.set_link_wire_sources(&link, &sources)?;
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
