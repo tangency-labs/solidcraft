@@ -79,15 +79,19 @@ fn stray(body: &Body, source: &Mesh, tolerance: f64) -> Result<Option<Stray>, Ke
     mesh_shape::stray(source, &made, tolerance, &OnThreads).map_err(|_| KernelError::Failed("measuring the reconstructed solid cancelled".into()))
 }
 
-/// The kernel's pool for the measurement, which stops on Cancel before its next piece.
+/// The kernel's pool for the measurement, which stops on Cancel: before its next piece, and within a long one.
 struct OnThreads;
 
 impl mesh_shape::Pieces for OnThreads {
     fn map<R: Send>(&self, count: usize, piece: impl Fn(usize) -> R + Sync) -> Option<Vec<R>> {
-        let watching = solidcraft_kernel::watch::current();
         let all: Vec<usize> = (0..count).collect();
-        let parts = solidcraft_kernel::map_on_threads(&all, 16, |&i| (!watching.as_ref().is_some_and(|w| w.cancelled())).then(|| piece(i)));
+        let parts = solidcraft_kernel::map_on_threads(&all, 16, |&i| (!self.stopped()).then(|| piece(i)));
         parts.into_iter().map(Option::flatten).collect()
+    }
+
+    /// The pool's threads run under the watch of the one that started them.
+    fn stopped(&self) -> bool {
+        solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled())
     }
 }
 

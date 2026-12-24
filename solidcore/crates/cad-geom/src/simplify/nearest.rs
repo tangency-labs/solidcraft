@@ -86,16 +86,25 @@ pub(super) struct Bvh {
     order: Vec<u32>,
 }
 
+/// How many items [`Bvh::new_while`] looks at before it says so.
+const ASK: usize = 4096;
+
 impl Bvh {
     /// The hierarchy over `boxes` (empty boxes are left out).
     pub(super) fn new(boxes: &[Aabb3]) -> Bvh {
+        Bvh::new_while(boxes, &mut |_| true).unwrap_or_default()
+    }
+
+    /// [`Bvh::new`], telling `go_on` how many items it looks at next, at most [`ASK`] at a time;
+    /// `None` once that says no. What it does not say is the halving of a span, one pass over it.
+    fn new_while(boxes: &[Aabb3], go_on: &mut impl FnMut(usize) -> bool) -> Option<Bvh> {
         let mut order: Vec<u32> = (0..boxes.len().min(u32::MAX as usize))
             .filter(|&i| boxes.get(i).is_some_and(|b| !b.is_empty() && finite(b)))
             // Proven: i < u32::MAX, the range being cut there.
             .map(|i| i as u32)
             .collect();
         if order.is_empty() {
-            return Bvh::default();
+            return Some(Bvh::default());
         }
         let item = |i: u32| boxes.get(i as usize).copied().unwrap_or(Aabb3::EMPTY);
         let centre = |i: u32| item(i).center();
@@ -112,9 +121,14 @@ impl Bvh {
             };
             let mut bounds = Aabb3::EMPTY;
             let mut centres = Aabb3::EMPTY;
-            for &i in span.iter() {
-                bounds = bounds.union(&item(i));
-                centres.add(centre(i));
+            for part in span.chunks(ASK) {
+                if !go_on(part.len()) {
+                    return None;
+                }
+                for &i in part {
+                    bounds = bounds.union(&item(i));
+                    centres.add(centre(i));
+                }
             }
             let size = centres.size();
             // The coordinate along the longest side.
@@ -165,7 +179,7 @@ impl Bvh {
             todo.push((left, start, start + mid));
             todo.push((left + 1, start + mid, end));
         }
-        Bvh { nodes, order }
+        Some(Bvh { nodes, order })
     }
 
     /// The item nearest `p`, and how far it is: `far` says that of an item, never less than its box's gap. The nearer
@@ -242,30 +256,34 @@ pub struct MeshDistance {
 impl MeshDistance {
     /// Over the triangles of `mesh`.
     pub fn new(mesh: &cad_mesh::Mesh) -> MeshDistance {
-        MeshDistance::of(mesh, |_| true)
+        MeshDistance::of_while(mesh, |_| true, |_| true).unwrap_or_default()
     }
 
-    /// Over the triangles of `mesh` whose index `keep` accepts.
-    pub fn of(mesh: &cad_mesh::Mesh, keep: impl Fn(usize) -> bool) -> MeshDistance {
-        let boxes: Vec<Aabb3> = mesh
-            .triangles
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let mut b = Aabb3::EMPTY;
-                if keep(i) {
-                    t.iter()
-                        .filter_map(|&i| mesh.positions.get(i as usize))
-                        .for_each(|p| b.add(*p));
-                }
-                b
-            })
-            .collect();
-        MeshDistance {
+    /// Over the triangles of `mesh` whose index `keep` accepts. `go_on` is told how many steps come next, a few
+    /// thousand at most; `None` once it says no.
+    pub fn of_while(
+        mesh: &cad_mesh::Mesh,
+        keep: impl Fn(usize) -> bool,
+        mut go_on: impl FnMut(usize) -> bool,
+    ) -> Option<MeshDistance> {
+        let mut boxes: Vec<Aabb3> = Vec::new();
+        for (i, t) in mesh.triangles.iter().enumerate() {
+            if !go_on(1) {
+                return None;
+            }
+            let mut b = Aabb3::EMPTY;
+            if keep(i) {
+                t.iter()
+                    .filter_map(|&i| mesh.positions.get(i as usize))
+                    .for_each(|p| b.add(*p));
+            }
+            boxes.push(b);
+        }
+        Some(MeshDistance {
             positions: mesh.positions.clone(),
             triangles: mesh.triangles.clone(),
-            bvh: Bvh::new(&boxes),
-        }
+            bvh: Bvh::new_while(&boxes, &mut go_on)?,
+        })
     }
 
     /// How far `p` lies from the mesh; infinite for a mesh with no triangle.

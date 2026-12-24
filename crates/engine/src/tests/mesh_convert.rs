@@ -803,6 +803,69 @@ fn reconstruct_refuses_a_loft_it_would_change() {
     assert!(!s.model.state().bodies[0].body.is_mesh());
 }
 
+/// (#36372) The shape check lets a part through that is the mesh's: a plate with a low collar, a boss with a thin wall, a
+/// cone and three bores, turned 40° about (1, 2, 2) away from the origin, from an STL whose rounds have as few as seven
+/// sides (chord 0.7 mm) and from a fine one. Every face comes back on its cylinder, cone or plane, with the volume worked
+/// out by hand, and a hole across the boss takes off what it takes off the part itself.
+#[test]
+fn reconstruct_keeps_a_tilted_part_of_many_rounds() {
+    // The turn that places the part, for the hole made after it.
+    let (cos, sin) = (40_f64.to_radians().det_cos(), 40_f64.to_radians().det_sin());
+    let turned = |v: [f64; 3]| {
+        let k = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        let along = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+        let across = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
+        [0, 1, 2].map(|i| v[i] * cos + across[i] * sin + k[i] * along * (1.0 - cos))
+    };
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "body_name": "Part"}));
+        for (x, y, z, diameter, height, operation) in [
+            (18, 20, 10, 24, 1, "join"),
+            (18, 20, 11, 16, 12, "join"),
+            (18, 20, -1, 14, 25, "cut"),
+            (45, 10, -1, 7, 12, "cut"),
+            (45, 30, -1, 7, 12, "cut"),
+        ] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, y, z], "diameter": diameter, "height": height, "operation": operation}));
+        }
+        run(&mut s, "solid.cone", json!({"base": [45, 20, 10], "axis": [0, 0, 1], "radius": 6, "top_radius": 3, "height": 5, "operation": "join"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Part"], "translate": [140, -60, 35], "axis": [1, 2, 2], "angle": "40 deg"}));
+        s
+    };
+    let drill = |s: &mut Session, body: &str| {
+        let ([x, y, z], axis) = (turned([18.0, 20.0, 16.0]), turned([1.0, 0.0, 0.0]));
+        let hole = json!({"base": [x + 140.0, y - 60.0, z + 35.0], "axis": axis, "diameter": 6, "height": 30, "operation": "cut", "bodies": [body]});
+        run(s, "solid.cylinder", hole);
+        volume(s)
+    };
+    // The plate, the collar, the boss and the cone, less the bore through the boss and the two holes.
+    let exact = 24_000.0 + PI * (144.0 + 64.0 * 12.0 + 5.0 / 3.0 * (36.0 + 18.0 + 9.0) - 49.0 * 23.0 - 2.0 * 12.25 * 10.0);
+    let drilled = drill(&mut part(), "Part");
+    assert!(drilled < exact - 50.0, "{drilled} of {exact}");
+    for chord in [0.7, 0.05] {
+        let mut s = part();
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-many-rounds-{}-{chord}.stl", std::process::id()));
+        run(&mut s, "file.save_mesh", json!({"path": path, "chord": chord}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": "0.02 mm", "method": "reconstruct"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.bodies[0].body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "chord {chord}");
+            let faces = solidcraft_kernel::measure(solid).unwrap().merged.face_types;
+            assert_eq!(["cylinder", "cone", "plane"].map(|kind| faces.get(kind).copied()), [Some(5), Some(1), Some(9)], "chord {chord}: {faces:?}");
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 1e-6 * exact, "chord {chord}: {got} against {exact}");
+        let later = drill(&mut s, &name);
+        assert!((later - drilled).abs() < 1e-6 * exact, "chord {chord}: {later} drilled, the part itself {drilled}");
+    }
+}
+
 /// #38298: two balls joined, or one cut out of the other, come back from their STL as the part, whichever way the
 /// balls lie from each other. About x each ball came back as the small cap on the other side of its rim, the part the
 /// balls share, 421.95 mm³ of 3159.47.

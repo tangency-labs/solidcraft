@@ -27,7 +27,8 @@ const SMOOTH_BEND: f64 = 50.0;
 /// shared corner once for each facet, with the last digits rounded apart.
 const JOIN: f64 = 1e-6;
 
-/// How many triangles or corners one piece of the work takes.
+/// How many triangles or corners one piece of the work takes, and how many steps a longer one takes between two asks
+/// for the stop.
 const PIECE: usize = 4096;
 
 /// Where a solid and its mesh are farthest apart.
@@ -44,9 +45,46 @@ pub struct Stray {
 pub struct Stopped;
 
 /// The threads the caller gives the work, and its stop.
-pub trait Pieces {
+pub trait Pieces: Sync {
     /// `piece` for each index below `count`, in order; `None` once the work was stopped.
     fn map<R: Send>(&self, count: usize, piece: impl Fn(usize) -> R + Sync) -> Option<Vec<R>>;
+
+    /// Whether the work is stopped; asked within a piece as well, on the thread that does it.
+    fn stopped(&self) -> bool;
+}
+
+/// Asks for the stop once every [`PIECE`] steps of a piece of work that grows with the mesh.
+struct Steps<'p, P> {
+    pieces: &'p P,
+    since: usize,
+}
+
+impl<'p, P: Pieces> Steps<'p, P> {
+    fn of(pieces: &'p P) -> Self {
+        Steps { pieces, since: 0 }
+    }
+
+    /// `steps` more; whether the work goes on.
+    fn go_on(&mut self, steps: usize) -> bool {
+        self.since = self.since.saturating_add(steps);
+        if self.since < PIECE {
+            return true;
+        }
+        self.since = 0;
+        !self.pieces.stopped()
+    }
+
+    /// `steps` more.
+    ///
+    /// # Errors
+    /// [`Stopped`]: the work was.
+    fn take(&mut self, steps: usize) -> Result<(), Stopped> {
+        if self.go_on(steps) {
+            Ok(())
+        } else {
+            Err(Stopped)
+        }
+    }
 }
 
 /// Where the solid whose mesh is `made` (within [`CHORD`] of `tolerance`, with its normals and faces) is off the
@@ -67,18 +105,19 @@ pub fn stray(
     pieces: &impl Pieces,
 ) -> Result<Option<Stray>, Stopped> {
     let allowed = tolerance + CHORD * tolerance;
-    let flat = flat_faces(made);
+    let flat = flat_faces(made, pieces)?;
     let curved = |t: usize| {
         let face = made.tri_face.get(t).map(|&f| f as usize);
         face.and_then(|f| flat.get(f)) == Some(&false)
     };
     let trees = pieces
         .map(3, |i| match i {
-            0 => MeshDistance::new(source),
-            1 => MeshDistance::new(made),
-            _ => MeshDistance::of(made, curved),
+            0 => tree(source, pieces, |_| true),
+            1 => tree(made, pieces, |_| true),
+            _ => tree(made, pieces, curved),
         })
         .ok_or(Stopped)?;
+    let trees = trees.into_iter().collect::<Result<Vec<_>, _>>()?;
     let [on_source, on_made, on_round] = trees.as_slice() else {
         return Err(Stopped);
     };
@@ -95,7 +134,7 @@ pub fn stray(
             *own = 0.0;
         }
     }
-    let facets = MeshDistance::of(source, |t| chord.get(t).is_some_and(|&c| c > 0.0));
+    let facets = tree(source, pieces, |t| chord.get(t).is_some_and(|&c| c > 0.0))?;
     let between = |p: Vec3| {
         facets.nearest(p).is_some_and(|(to_facet, t)| {
             let reach = allowed + chord.get(t as usize).copied().unwrap_or(0.0);
@@ -107,7 +146,9 @@ pub fn stray(
         (distance > allowed && !(round && between(p))).then_some(Stray { distance, at: p })
     };
     let mut used = vec![false; source.positions.len()];
+    let mut steps = Steps::of(pieces);
     for &v in source.triangles.iter().flatten() {
+        steps.take(1)?;
         if let Some(u) = used.get_mut(v as usize) {
             *u = true;
         }
@@ -136,6 +177,16 @@ pub fn stray(
 /// The one farther off; the first of two as far, so the answer goes by the order of the points and not by the threads.
 fn farther(a: Stray, b: Stray) -> Stray {
     if b.distance > a.distance { b } else { a }
+}
+
+/// The nearest points of `mesh`, of the triangles whose index `keep` accepts.
+fn tree(
+    mesh: &Mesh,
+    pieces: &impl Pieces,
+    keep: impl Fn(usize) -> bool,
+) -> Result<MeshDistance, Stopped> {
+    let mut steps = Steps::of(pieces);
+    MeshDistance::of_while(mesh, keep, |n| steps.go_on(n)).ok_or(Stopped)
 }
 
 /// The farthest of what `of` finds for the indices below `count`.
@@ -189,9 +240,11 @@ fn middle(mesh: &Mesh, t: usize) -> Option<Vec3> {
 }
 
 /// Whether each face of a solid's mesh is flat: one normal at every corner.
-fn flat_faces(made: &Mesh) -> Vec<bool> {
+fn flat_faces(made: &Mesh, pieces: &impl Pieces) -> Result<Vec<bool>, Stopped> {
     let mut faces: Vec<(Option<Vec3>, bool)> = Vec::new();
+    let mut steps = Steps::of(pieces);
     for (corners, &face) in made.triangles.iter().zip(&made.tri_face) {
+        steps.take(1)?;
         let face = face as usize;
         if faces.len() <= face {
             faces.resize(face + 1, (None, true));
@@ -203,7 +256,7 @@ fn flat_faces(made: &Mesh) -> Vec<bool> {
             *flat &= first.get_or_insert(*n).dot(*n) > 1.0 - 1e-12;
         }
     }
-    faces.into_iter().map(|(_, flat)| flat).collect()
+    Ok(faces.into_iter().map(|(_, flat)| flat).collect())
 }
 
 /// How far a round may stand off each facet of its mesh, by the mesh alone: 0 where the facet bends against no
@@ -212,7 +265,7 @@ fn flat_faces(made: &Mesh) -> Vec<bool> {
 /// narrower one's, since a wide plane running into a fillet is no part of its arc. Bends across a facet's sides add up
 /// (a sphere's facet has three).
 fn chords(mesh: &Mesh, pieces: &impl Pieces) -> Result<Vec<f64>, Stopped> {
-    let (place, places) = joined(mesh);
+    let (place, places) = joined(mesh, pieces)?;
     let at = |v: u32| {
         let p = place.get(v as usize).copied()?;
         Some((p, places.get(p as usize).copied()?))
@@ -226,42 +279,77 @@ fn chords(mesh: &Mesh, pieces: &impl Pieces) -> Result<Vec<f64>, Stopped> {
         let whole = area > 0.0 && a != b && b != c && a != c;
         whole.then(|| ([a, b, c], across / area, area))
     })?;
-    // every side with the facet it is of: the two of a shared one come to stand beside each other
-    let mut sides: Vec<(u32, u32, u32)> = (0u32..)
-        .zip(&facets)
-        .filter_map(|(t, f)| {
-            f.as_ref()
-                .map(|&([a, b, c], ..)| (t, [(a, b), (b, c), (c, a)]))
-        })
-        .flat_map(|(t, sides)| sides.map(|(a, b)| (a.min(b), a.max(b), t)))
-        .collect();
-    sides.sort_unstable();
+    // every side stands with those of the same lower end, as its higher end and the facet it is of: a counting
+    // sort, whose passes can stop on their way
+    let sides_of = |f: &([u32; 3], Vec3, f64)| {
+        let [a, b, c] = f.0;
+        [(a, b), (b, c), (c, a)].map(|(a, b)| (a.min(b), a.max(b)))
+    };
+    let mut steps = Steps::of(pieces);
+    let mut next = vec![0usize; places.len()];
+    for f in facets.iter().flatten() {
+        steps.take(1)?;
+        for (low, _) in sides_of(f) {
+            if let Some(n) = next.get_mut(low as usize) {
+                *n += 1;
+            }
+        }
+    }
+    let mut count = 0;
+    for n in &mut next {
+        steps.take(1)?;
+        (*n, count) = (count, count + *n);
+    }
+    let mut sides = vec![(0u32, 0u32); count];
+    for (t, f) in (0u32..).zip(&facets) {
+        steps.take(1)?;
+        for (low, high) in f.iter().flat_map(sides_of) {
+            if let Some(n) = next.get_mut(low as usize) {
+                if let Some(side) = sides.get_mut(*n) {
+                    *side = (high, t);
+                }
+                *n += 1;
+            }
+        }
+    }
     let smooth = crate::det::cos(SMOOTH_BEND.to_radians());
     let mut chord = vec![0.0; facets.len()];
-    for pair in sides.windows(2) {
-        let &[(a, b, s), (c, d, t)] = pair else {
+    let mut start = 0;
+    // (`next` is by now where each place's sides end)
+    for (from, &end) in places.iter().zip(&next) {
+        let Some(own) = sides.get_mut(start..end) else {
             continue;
         };
-        if (a, b) != (c, d) {
-            continue;
-        }
-        let facet = |t: u32| facets.get(t as usize).and_then(Option::as_ref);
-        let (Some((_, one, area)), Some((_, other, its))) = (facet(s), facet(t)) else {
-            continue;
-        };
-        let (Some(from), Some(to)) = (places.get(a as usize), places.get(b as usize)) else {
-            continue;
-        };
-        let cos = one.dot(*other);
-        if cos < smooth {
-            continue;
-        }
-        let wide = area.min(*its) / from.dist(*to);
-        // tan(b / 2) from cos b
-        let stands = 0.5 * wide * ((1.0 - cos).max(0.0) / (1.0 + cos)).sqrt();
-        for t in [s, t] {
-            if let Some(own) = chord.get_mut(t as usize) {
-                *own += stands;
+        start = end;
+        steps.take(own.len())?;
+        // the two of a shared side come to stand beside each other
+        own.sort_unstable();
+        for pair in own.windows(2) {
+            let &[(high, s), (other_high, t)] = pair else {
+                continue;
+            };
+            if high != other_high {
+                continue;
+            }
+            let facet = |t: u32| facets.get(t as usize).and_then(Option::as_ref);
+            let (Some((_, one, area)), Some((_, other, its))) = (facet(s), facet(t)) else {
+                continue;
+            };
+            let Some(to) = places.get(high as usize) else {
+                continue;
+            };
+            let cos = one.dot(*other);
+            if cos < smooth {
+                continue;
+            }
+            let wide = area.min(*its) / from.dist(*to);
+            // tan(b / 2) is sin b / (1 + cos b): from cos b alone, two facets in one plane would seem to bend by its
+            // rounding, some 1e-8
+            let stands = 0.5 * wide * one.cross(*other).len() / (1.0 + cos);
+            for t in [s, t] {
+                if let Some(own) = chord.get_mut(t as usize) {
+                    *own += stands;
+                }
             }
         }
     }
@@ -269,9 +357,11 @@ fn chords(mesh: &Mesh, pieces: &impl Pieces) -> Result<Vec<f64>, Stopped> {
 }
 
 /// The place of each corner of the mesh, corners within [`JOIN`] of its diagonal being one, and where each place is.
-fn joined(mesh: &Mesh) -> (Vec<u32>, Vec<Vec3>) {
+fn joined(mesh: &Mesh, pieces: &impl Pieces) -> Result<(Vec<u32>, Vec<Vec3>), Stopped> {
+    let mut steps = Steps::of(pieces);
     let (mut low, mut high) = (Vec3::ZERO, Vec3::ZERO);
     for (i, &p) in mesh.positions.iter().enumerate() {
+        steps.take(1)?;
         (low, high) = if i == 0 {
             (p, p)
         } else {
@@ -285,15 +375,16 @@ fn joined(mesh: &Mesh) -> (Vec<u32>, Vec<Vec3>) {
         .positions
         .iter()
         .map(|&p| {
+            steps.take(1)?;
             let cell = [p.x, p.y, p.z].map(|c| (c / grid + 0.5).floor() as i64);
-            *ids.entry(cell).or_insert_with(|| {
+            Ok(*ids.entry(cell).or_insert_with(|| {
                 places.push(p);
                 // a mesh numbers its corners in u32, so there are no more places than that
                 (places.len() - 1) as u32
-            })
+            }))
         })
-        .collect();
-    (place, places)
+        .collect::<Result<_, Stopped>>()?;
+    Ok((place, places))
 }
 
 #[cfg(test)]
@@ -301,6 +392,7 @@ mod tests {
     use super::*;
     use crate::det::DetMath as _;
     use std::f64::consts::TAU;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// One piece after another, on this thread.
     struct InTurn;
@@ -308,6 +400,30 @@ mod tests {
         fn map<R: Send>(&self, count: usize, piece: impl Fn(usize) -> R + Sync) -> Option<Vec<R>> {
             Some((0..count).map(piece).collect())
         }
+
+        fn stopped(&self) -> bool {
+            false
+        }
+    }
+
+    /// [`InTurn`], stopped once it was asked for a step or for the stop this many times.
+    struct StopsAfter(AtomicUsize);
+    impl Pieces for StopsAfter {
+        fn map<R: Send>(&self, count: usize, piece: impl Fn(usize) -> R + Sync) -> Option<Vec<R>> {
+            (!self.stopped())
+                .then(|| InTurn.map(count, piece))
+                .flatten()
+        }
+
+        fn stopped(&self) -> bool {
+            let left = self.0.load(Ordering::Relaxed);
+            self.0.store(left.saturating_sub(1), Ordering::Relaxed);
+            left == 0
+        }
+    }
+
+    fn stopped_after(source: &Mesh, made: &Mesh, asks: usize) -> Result<Option<Stray>, Stopped> {
+        stray(source, made, TOLERANCE, &StopsAfter(AtomicUsize::new(asks)))
     }
 
     /// The closed outline `[radius, height]` turned about the z axis in `sides` steps: a face for each of its
@@ -458,32 +574,37 @@ mod tests {
     /// Stopped work gives no answer, wherever it stops: a solid must not pass because its measurement was cut short.
     #[test]
     fn a_stopped_measurement_is_no_answer() {
-        struct StopsAfter(std::cell::Cell<usize>);
-        impl Pieces for StopsAfter {
-            fn map<R: Send>(
-                &self,
-                count: usize,
-                piece: impl Fn(usize) -> R + Sync,
-            ) -> Option<Vec<R>> {
-                let left = self.0.get().checked_sub(1)?;
-                self.0.set(left);
-                InTurn.map(count, piece)
-            }
-        }
         let (source, made) = (pin(10.0, 20.0, 8), pin(12.0, 20.0, 64));
-        let after = |calls: usize| {
-            stray(
-                &source,
-                &made,
-                TOLERANCE,
-                &StopsAfter(std::cell::Cell::new(calls)),
-            )
-        };
+        let after = |calls: usize| stopped_after(&source, &made, calls);
         let calls = (0..100).find(|&n| after(n).is_ok()).unwrap();
         assert!(
             calls >= 6,
             "the trees, the bends, the facets and four sets of points: {calls}"
         );
         assert!((0..calls).all(|n| after(n) == Err(Stopped)));
+    }
+
+    /// (#36372) A long step asks for the stop on its way, not only the next one before it starts: over two stepped
+    /// cones of 20,000 triangles the trees, the joining of the corners and the bends ask some 260 times, and an answer
+    /// to any of them ends the work.
+    #[test]
+    fn a_long_step_asks_for_the_stop_on_its_way() {
+        let steps = (0..50u32).flat_map(|i| {
+            let (r, z) = (f64::from(50 - i), f64::from(i));
+            [[r, z], [r, z + 1.0]]
+        });
+        let outline: Vec<[f64; 2]> = std::iter::once([0.0, 0.0])
+            .chain(steps)
+            .chain(std::iter::once([0.0, 50.0]))
+            .collect();
+        let cone = turned(&outline, 100);
+        assert!(cone.triangles.len() > 19_000, "{}", cone.triangles.len());
+        let all = StopsAfter(AtomicUsize::new(usize::MAX));
+        assert_eq!(stray(&cone, &cone, TOLERANCE, &all), Ok(None));
+        let asks = usize::MAX - all.0.load(Ordering::Relaxed);
+        assert!(asks > 200, "asked {asks} times");
+        for n in (0..asks).step_by(29) {
+            assert_eq!(stopped_after(&cone, &cone, n), Err(Stopped), "ask {n}");
+        }
     }
 }
