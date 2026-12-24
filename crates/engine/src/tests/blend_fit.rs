@@ -2812,7 +2812,7 @@ impl KnifeEdgePocket {
     fn turned(&self, p: [f64; 3]) -> [f64; 3] {
         let n = self.axis.iter().map(|x| x * x).sum::<f64>().sqrt();
         let u = self.axis.map(|x| x / n);
-        let (s, c) = self.degrees.to_radians().sin_cos();
+        let (s, c) = self.degrees.to_radians().det_sin_cos();
         let along: f64 = u.iter().zip(&p).map(|(a, b)| a * b).sum();
         let across = [u[1] * p[2] - u[2] * p[1], u[2] * p[0] - u[0] * p[2], u[0] * p[1] - u[1] * p[0]];
         std::array::from_fn(|i| self.corner[i] + p[i] * c + across[i] * s + u[i] * along * (1.0 - c))
@@ -2825,7 +2825,7 @@ impl KnifeEdgePocket {
     fn volume(&self) -> f64 {
         let ([w, l, h], m, r, big) = (self.size, self.wall, self.floor, self.upright);
         let pocket = (w * l - (4.0 - PI) * big * big) * h;
-        let left = (2.0 * (w + l) - 2.0 * (4.0 - PI) * big) * (1.0 - PI / 4.0) * r * r - PI * (5.0 / 3.0 - PI / 2.0) * r.powi(3);
+        let left = (2.0 * (w + l) - 2.0 * (4.0 - PI) * big) * (1.0 - PI / 4.0) * r * r - PI * (5.0 / 3.0 - PI / 2.0) * r * r * r;
         (w + 2.0 * m) * (l + 2.0 * m) * (h + m) - pocket + left
     }
 
@@ -2931,7 +2931,7 @@ fn a_huge_pocket_whose_rounds_miss_each_other_still_builds() {
     // as `KnifeEdgePocket::volume`, the pocket and floor rounds the same, in a block of 80 x 60 x 30 m
     let (w, l, h, r, big) = (50000.0_f64, 30000.0_f64, 18000.0_f64, 4000.0_f64, 4000.0001_f64);
     let pocket = (w * l - (4.0 - PI) * big * big) * h;
-    let left = (2.0 * (w + l) - 2.0 * (4.0 - PI) * big) * (1.0 - PI / 4.0) * r * r - PI * (5.0 / 3.0 - PI / 2.0) * r.powi(3);
+    let left = (2.0 * (w + l) - 2.0 * (4.0 - PI) * big) * (1.0 - PI / 4.0) * r * r - PI * (5.0 / 3.0 - PI / 2.0) * r * r * r;
     let want = 1.44e14 - pocket + left;
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "{got}, expected {want}");
