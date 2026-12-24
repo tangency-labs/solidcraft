@@ -1111,7 +1111,8 @@ pub fn coaxial_cylinders(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], w
             let (lo, hi) = verts.iter().map(|&v| norm(across(v))).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
             let s = Surface::Cylinder { axis, point, radius: 0.5 * (lo + hi) };
             // the flats of a square or a nut round the axis are faces of their own
-            if !on_cylinder(mesh, &tris, &s, tol) || set.iter().any(|&h| chords.too_coarse(&groups[h], &s, mesh)) {
+            let chords = chords.round(&s);
+            if !on_cylinder(mesh, &tris, &s, tol) || set.iter().any(|&h| chords.too_coarse(&groups[h])) {
                 continue;
             }
             let mut lines: Vec<V3> = Vec::new();

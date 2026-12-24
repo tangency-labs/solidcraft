@@ -955,11 +955,13 @@ fn reconstruct_keeps_the_flats_round_a_bore_or_a_shaft() {
 }
 
 /// A washer meshed coarsely is still a washer: 12 steps round both its circles, or one chord height for both, which
-/// gives the smaller one fewer steps (0.137 mm at 24 of radius 16, 0.152 at 8 of radius 2).
+/// gives the smaller one fewer steps (0.137 mm at 24 of radius 16, 0.152 at 8 of radius 2), or a least chord length, as
+/// OpenSCAD's own settings have it (12 degrees, 2 mm): 30 steps of radius 14.4, 3.01 mm each, and 8 of radius 2.5, 1.91
+/// mm each, which stand 0.190 mm off where the outer ones stand 0.079 off.
 #[cfg(feature = "mesh-convert")]
 #[test]
 fn reconstruct_reads_a_coarse_washer_as_round() {
-    for (n, outer, m, inner) in [(12, 10.0, 12, 4.0), (24, 16.0, 8, 2.0)] {
+    for (n, outer, m, inner) in [(12, 10.0, 12, 4.0), (24, 16.0, 8, 2.0), (30, 14.4, 8, 2.5)] {
         let (low, high) = (ring(n, outer, 0.0), ring(n, outer, 8.0));
         let (bore, top) = (ring(m, inner, 0.0), ring(m, inner, 8.0));
         let washer = [side(&low, &high, false), side(&bore, &top, true), flat(&low, &bore, false), flat(&high, &top, true)].concat();
