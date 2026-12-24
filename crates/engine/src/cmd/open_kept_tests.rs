@@ -1049,6 +1049,49 @@ fn a_body_in_a_kept_one_that_no_longer_builds_keeps_its_own_name() {
     crate::wait_for_kept_designs();
 }
 
+/// A `Tool` cut out of `Block` leaves its faces there, but the saved `Block` does not contain it.
+/// With the Combine refused now, the `Tool` is left out and named; edited before the rebuild ended,
+/// it is as the edit left it, and the `Block` is still kept as saved (#35653). The block is
+/// 10 x 20 x 30 mm and the tool a 5 mm cube inside it, 6 mm long once edited.
+#[test]
+fn an_edit_of_a_tool_a_refused_cut_used_up_is_no_edit_of_the_kept_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Tool", "length": 5, "width": 5, "height": 5, "corner": [2, 5, 5], "operation": "new"})).unwrap();
+    s.execute("solid.combine", &json!({"target": "Block", "tools": ["Tool"], "operation": "cut"})).unwrap();
+    let saved = s.model.saved(&s.doc).unwrap();
+    let (tool, combine) = (s.doc.features[1].id, s.doc.features[2].id);
+    let length = s.doc.features[1].param_names[0].clone();
+    // The Combine refused: here, for the target listed as its own tool too.
+    let mut doc = (*s.doc).clone();
+    if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+        tools.push(solidcraft_doc::BodyName("Block".into()));
+    }
+    let path = with_stale_model(dir.path(), "cut.sc", &doc, &saved);
+    for (command, params, left) in [
+        ("", json!({}), None),
+        ("parameters.change", json!({"name": length, "expression": "6 mm"}), Some(150.0)),
+        ("timeline.suppress", json!({"feature": tool, "suppressed": true}), None),
+        ("timeline.delete", json!({"feature": combine}), Some(125.0)),
+    ] {
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(s.rechecking());
+        if !command.is_empty() {
+            s.execute(command, &params).unwrap();
+        }
+        let said = s.settle_recheck(true).join(" ");
+        assert_eq!(said.contains("Tool is left out: Combine1 had used it up"), command.is_empty(), "{command}: {said}");
+        let now = volumes(&s);
+        assert_eq!(now.len(), 1 + usize::from(left.is_some()), "{command}: {now:?} {said}");
+        assert!((volume(&s, "Block") - 5875.0).abs() < 1e-6, "{command}: {now:?} {said}");
+        assert!(left.is_none_or(|left| (volume(&s, "Tool") - left).abs() < 1e-6), "{command}: {now:?} {said}");
+        assert_eq!(s.kept_as_saved().len(), 1, "{command}: {said}");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A body the saved model lacks because its feature failed there, and that builds now, stays beside
 /// the body kept as saved: only one the kept body already contains goes with it (#35653).
 #[test]
