@@ -6946,6 +6946,26 @@ impl Session {
         self.checkpoints.retain(|c| c.id != id);
     }
 
+    /// This design opened as another of its own, with the model already evaluated: a sample shown
+    /// in a tab from the one the start page keeps. Unlike a [`Session::scratch`], closing it stops
+    /// its own work only, and work goes on in it when this session or another copy closes (#37271).
+    pub fn opened_copy(&self) -> Session {
+        Session {
+            stop: Default::default(),
+            is_copy: false,
+            answers_import_checks: true,
+            redo_watch: None,
+            ids: solidcraft_doc::ids::IdSource::from_entropy(),
+            uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            source_path: None,
+            document_id: solidcraft_doc::ids::new_document_id(),
+            scratch_visibility: None,
+            scratch_doc: None,
+            crash_compute: None,
+            ..self.scratch()
+        }
+    }
+
     /// A scratch copy of the session (same design and model, no history or log) to try
     /// commands on without touching this one. An active command can be named in a crash report.
     pub fn scratch(&self) -> Session {
@@ -9054,6 +9074,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
         faces_renumbered: _,
+        pieces_named_before: _,
         weld_touches: _,
         body_name_log: _,
         newer_file: _,
