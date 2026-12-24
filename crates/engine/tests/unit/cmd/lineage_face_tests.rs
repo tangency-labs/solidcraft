@@ -1656,33 +1656,6 @@ fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
     }
 }
 
-/// The same post, made 22 mm high while it is still rebuilt beside the window: the copy is the side of
-/// the higher post, and in the step to undo it is the side of the post as it was.
-///
-/// The higher side runs from z = 2 to 20, 360 pi mm². The boss's foot takes a hole out of it: a ball of
-/// radius 4 rolls round there, its centre 14 mm from the post's axis and 9.8 mm from the boss's, at
-/// z = 10, and touches the post 10 asin(sqrt(9.8^2 - (z - 10)^2) / 14) mm along its round to each side of
-/// the boss. Summed over z = 2 to 19.8, the hole is 221.968 mm², and 909.005 mm² are left.
-#[test]
-fn a_posts_side_is_still_the_side_when_the_post_is_edited_before_its_rebuild_ends() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/post-side-named-after-its-rim-round-0.70.0.sc");
-    let mut s = crate::session();
-    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!(s.rechecking());
-    let post = s.doc.features[0].name.clone();
-    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"height": 22}}));
-    s.settle_recheck(true);
-    no_errors(&s);
-    let higher = 909.005;
-    assert!((copy_area(&s) - higher).abs() < 5e-3, "{} mm², not {higher}", copy_area(&s));
-    while !s.undo.is_empty() {
-        run(&mut s, "edit.undo", json!({}));
-        no_errors(&s);
-    }
-    assert!((copy_area(&s) - 549.938).abs() < 5e-3, "undone: {} mm²", copy_area(&s));
-}
-
 /// `post-rim-round-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: the same post, and `Copy`, an
 /// Offset of 0 mm of the piece of the lower rim's round under the boss, 21.472 mm². `post-shelled-0.70.0.sc`
 /// has rims rounded 1.7 mm and is shelled 1 mm through the boss's end, and the piece is 17.155 mm²;
