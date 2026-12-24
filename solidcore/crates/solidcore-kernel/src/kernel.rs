@@ -167,6 +167,36 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// Not upstream (tangency-labs/solidcraft#20537): whether the two seam rules are on. One takes
+/// an analytic seam proved clear of the other surface as not crossed
+/// (`NativeSupport::outside_definition`); the other refines an intersection span on a torus
+/// whose control hull leaves the chart. A boolean asks them only on a second try: off, as they
+/// are from the start, nothing they say is taken, and the record notes that one of them would
+/// have answered differently. A clone notes into the same record, so what an operation's worker
+/// threads meet is known to the caller that made it.
+#[derive(Clone, Debug, Default)]
+pub struct SeamRules {
+    on: bool,
+    missed: Arc<AtomicBool>,
+}
+
+impl SeamRules {
+    /// The rules on.
+    #[must_use]
+    pub fn on() -> Self {
+        Self {
+            on: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether, with the rules off, one of them would have answered differently.
+    #[must_use]
+    pub fn missed(&self) -> bool {
+        self.missed.load(Ordering::Relaxed)
+    }
+}
+
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
 /// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
@@ -471,6 +501,9 @@ pub struct Caches {
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
     pub(crate) contacts: ContactReadings,
+    /// Not upstream (tangency-labs/solidcraft#20537): the two seam rules of a boolean's second
+    /// try ([`Kernel::set_seam_rules`]).
+    pub(crate) seam_rules: SeamRules,
 }
 
 impl Default for Caches {
@@ -493,6 +526,7 @@ impl Default for Caches {
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             contacts: ContactReadings::default(),
+            seam_rules: SeamRules::default(),
         }
     }
 }
@@ -515,6 +549,7 @@ impl Caches {
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             contacts: self.contacts.clone(),
+            seam_rules: self.seam_rules.clone(),
             ..Self::default()
         };
     }
@@ -3066,6 +3101,8 @@ impl Kernel {
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
+                // (and by the seam rules the boolean is asked with)
+                seam_rules: k.caches.seam_rules.clone(),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -3337,6 +3374,28 @@ impl Kernel {
     /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
     pub fn set_contact_readings(&mut self, readings: ContactReadings) {
         self.caches.contacts = readings;
+    }
+
+    /// Whether the seam rules are on, and the record of where they would have answered
+    /// differently ([`SeamRules`]).
+    #[must_use]
+    pub const fn seam_rules(&self) -> &SeamRules {
+        &self.caches.seam_rules
+    }
+
+    /// Takes the seam rules by `rules` from now on ([`Kernel::seam_rules`]).
+    pub fn set_seam_rules(&mut self, rules: SeamRules) {
+        self.caches.seam_rules = rules;
+    }
+
+    /// Asked where a seam rule would answer differently from the way without it: whether to
+    /// take the rule's answer. Off, it is noted as missed ([`SeamRules::missed`]).
+    pub(crate) fn seam_rule_applies(&self) -> bool {
+        let rules = &self.caches.seam_rules;
+        if !rules.on {
+            rules.missed.store(true, Ordering::Relaxed);
+        }
+        rules.on
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap

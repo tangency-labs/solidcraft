@@ -6570,9 +6570,7 @@ fn half_torus() -> Body {
     boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
 }
 
-/// A half torus of any radii. Kept for the notch case moved to its own issue (see the
-/// finding `heal-face-props-seam-review-18804.md`); no test calls it until that returns.
-#[allow(dead_code)]
+/// A half torus of any radii for the seam-notch regression.
 fn half_torus_of_radii(major: f64, tube: f64) -> Body {
     torus_above(major, tube, 0.0)
 }
@@ -12928,6 +12926,298 @@ fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
         let measured = volume(&joined);
         eprintln!("overhang={overhang:e} volume={measured:.15} expected={expected:.15}");
         assert!((measured - expected).abs() <= expected * 1e-9);
+    }
+}
+
+/// Stress corpus S1558/S1746 and S0321/S0583/S1100: a notch beside the seam
+/// of a half torus, at both scales and on both sides of the seam. Every one builds. Where
+/// the first try's body fails the check (the large torus, the notch 1e-5 on the -Y side),
+/// the second keeps the whole meridian on the face boundary; where the first try's body
+/// passes, it stands. Then three cuts and bosses the first try builds, which the seam rules
+/// refuse.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and independent measures
+fn a_notch_beside_a_half_torus_seam_keeps_its_boundary_on_the_seam() {
+    all_fixes();
+    for (major, tube, radius, depth) in [(1.8, 0.6, 0.07, 0.3), (500.0, 0.5, 0.06, 0.25)] {
+        let outer = major + tube;
+        // At radius rho the torus is sqrt(tube² - (rho-major)²) high.
+        // The notch subtends 2 acos((rho²+outer²-radius²)/(2 rho outer)).
+        // Integrating height * rho * angle gives its removed volume, independent
+        // of the notch's longitude. The cylinder reaches above this whole overlap.
+        let removed = |step| {
+            tanh_sinh(
+                |rho| {
+                    let height = (tube * tube - (rho - major) * (rho - major))
+                        .max(0.0)
+                        .sqrt();
+                    let cosine =
+                        (rho * rho + outer * outer - radius * radius) / (2.0 * rho * outer);
+                    height * 2.0 * rho * cosine.clamp(-1.0, 1.0).acos()
+                },
+                outer - radius,
+                outer,
+                step,
+            )
+        };
+        let (coarse, fine) = (removed(1.0 / 32.0), removed(1.0 / 64.0));
+        assert!(
+            (coarse - fine).abs() <= 1e-7 * fine,
+            "{major}: {coarse} {fine}"
+        );
+        let want = PI * PI * major * tube * tube - fine;
+        // Other recipes reach the same notch after three blind holes (S2599,
+        // S7577), or with a closed toroidal void (S2104/S5649/S6816).
+        for preparation in 0..3 {
+            if preparation == 1 && major == 500.0 {
+                continue;
+            }
+            let mut prepared = half_torus_of_radii(major, tube);
+            let prior_removed = match preparation {
+                1 => {
+                    for y in [-0.18, 0.0, 0.18] {
+                        prepared = boolean(
+                            round_tripped(&prepared),
+                            round_tripped(&rod([1.32, y, 0.0], 0.06, 0.24)),
+                            BooleanOp::Subtract,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    }
+                    3.0 * PI * 0.06 * 0.06 * 0.24
+                }
+                2 => {
+                    let wall = if major == 1.8 { 0.072 } else { 0.06 };
+                    let inner = tube - wall;
+                    prepared = boolean(
+                        round_tripped(&prepared),
+                        round_tripped(&torus_above(major, inner, wall)),
+                        BooleanOp::Subtract,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    // Revolve the circular segment above z=wall: its area times
+                    // 2 pi R. Its maximum radius is smaller than `outer - radius`,
+                    // so this cavity and the notch have disjoint interiors.
+                    2.0 * PI
+                        * major
+                        * (inner * inner * (wall / inner).acos()
+                            - wall * (inner * inner - wall * wall).sqrt())
+                }
+                _ => 0.0,
+            };
+            for (d, side) in [1e-5, 2e-5]
+                .into_iter()
+                .flat_map(|d| [1.0, -1.0].map(|side| (d, side)))
+            {
+                let angle = side * (radius + d) / outer;
+                let notch = rod(
+                    [outer * angle.cos(), outer * angle.sin(), 0.0],
+                    radius,
+                    depth,
+                );
+                let target = round_tripped(&prepared);
+                let (before, _) = target.to_record().unwrap();
+                // The outer meridian is the seam with the outer-equator endpoint.
+                // The holes' seams and the closed cavity's seam cannot reach it.
+                let meridians: Vec<_> = before
+                    .edges
+                    .iter()
+                    .filter(|edge| {
+                        edge.uses.len() == 2
+                            && edge.uses[0].face == edge.uses[1].face
+                            && edge
+                                .vertices
+                                .iter()
+                                .any(|&v| before.vertices[v as usize].point == [outer, 0.0, 0.0])
+                    })
+                    .collect();
+                assert_eq!(
+                    meridians.len(),
+                    1,
+                    "major {major} preparation {preparation}"
+                );
+                let meridian = meridians[0];
+                // These are whole-curve identities, not points sampled along it:
+                // the source meridian's definition and native form lie in y = 0.
+                let on_meridian_plane = |curve: &solidcore_record::brep::Curve| match curve {
+                    solidcore_record::brep::Curve::Circle { frame, .. }
+                    | solidcore_record::brep::Curve::Ellipse { frame, .. } => {
+                        frame.origin[1] == 0.0 && frame.x_axis[1] == 0.0 && frame.y_axis[1] == 0.0
+                    }
+                    solidcore_record::brep::Curve::Spline { points, .. } => {
+                        points.iter().all(|p| p[1] == 0.0)
+                    }
+                    solidcore_record::brep::Curve::RationalSpline { homogeneous, .. } => {
+                        homogeneous.iter().all(|p| p[1] == 0.0 && p[3] > 0.0)
+                    }
+                    _ => false,
+                };
+                assert!(on_meridian_plane(&meridian.curve), "{meridian:?}");
+                if let Some(native) = &meridian.nurbs {
+                    assert!(on_meridian_plane(native), "{native:?}");
+                }
+                let result = boolean(target, round_tripped(&notch), BooleanOp::Subtract)
+                    .unwrap_or_else(|e| panic!("major {major} side {side} d {d}: {e:?}"))
+                    .unwrap();
+                let report = result.check(CheckLevel::All).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "major {major} side {side} d {d}: {}",
+                    report.text
+                );
+                assert_eq!(
+                    result.solid_count().unwrap(),
+                    1,
+                    "major {major} side {side} d {d}"
+                );
+                assert!(
+                    near(volume(&result), want - prior_removed),
+                    "major {major} side {side} d {d}: {} vs {}",
+                    volume(&result),
+                    want - prior_removed
+                );
+                // Only these fail the check on the first try, and are built by the seam rules.
+                if !(major > 100.0 && side < 0.0 && d < 1.5e-5) {
+                    continue;
+                }
+                // The near notch corner shares the original seam vertex under
+                // the existing contact rule: its gap is strictly below d, which
+                // is at most the two vertex tolerances' sum. Thus the notch adds
+                // [1, 2, 1]. A closed void adds [2, 3, 2].
+                let counts = if preparation == 2 {
+                    [5, 8, 5]
+                } else {
+                    [3, 5, 3]
+                };
+                assert_eq!(
+                    result.counts().unwrap(),
+                    counts,
+                    "major {major} preparation {preparation} d {d}"
+                );
+                let (after, _) = result.to_record().unwrap();
+                let retained: Vec<_> = after
+                    .edges
+                    .iter()
+                    .filter(|edge| {
+                        edge.curve == meridian.curve
+                            && edge.nurbs == meridian.nurbs
+                            && edge.interval == meridian.interval
+                            && edge.vertices.map(|v| after.vertices[v as usize].point)
+                                == meridian.vertices.map(|v| before.vertices[v as usize].point)
+                    })
+                    .collect();
+                assert_eq!(
+                    retained.len(),
+                    1,
+                    "major {major} preparation {preparation} d {d}: the whole meridian changed"
+                );
+                // It remains one boundary edge used twice on the same face,
+                // with its complete original curve and parameter interval.
+                assert_eq!(retained[0].uses.len(), 2);
+                assert_eq!(retained[0].uses[0].face, retained[0].uses[1].face);
+            }
+        }
+    }
+    // (major, tube, half, join, the cylinder's base, radius and height). Its footprint circle,
+    // centre c from the axis, meets the circle of radius rho about the axis in an arc of angle
+    // 4 asin sqrt((r - (rho - c))(r + (rho - c)) / (4 rho c)). There the torus stands from -s
+    // (0 for the half) to s = sqrt(tube² - (rho - major)²), and the cylinder from z0 to z0 + h.
+    // What both hold is the integral over rho of their common height times arc times rho, taken
+    // in pieces cut where s passes an end of the cylinder. A cut takes it from the torus
+    // (pi² major tube², twice that whole); a boss adds the rest of the cylinder.
+    for (major, tube, half, join, base, r, h) in [
+        (
+            44.635_770_345_636_914,
+            3.799_618_118_235_416_3,
+            true,
+            false,
+            [40.830_115_884_676_15, 0.702_115_078_477_069_3, 0.0],
+            0.702_139_675_744_648_5,
+            2.984_745_451_168_835,
+        ),
+        (
+            500.0,
+            0.5,
+            false,
+            false,
+            [500.499_997_263_031, 0.052_342_200_642_672_906, -0.15],
+            0.052_342_200_738_083_48,
+            0.387_678_745_529_162_15,
+        ),
+        (
+            100.0,
+            0.5,
+            false,
+            true,
+            [
+                99.499_868_999_301_94,
+                -0.161_459_350_157_836_44,
+                -0.449_999_999_999_999_96,
+            ],
+            0.161_458_421_016_458_6,
+            0.608_288_556_901_989_6,
+        ),
+    ] {
+        let (base, h): ([f64; 3], f64) = (base, h);
+        let c = base[0].hypot(base[1]);
+        let (z0, z1) = (base[2], base[2] + h);
+        let (lo, hi) = ((c - r).max(major - tube), (c + r).min(major + tube));
+        let mut ends = vec![lo, hi];
+        for z in [z0.abs(), z1.abs()] {
+            if z > 0.0 && z < tube {
+                let off = (tube * tube - z * z).sqrt();
+                ends.extend(
+                    [major - off, major + off]
+                        .into_iter()
+                        .filter(|&x| x > lo && x < hi),
+                );
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        let common = |rho: f64| {
+            let s = ((tube - (rho - major)) * (tube + (rho - major)))
+                .max(0.0)
+                .sqrt();
+            let bottom = if half { 0.0 } else { -s };
+            let height = (s.min(z1) - bottom.max(z0)).max(0.0);
+            let q = ((r - (rho - c)) * (r + (rho - c)) / (4.0 * rho * c)).max(0.0);
+            height * rho * 4.0 * q.sqrt().asin()
+        };
+        let both: f64 = ends
+            .windows(2)
+            .map(|w| tanh_sinh(common, w[0], w[1], 1.0 / 64.0))
+            .sum();
+        let whole = 2.0 * PI * PI * major * tube * tube;
+        let mut torus = solidcore_ops::make_torus([0.0; 3], major, tube).unwrap();
+        let mut want = whole;
+        if half {
+            let outside = 2.0 * (major + tube);
+            let below = make_box(
+                [-outside, -outside, -outside],
+                [2.0 * outside, 2.0 * outside, outside],
+            )
+            .unwrap();
+            torus = boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap();
+            want /= 2.0;
+        }
+        let op = if join {
+            want += PI * r * r * h - both;
+            BooleanOp::Union
+        } else {
+            want -= both;
+            BooleanOp::Subtract
+        };
+        let result = boolean(torus, rod(base, r, h), op)
+            .unwrap_or_else(|e| panic!("major {major} radius {r}: {e:?}"))
+            .unwrap();
+        assert!(result.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(
+            near(volume(&result), want),
+            "major {major} radius {r}: {} vs {want}",
+            volume(&result)
+        );
     }
 }
 

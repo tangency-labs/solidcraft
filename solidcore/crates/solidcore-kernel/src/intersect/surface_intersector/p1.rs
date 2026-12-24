@@ -1647,7 +1647,9 @@ impl<'s> SurfaceIntersector<'s> {
     /// Not upstream (#16669): whether, on each surface that is an analytic sphere, the UV
     /// Hermite span from `a` to `b` maps within `this_approx_tol_3d` of the 3D Hermite span
     /// at every parameter, certified ([`sphere_span::sphere_span_image`]); other surface
-    /// kinds keep the sampled test alone. The spans are those [`Self::test_span_accuracy`]
+    /// kinds keep the sampled test, with an additional torus seam enclosure on a boolean's
+    /// second try ([`Kernel::seam_rule_applies`]).
+    /// The spans are those [`Self::test_span_accuracy`]
     /// builds, their derivatives scaled by `step_size`.
     pub(super) fn span_images_certified(
         &self,
@@ -1667,13 +1669,28 @@ impl<'s> SurfaceIntersector<'s> {
         [SrfIndex::First, SrfIndex::Second]
             .into_iter()
             .zip(self.surfaces)
-            .all(|(srf, surface)| {
+            .enumerate()
+            .all(|(side, (srf, surface))| {
                 let uv = [
                     lift(a.uv_pos(srf)),
                     lift_d(a.uv_deriv(srf)),
                     lift(b.uv_pos(srf)),
                     lift_d(b.uv_deriv(srf)),
                 ];
+                // Only the torus chart needs this additional seam enclosure. In
+                // particular a sphere's longitude is singular at its poles; a
+                // longitude control hull there is not a bound on its spatial image.
+                if matches!(surface.kind(), SurfaceKind::Torus(_))
+                    && !periodic_span_in_chart(
+                        uv,
+                        self.uv_domains.get(side),
+                        self.closed_u.get(side).copied(),
+                        self.closed_v.get(side).copied(),
+                    )
+                    && k.seam_rule_applies()
+                {
+                    return false;
+                }
                 !matches!(
                     sphere_span::sphere_span_image_kept(
                         k,
@@ -2948,6 +2965,28 @@ fn set_offset_distance(surface: &Surface, index: usize, distance: f64) -> Result
     }
 }
 
+/// Extra torus seam enclosure, after the distance test. Missing chart metadata
+/// supplies no additional constraint; it must not turn an accepted span into a refusal.
+fn periodic_span_in_chart(
+    uv: [Vec3; 4],
+    domain: Option<&Extent2d>,
+    closed_u: Option<bool>,
+    closed_v: Option<bool>,
+) -> bool {
+    let (Some(domain), Some(closed_u), Some(closed_v)) = (domain, closed_u, closed_v) else {
+        return true;
+    };
+    let controls = [uv[0], uv[0] + uv[1] / 3.0, uv[2] - uv[3] / 3.0, uv[2]];
+    let (lo, hi) = (domain.min(), domain.max());
+    // The same parameter rounding slack as trace_curve_with's check_in_domains.
+    let uv_tol = EFF_ZERO * (1.0 + domain.max_dimension());
+    let inside = |value: f64, low: f64, high: f64| value >= low - uv_tol && value <= high + uv_tol;
+    let endpoints_u = inside(uv[0].x, lo.x, hi.x) && inside(uv[2].x, lo.x, hi.x);
+    let endpoints_v = inside(uv[0].y, lo.y, hi.y) && inside(uv[2].y, lo.y, hi.y);
+    !(closed_u && endpoints_u && controls.iter().any(|p| !inside(p.x, lo.x, hi.x))
+        || closed_v && endpoints_v && controls.iter().any(|p| !inside(p.y, lo.y, hi.y)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2962,6 +3001,34 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
         ))
+    }
+
+    #[test]
+    fn periodic_span_missing_metadata_keeps_the_distance_answer() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // Endpoints at 1/2, adjacent controls at 3/2: the closed u
+        // enclosure fails, whereas an open direction adds no constraint.
+        let uv = [
+            Vec3::new(0.5, 0.5, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(0.5, 0.5, 0.0),
+            Vec3::new(-3.0, 0.0, 0.0),
+        ];
+        assert!(!periodic_span_in_chart(
+            uv,
+            Some(&domain),
+            Some(true),
+            Some(false)
+        ));
+        assert!(periodic_span_in_chart(uv, None, Some(true), Some(false)));
+        assert!(periodic_span_in_chart(uv, Some(&domain), None, Some(false)));
+        assert!(periodic_span_in_chart(uv, Some(&domain), Some(true), None));
+        assert!(periodic_span_in_chart(
+            uv,
+            Some(&domain),
+            Some(false),
+            Some(false)
+        ));
     }
 
     /// fork bcc6f01 (`sm_ComputeCurveType`, "normals that cannot be evaluated show no

@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    NodeEnds, SeamRules, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -634,6 +634,7 @@ fn take() -> Kernel {
 /// its speed, and stay.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = StationMemo::default();
+    k.set_seam_rules(SeamRules::default());
     k.context.set_doing_boolean(false);
 }
 
@@ -712,6 +713,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let contacts = k.contact_readings().clone();
+        let seams = k.seam_rules().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
@@ -748,6 +750,7 @@ where
                 let memos = &memos;
                 let cancel = cancel.clone();
                 let contacts = contacts.clone();
+                let seams = seams.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
@@ -760,6 +763,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.set_contact_readings(contacts);
+                    wk.set_seam_rules(seams);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);

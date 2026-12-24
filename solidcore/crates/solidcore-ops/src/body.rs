@@ -1568,7 +1568,7 @@ fn finish_proved_or_keep(
 ///
 /// # Errors
 /// The kernel's other errors from the check, a cancellation among them.
-fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> {
+pub(crate) fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> {
     if b.naming() == NamingScheme::Unknown {
         return Ok(None);
     }

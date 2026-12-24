@@ -984,6 +984,30 @@ put back on the face's side (`trim_back_on_seam`, `boolean/merge/p2.rs`). The ru
 the sum of the two edges' tolerances, so the moved trim is held to that sum, and the edge takes the
 proved gap as its tolerance where its own is smaller.
 
+Two rules keep a trim beside a torus's seam on one side of it. A boolean asks them only on a
+second try (`SeamRules`): the first runs without them, and its answer stands wherever it builds
+a body that passes the level 2 check. Where it is refused or its body fails that check
+(`Contract::Closed` does not run it), an operand has a torus face and one of the rules would
+have answered differently, the boolean runs once more with them on, on untouched copies of the
+operands. Only a body replaces the first answer, and a body that failed the check only by one
+that passes it. A cancellation and work out of fuel pass up. Splits, fillets and offsets trace
+without the rules.
+
+For an analytic seam curve, the intersection's other defining surface can prove that its
+exact curve never reaches the seam, even inside the intersection search band
+(`NativeSupport::outside_definition`). The cylinder/sphere radial enclosure intersects
+a harmonic bound with a coordinate box bound, retaining a constant coordinate normal to
+the seam's plane. A strictly separated definition contributes no seam crossing. This
+keeps a near-tangent notch from shortening the meridian before its trims are built.
+Material boundary contacts still use their existing local tolerances.
+
+During intersection tracing, an accepted Hermite span whose endpoints lie in a
+periodic chart also keeps its Bezier control hull inside that period. A span whose
+controls cross the chart boundary takes a shorter step through the existing trace
+refinement, even when clamped distance samples would accept it. The same criterion
+prevents the final span merge from reintroducing a seam crossing. No control is moved
+after fitting and the strict face seam check is unchanged.
+
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
 can take in two points on one face of an operand, one just after its seam and one just before it,
