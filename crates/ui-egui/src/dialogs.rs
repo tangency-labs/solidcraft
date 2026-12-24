@@ -3777,7 +3777,7 @@ impl Dialog {
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
-        let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        let chain = self.fillet_chain_enabled();
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
@@ -3978,7 +3978,7 @@ impl Dialog {
         let measure = matches!(self.kind, Kind::Measure { .. });
         let takes_components = self.takes_components();
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
-        let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        let chain = self.fillet_chain_enabled();
         if is_fillet && !add {
             self.picked_edges.clear();
             self.missing_edges.clear();
@@ -4072,14 +4072,20 @@ impl Dialog {
         self.sync_material(s);
     }
 
+    // A single thickness edge identifies both rims. Keep the chain
+    // preference for switching back to an ordinary round.
+    fn fillet_chain_enabled(&self) -> bool {
+        matches!(self.kind, Kind::Fillet { chain: true, .. }) && !dense::flange_gap(&self.extra)
+    }
+
     /// Rebuild a Fillet or Chamfer dialog's edge input from the edges that were picked when
     /// Tangent Chain is ticked or unticked.
     pub fn sync_fillet_chain(&mut self, s: &Session) {
-        let Kind::Fillet { chain, .. } = &self.kind else { return };
-        if *chain == self.chain_applied {
+        let chain = self.fillet_chain_enabled();
+        if chain == self.chain_applied {
             return;
         }
-        self.chain_applied = *chain;
+        self.chain_applied = chain;
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
         self.extra.remove("tangent_chain");
         self.rebuild_fillet_picks(s);
@@ -4093,11 +4099,11 @@ impl Dialog {
     }
 
     fn rebuild_fillet_picks(&mut self, s: &Session) {
-        let Kind::Fillet { chain, .. } = &self.kind else { return };
+        let chain = self.fillet_chain_enabled();
         let Some(inp) = self.inputs.first_mut() else { return };
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            for x in fillet_picks(s, pick, *chain, self.sheet_corners) {
+            for x in fillet_picks(s, pick, chain, self.sheet_corners) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
                     items.push(x);
                 }
@@ -9366,8 +9372,12 @@ pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
     if !rememberable(kind) {
         return;
     }
-    let extra =
+    let mut extra: serde_json::Map<String, Value> =
         remembered_extra_keys(kind).iter().filter_map(|key| dialog.extra.get(*key).map(|value| ((*key).to_string(), value.clone()))).collect();
+    // Identifying a flange gap is specific to these picks.
+    if matches!(kind, Kind::Fillet { .. }) && dense::flange_gap(&extra) {
+        extra.remove("type");
+    }
     keep_applied(app, kind.clone(), extra);
 }
 
@@ -12075,7 +12085,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let faces = p.as_object_mut().and_then(|m| m.remove("faces")).ok_or_else(|| tr!("ui.fillet_between_faces_pair").to_string())?;
                     p["between_faces"] = faces;
                 }
-                if lone_edges || between {
+                if (lone_edges || between) && !dense::flange_gap(&d.extra) {
                     p["tangent_chain"] = json!(false);
                 }
                 if matches!(style, Some("variable" | "spline")) {
@@ -15470,6 +15480,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
+                    FilletStyle::FlangeGap => {
+                        d.extra.insert("type".into(), json!("flange_gap"));
+                    }
                     FilletStyle::FullRound => {
                         d.extra.insert("type".into(), json!("full_round"));
                         dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
@@ -15501,6 +15514,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                 d.extra.insert("radii".into(), json!(radii));
                             }
                             FilletStyle::Constant
+                            | FilletStyle::FlangeGap
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
                             | FilletStyle::Curvature

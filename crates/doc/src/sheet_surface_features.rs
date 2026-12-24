@@ -758,20 +758,25 @@ impl SurfaceSheet {
         }
         candidate.remember_rip_origins(&rips);
         let dev = candidate.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-        self.check_corner_neighbours(&candidate, &dev, [a.panel, b.panel])?;
+        self.check_corner_neighbours(&candidate, &dev, &[[a.panel, b.panel]])?;
         *self = candidate;
         Ok(())
     }
 
-    fn check_corner_neighbours(&self, candidate: &Self, dev: &Development, joined: [usize; 2]) -> Result<()> {
+    pub(crate) fn check_corner_neighbours(&self, candidate: &Self, dev: &Development, pairs: &[[usize; 2]]) -> Result<()> {
         if self.unfolded
-            || !self.sheet.panels.iter().enumerate().any(|(index, panel)| !joined.contains(&index) && matches!(panel.surface, Surface::Plane))
+            || !self
+                .sheet
+                .panels
+                .iter()
+                .enumerate()
+                .any(|(index, panel)| matches!(panel.surface, Surface::Plane) && pairs.iter().any(|pair| !pair.contains(&index)))
         {
             return Ok(());
         }
         let after = candidate.corner_panel_solids(dev)?;
         let mut before = None;
-        for selected in joined {
+        for (joined, selected) in pairs.iter().flat_map(|pair| pair.iter().map(move |&i| (pair, i))) {
             let Some(changed) = after.get(selected) else { continue };
             for (index, neighbour) in after.iter().enumerate().filter(|(index, _)| !joined.contains(index)) {
                 let volume = panel_overlap(changed, neighbour)?;

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.sheet_identify_flange_gap": "Identify flange gap",
+    "ui.sheet_identify_flange_gap_tip": "Pick a thickness edge at the free end of a straight flange gap to round both rims and keep the gap open."
+  },
+  "ar": {
+    "ui.sheet_identify_flange_gap": "تحديد فجوة الحافة المثنية",
+    "ui.sheet_identify_flange_gap_tip": "اختر ضلعًا عبر سُمك الصفيحة عند الطرف الحر للفجوة المستقيمة بين الحافتين المثنيتين لتدويرهما مع إبقاء الفجوة مفتوحة."
+  },
+  "de": {
+    "ui.sheet_identify_flange_gap": "Flanschspalt erkennen",
+    "ui.sheet_identify_flange_gap_tip": "Am freien Ende eines geraden Flanschspalts eine Kante in Blechdickenrichtung wählen, um beide Ränder abzurunden. Der Spalt bleibt offen."
+  },
+  "he": {
+    "ui.sheet_identify_flange_gap": "זיהוי מרווח בין אוגנים",
+    "ui.sheet_identify_flange_gap_tip": "יש לבחור שפה בכיוון עובי הפח בקצה החופשי של המרווח הישר בין האוגנים כדי לעגל את שני הצדדים ולהשאיר את המרווח פתוח."
+  },
+  "ja": {
+    "ui.sheet_identify_flange_gap": "フランジの隙間を認識",
+    "ui.sheet_identify_flange_gap_tip": "フランジ間の直線状の隙間の自由端で板厚方向のエッジを選ぶと、隙間を保ったまま両側の縁を丸めます。"
+  },
+  "ko": {
+    "ui.sheet_identify_flange_gap": "플랜지 간격 인식",
+    "ui.sheet_identify_flange_gap_tip": "플랜지 사이의 직선 틈이 끝나는 자유단에서 판 두께 방향의 모서리를 선택하면 틈을 유지하면서 양쪽 가장자리를 둥글게 만듭니다."
+  },
+  "vi": {
+    "ui.sheet_identify_flange_gap": "Nhận diện khe hở giữa các mép gấp",
+    "ui.sheet_identify_flange_gap_tip": "Chọn một cạnh theo chiều dày tấm ở đầu tự do của khe thẳng giữa hai mép gấp để bo tròn cả hai mép mà vẫn giữ khe hở."
+  },
+  "zh": {
+    "ui.sheet_identify_flange_gap": "识别折边间隙",
+    "ui.sheet_identify_flange_gap_tip": "在折边直线间隙的自由端选择一条沿板厚方向的边，即可将两侧边缘倒圆并保留间隙。"
+  }
+}
