@@ -5319,6 +5319,24 @@ fn a_ray_through_a_vertex_whose_votes_split_still_names_the_vertex() {
     assert!((hit.distance - 4.6).abs() < 1e-9, "{hit:?}");
 }
 
+/// #38420: a tube of radii 13.7127 and 8.5831, both rims of its bore chamfered, and a box inside
+/// its wall's height whose side reaches 0.00002 past the bore's wall. A test ray along that wall
+/// put a piece on the wrong side with the tube first, and the union was refused as not solid;
+/// with the box first it builds. By hand: the tube less its two chamfers, plus the box, less what
+/// both hold (the box's strip of the ring, by circle segments, over the box's height).
+#[test]
+fn a_box_a_hair_past_a_chamfered_bore_joins_whichever_body_is_first() {
+    all_fixes();
+    let body = traced_operands("issue_38420_box_joined_beside_a_chamfered_bore");
+    let (tube, tool) = (body("tube"), body("box"));
+    for (a, b) in [(&tube, &tool), (&tool, &tube)] {
+        let joined = union_copies(a, b).unwrap().unwrap();
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let got = volume(&joined);
+        assert!((got - 13_021.387_8).abs() < 1e-3, "{got}");
+    }
+}
+
 #[test]
 fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     all_fixes();
@@ -18724,6 +18742,204 @@ fn issue_32208_cone_apex_a_hair_inside_a_block_face_joins_and_intersects() {
     );
 }
 
+/// #29866: the tip a block's underside cuts off a cone (base radius 0.15, height 0.2, apex up)
+/// is a cone of height `d` and base radius `r = 0.15/0.2 d`: two faces (its side and the disc
+/// of the underside), two edges (the circle and the seam), two vertices, volume `π/3 r² d`.
+/// The cut keeps the rest: three faces, edges and vertices less the seam's lost end at the
+/// apex (3, 3, 2), volume `π/3 0.15² 0.2` less the tip's.
+///
+/// The depths: the issue's 1e-5 row with the plane a hair lower, its other three rows, the
+/// depths whose circle is a hair narrower than a step of the sector test (the steps are 2, 4,
+/// 16 and 64 body tolerances; the circle is 1.5 d wide), and one between. Each is built as
+/// the issue has it, a thousand times larger and a hundred times smaller (the same depths), and
+/// turned and moved by (100000, -200000, 50000). The volumes are read with the apex moved to the
+/// origin, where the integral's terms are the tip's own size; a coordinate `x` far off holds
+/// the tip's shape to a few roundings of `x`.
+#[test]
+fn a_cone_tip_deeper_than_the_tolerance_is_kept_by_an_intersect_and_taken_by_a_cut() {
+    all_fixes();
+    let mut far = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let turned = far;
+    far[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    let mut failures = Vec::new();
+    for (size, pose, xform) in [
+        (1.0, "as built", None),
+        (0.01, "small", None),
+        (1000.0, "large", None),
+        (1.0, "turned", Some(turned)),
+        (1.0, "turned and far", Some(far)),
+    ] {
+        let (r0, h) = (0.15 * size, 0.2 * size);
+        for depth in [
+            1.01e-5, 1.5e-5, 2e-5, 2.65e-5, 3e-5, 5e-5, 1e-4, 1.05e-4, 4.22e-4, 1e-3,
+        ] {
+            let r = 0.75 * depth;
+            let tip = PI / 3.0 * r * r * depth;
+            for (op, counts, volume) in [
+                (BooleanOp::Intersect, [2, 2, 2], tip),
+                (BooleanOp::Subtract, [3, 3, 2], PI / 3.0 * r0 * r0 * h - tip),
+            ] {
+                // (turned, a tip about as deep as the two bodies' tolerances together fails the
+                // check's Brep test 8: the ray that finds its infinite region runs at its edge,
+                // another defect)
+                let ray_at_edge = (2.5e-5..=5e-5).contains(&depth);
+                if op == BooleanOp::Intersect && xform.is_some() && ray_at_edge {
+                    continue;
+                }
+                let label = format!("{pose}, {op:?}, depth {depth:e}");
+                let cone = make_cone([0.3 * size, 0.2 * size, 0.0], r0, 0.0, h).unwrap();
+                let block =
+                    make_box([0.0, 0.0, h - depth], [0.6 * size, 0.4 * size, 0.25 * size]).unwrap();
+                if let Some(m) = xform {
+                    cone.transform(&m).unwrap();
+                    block.transform(&m).unwrap();
+                }
+                let got = match boolean(cone, block, op) {
+                    Ok(Some(body)) => body,
+                    other => {
+                        failures.push(format!("{label}: {:?}", other.err()));
+                        continue;
+                    }
+                };
+                let check = got.check(CheckLevel::All).unwrap();
+                if !check.is_valid() {
+                    failures.push(format!("{label}: {}", check.text));
+                }
+                if got.counts().unwrap() != counts {
+                    failures.push(format!("{label}: {:?}", got.counts().unwrap()));
+                }
+                let apex = [0.3 * size, 0.2 * size, h];
+                let apex = xform.map_or(apex, |m| {
+                    [0, 1, 2].map(|c| m[3][c] + (0..3).map(|r| apex[r] * m[r][c]).sum::<f64>())
+                });
+                let mut home = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                home[3] = [-apex[0], -apex[1], -apex[2], 1.0];
+                got.transform(&home).unwrap();
+                let coordinate = apex.iter().fold(size, |a, x| a.max(x.abs()));
+                let rel = 1e-6 + 30.0 * f64::EPSILON * coordinate / depth;
+                match got.volume(1e-7) {
+                    Ok(v) if (v - volume).abs() <= rel * volume => {}
+                    v => failures.push(format!("{label}: volume {v:?}, want {volume:e}")),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #29866: a block over a cone's tip that leans a little, by 6e-5 to 2.7e-2 radians: the section
+/// is an ellipse, whose points lie nearer the apex on one side. These build without a reach. With
+/// the reach of a square section, part of the loop was taken onto the apex and they were refused
+/// or came out wrong. The cut keeps the cone (three faces), the join is one body of the block's
+/// six faces and the cone's two, and the intersect is the tip (two).
+#[test]
+#[allow(clippy::disallowed_methods)] // the block's turn
+fn a_cone_tip_under_a_leaning_face_is_cut_joined_and_kept() {
+    all_fixes();
+    let h = 0.2;
+    let mut failures = Vec::new();
+    for (r, depth, lean) in [
+        (0.4, 1.05e-5, 1e-4),
+        (0.2, 1.968e-5, 2.271e-3),
+        (0.2, 1.929e-5, 5.475e-3),
+        (0.15, 2.607e-5, 3.994e-3),
+        (0.15, 2.103e-5, 6.184e-5),
+        (0.3, 1.345e-5, 2.664e-2),
+        (0.3, 1.325e-5, 1.187e-2),
+    ] {
+        // the cone's apex at the origin, the block turned about it, both moved then
+        let (s, c) = (det::sin(lean), det::cos(lean));
+        let turn = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, c, s, 0.0],
+            [0.0, -s, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (moved, at) in [(false, [0.0; 3]), (true, [0.3, 0.2, 0.7])] {
+            let home = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ];
+            let (of_cone, of_block) = (PI / 3.0 * r * r * h, 2.0 * 2.0 * 1.0);
+            for (op, faces, volume) in [
+                (BooleanOp::Subtract, 3, of_cone),
+                (BooleanOp::Union, 8, of_cone + of_block),
+                (BooleanOp::Intersect, 2, 0.0),
+            ] {
+                let label = format!("r {r}, depth {depth:e}, lean {lean:e}, moved {moved}, {op:?}");
+                let cone = make_cone([0.0, 0.0, -h], r, 0.0, h).unwrap();
+                let block = make_box([-1.0, -1.0, -depth], [2.0, 2.0, 1.0]).unwrap();
+                block.transform(&turn).unwrap();
+                cone.transform(&home).unwrap();
+                block.transform(&home).unwrap();
+                let got = match boolean(cone, block, op) {
+                    Ok(Some(body)) => body,
+                    other => {
+                        failures.push(format!("{label}: {:?}", other.err()));
+                        continue;
+                    }
+                };
+                let (count, solids) = (got.counts().unwrap()[0], got.solid_count().unwrap());
+                let valid = got.check(CheckLevel::All).unwrap().is_valid();
+                // (the tip itself, 1e-14 at most, is below the volumes' own rounding)
+                let v = got.volume(1e-9).unwrap();
+                if (count, solids, valid) != (faces, 1, true) || (v - volume).abs() > 1e-9 {
+                    failures.push(format!(
+                        "{label}: {count} faces, {solids} solids, valid {valid}, volume {v}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #29866: a cone whose apex is at most the body tolerance, 1e-5, inside the block only
+/// touches it: the plane, known to that tolerance, passes the apex. The intersect is empty and
+/// the cut leaves the cone (two faces, two edges, two vertices), at both sizes. Past 8e-6 the
+/// circle, farther than the tolerance from the apex along the side (1.25 times the depth), was
+/// still imprinted as a loop on the apex, and the bodies were refused or the whole cone.
+#[test]
+fn a_cone_tip_within_the_tolerance_is_a_touch() {
+    all_fixes();
+    for size in [1.0, 100.0] {
+        let (r0, h) = (0.15 * size, 0.2 * size);
+        for depth in [5e-6, 8.5e-6, 9e-6, 9.9e-6] {
+            let bodies = || {
+                let cone = make_cone([0.3 * size, 0.2 * size, 0.0], r0, 0.0, h).unwrap();
+                let block =
+                    make_box([0.0, 0.0, h - depth], [0.6 * size, 0.4 * size, 0.25 * size]).unwrap();
+                (cone, block)
+            };
+            let (cone, block) = bodies();
+            let kept = boolean(cone, block, BooleanOp::Intersect).unwrap();
+            assert!(kept.is_none(), "size {size}, depth {depth:e}");
+            let (cone, block) = bodies();
+            let cut = boolean(cone, block, BooleanOp::Subtract).unwrap().unwrap();
+            assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(
+                cut.counts().unwrap(),
+                [2, 2, 2],
+                "size {size}, depth {depth:e}"
+            );
+            let (v, want) = (cut.volume(1e-9).unwrap(), PI / 3.0 * r0 * r0 * h);
+            assert!((v - want).abs() <= 1e-9 * want, "{v} against {want}");
+        }
+    }
+}
+
 /// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
 /// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
 /// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
@@ -20435,5 +20651,110 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
         assert!(report.is_valid(), "{op:?}: invalid body: {}", report.text);
         let [faces, _, _] = out.counts().unwrap();
         assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
+    }
+}
+
+/// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
+/// even when an end control leg is short enough that the 2% cover-domain pad would push the
+/// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).
+#[test]
+fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continuation_fold() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    // tan(1.5°) without trig in ops tests (docs/layers.md §4).
+    let slope = 0.026_185_921_565_859_996_f64;
+    let b_coeff = (30.0 - 40.0 * slope) / 1600.0;
+    let mut knots = vec![0.0; 4];
+    for i in 1..=8_i32 {
+        knots.push(f64::from(i) / 18.0);
+    }
+    knots.extend([0.5, 0.5, 0.5]);
+    for i in 10..=17_i32 {
+        knots.push(f64::from(i) / 18.0);
+    }
+    knots.extend([1.0; 4]);
+    assert_eq!(knots.len(), 27);
+
+    let profile = |z: f64, leg: f64| -> Vec<Curve> {
+        let mut left: Vec<[f64; 4]> = (0..23_i32)
+            .map(|i| {
+                let x = -40.0 + 40.0 * f64::from(i) / 22.0;
+                let y = 30.0 + slope * x - b_coeff * x * x;
+                [x, y, z, 1.0]
+            })
+            .collect();
+        left[11] = [
+            0.5 * (left[10][0] + left[12][0]),
+            0.5 * (left[10][1] + left[12][1]),
+            z,
+            1.0,
+        ];
+        left[21] = [
+            left[22][0] + leg * (left[21][0] - left[22][0]),
+            left[22][1] + leg * (left[21][1] - left[22][1]),
+            z,
+            1.0,
+        ];
+        let right: Vec<[f64; 4]> = left.iter().rev().map(|p| [-p[0], p[1], z, 1.0]).collect();
+        vec![
+            Curve::Nurbs {
+                degree: 3,
+                points: left,
+                knots: knots.clone(),
+            },
+            Curve::Nurbs {
+                degree: 3,
+                points: right,
+                knots: knots.clone(),
+            },
+            Curve::Line {
+                start: [40.0, 0.0, z],
+                end: [-40.0, 0.0, z],
+            },
+        ]
+    };
+
+    for leg in [1.0, 0.3, 0.1, 0.01] {
+        let lower = extrude(
+            &profile(0.0, leg),
+            [0.0, 0.0, 1.0],
+            21.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let upper = extrude(
+            &profile(21.0, leg),
+            [0.0, 0.0, 1.0],
+            40.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let want_vol = lower.volume(1e-9).unwrap() + upper.volume(1e-9).unwrap();
+        let joined = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+        {
+            let mut k = solidcore::Kernel::default();
+            let mut b = joined.lock();
+            let edges = b.edge_list().to_vec();
+            let verts: Vec<_> = b.vertices().ids().collect();
+            solidcore::topology::brep::p5::remove_topological_joins(&mut k, &mut b, &edges, &verts)
+                .unwrap();
+        }
+        let faces = joined.lock().face_list().len();
+        assert_eq!(
+            faces, 5,
+            "leg={leg}: expected 5 merged faces after remove_topological_joins, got {faces}"
+        );
+        let got_vol = joined.volume(1e-9).unwrap();
+        assert!(
+            (got_vol - want_vol).abs() <= 1e-7 * want_vol,
+            "leg={leg}: volume {got_vol} vs {want_vol}"
+        );
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "leg={leg}: {}", report.text);
     }
 }

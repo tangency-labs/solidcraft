@@ -160,6 +160,58 @@ const OP_TEST: &str = "intersect::surface_intersector::p3::SurfaceIntersector::t
 const OP_ALONG: &str =
     "intersect::surface_intersector::p3::SurfaceIntersector::runs_along_boundary";
 
+/// What the traces on this thread do where they cross a `C0` knot line
+/// ([`SurfaceIntersector::cross_knot_line`], [`SurfaceIntersector::corner_at_crossing`],
+/// [`SurfaceIntersector::crossing_at_smooth_knot`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnotStops {
+    /// They stop on it; whether one has since [`noting_knot_stops`] began.
+    Made(bool),
+    /// They run on over it, as they did before they stopped there (#32914).
+    None,
+}
+
+std::thread_local! {
+    static KNOT_STOPS: core::cell::Cell<KnotStops> =
+        const { core::cell::Cell::new(KnotStops::Made(false)) };
+}
+
+/// `f` with [`KNOT_STOPS`] at `during`, put back as it was afterwards, also by a panic; and what
+/// it was at the end of `f`.
+fn with_knot_stops<T>(during: KnotStops, f: impl FnOnce() -> T) -> (T, KnotStops) {
+    struct Restore(KnotStops);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // (a stop made meanwhile is one of the run around it too)
+            KNOT_STOPS.with(|c| {
+                if !(matches!(self.0, KnotStops::Made(_)) && c.get() == KnotStops::Made(true)) {
+                    c.set(self.0);
+                }
+            });
+        }
+    }
+    let before = KNOT_STOPS.with(|c| c.replace(during));
+    let _restore = Restore(before);
+    let out = f();
+    (out, KNOT_STOPS.with(core::cell::Cell::get))
+}
+
+/// `f`, and whether a trace on this thread stopped on a `C0` knot line in it.
+pub fn noting_knot_stops<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    if KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None {
+        return (f(), false);
+    }
+    let (out, stops) = with_knot_stops(KnotStops::Made(false), f);
+    (out, stops == KnotStops::Made(true))
+}
+
+/// `f`, with the traces on this thread running on over `C0` knot lines: for a curve that was not
+/// found with the stops there (#37198). Beside a rail a round and the face it touches are almost
+/// tangent, and the step after a stop can end on the round's boundary, short of the curve's end.
+pub fn without_knot_stops<T>(f: impl FnOnce() -> T) -> T {
+    with_knot_stops(KnotStops::None, f).0
+}
+
 /// Solved `C0` knot-line crossing: UV positions on both surfaces, 3D point, and arriving
 /// evaluation sides.
 struct KnotCrossing {
@@ -2296,7 +2348,10 @@ impl SurfaceIntersector<'_> {
         prev: &TsectPnt,
         next_uvs: [Point2; 2],
     ) -> Result<Option<(TsectPnt, TsectPnt)>> {
-        if prev.point_type != IntersectionPointType::Crossing || self.doing_self_intersection {
+        if prev.point_type != IntersectionPointType::Crossing
+            || self.doing_self_intersection
+            || KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None
+        {
             return Ok(None);
         }
         let surfaces = [SrfIndex::First, SrfIndex::Second];
@@ -2329,6 +2384,9 @@ impl SurfaceIntersector<'_> {
                     }
                 }
             }
+        }
+        if first.is_some() {
+            KNOT_STOPS.with(|c| c.set(KnotStops::Made(true)));
         }
         Ok(first.map(|(_, arriving, departing)| (arriving, departing)))
     }
@@ -3247,6 +3305,9 @@ impl SurfaceIntersector<'_> {
         prev_tsp: &TsectPnt,
         next_uvs: [Point2; 2],
     ) -> Result<Option<KnotCrossing>> {
+        if KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None {
+            return Ok(None);
+        }
         if prev_tsp.point_type != IntersectionPointType::Crossing {
             return Ok(None);
         }
@@ -3337,6 +3398,7 @@ impl SurfaceIntersector<'_> {
         let Some(pos) = solved_pos else {
             return Ok(None);
         };
+        KNOT_STOPS.with(|c| c.set(KnotStops::Made(true)));
         let came_sides = Self::arriving_sides(&lines, prev_uvs, target_uvs);
         Ok(Some(KnotCrossing {
             uvs: target_uvs,
@@ -3626,6 +3688,9 @@ impl SurfaceIntersector<'_> {
         k: &Kernel,
         at: TsectId,
     ) -> Result<Option<TsectPnt>> {
+        if KNOT_STOPS.with(core::cell::Cell::get) == KnotStops::None {
+            return Ok(None);
+        }
         let prev = match self.curve_points.as_slice() {
             [.., before, last_id] if *last_id == at => *before,
             _ => return Ok(None),
@@ -3681,6 +3746,7 @@ impl SurfaceIntersector<'_> {
         if leaving == [(None, None); 2] {
             return Ok(None);
         }
+        KNOT_STOPS.with(|c| c.set(KnotStops::Made(true)));
 
         let tol = self.this_approx_tol_3d;
         let evaluate =
@@ -6291,6 +6357,19 @@ mod tests {
                 uv.y
             );
         }
+
+        // Without the stops the same curve is found with no corner there, and only a run that
+        // stopped says so (#37198).
+        let run = || {
+            c0_sheet
+                .global_surface_intersect(&k, &d0, &plane, &d1, [true, true], Some(1e-5), None)
+                .expect("intersect")
+        };
+        assert!(noting_knot_stops(run).1);
+        let (over, stopped) = noting_knot_stops(|| without_knot_stops(run));
+        assert!(!stopped);
+        assert_eq!(over.curves_3d.len(), 1);
+        assert!(noting_knot_stops(run).1, "the stops are back");
 
         // Case 2: C1 double knot at v = 1 (y_mid = 6 -> constant speed 6 on both sides).
         let c1_sheet = make_sheet(6.0);
