@@ -102,6 +102,7 @@ use super::sides::{round_the_axis, AxisRun, ExtendedSides, SideExtension};
 use super::{below_resolution, keeps, Continuity, ExtendRefusal, Local};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
@@ -1263,8 +1264,24 @@ fn certify_iso(
     f: &Frame,
     iso: Iso,
 ) -> Result<()> {
+    if iso_is_exact(s, side, middle, f, iso)? {
+        Ok(())
+    } else {
+        Err(refused(ExtendRefusal::NotExact, None))
+    }
+}
+
+/// Whether the iso [`certify_iso`] names is the closed form's curve, within the rounding counted
+/// there.
+fn iso_is_exact(
+    s: &BSplineSurface,
+    side: BoxSide,
+    middle: Point2,
+    f: &Frame,
+    iso: Iso,
+) -> Result<bool> {
     if matches!(iso, Iso::Ruling) {
-        return Ok(());
+        return Ok(true);
     }
     let net = s.gw_nurb().ok_or_else(|| {
         SolidError::surface(
@@ -1321,7 +1338,7 @@ fn certify_iso(
         let height = f.axis.dot(x0) / w0;
         let d0 = least(w0, ww0);
         if d0.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
-            return Err(refused(ExtendRefusal::NotExact, None));
+            return Ok(false);
         }
         let a0 = lift(h0, ww0) + height.abs() * ww0;
         (f.axis, height, g(7) * a0 / d0, 0.0)
@@ -1345,7 +1362,7 @@ fn certify_iso(
         if dk.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
             || reach.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
         {
-            return Err(refused(ExtendRefusal::NotExact, None));
+            return Ok(false);
         }
         let turn = 2.0 * (g(8) * lift(hk, wwk) / dk / reach + gamma(12));
         // (its radial part is normal to the axis and positive, but may be infinite: its
@@ -1362,9 +1379,53 @@ fn certify_iso(
         if off.abs() <= limit {
             continue;
         }
-        return Err(refused(ExtendRefusal::NotExact, None));
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Whether both end circles of a cone's `form` (degree 1 along its rulings) lie, as written, in
+/// planes square to `placement`'s axis: [`certify_iso`]'s test of a parallel, at the two rows
+/// across the rulings. An iso there is its row copied (`L = 0`), so nothing but the row's own
+/// rounding is allowed for, about a third of what an iso between the rows is allowed: a cone that
+/// passes keeps its parallels in their planes where an extension is certified between them.
+///
+/// False for a form straight in neither direction or in both.
+///
+/// # Errors
+///
+/// Those of the form's knots and of [`certify_iso`]'s iso.
+pub(crate) fn end_circles_are_square(
+    form: &BSplineSurface,
+    placement: &Axis2Placement,
+) -> Result<bool> {
+    let dom = knot_box(form)?;
+    // a side the circles run across, and the two ends of the rulings on it
+    let (side, ends) = match (form.degree(SurfParamType::U), form.degree(SurfParamType::V)) {
+        (1, 2) => (
+            BoxSide::VMin,
+            [dom.min(), Point2::new(dom.max().x, dom.min().y)],
+        ),
+        (2, 1) => (
+            BoxSide::UMin,
+            [dom.min(), Point2::new(dom.min().x, dom.max().y)],
+        ),
+        _ => return Ok(false),
+    };
+    let frame = Frame {
+        origin: placement.origin(),
+        axis: placement.x_axis().cross(placement.y_axis()),
+        apex: None,
+        size: 0.0,
+        quarter: 0.0,
+        tube_left: 0.0,
+    };
+    for end in ends {
+        if !iso_is_exact(form, side, end, &frame, Iso::Parallel)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `1.75`, at least `√3`: the Euclidean norm of a vector over its largest coordinate, so a
@@ -1878,5 +1939,100 @@ mod tests {
             tested += 1;
         }
         assert!(tested > 0, "no side's iso is the parallel");
+    }
+
+    /// The radius-`low` arc of the first quadrant at height 0 joined to the radius-`high` one at
+    /// height `h`: a quarter of a cone about z, circles along u.
+    fn quarter_cone(low: f64, high: f64, h: f64) -> BSplineSurface {
+        let w = 0.5_f64.sqrt();
+        let row = |x: f64, y: f64, w: f64| {
+            let at = |r: f64, z: f64| CPoint::new(r * x * w, r * y * w, z * w, w);
+            vec![at(low, 0.0), at(high, h)]
+        };
+        let net = vec![row(1.0, 0.0, 1.0), row(1.0, 1.0, w), row(0.0, 1.0, 1.0)];
+        let circle = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        BSplineSurface::from_nurb(
+            Net::new(net, 2, 1, circle, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+            false,
+        )
+    }
+
+    /// #38008: a quarter cone from radius 20 to 21 over a height of 1. About an axis tilted by
+    /// `t` toward x, the upper arc's start is `21 t` higher along the axis than its end, and the
+    /// lower one's `20 t`. The test allows the upper arc `(gamma_6 + gamma_7) (1.75 * 21 + 1)`,
+    /// `5.4e-14`. End circles whose centres came out `2^-46` apart across the axis (1.4e-14, four
+    /// units in the last place of the radius) tilt it by that over the height of 1: the arc is
+    /// `3.0e-13` out and is not square to it. A tilt of `2^-52` puts it `4.7e-15` out, which is
+    /// rounding. The same holds with the form's parameters exchanged.
+    #[test]
+    fn a_low_cones_circles_are_square_to_its_axis_and_not_to_one_tilted_by_its_centres() {
+        let form = quarter_cone(20.0, 21.0, 1.0);
+        let turned = {
+            let net = form.gw_nurb().unwrap();
+            let rows = net.cpts();
+            let swapped = (0..2)
+                .map(|j| rows.iter().map(|row| row[j]).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            BSplineSurface::from_nurb(
+                Net::new(
+                    swapped,
+                    1,
+                    2,
+                    net.v_knots().to_vec(),
+                    net.u_knots().to_vec(),
+                )
+                .unwrap(),
+                false,
+            )
+        };
+        let about = |tilt: f64| {
+            let (x, y) = (Vec3::new(1.0, 0.0, -tilt), Vec3::new(0.0, 1.0, 0.0));
+            Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), x, y)
+        };
+        for form in [&form, &turned] {
+            assert!(end_circles_are_square(form, &about(0.0)).unwrap());
+            assert!(end_circles_are_square(form, &about(f64::EPSILON)).unwrap());
+            assert!(!end_circles_are_square(form, &about(64.0 * f64::EPSILON)).unwrap());
+        }
+    }
+
+    /// #38008: the length an extension across a cone's upper end circle is made to is the length
+    /// of the cone's side. Up from radius 20 at height 0 to 21 at height 1, the side runs
+    /// `(1, 1)`: 0.1 along it is `0.1 / sqrt 2` up and as much out.
+    #[test]
+    fn a_low_cone_is_extended_by_the_length_along_its_side() {
+        let k = Kernel::default();
+        let up = 0.1 * 0.5_f64.sqrt();
+        let cone = AnalyticSupport::Cone {
+            placement: Axis2Placement::new(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ),
+            base_radius: 20.0,
+            semi_angle_deg: 45.0,
+        }
+        .build(&k, quarter_cone(20.0, 21.0, 1.0))
+        .unwrap();
+        let out = analytic_extended_sides(
+            &k,
+            &cone,
+            &[BoxSide::VMax],
+            Continuity::Natural,
+            0.1,
+            false,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let form = crate::blend::fillet_section::station::as_b_spline(&k, &out.surface)
+            .unwrap()
+            .unwrap()
+            .into_owned();
+        let end = knot_box(&form).unwrap().max();
+        let start = Point2::new(knot_box(&form).unwrap().min().x, end.y);
+        let x = form.evaluate_point(start).unwrap();
+        let want = Vec3::new(21.0 + up, 0.0, 1.0 + up);
+        assert!((x - want).length() < 1e-11, "{x:?} vs {want:?}");
     }
 }

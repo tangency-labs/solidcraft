@@ -243,3 +243,90 @@ fn a_bent_strip_loft_saved_by_0_69_0_is_rebuilt_with_cylinders() {
     assert_eq!(face_kinds(&mut opened), [2, 0, 8, 0], "rebuilt with its bends round");
     assert!((volume(&mut opened) - want).abs() < 1e-4, "rebuilt: {} vs {want}", volume(&mut opened));
 }
+
+/// The volume left by hollowing, with a wall of 0.1 on every side, a quarter of a cone about z from
+/// radius `r` at z = 0 to `r + slope h` at `h`. The whole is `π h / 12 (r² + r t + t²)`, `t` the
+/// upper radius. The hollow runs from z = 0.1 to `h - 0.1`; at z it is the quarter disc of radius
+/// `ρ = r + slope z - 0.1 √(1 + slope²)` (the wall is 0.1 thick square to the cone's side) less a
+/// strip of 0.1 along each straight side: `ρ² (π / 4 - asin(0.1 / ρ)) - 0.1 √(ρ² - 0.01) + 0.01`.
+/// Simpson's rule over 400 steps adds that up.
+fn hollowed_quarter_cone(r: f64, slope: f64, h: f64) -> f64 {
+    let (w, t) = (0.1, r + slope * h);
+    let area = |z: f64| {
+        let p = r + slope * z - w * (1.0 + slope * slope).sqrt();
+        p * p * (PI / 4.0 - (w / p).det_asin()) - w * (p * p - w * w).sqrt() + w * w
+    };
+    let step = (h - 2.0 * w) / 400.0;
+    let hollow: f64 = (0..=400)
+        .map(|i| {
+            let share = if i == 0 || i == 400 {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            share * area(w + f64::from(i) * step)
+        })
+        .sum();
+    PI * h / 12.0 * (r * r + r * t + t * t) - hollow * step / 3.0
+}
+
+/// #38008: a quarter disc lofted to a wider one, or the same part revolved, is hollowed with a wall
+/// of 0.1 however low it is. From radius 20 to 21, 1 high (72.924612 mm³ left), and from 50 to 50.6,
+/// 2 high (430.323565 mm³), the cone's axis was read back tilted by the rounding of its circles'
+/// centres, and hollowing it could be refused. From 20 to 28, 8 high (171.532969 mm³), it never was.
+#[test]
+fn a_low_quarter_cone_is_hollowed_lofted_or_revolved() {
+    for (r, slope, h) in [(20.0, 1.0, 1.0), (50.0, 0.3, 2.0), (20.0, 1.0, 8.0)] {
+        let top = r + slope * h;
+        let want = hollowed_quarter_cone(r, slope, h);
+        for lofted in [true, false] {
+            let at = format!("radius {r} to {top}, {h} high, lofted {lofted}");
+            let mut s = Session::default();
+            if lofted {
+                for (name, z, r) in [("Low", 0.0, r), ("High", h, top)] {
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+                    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0], "end": [0, r]}));
+                    run(&mut s, "sketch.line", json!({"points": [[0, r], [0, 0], [r, 0]]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new", "body_name": "W"}));
+            } else {
+                // the sketch's y runs along -Z
+                run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Half"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [r, 0], [top, -h], [0, -h]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.revolve", json!({"sketch": "Half", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "W"}));
+            }
+            assert_eq!(face_kinds(&mut s), [0, 1, 4, 0], "{at}");
+            run(&mut s, "solid.shell", json!({"body": "W", "faces": [], "thickness": 0.1, "direction": "inside"}));
+            assert_eq!(face_kinds(&mut s), [0, 2, 8, 0], "{at}: hollowed");
+            let got = volume(&mut s);
+            assert!(rel(got, want) < 1e-9, "{at}: {got} vs {want}");
+        }
+    }
+}
+
+/// #38008: `revolve-low-cone-hollow-refused-0.69.0.sc`, saved by the 0.69.0 release, is a quarter
+/// turn (Turn) of a profile from radius 50 at z = 0 to 50.6 at z = 2, hollowed with a wall of 0.1
+/// (Hollow). 0.69.0 refused the hollowing and saved the part solid,
+/// `π 2 / 12 (50² + 50 50.6 + 50.6²) = 3974.303202` mm³. Opened, the design is shown as saved, the
+/// rebuild says the part came out differently and keeps it, and Undo shows it hollow.
+#[test]
+fn a_low_cone_whose_hollowing_0_69_0_refused_is_hollowed_when_opened() {
+    let saved = PI / 6.0 * (2500.0 + 2530.0 + 2560.36);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-low-cone-hollow-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.name == "Hollow" && r.error.is_some());
+    assert!(refused(&opened), "0.69.0 refused it");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("W came out differently"), "{said}");
+    assert!(!refused(&opened), "it is hollowed now");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = hollowed_quarter_cone(50.0, 0.3, 2.0);
+    assert!(rel(volume(&mut opened), want) < 1e-9, "rebuilt: {} vs {want}", volume(&mut opened));
+}

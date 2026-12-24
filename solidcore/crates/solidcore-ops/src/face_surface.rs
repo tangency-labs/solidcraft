@@ -540,6 +540,21 @@ pub fn label_unless_found_stands(
     label.build_unless_found_stands(k, form, found)
 }
 
+/// The cone of a reader's own numbers `label` on `form`, the face's NURBS as written, where the
+/// form's end circles are square to its axis and not to that of the cone `found` the reader
+/// worked back out of the form: the kernel's `AnalyticSupport::build_where_found_is_tilted`.
+///
+/// # Errors
+/// The kernel's: those of the form's knots, an unported path, a cancellation.
+pub fn label_where_found_is_tilted(
+    k: &Kernel,
+    label: &AnalyticSupport,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: &solidcore::surface::surface::Surface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    label.build_where_found_is_tilted(k, form, found)
+}
+
 use solidcore::query::walls_square::Wall;
 
 /// How a loft end on the planar face `face` of `body` (record `record`, numbered by `order`)

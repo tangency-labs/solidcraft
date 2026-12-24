@@ -3941,6 +3941,48 @@ impl AnalyticSupport {
         }
     }
 
+    /// This cone, a label's own numbers, on the face's NURBS `form`, for a reader that keeps the
+    /// cone `found` it worked back out of the form (its axis the line between the centres of the
+    /// form's two end circles) and needs the label where that axis is tilted.
+    ///
+    /// A fitted centre is off by some units in the last place of the radius, so the line between
+    /// two of them is off by that over the height. Where a cone is low for its radius, a tenth of
+    /// it, the end circles lie out of the planes square to that line by more than their points'
+    /// rounding, though the form still lies on the cone ([`lies_on`], whose bound is wider). A
+    /// parallel of such a cone is no exact circle about its axis, and an extension of it was
+    /// refused as not exact ([`crate::surface::extend`]), and a shell with it (#38008).
+    ///
+    /// `None` where the end circles are square to `found`'s axis
+    /// (`surface::extend::end_circles_are_square`; the reader keeps `found`, to the last bit),
+    /// where they are not square to the label's either, where the form does not prove the label
+    /// ([`Self::build`]), and where this label or `found` is no cone.
+    ///
+    /// # Errors
+    ///
+    /// Those of the form's knots. From the proof of the label only an unported path or a
+    /// cancellation, as for [`Self::build_unless_found_stands`].
+    pub fn build_where_found_is_tilted(
+        &self,
+        k: &Kernel,
+        form: &BSplineSurface,
+        found: &Surface,
+    ) -> Result<Option<Surface>> {
+        use crate::surface::extend::end_circles_are_square;
+        let (Self::Cone { placement: own, .. }, Some(Self::Cone { placement, .. })) =
+            (self, Self::of(found))
+        else {
+            return Ok(None);
+        };
+        if end_circles_are_square(form, &placement)? || !end_circles_are_square(form, own)? {
+            return Ok(None);
+        }
+        match self.build(k, form.copy()) {
+            Ok(own) => Ok(Some(own)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// This sphere or torus with its frame turned about its own axis so that x points at
     /// `form`'s first meridian ([`Torus::conventions_on`]); `None` for another kind, or where
     /// the form gives no reading.

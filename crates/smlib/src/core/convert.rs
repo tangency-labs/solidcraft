@@ -2235,29 +2235,53 @@ fn same_cone(a: &Surface, b: &Surface) -> bool {
 /// kernel proves the form on them. `None` too where it does not, and where the arrays name no frame
 /// for the surface (too short, or axes that make none).
 fn surface_of_arrays(k: &Kernel, f: &In<'_>, ty: i64, j: usize, nurbs: &BSplineSurface, found: Option<&Surface>) -> Result<Option<Surface>> {
-    let frame = |origin, axis, reference| placement(get3(f.r(origin), j)?, get3(f.r(axis), j)?, get3(f.r(reference), j)?);
-    let numbers = || -> Result<Option<AnalyticSupport>> {
-        Ok(Some(match ty {
-            SURFACE_SPHERE_I => AnalyticSupport::Sphere {
-                placement: frame(FACE_SPHERE_CENTER, FACE_SPHERE_AXIS, FACE_SPHERE_REF_DIRECTION)?,
-                radius: get(f.r(FACE_SPHERE_RADIUS), j)?,
-            },
-            // as written: the cone's own placement and signed semi-angle (`Cone::canonical`)
-            SURFACE_CONE_I => AnalyticSupport::Cone {
-                placement: frame(FACE_CONE_ORIGIN, FACE_CONE_AXIS, FACE_CONE_REF_DIRECTION)?,
-                base_radius: get(f.r(FACE_CONE_RADIUS), j)?,
-                semi_angle_deg: rad2deg(get(f.r(FACE_CONE_SEMI_ANGLE), j)?),
-            },
-            SURFACE_TORUS_I => AnalyticSupport::Torus {
-                placement: frame(FACE_TORUS_ORIGIN, FACE_TORUS_AXIS, FACE_TORUS_REF_DIRECTION)?,
-                major_radius: get(f.r(FACE_TORUS_MAJOR_RADIUS), j)?,
-                minor_radius: get(f.r(FACE_TORUS_MINOR_RADIUS), j)?,
-            },
-            _ => return Ok(None),
-        }))
-    };
-    let Ok(Some(label)) = numbers() else { return Ok(None) };
+    let Ok(Some(label)) = label_of_arrays(f, ty, j) else { return Ok(None) };
     solidcore_ops::face_surface::label_unless_found_stands(k, &label, nurbs, found).map_err(sc("AnalyticSupport::build_unless_found_stands"))
+}
+
+/// The numbers of the arrays' surface `j` of kind `ty`: a sphere's, a cone's or a torus's own frame,
+/// radii and semi-angle. `None` for another kind.
+fn label_of_arrays(f: &In<'_>, ty: i64, j: usize) -> Result<Option<AnalyticSupport>> {
+    let frame = |origin, axis, reference| placement(get3(f.r(origin), j)?, get3(f.r(axis), j)?, get3(f.r(reference), j)?);
+    Ok(Some(match ty {
+        SURFACE_SPHERE_I => AnalyticSupport::Sphere {
+            placement: frame(FACE_SPHERE_CENTER, FACE_SPHERE_AXIS, FACE_SPHERE_REF_DIRECTION)?,
+            radius: get(f.r(FACE_SPHERE_RADIUS), j)?,
+        },
+        // as written: the cone's own placement and signed semi-angle (`Cone::canonical`)
+        SURFACE_CONE_I => AnalyticSupport::Cone {
+            placement: frame(FACE_CONE_ORIGIN, FACE_CONE_AXIS, FACE_CONE_REF_DIRECTION)?,
+            base_radius: get(f.r(FACE_CONE_RADIUS), j)?,
+            semi_angle_deg: rad2deg(get(f.r(FACE_CONE_SEMI_ANGLE), j)?),
+        },
+        SURFACE_TORUS_I => AnalyticSupport::Torus {
+            placement: frame(FACE_TORUS_ORIGIN, FACE_TORUS_AXIS, FACE_TORUS_REF_DIRECTION)?,
+            major_radius: get(f.r(FACE_TORUS_MAJOR_RADIUS), j)?,
+            minor_radius: get(f.r(FACE_TORUS_MINOR_RADIUS), j)?,
+        },
+        _ => return Ok(None),
+    }))
+}
+
+/// The cone `found` in a face's NURBS `form` ([`analytic_of_nurbs`]), which the form proves
+/// ([`cone_on_its_form`]), or the one the arrays wrote (surface `j`) where the form's end circles are
+/// square to the written axis and not to the found one
+/// (`solidcore_ops::face_surface::label_where_found_is_tilted`). The found axis is the line between
+/// the two end circles' fitted centres, so on a cone low for its radius the centres' rounding tilts
+/// it: a wall from radius 50 to 50.6 over a height of 2 came back tilted 2e-14, and the kernel then
+/// refused to extend it as a cone, and so to hollow the part (#38008). The written cone must pass the
+/// kernel's own check of a surface too, as a written cylinder must
+/// ([`written_cylinder_unless_found_is_it`]).
+fn written_cone_where_found_is_tilted(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface, found: Surface) -> Result<Surface> {
+    let Ok(Some(label)) = label_of_arrays(f, SURFACE_CONE_I, j) else { return Ok(found) };
+    let written = solidcore_ops::face_surface::label_where_found_is_tilted(k, &label, form, &found)
+        .map_err(sc("AnalyticSupport::build_where_found_is_tilted"))?;
+    let Some(written) = written else { return Ok(found) };
+    match solidcore_ops::face_surface::passes_its_own_check(k, &written) {
+        Ok(true) => Ok(written),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
+        Ok(false) | Err(_) => Ok(found),
+    }
 }
 
 fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
@@ -2624,7 +2648,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             } else if ty == SURFACE_CONE_I {
                 match found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()? {
                     Some((cone, false)) => Some(surface_of_arrays(k, f, ty, j_cone, &nurbs, None)?.unwrap_or(cone)),
-                    found => found.map(|(cone, _)| cone),
+                    Some((cone, true)) => Some(written_cone_where_found_is_tilted(k, f, j_cone, &nurbs, cone)?),
+                    None => None,
                 }
             } else if ty == SURFACE_CYLINDER_I && !f.0.preserve_thread_cylinders {
                 // a cylinder the test found off its written one by rounding: the written one (#29904)
