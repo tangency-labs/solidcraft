@@ -1,4 +1,4 @@
-# GD&T records and original symbols (W28a, #7257)
+# Geometric tolerance and datum records and original symbols (W28a, #7257)
 
 > **Provisional drafting geometry — standards compliance outstanding.** Missing
 > construction details use educated original approximations. Characteristic shapes,

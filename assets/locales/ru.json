@@ -1512,7 +1512,7 @@
   "cmd.drawing.dimension.from_model.planned": "Размеры модели",
   "cmd.drawing.dimension.suggest": "Предложить",
   "cmd.drawing.dimension.tidy": "Упорядочить",
-  "cmd.drawing.gdt": "Допуски формы (GD&T)",
+  "cmd.drawing.gdt": "Допуски формы и расположения",
   "cmd.drawing.hatch": "Штриховка",
   "cmd.drawing.note.chamfer": "Обозначение фаски",
   "cmd.drawing.parts_list.renumber": "Перенумеровать",

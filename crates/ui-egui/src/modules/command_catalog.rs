@@ -20,7 +20,7 @@ impl CommandCatalog {
 }
 
 /// Internal ribbon names use capitals and spaces. Keep command punctuation, turn spaces
-/// into underscores and escape other bytes (for example the ampersand in Drawing's GD&T).
+/// into underscores and escape other bytes (for example an ampersand).
 fn segment(key: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();

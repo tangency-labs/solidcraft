@@ -223,10 +223,12 @@ impl ToolbarCustom {
         if version < 3 {
             self.migrate_render_tabs();
         }
-        // The model panel changed its name. Preserve explicit removals, pins and menu order.
+        // Both Annotate tabs' GD&T panel is now PMI. Preserve explicit removals, pins and menu order.
         for orders in [&mut self.panels, &mut self.menus] {
-            if let Some(ids) = orders.remove(&key("ANNOTATE", "GD&T")) {
-                orders.entry(key("ANNOTATE", "PMI")).or_insert(ids);
+            for tab in ["ANNOTATE", "DRAWING ANNOTATE"] {
+                if let Some(ids) = orders.remove(&key(tab, "GD&T")) {
+                    orders.entry(key(tab, "PMI")).or_insert(ids);
+                }
             }
         }
         let defaults = ui_kit::app_bar_items::Layout::default_for(self.quick_access.iter().map(String::as_str));
@@ -1116,20 +1118,43 @@ mod migration_tests {
         }
     }
 
+    /// What was removed from, pinned to or reordered in a GD&T panel stays in the PMI panel, on the
+    /// model's Annotate tab and on the drawing's. A layout that holds both names keeps the PMI one.
     #[test]
-    fn pmi_keeps_model_pins_and_menu_order_without_changing_drawings() {
-        let mut custom = ToolbarCustom::default();
-        custom.load(&json!({
-            "version": 4,
-            "panels": {"DESIGN/ANNOTATE/GD&T": [], "DESIGN/DRAWING ANNOTATE/GD&T": ["drawing.gdt"]},
-            "menus": {"DESIGN/ANNOTATE/GD&T": ["annotation.datum.add", "annotation.frame.add"]}
-        }));
-        assert!(custom.panels["DESIGN/ANNOTATE/PMI"].is_empty());
-        assert_eq!(custom.panels["DESIGN/DRAWING ANNOTATE/GD&T"], ["drawing.gdt"]);
-        assert_eq!(custom.menus["DESIGN/ANNOTATE/PMI"], ["annotation.datum.add", "annotation.frame.add"]);
-        let mut reloaded = ToolbarCustom::default();
-        reloaded.load(&custom.prefs());
-        assert_eq!(custom, reloaded);
+    fn pmi_keeps_the_pins_removals_and_menu_order_saved_as_gdt() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (tab, frame, datum) in
+            [("ANNOTATE", "annotation.frame.add", "annotation.datum.add"), ("DRAWING ANNOTATE", "drawing.gdt", "drawing.datum")]
+        {
+            let (old, new) = (key(tab, "GD&T"), key(tab, "PMI"));
+            let lists = panel_lists(tab);
+            let (_, commands, promoted) = lists.iter().find(|(panel, ..)| *panel == "PMI").unwrap();
+            let mut shown = |panels: Value, menus: Value| {
+                app.toolbar_custom.load(&json!({"version": 4, "panels": panels, "menus": menus}));
+                let custom = &app.toolbar_custom;
+                assert!(!custom.panels.contains_key(&old) && !custom.menus.contains_key(&old), "{tab}: the old name is gone");
+                let mut reloaded = ToolbarCustom::default();
+                reloaded.load(&custom.prefs());
+                assert_eq!(*custom, reloaded, "{tab}: saved and loaded again");
+                let ids = |commands: Vec<&'static CommandSpec>| commands.iter().map(|c| c.id).collect::<Vec<_>>();
+                let menu = order_grouped(&app, tab, "PMI", crate::workspace::grouped_commands(tab, "PMI", commands));
+                (ids(buttons(&app, tab, "PMI", commands, *promoted)), menu.iter().map(|(_, c)| c.id).collect::<Vec<_>>())
+            };
+            assert_eq!(shown(json!({}), json!({})), (vec![frame, datum], vec![frame, datum]), "{tab}: as it comes");
+            assert_eq!(shown(json!({(old.as_str()): []}), json!({})).0, Vec::<&str>::new(), "{tab}: both removed");
+            assert_eq!(shown(json!({(old.as_str()): [datum]}), json!({})).0, [datum], "{tab}: one removed");
+            assert_eq!(
+                shown(json!({(old.as_str()): [datum, "note.add", frame]}), json!({})).0,
+                [datum, "note.add", frame],
+                "{tab}: pinned and reordered"
+            );
+            assert_eq!(shown(json!({}), json!({(old.as_str()): [datum, frame]})).1, [datum, frame], "{tab}: menu order");
+            let both = shown(
+                json!({(old.as_str()): [frame], (new.as_str()): [datum]}),
+                json!({(old.as_str()): [frame, datum], (new.as_str()): [datum, frame]}),
+            );
+            assert_eq!(both, (vec![datum], vec![datum, frame]), "{tab}: the PMI panel's own lists win");
+        }
     }
 
     #[test]

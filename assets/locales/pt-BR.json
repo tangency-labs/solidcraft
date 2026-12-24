@@ -1550,7 +1550,7 @@
   "cmd.drawing.dimension.from_model.planned": "Cotas do modelo",
   "cmd.drawing.dimension.suggest": "Sugerir",
   "cmd.drawing.dimension.tidy": "Organizar",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Tolerância geométrica",
   "cmd.drawing.hatch": "Hachura",
   "cmd.drawing.note.chamfer": "Nota de chanfro",
   "cmd.drawing.parts_list.renumber": "Renumerar",

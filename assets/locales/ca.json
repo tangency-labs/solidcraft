@@ -1537,7 +1537,7 @@
   "cmd.drawing.dimension.from_model.planned": "Cotes del model",
   "cmd.drawing.dimension.suggest": "Suggerir",
   "cmd.drawing.dimension.tidy": "Ordenar",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Marc de control d'element",
   "cmd.drawing.hatch": "Ratllar",
   "cmd.drawing.note.chamfer": "Nota de xafel",
   "cmd.drawing.parts_list.renumber": "Renumerar",

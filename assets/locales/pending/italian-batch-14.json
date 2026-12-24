@@ -410,7 +410,7 @@
     "cmd.drawing.dimension.from_model.planned": "Quote del modello",
     "cmd.drawing.dimension.suggest": "Suggerisci",
     "cmd.drawing.dimension.tidy": "Riordina",
-    "cmd.drawing.gdt": "GD&T",
+    "cmd.drawing.gdt": "Riquadro di tolleranza",
     "cmd.drawing.hatch": "Tratteggio",
     "cmd.drawing.note.chamfer": "Nota dello smusso",
     "cmd.drawing.parts_list.renumber": "Rinumera",

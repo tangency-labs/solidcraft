@@ -1,5 +1,5 @@
-//! The Drawing workspace's GD&T tools (#26059): Feature Control Frame and Datum Feature, one tool
-//! each, in the Annotate tab's GD&T group.
+//! The Drawing workspace's PMI tools (#26059): Feature Control Frame and Datum Feature, one tool
+//! each, in the Annotate tab's PMI group.
 //!
 //! A new one is made in three steps, as the owner's spec has it: pick what it controls (a line of a
 //! view: an edge, or a curved face's outline; or a size dimension), place it on the sheet, then fill

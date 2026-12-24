@@ -1419,7 +1419,7 @@
   "cmd.drawing.dimension.from_model.planned": "Wymiary z modelu",
   "cmd.drawing.dimension.suggest": "Zaproponuj",
   "cmd.drawing.dimension.tidy": "Uporządkuj",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Ramka tolerancji",
   "cmd.drawing.hatch": "Kreskowanie",
   "cmd.drawing.note.chamfer": "Opis fazy",
   "cmd.drawing.parts_list.renumber": "Przenumeruj",

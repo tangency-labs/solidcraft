@@ -617,14 +617,14 @@ pinning that commit, as the 4 November checkpoint does.
 | W25 sheet tables | Same parent [#3876][bom-pr]; complete Drawing table delivery not verified | W24/W10/W12/W15 | Consume BOM item numbers; typed linked/literal/computed cells, marked local overrides and explicit save to BOM; no implicit row merging. |
 | W26 balloons | Same parent [#3876][bom-pr]; complete balloon delivery not verified | W13/W19/W25 | Every leader resolves to its row/occurrence; view hiding never changes product quantity. |
 | W27 tolerances/fits | Plan; coordinate W09/W19 owners | W09/W13/W19–W20, reviewed profile evidence | Supported tolerance/fit semantics, nominal precision and truthful unavailable metadata. |
-| W28 datums/GD&T | Plan | W10/W13/W19/W27, drafting review | Bounded semantic grammar and original symbols with edition-specific evidence. |
+| W28 datums/geometric tolerances | Plan | W10/W13/W19/W27, drafting review | Bounded semantic grammar and original symbols with edition-specific evidence. |
 | W29 feature callouts | Plan | W19/W27, feature metadata audit | Hole/thread/chamfer identity and occurrence scope; never infer process data from appearance. |
 | W30 manufacturing notes | Plan | W10/W19/W27, per-family evidence | Shared leaders/text; reviewed original weld/surface/edge symbol families in small children. |
 | W31 revisions | Revision-table scope in [#3876][bom-pr], CamWight; full package not delivered | W10/W12/W15/W18, release-status decisions | Separate human-entered issue/check data, row/tag IDs, preserved history and explicit override/export policy. |
 | W32 industrial acceptance | Plan | W23–W31, agreed assembly subset of W33 | Real part and assembly jobs, integrity check, coherent exports and package publication; explicitly resolve any first-ship gap. |
 
 **M2 is not M3.** The single-part checkpoint cannot replace assembly quantities,
-balloons, supported tolerances/GD&T/callouts, live fields/revisions, reliable updates
+balloons, supported size and geometric tolerances/callouts, live fields/revisions, reliable updates
 and production outputs. The later shaded-view decision also belongs to first ship.
 Neither this map nor a UI scaffold declares either milestone complete.
 

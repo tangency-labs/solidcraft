@@ -1461,7 +1461,7 @@
   "cmd.drawing.dimension.from_model.planned": "Mallin mitat",
   "cmd.drawing.dimension.suggest": "Ehdota",
   "cmd.drawing.dimension.tidy": "Siisti",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Toleranssikehys",
   "cmd.drawing.hatch": "Viivoitus",
   "cmd.drawing.note.chamfer": "Viisteen merkintä",
   "cmd.drawing.parts_list.renumber": "Numeroi uudelleen",

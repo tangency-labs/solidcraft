@@ -1737,7 +1737,7 @@ mod tests {
         assert!(views.iter().any(|command| command.id == "drawing.view.flat_pattern"));
         assert!(!views.iter().any(|command| command.id == "drawing.view.projected.planned"));
         assert_eq!(panels("DRAWING LAYOUT"), ["VIEWS", "ARRANGE", "INSERT"]);
-        assert_eq!(panels("DRAWING ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "SYMBOLS", "ARRANGE"]);
+        assert_eq!(panels("DRAWING ANNOTATE"), ["MEASURE", "PMI", "NOTES", "SYMBOLS", "ARRANGE"]);
         assert_eq!(panels("DRAWING PARTS"), ["ASSEMBLY", "TABLES"]);
         assert_eq!(panels("DRAWING REVIEW"), ["CHANGES", "REVISION", "OUTPUT"]);
         let (tables, _) = layout("DRAWING PARTS", "TABLES", &specs).unwrap();
@@ -1766,12 +1766,12 @@ mod tests {
         let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
         assert_eq!(brush, [("ANNOTATE", "MARKUP")]);
         assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
-        let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
+        let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "PMI").map(|s| s.ids.len());
         let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "PMI").map(|s| s.ids.len());
-        assert_eq!(drawing, model, "the same GD&T tools, in the same order");
-        let labels: Vec<_> =
-            ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
-        assert_eq!(labels, [Some("Tolerance"), Some("Datum")]);
+        assert_eq!(drawing, model, "the same PMI tools, in the same order");
+        let labels = |ids: [&str; 2]| ids.map(|id| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l));
+        assert_eq!(labels(["annotation.frame.add", "annotation.datum.add"]), [Some("Tolerance"), Some("Datum")]);
+        assert_eq!(labels(["drawing.gdt", "drawing.datum"]), [Some("Tolerance"), Some("Datum")], "the model's names");
         assert_eq!(tab_name("PMI"), "PMI");
         let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
         assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");

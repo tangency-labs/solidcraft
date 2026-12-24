@@ -56,7 +56,7 @@ as they arrive.
 | Layout | Insert | Image, Sheet Sketch, Hatch | |
 | Annotate | Measure | Dimension, Model Dimensions, Hole Callout | Chain, Suggest |
 | Annotate | Notes | Note, Leader Note | Chamfer note |
-| Annotate | GD&T | Feature Control Frame, Datum Feature | (its own tab once it has five or more tools, #26059) |
+| Annotate | PMI | Tolerance, Datum | (its own tab once it has five or more tools, #26059) |
 | Annotate | Symbols | Centre Mark, Surface Texture, Weld | |
 | Annotate | Arrange | Tidy, Align, Space | |
 | Parts & Tables | Assembly | Parts List, Balloon, Auto Balloon | Bill of Materials, Renumber |

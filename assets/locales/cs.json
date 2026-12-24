@@ -1514,7 +1514,7 @@
   "cmd.drawing.dimension.from_model.planned": "Kóty modelu",
   "cmd.drawing.dimension.suggest": "Navrhnout",
   "cmd.drawing.dimension.tidy": "Uspořádat",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Toleranční rámeček",
   "cmd.drawing.hatch": "Šrafování",
   "cmd.drawing.note.chamfer": "Popis zkosení",
   "cmd.drawing.parts_list.renumber": "Přečíslovat",

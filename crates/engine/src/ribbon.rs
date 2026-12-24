@@ -63,8 +63,8 @@ pub const SECTIONS: &[Section] = &[
             "drawing.dimension.suggest",
         ],
     },
-    // GD&T sits next to the dimensions (#26059); it may become its own tab once it has five tools.
-    Section { tab: "DRAWING ANNOTATE", panel: "GD&T", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
+    // PMI sits next to the dimensions (#26059); it may become its own tab once it has five tools.
+    Section { tab: "DRAWING ANNOTATE", panel: "PMI", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
     Section { tab: "DRAWING ANNOTATE", panel: "NOTES", promoted: 2, ids: &["drawing.note", "drawing.leader", "drawing.note.chamfer"] },
     Section {
         tab: "DRAWING ANNOTATE",
@@ -589,7 +589,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("drawing.dimension", "Dimension"),
     ("drawing.dimension.from_model.planned", "Model Dims."),
     ("drawing.export", "Export"),
-    ("drawing.gdt", "GD&T"),
+    ("drawing.gdt", "Tolerance"),
     ("drawing.hole_callout.planned", "Hole Callout"),
     ("drawing.image", "Image"),
     ("drawing.leader", "Leader Note"),
@@ -864,6 +864,22 @@ mod tests {
 
     fn searched(id: &str) -> Option<(&'static str, &'static str)> {
         SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).find(|s| s.ids.contains(&id)).map(|s| (s.tab, s.panel))
+    }
+
+    /// The same tools serve ISO GPS and ASME, so no name or group says GD&T; it stays a search word.
+    #[test]
+    fn no_command_name_or_ribbon_group_says_gdt() {
+        let says = |text: &str| text.to_lowercase().contains("gd&t");
+        for spec in crate::command_specs() {
+            assert!(!says(spec.label) && !says(spec.panel), "{}: {} in {}", spec.id, spec.label, spec.panel);
+            for place in placements(spec.id) {
+                assert!(!says(&place.label) && !says(&place.group), "{}: {place:?}", spec.id);
+            }
+        }
+        for (id, label) in [("drawing.gdt", "Tolerance"), ("drawing.datum", "Datum")] {
+            let places = placements(id);
+            assert!(places.iter().any(|p| (p.tab.as_str(), p.group.as_str(), p.label.as_str()) == ("Annotate", "PMI", label)), "{id}: {places:?}");
+        }
     }
 
     #[test]
