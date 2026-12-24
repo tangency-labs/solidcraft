@@ -8984,9 +8984,11 @@ pub struct CarriedFace {
     /// The other face's outward unit normal along `across` and along the carried face's normal,
     /// where that face is a plane.
     pub other: Option<[f64; 2]>,
-    /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
-    /// edge's line, and how far back.
-    pub other_turns: Option<[f64; 2]>,
+    /// Where that plane runs on smoothly into a face that turns back behind it.
+    pub other_turns: Option<solidcore::blend::carried_face::TurnsBack>,
+    /// Whether this face itself turns back so far before the contact line of a round of the radius
+    /// asked that the round, kept only over this face's outline, ends there in a step.
+    pub cut_short: bool,
 }
 
 impl CarriedFace {
@@ -9129,6 +9131,7 @@ fn carried_face_indices(
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
+            cut_short: c.cut_short,
         });
     }
     Ok(Ok(out))
@@ -9178,6 +9181,7 @@ pub fn raised_ordered(
             other_side: c.other_side,
             other: None,
             other_turns: None,
+            cut_short: c.cut_short,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         Ok(raised

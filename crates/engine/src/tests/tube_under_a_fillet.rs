@@ -322,3 +322,118 @@ fn a_low_step_0_69_0_filled_a_hole_in_says_so_when_opened() {
     assert_eq!(errors.len(), 1, "the fillet is refused: {errors:?}");
     assert!((volume(&mut s) - drilled_low_step()).abs() < 1e-5, "{}", volume(&mut s));
 }
+
+/// `fillet-filled-slot-behind-step-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run
+/// --save`): a low step with a slot 5.664 long and 0.393 wide down from 0.977 above the floor,
+/// 0.55 behind the wall, and both long edges of the wall rounded by 8.378 at once. The top edge's
+/// round leaves 0.18 of the flat wall, and the slot lies beside that round. The round at the foot
+/// filled 6.19 mm³ of it with no error: the check for that looked only as deep behind the wall as
+/// the top round ends. Opened, it is shown as saved, and the rebuild says it came out differently.
+/// Undo shows the rebuild: the fillet refused, and the part with its slot open.
+#[test]
+fn a_slot_beside_a_step_s_top_round_is_not_filled() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-filled-slot-behind-step-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    // the block and the step, less the slot from its floor to the step's top
+    let before = 30.0 * 20.0 * 10.0 + 30.0 * 18.027 * 8.558 - 5.664 * 0.393 * (18.558 - 10.977);
+    assert!(before - saved > 300.0, "saved with its fillet: {saved} against {before}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert_eq!(errors.len(), 1, "the fillet is refused: {errors:?}");
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - before).abs() < 1e-6, "{rebuilt} against {before}");
+}
+
+/// The same step with its top sloped along the wall, 5.23 high at one end and 8.371 at the other,
+/// both long edges of the wall rounded by 3.598: the round at the foot rolls on over the top edge's
+/// round, which rises along it. 10323.685 mm³ is the volume under a ball of that radius rolled along
+/// the step's foot, summed over a grid of 2800 by 600 (its own error is under 0.1). SolidCraft 0.70.0
+/// carried the wall on, kept the round only as high as its flat part, and was 30 mm³ short.
+#[test]
+fn a_sloped_step_s_foot_is_rounded_onto_the_round_above_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-0.921, 0, 0], "length": 20.921, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 10], [30, 18.371], [0, 15.23]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 5, 10], [0, 5, 15.7535]], "radius": 3.598}));
+    let built = volume(&mut s);
+    assert!((built - 10_323.685).abs() < 0.15, "{built}");
+}
+
+/// A block's front edge and the foot of a wall 4.209 behind it, both rounded by 2.315: the floor
+/// left between them is flat for 1.894, less than the foot's round is wide. That round is kept as
+/// far as the flat floor goes, with a step of 0.04 there, as in every version so far: under 2 % of
+/// the radius, so it is neither refused nor built with the wall carried on, which is further off.
+#[test]
+fn a_foot_s_round_on_a_strip_beside_a_rounded_edge_ends_with_the_strip() {
+    let (w, h, r) = (4.209_f64, 5.578_f64, 2.315_f64);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 10], [5, w, 10]], "radius": r}));
+    // the foot's round in strips from the flat floor's end at `r` to the wall
+    let strips = 200_000_u32;
+    let width = (w - r) / f64::from(strips);
+    let foot: f64 = (0..strips)
+        .map(|i| {
+            let y = r + (f64::from(i) + 0.5) * width - (w - r);
+            (r - (r * r - y * y).sqrt()) * width
+        })
+        .sum();
+    let expected = 30.0 * (200.0 + (20.0 - w) * h - r * r * (1.0 - PI / 4.0) + foot);
+    let built = volume(&mut s);
+    assert!((built - expected).abs() < 1e-3, "{built} against {expected}");
+}
+
+/// #38792: the low step of [`low_step`] with a hole of radius 0.6, 1.448 behind its wall. The round at
+/// the foot can't be built with the floor carried on, for another reason than a filled hole. With the
+/// wall carried on it ended where the flat wall does, and 72.312 mm³ of the 8539.113 were missing with
+/// no message. It is refused, and the part stays as it was.
+#[test]
+fn a_low_step_s_foot_round_is_not_cut_short_beside_a_wider_hole() {
+    let mut s = low_step(None);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 0.6, "height": 80, "base": [17, 9.562, -20], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+    );
+    let before = volume(&mut s);
+    let made = s.execute("solid.fillet", &json!({"edges": [[15, 8.114, 10], [15, 8.114, 17.728]], "radius": 7.307}));
+    assert!(made.is_err(), "built with {} mm³", volume(&mut s));
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}
+
+/// Two low steps whose top edge and whose floor's front edge are rounded first. The ball at the foot
+/// rolls onto the top round and so touches the floor nearer to the wall than its radius, before the
+/// front round starts: at 1.57 instead of 3 in the first, 3.54 instead of 6.25 in the second. The floor
+/// carries the round whole, and 0.71.0 builds both. The volumes are the exact sections', of arcs and
+/// lines, times the length.
+#[test]
+fn a_foot_s_round_on_the_top_round_keeps_clear_of_the_front_one() {
+    // the wall's place, the depth, the step's height, the three radii and the volume
+    for (wall, deep, high, [top, front, foot], want) in
+        [(2.25, 8.25, 0.8, [0.75, 0.5, 3.0], 3116.094044), (4.75, 18.25, 2.0, [1.75, 1.0, 6.25], 7394.206957)]
+    {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": deep, "height": 12, "body_name": "A"})),
+            (
+                "solid.box",
+                json!({"corner": [0, wall, 12], "length": 30, "width": deep - wall, "height": high, "operation": "join", "targets": ["A"]}),
+            ),
+            ("solid.fillet", json!({"edges": [[5, wall, 12.0 + high]], "radius": top})),
+            ("solid.fillet", json!({"edges": [[5, 0, 12]], "radius": front})),
+            ("solid.fillet", json!({"edges": [[5, wall, 12]], "radius": foot})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "{foot}: {got} mm³, the section gives {want}");
+    }
+}

@@ -18,9 +18,8 @@
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
 //! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
-use solidcore::query::api_queries::face_get_boundary_loops;
-use solidcore::topology::{edge, EdgeId};
+use solidcore::blend::band_islands::{chord_radius, islands_in_band, may_hold_islands};
+use solidcore::topology::EdgeId;
 
 use crate::body::Body;
 use crate::{Error, Order, PointClass, Result};
@@ -58,19 +57,14 @@ pub(super) fn round_over(
     normal: impl FnOnce(&Body, &Order) -> Result<super::Blended>,
 ) -> Result<Option<super::Blended>> {
     let order = order.cloned().unwrap_or_else(|| body.own_order());
-    // first, without a copy: a face the round rolls on that holds more than a plain face's
-    // boundary ([`holds_more`]); none, and the blend is made as before
+    // first, without a copy: a face the round rolls on, or a curved one next to it, that holds
+    // more than a plain face's boundary ([`may_hold_islands`]); none, and the blend is made as
+    // before
     let Ok(own) = super::each_once(&order.edges, edges) else {
         return Ok(None);
     };
     let inner = crate::session::read_locked(body, |b| {
-        own.iter().any(|&e| {
-            edge::faces(b, e, None).is_ok_and(|faces| {
-                faces
-                    .iter()
-                    .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            })
-        })
+        own.iter().any(|&e| may_hold_islands(b, e).unwrap_or(false))
     });
     if !inner {
         return Ok(None);

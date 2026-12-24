@@ -46,12 +46,86 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
     chord / (2.0 * crate::math::det::sin(wedge / 2.0))
 }
 
+/// How far from 1 the cosine between two faces' normals may be for one to run on smoothly into the
+/// other: half the kernel's angle tolerance (0.25 degrees).
+const SMOOTH: f64 = 1e-5;
+
+/// The faces `face` runs on into smoothly across an edge of its own that comes nearer than `width`
+/// to the picked edge `e` (the round of a wall's top edge): a round of `e` that reaches past `face`
+/// there rolls on over them.
+fn runs_on_into(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    e: EdgeId,
+    width: f64,
+) -> Result<Vec<FaceId>> {
+    let mut out = Vec::new();
+    let Some(own) = crate::topology::face::p2::outer_faceuse(b, face)? else {
+        return Ok(out);
+    };
+    for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
+        if g == e {
+            continue;
+        }
+        for next in edge::faces(b, g, None)? {
+            if next == face || out.contains(&next) {
+                continue;
+            }
+            let Some(fu) = crate::topology::face::p2::outer_faceuse(b, next)? else {
+                continue;
+            };
+            let (Ok(one), Ok(other)) = (
+                face_normal_at_edge(k, b, g, face, own),
+                face_normal_at_edge(k, b, g, next, fu),
+            ) else {
+                continue;
+            };
+            if one.normal.value.dot(other.normal.value) >= 1.0 - SMOOTH
+                && rim_in_band(k, b, &[g], e, width)?
+            {
+                out.push(next);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a round of `e` may have an island in its band ([`islands_in_band`]), read without a
+/// kernel: a face beside `e` holds more than a plain boundary ([`holds_more`]), or a curved face
+/// next to one of those (which that face may run on into) has a loop inside it.
+///
+/// # Errors
+/// Those of the topology queries.
+pub fn may_hold_islands(b: &Brep, e: EdgeId) -> Result<bool> {
+    let loops = |f: FaceId| crate::query::api_queries::face_get_boundary_loops(b, f);
+    for face in edge::faces(b, e, None)? {
+        if holds_more(&loops(face)?) {
+            return Ok(true);
+        }
+        for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for next in edge::faces(b, g, None)? {
+                let flat = crate::topology::face::p2::surface(b, next)?.is_some_and(|s| {
+                    matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+                });
+                if !flat && loops(next)?.edge_counts.len() > 1 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
 /// picked edge `e` (each found once).
 ///
 /// An island is found from each face across an edge of a face the round rolls on, and its rim
 /// is its whole boundary, wherever that lies in the face's loops: a hole drilled across the
 /// seam of a cylinder's side has its rim in the loop with the seam, not a loop of its own.
+/// The faces a face beside the edge runs on into smoothly within the band count as rolled on too
+/// ([`runs_on_into`]): a slot behind a low step's wall opens in the round of the wall's top edge,
+/// and the round of the wall's foot covers it (solidcraft#38441).
 pub fn islands_in_band(
     k: &mut Kernel,
     b: &mut Brep,
@@ -71,7 +145,15 @@ pub fn islands_in_band(
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
-        for face in edge::faces(b, e, None)? {
+        let mut rolled = edge::faces(b, e, None)?;
+        for face in rolled.clone() {
+            for next in runs_on_into(k, b, face, e, width)? {
+                if !rolled.contains(&next) {
+                    rolled.push(next);
+                }
+            }
+        }
+        for face in rolled {
             let mut tried: BTreeSet<FaceId> = BTreeSet::new();
             for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
                 for start in edge::faces(b, g, None)? {
