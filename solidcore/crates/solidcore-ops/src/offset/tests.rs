@@ -22878,3 +22878,162 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// The area a disc of radius `a` shares with one of radius `b` whose centre is `d` away.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn lens(a: f64, b: f64, d: f64) -> f64 {
+    if a <= 0.0 || b <= 0.0 || d >= a + b {
+        0.0
+    } else if d <= (a - b).abs() {
+        PI * a.min(b).powi(2)
+    } else {
+        PI * (a * a + b * b) - two_discs(a, b, d)
+    }
+}
+
+/// The volume of a cone, `foot` and `top` its radii and `height` its height, less upright round
+/// `notches` through its top, each (distance from the axis, radius, floor), and moved in by
+/// `wall`, its foot left where it is: at each height the cone's disc less the lens it shares
+/// with each notch's, integrated between the heights where a lens starts or ends by the
+/// tanh-sinh rule, which takes the square roots there.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn notched_cone(foot: f64, top: f64, height: f64, notches: &[[f64; 3]], wall: f64) -> f64 {
+    let slope = (foot - top) / height;
+    let from = foot - wall * (1.0 + slope * slope).sqrt();
+    let high = height - wall;
+    let mut heights = vec![0.0, high];
+    for [d, r, floor] in notches
+        .iter()
+        .map(|&[d, r, floor]| [d, r + wall, floor - wall])
+    {
+        heights.push(floor);
+        heights.extend([d + r, d - r, r - d].map(|x| (from - x) / slope));
+    }
+    heights.retain(|z| (0.0..=high).contains(z));
+    heights.sort_by(f64::total_cmp);
+    let area = |z: f64| {
+        let r = from - slope * z;
+        let cut = |&[d, notch, floor]: &[f64; 3]| {
+            if z < floor - wall {
+                0.0
+            } else {
+                lens(r, notch + wall, d)
+            }
+        };
+        PI * r * r - notches.iter().map(cut).sum::<f64>()
+    };
+    let mut total = 0.0;
+    for span in heights.windows(2) {
+        let half = 0.5 * (span[1] - span[0]);
+        for i in -200..=200 {
+            let u = f64::from(i) * 0.016;
+            let q = 0.5 * PI * u.sinh();
+            let weight = 0.5 * PI * u.cosh() / q.cosh().powi(2);
+            total += 0.016 * weight * half * area(span[0] + half * (1.0 + q.tanh()));
+        }
+    }
+    total
+}
+
+/// solidcraft#38794: a cone with upright round notches in its top rim, shelled inward open at its
+/// foot. Where the notch's floor, moved in, runs out past the cone's side, moved in, both walls
+/// are carried on until they meet, over the notch's own wall moved in. They meet farther off than
+/// the wall is thick, as far as the notch reaches past the side over the cosine of its slope:
+/// 0.599 at a wall of 0.55. The cone's side was carried on by 0.55 alone, so the two met near
+/// the notch's sides and not half way, and every wall from there up was refused.
+///
+/// The volumes are the cone's less its notches, less the same with every wall moved in
+/// ([`notched_cone`]).
+#[test]
+#[allow(clippy::disallowed_methods)] // the turns place the test body, not ops geometry
+fn a_cone_with_notches_in_its_rim_is_hollowed_at_every_wall() {
+    all_fixes();
+    let small = [10.0_f64, 1.0, 12.0];
+    let big = [10.0_f64, 2.5, 12.0];
+    // the closed form itself: the issue's walls, worked out apart from this test
+    for (t, by_hand) in [(0.5, 1107.3886), (0.8, 1739.5558), (1.2, 2546.9853)] {
+        let left = |wall| notched_cone(18.0, 10.0, 20.0, &[big], wall);
+        assert!((left(0.0) - left(t) - by_hand).abs() < 1e-4, "wall {t}");
+    }
+    let mut wrong = Vec::new();
+    for (turn, notches) in [
+        (0.0_f64, vec![big]),
+        (1.1, vec![big]),
+        (PI, vec![big]),
+        (0.0, vec![small, big]),
+        (0.4, vec![big, big]),
+    ] {
+        for t in [0.4, 0.5, 0.55, 0.6, 0.8, 1.0, 1.2] {
+            // with the small notch, a wall of 1.2 is still refused, for a gap in another loop
+            if t > 1.0 && notches.contains(&small) {
+                continue;
+            }
+            let mut b = crate::make_cone([0.0; 3], 18.0, 10.0, 20.0).unwrap();
+            for ([d, r, floor], a) in notches.iter().zip([turn, turn + PI]) {
+                let tool = turned_cylinder([d * a.cos(), d * a.sin(), *floor], *r, 20.0);
+                b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            let foot = face(&b, &order(&b), |x| x.max().z.abs() < 1e-6);
+            let left = |wall| notched_cone(18.0, 10.0, 20.0, &notches, wall);
+            let want = left(0.0) - left(t);
+            let made = shell(&b, &order(&b), &[foot], -t).map(|()| volume(&b));
+            let sound = || b.check(crate::CheckLevel::All).unwrap().failures == 0;
+            if !matches!(made, Ok(v) if rel(v, want) < 1e-6 && sound()) {
+                let n = notches.len();
+                wrong.push(format!(
+                    "turn {turn}, {n} notches, wall {t}: {made:?}, want {want}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two steep cones whose notches' walls meet within a strip as wide as the wall. With every strip
+/// widened, both were refused; the wider strips are for a shell that is refused without them.
+///
+/// The volumes are the cone's less its notches, less the same with every wall but the foot moved
+/// in, integrated over upright lines on a grid of 0.006 whose steps end at the square notches'
+/// sides: good to 2e-5 of the volume.
+#[test]
+fn a_steep_cone_with_notches_keeps_the_walls_that_meet_already() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let one = cut(
+        crate::make_cone([0.0; 3], 13.277295829862194, 12.272343428726554, 18.0).unwrap(),
+        make_box(
+            [2.8275209104595467, 10.76334335989859, 11.540413714928262],
+            [3.3292339926962033, 3.4695031296056555, 80.0],
+        )
+        .unwrap(),
+    );
+    let two = cut(
+        cut(
+            crate::make_cone([0.0; 3], 14.369617634434988, 13.641718167090467, 12.0).unwrap(),
+            make_cylinder(
+                [-7.276513255604568, -10.679956915976524, 4.061937793621914],
+                2.8405626842159433,
+                80.0,
+            )
+            .unwrap(),
+        ),
+        make_box(
+            [5.945647457266656, 9.312200512939175, 4.378469206529956],
+            [2.5039884395152, 3.142596747514091, 80.0],
+        )
+        .unwrap(),
+    );
+    for (b, wall, want) in [(one, 1.4, 2451.3866), (two, 0.4, 666.699)] {
+        let foot = face(&b, &order(&b), |x| x.max().z.abs() < 1e-6);
+        shell(&b, &order(&b), &[foot], -wall).unwrap();
+        let got = volume(&b);
+        assert!(rel(got, want) < 5e-5, "wall {wall}: {got}, want {want}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    }
+}

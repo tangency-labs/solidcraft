@@ -5672,6 +5672,12 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#38794) An inward shell refused where its walls were carried on by
+/// strips as wide as the wall (`extend_walls_across`) is made again with the strips widened until
+/// they meet the walls across. That shell too is kept only where it lost no hollow and its wall
+/// is nowhere thinner than asked. It comes last, so a shell that builds without it is unchanged:
+/// a wider strip can also reach a wall that it should not.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5681,10 +5687,51 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.wall_strips.widen(false);
+    let first = shell_taking_short_walls(kernel, original, options, faces);
+    let carried_on = kernel.wall_strips.widen(false);
+    let refused = match first {
+        Err(e) if carried_on && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.wall_strips.widen(true);
+    let again = shell_taking_short_walls(kernel, original, options, faces);
+    kernel.wall_strips.widen(false);
+    match whole_shell(kernel, original, options, faces, again) {
+        Ok(Some(made)) => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
+    }
+}
+
+/// The shell `made` of `original`, `None` where it lost a hollow behind one of `faces` or its
+/// wall is thinner somewhere than asked.
+fn whole_shell(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    made: Result<SimpleShell>,
+) -> Result<Option<SimpleShell>> {
+    use crate::offset::wall_room::{opening_lost, wall_kept};
+    let made = made?;
+    let wall = -options.offset.distance;
+    let whole = !opening_lost(kernel, original, &made.shell, faces, wall)?
+        && wall_kept(kernel, original, &made.shell, faces, wall)?;
+    Ok(whole.then_some(made))
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the strips that carry its walls on as wide
+/// as the kernel says: with the short walls of its inset taken out, then left alone.
+fn shell_taking_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
@@ -5695,14 +5742,7 @@ pub fn shell_brep_simple_reporting(
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
-    let wall = -options.offset.distance;
-    let kept = again.and_then(|made| {
-        let shell = &made.shell;
-        let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
-        Ok(whole.then_some(made))
-    });
-    match kept {
+    match whole_shell(kernel, original, options, faces, again) {
         Ok(Some(made)) => Ok(made),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),

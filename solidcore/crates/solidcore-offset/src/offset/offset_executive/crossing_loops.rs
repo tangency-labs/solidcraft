@@ -117,6 +117,7 @@ use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped
 use crate::surface::surface::p1::{map_to_2d, zone_tol_3d};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, DeleteFaceOptions};
 use crate::topology::brep::p5::{make_edge_in_face, EdgeInFace};
@@ -4115,10 +4116,12 @@ impl OffsetExecutive {
     /// `f` that its loops wind round the other way and that lies within a wall
     /// ([`Self::under_an_opening`] false) on past the region: on a copy of the wall's
     /// surface, a strip beyond the stretch of the wall's edge that bounds the region, as
-    /// wide as the offset's wall. Where every stretch bounds an offset wall, the walls
-    /// end on the region's edges and do not meet; carried on, they pass through each
-    /// other above the region and the merge cuts them there (the strip is related to its
-    /// wall, which it continues, so the two are not intersected). What lies past the cut
+    /// wide as the offset's wall. A shell refused so is made again with the strips wide enough to
+    /// take them past the walls across the region's other stretches ([`strip_reaching`]).
+    /// Where every stretch bounds an offset wall, the walls end on the region's edges and do
+    /// not meet; carried on, they pass through each other above the region and the merge cuts
+    /// them there (the strip is related to its wall, which it continues, so the two are not
+    /// intersected). What lies past the cut
     /// is within the wall of the original and goes with the excess faces.
     ///
     /// # Errors
@@ -4137,7 +4140,22 @@ impl OffsetExecutive {
     ) -> Result<()> {
         let reach = self.offset_distance().abs();
         let tol_3d = self.approximation_tol_3d().max(b.tolerance()) * 10.0;
+        // the wall faces across each stretch, as they are before any strip is made
+        let mut across: Vec<Vec<FaceId>> = Vec::new();
         for &ss in chain {
+            let mut faces = Vec::new();
+            for wall in self.walls_across(original, b, f, at(stretches, ss)?.edgeuse)? {
+                faces.extend(edge::faces(b, wall, None)?);
+            }
+            across.push(faces);
+        }
+        for (place, &ss) in chain.iter().enumerate() {
+            let others: Vec<FaceId> = across
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != place)
+                .flat_map(|(_, faces)| faces.iter().copied())
+                .collect();
             let stretch = at(stretches, ss)?;
             let (from, to) = {
                 let curve = edge_curve(b, edge_of(b, stretch.edgeuse)?)?;
@@ -4163,10 +4181,12 @@ impl OffsetExecutive {
                         lo,
                         hi,
                         reach,
+                        &others,
                         notifications,
                     ))?
                     .flatten();
                     if let Some(strip) = strip {
+                        kernel.wall_strips.note();
                         for original_use in self.faceuse_to_faces.firsts(wf) {
                             self.faceuse_to_faces.relate_pair(original_use, strip)?;
                         }
@@ -4182,7 +4202,8 @@ impl OffsetExecutive {
     /// `[lo, hi]` of its edge `wall`, `reach` wide, on a copy of its surface: in UV, the
     /// edge use's trim curve over `[lo, hi]`, the same moved off the face by the UV step
     /// that measures `reach` on the surface at the middle, and the two lines between their
-    /// ends. `None` where the face has no edge use of `wall` or the step is not found.
+    /// ends. `None` where the face has no edge use of `wall` or the step is not found. `others`
+    /// are the wall faces it is to meet ([`strip_reaching`]).
     #[allow(clippy::too_many_arguments)] // the crossing routine's state
     fn wall_strip(
         &mut self,
@@ -4193,6 +4214,7 @@ impl OffsetExecutive {
         lo: f64,
         hi: f64,
         reach: f64,
+        others: &[FaceId],
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<Option<FaceId>> {
         let mut fu = present(face::upward_faceuse(b, wf)?, FACE_NO_FACEUSE)?;
@@ -4211,13 +4233,6 @@ impl OffsetExecutive {
         eu3::get_or_create_uv_trim_curve(kernel, b, edgeuse, false, false, true)?.status?;
         let uv = present(eu::uv_trim_curve(b, edgeuse)?.0.cloned(), EU_NO_UV)?;
         let same = eu::orientation(b, edgeuse)? == OrientType::Same;
-        // the wall's surface carried on past its sides, its parameters kept (a bounded
-        // surface can end where the wall does)
-        let surface = super::reach::extended_by_margin(
-            kernel,
-            present(b.face(wf)?.surface.as_ref(), FACE_NO_SURFACE)?,
-            2.0 * reach,
-        )?;
         let uv_at = |t: f64| -> Result<Point2> {
             let p = uv.evaluate_point(kernel, t)?;
             Ok(Point2::new(p.x, p.y))
@@ -4264,22 +4279,17 @@ impl OffsetExecutive {
             along_uv.add_point(tb.min());
             along_uv.add_point(tb.max());
         }
-        let nat = surface.natural_uv_domain_with_nurb(kernel)?;
-        let Some(max_step) = capped_strip_step(&along_uv, &nat, nu, nv) else {
+        let strip = StripPlace {
+            face: wf,
+            along: along_uv,
+            middle: m,
+            quarters: [uv_at(lo + 0.25 * (hi - lo))?, uv_at(lo + 0.75 * (hi - lo))?],
+            right: (nu, nv),
+        };
+        let Some((surface, step)) = strip_reaching(kernel, b, &strip, reach, others)? else {
             return Ok(None);
         };
-        let p = surface.evaluate_point(kernel, m)?;
-        let h = (1.0e-6 * (1.0 + m.x.abs().max(m.y.abs()))).min(0.5 * max_step);
-        let q = surface.evaluate_point(kernel, Point2::new(m.x + h * nu, m.y + h * nv))?;
-        let per_uv = p.distance(q) / h;
-        if !(per_uv.is_finite() && per_uv > 0.0) {
-            return Ok(None);
-        }
-        let raw_step = reach / per_uv;
-        if !(raw_step.is_finite() && raw_step > 0.0) {
-            return Ok(None);
-        }
-        let step = raw_step.min(max_step);
+        let nat = surface.natural_uv_domain_with_nurb(kernel)?;
         let (su, sv) = (nu * step, nv * step);
         let lift = |p: Point2| Point3::new(p.x + su, p.y + sv, 0.0);
         let flat = |p: Point2| Point3::new(p.x, p.y, 0.0);
@@ -4518,6 +4528,171 @@ impl OffsetExecutive {
         }
         Ok(true)
     }
+}
+
+/// (not upstream, solidcraft#38794) How many times [`strip_reaching`] doubles a strip's width.
+const STRIP_DOUBLINGS: usize = 5;
+
+/// Where a wall strip lies in its wall face's UV space ([`OffsetExecutive::wall_strip`]).
+struct StripPlace {
+    /// The wall face it carries on.
+    face: FaceId,
+    /// The box of the stretch it starts from.
+    along: crate::geom::extent2d::Extent2d,
+    /// The stretch's middle.
+    middle: Point2,
+    /// The stretch's points a quarter of the way from each end.
+    quarters: [Point2; 2],
+    /// The unit direction off the face at the middle.
+    right: (f64, f64),
+}
+
+/// The surface of the strip at `place`, its wall's carried on past its sides with its
+/// parameters kept (a bounded surface can end where the wall does), and the strip's UV step.
+///
+/// The step measures `reach`, the offset's wall. (not in the fork, solidcraft#38794) Two walls
+/// that leave the region at a flat angle to it meet farther off than that: a hole's floor and a
+/// cone's side, both offset, across the hole's offset, meet over the region's middle at the
+/// region's depth over the cosine of the side's slope. A strip that ends before is cut by the
+/// other wall near its ends alone, and the cavity stays open between them. So where the kernel
+/// says to widen them ([`crate::kernel::WallStrips`]) and a strip as wide as `reach` does not
+/// cross a surface of `others`, the wall faces across the region's other stretches, at its middle
+/// and quarters, its width is doubled until it does, at most
+/// [`STRIP_DOUBLINGS`] times or up to the surface's end. A strip that never does is `reach` wide.
+///
+/// `None` where the step is not found.
+///
+/// # Errors
+///
+/// Those of the surface's extension, the evaluations and the point solves.
+fn strip_reaching(
+    kernel: &Kernel,
+    b: &Brep,
+    place: &StripPlace,
+    reach: f64,
+    others: &[FaceId],
+) -> Result<Option<(Surface, f64)>> {
+    if !kernel.wall_strips.widened() {
+        let base = present(b.face(place.face)?.surface.as_ref(), FACE_NO_SURFACE)?;
+        return Ok(strip_surface(kernel, base, place, reach)?.map(|(s, step, _)| (s, step)));
+    }
+    let mut first = None;
+    let mut wide = reach;
+    for _ in 0..=STRIP_DOUBLINGS {
+        kernel.check_cancelled(OP)?;
+        let base = present(b.face(place.face)?.surface.as_ref(), FACE_NO_SURFACE)?;
+        let made = strip_surface(kernel, base, place, wide);
+        let (surface, step, capped) = match made {
+            Ok(Some(found)) => found,
+            // (only the width every strip has had must be there)
+            Ok(None) if first.is_some() => break,
+            Err(e) if first.is_some() && !e.is_cancelled() && !e.is_defect() => break,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // (where that cannot be told, the strip is as wide as it always was)
+        let crosses = match strip_crosses(kernel, b, &surface, place, step, wide, others) {
+            Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
+            Err(_) => return Ok(Some(first.unwrap_or((surface, step)))),
+            Ok(crosses) => crosses,
+        };
+        if crosses {
+            return Ok(Some((surface, step)));
+        }
+        first.get_or_insert((surface, step));
+        if capped || others.is_empty() {
+            break;
+        }
+        wide *= 2.0;
+    }
+    Ok(first)
+}
+
+/// [`strip_reaching`]'s surface and step for a strip `reach` wide, and whether the step is held
+/// to the surface's end.
+fn strip_surface(
+    kernel: &Kernel,
+    base: &Surface,
+    place: &StripPlace,
+    reach: f64,
+) -> Result<Option<(Surface, f64, bool)>> {
+    let surface = super::reach::extended_by_margin(kernel, base, 2.0 * reach)?;
+    let (m, (nu, nv)) = (place.middle, place.right);
+    let nat = surface.natural_uv_domain_with_nurb(kernel)?;
+    let Some(max_step) = capped_strip_step(&place.along, &nat, nu, nv) else {
+        return Ok(None);
+    };
+    let p = surface.evaluate_point(kernel, m)?;
+    let h = (1.0e-6 * (1.0 + m.x.abs().max(m.y.abs()))).min(0.5 * max_step);
+    let q = surface.evaluate_point(kernel, Point2::new(m.x + h * nu, m.y + h * nv))?;
+    let per_uv = p.distance(q) / h;
+    if !(per_uv.is_finite() && per_uv > 0.0) {
+        return Ok(None);
+    }
+    let raw_step = reach / per_uv;
+    if !(raw_step.is_finite() && raw_step > 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((
+        surface,
+        raw_step.min(max_step),
+        raw_step >= max_step,
+    )))
+}
+
+/// Whether the strip at `place` on `surface`, `step` wide in UV and `reach` in space, passes
+/// through the surface of one of `others` at the middle and both quarters of its stretch: its two
+/// sides lie on opposite sides of that surface. A side that cannot be told is not crossed.
+fn strip_crosses(
+    kernel: &Kernel,
+    b: &Brep,
+    surface: &Surface,
+    place: &StripPlace,
+    step: f64,
+    reach: f64,
+    others: &[FaceId],
+) -> Result<bool> {
+    let mut carried = Vec::new();
+    for &other in others {
+        let base = present(b.face(other)?.surface.as_ref(), FACE_NO_SURFACE)?;
+        carried.push(super::reach::extended_by_margin(kernel, base, 2.0 * reach)?);
+    }
+    let (nu, nv) = place.right;
+    let [first, last] = place.quarters;
+    for near in [first, place.middle, last] {
+        let far = Point2::new(near.x + step * nu, near.y + step * nv);
+        let ends = [
+            surface.evaluate_point(kernel, near)?,
+            surface.evaluate_point(kernel, far)?,
+        ];
+        let mut crossed = false;
+        for other in &carried {
+            let mut sides = [0.0_f64; 2];
+            for (side, p) in sides.iter_mut().zip(ends) {
+                *side = side_of_surface(kernel, other, p)?.unwrap_or(0.0);
+            }
+            let [from, to] = sides;
+            crossed = crossed || (from < 0.0 && to > 0.0) || (from > 0.0 && to < 0.0);
+        }
+        if !crossed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// How far `p` lies off `surface` along its normal at the point nearest to `p`; `None` where
+/// none is found or the surface has no normal there.
+fn side_of_surface(kernel: &Kernel, surface: &Surface, p: Point3) -> Result<Option<f64>> {
+    let domain = surface.natural_uv_domain_with_nurb(kernel)?;
+    let nearest =
+        surface.drop_point::<NoObject>(kernel, p, &domain, &DropPointOptions::default())?;
+    if !nearest.success {
+        return Ok(None);
+    }
+    let on = surface.evaluate_point(kernel, nearest.result_uv)?;
+    let normal = surface.evaluate_normal(kernel, nearest.result_uv, Side::Left, Side::Left)?;
+    Ok(normal.unitize().ok().map(|n| (p - on).dot(n)))
 }
 
 /// Largest positive UV step along `(nu, nv)` for which shifting `along_uv` by `(nu * step, nv * step)`

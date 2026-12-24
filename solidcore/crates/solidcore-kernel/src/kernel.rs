@@ -587,6 +587,35 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#38794): whether the strips that carry an inset's walls
+/// on past a region of a face are widened until they meet the walls across it, and whether any
+/// strip was made. Only a shell asks for it: one that was refused with strips as wide as its wall
+/// is made again with them widened.
+#[derive(Debug, Default)]
+pub struct WallStrips {
+    widened: Cell<bool>,
+    made: Cell<bool>,
+}
+
+impl WallStrips {
+    /// Whether they are widened.
+    #[must_use]
+    pub fn widened(&self) -> bool {
+        self.widened.get()
+    }
+
+    /// Notes that one was made.
+    pub fn note(&self) {
+        self.made.set(true);
+    }
+
+    /// Widens them from here on, or not. Whether one was made since this was last called.
+    pub fn widen(&self, widen: bool) -> bool {
+        self.widened.set(widen);
+        self.made.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -2891,6 +2920,8 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// How wide the strips are that carry an inset's walls on ([`WallStrips`]).
+    pub wall_strips: WallStrips,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3105,6 +3136,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            wall_strips: WallStrips::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3251,6 +3283,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            wall_strips: WallStrips::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
