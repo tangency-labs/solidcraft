@@ -3430,6 +3430,42 @@ fn a_floor_round_a_hair_smaller_than_the_upright_ones_builds() {
     }
 }
 
+/// The first two pockets above (#38397) in smaller blocks, shelled open at the bottom: the wall
+/// runs round the pocket and its corners, whose tori end in circles of 1e-4. The surface kept past
+/// such a circle's end was too short to tell from a pole, and the check refused the shell. The
+/// cavity is the block smaller by the wall at its sides and top less the pocket larger by it.
+#[test]
+fn a_pocket_whose_floor_round_is_a_hair_smaller_is_shelled() {
+    for (corner, size, wall, upright, floor, thickness, degrees) in [
+        ([422.365, -43.95, -341.868], [104.255, 170.301, 68.377], 50.378, 19.528_189_6, 19.528, 1.0, 0.0),
+        ([-176.555, 17.591, 465.689], [174.217, 221.658, 208.329], 30.418, 33.687_055_8, 33.687, 2.0, 7.643_709_1),
+    ] {
+        let axis = [-0.87, -0.95, -0.29];
+        let pocket = KnifeEdgePocket { corner, size, wall, axis, degrees, upright, floor };
+        let mut s = Session::default();
+        pocket.build(&mut s);
+        let bottom = pocket.turned([size[0] / 2.0, size[1] / 2.0, -wall]);
+        run(&mut s, "solid.shell", json!({"faces": [bottom], "thickness": thickness, "body": "A"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{floor}: {:?}", s.model.results);
+        let state = s.model.state();
+        let body = &state.bodies.first().unwrap().body;
+        assert!(body.validity().is_empty(), "{floor}: {:?}", body.validity());
+        // the cavity as such a block: the pocket's walls and floor out by the thickness, the
+        // block's sides and top in by it, its open bottom where it was
+        let cavity = KnifeEdgePocket {
+            size: [size[0] + 2.0 * thickness, size[1] + 2.0 * thickness, size[2]],
+            wall: wall - 2.0 * thickness,
+            upright: upright + thickness,
+            floor: floor + thickness,
+            ..pocket
+        };
+        let ([w, l, _], m) = (cavity.size, cavity.wall);
+        let want = pocket.volume() - cavity.volume() - (w + 2.0 * m) * (l + 2.0 * m) * thickness;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-8, "{floor}: {got}, expected {want}");
+    }
+}
+
 /// The pocket of #32353 at 1000 times the size, turned and moved 230 m off, its uprights rounded
 /// 0.0001 wider than its floor. At one corner the straight round's end lies 1.5e-3 off the section
 /// of the torus beside it, which only the blend's second, looser try takes, its trims meeting at

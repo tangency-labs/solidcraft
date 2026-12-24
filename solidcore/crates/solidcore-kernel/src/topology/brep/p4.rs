@@ -2868,6 +2868,25 @@ mod tests {
         }
     }
 
+    /// (not upstream, solidcraft#38397) A bound runs on past its knot until the pole is gone: with
+    /// the pole up to 0.01 past the knot 1 and a snapping tolerance of 0.001, to 0.016 (four
+    /// doublings), at a low end the same way down; never past the surface's own end; and where
+    /// the pole stays all the way, or the first step already clears it, the tolerance past it.
+    #[test]
+    fn a_bound_runs_on_past_its_knot_until_the_pole_is_gone() {
+        let short = |clear: f64| move |end: f64| Ok((end - 1.0).abs() < clear);
+        for (low, limit, clear, want) in [
+            (false, 2.0, 0.01, 1.016),
+            (true, 0.0, 0.01, 0.984),
+            (false, 1.012, 0.01, 1.012),
+            (false, 1.005, 0.01, 1.001),
+            (false, 2.0, 0.0005, 1.001),
+        ] {
+            let end = run_on_past_a_pole(1.0, 0.001, low, limit, short(clear)).unwrap();
+            assert!((end - want).abs() < 1e-12, "{low} {limit} {clear}: {end}");
+        }
+    }
+
     /// (not upstream) A plane shrunk to a face narrower in v than test #6's tolerance for two
     /// iso lines (two zone tolerances, 2e-5) keeps its own v bounds and is still trimmed in u,
     /// so its opposite boundaries stay apart and test #6 passes; a face wide both ways is
