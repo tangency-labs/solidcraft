@@ -58,7 +58,7 @@ pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap
 
 /// A note about a part that came in as a body (what was read is there, with this flaw).
 pub fn body_kind(kind: IssueKind) -> bool {
-    !lost_kind(kind) && kind != IssueKind::File
+    !lost_kind(kind) && !matches!(kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed)
 }
 
 /// A note about a part that is not in the design.
@@ -67,7 +67,7 @@ pub fn lost_kind(kind: IssueKind) -> bool {
 }
 
 /// The (import feature, STEP item) pairs a body's faces were read from.
-fn imported_items(body: &kernel::Body) -> BTreeSet<(u64, u64)> {
+pub(crate) fn imported_items(body: &kernel::Body) -> BTreeSet<(u64, u64)> {
     body.face_sources()
         .into_iter()
         .flatten()

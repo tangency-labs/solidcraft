@@ -23,6 +23,7 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
 use solidcore::kernel::Kernel;
+use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
 use solidcore::query::face::p1::calculate_bounding_box;
 use solidcore::surface::from_parameters::from_parameters;
@@ -378,9 +379,11 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
 
 /// Both parts, `side` making each side's sheet (`true`: turned over, for the back). A body
 /// that is no manifold solid is [`Error::NotSolid`]; a side left empty is `None`, and with
-/// `whole` so is a part that is no manifold solid: a slice with a sheet that only nicks a
-/// region behaves as a difference, leaving the sheet's piece as a slit in the body and a
-/// lamina on the other side, which is no cut.
+/// `whole` so is a part that is neither a manifold solid nor closed solids touching along
+/// edges or at vertices (as when a tool is tangent to a face of the body and pinches one side
+/// into two wedges sharing the tangent line): a slice with a sheet that only nicks a region
+/// behaves as a difference, leaving the sheet's piece as a slit in the body and a lamina on
+/// the other side, which is no cut.
 fn both_sides(
     k: &mut Kernel,
     body: &Body,
@@ -404,7 +407,8 @@ fn both_sides(
     let [Some(back), Some(front)] = parts else {
         return Ok(Ok(None));
     };
-    if whole && !(is_manifold_solid(&back)? && is_manifold_solid(&front)?) {
+    let closed = |b: &Brep| Ok(is_manifold_solid(b)? || brep_is_closed_touching_solids(b)?);
+    if whole && !(closed(&back)? && closed(&front)?) {
         return Ok(Ok(None));
     }
     Ok(Ok(Some((back, front))))
@@ -412,11 +416,13 @@ fn both_sides(
 
 /// The manifold solid `body` cut in two by `tool`: the part behind the surface (its normal
 /// points away) and the part in front, each closed by the tool's piece inside the body and
-/// each possibly several solids. A tool that closes on itself (a sphere, a whole torus) cuts
-/// the body into the part inside it and the part outside. An open tool that misses leaves both
-/// parts the whole body; a closed tool that misses leaves nothing inside it, so it gives `None`.
-/// `None` when a side is left empty, or when the tool ends inside the body: it only nicks it,
-/// and a part that is no manifold solid is no cut. `body` is unchanged.
+/// each possibly several solids (which may touch along an edge or at a vertex where the tool
+/// is tangent to a face of the body). A tool that closes on itself (a sphere, a whole torus)
+/// cuts the body into the part inside it and the part outside. An open tool that misses leaves
+/// both parts the whole body; a closed tool that misses leaves nothing inside it, so it gives
+/// `None`. `None` when a side is left empty, or when the tool ends inside the body: it only
+/// nicks it, and a part that is neither a manifold solid nor closed touching solids is no cut.
+/// `body` is unchanged.
 ///
 /// # Errors
 /// [`Error::NotSolid`] for a body that is no manifold solid; the kernel's errors (a tool it
@@ -548,6 +554,188 @@ pub fn split_body_by_sheet(
         },
     )??;
     Ok(r.map(|(b, f)| (Body::new(b), Body::new(f))))
+}
+
+/// Why a face tool's side can't be continued ([`Reached::Refused`]).
+pub use solidcore::surface::reach::NotContinued;
+
+/// The most times [`face_tool`] adds the sides a continuation runs along: a box has four.
+const MAX_SIDE_ROUNDS: usize = 4;
+
+/// A face tool as a split takes it ([`face_tool`]): the face's own surface over its own box,
+/// continued straight past the sides where a cut by it ends inside what it cuts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceTool {
+    /// The tool as chained pieces, for cutting faces: the face's own surface over its own box
+    /// (the tool as given, first), then each strip and corner of the continuation as its own
+    /// surface. A cut inside the box is made by the face's surface itself, and its edges end
+    /// where the box does.
+    pub pieces: Vec<Tool>,
+    /// The tool as one surface, for slicing a solid: the continued surface over its whole box,
+    /// which over the face's box is the face's surface within [`FaceTool::source`] (its net
+    /// kept bit for bit where that is 0).
+    pub whole: Tool,
+    /// How far each side of the face's box was continued, in
+    /// [`solidcore::surface::side::BoxSide::ALL`]'s order (`None`: not continued).
+    pub reach: [Option<f64>; 4],
+    /// How far [`FaceTool::whole`] over the face's box is from the face's surface: 0 where the
+    /// net is kept bit for bit; a rational net whose end weights differ in ratio may move, by at
+    /// most a quarter of the target's tolerance ([`solidcore::surface::reach::Continued::source`]).
+    /// [`FaceTool::pieces`] start with the face's own surface either way.
+    pub source: f64,
+}
+
+/// What [`face_tool`] makes of a face tool.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reached {
+    /// No side needs continuing: the tool as given (an unbounded surface runs on by itself;
+    /// a bounded one whose sides meet the target only on its rim, or not at all, or only
+    /// where its surface closes on itself, as along a closed tube's seam).
+    AsItIs,
+    /// Continued past the sides that needed it: at least one ([`FaceTool::reach`]).
+    Continued(Box<FaceTool>),
+    /// A side needs continuing and can't be: why.
+    Refused(NotContinued),
+}
+
+/// `tool` (a face's surface over its own box) as a split of record faces `faces` of `target`
+/// takes it (every face where `faces` is empty), with `solid` a solid whose inside counts:
+/// continued straight past each side of its box whose iso-curve meets the target's inside,
+/// until that side has left the target's box ([`solidcore::query::tool_reach`] for the sides,
+/// [`solidcore::surface::reach`] for the kernel's one Ruled extension). After a side is
+/// continued, the sides beside it run along the new strip: they are asked again on the
+/// continued surface, and the run is made again from the face's own surface with every side
+/// that needs it, [`MAX_SIDE_ROUNDS`] times at most. Only a
+/// spline, whose box is bounded, is asked; any other kind is [`Reached::AsItIs`], and so is a
+/// spline the kernel can't make (the split refuses it as before).
+/// `target` is unchanged: the questions are asked of a copy.
+///
+/// # Errors
+/// [`Error::Argument`] for a face past the record's list; the kernel's errors.
+pub fn face_tool(
+    tool: &Tool,
+    target: &Body,
+    order: &Order,
+    faces: &[usize],
+    solid: bool,
+) -> Result<Reached> {
+    use solidcore::query::tool_reach::{faces_box, sides_meeting, Target};
+    use solidcore::surface::reach::continued_across;
+    use solidcore::surface::side::BoxSide;
+    // A placed revolution is made from its face's form, not from its record alone, so it is
+    // taken as it reaches (a follow-up: continue it on its face's NURBS form).
+    if !matches!(
+        tool.surface,
+        RecordSurface::Spline { .. } | RecordSurface::RationalSpline { .. }
+    ) {
+        return Ok(Reached::AsItIs);
+    }
+    let listed: Vec<FaceId> = faces
+        .iter()
+        .map(|f| order.faces.get(*f).copied().ok_or(Error::Argument))
+        .collect::<Result<_>>()?;
+    run_on("face_tool", &[("brep", target)], |k| {
+        let (mut a, picked) = {
+            let g = target.lock();
+            let listed = if listed.is_empty() {
+                brep_p1::faces(&g, None)?
+            } else {
+                listed
+            };
+            let (a, map) = brep_copy_mapped(k, &g)?;
+            let Some(picked) = copies_of(&map, &listed, EntityRef::Face, |e| match e {
+                EntityRef::Face(f) => Some(f),
+                _ => None,
+            }) else {
+                return Ok(Err(Error::Argument));
+            };
+            (a, picked)
+        };
+        let tol = a.tolerance();
+        // a tool the split can't make is refused there, as before: here it is left as it is
+        let m = match made(k, tool) {
+            Ok(m) => m,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(Ok(Reached::AsItIs)),
+        };
+        // the target's box: where a continuation has to leave
+        let region = match faces_box(k, &mut a, &picked) {
+            Ok(Some(region)) => region,
+            Ok(None) => return Ok(Ok(Reached::AsItIs)),
+            Err(e) => return Ok(Err(status(e))),
+        };
+        let mut sides = sides_meeting(
+            k,
+            &m.surface,
+            &mut Target {
+                brep: &mut a,
+                faces: &picked,
+                solid,
+            },
+            tol,
+        )?;
+        if sides.is_empty() {
+            return Ok(Ok(Reached::AsItIs));
+        }
+        let mut rounds = 0;
+        let c = loop {
+            let c = match continued_across(k, &m.surface, &sides, &region, tol)? {
+                Ok(c) => c,
+                Err(why) => return Ok(Ok(Reached::Refused(why))),
+            };
+            rounds += 1;
+            // the sides of the continued surface that still meet the target's inside: a side
+            // beside a strip runs along it now
+            let more = sides_meeting(
+                k,
+                &c.surface,
+                &mut Target {
+                    brep: &mut a,
+                    faces: &picked,
+                    solid,
+                },
+                tol,
+            )?;
+            let new: Vec<BoxSide> = more.into_iter().filter(|s| !sides.contains(s)).collect();
+            if new.is_empty() || rounds >= MAX_SIDE_ROUNDS {
+                break c;
+            }
+            sides.extend(new);
+        };
+        // every side asked was left (closed in its direction, a seam, or unbounded): nothing
+        // was continued, so the tool is as it is, not "continued" past no side
+        if c.reach.iter().all(Option::is_none) {
+            return Ok(Ok(Reached::AsItIs));
+        }
+        let record = |k: &Kernel, s: &Surface| -> solidcore::Result<Result<Tool>> {
+            let dom = s.natural_uv_domain_with_nurb(k)?;
+            let rf = solidcore::surface::face_surface::record_face(k, s, &dom)?;
+            Ok(match solidcore_convert::record_surface(rf.surface) {
+                Ok(surface) => Ok(Tool {
+                    surface,
+                    domain: rf.domain,
+                }),
+                Err(_) => Err(Error::Argument),
+            })
+        };
+        let whole = match record(k, &c.surface)? {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut pieces = vec![tool.clone()];
+        for p in &c.pieces {
+            match record(k, p)? {
+                Ok(t) => pieces.push(t),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(Reached::Continued(Box::new(FaceTool {
+            pieces,
+            whole,
+            reach: c.reach,
+            source: c.source,
+        }))))
+    })?
 }
 
 #[cfg(test)]

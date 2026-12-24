@@ -16,10 +16,12 @@
 # workflow (the `ci-merge` profile there). The reference tests and the doc tests run in the merge queue, on main and nightly, not
 # on pull requests (the fast lane, in Select checks); a break there is fixed forward on main. The
 # Windows jobs (D3D12 shaders and app startup) run nightly, and in the merge queue only for a group
-# that changes what they exercise. The wasm check and browser smoke (up to 45 minutes) run nightly and in
+# that changes what they exercise. Windows Clippy (windows-check.yml, cross-checked on Linux) runs for
+# every approved pull request, merge group and batch that changes code, so no change lands that does
+# not compile for Windows. The wasm check and browser smoke (up to 45 minutes) run nightly and in
 # the merge queue for a group that touches app dependencies, the web app, assets or the browser
-# tests, not on pull requests, so pull request CI stays fast. Dependency advisories run nightly
-# and on any pull request or merge group that changes Cargo.lock or a Cargo.toml. Only main saves the build caches; pull requests restore them.
+# tests, not on pull requests, so pull request CI stays fast. Dependency checks (advisories, bans, sources) run nightly
+# and on any pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml. Only main saves the build caches; pull requests restore them.
 # sccache is on a Blacksmith sticky disk that only main commits. So is each build job's target/
 # (WARM_TARGET below): every push to main builds them, a push the queue already tested without
 # running the tests (`warm`), and every other run starts from main's latest build and recompiles
@@ -39,12 +41,17 @@
 # Select checks, the format and repository checks and a quick compile. Adding the label (after
 # review) runs everything above, and every later push to the PR does too, except a push that only
 # merges main into a change that already passed (scripts/ci/main_merge.py): it carries that
-# result and runs the repository checks. Merge groups, the nightly run and Run workflow are not
-# pull requests and always run the full suite, except a merge group or batch of documentation only
-# (*.md and docs/, nothing a crate reads), which runs the repository checks only.
+# result and runs the repository checks. Merge groups and batches test what their diff reaches, as
+# a pull request does (scripts/ci/affected.py: the changed packages and their dependents, or the
+# whole workspace for a change that can reach every package), and a group that reaches no code runs
+# the repository checks only. The nightly run and Run workflow always run the full suite.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
 # Native Linux Clippy (see `checks`), and are skipped when either fails: the fix's push runs them.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
+# Adding `checks:refresh` or `render-tests` (render-tests also runs the GPU path tests) starts a
+# fresh run of the head like approved-for-ci, never carrying an earlier pass (scripts/ci/main_merge.py):
+# the way to refresh stale CI, or to add the GPU path tests, without a push. Before, only
+# approved-for-ci did, so these labels started a run with every check skipped.
 # GitHub cannot filter `labeled` events by label name, so any other label starts a run whose jobs
 # are all skipped; it gets its own concurrency group (below) so it never cancels the real run. Its
 # `ci` job still runs and reports the commit's real result (see the `ci` job): the merge queue
@@ -63,8 +70,8 @@
 # The release gate (release-gate.yml) calls this workflow (workflow_call) as a Run workflow with
 # cross-compilation on.
 # Every Linux job runs on Blacksmith's Ubuntu 24.04 runners (blacksmith-<N>vcpu-ubuntu-2404), sized
-# per job: 32 vCPU for the tests, 16 for Clippy, the GPU path tests, the archive build (nightly) and the merge queue's, 8 for compiles, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
-# The Windows shader job runs on Blacksmith's Windows Server 2025 runners (blacksmith-8vcpu-windows-2025);
+# per job: 32 vCPU for the tests, 16 for the GPU path tests, the archive build (nightly) and the merge queue's, 8 for Clippy (about 2 cores busy, but 20 GB of memory), compiles, the kernel's loopback tests, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
+# The Windows shader job runs on Blacksmith's Windows Server 2025 runners (blacksmith-16vcpu-windows-2025);
 # the Windows app is built there too, and only its startup smoke runs on windows-latest, which has a desktop session that presents frames.
 # Pull requests, forks included, the merge queue, pushes to main and the nightly run all use them:
 # the runners are ephemeral, fork runs get no secrets, and main saves the build caches that every
@@ -79,8 +86,8 @@ name: CI
 
 on:
   # Draft pull requests run no CI (see `changes`, `checks` and `ci`): it starts when the PR is
-  # marked ready for review, and on every push after that. `labeled` is there for approved-for-ci
-  # only (other labels are skipped, see the top of this file).
+  # marked ready for review, and on every push after that. `labeled` is there for approved-for-ci,
+  # checks:refresh and render-tests only (other labels are skipped, see the top of this file).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   # The merge queue: each queued group runs the full suite before it lands on main.
@@ -116,11 +123,11 @@ permissions:
 concurrency:
   # A new PR push replaces the old run. Only one run per group may wait, so a busy main would
   # cancel the waiting nightly (or a Run workflow) before it starts: they get groups of their own.
-  # A `labeled` event for any label but approved-for-ci does no work and must not cancel (or queue
-  # behind) the PR's real run, so it gets a group of its own; approved-for-ci replaces the
-  # unlabelled run with the full one.
+  # A `labeled` event for any label but approved-for-ci, checks:refresh or render-tests does no work
+  # and must not cancel (or queue behind) the PR's real run, so it gets a group of its own; those
+  # three replace the PR's run with a fresh one.
   # A re-run (attempt 2 or later, often of an older commit) gets a group of its own, so it never cancels the live run for the PR's current head.
-  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci' && format('-ignored-{0}', github.run_id) || '' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && !contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name) && format('-ignored-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -128,8 +135,11 @@ env:
   # The build jobs keep their target/ on a Blacksmith sticky disk, one per job:
   # <repository>-target-<job>-<this>. Main writes them (a warm build after every push, see
   # `warm`); every other run mounts a clone of main's latest and never writes back.
-  # scripts/ci/warm_target.py marks the files that differ from the tree the disk was built from,
-  # so Cargo rebuilds only those crates and their dependents. Change this to start every disk afresh.
+  # scripts/ci/warm_target.py gives every file the time its content reached the disk, so Cargo rebuilds
+  # only what was built before that, and its dependents. Change this to start every disk afresh.
+  # rust-cache cleans the target directory it knows before it saves, even with cache-targets off, which
+  # deleted our crates and the index from the disk after every change of dependencies: each of these
+  # jobs points it at target/not-cached, which does not exist.
   WARM_TARGET: target-v1
   # sccache's server stops after 10 idle minutes by default, so the statistics printed after
   # the tests (often longer than that) came from a new, empty server.
@@ -137,10 +147,11 @@ env:
 
 jobs:
   dependency-advisories:
-    # Nightly and by hand: advisories, bans and sources for everything. A pull request or merge
-    # group that changes Cargo.lock or a Cargo.toml (Select checks' `deps`) checks the advisories
-    # only, so a dependency with a known vulnerability is caught before it lands, not the next
-    # morning; other pull requests skip it. `ci` requires it whenever `deps` is true.
+    # Advisories, bans (including deny.toml's build-script allow-list) and sources, nightly, by
+    # hand, and on a pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml
+    # (Select checks' `deps`), so a dependency with a known vulnerability or a new build script is
+    # caught before it lands, not the next morning; other pull requests skip it. `ci` requires it
+    # whenever `deps` is true. docs/dependencies.md has the policy.
     name: Dependency advisories
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps == 'true') }}
@@ -152,19 +163,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install advisory scanner
         run: cargo install cargo-deny --version 0.20.2 --locked
+      # deny.toml denies unmaintained crates; they are reported, not fatal.
       - name: Check locked dependencies
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo deny --locked check --warn unmaintained advisories bans sources
-      # deny.toml denies unmaintained crates; like the nightly, they are reported, not fatal.
-      - name: Check advisories for the changed dependencies
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
-        run: cargo deny --locked check --warn unmaintained advisories
 
   changes:
     name: Select checks
     # Not on a draft: every other check needs this one, so they skip too. Not on a label other than
-    # approved-for-ci either (the same skip, for the same reason).
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci')
+    # approved-for-ci, checks:refresh or render-tests either (the same skip, for the same reason).
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name))
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
       contents: read
@@ -178,6 +185,8 @@ jobs:
       # The GPU path tests run (see the rule where it is computed). The job's `if` and the `ci` job's check both read this, so they cannot disagree.
       gpu: ${{ steps.paths.outputs.gpu }}
       full: ${{ steps.paths.outputs.full }}
+      # A kernel crate is tested: Kernel loopback tests.
+      loopback: ${{ steps.paths.outputs.loopback }}
       # Code changed on a pull request that has no approved-for-ci label yet: only Quick compile.
       quick: ${{ steps.paths.outputs.quick }}
       packages: ${{ steps.paths.outputs.packages }}
@@ -243,6 +252,9 @@ jobs:
           RELEASE_AUTHOR: bherbruck
           REPO: ${{ github.repository }}
           APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-for-ci') }}
+          # The label this run's `labeled` event added (checks:refresh or render-tests ask for a
+          # fresh run at the head, see `carried` below), else empty.
+          ADDED_LABEL: ${{ github.event.action == 'labeled' && github.event.label.name || '' }}
           REPO_ID: ${{ github.repository_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -272,22 +284,32 @@ jobs:
             packages=$(sed -n 's/^packages=//p' "$RUNNER_TEMP/ci-affected")
           }
           # Whether the NUL-separated paths in $1 (the diff $2) reach what the Windows D3D12 jobs
-          # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu), the app and its startup, the viewport's wgpu
-          # glue, the vendored egui, winit (its Windows event loop builds only there),
+          # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu),
+          # the app and its startup, the 3D view and its shaders (crates/viewport-gpu, crates/viewport-egui
+          # and any crate's .wgsl: how long they compile decides how soon the app shows a frame), the
+          # viewport's wgpu glue, the vendored egui, winit (its Windows event loop builds only there),
           # the title bar's hit test (the window chrome and the app bar's title-bar module, which
           # the app's Windows-only window procedure answers from), their scripts, the control
-          # server (its refusals, #10967), or a lockfile change that moves the graphics stack
-          # (wgpu, naga, egui, winit, windows). Pull requests and merge groups share it.
+          # server (its refusals, #10967), the code that sizes, moves and pops out windows, a changed
+          # line of app or crate code that names Windows (`cfg(windows)`, its APIs; not in tests), or
+          # a lockfile change that moves the graphics stack (wgpu, naga, egui, winit, windows). Pull
+          # requests and merge groups share it.
           windows_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
-                crates/gpu/*|crates/window-gpu/*|crates/ui-kit/src/window_chrome*|crates/ui-egui/src/titlebar.rs|vendor/winit/*|apps/solidcraft/*|crates/ui-egui/src/gpu.rs|vendor/egui/*|crates/control/src/server.rs) windows=true ;;
+                crates/gpu/*|crates/window-gpu/*|crates/viewport-gpu/*|crates/viewport-egui/*|crates/*.wgsl|crates/ui-kit/src/window_chrome*|crates/ui-egui/src/titlebar.rs|vendor/winit/*|apps/solidcraft/*|crates/ui-egui/src/gpu.rs|vendor/egui/*|crates/control/src/server.rs) windows=true ;;
+                crates/ui-kit/src/window_*|crates/control-egui/src/window.rs|crates/ui-egui/src/view_window*|crates/ui-egui/src/new_window.rs|crates/ui-egui/src/small_window.rs) windows=true ;;
                 tools/windows-*.ps1|.github/workflows/ci.yml|rust-toolchain*|.cargo/*) windows=true ;;
               esac
             done < "$1"
             if [ "$windows" = false ] && grep -qxz 'Cargo.lock' "$1" \
               && git diff "$2" -- Cargo.lock \
                 | grep -Eq '^[ +-]name = "(wgpu[a-z_-]*|naga|egui[a-z_-]*|eframe|winit|windows[a-z_-]*|d3d12)"'; then
+              windows=true
+            fi
+            # Read to the end (no -q): under pipefail, a grep that stops early fails a large diff.
+            if [ "$windows" = false ] && git diff "$2" -- 'apps/*.rs' 'crates/*.rs' ':!*tests*' \
+              | grep -E '^[+-].*(cfg.*windows|windows_sys|windows::)' > /dev/null; then
               windows=true
             fi
           }
@@ -303,8 +325,8 @@ jobs:
               esac
             done < "$1"
           }
-          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock or any
-          # Cargo.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
+          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock, any
+          # Cargo.toml or deny.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
           # crates below the apps, the web app, the vendored crates, the manifests and lockfile, the
           # toolchain and cargo config, and this workflow. #8227 put a native-only call in
           # crates/ui-egui and the merge queue passed it, because nothing built for wasm there.
@@ -312,7 +334,7 @@ jobs:
           deps_wasm_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
-                Cargo.lock|Cargo.toml|*/Cargo.toml) deps=true ;;
+                Cargo.lock|Cargo.toml|*/Cargo.toml|deny.toml) deps=true ;;
               esac
               case "$path" in
                 crates/*|apps/solidcraft-web/*|assets/*|xtask/*|vendor/*|solidcore/*|Cargo.lock|Cargo.toml|rust-toolchain*|.cargo/*|.github/workflows/ci.yml|docs/book/plugin-examples/*|docs/book/src/dev/plugins.md) wasm=true ;;
@@ -391,7 +413,10 @@ jobs:
             # The queue lands the very commit its merge_group run tested (Tickets' batches: the very
             # commit their batch/** push run tested). If that run passed, testing the push again
             # proves nothing new; otherwise (a merge that skipped the queue, or the API cannot
-            # answer) test everything.
+            # answer) test it. A release's batch (batch/*-release-jump) tests nothing (see
+            # release_batch), so its run does not count: the push after a release is main's canary,
+            # testing what the release changed (2026-12-20: 0.69.0's format fold broke a sheet test,
+            # its batch and main's push tested nothing, and every batch after it went red).
             # The API through curl and grep, which every runner image has.
             if [ -z "$cache_key" ]; then
               tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
@@ -400,7 +425,7 @@ jobs:
               if [ "${tested:-0}" -eq 0 ]; then
                 tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -c '"head_branch": *"batch/' || echo 0)
+                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
               fi
             fi
             # A release's version PR changes Cargo.lock (a cache key) and its batch already passed this very
@@ -413,7 +438,7 @@ jobs:
               if [ -n "$release" ]; then
                 tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -c '"head_branch": *"batch/' || echo 0)
+                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
                 if [ "${tested:-0}" -gt 0 ]; then
                   echo "Release $release: its batch already tested $PUSH_SHA; the cache key change ($cache_key) only rebuilds the caches."
                   cache_key=
@@ -435,10 +460,17 @@ jobs:
                 | grep -o '"head_sha": *"[0-9a-f]*"' | head -n 1 | grep -o '[0-9a-f]\{40\}') \
               && [ -n "$tested" ] && git merge-base --is-ancestor "$tested" "$PUSH_SHA" \
               && git diff --no-renames --name-only -z "$tested" "$PUSH_SHA" > "$RUNNER_TEMP/ci-paths" \
-              && select_packages "$RUNNER_TEMP/ci-paths" && [ "$full" != true ] && [ -z "$packages" ]; then
+              && select_packages "$RUNNER_TEMP/ci-paths" && [ "$full" != true ]; then
               # Nothing a build reads changed since the last push to this branch whose run passed (the
-              # push before may never have run: a newer push cancels a waiting one).
-              echo "$tested..$PUSH_SHA changes no code: repository checks only."
+              # push before may never have run: a newer push cancels a waiting one): repository checks.
+              # Else the packages it reaches (scripts/ci/affected.py), as a pull request would: an
+              # untested landing (a release, a merge outside the batcher) gets its native checks.
+              if [ -z "$packages" ]; then
+                echo "$tested..$PUSH_SHA changes no code: repository checks only."
+              else
+                echo "$tested..$PUSH_SHA was not tested by a batch: native checks for the affected packages: $packages"
+                native=true
+              fi
             else
               # Code changed (or the push can't be compared): main runs everything but Windows.
               # The merge queue ran Windows for the changes that reach it, and the nightly runs it
@@ -472,33 +504,29 @@ jobs:
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
               fi
-              # A group of documentation only (every path a *.md file or under docs/, the plugin
-              # example crates aside, and nothing scripts/ci/affected.py maps to a package): the
-              # repository checks only, as such a pull request gets. The full suite proves nothing new
-              # for it, and main's push after it only warms the caches.
-              docs_only=false
+              # The native checks test what the group's diff reaches, as on a pull request
+              # (scripts/ci/affected.py): the packages it changes and every package that depends on
+              # them, or the whole workspace for anything that can reach every package (Cargo.toml,
+              # Cargo.lock, ci.yml, scripts/, .cargo/, the vendored kernel, a path no package owns).
+              # The diff is every pull request in the batch and in any unlanded batch below it, so a
+              # change in one crate and its users in another are tested together. A group that
+              # reaches no code (documentation, packaging, the other workflows, the bots' scripts)
+              # runs the repository checks only, plus the wasm job when it touches the plugin guide
+              # or its examples. Main's push after the batch only warms the caches, and the nightly
+              # runs the whole suite whatever the batches selected.
               if [ -s "$RUNNER_TEMP/ci-paths" ]; then
-                docs_only=true
-                while IFS= read -r -d '' path; do
-                  case "$path" in
-                    docs/book/plugin-examples/*) docs_only=false ;;
-                    *.md|docs/*) ;;
-                    *) docs_only=false ;;
-                  esac
-                done < "$RUNNER_TEMP/ci-paths"
-              fi
-              if [ "$docs_only" = true ]; then
                 select_packages "$RUNNER_TEMP/ci-paths"
-                if [ "$full" != true ] && [ -z "$packages" ]; then
-                  echo "Documentation only: repository checks only, no native jobs."
-                  native=false
-                  windows=false
-                  gpu_paths=false
-                  deps=false
-                  wasm=false
-                fi
+              fi
+              if [ "$full" != true ] && [ -z "$packages" ]; then
+                echo "No code changed: repository checks only, no native jobs."
+                native=false
+                windows=false
+                gpu_paths=false
+                deps=false
                 full=true
                 packages=
+              elif [ "$full" != true ]; then
+                echo "Native checks for the affected packages: $packages"
               fi
             else
               windows=true
@@ -558,7 +586,7 @@ jobs:
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ci-paths"
             # Computed as for a merge group, then turned off below (the fast lane).
             windows_paths "$RUNNER_TEMP/ci-paths" "$BASE_SHA...$HEAD_SHA"
-            # The advisories run on the pull request itself (it builds nothing of ours: about two minutes, most of it installing cargo-deny);
+            # The dependency checks run on the pull request itself (they build nothing of ours: about two minutes, most of it installing cargo-deny);
             # the wasm build and browser smoke wait for the merge queue (and the nightly), so pull
             # request CI stays fast.
             deps_wasm_paths "$RUNNER_TEMP/ci-paths"
@@ -574,10 +602,11 @@ jobs:
           # The reference tests replay recipes through solidcraft-cli: needed when it, or anything
           # it depends on, is selected.
           oracle=$native
-          if [ "$EVENT_NAME" = pull_request ] && [ "$full" != true ]; then
+          if { [ "$EVENT_NAME" = pull_request ] || [ "$EVENT_NAME" = merge_group ]; } && [ "$full" != true ]; then
             case " $packages " in *" solidcraft-cli "*) ;; *) oracle=false ;; esac
           fi
-          # The pull request fast lane: Windows, the reference tests and the doc tests run on main
+          # The pull request fast lane: the Windows app and shader jobs (Windows Clippy does run), the
+          # reference tests and the doc tests run on main
           # (and the nightly), not on every pull request push; a break there is fixed forward on
           # main. Over three days of pull requests the doc tests were the only failing job 3 times
           # in about 7,900 runner-minutes, and the reference tests never were.
@@ -601,8 +630,14 @@ jobs:
           # result before it lands. Over 11 hours on 2026-11-26, 827 pull request runs covered 524
           # heads: one full run per head is the goal. Over three days, 872 of 1,241 such merges brought in nothing that
           # touched the pull request's files, and each restarted the whole run.
+          # Adding checks:refresh or render-tests asks for a fresh run of this head (on today's main,
+          # with the GPU path tests for render-tests), so it never carries an earlier pass.
           carried=
-          if [ "$EVENT_NAME" = pull_request ] && [ "$native" = true ]; then
+          case "$ADDED_LABEL" in
+            checks:refresh|render-tests) echo "$ADDED_LABEL added: a fresh run of this head, no carried result." ;;
+            *) carry_ok=true ;;
+          esac
+          if [ "$EVENT_NAME" = pull_request ] && [ "$native" = true ] && [ "${carry_ok:-}" = true ]; then
             carried=$(python3 -I scripts/ci/main_merge.py --base "$BASE_SHA" --head "$HEAD_SHA" --repo "$REPO" \
               --pr "$PR_NUMBER" --head-repo "$HEAD_REPO" --head-ref "$HEAD_REF" \
               --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" | sed -n 's/^carried=//p')
@@ -618,9 +653,11 @@ jobs:
           # on its release-<version> branch, with a tree that is exactly its merge base plus the version
           # bump and the format fold (scripts/ci/release_pr.py replays them; a title proves nothing). Its
           # merge batch runs alone and runs the full suite before it lands, so here only the repository
-          # checks run, and `Release version PR` marks the head for the merge tooling.
+          # checks run, and `Release version PR` marks the head for the merge tooling. A fold-only release
+          # PR (the version already on main, a late fold into it) is the same on a release-<version>-<what>
+          # branch; release_pr.py proves it folds something and nothing else.
           if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REPO" = "$REPO" ] && [ "$PR_AUTHOR" = "$RELEASE_AUTHOR" ] \
-            && [[ "$HEAD_REF" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            && [[ "$HEAD_REF" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?(-[a-z0-9][a-z0-9.-]*)?$ ]]; then
             release_pr=$(python3 -I scripts/ci/release_pr.py --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_REF" | sed -n 's/^release=//p')
             if [ -n "$release_pr" ]; then
               echo "Release $release_pr version PR: repository checks only; its merge batch runs the full suite."
@@ -706,8 +743,16 @@ jobs:
               *) gpu=true ;;
             esac
           fi
+          # The kernel's loopback tests: when the native checks test a kernel crate.
+          loopback=false
+          if [ "$native" = true ]; then
+            case "$full $packages " in
+              true\ *|*" solidcraft-kernel "*|*" solidcraft-kernel-solidcore "*) loopback=true ;;
+            esac
+          fi
           {
             echo "native=$native"
+            echo "loopback=$loopback"
             echo "gpu=$gpu"
             echo "windows=$windows"
             echo "oracle=$oracle"
@@ -743,7 +788,7 @@ jobs:
     name: Format and repository checks
     needs: changes
     # Not for a release's version PR (Select checks' `release_pr`): nothing runs for it but the marker.
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci') && needs.changes.outputs.release_pr == ''
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && (github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)) && needs.changes.outputs.release_pr == ''
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 75 || 25 }}
     steps: &repo-checks-steps
@@ -828,10 +873,16 @@ jobs:
           cargo xtask web-offline-test || echo "::warning title=Web app offline test failed (non-blocking, #14591)::cargo xtask web-offline-test failed; see this step's log. Tracked in #14591."
       - name: Affected-package selection self-test
         run: python3 -I scripts/ci/test_affected.py
+      - name: Build disk file times self-test
+        run: python3 -I scripts/ci/test_warm_target.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: Early start of the tests
+        run: python3 -I scripts/ci/test_early_tests.py
       - name: Release version PR detection self-test
         run: python3 -I scripts/ci/test_release_pr.py
+      - name: macOS change detection self-test
+        run: python3 -I scripts/ci/test_names_macos.py
       - name: SolidCore publish-list self-test
         run: python3 -I scripts/ci/test_solidcore_publish.py
       # Static acceptance recipes are checked on every non-draft CI run; tests/fixtures
@@ -885,6 +936,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: quick-compile
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -899,7 +951,7 @@ jobs:
     name: Native Linux Clippy
     needs: changes
     if: github.event_name == 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -922,6 +974,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-clippy
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -963,7 +1016,7 @@ jobs:
     name: Native Linux Clippy (queue and main)
     needs: changes
     if: github.event_name != 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: *clippy-steps
 
@@ -995,6 +1048,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-shared
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1075,6 +1129,70 @@ jobs:
       - name: Compiler cache statistics
         if: always()
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
+
+  # The kernel's tests of a registered kernel's path (`#[cfg(feature = "backend-loopback")]`, the
+  # router's and the adapter's) build only with that feature, so Native Linux tests never runs them.
+  # Only when a kernel crate is tested (Select checks' `loopback`): other pull requests pay nothing.
+  # A job of its own beside Native Linux tests: as a step at its end it added 7 minutes to every merge
+  # batch, most of them a build that keeps about 5 of that job's 32 vCPU busy. `-p` with the feature resolves
+  # other features than the workspace build, so nothing it builds could be shared with that job.
+  loopback-tests:
+    name: Kernel loopback tests
+    needs: [changes, checks, clippy]
+    # `warm`: as Native Linux tests, a push to main builds without running, to write the disk.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.loopback == 'true' || needs.changes.outputs.warm == 'true') }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
+    env:
+      # As in Native Linux tests.
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/merge-main
+      - name: Size parallel compiles to the job's memory
+        run: scripts/ci/build-jobs.sh
+      - uses: dtolnay/rust-toolchain@1.99.1
+      # target/ from main's last build (see WARM_TARGET); only main commits it.
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-${{ env.WARM_TARGET }}-loopback
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      - name: Mark what changed since the build directory's tree
+        run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+      # The registry and git checkouts only: target/ is on the disk above.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target/not-cached"
+          key: loopback-tests
+          cache-targets: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      # Its own nextest profile (`ci-features`, the `ci` filter).
+      - name: Run the kernel's loopback tests
+        env:
+          WARM: ${{ needs.changes.outputs.warm }}
+        run: |
+          tests=(-p solidcraft-kernel -p solidcraft-kernel-solidcore --features backend-loopback --lib --cargo-profile ci --locked)
+          if [ "$WARM" = true ]; then
+            cargo nextest run "${tests[@]}" --no-run
+            exit 0
+          fi
+          junit=target/nextest/ci-features/junit.xml
+          rm -f "$junit"
+          status=0
+          cargo nextest run "${tests[@]}" --profile ci-features --no-tests=pass || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main'
+        run: python3 -I scripts/ci/warm_target.py seal --target target
 
   tests:
     name: Native Linux tests
@@ -1159,6 +1277,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1177,13 +1296,7 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: |
-          cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
-          # The loopback step's build too (same flags and target directory as that step below): the
-          # disk's tree index claims everything on the disk was built from this tree, so a build the
-          # warm run skipped kept artefacts from an older tree that a later run took as fresh.
-          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
-            --features backend-loopback --lib --cargo-profile ci --locked --no-run
+        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1250,43 +1363,21 @@ jobs:
           # Test targets only (--lib --bins --tests): no example has tests, and building the
           # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
           # Clippy (--all-targets) still checks that every example compiles.
-          cargo nextest run "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
-            --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
+          filter="($base) & not ($excluded)"
+          if [ "$profile" = ci-merge ] && [ "$WARM_DISK" = true ]; then
+            # A batch runs the whole workspace: start the tests of the finished binaries while the
+            # last two crates still compile (about 3 minutes less, same tests).
+            python3 -I scripts/ci/early_tests.py run --profile "$profile" --filter "$filter" --junit "$junit" || status=$?
+          else
+            cargo nextest run "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
+              --ignore-default-filter -E "$filter" || status=$?
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           # The timings are uploaded from the `ci` profile's place, whichever profile ran.
           if [ "$profile" != ci ] && [ -f "$junit" ]; then
             mkdir -p "target/nextest/ci"
             cp "$junit" "target/nextest/ci/junit.xml"
           fi
-          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
-      # The kernel's tests of a registered kernel's path (`#[cfg(feature = "backend-loopback")]`, the
-      # router's and the adapter's) build only with that feature, so the step above never runs them.
-      # Only when a kernel crate is tested: other pull requests pay nothing. `-p` with the feature
-      # builds these two libraries again, not the workspace. Its own nextest profile (`ci-features`,
-      # the `ci` filter) keeps the step above's junit report, which the timings upload reads.
-      # It builds in its own directory on the target/ disk (target/loopback), which main's warm
-      # build above also builds: `-p` with the feature resolves other features than the workspace
-      # build, so these are other artefacts, and when only the workspace's were rebuilt the disk's
-      # tree index (scripts/ci/warm_target.py) made the older ones look fresh (batch/4598: solidcore-ops
-      # compiled against a solidcore-sweep from before #33205).
-      - name: Run the kernel's loopback tests
-        if: needs.changes.outputs.warm != 'true'
-        env:
-          FULL: ${{ needs.changes.outputs.full }}
-          PACKAGES: ${{ needs.changes.outputs.packages }}
-        run: |
-          if [ "$FULL" != true ]; then
-            case " $PACKAGES " in
-              *" solidcraft-kernel "*|*" solidcraft-kernel-solidcore "*) ;;
-              *) echo "No kernel crate is tested."; exit 0 ;;
-            esac
-          fi
-          junit=target/nextest/ci-features/junit.xml
-          rm -f "$junit"
-          status=0
-          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
-            --features backend-loopback --lib --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
-          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's
       # command registry, so this reads it from the CLI the test build made: the tests build the
@@ -1339,6 +1430,11 @@ jobs:
       - name: Compiler cache statistics
         if: always()
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
+      # What early_tests.py starts from in the next runs. Without it they only start later.
+      - name: Save the list of test binaries
+        if: success() && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: python3 -I scripts/ci/early_tests.py save
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
@@ -1730,7 +1826,9 @@ jobs:
     name: Windows D3D12 FXC shaders
     needs: [changes, checks, clippy]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
-    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-8vcpu-windows-2025' }}
+    # 16 vCPU: nearly all of this job is a compile from cold, which keeps 8 busy. On 8 it would be the last
+    # job of a merge batch to finish.
+    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-16vcpu-windows-2025' }}
     timeout-minutes: ${{ vars.CI_RUNNER_WINDOWS && 135 || 45 }}
     env:
       WGPU_BACKEND: dx12
@@ -1770,7 +1868,9 @@ jobs:
     name: Windows app build
     needs: [changes, checks, clippy]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
-    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-8vcpu-windows-2025' }}
+    # 16 vCPU: this job compiles everything from cold and keeps 8 busy from start to end. On 8 it was the
+    # last job of a merge batch to finish.
+    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-16vcpu-windows-2025' }}
     # Every run of this job compiles from cold (see the rust-cache step), usually in 23-29 minutes,
     # but a slow runner once took 35 minutes for the test step alone and the job hit 45 in a merge
     # batch, which then failed for nothing. Merge batches (batch/* pushes) get 90 minutes; pull
@@ -1800,8 +1900,11 @@ jobs:
           # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
           # within about 1.5 hours, long before the next night.
           save-if: false
-      - name: Backend order and probing on Windows
-        run: cargo test -p solidcraft --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests
+      # vfs::tests::hidden_beneath (solidcraft-io): only Windows hides `AppData` and opens a folder
+      # under other spellings of its name. One command for both packages: on its own, solidcraft-io
+      # resolves other dependency features and compiles 140 crates again (about 9 minutes).
+      - name: Backend order, probing and hidden folders on Windows
+        run: cargo test -p solidcraft -p solidcraft-io --lib --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests vfs::tests::hidden_beneath
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
@@ -1811,8 +1914,10 @@ jobs:
       # (3-4.5 minutes on this runner). ui-kit is selected too: the app reaches it only through
       # solidcraft-ui-egui outside its tests, and `--features dep/feature` reaches only a selected
       # package or a direct dependency, so without `-p solidcraft-ui-kit` the feature was dropped.
+      # solidcraft-io is selected because the test step selects it: its default features (no code of its
+      # own reads them) would differ otherwise, and it and all that uses it would compile again.
       - name: Build the app
-        run: cargo build -p solidcraft -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
+        run: cargo build -p solidcraft -p solidcraft-io -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app
@@ -1879,6 +1984,16 @@ jobs:
       # The rig's result-number check downloads main's recorded results (another run's artifacts).
       actions: read
 
+  # The workspace compiles and passes Clippy for Windows (cross-checked on Linux): with the native
+  # checks, and on every push to main that builds (`warm`), which keeps its target/ disk current.
+  windows-check:
+    name: Windows check
+    needs: [changes, checks, clippy]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
+    uses: ./.github/workflows/windows-check.yml
+    permissions:
+      contents: read
+
   # A build without the `usage-stats` feature (distribution packagers, universities; see
   # docs/privacy.md) compiles usage statistics out: the app and the web app build, and the app's
   # binary holds no trace of the endpoint.
@@ -1908,6 +2023,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: no-usage-stats
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1951,7 +2067,7 @@ jobs:
     # commit's real run instead: the merge queue reads `ci` from the newest run of a commit, so a
     # run without a passing `ci` would block a pull request that passed (#1850, #3182, #3252).
     name: ci
-    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
+    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, loopback-tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
@@ -1960,7 +2076,7 @@ jobs:
       actions: read
     steps:
       - name: Report the commit's real result (a run another label started)
-        if: github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci'
+        if: github.event.action == 'labeled' && !contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -2012,7 +2128,7 @@ jobs:
       # them. A push with the fix runs everything.
       - name: Report the pull request gate
         if: >-
-          github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci') &&
+          github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)) &&
           needs.changes.result == 'success' && needs.changes.outputs.release_pr == '' && (needs.checks.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.clippy.result))
         env:
           CHECKS: ${{ needs.checks.result }}
@@ -2023,7 +2139,7 @@ jobs:
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
           exit 1
       - name: Verify required checks
-        if: github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci'
+        if: github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)
         env:
           CHANGES: ${{ needs.changes.result }}
           # The pull request gate's copies, or the queue and main ones (see `checks`).
@@ -2047,6 +2163,8 @@ jobs:
           BUILD: ${{ needs.build-tests.result }}
           EVENT_NAME: ${{ github.event_name }}
           TESTS: ${{ needs.tests.result }}
+          LOOPBACK_RUN: ${{ needs.changes.outputs.loopback }}
+          LOOPBACK: ${{ needs.loopback-tests.result }}
           GPU_RUN: ${{ needs.changes.outputs.gpu }}
           GPU: ${{ needs.gpu-path-tests.result }}
           DOCS: ${{ needs.doc-tests.result }}
@@ -2054,6 +2172,7 @@ jobs:
           WINDOWS_FXC: ${{ needs.windows-fxc.result }}
           WINDOWS_BUILD: ${{ needs.windows-build.result }}
           WINDOWS_STARTUP: ${{ needs.windows-startup.result }}
+          WINDOWS_CHECK: ${{ needs.windows-check.result }}
           DEPS_RUN: ${{ needs.changes.outputs.deps }}
           ADVISORIES: ${{ needs.dependency-advisories.result }}
           WASM_RUN: ${{ needs.changes.outputs.wasm }}
@@ -2090,6 +2209,10 @@ jobs:
               test "$BUILD" = success
             fi
             test "$TESTS" = success
+            test "$WINDOWS_CHECK" = success
+          fi
+          if [ "$LOOPBACK_RUN" = true ]; then
+            test "$LOOPBACK" = success
           fi
           if [ "$SHARED_RUN" = true ]; then
             test "$SHARED" = success
@@ -2113,7 +2236,7 @@ jobs:
             test "$WINDOWS_BUILD" = success
             test "$WINDOWS_STARTUP" = success
           fi
-          # Cargo.lock or a Cargo.toml changed on a pull request or in a merge group.
+          # Cargo.lock, a Cargo.toml or deny.toml changed on a pull request or in a merge group.
           if [ "$DEPS_RUN" = true ]; then
             test "$ADVISORIES" = success
           fi
@@ -2247,7 +2370,7 @@ jobs:
         include:
           - check: fmt and clippy
             key: lint
-            runner: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+            runner: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
           - check: kernel rig
             key: rig
             runner: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
@@ -2443,7 +2566,7 @@ jobs:
       # The registry and git checkouts only: solidcore/bin (its target-dir) is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: "solidcore -> bin"
+          workspaces: "solidcore -> bin/not-cached"
           key: solidcore-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}

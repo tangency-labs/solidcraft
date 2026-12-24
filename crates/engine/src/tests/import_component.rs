@@ -321,6 +321,47 @@ fn a_material_name_cut_before_a_space_is_trimmed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A material name a STEP file states is made one a material library can carry: at most 128
+/// bytes, the ` (imported 1)` copy of a name at the limit included, and no control character. So
+/// `library.export` still writes the design.
+#[test]
+fn a_step_material_name_is_one_a_material_library_carries() {
+    let dir = temp_dir("material-bytes");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    let mut n = Session::default();
+    let mut material_of = |name: &str, density: &str, k: usize| {
+        let text = single
+            .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}')"))
+            .replace("POSITIVE_RATIO_MEASURE(7.85)", &format!("POSITIVE_RATIO_MEASURE({density})"));
+        let path = dir.join(format!("{k}.step")).to_string_lossy().to_string();
+        std::fs::write(&path, text).unwrap();
+        run(&mut n, "file.insert_step", json!({"path": path}));
+        let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+        n.doc.body_material(&last)
+    };
+    // 100 two-byte characters: 200 bytes.
+    let wide = "\\X2\\00E9\\X0\\".repeat(100);
+    let long = "x".repeat(128);
+    let made = [
+        material_of(&wide, "7.0", 1),
+        material_of(&long, "7.0", 2),
+        material_of(&long, "8.0", 3),
+        material_of(&long, "8.0", 4),
+        material_of("Oak\\X2\\0007\\X0\\wood", "0.7", 5),
+    ];
+    let copy = format!("{} (imported 1)", "x".repeat(115));
+    assert_eq!(made, ["é".repeat(64), long, copy.clone(), copy, "Oak wood".to_string()]);
+    assert_eq!(n.doc.user_materials.len(), 4, "the copy is made once");
+    let library = dir.join("materials.json").to_string_lossy().to_string();
+    run(&mut n, "library.export", json!({"path": library}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Physical materials go out as STEP material properties and come back (#25169): a Steel plate
 /// comes in as built-in Steel (7.85 g/cm³), a body of a design material as that material with its
 /// density, made in the new design (once, however often the file is inserted), and a body of the
@@ -421,6 +462,137 @@ fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     assert_eq!(shown_boxes(&again), file_boxes(&path));
     assert_eq!(again.doc.components.len(), 5);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30858: the design contains Asm, Asm uses Mid twice and Mid holds Leaf. Import adds a
+/// component for the file. Exporting that component should skip exactly the new design root.
+#[test]
+fn step_component_export_keeps_shared_parts_and_placements_across_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Session::default();
+    for name in ["Asm", "Mid", "Leaf"] {
+        run(&mut source, "component.create", json!({"name": name}));
+    }
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [2, 3, 4]}));
+    run(&mut source, "component.activate", json!({"component": "Asm"}));
+    run(&mut source, "occurrence.copy", json!({"component": "Mid", "translate": [30, 0, 0]}));
+    let mut path = dir.path().join("original.step");
+    run(&mut source, "file.export_step", json!({"path": path}));
+
+    let check = |path: &std::path::Path, count| {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.matches("PRODUCT(").count(), count, "{path:?}");
+        assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), count, "{path:?}");
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{path:?}");
+    };
+    check(&path, 4);
+    // The box and its copy 30 mm along X, in thousandths of a millimetre.
+    let boxes = [[2000, 3000, 4000, 12000, 13000, 14000], [32000, 3000, 4000, 42000, 13000, 14000]];
+    for round in 1..=4 {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        assert_eq!(shown_boxes(&s), boxes, "round {round}");
+        assert_eq!(s.doc.components.len(), 4);
+        let mid = s.doc.components.iter().find(|c| c.name == "Mid").unwrap();
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == mid.id).count(), 2);
+        if round == 1 {
+            let default = dir.path().join("default.step");
+            run(&mut s, "file.export_step", json!({"path": default}));
+            check(&default, 5);
+        }
+        path = dir.path().join(format!("round-{round}.step"));
+        let reply = run(&mut s, "file.export_step", json!({"path": path, "structure": "component", "stamp": true}));
+        assert!(reply["stamp"]["design_hash"].is_string());
+        check(&path, 4);
+        if round == 1 {
+            // #31153's `instance_suffix: false` applies to this export too: no occurrence name
+            // keeps its `:n` index.
+            let indexed = |path: &std::path::Path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                let index = |name: &str| name.rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                text.split("NEXT_ASSEMBLY_USAGE_OCCURRENCE('").skip(1).filter(|rest| rest.split('\'').next().is_some_and(index)).count()
+            };
+            let clean = dir.path().join("clean.step");
+            run(&mut s, "file.export_step", json!({"path": clean, "structure": "component", "instance_suffix": false}));
+            check(&clean, 4);
+            assert!(indexed(&path) > 0, "the default keeps the index");
+            assert_eq!(indexed(&clean), 0);
+        }
+    }
+    assert_eq!(file_boxes(&path.to_string_lossy()), boxes);
+}
+
+#[test]
+fn step_component_export_refuses_to_drop_bodies_placements_or_flat_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keep.step");
+    std::fs::write(&path, "previous export").unwrap();
+    let refuse = |s: &mut Session, mut params: Value| {
+        params["path"] = json!(path);
+        params["structure"] = json!("component");
+        let error = s.execute("file.export_step", &params).unwrap_err().to_string();
+        assert!(error.contains("structure"), "{params}: {error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous export");
+    };
+    let mut s = Session::default();
+    refuse(&mut s, json!({}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let body = s.world_state().unwrap().bodies[0].name.clone();
+    refuse(&mut s, json!({"bodies": [body]}));
+    refuse(&mut s, json!({"pmi": true}));
+    refuse(&mut s, json!({"persistent_face_names": true}));
+    refuse(&mut s, json!({"face_names": {(body.as_str()): {"F2:top": "inlet"}}}));
+    refuse(&mut s, json!({"named_selections": true}));
+    for mut params in [json!({"translate": [1, 0, 0]}), json!({"axis": [0, 0, 1], "angle": "90 deg"})] {
+        params["occurrence"] = part["occurrence"].clone();
+        run(&mut s, "occurrence.move", params);
+        refuse(&mut s, json!({}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [30, 0, 0]}));
+    refuse(&mut s, json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0]}));
+    refuse(&mut s, json!({}));
+}
+
+/// #26619 with #30858: `structure: component` writes the component's whole tree, so with a hidden
+/// body `visible_only` is refused instead of writing that body. With nothing hidden it changes
+/// nothing, and the default export still goes flat when a body is hidden.
+#[test]
+fn step_component_export_with_visible_only_refuses_a_hidden_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Shown"}));
+    let corner = json!([30, 0, 0]);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": "Hidden"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let read = |path: &str| {
+        let text = std::fs::read_to_string(path).unwrap();
+        (text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), text.matches("MANIFOLD_SOLID_BREP(").count())
+    };
+    let component = |visible_only| json!({"path": at("part.step"), "structure": "component", "visible_only": visible_only});
+    run(&mut s, "file.export_step", component(false));
+    let whole = read(&at("part.step"));
+    assert_eq!(whole.1, 2);
+    run(&mut s, "file.export_step", component(true));
+    assert_eq!(read(&at("part.step")), whole, "nothing hidden: the same file");
+
+    let hidden = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n.contains("Hidden")).unwrap();
+    run(&mut s, "browser.visibility", json!({"visible": false, "items": [hidden]}));
+    assert!(!s.body_visible(&hidden));
+    // The default export follows #26619: flat, without the hidden body.
+    run(&mut s, "file.export_step", json!({"path": at("flat.step"), "visible_only": true}));
+    assert_eq!(read(&at("flat.step")), (0, 1));
+    let error = s.execute("file.export_step", &component(true)).unwrap_err().to_string();
+    assert!(error.contains("`structure: component`") && error.contains("hidden"), "{error}");
+    assert_eq!(read(&at("part.step")), whole, "the refused export leaves the file as it was");
+    run(&mut s, "file.export_step", component(false));
+    assert_eq!(read(&at("part.step")), whole, "without the option, the hidden body too");
 }
 
 /// A board: a `resistor` component placed three times, its placements renamed `R1`, `R2` and
