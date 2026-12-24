@@ -56,6 +56,7 @@ use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::procedural_blend::exact::revolved_circle_torus;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p7::LOOP_GAP_ZONES;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -605,9 +606,14 @@ pub(crate) fn rolled_rail_turns_back(
 ///   tangent (turned back, square to it or between, [`leaves_off_e`]): P's boundary stops at
 ///   W, so P does not reach R (a foot round's contact circle turning back on P, or a boss's
 ///   bottom edge square to E);
-/// - R lies inside S (classified in S's interior, not on its boundary, within the body's
-///   tolerance), and no boundary edge of S crosses the open segment from W to R, the cap
-///   edge's place on S's plane ([`edge_clear_of_segment`]).
+/// - R lies inside S, and no boundary edge of S crosses the open segment from W to R, the cap
+///   edge's place on S's plane ([`edge_clear_of_segment`]). R is classified in S's interior,
+///   or on the edge of S that runs on from W, where that edge only passes R within its
+///   tolerance and is proved to run beyond the segment as the rail comes to it
+///   ([`runs_beyond_segment`], #33644: a foot round's edge leaves W along E's line, so it
+///   stays within its tolerance of R well past W). The second only where W is farther from R
+///   than a loop's gap closes ([`LOOP_GAP_ZONES`] of the body's tolerance): nearer, the
+///   corner's end at W is closed and the blend builds without the cap edge.
 /// - P is a plane, or a cylinder that holds E's line from W to R (every point of the segment
 ///   within the body's tolerance of it, [`Cylinder::holds_segment`], so the segment is one of
 ///   its rulings to that tolerance), so R, on E's line, lies on P's surface: of the rail's
@@ -793,9 +799,17 @@ pub(crate) fn rail_passes_side_edge_end(
             ..crate::query::face::p2::PointClassifyOptions::default()
         },
     )?;
-    if class.point_class() != PointClassType::Face {
-        return Ok(None);
-    }
+    // the edge of S that R is on within its tolerance, if any: which side of it R is on is
+    // decided below, not by the tolerance
+    let passing = match (class.point_class(), class.object()) {
+        (PointClassType::Face, _) => None,
+        (PointClassType::Edge, Some(EntityRef::Edge(n)))
+            if n != e && past > LOOP_GAP_ZONES * tol =>
+        {
+            Some(n)
+        }
+        _ => return Ok(None),
+    };
     // the cap edge from R to W on S: no boundary edge of S crosses it
     let normal = surface.evaluate_normal(
         k,
@@ -815,6 +829,11 @@ pub(crate) fn rail_passes_side_edge_end(
     };
     for edge_id in crate::topology::face::p4::edges(target, s_face, None, false, None)? {
         if !edge_clear_of_segment(k, target, edge_id, far, &frame)? {
+            return Ok(None);
+        }
+    }
+    if let Some(n) = passing {
+        if !runs_beyond_segment(target, n, far, &frame, contact)? {
             return Ok(None);
         }
     }
@@ -844,6 +863,34 @@ impl SegmentFrame {
         let v = p - self.w;
         (v.dot(self.along), v.dot(self.across))
     }
+}
+
+/// Whether the boundary edge `n` of S leaves W (the vertex `far`) on the other side of
+/// `frame`'s segment from the rail, whose point `contact` lies on S before the segment. For an
+/// edge proved to keep to one closed side of the segment's line ([`edge_clear_of_segment`]),
+/// its other end tells which side that is. S lies along the rail, and `n` bounds it there only
+/// beyond the segment, so the segment and its end R are in S, however near `n` passes them.
+/// `false` where `n` does not leave W, or where its other end or `contact` is not off the
+/// segment's line by more than the tolerance. NaN is not: the comparisons fail.
+///
+/// # Errors
+/// Those of the topology queries.
+fn runs_beyond_segment(
+    target: &Brep,
+    n: EdgeId,
+    far: VertexId,
+    frame: &SegmentFrame,
+    contact: Point3,
+) -> Result<bool> {
+    let other = match (edge::start_vertex(target, n)?, edge::end_vertex(target, n)?) {
+        (Some(start), Some(end)) if start == far && end != far => end,
+        (Some(start), Some(end)) if end == far && start != far => start,
+        _ => return Ok(false),
+    };
+    let (_, edge_side) = frame.coords(crate::topology::vertex::point(target, other)?);
+    let (_, rail_side) = frame.coords(contact);
+    Ok((edge_side > frame.tol && rail_side < -frame.tol)
+        || (edge_side < -frame.tol && rail_side > frame.tol))
 }
 
 /// Whether the boundary edge `edge_id` of S is proved not to cross the open segment of
