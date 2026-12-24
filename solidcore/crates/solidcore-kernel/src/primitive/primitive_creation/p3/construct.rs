@@ -81,7 +81,6 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
-use crate::nurbs::crv_tool::p2::KnotMap;
 use crate::nurbs::knots::Side;
 use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
