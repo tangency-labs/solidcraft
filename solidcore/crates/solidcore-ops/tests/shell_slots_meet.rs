@@ -490,3 +490,27 @@ fn a_shell_that_loses_one_of_the_hollows_under_its_open_face_is_refused() {
         assert!((v - 18_288.486_001).abs() < 1e-4, "{v}");
     }
 }
+
+/// Two slots on one floor at 9, 2 and 3 deep, that do not touch, in a 30 x 24 x 20 block shelled
+/// 1.2 with no face open (solidcraft#38534). By hand: each slot has 60 of its outline in the
+/// block, so the block is 14400 less 120 and 180, 14100. The hollow is 27.6 x 21.6 x 17.6 =
+/// 10492.416, less each slot grown by 1.2: the straight one covers 8.4 x 10 = 84 of it from 7.8
+/// to 12.2 (369.6), the slanted one 68.578735 from 7.8 to 13.2 (370.325), and the two do not
+/// meet. That is 9752.491, which leaves 4347.509.
+#[test]
+fn a_closed_shell_of_two_slots_apart_is_still_made() {
+    let straight = [[18.0, -10.0], [18.0, 10.0], [12.0, 10.0], [12.0, -10.0]];
+    let slanted = [
+        [6.791_958_365_377, 4.070_983_569_005],
+        [-1.305_754_361_363, 22.358_330_249_02],
+        [-6.791_958_365_377, 19.929_016_430_995],
+        [1.305_754_361_363, 1.641_669_750_98],
+    ];
+    let slots = [(straight, 9.0, 2.0), (slanted, 9.0, 3.0)];
+    let body = slotted([30.0, 24.0, 20.0], &slots);
+    assert!((body.volume(1e-10).unwrap() - 14_100.0).abs() < 1e-6);
+    let order = body.to_record().unwrap().1;
+    shell(&body, &order, &[], -1.2).unwrap();
+    let v = body.volume(1e-10).unwrap();
+    assert!((v - 4_347.509_169).abs() < 1e-5, "{v}");
+}
