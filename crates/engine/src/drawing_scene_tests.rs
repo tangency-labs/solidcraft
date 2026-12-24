@@ -13102,6 +13102,37 @@ fn reapplying_the_rule_keeps_marks_hidden_by_a_click_hidden() {
     assert!(s.execute("drawing.auto_center_mark.hide", &json!({"view": view, "at": [arm.x, arm.y]})).is_err(), "marks off");
 }
 
+/// A mark hidden at a point (#32487) and one hidden by the rim the sheet names (#34859) are the same
+/// thing: the view keeps the one rim, as drawings saved before the kinds do, it stays hidden once the
+/// file is reopened, and `include` brings it back by its rim or with `all`.
+#[test]
+fn a_mark_hidden_at_a_point_or_by_its_rim_is_saved_and_brought_back_the_same_way() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [25.0, 50.0]]);
+    let view = ids::encode(front);
+    let drawing = s.drawing("test").unwrap().id;
+    let crosses = |s: &mut Session| crosses_and_circles(&settled(s, sheet).scene, front).0.len();
+    let kept = |s: &Session| serde_json::to_value(&s.drawing("test").unwrap().view(front).unwrap().centre_marks).unwrap();
+    assert_eq!(crosses(&mut s), 2);
+    // The hole at (75, 50) is 1.5 mm across on paper at 1:2; its arm runs 2 mm past that.
+    let arm = paper_of(&s, sheet, front, Vec3::new(75.0, 0.0, 50.0)) + Vec2::new(2.5, 0.0);
+    let reference = serde_json::to_value(automatic_mark_at(&mut s, front, arm, 0.5).unwrap().unwrap().reference).unwrap();
+
+    run(&mut s, "drawing.auto_center_mark.hide", json!({"view": view, "at": [arm.x, arm.y]}));
+    let at_a_point = kept(&s);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "reference": reference}));
+    assert_eq!(kept(&s), at_a_point, "either way keeps the same");
+    assert_eq!(at_a_point, json!({"exclude": [reference]}), "its rim and nothing else");
+
+    let mut opened = reopened(&mut s, drawing, "hidden-mark.solidcraft");
+    assert_eq!((crosses(&mut opened), kept(&opened)), (1, at_a_point), "hidden in the file too");
+    run(&mut opened, "drawing.auto_center_mark.include", json!({"view": view, "reference": reference}));
+    assert_eq!(crosses(&mut opened), 2, "back by its rim");
+    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "drawing.auto_center_mark.include", json!({"view": view, "all": true}));
+    assert_eq!(crosses(&mut opened), 2, "back with all of them");
+}
+
 /// A hole edited past the view's largest radius loses its mark, and one edited back gets it again
 /// (#32487): the limit is read from the model each time the sheet is drawn.
 #[test]
