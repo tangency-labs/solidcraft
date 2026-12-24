@@ -492,6 +492,30 @@ beside a panel with no corner between them keeps the same gap. Main doesn't do t
 `clear_of_neighbours` keeps `|n_q - n_p| * gap / 2` from the panel's face, which is 0.707 of the gap at a
 square corner, so that the flange ends flush with the wall it stands on. Step 49 fixes it.
 
+### What builds, what warns and what is refused
+
+A sheet is a real part in 3D first. Whether it can be cut flat is a second question, and its answer
+never decides whether the part exists.
+
+| The part | What happens |
+|---|---|
+| Can't be laid flat | It builds, with a warning that it has no flat. A later feature (a rip, a cut, a split) can make it unfold, and the warning goes |
+| Lies flat, but its flat runs over itself | It builds, with a note that says where the flat overlaps |
+| Has walls that run through each other | The feature is refused, and the message names both walls and where they cross |
+| Has walls that only touch, as in a closed hem | It builds |
+| Overlaps another body | Allowed, as for any two bodies. Only walls of one body are checked against each other |
+
+The first two are real parts that need one more step before they can be cut. The third is not a part:
+one sheet can't be in one place twice. Built anyway, its solid passes through itself, its volume counts
+the shared metal twice, and later features fail on it. Main builds it and says nothing: a 100 x 40 mm
+plate of 2 mm with a 60 mm wall bent 135 degrees in from each long edge weighs in at 26,113 mm³, 400 mm³
+more than its metal, and a slot cut through the crossing is refused with "an operand self-intersects"
+(0.70.0).
+
+Nothing is changed in 3D to make a flat possible, either. Main's Convert and Recognize cut a slit as wide
+as the rule's gap down a closed tube, and give no message (0.70.0). The tube stays closed, with the
+warning, until the user rips it.
+
 ### The feature
 
 There is one `FeatureKind::Sheet`, with three parts, each optional:
