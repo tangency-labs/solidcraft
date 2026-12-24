@@ -12054,11 +12054,12 @@ impl Model {
     /// check beside the caller, on a copy, where it would build the refused feature again:
     /// certified, and then checked, which can take many times as long as the first build. It counts
     /// as a running check until it ends ([`Model::checking_features`]), and is settled as one: the
-    /// evaluation owed then takes what it made. `false` when the caller is to evaluate itself: it
-    /// waits for its checks ([`Model::set_background_checks`]), nothing would be built again, the
-    /// same refusal was tried beside it just before, or no thread could start.
+    /// evaluation owed then takes what it made. For a caller whose evaluations leave their checks
+    /// running ([`Model::set_background_checks`]). `false` when it is to evaluate itself: nothing
+    /// would be built again, the same refusal was tried beside it just before, or no thread could
+    /// start.
     pub fn retry_beside(&mut self, doc: &Arc<Document>) -> bool {
-        if !self.background_checks || self.no_cache || !self.feature_refusal_owed || !self.retries_refusals(doc) {
+        if self.no_cache || !self.feature_refusal_owed || !self.retries_refusals(doc) {
             return false;
         }
         let Some(at) = self.carried_refusal.as_ref().map(|c| (c.id, c.key)) else { return false };
