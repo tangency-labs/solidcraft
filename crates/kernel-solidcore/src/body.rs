@@ -1087,6 +1087,16 @@ pub const FACE_AREA_ACCURACY: f64 = 1e-8;
 /// 4.9 s for all of them); 1e-5 to 1e-3 were no faster (#34711).
 pub const FACE_CENTROID_ACCURACY: f64 = 1e-6;
 
+/// solidcore's answer for a face's area and centroid as [`Body::face_centroid`] gives it: `None`
+/// for a face of no area or one the kernel refuses to measure.
+fn read_centroid(found: solidcore_ops::Result<solidcore_ops::FaceCentroid>) -> Result<Option<(f64, Vec3)>> {
+    match found {
+        Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
+        Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
+        Err(e) => Err(ops_failure("face centroid", e)),
+    }
+}
+
 impl Body {
     /// Whether this body's lazily placed record has been moved: a placement's geometry was
     /// needed exactly ([`crate::ops::transform_matrix`]). Derived from the move's own state, so
@@ -4638,13 +4648,15 @@ impl Body {
         let (ops, order) = &*form;
         guard("faces", || {
             crate::watch::under_stop(|| {
-                (0..body.record.faces.len())
-                    .map(|index| {
+                body.face_centroids(&form)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, measured)| {
                         if crate::watch::stopped() {
                             return Err(KernelError::Stopped("face measurement cancelled".into()));
                         }
                         let unmeasured = FaceInfo { index, area: 0.0, centroid: Vec3::ZERO, plane_normal: None };
-                        let (area, centroid) = match body.face_centroid(index) {
+                        let (area, centroid) = match measured.unwrap_or_else(|| body.face_centroid(index)) {
                             Ok(Some(measured)) => measured,
                             Err(error @ KernelError::Stopped(_)) => return Err(error),
                             Ok(None) | Err(_) => return Ok(unmeasured),
@@ -4987,22 +4999,48 @@ impl Body {
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_CENTROID_ACCURACY) {
-            Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
-            Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
-            Err(e) => Err(ops_failure("face centroid", e)),
-        })?;
-        if let Some(c) = found
-            && let Ok(mut kept) = self.faces_measured.centroids.lock()
-        {
+        let found = guard("face centroid", || read_centroid(body.face_centroid(order, face_index, FACE_CENTROID_ACCURACY)))?;
+        if let Some(c) = found {
+            self.keep_centroid(face_index, c);
+        }
+        Ok(found)
+    }
+
+    /// [`Body::face_centroid`] of every face, in face order: those already kept, and the rest
+    /// measured together ([`solidcore_ops::Body::face_centroids`]: side by side on the kernel's
+    /// threads, each the same to the bit as measured alone) and kept. `None` for a face that call
+    /// gave no answer for (it was stopped, or a face's measurement panicked): ask for it alone.
+    fn face_centroids(&self, form: &OpsForm) -> Vec<Option<Result<Option<(f64, Vec3)>>>> {
+        let (body, order) = &**form;
+        let kept = self.faces_measured.centroids.lock().map(|kept| kept.clone()).unwrap_or_default();
+        let mut found: Vec<_> = (0..self.record.faces.len()).map(|i| kept.get(i).copied().flatten().map(|c| Ok(Some(c)))).collect();
+        let missing: Vec<usize> = found.iter().enumerate().filter(|(_, c)| c.is_none()).map(|(i, _)| i).collect();
+        if missing.is_empty() {
+            return found;
+        }
+        let Ok(measured) = body.face_centroids(order, &missing, FACE_CENTROID_ACCURACY) else { return found };
+        for (index, measured) in missing.into_iter().zip(measured) {
+            let measured = read_centroid(measured);
+            if let Ok(Some(c)) = measured {
+                self.keep_centroid(index, c);
+            }
+            if let Some(slot) = found.get_mut(index) {
+                *slot = Some(measured);
+            }
+        }
+        found
+    }
+
+    /// Keeps face `face_index`'s area and centroid for the next time it is asked for.
+    fn keep_centroid(&self, face_index: usize, centroid: (f64, Vec3)) {
+        if let Ok(mut kept) = self.faces_measured.centroids.lock() {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
             }
             if let Some(slot) = kept.get_mut(face_index) {
-                *slot = Some(c);
+                *slot = Some(centroid);
             }
         }
-        Ok(found)
     }
 
     /// The area of face `face_index` from its exact surface and trim (#22556): solidcore's
@@ -5397,6 +5435,21 @@ impl Body {
         Ok(n.map(|n| solidcraft_kernel_api::UnitNormal { value: n.value, bound: n.bound }))
     }
 
+    /// Side edge midpoints and radius for a full round, given the two
+    /// (wall, edge) pairs and end caps in record order.
+    ///
+    /// # Errors
+    /// A mesh, invalid indices or failure to query the exact body.
+    pub fn full_round_section(&self, walls: [(usize, usize); 2], caps: [usize; 2]) -> Result<Option<([Vec3; 2], f64)>> {
+        let [a, b] = walls;
+        let side = |(face, edge)| self.edge_line(edge).map(|line| (face, edge, line.direction.into()));
+        let (Some(first), Some(second)) = (side(a), side(b)) else { return Ok(None) };
+        let form = self.exact_form("full round")?;
+        let (body, order) = &*form;
+        let section = body.full_round_section(order, [first, second], caps).map_err(|e| ops_failure("full round", e))?;
+        Ok(section.map(|s| (s.points.map(Vec3::from), s.radius)))
+    }
+
     /// The rim of faces `faces`: the edges with a face of the set on one side only, in record
     /// order ([`solidcore_ops::Body::rim_edges`]). Empty when the faces close up on their own.
     ///
@@ -5677,6 +5730,33 @@ impl Body {
         let (body, order) = &*form;
         let c = body.closest_to_point(order, faces, edges, p).map_err(|e| ops_failure("closest to a point", e))?;
         Ok(c.map(members_closest))
+    }
+
+    /// A box for each edge that encloses its exact curve (the kernel's edge box, never a display
+    /// mesh), `None` for an edge with none ([`solidcore_ops::Body::edge_boxes`]). The body does
+    /// not change, so the boxes serve every [`Body::nearest_edge_by_boxes`] on it.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
+        let form = self.exact_form("edge boxes")?;
+        let (body, order) = &*form;
+        body.edge_boxes(order).map_err(|e| ops_failure("edge boxes", e))
+    }
+
+    /// The edge nearest `p` and its distance, as the least of the exact single-edge distances
+    /// ([`Body::closest_to_point`] on one edge), the lowest index at a tie, found by trying the
+    /// edges nearest their box first and stopping at the first whose box is farther than the best
+    /// distance so far ([`solidcore_ops::Body::nearest_edge`]). `boxes` are this body's
+    /// [`Body::edge_boxes`]. `solves` is raised by one for each exact edge distance solved.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for boxes that are not one per edge or a point that is not
+    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn nearest_edge_by_boxes(&self, boxes: &[EdgeBox], p: [f64; 3], solves: &mut usize) -> Result<Option<(usize, f64)>> {
+        let form = self.exact_form("nearest edge")?;
+        let (body, order) = &*form;
+        body.nearest_edge(order, boxes, p, solves).map_err(|e| ops_failure("nearest edge", e))
     }
 
     /// [`Body::closest_to_point`] of each of `points` against faces `faces`, in order, in one
@@ -6456,6 +6536,10 @@ fn edge_chord(e: &brep::Edge, chord: f64) -> f64 {
     }
     chord.min((b.diagonal() * 1e-3).max(1e-9))
 }
+
+/// A box enclosing an edge's exact curve, least corner then greatest; `None` where the kernel
+/// gives none ([`Body::edge_boxes`]).
+pub use solidcore_ops::EdgeBox;
 
 /// The curve an edge runs on, over the edge ([`Body::edge_curve`]): its parameter range from
 /// the edge's start vertex to its end vertex, and the curve's points and tangents in it. The
