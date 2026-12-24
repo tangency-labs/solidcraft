@@ -15067,11 +15067,13 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
 /// edge takes the new edge use" and the intersect with `LoopLeftOpen(SectorsDisagree)`,
 /// for every underside less than 1.8e-4 below the apex.
 ///
-/// At 0.00002 the whole ellipse is 3e-5 to 4e-5 wide. Its crossing of the cone's seam was
-/// moved to the ellipse's start, up to 2e-5 beside the seam, so the ellipse was not cut at the
-/// seam and its loop on the cone stayed open ("UVEdge/UVEdge Gap: too large U Dir gap"). How far
-/// the start lies from the seam depends on where the cone's spin about its own axis puts the
-/// seam, so the test turns it all the way round.
+/// At 0.00002 and 0.00005 the whole ellipse is 3e-5 to 1e-4 wide, and three steps lost it:
+/// the fitted trims of its arcs on the cone were up to 3e-4 off; its crossing of the seam was
+/// moved to its start, up to 2e-5 beside the seam, so its loop on the cone stayed open
+/// ("UVEdge/UVEdge Gap: too large U Dir gap"); and no ray at so small a rim could say where
+/// the tip's outside is ("Bad Infinite Region"). How far the start lies from the seam depends
+/// on where the cone's spin about its own axis puts the seam, so the test turns it all the
+/// way round.
 ///
 /// The cone (base radius 15, height 20: sin a = 3/5, cos a = 4/5) has its apex at
 /// (30, 20, 20) and its axis turned by the lean t about x. The plane a depth d below the apex
@@ -15104,7 +15106,7 @@ fn issue_34987_leaning_cone_apex_under_a_block_face_keeps_both_arcs() {
         (5, 0.087_155_742_747_658_17_f64, 0.996_194_698_091_745_5_f64),
         (20, 0.342_020_143_325_668_7, 0.939_692_620_785_908_4),
     ] {
-        for depth in [0.00002_f64, 0.0001, 0.00015] {
+        for depth in [0.00002_f64, 0.00005, 0.0001, 0.00015] {
             for (p, q) in spins {
                 for (op, name) in [
                     (BooleanOp::Union, "join"),
