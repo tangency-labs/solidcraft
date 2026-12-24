@@ -5601,7 +5601,8 @@ impl OffsetFacesExecutive {
     /// rounds left where they are ([`TrimmedRounds::Stay`]). A lug's round tip made by joining a
     /// cylinder follows the lug's side; where it cannot be taken off (the sides meet far away, or
     /// a bore cuts it), or would take the tip past a hole in it, which would be gone, the moved side
-    /// cuts it instead. That failing too, the first try stands.
+    /// cuts it instead. That failing too, a refused first try stands; one that was made without a
+    /// hole of the part is no answer, and the second's refusal is given (#39074).
     ///
     /// # Errors
     ///
@@ -5642,16 +5643,12 @@ impl OffsetFacesExecutive {
             Result::is_ok,
         );
         self.trimmed = TrimmedRounds::Follow;
-        match second {
-            Err(e) if !e.is_unported_or_cancelled() => {}
-            r => return r,
+        match (second, first) {
+            (Err(e), Some(first)) if !e.is_unported_or_cancelled() => {
+                self.stand_by(first, refusal, reason, followed)
+            }
+            (r, _) => r,
         }
-        if let Some(first) = first {
-            return self.stand_by(first, refusal, reason, followed);
-        }
-        self.refusal = OffsetFacesRefusal::None;
-        self.reason.clear();
-        self.offset_faces_editing(k, b, faces, distance)
     }
 
     fn offset_faces_editing(

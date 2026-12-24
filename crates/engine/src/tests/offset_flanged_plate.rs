@@ -395,6 +395,39 @@ fn a_side_whose_round_tip_cannot_follow_cuts_the_tip() {
     assert!((volume - 5032.6115).abs() < 1e-3, "{volume}");
 }
 
+/// #39074: a lug with a bore in its round tip, and on the side that moves a round corner with a hole
+/// through it. The tip would follow past the bore, and with the tip left where it is the move is
+/// refused, as in 0.70.0: so it is refused, and the part stays as it was. It was made without the
+/// bore, 15402.879 mm³ where the side cutting the tip leaves 18103.865.
+#[test]
+fn a_side_that_would_take_the_tip_past_its_bore_is_refused_where_it_cannot_cut_the_tip() {
+    let mut s = Session::default();
+    let outline = [
+        [-9.436553184, 5.545970556],
+        [-33.68259908, -43.204953371],
+        [-21.358349119, -50.44805645],
+        [6.067937986, -10.457752625],
+        [1.487627107, -7.316468134],
+        [4.301753252, -2.528189733],
+        [-9.436553184, 5.545970556],
+    ];
+    run(&mut s, "sketch.create", json!({"name": "P", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"sketch": "P", "points": outline}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 19.58, "body_name": "Lug"}));
+    let (tip, corner) = ([-27.267230546, -46.395607156], [1.487627107, -7.316468134]);
+    for ([x, y], radius) in [(tip, 7.165), (corner, 5.554)] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, y, 0], "axis": [0, 0, 1], "radius": radius, "height": 19.58, "operation": "join"}));
+    }
+    run(&mut s, "solid.cylinder", json!({"base": [tip[0], tip[1], -1], "axis": [0, 0, 1], "radius": 2.276, "height": 21.58, "operation": "cut"}));
+    let through = json!({"base": [-86.632028277, 10.984524599, 9.79], "axis": [0.979107282, -0.203344364, 0], "radius": 1.99, "height": 120, "operation": "cut"});
+    run(&mut s, "solid.cylinder", through);
+    let (whole, faces) = sheet(&mut s);
+    let moved = s.execute("solid.offset_face", &json!({"faces": [[-4.293634166, -25.56597405, 1.3706]], "distance": -1.65}));
+    let (volume, now) = sheet(&mut s);
+    assert!(moved.is_err(), "{moved:?}: {volume}");
+    assert!(rel(volume, whole) < 1e-9 && now == faces, "{volume} with {now} faces, {whole} with {faces} before");
+}
+
 /// A link's small round end stays when a side moves, and stays too when a hole through the edge
 /// between that side and the large end parts the two: the link moved and then drilled, 4734.703 mm³
 /// in 0.70.0. The small end followed the side, as no edge told of the large one any more.
