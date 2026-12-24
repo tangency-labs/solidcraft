@@ -387,3 +387,120 @@ fn a_leaning_wall_s_round_over_a_bore_saved_by_0_71_0_is_rebuilt_the_same() {
     assert!((volume(&mut s) - saved).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// A wall lower than the round at its foot, with holes square to it: the wall leans over the floor
+/// by `turn` degrees and is `high` long up from the foot, and each hole is a radius, how far up the
+/// wall its axis is and how far along it.
+struct LowWall {
+    turn: f64,
+    high: f64,
+    round: f64,
+    holes: &'static [[f64; 3]],
+}
+
+/// The part of #39498, saved by SolidCraft 0.71.0 as `fillet-low-wall-hole-ledge-0.71.0.sc`.
+const LOW_WALL: LowWall = LowWall { turn: 120.0, high: 2.886_751_345_948_129, round: 10.0, holes: &[[0.306_385_493_277_781_75, 2.286_653_4, 19.0]] };
+
+impl LowWall {
+    /// The wall's top edge, across and up.
+    fn top(&self) -> [f64; 2] {
+        let turn = self.turn.to_radians();
+        [-self.high * turn.det_cos(), self.high * turn.det_sin()]
+    }
+
+    /// The part with its holes 3 deep, and no fillet.
+    fn drilled(&self) -> Session {
+        let turn = self.turn.to_radians();
+        let (cos, sin) = (turn.det_cos(), turn.det_sin());
+        let top = self.top();
+        let far = top[0].max(0.0) + 12.0;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+        let outline = [[-40.0, -12.0], [far, -12.0], [far, top[1]], top, [0.0, 0.0], [-40.0, 0.0]];
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+        for &[radius, up, along] in self.holes {
+            let base = [along, -up * cos + 3.0 * sin, up * sin + 3.0 * cos];
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": radius, "height": 48, "base": base, "axis": [0, -sin, -cos], "operation": "cut", "targets": ["B"]}),
+            );
+        }
+        s
+    }
+
+    /// What the round adds, by hand. In the section its circle lies on the floor and touches the
+    /// wall's top edge, so its centre is `round` up and `sqrt(round^2 - (round - height)^2)` before
+    /// that edge. The round adds the quadrilateral of the point where it touches the floor, the
+    /// foot, the top edge and the centre, less the circle's sector between the two points it
+    /// touches, times 30. Of that, each hole takes its column: from the wall to the circle, summed
+    /// over the hole in strips across the wall.
+    fn added(&self) -> f64 {
+        let turn = self.turn.to_radians();
+        let (cos, sin) = (turn.det_cos(), turn.det_sin());
+        let (r, [across, height]) = (self.round, self.top());
+        let centre = across - (r * r - (r - height) * (r - height)).sqrt();
+        let sector = r * r * ((r - height) / r).det_acos() / 2.0;
+        let section = (across * r - centre * height - centre * r) / 2.0 - sector;
+        let strips = 20_000_u32;
+        let holes: f64 = self
+            .holes
+            .iter()
+            .map(|&[radius, up, _]| {
+                (0..strips)
+                    .map(|i| {
+                        let a = PI * (f64::from(i) + 0.5) / f64::from(strips);
+                        let u = up - radius * a.det_cos();
+                        // from the wall there to the centre, along the wall's normal and in all
+                        let [y, z] = [centre + u * cos, r - u * sin];
+                        let ahead = -y * sin - z * cos;
+                        let to_the_round = ahead - (ahead * ahead - (y * y + z * z - r * r)).sqrt();
+                        to_the_round * 2.0 * (radius * a.det_sin()).det_powi(2) * PI / f64::from(strips)
+                    })
+                    .sum::<f64>()
+            })
+            .sum();
+        30.0 * section - holes
+    }
+}
+
+/// #39498: a wall lower than its foot's round. Without a hole the round rolls on over the wall's top
+/// edge. A hole in the wall made it run on as if the wall did, and end in a ledge at the wall's top:
+/// 148.886 mm³ of round instead of 101.902 in the first part here. The hole now changes nothing but
+/// its own column.
+#[test]
+fn a_hole_in_a_low_wall_does_not_change_its_foot_s_round() {
+    for part in [
+        LOW_WALL,
+        LowWall { turn: 90.0, high: 6.0, round: 10.0, holes: &[[1.0, 3.0, 12.0]] },
+        LowWall { turn: 110.0, high: 4.0, round: 8.0, holes: &[[0.5, 1.0, 5.0], [0.7, 2.9, 15.0], [0.3, 2.0, 25.0]] },
+        LowWall { turn: 135.0, high: 2.0, round: 6.0, holes: &[[0.4, 1.0, 12.0]] },
+    ] {
+        let mut s = part.drilled();
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": part.round}));
+        let added = volume(&mut s) - before;
+        assert!((added - part.added()).abs() < 1e-4, "{} degrees: {added} against {}", part.turn, part.added());
+    }
+}
+
+/// [`LOW_WALL`] saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`), its round with the ledge.
+/// Opened, it is shown as saved, and the rebuild says it came out differently and keeps the saved
+/// one. Undo shows the rebuild: the round over the wall's top edge.
+#[test]
+fn a_ledge_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-hole-ledge-0.71.0.sc");
+    let drilled = volume(&mut LOW_WALL.drilled());
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - drilled - 148.886).abs() < 1e-3, "as saved: {}", volume(&mut s) - drilled);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - drilled - 148.886).abs() < 1e-3, "kept: {}", volume(&mut s) - drilled);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let added = volume(&mut s) - drilled;
+    assert!((added - LOW_WALL.added()).abs() < 1e-3, "{added} against {}", LOW_WALL.added());
+}
