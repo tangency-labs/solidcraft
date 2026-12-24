@@ -263,4 +263,54 @@ mod tests {
             assert_eq!(millimetres(typed), Err(tr!("ui.drawing_parts_list.number").to_owned()), "{typed}");
         }
     }
+
+    /// Whatever is typed, it is a finite length or is refused with the reason, and a number reads the
+    /// same with a decimal comma as with a point.
+    #[test]
+    fn any_typed_text_is_a_finite_length_or_is_refused() {
+        const PARTS: [&str; 26] = [
+            "0",
+            "9",
+            "12345678901234567890",
+            "1e308",
+            "1e-320",
+            ".",
+            ",",
+            "-",
+            "+",
+            " ",
+            "mm",
+            "in",
+            "ft",
+            "\"",
+            "'",
+            "deg",
+            "(",
+            ")",
+            "*",
+            "/",
+            "^",
+            "=",
+            "w",
+            "\u{663}",
+            "\u{202e}",
+            "e",
+        ];
+        let mut state = 1_u64;
+        let mut next = |below: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap() % below
+        };
+        for _ in 0..5_000 {
+            let typed: String = (0..next(8)).map(|_| PARTS[next(PARTS.len())]).collect();
+            match millimetres(&typed) {
+                Ok(mm) => assert!(mm.is_finite(), "{typed:?}: {mm}"),
+                Err(why) => assert_eq!(why, tr!("ui.drawing_parts_list.number"), "{typed:?}"),
+            }
+            let (whole, part) = (next(100_000), next(100));
+            let point = millimetres(&format!("{whole}.{part:02}"));
+            assert!(point.is_ok(), "{whole}.{part:02}");
+            assert_eq!(point, millimetres(&format!("{whole},{part:02}")), "{whole},{part:02}");
+        }
+    }
 }
