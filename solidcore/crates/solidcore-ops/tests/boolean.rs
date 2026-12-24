@@ -17414,17 +17414,22 @@ fn balls_a_hair_apart_never_give_an_operand_back() {
 /// For `r = s`, `h = d / 2` and both caps are `t = (2r − d) / 2` high, `3r − t = (4r + d) / 2`, so
 /// the common part is `2 · π (2r − d)² / 4 · (4r + d) / 2 / 3 = π (4r + d)(2r − d)² / 12`. The
 /// union is both balls less the common part and each difference its ball less the common part,
-/// so the union and the common part make both balls together.
+/// so the union and the common part make both balls together. Where they lie is held the same
+/// way: the first moments (volume times centroid) of the union and the common part add up to
+/// those of the balls about their own centres, and the difference's and the common part's to
+/// the first ball's, so a body moved off its place shows.
 fn balls_apart_are_exact([r, s]: [f64; 2], n: [f64; 3], d: f64) {
     let ball = |r: f64| 4.0 / 3.0 * PI * r * r * r;
     let cap = |r: f64, t: f64| PI * t * t * (3.0 * r - t) / 3.0;
     let h = 0.5 * ((r - s) * (r + s) / d + d);
     let lens = cap(r, r - h) + cap(s, s - (d - h));
+    let centres = [[0.0, 0.0, 5.0], [d * n[0], d * n[1], 5.0 + d * n[2]]];
+    let slack = 1e-8 * ball(r.max(s)) * (5.0 + r.max(s));
     for first_a in [true, false] {
         let what = format!("radii {r} {s}, {d:e} along {n:?}, A first {first_a}");
         let run = |op: BooleanOp, want: f64| {
-            let a = make_sphere([0.0, 0.0, 5.0], r).unwrap();
-            let b = make_sphere([d * n[0], d * n[1], 5.0 + d * n[2]], s).unwrap();
+            let a = make_sphere(centres[0], r).unwrap();
+            let b = make_sphere(centres[1], s).unwrap();
             let (x, y) = if first_a { (a, b) } else { (b, a) };
             let body = boolean(x, y, op)
                 .unwrap_or_else(|e| panic!("{op:?}, {what}: {e:?}"))
@@ -17439,16 +17444,31 @@ fn balls_apart_are_exact([r, s]: [f64; 2], n: [f64; 3], d: f64) {
                 (v - want).abs() <= 1e-9 * ball(r.max(s)),
                 "{op:?}, {what}: {v} against {want}"
             );
-            v
+            let centroid = body.mass_properties(1e-10).unwrap().centroid;
+            (v, centroid.map(|c| v * c))
         };
-        let union = run(BooleanOp::Union, ball(r) + ball(s) - lens);
-        let common = run(BooleanOp::Intersect, lens);
-        let first = if first_a { r } else { s };
-        run(BooleanOp::Subtract, ball(first) - lens);
+        let (union, union_moment) = run(BooleanOp::Union, ball(r) + ball(s) - lens);
+        let (common, common_moment) = run(BooleanOp::Intersect, lens);
+        let (first, centre) = if first_a {
+            (r, centres[0])
+        } else {
+            (s, centres[1])
+        };
+        let (_, left_moment) = run(BooleanOp::Subtract, ball(first) - lens);
         assert!(
             (union + common - ball(r) - ball(s)).abs() <= 2e-9 * ball(r.max(s)),
             "{what}: {union} and {common} are not both balls"
         );
+        for axis in 0..3 {
+            let both = ball(r) * centres[0][axis] + ball(s) * centres[1][axis];
+            let off = union_moment[axis] + common_moment[axis] - both;
+            assert!(off.abs() <= slack, "{what}: both balls, axis {axis}: {off}");
+            let off = left_moment[axis] + common_moment[axis] - ball(first) * centre[axis];
+            assert!(
+                off.abs() <= slack,
+                "{what}: the first ball, axis {axis}: {off}"
+            );
+        }
     }
 }
 
