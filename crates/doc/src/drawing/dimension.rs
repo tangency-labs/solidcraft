@@ -3238,9 +3238,20 @@ impl<'a> Lookup<'a> {
     }
 
     /// The centre of the slot `point` names (#38838): halfway between the centres of its two round
-    /// ends, each found as a [`Lookup::centre`], so it follows the slot when that moves or grows.
+    /// ends, each found as a [`Lookup::centre`], so it follows the slot when that moves or grows. Lost
+    /// once the two edges are no longer the ends of one slot ([`slot_of`]).
     fn slot_centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         let [one, other] = point.edges.as_slice() else { return Err(Status::lost("a slot's centre names its two round ends")) };
+        let mut found = |name: &String| {
+            self.edges(&ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() })
+        };
+        let (first, second) = (found(one)?, found(other)?);
+        if let ([(a, _)], [(b, _)]) = (first.pieces.as_slice(), second.pieces.as_slice()) {
+            let body = self.state.bodies.get(first.body).filter(|_| first.body == second.body);
+            if body.and_then(|body| slot_of(body, *a)).is_none_or(|(end, _)| end != *b) {
+                return Err(Status::lost(format!("edges `{one}` and `{other}` are no longer the two round ends of a slot")));
+            }
+        }
         let mut end = |name: &String| self.centre(&BodyPoint { edges: vec![name.clone()], end_of_first: None, ..point.clone() });
         let ((a, a_exact), (b, b_exact)) = (end(one)?, end(other)?);
         Ok((a.lerp(b, 0.5), a_exact && b_exact))
