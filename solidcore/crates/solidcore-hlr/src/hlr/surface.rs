@@ -1423,7 +1423,7 @@ impl Rev {
         // One polyline per branch while |c| <= 1.
         for sign in [1., -1.] {
             let mut run: Vec<f64> = Vec::new();
-            let flush = |run: &mut Vec<f64>, out: &mut Vec<(C3, f64)>| {
+            let flush = |run: &mut Vec<f64>, out: &mut Vec<(C3, f64, Vec<f64>)>| {
                 if run.len() >= 2 {
                     for _ in 0..40 {
                         let mut next = Vec::new();
