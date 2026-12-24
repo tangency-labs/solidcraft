@@ -22577,6 +22577,135 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
     }
 }
 
+/// A plate 108 x 216, 4.76 thick, its top at z = 0, on a block of the same outline 41.6 deep
+/// whose sides lean 15° in, with a hole of r 1.6383 down from the top at x = 50.8 that widens
+/// at 5° from z = -4.445 to -45.72. The seams of the hole's cylinder and cone lie at `seams`
+/// degrees round from +X, where the hole breaks out through the leaning side.
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn drafted_block_with_a_widening_hole(seams: [f64; 2]) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let at = [
+        [-54.0, -108.0, -4.76],
+        [-54.0, 108.0, -4.76],
+        [54.0, 108.0, -4.76],
+        [54.0, -108.0, -4.76],
+    ];
+    let outline: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: at[i],
+            end: at[(i + 1) % 4],
+        })
+        .collect();
+    let leaning = extrude(
+        &outline,
+        [0.0, 0.0, -1.0],
+        41.6,
+        15.0_f64.to_radians(),
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let plate = make_box([-54.0, -108.0, -4.76], [108.0, 216.0, 4.76]).unwrap();
+    let mut b = crate::boolean::boolean(leaning, plate, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let r = 1.6383;
+    let foot = r + 41.275 * det::tan(5.0_f64.to_radians());
+    let tools = [
+        make_cylinder([0.0, 0.0, -41.275], r, 41.275).unwrap(),
+        crate::make_cone([0.0, 0.0, -45.72], foot, r, 41.275).unwrap(),
+    ];
+    for (tool, seam) in tools.into_iter().zip(seams) {
+        let (s, c) = (det::sin(seam.to_radians()), det::cos(seam.to_radians()));
+        tool.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [50.8, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b = less(b, tool);
+    }
+    b
+}
+
+/// The area of the disc of radius `r` about the origin with `x < d`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn disc_short_of(r: f64, d: f64) -> f64 {
+    let d = d.clamp(-r, r);
+    PI * r * r - r * r * (d / r).acos() + d * (r * r - d * d).max(0.0).sqrt()
+}
+
+/// #36539: a block with leaning sides and a hole that widens on its way down until it breaks
+/// out through one of them, shelled with its top open. The cone's seam ran along its short
+/// side, between the hole's ring and the ellipse it leaves the side by, and its offset
+/// vanished: from 0.85 mm on the shell was refused. In walls over about 3.6 mm the ring's
+/// offset passes the ellipse's too. The cavity is, at each height, a rectangle less a disc.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_widening_through_a_leaning_side_shells() {
+    all_fixes();
+    let (tan_side, cos_side) = (15.0_f64.to_radians().tan(), 15.0_f64.to_radians().cos());
+    let (tan_hole, cos_hole) = (5.0_f64.to_radians().tan(), 5.0_f64.to_radians().cos());
+    let cavity = |wall: f64| {
+        // half the rectangle's width in X, and the disc's radius, at height z: each of two
+        // straight pieces, that meet at `knees`
+        let side = |z: f64| (54.0 - wall).min(54.0 + (z + 4.76) * tan_side - wall / cos_side);
+        let hole = |z: f64| (1.6383 + wall).max(1.6383 - (z + 4.445) * tan_hole + wall / cos_hole);
+        let knees = [
+            -4.76 + wall * (1.0 / cos_side - 1.0) / tan_side,
+            -4.445 + wall * (1.0 / cos_hole - 1.0) / tan_hole,
+        ];
+        let mut cuts = vec![wall - 46.36, 0.0, knees[0], knees[1]];
+        cuts.sort_by(f64::total_cmp);
+        // where the disc starts to cross the side, and where it is past it
+        for sign in [1.0, -1.0] {
+            let gap = |z: f64| side(z) - 50.8 - sign * hole(z);
+            for i in 0..3 {
+                let (a, b) = (cuts[i], cuts[i + 1]);
+                let (g, h) = (gap(a), gap(b));
+                if g * h < 0.0 {
+                    cuts.push(a + (b - a) * g / (g - h));
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.windows(2)
+            .map(|w| {
+                integral(w[0], w[1], |z| {
+                    4.0 * side(z) * (side(z) + 54.0) - disc_short_of(hole(z), side(z) - 50.8)
+                })
+            })
+            .sum::<f64>()
+    };
+    for (wall, seams) in [
+        // 0.8 is short of where the seam's offset vanishes and built before
+        (0.8, [0.0, 0.0]),
+        (0.85, [0.0, 0.0]),
+        (0.9, [0.0, 0.0]),
+        (0.9, [180.0, 180.0]),
+        (0.9, [40.0, 40.0]),
+        (2.0, [0.0, 0.0]),
+        (3.5, [0.0, 0.0]),
+        (5.08, [0.0, 0.0]),
+        (5.08, [180.0, 180.0]),
+        (5.08, [90.0, 200.0]),
+    ] {
+        let b = drafted_block_with_a_widening_hole(seams);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z.abs() < 1e-9);
+        shell(&b, &o, &[top], -wall)
+            .unwrap_or_else(|e| panic!("wall {wall}, seams at {seams:?}: {e:?}"));
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let want = 937_871.059_694_625_4 - cavity(wall);
+        let v = volume(&b);
+        assert!(
+            (v - want).abs() < 1e-9 * want,
+            "wall {wall}, seams at {seams:?}: {v} vs {want}"
+        );
+    }
+}
+
 /// #19551: two slots through a half-cylinder, with the front end open.
 /// Write A(r,z) for the area of the circular segment above z. The original
 /// volume is 76.62 A(40,0) minus the two slot bands times their width 2.82.

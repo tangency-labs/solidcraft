@@ -5964,7 +5964,10 @@ fn shell_trying_clearances(
 /// that attempt, and place the spheres' poles on a fresh copy last: the rim clearance can run
 /// a half ball's seam across its face, pole to pole, and then neither part of the face has the
 /// rim's axis (#31454). A shell made with a seam turned so keeps poles on its rim; it is the
-/// answer only where the one with the sphere placed is refused. `Ok(Err(_))` means no further
+/// answer only where the one with the sphere placed is refused. The bands of
+/// [`Clearance::SlantedRims`] come after all of these, on a fresh copy too, so that a shell one
+/// of them builds keeps the seams it has (#36539); they are not tried where a shell with a
+/// pole on its rim was already made. `Ok(Err(_))` means no further
 /// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
 /// to try or no try was refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
@@ -5980,15 +5983,25 @@ fn shell_with_rim_clearance(
     let mut tried = cleared.features;
     let mut refusal = None;
     let mut pole_on_rim = None;
-    for clearance in [Clearance::Features, tori, Clearance::SpherePoles] {
-        if clearance == Clearance::SpherePoles {
+    for clearance in [
+        Clearance::Features,
+        tori,
+        Clearance::SpherePoles,
+        Clearance::SlantedRims,
+    ] {
+        let fresh = matches!(clearance, Clearance::SpherePoles | Clearance::SlantedRims);
+        // a shell already made, its pole on a rim, stands
+        if clearance == Clearance::SlantedRims && pole_on_rim.is_some() {
+            break;
+        }
+        if fresh {
             (source, cleared) = match cleared_source(kernel, original, faces, clearance) {
                 Err(e) if !e.is_cancelled() => break,
                 r => r?,
             };
             tried = cleared.features;
         }
-        if clearance == tori || (clearance == Clearance::SpherePoles && tried > 0) {
+        if clearance == tori || (fresh && tried > 0) {
             let more = match seams_clear_of_loops(kernel, &mut source, faces, tori) {
                 Err(e) if !e.is_cancelled() => break,
                 r => r?,
@@ -6005,7 +6018,7 @@ fn shell_with_rim_clearance(
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
             // A ball whose rim another face breaks (at a block's corner) can close about its new
             // axis with a vertex off its faces: the first refusal says more than that body's.
-            Ok(made) if clearance == Clearance::SpherePoles => {
+            Ok(made) if fresh => {
                 let mut copy = made.shell.clone_standing_for_self()?;
                 let checked = crate::error::ignored(standing(kernel, &mut copy))?;
                 if checked.is_some_and(|s| s.check.failures().next().is_none()) {
