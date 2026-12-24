@@ -101,10 +101,12 @@ fn portable_length(text: &str, unit: &str, lookup: &dyn Fn(&str) -> Result<expr:
         return Ok(format!("{text} {unit}"));
     }
     let value = expr::eval_with(text, lookup).map_err(|_| INVALID_VALUES)?;
+    let units_given = expr::eval_with_units_given(text, lookup).is_some();
     if value.unitless() {
-        return Ok(format!("({text}) * 1 {unit}"));
+        // (`(Thickness + 0.02) / Thickness`: the unit after it says nothing of the 0.02)
+        return if units_given { Ok(format!("({text}) * 1 {unit}")) } else { Err(NUMBER_WITHOUT_UNIT) };
     }
-    if expr::eval_with_units_given(text, lookup).is_none() {
+    if !units_given {
         let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
         return expr::with_unit_on_added_numbers(text, unit, scale, lookup).ok_or(NUMBER_WITHOUT_UNIT);
     }

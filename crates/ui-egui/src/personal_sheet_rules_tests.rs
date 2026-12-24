@@ -310,8 +310,16 @@ fn saving_refuses_a_rule_the_design_could_not_use() {
     assert!(Rule::capture(sm(&mut h), "Good", &doc).is_ok());
     // A number whose unit can't be written after it for the person.
     let Sm::Rules { values, .. } = sm(&mut h) else { panic!() };
-    let kept = std::mem::replace(&mut values[2], "max(Thickness, 1)".into());
-    assert_eq!(Rule::capture(sm(&mut h), "Bad", &doc), Err(NUMBER_WITHOUT_UNIT));
+    let kept = values[2].clone();
+    for (radius, want) in [
+        ("max(Thickness, 1)", Err(NUMBER_WITHOUT_UNIT)),
+        ("(Thickness + 0.02) / Thickness", Err(NUMBER_WITHOUT_UNIT)),
+        ("(Thickness + 0.02 mm) / Thickness", Ok("((Thickness + 0.02 mm) / Thickness) * 1 mm")),
+    ] {
+        let Sm::Rules { values, .. } = sm(&mut h) else { panic!() };
+        values[2] = radius.into();
+        assert_eq!(Rule::capture(sm(&mut h), "Radius", &doc).map(|rule| rule.bend_radius), want.map(String::from), "{radius}");
+    }
     let Sm::Rules { values, .. } = sm(&mut h) else { panic!() };
     values[2] = kept;
     values[1] = "1.5".into();

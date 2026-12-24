@@ -368,11 +368,12 @@ fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
 /// value is named (#39398).
 #[test]
 fn a_packs_added_numbers_without_a_unit_are_named() {
-    let csv = "name,thickness,k_factor,bend_radius,gap,min_bend_radius\nA,0.06 in,0.44,Thickness + 0.02,2 * Thickness,\nB,0.06 in,0.44,Thickness + 0.02 in,0.5 mm,Thickness + 1\nC,2.5 mm,0.44,\"max(Thickness, 1)\",Thickness,\n";
+    let csv = "name,thickness,k_factor,bend_radius,gap,min_bend_radius\nA,0.06 in,0.44,Thickness + 0.02,2 * Thickness,\nB,0.06 in,0.44,Thickness + 0.02 in,0.5 mm,Thickness + 1\nC,2.5 mm,0.44,\"max(Thickness, 1)\",Thickness,\nD,2 mm,0.44,Thickness + 1 / (Thickness / 1 mm - 1),Thickness,\n";
     let read = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     let named: Vec<_> = read.pack.rules.iter().map(PackRule::lengths_without_a_unit).collect();
     // A pack's own minimum radius is read in mm in every design.
-    assert_eq!(named, [vec!["bend_radius"], vec![], vec!["bend_radius"]]);
+    // D's radius has no value at a thickness of 1 mm.
+    assert_eq!(named, [vec!["bend_radius"], vec![], vec!["bend_radius"], vec!["bend_radius"]]);
     assert!(standard().rules.iter().all(|r| r.lengths_without_a_unit().is_empty()));
 }
 
