@@ -4567,6 +4567,59 @@ mod tests {
         }
     }
 
+    /// #38412: two floors of one plane, A (x -50…0) and B (x 0…50), both y -50…0, a wall W1 on A's
+    /// edge y = 0 and a wall W2 on the floors' seam x = 0, sewn in each of their 24 orders. The
+    /// floors face one way whichever two of the three sheets at the seam share its edge: offset by
+    /// 1 both lie at z = 1, 2 · 50 · 50 = 5000 in area (picked A first, B was at z = -1). Where A
+    /// and W2 are the two, picked B before them, they still are, and the edges A–W1 and W1–W2 each
+    /// take a 2 mm fillet as before.
+    #[test]
+    fn stitch_faces_floors_on_both_sides_of_a_wall_one_way_in_every_order() {
+        let mut s = Session::default();
+        for (name, origin, x_dir, y_dir, size) in [
+            ("A", [-50, -50, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+            ("B", [0, -50, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+            ("W1", [-50, 0, 0], [1, 0, 0], [0, 0, 1], [50, 20]),
+            ("W2", [0, -50, 0], [0, 1, 0], [0, 0, 1], [50, 20]),
+        ] {
+            let sketch = format!("{name} sketch");
+            run(&mut s, "sketch.create", json!({"name": sketch, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+        }
+        let mut filleted = 0;
+        for code in 0..256_usize {
+            let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+            if (0..4).any(|i| !order.contains(&i)) {
+                continue;
+            }
+            let picked = order.map(|i| ["A", "B", "W1", "W2"][i]);
+            run(&mut s, "surface.stitch", json!({"bodies": picked, "allow_open": true}));
+            {
+                let state = s.world_state().unwrap();
+                let sewn = &state.body(picked[0]).unwrap().body;
+                // four sheets of four edges, three of them joined
+                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (4, 13, 10), "{picked:?}");
+            }
+            run(&mut s, "surface.offset", json!({"body": picked[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"}));
+            let bb = bbox(&s, "Up");
+            assert!((bb.min.z - 1.0).abs() < 1e-9 && (bb.max.z - 1.0).abs() < 1e-9, "{picked:?}: {bb:?}");
+            assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{picked:?}: {}", area(&s, "Up"));
+            run(&mut s, "edit.undo", json!({}));
+            // the first picked of the three at the seam is the one left beside the other two
+            if picked.iter().find(|name| **name != "W1") == Some(&"B") {
+                filleted += 1;
+                for edge in [[-25, 0, 0], [0, 0, 10]] {
+                    run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 2}));
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(filleted, 8);
+    }
+
     /// Two 10 × 10 sheets side by side, A in the root (x 0…10) and B in a part moved 7 mm along
     /// x: B is drawn at x 3…13 so that it is shown at x 10…20, beside A. They are sewn where they
     /// are shown, along their shared side: one sheet of two faces and 7 edges, 200 in area, as

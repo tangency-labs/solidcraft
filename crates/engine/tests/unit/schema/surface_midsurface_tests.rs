@@ -414,6 +414,37 @@ fn crossing_ribs_on_a_floor_list_two_tees_and_a_cross() {
     assert!(!warning.contains("a joint"), "{warning}");
 }
 
+/// #38412: a plate 100 x 100 x 4 with two walls 4 thick crossing on it, from z = 2 inside it to
+/// z = 24. The plate's sheet lies at z = 2 in four quarters, each two of them ending on one seam
+/// with the wall's sheet between them, and every quarter faces the same way: offset by 1 all four
+/// lie at z = 3, 4 x 50 x 50 = 10000 in area (some were at z = 1). The midsurface itself is the
+/// plate and each wall's 100 x 22: 10000 + 2 x 2200 = 14400.
+#[test]
+fn a_plate_under_crossing_walls_faces_one_way_in_all_four_quarters() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 4, "body_name": "Part"})),
+        ("sketch.create", json!({"name": "SRX", "plane": {"origin": [-50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}})),
+        ("sketch.rectangle.two_point", json!({"p0": [-2, 2], "p1": [2, 24]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRX", "distance": 100, "operation": "new", "body_name": "RX"})),
+        ("sketch.create", json!({"name": "SRY", "plane": {"origin": [0, -50, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}})),
+        ("sketch.rectangle.two_point", json!({"p0": [2, -2], "p1": [24, 2]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRY", "distance": 100, "operation": "new", "body_name": "RY"})),
+        ("solid.combine", json!({"target": "Part", "tools": ["RX", "RY"], "operation": "join"})),
+    ]);
+    let (area, _) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - 14400.0).abs() < 1e-6, "{area}");
+    let quarters = json!([[-25, -25, 2], [25, -25, 2], [-25, 25, 2], [25, 25, 2]]);
+    let p = json!({"body": "Mid", "faces": quarters, "distance": 1, "body_name": "Up"});
+    s.execute("surface.offset", &p).unwrap_or_else(|e| panic!("{e}"));
+    let state = s.model.state();
+    let up = state.body("Up").unwrap_or_else(|| panic!("no offset"));
+    let up = solidcraft_kernel::measure(&up.body).unwrap_or_else(|e| panic!("{e}"));
+    assert!((up.area - 10000.0).abs() < 1e-6, "{}", up.area);
+    assert!((up.bbox.min.z - 3.0).abs() < 1e-9 && (up.bbox.max.z - 3.0).abs() < 1e-9, "{:?}", up.bbox);
+}
+
 /// A plate 100 x 60 x 4 with `ribs` on top, each (x, y, length along x, length along y), 20 tall.
 fn ribbed_plate(ribs: &[[f64; 4]]) -> Session {
     let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"}))];

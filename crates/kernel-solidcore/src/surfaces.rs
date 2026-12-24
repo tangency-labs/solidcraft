@@ -4662,8 +4662,8 @@ mod imp {
     }
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
-    /// result, and the record-level history over `r`) does; sewn as `sew` says. The faces `unchecked` of `r` are taken with their stated
-    /// bounds, and stay unproved in the result.
+    /// result, and the record-level history over `r`) does; sewn as `sew` says. The faces
+    /// `unchecked` of `r` are taken with their stated bounds, and stay unproved in the result.
     fn stitched_with(
         r: &Brep,
         unchecked: &[usize],

@@ -2,7 +2,9 @@
 #![allow(clippy::unwrap_used)]
 
 use solidcore_ops::boolean::union_all;
-use solidcore_ops::stitch::{gather, open_edges, sew, stitch};
+use solidcore_ops::stitch::{
+    gather, open_edges, sew, stitch, stitch_at_requested_tolerance, stitch_sheets,
+};
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
 
@@ -310,4 +312,193 @@ fn a_tight_and_a_loose_sheet_sew_the_same_in_either_order() {
     }
     assert_eq!(tolerances[0], tolerances[1]);
     assert!(tolerances[0].0 < 1e-4, "{tolerances:?}");
+}
+
+/// The four sheets of #38412 by name, each 50 long: the floors A (x -50..0) and `b` (x 0..50),
+/// both y -50..0, the wall W1 on A's edge y = 0 and the wall W2 on the floors' seam x = 0, both
+/// 20 tall.
+fn floors_and_walls(b: Body) -> [(&'static str, Body); 4] {
+    let l = 50.0;
+    [
+        (
+            "A",
+            sheet(&[[-l, -l, 0.], [0., -l, 0.], [0.; 3], [-l, 0., 0.]]),
+        ),
+        ("B", b),
+        (
+            "W1",
+            sheet(&[[-l, 0., 0.], [0.; 3], [0., 0., 20.], [-l, 0., 20.]]),
+        ),
+        (
+            "W2",
+            sheet(&[[0., -l, 0.], [0.; 3], [0., 0., 20.], [0., -l, 20.]]),
+        ),
+    ]
+}
+
+/// The flat floor B of [`floors_and_walls`], in A's plane.
+fn flat_floor() -> Body {
+    sheet(&[[0., -50., 0.], [50., -50., 0.], [50., 0., 0.], [0., 0., 0.]])
+}
+
+/// What a sewing of [`floors_and_walls`] made: the pairs of sheets that share an edge, and
+/// whether the floors A and B face up.
+#[derive(Debug, PartialEq)]
+struct Sewing {
+    joined: Vec<[&'static str; 2]>,
+    up: [bool; 2],
+}
+
+/// [`Sewing`] of `body`, from its record: a face is the sheet its corners' mean lies on, and its
+/// side the way its boundary turns (the z of the boundary's area vector), turned over where its
+/// shell uses it backward.
+fn sewing(body: &Body) -> Sewing {
+    use solidcore_record::brep::{Loop, Shell};
+    let (rec, _) = body.to_record().unwrap();
+    let mut up = [None, None];
+    let mut names = Vec::new();
+    for (i, face) in rec.faces.iter().enumerate() {
+        let edges = match &face.loops[0] {
+            Loop::Edges { edges } => edges.as_slice(),
+            Loop::Vertex { .. } => &[],
+        };
+        let corners: Vec<[f64; 3]> = edges
+            .iter()
+            .map(|e| {
+                let start = rec.edges[e.edge as usize].vertices[usize::from(!e.forward)];
+                rec.vertices[start as usize].point
+            })
+            .collect();
+        assert_eq!(corners.len(), 4, "each sheet has four sides");
+        let mean = |axis: usize| corners.iter().map(|c| c[axis]).sum::<f64>() / 4.0;
+        let name = match (mean(0), mean(1)) {
+            (x, _) if x > 1.0 => "B",
+            (x, y) if x < -1.0 && y < -1.0 => "A",
+            (x, _) if x < -1.0 => "W1",
+            _ => "W2",
+        };
+        names.push(name);
+        let next = corners.iter().cycle().skip(1);
+        let turn: f64 = corners
+            .iter()
+            .zip(next)
+            .map(|(p, q)| p[0] * q[1] - p[1] * q[0])
+            .sum();
+        let forward = rec.shells.iter().find_map(|s| match s {
+            Shell::Faces { faces, .. } => faces
+                .iter()
+                .find(|f| f.face as usize == i)
+                .map(|f| f.forward),
+            _ => None,
+        });
+        let side = Some((turn > 0.0) == forward.unwrap());
+        match name {
+            "A" => up[0] = side,
+            "B" => up[1] = side,
+            _ => {}
+        }
+    }
+    let mut joined: Vec<[&str; 2]> = rec
+        .edges
+        .iter()
+        .filter(|e| e.uses.len() == 2)
+        .map(|e| {
+            let mut pair = [0, 1].map(|i| names[e.uses[i].face as usize]);
+            pair.sort_unstable();
+            pair
+        })
+        .collect();
+    joined.sort_unstable();
+    Sewing {
+        joined,
+        up: up.map(Option::unwrap),
+    }
+}
+
+/// #38412: the floors A and B run on into each other across the seam x = 0 that W2 stands on, and
+/// W1 stands on A alone. Three sheets end on the seam and an edge joins two, so the order the
+/// four are given in settles which: each of the three is the one left beside in a third of the
+/// 24 orders. Joined to W2 alone, B faces what W1 and W2 make of it: A up has W1 facing -y (into
+/// the corner they make), W1 that way has W2 facing -x, and W2 that way has B, on its other side,
+/// facing down. Those 8 orders are sewn again with A and B joined, and W2 on W1 only; the other
+/// 16, the 8 with A and W2 joined among them, come out as [`stitch`] makes them, record for
+/// record (its faces and edges in their order). Four sheets of four edges with three joined: 13
+/// edges, 10 of them open.
+#[test]
+fn floors_on_both_sides_of_a_wall_face_one_way_in_every_order() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    let (mut apart, mut on_a) = (0, 0);
+    for code in 0..256_usize {
+        let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let picked = order.map(|i| &sheets[i].1);
+        let names = order.map(|i| sheets[i].0);
+        let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
+        let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+        assert!(!closed, "{names:?}");
+        let (was, now) = (sewing(&plain), sewing(&made));
+        assert_eq!(now.up[0], now.up[1], "{names:?}: {now:?}, was {was:?}");
+        if was.up[0] == was.up[1] {
+            let (was, now) = (plain.to_record().unwrap().0, made.to_record().unwrap().0);
+            assert_eq!(now, was, "{names:?}: unchanged");
+        } else {
+            apart += 1;
+            let joined = vec![["A", "W1"], ["B", "W2"], ["W1", "W2"]];
+            assert_eq!(was.joined, joined, "{names:?}");
+            let joined = vec![["A", "B"], ["A", "W1"], ["W1", "W2"]];
+            assert_eq!(now.joined, joined, "{names:?}");
+        }
+        on_a += usize::from(now.joined.contains(&["A", "W2"]));
+        assert_eq!(made.counts().unwrap()[..2], [4, 13], "{names:?}");
+        assert_eq!(open_edges(&made).unwrap().len(), 10, "{names:?}");
+        let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{names:?}: {check}");
+        // the Sew command's own call joins the same sheets
+        let gathered = gather(&picked).unwrap();
+        let (asked, _) = stitch_at_requested_tolerance(gathered, 1e-6).unwrap();
+        assert_eq!(sewing(&asked), now, "{names:?}");
+    }
+    assert_eq!((apart, on_a), (8, 8));
+}
+
+/// A, B and the wall on their seam alone: no second wall ties the wall's side to A's, so nothing
+/// turns B over, and the three are sewn as [`stitch`] sews them, record for record.
+#[test]
+fn floors_on_both_sides_of_one_wall_are_sewn_as_before() {
+    all_fixes();
+    let [(_, a), (_, b), _, (_, wall)] = floors_and_walls(flat_floor());
+    let sheets = [&a, &b, &wall];
+    let (plain, _) = stitch(gather(&sheets).unwrap(), 1e-6).unwrap();
+    let (made, _) = stitch_sheets(gather(&sheets).unwrap(), 1e-6).unwrap();
+    let up = sewing(&made).up;
+    assert_eq!(up[0], up[1]);
+    assert_eq!(made.to_record().unwrap().0, plain.to_record().unwrap().0);
+}
+
+/// [`floors_on_both_sides_of_a_wall_face_one_way_in_every_order`] with B a quarter of a cylinder
+/// of radius 50 about x = 0, z = 50, rising from the seam to x = z = 50: at the seam its tangent
+/// plane is z = 0, A's own, all along. Picked A first, B was joined to W2 and turned over; A and
+/// B are joined now, both facing up.
+#[test]
+fn a_floor_that_curves_up_from_the_seam_faces_the_way_the_flat_one_does() {
+    all_fixes();
+    let quarter = Curve::Arc {
+        center: [0.0, -50.0, 50.0],
+        axis: [0.0, -1.0, 0.0],
+        reference: [0.0, 0.0, -1.0],
+        radius: 50.0,
+        start: 0.0,
+        end: std::f64::consts::FRAC_PI_2,
+    };
+    let along = [0.0, 1.0, 0.0];
+    let b = extrude(&[quarter], along, 50.0, 0.0, DraftCorner::Curvature, false).unwrap();
+    let sheets = floors_and_walls(b);
+    let picked = [0, 1, 2, 3].map(|i: usize| &sheets[i].1);
+    let (made, _) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+    let now = sewing(&made);
+    assert_eq!(now.joined, [["A", "B"], ["A", "W1"], ["W1", "W2"]]);
+    assert_eq!(now.up[0], now.up[1]);
 }
