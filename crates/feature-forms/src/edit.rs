@@ -199,8 +199,9 @@ impl Cage {
         let b = *ring.get(1).ok_or_else(|| bad("incomplete boundary"))?;
         self.fill_boundaries(&[[a, b]], super::topology_tools::FillMode::Automatic)
     }
+    /// [`Cage::bridge_with`] with one row of faces and the nearest pairing.
     pub fn bridge(&self, vertices: [usize; 2]) -> Result<Self> {
-        self.bridge_transition(vertices, false)
+        self.bridge_with(vertices, super::topology_tools::BridgeOptions::default())
     }
     pub fn dissolve_edge(&self, edge: [usize; 2]) -> Result<Self> {
         let t = self.topology()?;
@@ -1473,12 +1474,322 @@ mod tests {
         cage.points.extend(b.points.iter().map(|p| *p + cad_values::Vec3::Z * 4.0));
         cage.faces.extend(b.faces.iter().map(|f| f.iter().map(|v| v + offset).collect()));
         assert_eq!(cage.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 8]);
-        assert!(cage.bridge([0, offset]).is_err());
-        let bridged = cage.bridge_transition([0, offset], true).unwrap();
+        let bridged = cage.bridge([0, offset]).unwrap();
         assert_eq!(bridged.faces.len(), 11);
         assert!(bridged.faces.iter().all(|f| f.len() == 4));
         assert!(bridged.boundary_loops().unwrap().is_empty());
         assert!(!bridged.surface(2).unwrap().mesh.triangles.is_empty());
+    }
+
+    /// Two open tubes on the Z axis: one from z = -10 up to its opening at z = 0 with the outline
+    /// `low`, one from its opening at z = `gap` up to z = `gap` + 10 with the outline `high`. Both
+    /// outlines run counter-clockwise seen from above. Points, each row in outline order: the far
+    /// end of the lower tube, its opening, the upper tube's opening, its far end.
+    fn tubes(low: &[[f64; 2]], high: &[[f64; 2]], gap: f64) -> Cage {
+        let mut cage = Cage::default();
+        for (outline, levels) in [(low, [-10.0, 0.0]), (high, [gap, gap + 10.0])] {
+            let (first, n) = (cage.points.len(), outline.len());
+            for z in levels {
+                cage.points.extend(outline.iter().map(|&[x, y]| Vec3::new(x, y, z)));
+            }
+            cage.faces.extend((0..n).map(|i| vec![first + i, first + (i + 1) % n, first + n + (i + 1) % n, first + n + i]));
+        }
+        cage.validate().unwrap();
+        cage
+    }
+    fn bridged(cage: &Cage, low: usize, segments: usize, offset: i64) -> Cage {
+        cage.bridge_with([low, 2 * low], super::super::topology_tools::BridgeOptions { segments, offset, blend: 1.0 }).unwrap()
+    }
+    fn near(a: Vec3, b: Vec3) -> bool {
+        a.dist(b) < 1e-12
+    }
+    const SQUARE: [[f64; 2]; 4] = [[5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0], [5.0, -5.0]];
+    /// 10 / sqrt(2) and 10 * sqrt(3) / 2: the points of an octagon, a hexagon and a dodecagon of radius 10.
+    const H: f64 = 7.071_067_811_865_475_5;
+    const S: f64 = 8.660_254_037_844_386;
+    const DIAMOND: [[f64; 2]; 4] = [[10.0, 0.0], [0.0, 10.0], [-10.0, 0.0], [0.0, -10.0]];
+    const HEXAGON: [[f64; 2]; 6] = [[10.0, 0.0], [5.0, S], [-5.0, S], [-10.0, 0.0], [-5.0, -S], [5.0, -S]];
+    const OCTAGON: [[f64; 2]; 8] = [[10.0, 0.0], [H, H], [0.0, 10.0], [-H, H], [-10.0, 0.0], [-H, -H], [0.0, -10.0], [H, -H]];
+    const DODECAGON: [[f64; 2]; 12] = [
+        [10.0, 0.0],
+        [S, 5.0],
+        [5.0, S],
+        [0.0, 10.0],
+        [-5.0, S],
+        [-S, 5.0],
+        [-10.0, 0.0],
+        [-S, -5.0],
+        [-5.0, -S],
+        [0.0, -10.0],
+        [5.0, -S],
+        [S, -5.0],
+    ];
+
+    /// One row of faces between equal openings, as Bridge was before it had options: the points
+    /// stay, and each new quad joins two neighbours of one opening to the two above them.
+    #[test]
+    fn bridge_by_default_joins_equal_openings_point_to_point_with_one_row() {
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        // The lower opening is points 4..8 and runs 4, 7, 6, 5 (its faces' winding); the upper
+        // is 8..12, each point above the one four lower. So 4 pairs with 8, 7 with 11, and so on.
+        assert_eq!(cage.boundary_loops().unwrap()[1..3], [vec![4, 7, 6, 5], vec![8, 9, 10, 11]]);
+        let joined = cage.bridge([4, 8]).unwrap();
+        assert_eq!(joined, bridged(&cage, 4, 1, 0));
+        assert_eq!(joined.points, cage.points);
+        assert_eq!(joined.faces[..8], cage.faces[..]);
+        assert_eq!(joined.faces[8..], [vec![7, 4, 8, 11], vec![6, 7, 11, 10], vec![5, 6, 10, 9], vec![4, 5, 9, 8]]);
+        // The two far ends stay open.
+        assert_eq!(joined.boundary_loops().unwrap(), [vec![0, 1, 2, 3], vec![12, 15, 14, 13]]);
+        // Either opening may be named first, by any of its points: the same faces, each starting
+        // at another corner ([9, 8, 4, 5] for [4, 5, 9, 8]).
+        let other = cage.bridge([10, 6]).unwrap();
+        assert_eq!(other.faces[8..], [vec![9, 8, 4, 5], vec![10, 9, 5, 6], vec![11, 10, 6, 7], vec![8, 11, 7, 4]]);
+        assert_eq!(face_cycles(&other), face_cycles(&joined));
+    }
+
+    #[test]
+    fn bridge_segments_add_rings_on_curves_that_leave_along_the_walls() {
+        // Equal tubes in line: the walls reach both openings along Z, so the strands are straight
+        // and three rows of faces put rings at a third and two thirds of the 6 mm gap.
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        let joined = bridged(&cage, 4, 3, 0);
+        assert_eq!((joined.points.len(), joined.faces.len()), (24, 20));
+        assert_eq!(joined.points[..16], cage.points[..]);
+        // A ring has its points in the order of the lower opening, 4, 7, 6, 5: corners 0, 3, 2, 1.
+        for (ring, z) in [(16, 2.0), (20, 4.0)] {
+            for (place, corner) in [0, 3, 2, 1].into_iter().enumerate() {
+                let [x, y] = SQUARE[corner];
+                assert!(near(joined.points[ring + place], Vec3::new(x, y, z)), "{ring} {place}");
+            }
+        }
+        let rows = [
+            [vec![7, 4, 16, 17], vec![6, 7, 17, 18], vec![5, 6, 18, 19], vec![4, 5, 19, 16]],
+            [vec![17, 16, 20, 21], vec![18, 17, 21, 22], vec![19, 18, 22, 23], vec![16, 19, 23, 20]],
+            [vec![21, 20, 8, 11], vec![22, 21, 11, 10], vec![23, 22, 10, 9], vec![20, 23, 9, 8]],
+        ];
+        assert_eq!(joined.faces[8..], rows.concat());
+        assert_eq!(joined.boundary_loops().unwrap().len(), 2);
+        // A wider upper tube (16 mm): the strand from (5, 5, 0) to (8, 8, 6) is sqrt(54) long and
+        // leaves and arrives along +Z with tangents of that length. At t = 1/3 the curve is
+        // start + 7/27 * (3, 3, 6) + 2/27 * (0, 0, sqrt(54)), at t = 2/3 it is
+        // start + 20/27 * (3, 3, 6) - 2/27 * (0, 0, sqrt(54)): the rings lie further along the
+        // walls' direction than the straight line's (5.78, 5.78, 1.56) and (7.22, 7.22, 4.44).
+        let wide = [[8.0, 8.0], [-8.0, 8.0], [-8.0, -8.0], [8.0, -8.0]];
+        let flared = bridged(&tubes(&SQUARE, &wide, 6.0), 4, 3, 0);
+        assert_eq!(flared.faces, joined.faces);
+        let lift = 2.0 / 27.0 * 54.0_f64.sqrt();
+        for (ring, out, z) in [(16, 5.0 + 7.0 / 9.0, 14.0 / 9.0 + lift), (20, 5.0 + 20.0 / 9.0, 40.0 / 9.0 - lift)] {
+            for (place, corner) in [0, 3, 2, 1].into_iter().enumerate() {
+                let [x, y] = SQUARE[corner];
+                let want = Vec3::new(x.signum() * out, y.signum() * out, z);
+                assert!(near(flared.points[ring + place], want), "{ring} {place} {:?}", flared.points[ring + place]);
+            }
+        }
+        assert!((flared.points[16].z - 2.099_886_609_507_373).abs() < 1e-12 && (flared.points[20].z - 3.900_113_390_492_627).abs() < 1e-12);
+        // Blend 0 puts the rings on the straight lines, a third and two thirds of (3, 3, 6) on.
+        // Blend 1/2 takes each tangent half from the line and half from the wall:
+        // t = 1/3 is start + 8/27 * (3, 3, 6) + 1/27 * (0, 0, sqrt(54)),
+        // t = 2/3 is start + 19/27 * (3, 3, 6) - 1/27 * (0, 0, sqrt(54)).
+        let lift = 54.0_f64.sqrt() / 27.0;
+        for (blend, rings) in [(0.0, [(6.0, 2.0), (7.0, 4.0)]), (0.5, [(5.0 + 8.0 / 9.0, 16.0 / 9.0 + lift), (5.0 + 19.0 / 9.0, 38.0 / 9.0 - lift)])]
+        {
+            let options = super::super::topology_tools::BridgeOptions { segments: 3, offset: 0, blend };
+            let flared = tubes(&SQUARE, &wide, 6.0).bridge_with([4, 8], options).unwrap();
+            assert_eq!(flared.faces, joined.faces);
+            for (ring, (out, z)) in rings.into_iter().enumerate() {
+                let got = flared.points[16 + 4 * ring];
+                assert!(near(got, Vec3::new(out, out, z)), "{blend} {ring} {got:?}");
+            }
+        }
+        // With one row there is no ring, so the blend changes nothing.
+        let straight = super::super::topology_tools::BridgeOptions { blend: 0.0, ..Default::default() };
+        assert_eq!(cage.bridge_with([4, 8], straight).unwrap(), cage.bridge([4, 8]).unwrap());
+    }
+
+    #[test]
+    fn bridge_offset_turns_the_pairing_by_whole_points() {
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        let new_faces = |offset: i64| bridged(&cage, 4, 1, offset).faces[8..].to_vec();
+        // One point on along the lower opening's direction 4, 7, 6, 5: point 4 pairs with 11.
+        assert_eq!(new_faces(1), [vec![7, 4, 11, 10], vec![6, 7, 10, 9], vec![5, 6, 9, 8], vec![4, 5, 8, 11]]);
+        // One point back: point 4 pairs with 9.
+        assert_eq!(new_faces(-1), [vec![7, 4, 9, 8], vec![6, 7, 8, 11], vec![5, 6, 11, 10], vec![4, 5, 10, 9]]);
+        // A whole turn is no turn, and any whole number is taken.
+        assert_eq!(new_faces(4), new_faces(0));
+        assert_eq!(new_faces(-7), new_faces(1));
+        assert_eq!(new_faces(i64::MIN), new_faces(0));
+        assert_eq!(new_faces(i64::MAX), new_faces(3));
+        // Twisted by one point, each strand runs from a corner to the next corner 6 mm higher and
+        // leaves and arrives along +Z with equal tangents, so its middle is the middle of that
+        // line: the ring of two rows of faces is the midpoints of the square's sides at z = 3.
+        let twisted = bridged(&cage, 4, 2, 1);
+        assert_eq!((twisted.points.len(), twisted.faces.len()), (20, 16));
+        for (id, want) in [(16, [5.0, 0.0]), (17, [0.0, -5.0]), (18, [-5.0, 0.0]), (19, [0.0, 5.0])] {
+            assert!(near(twisted.points[id], Vec3::new(want[0], want[1], 3.0)), "{id} {:?}", twisted.points[id]);
+        }
+        let rows = [
+            [vec![7, 4, 16, 17], vec![6, 7, 17, 18], vec![5, 6, 18, 19], vec![4, 5, 19, 16]],
+            [vec![17, 16, 11, 10], vec![18, 17, 10, 9], vec![19, 18, 9, 8], vec![16, 19, 8, 11]],
+        ];
+        assert_eq!(twisted.faces[8..], rows.concat());
+    }
+
+    #[test]
+    fn bridge_joins_eight_and_twelve_points_with_two_quads_of_three_corners_on_the_twelve() {
+        // An octagon below (opening: points 8..16, running 8, 15, 14, ..., at 0, -45, -90, ...
+        // degrees) and a dodecagon above (16..28; paired it runs 16, 27, 26, ..., at 0, -30,
+        // -60, ... degrees). Ten quads: eight join an edge of each, and at -90 and -270 degrees
+        // (points 14 and 10) one quad takes two edges of the dodecagon.
+        let cage = tubes(&OCTAGON, &DODECAGON, 6.0);
+        assert_eq!(cage.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [8, 8, 12, 12]);
+        let joined = bridged(&cage, 8, 1, 0);
+        assert_eq!(joined.points, cage.points);
+        let row = [
+            vec![15, 8, 16, 27],
+            vec![14, 15, 27, 26],
+            vec![14, 26, 25, 24],
+            vec![13, 14, 24, 23],
+            vec![12, 13, 23, 22],
+            vec![11, 12, 22, 21],
+            vec![10, 11, 21, 20],
+            vec![10, 20, 19, 18],
+            vec![9, 10, 18, 17],
+            vec![8, 9, 17, 16],
+        ];
+        assert_eq!(joined.faces[20..], row);
+        assert_eq!(joined.boundary_loops().unwrap().len(), 2);
+        // Two rows of faces: the ring has the octagon's eight points, eight ordinary quads join it
+        // to the octagon and the same ten join it to the dodecagon.
+        let two = bridged(&cage, 8, 2, 0);
+        assert_eq!((two.points.len(), two.faces.len()), (48, 38));
+        assert!(two.faces.iter().all(|f| f.len() == 4));
+        let first: Vec<Vec<usize>> = (0..8).map(|i| vec![8 + (7 - i), 8 + (8 - i) % 8, 40 + i, 40 + (i + 1) % 8]).collect();
+        assert_eq!(two.faces[20..28], first);
+        let ring = |id: usize| if (8..16).contains(&id) { 40 + (16 - id) % 8 } else { id };
+        let second: Vec<Vec<usize>> = row.iter().map(|face| face.iter().map(|&id| ring(id)).collect()).collect();
+        assert_eq!(two.faces[28..], second);
+        // Each ring point is the middle of its strand (both tangents along +Z): from the octagon's
+        // point to the dodecagon's point it shares an edge with, or at -90 and -270 degrees to the
+        // middle one of the three its two quads reach.
+        let (x, y) = ((H + S) / 2.0, (H + 5.0) / 2.0);
+        let want = [[10.0, 0.0], [x, -y], [0.0, -10.0], [-x, -y], [-10.0, 0.0], [-x, y], [0.0, 10.0], [x, y]];
+        for (place, [x, y]) in want.into_iter().enumerate() {
+            assert!(near(two.points[40 + place], Vec3::new(x, y, 3.0)), "{place} {:?}", two.points[40 + place]);
+        }
+    }
+
+    #[test]
+    fn bridge_joins_four_and_six_points_whichever_opening_has_more() {
+        // A square on its corner below (opening 4..8, running 4, 7, 6, 5 at 0, -90, -180, -270
+        // degrees), a hexagon above (8..14; paired 8, 13, 12, 11, 10, 9 at 0, -60, ... degrees).
+        // Five quads; the one at -180 degrees (point 6) takes two edges of the hexagon.
+        let cage = tubes(&DIAMOND, &HEXAGON, 6.0);
+        let joined = bridged(&cage, 4, 1, 0);
+        assert_eq!(joined.faces[10..], [vec![7, 4, 8, 13], vec![6, 7, 13, 12], vec![6, 12, 11, 10], vec![5, 6, 10, 9], vec![4, 5, 9, 8]]);
+        assert_eq!(joined.boundary_loops().unwrap().len(), 2);
+        // The hexagon below (opening 6..12, running 6, 11, 10, 9, 8, 7) and the square above
+        // (12..16; paired 12, 15, 14, 13): the second quad takes two edges of the hexagon.
+        let cage = tubes(&HEXAGON, &DIAMOND, 6.0);
+        let joined = bridged(&cage, 6, 1, 0);
+        let row = [vec![11, 6, 12, 15], vec![9, 10, 11, 15], vec![8, 9, 15, 14], vec![7, 8, 14, 13], vec![6, 7, 13, 12]];
+        assert_eq!(joined.faces[10..], row);
+        // Two rows: the ring has the square's four points (20..24) and takes the hexagon's row.
+        let two = bridged(&cage, 6, 2, 0);
+        assert_eq!((two.points.len(), two.faces.len()), (24, 19));
+        let ring = |id: usize| if (12..16).contains(&id) { 20 + (16 - id) % 4 } else { id };
+        let first: Vec<Vec<usize>> = row.iter().map(|face| face.iter().map(|&id| ring(id)).collect()).collect();
+        assert_eq!(two.faces[10..15], first);
+        assert_eq!(two.faces[15..], [vec![21, 20, 12, 15], vec![22, 21, 15, 14], vec![23, 22, 14, 13], vec![20, 23, 13, 12]]);
+        // The strands end at the square's points 12, 15, 14, 13 and start at the hexagon's points
+        // 6, 10, 8 and 7: the point each shares an edge with, and for 15 the middle one of 11, 10, 9.
+        let want = [[10.0, 0.0], [-2.5, -(S + 10.0) / 2.0], [-7.5, S / 2.0], [2.5, (S + 10.0) / 2.0]];
+        for (place, [x, y]) in want.into_iter().enumerate() {
+            assert!(near(two.points[20 + place], Vec3::new(x, y, 3.0)), "{place} {:?}", two.points[20 + place]);
+        }
+    }
+
+    /// Every pair of counts Bridge takes gives one row of quads that uses each edge of both rings
+    /// once, and a strand for every point of the smaller ring.
+    #[test]
+    fn bridge_rows_are_quads_for_every_pair_of_counts() {
+        use super::super::topology_tools::{bridge_cells, bridge_strands};
+        for first in 3..=48_usize {
+            for second in (3..=48_usize).filter(|second| (first + second) % 2 == 0) {
+                let cells = bridge_cells(first, second);
+                assert_eq!(cells.len(), (first + second) / 2, "{first} {second}");
+                assert_eq!((cells[0][0], cells[cells.len() - 1][1]), ([0, 0], [first, second]));
+                let (mut wide, mut most) = (0, std::collections::BTreeMap::new());
+                for pair in cells.windows(2) {
+                    assert_eq!(pair[0][1], pair[1][0], "{first} {second}");
+                }
+                for [[i, j], [next_i, next_j]] in cells {
+                    // Two steps: one along each ring, or both along the longer one.
+                    match (next_i - i, next_j - j) {
+                        (1, 1) => {}
+                        (2, 0) if first > second => *most.entry(j).or_insert(0) += 1,
+                        (0, 2) if second > first => *most.entry(i).or_insert(0) += 1,
+                        steps => panic!("{first} {second}: {steps:?}"),
+                    }
+                    wide += usize::from(next_i - i != 1);
+                }
+                assert_eq!(wide, first.abs_diff(second) / 2, "{first} {second}");
+                // Up to three times the points, no point of the smaller ring has two such quads.
+                if first.max(second) <= 3 * first.min(second) {
+                    assert!(most.values().all(|&count| count == 1), "{first} {second}");
+                }
+                let strands = bridge_strands(first, second).unwrap();
+                assert_eq!(strands.len(), first.min(second));
+                let (own, other): (Vec<usize>, Vec<usize>) = strands.iter().map(|&[i, j]| if first <= second { (i, j) } else { (j, i) }).unzip();
+                assert_eq!(own, (0..first.min(second)).collect::<Vec<_>>(), "{first} {second}");
+                assert!(other.windows(2).all(|pair| pair[0] < pair[1]) && other.iter().all(|&id| id < first.max(second)), "{first} {second}");
+            }
+        }
+        assert_eq!(bridge_strands(4, 4).unwrap(), [[0, 0], [1, 1], [2, 2], [3, 3]]);
+        assert_eq!(bridge_strands(4, 6).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5]]);
+        assert_eq!(bridge_strands(6, 4).unwrap(), [[0, 0], [2, 1], [4, 2], [5, 3]]);
+        assert_eq!(bridge_strands(8, 12).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5], [4, 6], [5, 7], [6, 9], [7, 11]]);
+    }
+
+    #[test]
+    fn bridge_keeps_creases_and_refuses_odd_counts_and_bad_segments() {
+        use super::super::topology_tools::{BridgeOptions, MAX_BRIDGE_SEGMENTS};
+        // Creases on both openings and beside them stay where they are, with their sharpness;
+        // the rings and the new edges get none.
+        let cage = tubes(&OCTAGON, &DODECAGON, 6.0)
+            .with_creases(&[[8, 9], [9, 10], [16, 17], [0, 8]], &[12, 20], 2.5)
+            .unwrap()
+            .with_creases(&[[26, 27]], &[], 7.0)
+            .unwrap();
+        let joined = bridged(&cage, 8, 3, 1);
+        assert_eq!(sorted_creases(&joined), sorted_creases(&cage));
+        assert_eq!(joined.edge_creases.len(), 5);
+        assert_eq!(joined.vertex_creases, cage.vertex_creases);
+        assert_eq!(joined.points[..40], cage.points[..]);
+        // Four and five points: one face could not have four sides.
+        let pentagon = [[10.0, 0.0], [3.0, 9.5], [-8.0, 6.0], [-8.0, -6.0], [3.0, -9.5]];
+        let odd = tubes(&DIAMOND, &pentagon, 6.0);
+        assert_eq!(
+            refusal(odd.bridge([4, 8])),
+            "these openings have 4 and 5 points; Bridge needs both counts even or both odd, so that every new face has four sides. Add a point to one of them or delete one first"
+        );
+        // Five and five are fine.
+        assert_eq!(tubes(&pentagon, &pentagon, 6.0).bridge([5, 10]).unwrap().faces.len(), 15);
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        for segments in [0, MAX_BRIDGE_SEGMENTS + 1, usize::MAX] {
+            let options = BridgeOptions { segments, ..Default::default() };
+            assert_eq!(refusal(cage.bridge_with([4, 8], options)), format!("Bridge takes 1 to 64 segments, not {segments}"));
+        }
+        for (blend, named) in [(-0.5, "-0.5"), (1.25, "1.25"), (f64::NAN, "NaN"), (f64::INFINITY, "inf")] {
+            let options = BridgeOptions { segments: 2, blend, ..Default::default() };
+            assert_eq!(refusal(cage.bridge_with([4, 8], options)), format!("Bridge takes a blend from 0 to 1, not {named}"));
+        }
+        // 64 rows of faces: 63 rings of four points.
+        let most = bridged(&cage, 4, MAX_BRIDGE_SEGMENTS, 0);
+        assert_eq!((most.points.len(), most.faces.len()), (16 + 63 * 4, 8 + 64 * 4));
+        assert!(near(most.points[16 + 31 * 4], Vec3::new(5.0, 5.0, 3.0)));
+        // Two points of one opening, and a point that is on none.
+        assert!(cage.bridge([4, 5]).is_err());
+        assert!(cage.bridge([4, 99]).is_err());
     }
     use super::*;
     #[test]

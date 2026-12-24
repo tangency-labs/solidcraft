@@ -714,7 +714,13 @@ impl FileAction {
             Self::Command(command) => app.start(command),
             Self::OpenRecent(path) => crate::home::open_recent(app, path),
             Self::ClearRecent => {
-                app.home.recent.clear();
+                // Remembered as removed, as "Remove from list" does, so the web build, which lists
+                // its stored designs again after each reload, does not list them. Not through
+                // `HomeState::forget`: that also drops each design's security-scoped bookmark, and
+                // Clear Recent has never touched those (a design open now, or a linked file, keeps
+                // its access).
+                let cleared = std::mem::take(&mut app.home.recent);
+                app.home.forgotten.extend(cleared);
                 app.home.opened_at.clear();
             }
             Self::Settings => crate::prefs::open_at(app, 0),
@@ -1557,7 +1563,7 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
                 kept: persistent_kept(app, id),
                 // Resolve the genuine live tool after dispatch too: a click may have ended it.
                 // The compatibility presentation keeps its original transient recipe.
-                running: pressed && app.tool.as_ref().is_some_and(|tool| tool.cmd == id),
+                running: pressed && app.tool.as_ref().is_some_and(|tool| tool.cmd == crate::sketch3d::tool_command(app, id)),
                 focus_ring: pressed,
                 label: paint.label,
                 enabled: paint.enabled,
@@ -3459,7 +3465,8 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
     if persistent_available(app, id) {
         return false;
     }
-    if app.tool.as_ref().is_some_and(|t| t.cmd == id) {
+    let runs = crate::sketch3d::tool_command(app, id);
+    if app.tool.as_ref().is_some_and(|t| t.cmd == runs) {
         crate::dim_view::cancel();
         app.tool = None;
         return true;
@@ -5197,6 +5204,20 @@ mod header_report_tests {
         h.app.issue_report.draft = None;
         assert!(FileAction::Undo.enabled(&h.app) && FileAction::Settings.enabled(&h.app) && FileAction::Quit.enabled(&h.app));
         assert!(crate::help::available(&h.app, "shortcuts"));
+    }
+
+    /// A host that lists its stored designs again after a reload (the web build) must not list the
+    /// ones the user cleared: each is remembered as removed, as "Remove from list" does, but its
+    /// bookmark is kept (a no-op outside the Mac App Store build, so not asserted here).
+    #[test]
+    fn clearing_the_recent_designs_removes_each_for_good_like_remove_from_list() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.recent = vec!["/opfs/a.sc".into(), "/opfs/b.sc".into()];
+        FileAction::ClearRecent.run(&mut h.app);
+        assert!(h.app.home.recent.is_empty());
+        assert!(h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"), "{:?}", h.app.home.forgotten);
+        h.app.home.add_recent("/opfs/a.sc");
+        assert!(!h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"));
     }
 
     #[test]
