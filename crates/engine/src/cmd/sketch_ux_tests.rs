@@ -1165,6 +1165,60 @@ fn a_failed_drag_step_keeps_the_last_solved_orientation() {
     }
 }
 
+/// #37797: `l3` starts at (4, 3), where a fixed radius of the circle of radius 5 ends, is tangent
+/// to the circle and ends on the fixed line y = 25. The only such line runs along 4x + 3y = 25, so
+/// its free end is at ((25 - 3 * 25) / 4, 25) = (-12.5, 25). The stored end is then moved to
+/// (-14, 25), which the evaluation solves back.
+fn held_tangent_line(start: [f64; 2]) -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [4, 3]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-90, 25], [90, 25]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1", "l1", "l2"], "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 3], [-12, 25]]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.end", "b": "l2"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l3", "b": "c1"}));
+    let id = s.active_sketch.unwrap();
+    let mut sk = super::sketch_store::read(&s.doc, id).unwrap().clone();
+    let (end, shared) = (sk.resolve_point("l3.end").unwrap(), sk.resolve_point("l1.end").unwrap());
+    sk.points[end].pos = v(-14.0, 25.0);
+    sk.points[shared].pos = v(start[0], start[1]);
+    let mut doc = (*s.doc).clone();
+    super::sketch_store::write(&mut doc, id, sk).unwrap();
+    s.set_doc(doc);
+    s
+}
+
+/// #37797: no step of a drag of a line with no freedom can be solved, and where the drag placed it
+/// the solver doesn't find its way back: the last solved state goes back instead.
+#[test]
+fn a_drag_of_a_held_line_that_cannot_solve_leaves_it_solved() {
+    let far = [500.0, -300.0];
+    for (command, p) in [
+        ("sketch.drag", json!({"entity": "l3.end", "from": [-12.5, 25.0], "to": far})),
+        ("sketch.drag", json!({"entity": "l3", "from": [-5.0, 14.0], "to": far})),
+        ("sketch.move_points", json!({"moves": [{"point": "l3.end", "to": far}, {"point": "l3.end", "to": [500.0, -290.0]}]})),
+    ] {
+        let mut s = held_tangent_line([4.0, 3.0]);
+        let r = run(&mut s, command, p.clone());
+        assert_eq!(r["sketch"]["solved"], json!(true), "{command} {p}: {r}");
+        // The tangent meets the circle at a fixed point of it, which the solver places to about
+        // 1e-3 along y = 25.
+        let end = pt(&s, "l3.end");
+        assert!(end.dist(v(-12.5, 25.0)) < 2e-3, "{command} {p}: {end:?}");
+    }
+}
+
+/// A sketch that fails before the drag keeps the step the drag placed: with the shared point at
+/// (0, 1), inside the circle, no line from it is tangent.
+#[test]
+fn a_drag_of_a_failing_sketch_keeps_the_step_it_placed() {
+    let mut s = held_tangent_line([0.0, 1.0]);
+    let r = run(&mut s, "sketch.drag", json!({"entity": "l3.end", "from": [-14.0, 25.0], "to": [500.0, -300.0]}));
+    assert_eq!(r["sketch"]["solved"], json!(false), "{r}");
+    assert!(pt(&s, "l3.end").dist(v(500.0, -300.0)) < 1e-9, "{r}");
+}
+
 /// After a failed step the drag follows as far as the geometry can, and `reached` says how far:
 /// an arm's hand (reach 50) dragged in one step from 49 to 50.5 from its shoulder gets about
 /// two thirds of the way.
