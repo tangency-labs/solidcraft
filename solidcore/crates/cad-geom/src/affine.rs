@@ -725,6 +725,10 @@ fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// The squared length of the allowed part of a unit turn at or below which [`match_frames`]
+/// refuses. Below 1e-6 in length, what is left of the turn is noise of the picked faces.
+const MIN_ALLOWED_TURN_SQ: f64 = 1.0e-12;
+
 /// A rigid placement between two right-handed frames, limited to selected
 /// translations and turns in the initial source axes. The first three entries
 /// enable travel, the last three enable components of the rotation axis.
@@ -733,7 +737,8 @@ fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
 ///
 /// # Errors
 /// Invalid frames, non-finite motion, or a half turn whose axis is entirely
-/// locked. In that case there is no unique closest allowed turn.
+/// locked, or so nearly that at most 1e-6 of the unit turn is left. In that
+/// case no closest allowed turn stands out from the noise of the frames.
 pub fn match_frames(
     from: &Matrix,
     to: &Matrix,
@@ -788,7 +793,7 @@ pub fn match_frames(
                 *c = 0.0;
             }
         }
-        if quat_dot(allowed, allowed) <= vector::EFF_ZERO_SQ {
+        if quat_dot(allowed, allowed) <= MIN_ALLOWED_TURN_SQ {
             return Err(Refused);
         }
         let [a, b, c] = turn_axes(quat_unit(allowed));
@@ -932,6 +937,32 @@ mod eased_pose_tests {
         .unwrap();
         let image = apply_point(&aligned, [10., -2., 3.]);
         assert!(vector::length_squared(vector::sub(image, [71., 14., -4.])) < 1e-22);
+    }
+
+    #[test]
+    fn frame_match_refuses_a_turn_left_over_from_a_tiny_lean() {
+        let source = translation_of([9., -3., 2.]);
+        let only_z = [false, false, false, false, false, true];
+        for (lean_x, lean_y) in [(1e-9, 1e-9), (1e-9, 0.), (0., 1e-9)] {
+            let z = vector::unit([lean_x, lean_y, 1.]).unwrap();
+            let x = vector::unit(vector::cross([0., 1., 0.], z)).unwrap();
+            let mut target = about([0.; 3], x, vector::cross(z, x), z);
+            target[3] = [70., 15., -3., 1.];
+
+            // Face to face needs a half turn about X; Z gets only what the lean leaves over.
+            assert!(
+                match_frames(&source, &target, false, 0., only_z).is_err(),
+                "{lean_x} {lean_y}"
+            );
+            // The same way round, the lean is just a tiny turn and the part stays in place.
+            let kept = match_frames(&source, &target, true, 0., only_z).unwrap();
+            let point = [10., -2., 3.];
+            let image = apply_point(&kept, point);
+            assert!(
+                vector::length_squared(vector::sub(image, point)) < 1e-16,
+                "{lean_x} {lean_y}: {image:?}"
+            );
+        }
     }
 
     #[test]
