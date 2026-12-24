@@ -1229,10 +1229,16 @@ fn joint_removed(out: &Net, side: BoxSide, joint: f64) -> Result<Net> {
     }
 }
 
-/// Whether the iso across `side` of `s` at the side's middle `middle` is the closed form's
-/// curve: every homogeneous control point in a plane normal to the axis (a parallel) or
-/// through it (a meridian, a tube), within its rounding; a ruling is straight by its
-/// degree. Refused as not exact otherwise.
+/// Whether the iso across `side` of `s`, a net continued past that side, at the side's middle
+/// `middle` is the closed form's curve past the joint: every homogeneous control point of its
+/// last span (the joint's and the `deg` past it, `deg` the degree across the side) in a plane
+/// normal to the axis (a parallel) or through it (a meridian, a tube), within its rounding; a
+/// ruling is straight by its degree. Refused as not exact otherwise.
+///
+/// The points before the joint are the source's own and are not held to this: the length is
+/// measured from the joint on, and a source whose net a recogniser read as the analytic (a
+/// chamfer's cone) is off its label by what [`AnalyticSupport::check`] accepts, which is more
+/// than one iso's rounding. The whole result is still proved on the analytic by [`lies_on`].
 ///
 /// The limit is the rounding of the test, counted (definitions-and-certificates.md §4.4,
 /// §7.5). The iso's control point `c_j = (h_j, w_j)` is `L = q - m` de Boor levels of the
@@ -1284,7 +1290,7 @@ fn certify_iso(
     let weight = |w: f64| if w == NOW { 1.0 } else { w };
     let o = f.origin.x.abs().max(f.origin.y.abs()).max(f.origin.z.abs());
     // (x_j = h_j - o w_j, w_j, the stencil's (H_j, W_j))
-    let points: Vec<(Vec3, f64, (f64, f64))> = curve
+    let mut points: Vec<(Vec3, f64, (f64, f64))> = curve
         .cpts()
         .iter()
         .zip(&stencils.sizes)
@@ -1300,6 +1306,15 @@ fn certify_iso(
                 why: "the iso and the net's stencils differ in count, though both have one entry per row of the net across the side",
             },
         ));
+    }
+    // the span past the joint
+    let (p, q) = net.degrees();
+    let span = (if side.is_u() { p } else { q }) + 1;
+    if side.is_high() {
+        let before = points.len().saturating_sub(span);
+        points = points.into_iter().skip(before).collect();
+    } else {
+        points.truncate(span);
     }
     let Some(&(x0, w0, (h0, ww0))) = points.first() else {
         return Err(SolidError::surface(
@@ -1788,6 +1803,11 @@ mod tests {
     /// the turn's own points, so a limit taken at the rows' size would be about 1000 times
     /// the one at the iso's.
     fn long_cylinder() -> BSplineSurface {
+        cylinder(60.0)
+    }
+
+    /// The cylinder of radius 1 about z, 1000 long, `turn` degrees round.
+    fn cylinder(turn: f64) -> BSplineSurface {
         let k = Kernel::default();
         let s = Surface::from(Cone::new_cylinder_bounded(
             Vec3::new(0.0, 0.0, 0.0),
@@ -1795,7 +1815,7 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
             1.0,
             0.0,
-            60.0,
+            turn,
             1000.0,
             false,
             false,
@@ -1878,5 +1898,54 @@ mod tests {
             tested += 1;
         }
         assert!(tested > 0, "no side's iso is the parallel");
+    }
+
+    /// `certify_iso` holds the span past the joint to the parallel's plane, and not the
+    /// source's own spans before it: a cylinder of three arcs, one control point of a parallel
+    /// moved ten times the limit along the axis, is refused where the point is one of the last
+    /// arc's three at the side asked, and taken where it is one before them. A chamfer's cone
+    /// read off its net is off its label by that much, and was refused an extension.
+    #[test]
+    fn the_turn_certificate_leaves_the_source_before_the_joint() {
+        let form = cylinder(200.0);
+        let frame = Frame {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            apex: None,
+            size: 1.0,
+            quarter: 0.0,
+            tube_left: 0.0,
+        };
+        let dom = knot_box(&form).unwrap();
+        let mut tested = 0;
+        for side in BoxSide::ALL {
+            let middle = side.point(&dom, 0.5);
+            let (t, dir) = if side.is_u() {
+                (middle.y, Direction::U)
+            } else {
+                (middle.x, Direction::V)
+            };
+            let n = extract_iso_crv(form.gw_nurb().unwrap(), t, dir)
+                .unwrap()
+                .cpts()
+                .len();
+            // the parallel: three arcs of three points sharing their ends (the other side's
+            // iso is a ruling)
+            if n != 7 {
+                continue;
+            }
+            assert!(certify_iso(&form, side, middle, &frame, Iso::Parallel).is_ok());
+            for i in 0..n {
+                let bent = moved(&form, side, i, 10.0 * limit(&form, side, i, 500.0));
+                let past = if side.is_high() { i + 3 >= n } else { i < 3 };
+                assert_eq!(
+                    certify_iso(&bent, side, middle, &frame, Iso::Parallel).is_err(),
+                    past,
+                    "{side:?}, point {i}"
+                );
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 2, "the two sides round the axis");
     }
 }

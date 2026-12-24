@@ -2013,7 +2013,9 @@ fn draft_refused(r: DraftRefusal) -> Error {
 /// plane, a cone or cylinder about the pull about its circle on it ([`draft_surfaces`]), and the
 /// faces around them are extended or trimmed to meet them. The tangent blends on the drafted
 /// faces follow them, as they follow [`offset_faces`]: taken off, the faces drafted, put back at
-/// their sizes ([`OffsetFacesExecutive::move_onto`]).
+/// their sizes ([`OffsetFacesExecutive::move_onto`]). A round drafted with the two flat walls it
+/// is tangent to, whose radius reaches zero within the walls, ends in its cone's apex, and the
+/// walls meet in a sharp edge from there on (solidcraft#37939).
 ///
 /// # Errors
 /// [`Error::Argument`] for a neutral normal or pull not finite or not longer than 1e-12 (the
@@ -2084,7 +2086,7 @@ pub fn draft_with(
     {
         return Err(Error::Argument);
     }
-    with_body_proof("Draft", body, |k, b, proof, kept| {
+    let drafted = with_body_proof("Draft", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
@@ -2175,9 +2177,23 @@ pub fn draft_with(
                 *kept = Proof::proved(outward);
             }),
         )
-    })?
+    })?;
+    // (solidcraft#37939) a round picked with its two walls whose cone ends in its apex part way
+    // up: the walls meet in a sharp edge from there on
+    if matches!(
+        drafted,
+        Err(Error::OffsetRefused {
+            why: OffsetRefusal::DraftConeCloses,
+            ..
+        })
+    ) && run_out::draft_past_apexes(body, order, faces, &the_draft, contract)?
+    {
+        return Ok(());
+    }
+    drafted
 }
 
+mod run_out;
 mod surface;
 pub use surface::offset_surface;
 
