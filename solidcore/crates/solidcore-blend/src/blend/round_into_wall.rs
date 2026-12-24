@@ -926,6 +926,12 @@ pub fn end_points(b: &Brep, picked: &[EdgeId]) -> Result<Vec<Point3>> {
     Ok(points)
 }
 
+/// Whether `p` is one of the end points `ends` ([`end_points`]), within `tolerance`.
+#[must_use]
+pub fn is_an_end(p: Point3, ends: &[Point3], tolerance: f64) -> bool {
+    ends.iter().any(|&q| (p - q).length() <= tolerance)
+}
+
 /// Whether the edges `found` of the body without the walls of `columns` run no further than the
 /// picked edges did, whose end points are `picked` ([`end_points`]), but within the columns'
 /// outlines, where the body's material is given back: an end elsewhere is that of an edge that
@@ -942,8 +948,7 @@ pub fn run_no_further(
 ) -> Result<bool> {
     let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
     Ok(end_points(b, found)?.iter().all(|&p| {
-        columns.iter().any(|c| c.covers(p, tolerance))
-            || picked.iter().any(|&q| (p - q).length() <= tolerance)
+        columns.iter().any(|c| c.covers(p, tolerance)) || is_an_end(p, picked, tolerance)
     }))
 }
 

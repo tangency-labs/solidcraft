@@ -5648,6 +5648,62 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
     );
 }
 
+/// tangency-labs/solidcraft#38239: a record whose blend is not proved is refused every time it is
+/// read, and tried once on the kernels that share a memo: a chamfer's result was read to be
+/// judged and again to be kept, and the search for the largest that fits paid the whole failing
+/// proof twice at each size. The net has one control point moved by 0.001: the surface moves by
+/// that times the point's basis function, a good part of it at its peak, and the net's bound is far
+/// less, so no frame and no level proves it.
+#[test]
+fn a_record_whose_blend_is_not_proved_is_tried_once_on_a_kernel() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let mut moved = record.clone();
+    let face = moved
+        .faces
+        .iter_mut()
+        .find(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .unwrap();
+    match face.nurbs.as_mut() {
+        Some(solidcore_record::brep::Surface::Spline { points, .. }) => points[1][1][0] += 1e-3,
+        Some(solidcore_record::brep::Surface::RationalSpline { homogeneous, .. }) => {
+            homogeneous[1][1][0] += 1e-3;
+        }
+        other => panic!("the blend's net is {other:?}"),
+    }
+    let kernel = |memo: bool| Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: memo,
+        ..Kernel::default()
+    };
+    let read = |k: &mut Kernel, r: &Record| {
+        let before = k.work_counters.blends_recertified();
+        let made = solidcore_convert::brep::to_kernel(k, r, true).is_ok();
+        (made, k.work_counters.blends_recertified() - before)
+    };
+    let mut k = kernel(true);
+    assert_eq!(read(&mut k, &moved), (false, 1), "the first read");
+    assert_eq!(read(&mut k, &moved), (false, 0), "the second read");
+    let mut sharing = kernel(true);
+    sharing.certificates = std::sync::Arc::clone(&k.certificates);
+    assert_eq!(
+        read(&mut sharing, &moved),
+        (false, 0),
+        "a kernel sharing the memo"
+    );
+    // the refusal is these numbers' alone: the record as it was made is proved
+    assert_eq!(read(&mut k, &record), (true, 1), "the record as made");
+    // no memo, or one of its own: tried again
+    let mut without = kernel(false);
+    assert_eq!(read(&mut without, &moved), (false, 1), "no memo, first");
+    assert_eq!(read(&mut without, &moved), (false, 1), "no memo, second");
+    assert_eq!(read(&mut kernel(true), &moved), (false, 1), "its own memo");
+}
+
 /// A kernel that writes a body to its record reads that record back without certifying its blends
 /// again: every blend face of a body is certified within its bound (docs/definitions-and-certificates.md
 /// §7 inv. 1) and its record rebuilds bit for bit (inv. 9), so the write keeps the certificate a
@@ -27167,6 +27223,194 @@ fn a_crease_that_leaves_a_round_before_the_face_between_is_refused_in_words() {
     assert_eq!(volume(&body), before);
 }
 
+/// Half the height of [`drafted_hub`].
+const HUB_HALF: f64 = 4.75;
+/// The apothem of its hexagon, whose corners are 12.5 from the axis.
+const HUB_APOTHEM: f64 = 10.825_317_547_305_483;
+
+/// A hexagonal prism drafted from its mid-plane z = 0 both ways by `taper` degrees (positive:
+/// narrower towards both ends), as a casting pattern's hub is. A side in the direction u has the
+/// two planes u . (x, y) + |z| tan(taper) = [`HUB_APOTHEM`], meeting in a crease on z = 0.
+fn drafted_hub(taper: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let (x, y) = (HUB_APOTHEM, 6.25);
+    let corners = [
+        [0.0, 12.5, 0.0],
+        [-x, y, 0.0],
+        [-x, -y, 0.0],
+        [0.0, -12.5, 0.0],
+        [x, -y, 0.0],
+        [x, y, 0.0],
+    ];
+    let profile: Vec<Curve> = (0..6)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 6],
+        })
+        .collect();
+    let half = |up: f64| {
+        extrude(
+            &profile,
+            [0.0, 0.0, up],
+            HUB_HALF,
+            taper.to_radians(),
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    boolean(half(1.0), half(-1.0), BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// The edges of [`drafted_hub`] at its corner V = (0, 12.5, 0): the creases of the sides
+/// towards -x and +x, and the corner edges above and below V, which lean by
+/// tan(taper) / cos 30 towards the axis.
+fn hub_edges(body: &Body, taper: f64) -> [usize; 4] {
+    let lean = 2.0 * taper.to_radians().tan() / (PI / 6.0).cos();
+    [
+        [-HUB_APOTHEM / 2.0, 9.375, 0.0],
+        [HUB_APOTHEM / 2.0, 9.375, 0.0],
+        [0.0, 12.5 - lean, 2.0],
+        [0.0, 12.5 - lean, -2.0],
+    ]
+    .map(|p| edge_at(body, p))
+}
+
+/// Simpson's rule over `n` (even) equal steps.
+fn simpson(from: f64, to: f64, n: u32, f: impl Fn(f64) -> f64) -> f64 {
+    let h = (to - from) / f64::from(n);
+    let inner: f64 = (1..n)
+        .map(|i| f(from + h * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 })
+        .sum();
+    (f(from) + f(to) + inner) * h / 3.0
+}
+
+/// What rounds of radius `r` on the crease towards -x and the corner edge above V take off
+/// [`drafted_hub`], each cylinder run on past V, from the geometry alone. With t the taper, a
+/// the apothem and c = cos 30, over the point (x, z) the body reaches up to
+/// y = (a - |z| tan t - |x| / 2) / c. Both axes are at r from the planes they round:
+/// - the crease's is level at a - r / cos t from the hub's axis, so its cylinder's outer side is
+///   y = (a - r / cos t + sqrt(r^2 - z^2) + x / 2) / c, over |z| < r sin t;
+/// - the corner edge's is in x = 0 at y(z) = (a - r / cos t - z tan t) / c, leaning by
+///   m = tan t / c, so its cylinder's is y(z) + sqrt(r^2 - x^2) sqrt(1 + m^2), over
+///   |x| < r cos t / 2, where it touches the two upper planes.
+///
+/// The rounds take the body beyond the nearer of the two, integrated over that band of x (split
+/// at the kink x = 0, and in z where the crease's round starts and ends); left of it the
+/// crease's round alone takes its section r^2 (tan t - t) along the rest of its 12.5.
+fn hub_rounds_take(r: f64, taper: f64) -> f64 {
+    let t = taper.to_radians();
+    let (a, c) = (HUB_APOTHEM, (PI / 6.0).cos());
+    let m = t.tan() / c;
+    let band = r * t.cos() / 2.0;
+    let level = a - r / t.cos();
+    let column = |x: f64, z: f64, crease: bool| {
+        let body = (a - z.abs() * t.tan() - x.abs() / 2.0) / c;
+        let corner = (level - z * t.tan()) / c + (r * r - x * x).sqrt() * (1.0 + m * m).sqrt();
+        let round = if crease {
+            corner.min((level + (r * r - z * z).max(0.0).sqrt() + x / 2.0) / c)
+        } else {
+            corner
+        };
+        (body - round).max(0.0)
+    };
+    let row = |z: f64, crease: bool| {
+        simpson(-band, 0.0, 800, |x| column(x, z, crease))
+            + simpson(0.0, band, 800, |x| column(x, z, false))
+    };
+    let foot = r * t.sin();
+    simpson(-HUB_HALF, -foot, 800, |z| row(z, false))
+        + simpson(-foot, 0.0, 40, |z| row(z, true))
+        + simpson(0.0, foot, 40, |z| row(z, true))
+        + simpson(foot, HUB_HALF, 40, |z| row(z, false))
+        + r * r * (t.tan() - t) * (12.5 - band / c)
+}
+
+/// SolidCraft #35929: a drafted hub's mid-plane crease and the corner edge above it, rounded
+/// together at V = (0, 12.5, 0), where four convex edges meet. The crease between two planes 4
+/// degrees apart has a round only 2 r tan 2 wide, so the rounds' crease leaves it, over its rail
+/// on the lower left plane, before it reaches the lower right one. The corner edge's round then
+/// runs on alone over both lower planes, to a tip on the corner edge below V: the point of that
+/// edge at r from the round's axis. Below V by h the edge is at y = 12.5 - m h and the axis at
+/// y = 12.5 - r / (c cos t) + m h (m = tan t / c), so sqrt(1 + m^2) r = r / (c cos t) - 2 m h.
+/// The volume is the two frusta's less [`hub_rounds_take`], to 1e-4: the crease's other end, a
+/// vertex of four edges with one round, is closed within its own section, 2.3e-5 r^2 / 1.27^2,
+/// times less than its radius. The run-on below V alone takes 0.06 at r 1.27.
+#[test]
+fn a_hubs_crease_and_the_corner_edge_above_it_are_rounded_together() {
+    rig_fixes();
+    let (taper, c) = (2.0_f64, (PI / 6.0).cos());
+    let t = taper.to_radians();
+    let top = HUB_APOTHEM - HUB_HALF * t.tan();
+    // a hexagon of apothem a has the area 6 a^2 / sqrt 3; twice its integral over the height
+    let whole = 4.0 * (HUB_APOTHEM.powi(3) - top.powi(3)) / (3.0_f64.sqrt() * t.tan());
+    let body = drafted_hub(taper);
+    assert!((volume(&body) - whole).abs() < 1e-8);
+    for r in [1.27_f64, 0.3, 0.1] {
+        for (crease, corner) in [(0, 2), (0, 3), (1, 2)] {
+            let body = drafted_hub(taper);
+            let all = hub_edges(&body, taper);
+            let edges = [all[crease], all[corner]];
+            blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r {r}, {crease} and {corner}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            let (actual, expected) = (volume(&body), whole - hub_rounds_take(r, taper));
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "r {r}, {crease} and {corner}: {actual} != {expected}"
+            );
+            let m = t.tan() / c;
+            let h = r * (1.0 / (c * t.cos()) - (1.0 + m * m).sqrt()) / (2.0 * m);
+            let down = if corner == 2 { -1.0 } else { 1.0 };
+            vertex_at(&body, [0.0, 12.5 - m * h, down * h]);
+        }
+    }
+}
+
+/// The corners beside [`a_hubs_crease_and_the_corner_edge_above_it_are_rounded_together`]'s:
+/// all four edges at V still build together. Drafted by 1 degree the tip of the run-on would
+/// be 1.27 (1.15488 - 1.00020) / (4 tan 1 / sqrt 3) = 4.87 below V, past the hub's end at 4.75,
+/// and drafted outward the crease is concave: both stay refused, the body as it was.
+#[test]
+fn a_hubs_other_corners_build_or_are_refused_as_before() {
+    rig_fixes();
+    let body = drafted_hub(2.0);
+    let edges = hub_edges(&body, 2.0);
+    blend(&body, Blend::Round, &edges, &[1.27], &[], Corners::Filled).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    for (taper, words) in [
+        (
+            1.0,
+            "the rounds' crease leaves that round before it reaches that face",
+        ),
+        (
+            -2.0,
+            "a convex and a concave round meeting at a vertex of four edges",
+        ),
+    ] {
+        let body = drafted_hub(taper);
+        let before = volume(&body);
+        let all = hub_edges(&body, taper);
+        let refused = blend(
+            &body,
+            Blend::Round,
+            &[all[0], all[2]],
+            &[1.27],
+            &[],
+            Corners::Filled,
+        )
+        .expect_err("refused");
+        assert!(
+            format!("{refused:?}").contains(words),
+            "taper {taper}: {refused:?}"
+        );
+        assert_eq!(volume(&body), before);
+    }
+}
+
 /// A plate whose outline bends 4.3 degrees at (30, 15), with a pocket above z = 2.5 whose
 /// wall x = 30 starts at that bend: the upright edge there is in two pieces, and four edges
 /// meet at (30, 15, 2.5). In plan the sloped outline face leaves the bend along (-20, -1.5),
@@ -34396,6 +34640,143 @@ fn a_concave_round_that_would_lose_a_boss_in_its_band_is_refused() {
     );
 }
 
+/// The part of tangency-labs/solidcraft#38092: a block 30 x 65 x 12 under z 0 with a block
+/// 30 x 25 x 22 standing on it from y 0 on, less a hole of radius 1 whose axis stands `off` from
+/// that wall, from z -3 up to `top`. Returns the body and the pieces of the wall's foot.
+fn wall_with_hole_beside(off: f64, top: f64) -> (Body, Vec<usize>) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let part = boolean(
+        make_box([0.0, -40.0, -12.0], [30.0, 65.0, 12.0]).unwrap(),
+        make_box([0.0; 3], [30.0, 25.0, 22.0]).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let hole = make_cylinder([10.0, -off, -3.0], 1.0, 3.0 + top).unwrap();
+    let b = boolean(part, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let mut foot = vec![edge_at(&b, [3.0, 0.0, 0.0]), edge_at(&b, [25.0, 0.0, 0.0])];
+    foot.dedup();
+    (b, foot)
+}
+
+/// tangency-labs/solidcraft#38092: a hole beside a wall that nicks it parts the wall's foot in
+/// two, and the round of the foot filled the hole's mouth and 0.1 r of the hole below it: the
+/// part behind the wall, read a thousandth of the round's reach in, showed no nick less deep
+/// than that. The round is the one on the part before the hole, the hole's column then cut
+/// through it. At 0.99 and 0.995 the round was refused.
+///
+/// By hand (mm^3), a the hole's axis from the wall and h its height over z 0:
+/// - the part: 30 * 65 * 12 + 30 * 25 * 22 = 39900, less the hole's 3 pi below z 0 and the nick,
+///   (acos a - a sqrt(1 - a^2)) h;
+/// - the round adds (1 - pi / 4) r^2 * 30;
+/// - the hole's column takes from it the integral over u from 0 to min(a + 1, r) of
+///   (r - sqrt(r^2 - (r - u)^2)) * 2 sqrt(1 - (u - a)^2), u the distance from the wall, by the
+///   midpoint rule after u = a - cos t (400000 steps).
+///
+/// The nick is 1.7e-4 mm^2 at 0.998, so the hole's height moves the volume by less than 4e-4
+/// between the heights here.
+///
+/// A hole clear of the wall is an island in the floor, which the round alone is refused for losing
+/// ([`a_concave_round_that_would_fill_a_hole_in_its_band_is_refused`]): the application builds
+/// that round, and its own tests check it.
+#[test]
+fn a_round_beside_a_hole_that_nicks_the_wall_keeps_the_hole() {
+    use solidcore_ops::PointClass::Outside;
+    all_fixes();
+    for (off, top, radius, by_hand) in [
+        (0.998, 0.4, 3.0, 39_945.727_6),
+        (0.998, 0.4, 5.0, 40_044.784_7),
+        (0.998, 0.4, 5.776, 40_096.937_7),
+        (0.999, 0.4, 3.0, 39_945.731_0),
+        (0.999, 0.4, 5.0, 40_044.789_4),
+        (0.999, 0.4, 5.776, 40_096.942_8),
+        (0.998, 2.0, 3.0, 39_945.727_4),
+        (0.995, 0.4, 5.0, 40_044.771_2),
+        (0.99, 0.4, 3.0, 39_945.702_7),
+    ] {
+        let (b, foot) = wall_with_hole_beside(off, top);
+        assert_eq!(foot.len(), 2, "{off}");
+        blend(&b, Blend::Round, &foot, &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{off} {top} {radius}: {e:?}"));
+        b.check_solid().unwrap();
+        let v = volume(&b);
+        assert!(
+            (v - by_hand).abs() < 1e-3,
+            "{off} {top} {radius}: {v} vs {by_hand}"
+        );
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{off} {top} {radius}"
+        );
+        // the hole is open from its floor to the round's face
+        for z in [-2.9, -0.2, 0.05] {
+            assert_eq!(
+                b.classify_point([10.0, -off, z]).unwrap(),
+                Outside,
+                "{off} {top} {radius} {z}"
+            );
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#38092: the round of one piece of that foot alone. The piece past the
+/// hole was not picked, so it stays sharp, and the hole stays open, whether the round of the
+/// picked piece is built or refused; refused, the body is left as it was. (The wrong body had
+/// 9 (1 - pi / 4) * 9.93679 = 19.192 mm^3 of round and 0.433 mm^3 of the hole filled below z 0.)
+///
+/// The probes of the two pieces lie 0.3 from the wall and from the floor, in the open before the
+/// round. The round's axis is 3 from both, so a probe is 2.7 sqrt(2) = 3.818 from it, more than
+/// the radius: in the material the round adds. Built, the picked piece's probe is inside.
+#[test]
+fn a_round_of_one_piece_beside_a_hole_that_nicks_the_wall_leaves_the_other_sharp() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    for off in [0.998, 0.999] {
+        for picked in 0..2 {
+            let (b, foot) = wall_with_hole_beside(off, 0.4);
+            let before = volume(&b);
+            let probes = [[3.0, -0.3, 0.3], [25.0, -0.3, 0.3]];
+            let (own, other) = (probes[picked], probes[1 - picked]);
+            assert_eq!(b.classify_point(own).unwrap(), Outside, "{off} {picked}");
+            match blend(
+                &b,
+                Blend::Round,
+                &[foot[picked]],
+                &[3.0],
+                &[],
+                Corners::Filled,
+            ) {
+                Ok(_) => {
+                    b.check_solid().unwrap();
+                    assert_eq!(b.classify_point(own).unwrap(), Inside, "{off} {picked}");
+                }
+                Err(_) => assert_eq!(volume(&b).to_bits(), before.to_bits()),
+            }
+            assert_eq!(b.classify_point(other).unwrap(), Outside, "{off} {picked}");
+            for x in [9.6, 10.0, 10.4] {
+                assert_eq!(
+                    b.classify_point([x, -off, -0.1]).unwrap(),
+                    Outside,
+                    "{off} {picked} {x}"
+                );
+            }
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#38092: a chamfer of the same foot closed the hole's mouth the same
+/// way (135 mm^3 added, the whole triangle's 4.5 * 30). Nothing builds it with the hole kept
+/// yet: refused, and the body left as it was.
+#[test]
+fn a_chamfer_beside_a_hole_that_nicks_the_wall_never_closes_the_hole() {
+    all_fixes();
+    let (b, foot) = wall_with_hole_beside(0.998, 0.4);
+    let before = volume(&b);
+    assert!(blend(&b, Blend::Chamfer, &foot, &[3.0], &[], Corners::Filled).is_err());
+    assert_eq!(volume(&b).to_bits(), before.to_bits());
+}
+
 /// A hole whose mouth a concave round covers (SCX `concave-fill-hole-filled`,
 /// solidcraft#33637): a hole of radius 0.5 at (20, 12) down to z 18 in the low top of
 /// [`stepped_block`], the step's foot rounded 3. The round made filled the hole, its 2 mm
@@ -39211,4 +39592,84 @@ fn a_law_round_on_a_slot_boss_s_straight_foot_edge_builds() {
             "degree {degree}: {gain} against {want}"
         );
     }
+}
+
+/// tangency-labs/solidcraft#38310: a varying round on the straight foot edge of a slot, a boss or
+/// a pocket, whose curved sides bulge past the edge's ends. On the body read back from its
+/// record, as the app hands it over, the round run on to those sides is refused; tried again
+/// without, it builds, as in 0.70.0.
+///
+/// The boss's gain is that of the same boss as the boolean left it, whose first try builds. The
+/// pocket's, 13.727, is the integral over the room between the arcs of the gap that no ball of
+/// the law reaches, worked out apart from the kernel.
+#[test]
+fn a_varying_round_refused_when_run_on_to_curved_sides_builds_without() {
+    use solidcore_ops::affine::translation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    // a plate `size` square and `thick`, with a slot `2 x` by `2 y` between arcs out to `tip`,
+    // `height` high on it or deep in it; and the height of the slot's foot
+    let slot = |boss: bool, (x, y, tip): (f64, f64, f64), height: f64, size: f64, thick: f64| {
+        let bulge = tip - x;
+        let radius = (y * y + bulge * bulge) / (2.0 * bulge);
+        let centre = tip - radius;
+        let half = det::atan2(y, x - centre).to_degrees();
+        let tool = swept(
+            &[
+                segment((-x, -y), (x, -y)),
+                arc_deg((centre, 0.0), radius, -half, half),
+                segment((x, y), (-x, y)),
+                arc_deg((-centre, 0.0), radius, 180.0 - half, 180.0 + half),
+            ],
+            height,
+        );
+        let foot = if boss { thick } else { thick - height };
+        tool.transform(&translation([0.0, 0.0, foot]).unwrap())
+            .unwrap();
+        let plate = make_box([-size / 2.0, -size / 2.0, 0.0], [size, size, thick]).unwrap();
+        let op = if boss {
+            BooleanOp::Union
+        } else {
+            BooleanOp::Subtract
+        };
+        (boolean(plate, tool, op).unwrap().unwrap(), foot)
+    };
+    let read_back = |b: &Body| {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+
+    let (x, y) = (6.329, 17.4);
+    let (boss, z) = slot(true, (x, y, 31.459_155_589_032_136), 19.3, 224.516, 10.0);
+    let (knots, radii) = ([0.0, 0.0, 1.0, 1.0], [3.0, 10.706]);
+    let plain = boss.copy().unwrap();
+    let e = edge_at(&plain, [0.0, -y, z]);
+    fillet_variable_from(&plain, e, [-x, -y, z], 1, &knots, &radii).unwrap();
+    let want = volume(&plain) - volume(&boss);
+    for chain in [false, true] {
+        let b = read_back(&boss);
+        let e = edge_at(&b, [0.0, -y, z]);
+        let start = [-x, -y, z];
+        if chain {
+            solidcore_ops::fillet_variable_chain_from(&b, &[e], start, 1, &knots, &radii).unwrap();
+        } else {
+            fillet_variable_from(&b, e, start, 1, &knots, &radii).unwrap();
+        }
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let gain = volume(&b) - volume(&boss);
+        assert!(rel(gain, want) < 1e-6, "chain {chain}: {gain} for {want}");
+    }
+
+    let (x, y) = (6.0, 17.0);
+    let (pocket, z) = slot(false, (x, y, 32.711_759_602_515_16), 7.9, 220.0, 15.9);
+    let b = read_back(&pocket);
+    let e = edge_at(&b, [0.0, -y, z]);
+    let knots = [0.0, 0.0, 0.0, 0.333_333, 0.666_667, 1.0, 1.0, 1.0];
+    let radii = [1.8, 2.064, 3.9, 1.0, 1.5];
+    fillet_variable_from(&b, e, [x, -y, z], 2, &knots, &radii).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let gain = volume(&b) - volume(&pocket);
+    assert!(rel(gain, 13.727) < 1e-3, "{gain}");
 }

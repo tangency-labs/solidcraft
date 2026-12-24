@@ -13,6 +13,7 @@
 
 pub mod aabb2;
 pub mod affine;
+pub mod analytic;
 pub mod annotation;
 pub mod arc_fit;
 pub mod arc_plane;
@@ -42,6 +43,7 @@ pub mod endpoint_incidence;
 pub mod exact;
 pub mod expected_measure;
 pub mod extrude;
+pub mod facet_side;
 pub mod facing;
 pub mod flat_loop;
 pub mod forms;
@@ -94,6 +96,7 @@ pub mod split_curve;
 pub mod strip;
 pub mod surf;
 pub mod symmetry;
+pub mod tangent_draft;
 pub mod torus_view;
 pub mod values;
 pub mod vec_geom;

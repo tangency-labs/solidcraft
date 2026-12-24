@@ -289,3 +289,64 @@ fn a_feature_refused_at_a_narrow_bump_names_it() {
         assert!(refused.contains(reason) && !refused.contains("narrow bump"), "{id}: {refused}");
     }
 }
+
+/// The volume of a U 1 thick about the open path (0, 0), (0, 20), (30, 20), (30, 0), the path's
+/// corners rounded 1, extruded 10 with its walls leaning out by `t` per mm, 0.5 or more in all.
+///
+/// Moved out by `d = t z` the sharp U is `(1 + 2d)(70 + 2d) = 70 + 142 d + 4 d²`. A right corner
+/// rounded to `r` holds `(1 - π/4) r²` between its arc and the corner: the two outside rounds, of
+/// radius `1.5 + d`, leave that out, and the two inside ones, of radius `0.5 - d` until that is
+/// used up at `d = 0.5`, fill it. With `dz = dd / t` and `D = 10 t` the integral is below.
+fn leaning_u_volume(t: f64) -> f64 {
+    let d = 10.0 * t;
+    let cube = |x: f64| x * x * x;
+    let sharp = 70.0 * d + 71.0 * d * d + 4.0 / 3.0 * cube(d);
+    let rounds = 2.0 * (1.0 - PI / 4.0) * (cube(0.5) - cube(1.5 + d) + cube(1.5)) / 3.0;
+    (sharp + rounds) / t
+}
+
+/// #38114, as reported: the taper uses up the inside rounds 5.715 mm up, and the corners go on
+/// sharp from there. It was refused as closing the wall, which gets thicker all the way.
+#[test]
+fn a_thin_extrude_builds_past_the_height_where_its_taper_uses_up_the_inside_rounds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20], [30, 20], [30, 0]], "closed": false}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end", "l2.end"], "radius": "1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curves = ["l1", "a1", "l2", "a2", "l3"];
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": 1, "curves": curves, "thin": true, "side": "center", "thickness": "1", "taper": "5", "distance": "10", "operation": "new"}),
+    );
+    let want = leaning_u_volume(5f64.to_radians().det_tan());
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "{got} against {want}");
+    let state = s.model.state();
+    let b = &state.body("Body1").unwrap().body;
+    assert_eq!(b.shell_count(), 1);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
+/// `thin-extrude-inside-round-used-up-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (#38114): a
+/// 40 x 30 x 5 plate (Plate) and the U above joined on top of it (U), its taper the parameter
+/// `Lean`. It was made at 2 degrees, where the rounds last, and then changed to 5, which 0.69.0
+/// refused: it saved the plate alone. The design opens as saved, the note says that Plate came
+/// out differently, and Undo shows it with the U.
+#[test]
+fn a_tapered_thin_extrude_refused_by_0_69_0_builds_when_opened() {
+    let plate = 40.0 * 30.0 * 5.0;
+    let rebuilt = plate + leaning_u_volume(5f64.to_radians().det_tan());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thin-extrude-inside-round-used-up-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut opened), plate) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "U" && r.error.is_some()), "0.69.0 refused the extrude");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!(rel(volume(&mut opened), plate) < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!(rel(volume(&mut opened), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut opened));
+}

@@ -118,6 +118,11 @@ pub enum EndEdges {
     /// Not the fork's: the end rib was deleted where the end face runs on tangentially past
     /// the side edge's far end; the executive does a global merge (as WR-303's end rib).
     GlobalMerge,
+    /// Not the fork's (tangency-labs/solidcraft#38477): the End's rail rolls over its face's
+    /// tangent edge before the end face, and its end is not placed yet: the side edge it missed
+    /// is curved, so there is no line past its end to place it on. The end rib waits for the
+    /// rails' rollover, which finds that end, this fillet vertex, on the face beyond.
+    AwaitsRollover(VertexId),
     /// The End is refused.
     Refused(EndRefusal),
 }
@@ -3796,6 +3801,24 @@ pub fn place_rolled_rail_end(
     {
         return Ok(false);
     }
+    place_at_traced_end(k, target, pseudo, corner, fv)
+}
+
+/// Not the fork's: gives rail end `fv` its rail's traced end nearer the corner's vertex, for
+/// now: the point the rails' rollover starts from, which skips a rail's last piece where its
+/// end has none ([`place_rolled_rail_end`]; an End that waits as [`EndEdges::AwaitsRollover`],
+/// tangency-labs/solidcraft#38477). False, and nothing set, where its rail is not traced.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without the corner's vertex; those of the topology queries and
+/// evaluations.
+pub fn place_at_traced_end(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    fv: VertexId,
+) -> Result<bool> {
     let mut rail = None;
     for e in vertex::edges(pseudo.brep(), fv, None)? {
         if pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::Rail {
@@ -4380,8 +4403,14 @@ pub fn calc_end_edge_geom(
         // Not the fork's (#15767): the rail runs past P because the rail's face runs on
         // tangentially there; it rolls over that edge onto the face beyond and ends on its
         // edge with the end face, which `ProcessRollOver` solves after the corners' edges
-        // (the TangentRollover corner vertex, recomputed there)
-        return Ok(EndEdges::Built);
+        // (the TangentRollover corner vertex, recomputed there). A straight side edge gives
+        // the rail an end on its line past P until then, and the end rib is built to it; a
+        // curved one gives none (`NoIntRailEu`, no point), and the rib waits (#38477)
+        return Ok(if pseudo.fillet_vertex(miss_fv)?.is_processed() {
+            EndEdges::Built
+        } else {
+            EndEdges::AwaitsRollover(miss_fv)
+        });
     } else if !runs_on && !both_miss {
         // Not the fork's (#24374): a rail rolled onto a sharp edge R of its face (#24403's
         // edge contact) ends where R ends on the end face, at the side edge's far end P

@@ -1,0 +1,1 @@
+blend: a chamfer on a slanted round rim has its set size all along it where a notch lies near the rim's highest or lowest point (#38178)

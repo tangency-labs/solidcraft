@@ -1695,6 +1695,79 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// #38243: a whole ball of radius 6 joined from two parts, its wide face bounded by a loop through
+/// both poles of its sphere and by a `VERTEX_LOOP` at a point that is no pole of it (the pole of
+/// the sphere of the face beside it, whose axis is x). The point has no extent and takes nothing
+/// from the face, but the face was read as the rest of the ball, and the body had no volume.
+///
+/// The wide face runs from the meridian at longitude 0, through (6, 0, 0), to the one at 210° or
+/// 225°; the rest of the ball is one face, or two that meet along the great circle through
+/// (6, 0, 0) square to (0, −√3/2, 1/2). That circle's plane is z = √3·y, and the meridian at 225°
+/// has x = y, so they cross at (−a, −a, −√3·a) with 5a² = 36: a = 6/√5. Whatever the cuts, the
+/// ball is 4/3·π·6³ = 288π and its surface 4π·6² = 144π. Longitudes 90° and 180° are both on the
+/// wide face, so the point may be at either; without it the file reads the same.
+///
+/// The area is held to the file's precision, 1e-3 mm. Every edge is a meridian of its faces'
+/// spheres, whose trim is exact, but for the far one on the sphere beside, whose axis x it does not
+/// meet. Its trim there is fitted to within that precision, so along its length, 6π, it can give or
+/// take 1e-3·6π = 0.0188 mm² of the surface, 4.2e-5 of it.
+#[test]
+fn a_ball_whose_face_has_a_point_off_its_poles_for_a_bound_imports_whole() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    let (r, half, root) = (6.0_f64, 0.5_f64, 3.0_f64.sqrt() / 2.0);
+    let a = r / 5.0_f64.sqrt();
+    let file = |split: bool, point: Option<[f64; 3]>| {
+        let mut w = Entities::default();
+        let (north, south, east) = (w.vertex([0.0, 0.0, r]), w.vertex([0.0, 0.0, -r]), w.vertex([r, 0.0, 0.0]));
+        let circle = |w: &mut Entities, z: [f64; 3], x: [f64; 3]| {
+            let at = w.axis([0.0; 3], z, x);
+            w.add(format!("CIRCLE('',#{at},{r:?})"))
+        };
+        let edge = |w: &mut Entities, from: usize, to: usize, c: usize| w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"));
+        // The meridian at longitude 0, up from the south pole.
+        let near = circle(&mut w, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let (low, high) = (edge(&mut w, south, east, near), edge(&mut w, east, north, near));
+        // The far one, down from the north pole: placed from the longitude across from it.
+        let (c, s) = if split { (FRAC_1_SQRT_2, FRAC_1_SQRT_2) } else { (root, half) };
+        let far = circle(&mut w, [s, -c, 0.0], [c, s, 0.0]);
+        let at = w.axis([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let beside = w.add(format!("SPHERICAL_SURFACE('',#{at},{r:?})"));
+        let at = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let sphere = w.add(format!("SPHERICAL_SURFACE('',#{at},{r:?})"));
+        let (mut faces, wide) = if split {
+            let corner = w.vertex([-a, -a, -2.0 * root * a]);
+            let across = circle(&mut w, [0.0, -root, half], [0.0, -half, -root]);
+            let cut = edge(&mut w, corner, east, across);
+            let (upper, lower) = (edge(&mut w, north, corner, far), edge(&mut w, corner, south, far));
+            let faces =
+                vec![w.face(&[(upper, true), (cut, true), (high, true)], beside), w.face(&[(lower, true), (low, true), (cut, false)], beside)];
+            (faces, vec![(lower, false), (upper, false), (high, false), (low, false)])
+        } else {
+            let down = edge(&mut w, north, south, far);
+            (vec![w.face(&[(down, true), (low, true), (high, true)], beside)], vec![(low, false), (down, false), (high, false)])
+        };
+        let uses: Vec<String> =
+            wide.iter().map(|&(e, o)| format!("#{}", w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{}.)", if o { "T" } else { "F" })))).collect();
+        let l = w.add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let mut bounds = format!("#{}", w.add(format!("FACE_OUTER_BOUND('',#{l},.T.)")));
+        if let Some(p) = point {
+            let v = w.vertex(p);
+            let l = w.add(format!("VERTEX_LOOP('',#{v})"));
+            bounds = format!("{bounds},#{}", w.add(format!("FACE_BOUND('',#{l},.T.)")));
+        }
+        faces.push(w.add(format!("ADVANCED_FACE('',({bounds}),#{sphere},.T.)")));
+        (w.solid(&faces), faces.len())
+    };
+    for split in [false, true] {
+        for point in [None, Some([-r, 0.0, 0.0]), Some([0.0, r, 0.0])] {
+            let (text, faces) = file(split, point);
+            assert_closed_solid(&text, faces, 288.0 * PI);
+            let area = measure(&step_import(&text).unwrap().bodies[0].body).unwrap().area;
+            assert!((area - 144.0 * PI).abs() < 1e-3 * PI * r, "in two: {split}, the point {point:?}: area {area}");
+        }
+    }
+}
+
 /// #34324: the same ball with neither a seam nor a vertex loop, its sphere's face bounded by the
 /// rims of its holes alone, each run clockwise about the outward normal. Such a face was taken for
 /// what one rim encloses, and the solid came in as the pieces cut out of the ball. One rim bounds
