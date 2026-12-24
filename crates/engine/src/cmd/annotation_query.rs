@@ -232,8 +232,13 @@ impl Asked {
         if !gone && !found.is_empty() {
             return found.iter().any(|part| self.has(s, saved_in, part, &reference.path));
         }
-        // What the model no longer has may be asked for without saying which placement it was on.
-        let here = reference.path.is_empty() || reference.path == self.path || (gone && self.path.is_empty());
+        // What the model no longer has may be asked for without saying which placement it was on, and
+        // every one is meant then. With a placement only what was saved for that one is.
+        let here = match (self.path.is_empty(), reference.path.is_empty()) {
+            (true, saved_without) => saved_without || gone,
+            (false, true) => s.doc.is_saved_at(body_component(s, &reference.body), saved_in, &self.path),
+            (false, false) => reference.path == self.path,
+        };
         here && same_edge(&reference.name, &self.name) && self.body.as_ref().is_none_or(|b| *b == reference.body)
     }
 
@@ -285,6 +290,13 @@ fn body_maker(s: &Session, name: &str) -> Option<u64> {
     made.or_else(|| s.doc.features.iter().find(|f| f.body_names.iter().any(|own| own == name)).map(|f| f.id))
 }
 
+/// The component that body `name` is in, or was in while the model had it. `None` when the feature that
+/// made it is gone too.
+fn body_component(s: &Session, name: &str) -> Option<u64> {
+    let now = s.model.state().body(name).map(|b| s.doc.model_body_component(b));
+    now.or_else(|| body_maker(s, name).map(|feature| s.doc.body_component(name, feature)))
+}
+
 fn query(s: &mut Session, p: &Value) -> Result<Value> {
     let request: QueryParams = crate::schema::read(QUERY, p)?;
     let s: &Session = s;
@@ -317,7 +329,8 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
             (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| asked.is(s, row.host.plane.component, r))),
         });
         if rows.is_empty() && asked.parts.is_empty() {
-            return Err(bad(QUERY, format!("no face or edge of the model is called `{}`, and no annotation is saved on one", asked.name)));
+            let (at, there) = if asked.path.is_empty() { ("of the model", "") } else { ("at that `path`", " there") };
+            return Err(bad(QUERY, format!("no face or edge {at} is called `{}`, and no annotation is saved on one{there}", asked.name)));
         }
     }
     if let Some(feature) = &request.feature {

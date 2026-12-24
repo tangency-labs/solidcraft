@@ -222,7 +222,7 @@ and the distances to a flat face across from it, not the holes that open in it. 
 hole's centre is on the hole, also when the plane shows the whole face the hole opens in. Of a part
 placed more than once, ask for one placement with `path`: what is saved in the part is on each of
 them, and what an assembly's plane has on one is on that one only, also when the part was copied
-later.
+later or the face or edge is gone.
 
 Each entry has an `id` that lasts:
 

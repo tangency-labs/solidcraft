@@ -1312,14 +1312,13 @@ impl Document {
     /// `path`, or empty when it is the placement body `b` has without one (its component's first
     /// occurrence, through its parents' first ones), so that both ways to name it are one.
     fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
-        if self.in_own_place(b, path, 0) { Vec::new() } else { path.to_vec() }
+        if self.in_own_place(self.model_body_component(b), path, 0) { Vec::new() } else { path.to_vec() }
     }
 
-    /// Whether the placement `path` has body `b` where it is in component `within` without a path:
-    /// through its component's first occurrence and its parents' first ones, up to `within`, wherever
-    /// that is placed itself.
-    fn in_own_place(&self, b: &ModelBody, path: &[u64], within: u64) -> bool {
-        let mut component = self.model_body_component(b);
+    /// Whether the placement `path` has the bodies of `component` where they are in component `within`
+    /// without a path: through `component`'s first occurrence and its parents' first ones, up to
+    /// `within`, wherever that is placed itself.
+    fn in_own_place(&self, mut component: u64, path: &[u64], within: u64) -> bool {
         for id in path.iter().rev() {
             if component == within {
                 return true;
@@ -1338,7 +1337,19 @@ impl Document {
     pub fn is_part_at(&self, model: &Model, part: &ReferencePart, saved_in: u64, asked: &ReferencePart) -> bool {
         let state = model.state();
         (part.body, part.edge, part.index) == (asked.body, asked.edge, asked.index)
-            && (asked.path.is_empty() || state.bodies.get(asked.body).is_some_and(|b| self.in_own_place(b, &asked.path, saved_in)))
+            && (asked.path.is_empty()
+                || state.bodies.get(asked.body).is_some_and(|b| self.in_own_place(self.model_body_component(b), &asked.path, saved_in)))
+    }
+
+    /// Whether what component `saved_in` saved without a placement, on a body of component `owner`, is
+    /// at the placement `path` (#36555): [`Document::is_part_at`]'s rule, for a face or an edge the model
+    /// doesn't have any more. With the feature that made the body deleted no `owner` is known, and the
+    /// component that `path` places is taken for it. False for a path that is no placement now.
+    pub fn is_saved_at(&self, owner: Option<u64>, saved_in: u64, path: &[u64]) -> bool {
+        let Some(last) = path.last() else { return true };
+        let placed = self.occurrences.iter().find(|o| o.id == *last).map(|o| o.component);
+        self.placement_frame(path).is_ok()
+            && placed.is_some_and(|component| owner.is_none_or(|owner| owner == component) && self.in_own_place(component, path, saved_in))
     }
 
     /// Every face or edge `reference` finds on `model` (#36555): the one [`Document::reference_shape`]

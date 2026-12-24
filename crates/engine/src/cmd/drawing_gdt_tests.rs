@@ -1303,7 +1303,8 @@ fn a_query_keeps_what_an_assembly_saved_on_the_part_it_was_put_on_when_that_is_c
     let unit = run(&mut s, "component.create", json!({"name": "Unit"}));
     let block = run(&mut s, "component.create", json!({"name": "Block", "parent": "Unit"}));
     run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
-    run(&mut s, "solid.cylinder", json!({"base": [40, -1, 6], "axis": "Y", "radius": 4, "height": 52, "operation": "cut", "targets": ["Plate"]}));
+    let hole = json!({"base": [40, -1, 6], "axis": "Y", "radius": 4, "height": 52, "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
     run(&mut s, "component.activate", json!({"component": 0}));
     // On the wall of the hole, a datum by the design, by the unit and by the part itself.
     let mut datums = Vec::new();
@@ -1331,6 +1332,61 @@ fn a_query_keeps_what_an_assembly_saved_on_the_part_it_was_put_on_when_that_is_c
         }
     }
     assert_eq!(ids(&run(&mut s, "annotation.query", json!({"on": {"face": [44, 25, 6]}}))), datums, "where the part is without a path");
+    // The same without the hole, by the name its wall had. The dimension is on the rim, which has another.
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole"}));
+    for (path, wanted) in [
+        (json!([unit, block]), &datums[1..]),
+        (json!([other_unit, block]), &datums[2..]),
+        (json!([unit, other_block]), &datums[3..]),
+        (json!([]), &datums[1..]),
+    ] {
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({"on": {"name": wall, "path": path}}))), wanted, "suppressed, {path}");
+    }
+}
+
+/// #36555: a rim that the model no longer has is asked about by its name, and what is saved for one
+/// placement still isn't on another. What the design put on the part before it was copied is on the
+/// first, and what the part itself has is on both. Only asked without a placement it is all of it.
+#[test]
+fn a_query_for_a_rim_that_is_gone_keeps_to_the_placement_it_names() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate", "name": "Slab"}));
+    let hole = json!({"base": [40, -1, 6], "axis": "Y", "radius": 4, "height": 52, "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [44, 0, 6], "body": "Plate"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [90, 6]}));
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [90, -10], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true}),
+    )["id"]
+        .clone();
+    let own = run(&mut s, "annotation.plane.add", json!({"component": part["component"], "on": {"view": "front"}}))["plane"].clone();
+    let datum = run(&mut s, "annotation.datum.add", json!({"plane": own, "controls": {"edge": {"edge": [44, 0, 6]}}, "at": [0, -10]}))["id"].clone();
+    let rim = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["references"][0]["name"].clone();
+    let first = part["occurrence"].clone();
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [200, 0, 0]}))["occurrence"].clone();
+    let all = [format!("dimension/{plane}/k1"), format!("frame/{frame}"), format!("datum/{datum}")];
+    let at = |path: &Value| json!({"on": {"name": rim, "path": path}});
+    let (at_first, at_copy, anywhere) = (at(&json!([first])), at(&json!([copy])), at(&json!([])));
+    // The hole gone alone, and then the body with it: the answers are those of the hole that is there.
+    for gone in [None, Some("Hole"), Some("Slab")] {
+        if let Some(step) = gone {
+            run(&mut s, "timeline.suppress", json!({"feature": step}));
+        }
+        for (on, wanted) in [(&at_first, &all[..]), (&at_copy, &all[2..]), (&anywhere, &all[..])] {
+            let found = run(&mut s, "annotation.query", on.clone());
+            assert_eq!(ids(&found), wanted, "without {gone:?}, {on}: {found}");
+        }
+    }
+    // With nothing left there but the first placement's, the copy has none.
+    run(&mut s, "annotation.datum.delete", json!({"datum": datum}));
+    assert_eq!(ids(&run(&mut s, "annotation.query", at_first)), all[..2]);
+    let why = refused(&mut s, "annotation.query", at_copy);
+    assert!(why.contains("at that `path`") && why.contains("saved on one there"), "{why}");
 }
 
 /// #36555: a later step that cuts a rim or a face in pieces doesn't hide what was saved on it: each
