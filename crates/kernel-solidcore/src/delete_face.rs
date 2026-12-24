@@ -5260,7 +5260,8 @@ mod tests {
         let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 8.0)).unwrap();
         let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
         let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
-        let hole = |top: f64| boolean(&bossed, &cylinder(Vec3::new(57.0, 50.0, -1.0), Vec3::Z, 2.0, top + 1.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let hole =
+            |top: f64| boolean(&bossed, &cylinder(Vec3::new(57.0, 50.0, -1.0), Vec3::Z, 2.0, top + 1.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
         let picks = [Vec3::new(34.0, 50.0, 10.0), Vec3::new(50.0, 65.5, 12.0)];
         for top in [10.0, 8.0] {
             let body = hole(top);

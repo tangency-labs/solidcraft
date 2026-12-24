@@ -1,0 +1,1 @@
+offset: a Delete Face whose closing face would run through another face of the part, or lie on it, is refused (#39189)
