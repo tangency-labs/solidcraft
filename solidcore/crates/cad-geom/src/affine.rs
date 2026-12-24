@@ -683,17 +683,40 @@ mod tests {
         }
     }
 
+    /// Normals a hair apart are one direction (review of #37748). Planes 1e-10 rad and 1e-6 mm
+    /// apart do meet, 1e-6 / 1e-10 = 10 000 mm away, but the part does not slide there: the second
+    /// pair fits where the first one put the part and takes no slide, or it is a conflict.
     #[test]
     fn rigid_matches_distinguish_tilted_planes_from_parallel_planes() {
         use crate::rigid_match::{Reference::Plane, fit};
-        let (o, z, n) = ([0.; 3], [0., 0., 1.], [1e-10, 0., 1.]);
+        let (o, z) = ([0.; 3], [0., 0., 1.]);
         let base = (Plane(o, z), Plane(o, z));
-        let shift = |v| (Plane(o, v), Plane([0., 0., 1e-6], v));
-        let pose =
-            fit(&[base, shift(n)], 1e-7, LEAN).expect("sliding along X satisfies both planes");
-        assert_eq!(pose.slides, 1);
-        assert!((apply_point(&pose.matrix, o)[0] - 10000.).abs() < 1e-7);
-        assert!(fit(&[base, shift(z)], 1e-7, LEAN).is_none());
+        // The part's face through `from` onto the face through `to`, both with the normal (t, 0, 1).
+        let fitted = |t: f64, from, to| {
+            let n = [t, 0., 1.];
+            fit(&[base, (Plane(from, n), Plane(to, n))], 1e-7, LEAN)
+        };
+        for t in [0., 1e-10, 1e-8, 1e-6] {
+            // Picks 50 mm apart along X are 50 t apart square to the planes. A lean of t explains
+            // up to 2 t (50 + 50) = 200 t: over the distance of the pick from the first one, and
+            // over the distance from it to its target.
+            let p = fitted(t, [50., 0., 0.], o).expect("the pair fits where the part is");
+            assert_eq!((p.slides, p.turns), (2, 1), "{t}");
+            assert_eq!(apply_point(&p.matrix, o), o, "{t}");
+            // A real gap stays a conflict: 1e-6 mm at one place, and 0.001 mm between picks 100 mm
+            // apart, where the lean explains 2 t (100 + 100) = 400 t, at most 0.0004 mm.
+            assert!(fitted(t, o, [0., 0., 1e-6]).is_none(), "{t}");
+            assert!(fitted(t, o, [100., 0., 1e-3]).is_none(), "{t}");
+        }
+        // 0.01 rad is no noise. The target plane 0.01 x + z = 1 meets z = 0 at x = 100, so the
+        // part slides 100 mm along X and keeps the slide along Y alone. Two directions fix the turn.
+        let p = fitted(0.01, o, [0., 0., 1.]).expect("sliding along X satisfies both planes");
+        assert_eq!((p.slides, p.turns), (1, 0));
+        let end = apply_point(&p.matrix, o);
+        assert!(
+            vector::length(vector::sub(end, [100., 0., 0.])) < 1e-9,
+            "{end:?}"
+        );
     }
 
     #[test]
