@@ -8212,6 +8212,23 @@ Shape { geometry Box { size 2 2 2 } }",
         let objects = read(&sent.bytes);
         assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
         assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
+        // A STEP has no objects, and Bar goes with Base there all the same: read back, the two
+        // together are as the object above, 20 mm high on Z = 0 and 16 mm across. Had Bar stayed,
+        // it would reach to x = 20, past Base's foot at -5 to 5.
+        let step = easyprint::export_bodies(&s, cmd, &all[1..], Format::STEP).unwrap();
+        assert_eq!((step.ext, step.laid.bodies.as_slice()), ("step", std::slice::from_ref(&base)), "{:?}", step.laid.warnings);
+        let path = std::env::temp_dir().join(format!("solidcraft-send-step-parts-{}.step", std::process::id()));
+        std::fs::write(&path, &step.bytes).unwrap();
+        let mut back = Session::default();
+        back.execute("file.insert_step", &json!({"path": path.to_string_lossy(), "up": "z", "link": false})).unwrap();
+        let state = back.model.state();
+        let boxes: Vec<_> = state.bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().bbox).collect();
+        assert_eq!(boxes.len(), 2);
+        let low = |f: fn(&solidcraft_geom::Aabb3) -> f64| boxes.iter().map(f).fold(f64::INFINITY, f64::min);
+        let high = |f: fn(&solidcraft_geom::Aabb3) -> f64| boxes.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+        assert!(low(|b| b.min.z).abs() < 1e-6 && (high(|b| b.max.z) - 20.).abs() < 1e-6, "{boxes:?}");
+        assert!((high(|b| b.max.x) - low(|b| b.min.x) - 16.).abs() < 1e-6, "{boxes:?}");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// #28199: the component's bodies sent to a slicer are one object with ONE mesh that holds
