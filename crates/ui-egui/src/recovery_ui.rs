@@ -4,6 +4,7 @@ use serde_json::json;
 use solidcraft_engine::recovery::{self, Autosaver, Entry};
 use solidcraft_engine::{Result as EngineResult, Session};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::SolveApp;
@@ -19,6 +20,7 @@ pub(crate) struct VersionWriter {
 }
 
 struct VersionWorker {
+    failed: std::sync::Arc<AtomicBool>,
     sender: Option<std::sync::mpsc::SyncSender<(BeforeEdit, u32)>>,
     done: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
@@ -42,17 +44,21 @@ impl VersionWriter {
             let (send, receive) = std::sync::mpsc::sync_channel::<(BeforeEdit, u32)>(1);
             let (finish, done) = std::sync::mpsc::channel();
             let dir = self.dir.clone();
+            let failed = std::sync::Arc::new(AtomicBool::new(false));
+            let report = failed.clone();
             let started = crate::worker::spawn("previous versions", move || {
                 for (before, limit) in receive {
                     if let Err(e) = before.store(&dir, limit) {
+                        report.store(true, Ordering::Relaxed);
                         log::warn!("previous versions: {e}");
                     }
                 }
                 let _ = finish.send(());
             });
-            VersionWorker { sender: started.ok().map(|_| send), done: std::sync::Mutex::new(done) }
+            VersionWorker { failed, sender: started.ok().map(|_| send), done: std::sync::Mutex::new(done) }
         });
         if worker.sender.as_ref().is_none_or(|tx| tx.try_send((before, count)).is_err()) {
+            worker.failed.store(true, Ordering::Relaxed);
             log::warn!("previous versions: Assistant checkpoint skipped, writer busy or unavailable");
         }
     }
@@ -260,6 +266,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     let cadence_delay = (interval != Duration::MAX && !interval.is_zero() && now.checked_add(until_due).is_some()).then_some(until_due);
     let mut repaint = None;
     let mut error = None;
+    let mut version_failed = a.versions.worker.get().is_some_and(|w| w.failed.swap(false, Ordering::Relaxed));
     let mut wake_queued = false;
     // Every change, when the copy is kept current: a design whose copy is behind it (and isn't
     // being written) is due now, at most every [`COPY_GAP`] and not soon after a failed copy.
@@ -278,6 +285,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
         let copy_now = behind && gap_left.is_zero();
         started_copy |= copy_now;
         let result = save_slot(&a.dir, saver, session, due || big || copy_now, if due { keep } else { 0 }, Some(ctx));
+        version_failed |= saver.as_mut().is_some_and(Autosaver::take_version_failure);
         if keep > 0
             && session.is_dirty()
             && session.path.is_some()
@@ -323,6 +331,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
         if app.status.as_ref().is_none_or(|(s, _, _)| *s != msg) {
             app.set_status(msg, true);
         }
+    } else if version_failed {
+        app.set_status(tr!("prefs.versions_failed").to_string(), true);
     }
     if wake_queued {
         ctx.request_repaint_of(egui::ViewportId::ROOT);

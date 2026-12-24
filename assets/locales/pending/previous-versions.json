@@ -4,7 +4,71 @@
     "prefs.versions_ai": "Before the Assistant edits a design",
     "prefs.versions_count": "Versions to keep",
     "prefs.versions_empty": "No previous versions for this design yet.",
+    "prefs.versions_failed": "Could not keep a previous version. Save a separate copy with Save As.",
     "prefs.versions_help": "Save copies of named designs on this computer at the autosave interval. Both kinds of copies share the limit. To restore a copy, open it and use Save As.",
     "prefs.versions_show": "Show previous versions"
+  },
+  "ar": {
+    "prefs.versions": "الاحتفاظ بالإصدارات السابقة",
+    "prefs.versions_ai": "قبل أن يعدّل المساعد التصميم",
+    "prefs.versions_count": "عدد الإصدارات المحفوظة",
+    "prefs.versions_empty": "لا توجد إصدارات سابقة لهذا التصميم بعد.",
+    "prefs.versions_failed": "تعذّر الاحتفاظ بإصدار سابق. احفظ نسخة منفصلة باستخدام «حفظ باسم».",
+    "prefs.versions_help": "تُحفظ نسخ محلية من التصاميم المسماة عند كل حفظ تلقائي. يشمل الحد النوعين معًا. لاستعادة نسخة، افتحها واختر «حفظ باسم».",
+    "prefs.versions_show": "عرض الإصدارات السابقة"
+  },
+  "de": {
+    "prefs.versions": "Frühere Versionen behalten",
+    "prefs.versions_ai": "Bevor der Assistent einen Entwurf bearbeitet",
+    "prefs.versions_count": "Anzahl der Versionen",
+    "prefs.versions_empty": "Für diesen Entwurf gibt es noch keine früheren Versionen.",
+    "prefs.versions_failed": "Eine frühere Version konnte nicht gespeichert werden. Mit „Speichern unter“ eine separate Kopie anlegen.",
+    "prefs.versions_help": "Beim automatischen Speichern werden lokale Kopien benannter Entwürfe angelegt. Beide Arten teilen sich das Limit. Zum Wiederherstellen eine Kopie öffnen und „Speichern unter“ wählen.",
+    "prefs.versions_show": "Frühere Versionen anzeigen"
+  },
+  "he": {
+    "prefs.versions": "שמירת גרסאות קודמות",
+    "prefs.versions_ai": "לפני שהעוזר עורך תכנון",
+    "prefs.versions_count": "מספר גרסאות לשמירה",
+    "prefs.versions_empty": "אין עדיין גרסאות קודמות לתכנון הזה.",
+    "prefs.versions_failed": "שמירת גרסה קודמת נכשלה. יש לשמור עותק נפרד בעזרת שמירה בשם.",
+    "prefs.versions_help": "עותקים מקומיים של תכנונים בעלי שם יישמרו במרווחי השמירה האוטומטית. המכסה משותפת לשני סוגי העותקים. לשחזור יש לפתוח עותק ולבחור בשמירה בשם.",
+    "prefs.versions_show": "הצגת גרסאות קודמות"
+  },
+  "ja": {
+    "prefs.versions": "以前のバージョンを保持",
+    "prefs.versions_ai": "アシスタントが設計を編集する前にも保存",
+    "prefs.versions_count": "保持する数",
+    "prefs.versions_empty": "この設計にはまだ以前のバージョンがありません。",
+    "prefs.versions_failed": "以前のバージョンを保存できませんでした。「名前を付けて保存」で別のコピーを保存してください。",
+    "prefs.versions_help": "名前のある設計のコピーを自動保存の間隔でこのコンピューターに保存します。上限は両方の種類の合計です。復元するにはコピーを開き、「名前を付けて保存」を選びます。",
+    "prefs.versions_show": "以前のバージョンを表示"
+  },
+  "ko": {
+    "prefs.versions": "이전 버전 보관",
+    "prefs.versions_ai": "어시스턴트가 설계를 편집하기 전에도 저장",
+    "prefs.versions_count": "보관할 버전 수",
+    "prefs.versions_empty": "이 설계에는 아직 이전 버전이 없습니다.",
+    "prefs.versions_failed": "이전 버전을 보관할 수 없습니다. 다른 이름으로 저장하여 별도 사본을 만드세요.",
+    "prefs.versions_help": "이름이 있는 설계의 사본을 자동 저장 주기에 맞춰 이 컴퓨터에 저장합니다. 두 종류의 사본에 같은 한도가 적용됩니다. 복원하려면 사본을 열고 다른 이름으로 저장하세요.",
+    "prefs.versions_show": "이전 버전 보기"
+  },
+  "vi": {
+    "prefs.versions": "Giữ các phiên bản trước",
+    "prefs.versions_ai": "Trước khi Trợ lý chỉnh sửa thiết kế",
+    "prefs.versions_count": "Số phiên bản cần giữ",
+    "prefs.versions_empty": "Thiết kế này chưa có phiên bản trước.",
+    "prefs.versions_failed": "Không thể giữ phiên bản trước. Hãy dùng Lưu thành để lưu một bản sao riêng.",
+    "prefs.versions_help": "Lưu bản sao các thiết kế đã đặt tên trên máy này theo chu kỳ lưu tự động. Hai loại bản sao dùng chung giới hạn. Để khôi phục, hãy mở bản sao và chọn Lưu thành.",
+    "prefs.versions_show": "Xem các phiên bản trước"
+  },
+  "zh": {
+    "prefs.versions": "保留以前的版本",
+    "prefs.versions_ai": "在助手编辑设计前也保存",
+    "prefs.versions_count": "保留版本数",
+    "prefs.versions_empty": "此设计还没有以前的版本。",
+    "prefs.versions_failed": "无法保留以前的版本。请使用“另存为”保存单独的副本。",
+    "prefs.versions_help": "按自动保存间隔将已命名设计的副本保存在此计算机上。两类副本共用一个数量上限。要恢复副本，请打开它并选择“另存为”。",
+    "prefs.versions_show": "显示以前的版本"
   }
 }

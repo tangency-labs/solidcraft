@@ -568,6 +568,7 @@ pub struct Autosaver {
     /// Only a scheduled tick asks to retain a version. Crash copies run more often.
     version_count: u32,
     archived: bool,
+    version_failed: bool,
 }
 
 /// An autosaver going away with a write still running (the app quit without closing it) lets the
@@ -663,9 +664,15 @@ struct Snapshot {
     draft: Option<Draft>,
 }
 
+enum Archive {
+    Skipped,
+    Saved,
+    Failed,
+}
+
 struct WriteOutcome {
     left_out: Vec<String>,
-    archived: bool,
+    archived: Archive,
     reused: bool,
 }
 
@@ -676,12 +683,12 @@ impl Snapshot {
     fn write(self) -> Result<WriteOutcome> {
         let path = file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT);
         let archive = |name: Option<&str>, bytes: Option<&[u8]>| {
-            let Some(name) = name.filter(|_| self.version_count > 0) else { return false };
+            let Some(name) = name.filter(|_| self.version_count > 0) else { return Archive::Skipped };
             if let Err(e) = versions::timed(&self.dir, name, self.version_count, &path, bytes) {
                 log::warn!("previous versions: {e}");
-                return false;
+                return Archive::Failed;
             }
-            true
+            Archive::Saved
         };
         if self.reuse {
             return Ok(WriteOutcome { left_out: Vec::new(), archived: archive(self.source.path.as_deref(), None), reused: true });
@@ -717,7 +724,7 @@ impl Snapshot {
         let meta =
             serde_json::to_vec_pretty(&Written { entry: &entry, saving: self.source.saving }).map_err(|e| EngineError::Other(e.to_string()))?;
         solidcraft_io::write_atomic(&file(&self.dir, &self.id, "json"), &meta, false).map_err(io)?;
-        let archived = left_out.is_empty() && archive(entry.path.as_deref(), Some(&bytes));
+        let archived = if left_out.is_empty() { archive(entry.path.as_deref(), Some(&bytes)) } else { Archive::Skipped };
         Ok(WriteOutcome { left_out, archived, reused: false })
     }
 }
@@ -762,6 +769,7 @@ impl Autosaver {
             requested: false,
             version_count: 0,
             archived: false,
+            version_failed: false,
         })
     }
 
@@ -786,6 +794,11 @@ impl Autosaver {
     pub fn request_version(&mut self, count: u32) {
         self.version_count = count;
         self.requested = true;
+    }
+
+    /// Report a history failure independently of the crash recovery result.
+    pub fn take_version_failure(&mut self) -> bool {
+        std::mem::take(&mut self.version_failed)
     }
 
     fn snapshot(&self, s: &Session) -> Snapshot {
@@ -950,7 +963,8 @@ impl Autosaver {
     /// it left out.
     fn written(&mut self, s: &Session, source: SavedSource, outcome: Result<WriteOutcome>) -> Result<()> {
         let WriteOutcome { left_out, archived, reused } = outcome?;
-        self.archived = archived;
+        self.archived = matches!(archived, Archive::Saved);
+        self.version_failed |= matches!(archived, Archive::Failed);
         if reused {
             // Copying a file changes neither the recovery entry nor the replay journal.
             return Ok(());
@@ -1133,6 +1147,27 @@ mod tests {
             let doc = solidcraft_io::read_design(&fs::read(file).unwrap()).unwrap();
             assert_eq!(doc.name, format!("version {}", n + 3));
         }
+    }
+
+    #[test]
+    fn previous_versions_retry_without_invalidating_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.path = Some("part.sc".into());
+        Arc::make_mut(&mut s.doc).name = "edited".into();
+        let mut a = Autosaver::new(root.path(), Duration::MAX).unwrap();
+        let blocker = root.path().join("versions");
+        fs::write(&blocker, b"unrelated file").unwrap();
+        a.request_version(8);
+        assert!(a.save(&s).unwrap());
+        assert!(a.caught_up(&s));
+        assert!(a.take_version_failure());
+        assert!(!a.take_version_failure());
+        fs::remove_file(blocker).unwrap();
+        a.request_version(8);
+        assert!(a.save(&s).unwrap());
+        assert_eq!(versions_at(root.path(), "part.sc").len(), 1);
+        assert!(!a.take_version_failure());
     }
 
     #[test]

@@ -460,7 +460,7 @@ the feature off leaves existing copies on disk. With the original design active,
 choose **Show previous versions**, open a dated copy, then use **Save As** to keep
 it outside the history folder. Check any relative links after moving a copy.
 Checkpoints are written in the background and can be missed if the app exits during
-an edit or the writer is busy.
+an edit or the writer is busy. A status message warns when a copy fails.
 
 **Save** writes a container by default; files named `.json` keep JSON on subsequent saves.
 **Save As** offers a container or plain JSON on
