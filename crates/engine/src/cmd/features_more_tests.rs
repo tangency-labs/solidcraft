@@ -2213,7 +2213,7 @@ fn emboss_on_a_tangent_ring_refused_by_the_round_under_the_text_says_why() {
             .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "name": "E"}))
             .unwrap_err()
             .to_string();
-        assert!(e.contains("crosses a cylinder seam or endcap boundary"), "{face:?}: {e}");
+        assert!(e.contains("runs past an end face of the cylindrical wall"), "{face:?}: {e}");
         assert_eq!(e.contains("not on the picked face"), picked_elsewhere, "{face:?}: {e}");
         // An error of another kind, here a parameter's, is kept as it is.
         let e = s
@@ -2231,7 +2231,7 @@ fn a_deboss_reaching_the_edge_of_a_cylinder_wall_cuts_its_notch() {
     // #32011: a sunk profile that runs onto or past the wall face's ends, or a partial wall's
     // side, is cut from the body as its wrapped cavity, as a deboss on a planar face is: 6 mm round
     // the wall of radius 20 is 0.3 rad, so 1 mm deep the notch is 0.5 * 0.3 * (20² - 19²) per mm
-    // of height. Raised, the same profile is still refused.
+    // of height. Raised, a profile past the end is still refused.
     let notch = |height: f64| 0.5 * 0.3 * (400.0 - 361.0) * height;
     // A whole cylinder, the profile from its bottom end (or past it) up to 7 mm.
     for bottom in [0.0, -2.0] {
@@ -2241,8 +2241,10 @@ fn a_deboss_reaching_the_edge_of_a_cylinder_wall_cuts_its_notch() {
         run(&mut s, "sketch.line", json!({"points": [[-3, bottom - 5.0], [3, bottom - 5.0], [3, 2], [-3, 2]], "closed": true}));
         run(&mut s, "sketch.finish", json!({}));
         let before = volume(&mut s);
-        let raised = s.execute("solid.emboss", &json!({"sketch": "S", "depth": 1, "face": [20, 0, 5]})).unwrap_err().to_string();
-        assert!(raised.contains("seam or endcap"), "{raised}");
+        if bottom < 0.0 {
+            let raised = s.execute("solid.emboss", &json!({"sketch": "S", "depth": 1, "face": [20, 0, 5]})).unwrap_err().to_string();
+            assert!(raised.contains("past an end face"), "{raised}");
+        }
         run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1, "mode": "deboss", "face": [20, 0, 5]}));
         assert!((before - volume(&mut s) - notch(7.0)).abs() < 1e-6, "bottom {bottom}: {} vs {}", before - volume(&mut s), notch(7.0));
         assert!(s.world_state().unwrap().bodies.iter().all(|b| b.body.validity().is_empty()));
@@ -2780,7 +2782,7 @@ fn cylinder_deboss_is_connected_a_circle_wraps_and_a_profile_past_the_wall_fails
     let v = exact_cylinder_volume(&bad);
     let error =
         bad.execute("solid.emboss", &json!({"sketch":"Tall Badge","face":[0,10,7.5],"depth":1,"targets":["Sleeve"]})).unwrap_err().to_string();
-    assert!(error.contains("endcap"), "{error}");
+    assert!(error.contains("past an end face"), "{error}");
     assert_eq!(bad.doc.to_json(), saved);
     assert_eq!(exact_cylinder_volume(&bad), v);
 }
@@ -2939,7 +2941,7 @@ fn emboss_past_the_side_edge_of_a_partial_cylinder_wall_says_so() {
         let e = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
         let wide = format!("it is {:.2} mm wide round the wall, and the wall 11.03 mm", x1 - x0);
         assert!(e.contains("runs past a side edge") && e.contains(&wide) && e.contains(fix), "{x0}..{x1}: {e}");
-        assert!(!e.contains("seam or endcap"), "{x0}..{x1}: {e}");
+        assert!(!e.contains("seam") && !e.contains("end face"), "{x0}..{x1}: {e}");
         assert_eq!(s.doc.to_json(), saved, "{x0}..{x1}");
         assert_eq!(volume(&mut s), before, "{x0}..{x1}");
     }
@@ -7611,6 +7613,43 @@ fn a_surface_thickened_past_its_bends_radius_fills_behind_the_bend() {
     assert!((body_volume(&s, "Slab") - v).abs() < 1e-6, "{}", body_volume(&s, "Slab"));
 }
 
+/// #36364: a Surface Loft between two fit-point splines of one wave, y = 3 sin(2πx/19) over
+/// x = 0…100, through 61 points at z = 0 and 25 at z = 20, thickens. Both splines pass through
+/// x = 100/3, a third of the way along each to 4.5e-7 of its length: near enough for the loft to
+/// give them one knot there, too far apart for its wall to stay C1 across it, so the sheet is
+/// split there, and the face before it does not hold the first section's middle. (The issue's 201
+/// and 151 points have several such places.) The faces face the wave's direction crossed with
+/// +z, its right. Thickened by 1 there, a sheet of area A with sections that turn by θ (left
+/// positive) is A + 20 θ / 2: both sections start rising at about 45° and end rising less, so they turn right
+/// by less than a quarter turn, and the volume is under A by less than 5π.
+#[test]
+fn a_surface_loft_between_splines_of_many_points_thickens() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Upper"}));
+    let mut sections = Vec::new();
+    for (plane, name, n) in [("XY", "Low", 60), ("Upper", "High", 24)] {
+        let points: Vec<[f64; 2]> = (0..=n)
+            .map(|i| {
+                let x = 100.0 * f64::from(i) / f64::from(n);
+                [x, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 19.0)]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        let made = run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": name, "curves": [made["created"]["curves"][0]]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Wave"}));
+    let wave = s.model.state().body("Wave").unwrap().body.clone();
+    // One face would thicken whatever its side, and test nothing here. If lofts come to be split
+    // less for a good reason, drop this: the kernel's `loft_sheet_…_one_way` tests hold the sides.
+    assert!(wave.face_count() > 1, "the loft is no longer split into several faces");
+    let area = solidcraft_kernel::measure(&wave).unwrap().area;
+    run(&mut s, "surface.thicken", json!({"bodies": ["Wave"], "thickness": 1, "body_name": "Slab"}));
+    let over = body_volume(&s, "Slab") - area;
+    assert!(over < 0.0 && over > -5.0 * std::f64::consts::PI, "{over} over an area of {area}");
+}
+
 /// #6612: an explicitly fixed face extrusion stays on its fixed plane even when the converted
 /// mesh also supports dynamic attachments. A 20 x 20 x 10 block with a bore of
 /// radius 3, through STL and Convert Mesh, joined 5 up from its top face.
@@ -10495,6 +10534,109 @@ fn rail_from_the_rim(s: &mut Session) -> fn(f64) -> f64 {
     run(s, "sketch.line", json!({"points": [[10, -10], [5, -30]], "ids": ["slant"]}));
     run(s, "sketch.finish", json!({}));
     at
+}
+
+/// Two arches 100 wide, each a fit-point spline closed by a line: through (30, -50) at z = 0 and
+/// mirrored, through (70, -50), at z = 2; and a loft of them along a 3D spline from the one's
+/// point to the other's, its middle point at (`middle`, -50, 1).
+fn arches_lofted_along_a_rail(s: &mut Session, middle: f64) {
+    for (name, offset, x) in [("S0", "0", 30), ("S1", "2", 70)] {
+        run(s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+        run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [x, -50], [100, 0]]}));
+        run(s, "sketch.line", json!({"points": [[100, 0], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "sketch.create3d", json!({"name": "Rail0"}));
+    run(s, "sketch.spline3d", json!({"points": [[30, -50, 0], [middle, -50, 1], [70, -50, 2]]}));
+    run(s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "S0"}, {"sketch": "S1"}]);
+    run(s, "solid.loft", json!({"sections": sections, "rails": [{"sketch": "Rail0", "curves": ["w1"]}]}));
+}
+
+/// #38029: the arches' middles move sideways, so the loft's direction leans far from z, and
+/// stations turned about it were tipped through each other (z up to 4.21, or a body without a
+/// volume). Each stays in its plane z = 2f now: the arches' plain blend there, sized by k and
+/// turned by the move that takes its guided point, seen from its middle (the centroid of its
+/// outline by length), onto the rail's point at that height. The volume is 2 · ∫₀¹ k(f)² A(f) df,
+/// A the blend's area; Simpson's rule, with the sections natural cubics and the rail the
+/// centripetal Catmull–Rom spline through its points, gives 6236.7 (rail through x = 55) and
+/// 8569.8 (x = 80). The skin through the stations is held to 0.5 %.
+#[test]
+fn a_loft_along_a_curved_rail_keeps_its_stations_between_parallel_sections() {
+    for (middle, expected) in [(55.0, 6236.7), (80.0, 8569.8)] {
+        let mut s = Session::default();
+        arches_lofted_along_a_rail(&mut s, middle);
+        let m = measure(&mut s);
+        let bbox = &m["bodies"][0]["bbox"];
+        let z = |end: &str| bbox[end][2].as_f64().unwrap_or(f64::NAN);
+        assert!(z("min").abs() < 0.05 && (z("max") - 2.0).abs() < 0.05, "{middle}: {bbox}");
+        let v = volume(&mut s);
+        assert!(rel(v, expected) < 5e-3, "{middle}: {v}");
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{middle}: {:?}", body.validity());
+    }
+}
+
+/// Along the straight rail from the one point to the other the stations, tipped, still run on in
+/// order from the first section to the last, so the loft is as before. Its stations, the plain
+/// blends turned about the line of the arches' middles, enclose 6074.2 by the divergence theorem.
+#[test]
+fn a_loft_along_a_straight_rail_between_shifted_sections_is_unchanged() {
+    let mut s = Session::default();
+    arches_lofted_along_a_rail(&mut s, 50.0);
+    let v = volume(&mut s);
+    assert!(rel(v, 6074.2) < 2e-3, "{v}");
+}
+
+/// #38029: a line at z = 0 and the same line moved by -10 in x at z = 4, lofted as a surface along
+/// an arc between their ends. The sheet stays between the two, as before; with its stations turned
+/// about z it reached down to z = -1.13. The line at each height, sized and turned about its middle
+/// so that its end is on the arc, sweeps 125.845 mm² (the cross product of its two tangents,
+/// integrated).
+#[test]
+fn an_open_surface_loft_along_a_curved_rail_stays_between_its_sections() {
+    let mut s = Session::default();
+    for (name, z, x) in [("Low", 0, 0.0), ("High", 4, -10.0)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[x - 10.0, -5.2997], [x + 10.0, 5.2997]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    run(&mut s, "sketch.arc3d", json!({"start": [10, 5.2997, 0], "through": [5.0076, 2.3, 2.019], "end": [0, 5.2997, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "Low", "curves": ["l"]}, {"sketch": "High", "curves": ["l"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "rails": [{"sketch": "Rail", "curves": ["w1"]}], "body_name": "Sheet"}));
+    let m = measure(&mut s);
+    let bbox = &m["bodies"][0]["bbox"];
+    let z = |end: &str| bbox[end][2].as_f64().unwrap_or(f64::NAN);
+    assert!(z("min").abs() < 0.05 && (z("max") - 4.0).abs() < 0.05, "{bbox}");
+    let state = s.model.state();
+    let area = solidcraft_kernel::measure(&state.body("Sheet").unwrap().body).unwrap().area;
+    assert!(rel(area, 125.845) < 2e-3, "{area}");
+}
+
+/// `loft-rail-tipped-stations-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI from the
+/// rail through x = 55 above, its stations tipped through each other (6009.88 mm³, up to
+/// z = 4.21). Opened now, the rebuild says the body came out differently and keeps it as saved;
+/// Undo shows it rebuilt, as built here.
+#[test]
+fn a_rail_loft_with_tipped_stations_saved_by_0_70_0_says_it_came_out_differently() {
+    let saved = 6009.876770251342;
+    let mut fresh = Session::default();
+    arches_lofted_along_a_rail(&mut fresh, 55.0);
+    let now = volume(&mut fresh);
+    assert!(rel(now, 6236.7) < 5e-3, "{now}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rail-tipped-stations-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(volume(&mut opened), now) < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
 /// A loft along a guide rail whose end is above g0 (#7830): the end leaves its section square,
