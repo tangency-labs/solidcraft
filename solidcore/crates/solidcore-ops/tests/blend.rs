@@ -4982,13 +4982,8 @@ fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused(
     let before = b.to_record().unwrap().0;
     // the round's own failure is kept as the cause, a failure with no reason of its own
     match fillet_variable_from(&b, e, start, 1, &middle, &[1.0, 2.0, 1.0]) {
-        Err(Error::LawCornerWhereItCloses {
-            edge,
-            cause,
-            turned,
-        }) => {
+        Err(Error::LawCornerWhereItCloses { edge, cause }) => {
             assert_eq!(edge, e);
-            assert_eq!(turned, None, "a rim that is no circle is not turned");
             assert!(
                 cause.is_generic_kernel_failure()
                     || matches!(
@@ -5275,7 +5270,7 @@ fn a_smooth_law_that_turns_only_where_a_rim_closes_is_refused() {
     let before = b.to_record().unwrap().0;
     let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
     match rim_round(&b, [0.0, -20.0, 60.0], &knots, &[2.0, 3.0, 2.0]) {
-        Err(Error::LawCornerWhereItCloses { turned, .. }) => assert_eq!(turned, None),
+        Err(Error::LawCornerWhereItCloses { .. }) => {}
         other => panic!("{other:?}"),
     }
     assert_eq!(b.to_record().unwrap().0, before);

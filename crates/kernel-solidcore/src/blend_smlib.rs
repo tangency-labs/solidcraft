@@ -847,7 +847,7 @@ mod imp {
                 )),
                 // #24765: a round that failed on a closed edge whose law has a corner where the edge
                 // closes, named by a point on the edge, the round's own failure after it
-                SmError::Refused(solidcore_ops::Error::LawCornerWhereItCloses { edge, cause, .. }) => KernelError::Invalid(format!(
+                SmError::Refused(solidcore_ops::Error::LawCornerWhereItCloses { edge, cause }) => KernelError::Invalid(format!(
                     "the {what} on the closed edge at {} did not build; its radius law changes slope where the closed edge \
                      meets itself, which this blend cannot build except when the two ends nearly coincide; give the law the same \
                      slope at both ends (the {what}'s failure: {cause})",
