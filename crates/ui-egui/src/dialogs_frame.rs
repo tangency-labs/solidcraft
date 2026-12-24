@@ -893,7 +893,7 @@ fn pick_as(app: &SolveApp, d: &mut Dialog, sel: Sel, given: Option<Value>) {
         let row = d.active;
         if matches!(d.kind, Kind::Move { mode: crate::dialogs_move::POINT_TO_POINT, .. }) && matches!(row, 1 | 2) {
             d.pick(&app.session, sel.clone());
-            crate::dialogs_move::remember_pick(app, d, row, &sel);
+            crate::dialogs_move::keep_point_reference(app, d, row, &sel);
         } else {
             d.pick(&app.session, sel);
         }

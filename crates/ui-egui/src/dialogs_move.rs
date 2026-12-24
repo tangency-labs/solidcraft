@@ -1735,7 +1735,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
 }
 
 /// Hover history is bounded. Keep each accepted snap with its row, including multiple destinations.
-pub(crate) fn remember_pick(app: &SolveApp, d: &mut Dialog, row: usize, pick: &Sel) {
+pub(crate) fn keep_point_reference(app: &SolveApp, d: &mut Dialog, row: usize, pick: &Sel) {
     let key = if row == 1 { "move_from" } else { "move_to" };
     let mut saved = d
         .extra

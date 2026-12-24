@@ -9,7 +9,10 @@
 //! itself; this module holds the order of the steps and what each keeps. It computes no
 //! geometry of its own.
 
+use std::cell::RefCell;
+
 use cad_geom::Aabb3;
+use solidcore::blend::carried_face::BehindOther;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use super::{CarriedFace, FillPastRim, Raised, RimBound};
@@ -261,22 +264,69 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
     let Some(behind) = c.behind_other(room) else {
         return false;
     };
-    let plane = Plane {
-        origin: v(c.origin),
-        x: Vec3::new(behind.x.x, behind.x.y, behind.x.z),
-        y: Vec3::new(behind.y.x, behind.y.y, behind.y.z),
-    };
-    let region = Region2 {
-        outer: polygon(&behind.outline),
-        holes: vec![],
-    };
-    let [from, to] = behind.along;
-    let Ok(space) = ops.extrude(&plane, &[region], from, to) else {
+    let Ok(space) = beside_other(ops, c, &behind) else {
         return false;
     };
     space
         .iter()
         .any(|s| matches!(ops.boolean(added, s, CarryOnBool::Intersect), Ok(Some(_))))
+}
+
+/// The solids of `space`, which lies beside `c`'s other face.
+fn beside_other<O: CarryOnOps>(
+    ops: &O,
+    c: &CarriedFace,
+    space: &BehindOther,
+) -> Result<Vec<O::Body>, O::Error> {
+    let plane = Plane {
+        origin: v(c.origin),
+        x: Vec3::new(space.x.x, space.x.y, space.x.z),
+        y: Vec3::new(space.y.x, space.y.y, space.y.z),
+    };
+    let region = Region2 {
+        outer: polygon(&space.outline),
+        holes: vec![],
+    };
+    let [from, to] = space.along;
+    ops.extrude(&plane, &[region], from, to)
+}
+
+/// A face that gave way because its blend filled a bore behind the other face
+/// ([`fills_behind_other`]).
+struct FilledBehind<B> {
+    /// The face.
+    face: CarriedFace,
+    /// What its blend added to the body, the filled bore included.
+    added: B,
+    /// How far from the edge that material reaches at most.
+    room: f64,
+}
+
+/// Whether `joined`, the body blended with the next face carried on, lacks material that `before`
+/// added in front of its other face. There `before` is the blend itself, whatever it filled behind
+/// that face, so the two differ in the blend: the next face, which is that other one, ends short
+/// of the blend's contact line, where the blend rolls on over what the face turns into, and what
+/// is kept over the face's outline stops there (solidcraft#38511). `true` too where a step fails:
+/// a blend that can't be compared isn't known to be whole.
+fn lacks_blend_of<O: CarryOnOps>(
+    ops: &O,
+    before: &FilledBehind<O::Body>,
+    joined: &O::Body,
+) -> bool {
+    let missing = match ops.boolean(&before.added, joined, CarryOnBool::Cut) {
+        Ok(Some(missing)) => missing,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    let Some(front) = before.face.before_other(before.room) else {
+        return true;
+    };
+    let Ok(space) = beside_other(ops, &before.face, &front) else {
+        return true;
+    };
+    space
+        .iter()
+        .any(|s| !matches!(ops.boolean(&missing, s, CarryOnBool::Intersect), Ok(None)))
 }
 
 /// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
@@ -296,8 +346,9 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
 ///
 /// A face whose blend fails with the face carried on, that rolls off the other face and
 /// loses the carried face, or whose blend adds material behind the other face
-/// ([`fills_behind_other`]), gives way to the next. `Ok(None)` where no face builds and none
-/// failed at a later step.
+/// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
+/// taken only where it has all of the blend that the one before it has in front of its other face
+/// ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -308,6 +359,7 @@ pub fn carry_on<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
+    let filled = RefCell::new(None::<FilledBehind<O::Body>>);
     // `Err(None)`: the face does not apply.
     let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
         let plane = Plane {
@@ -423,7 +475,19 @@ pub fn carry_on<O: CarryOnOps>(
                 (joined, added, false)
             }
         };
-        if added.is_some_and(|added| fills_behind_other(ops, c, &added, room.room)) {
+        if let Some(added) = added.filter(|added| fills_behind_other(ops, c, added, room.room)) {
+            filled.borrow_mut().get_or_insert(FilledBehind {
+                face: *c,
+                added,
+                room: room.room,
+            });
+            return Err(None);
+        }
+        if filled
+            .borrow()
+            .as_ref()
+            .is_some_and(|before| lacks_blend_of(ops, before, &joined))
+        {
             return Err(None);
         }
         let joined = ops
