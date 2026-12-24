@@ -1255,6 +1255,53 @@ fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
     ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
 }
 
+/// A cylinder's two end discs, each written as a radius revolved about the axis with the disc's own
+/// plane as its net, are flat faces (#36626). The ends of a cylinder of radius 5 from z 0 to z 8 have
+/// their middles on the axis there, and face out of the material: down at z 0 and up at z 8,
+/// whichever way the revolution runs (`forward`).
+#[test]
+fn a_disc_written_as_a_flat_revolution_is_a_flat_face_that_faces_out() {
+    use solidcraft_kernel::api::record::brep::Surface;
+    for (frame, forward) in dimension_frames().into_iter().flat_map(|frame| [(frame, true), (frame, false)]) {
+        let (doc, _, mut b) = dimension_cylinder(false, frame);
+        let mut record = b.body.try_record().unwrap().clone();
+        let mut discs = Vec::new();
+        for (index, face) in record.faces.iter_mut().enumerate() {
+            let Surface::Plane { origin, u_axis, v_axis } = &face.surface else { continue };
+            let (origin, u_axis, v_axis) = (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis));
+            let [[u0, u1], [v0, v1]] = face.domain;
+            // The plane as a net over the face's domain, in the same (u, v): its trims stay as they are.
+            let at = |u: f64, v: f64| -> [f64; 3] { (origin + u_axis * u + v_axis * v).into() };
+            face.nurbs = Some(Surface::Spline {
+                u_knots: vec![u0, u0, u1, u1],
+                v_knots: vec![v0, v0, v1, v1],
+                points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+            });
+            let centre = [0.0, 0.0, origin.z];
+            face.surface = Surface::PlacedRevolution {
+                profile: Box::new(Curve::Line { start: centre, end: [5.0, 0.0, origin.z] }),
+                origin: centre,
+                axis: [0.0, 0.0, 1.0],
+                matrix: crate::IDENTITY,
+                forward,
+            };
+            discs.push((index, origin.z));
+        }
+        assert_eq!(discs.len(), 2, "a cylinder has two flat ends");
+        b.body = solidcraft_kernel::Body::from_record(record).unwrap();
+        let model = Model::showing(&doc, Arc::new(crate::ModelState::default().with_bodies(vec![b.clone()])));
+        for &(index, z) in &discs {
+            let out = if z < 4.0 { -Vec3::Z } else { Vec3::Z };
+            let flat = doc.flat_face(&model, &dimension_face(&b, index)).unwrap().expect("a disc is flat");
+            assert!(flat.normal.dist(apply_vector(&frame, out)) < 1e-9, "z {z}, forward {forward}: {flat:?}");
+            assert!(flat.middle.dist(apply_point(&frame, Vec3::new(0.0, 0.0, z))) < 1e-5, "z {z}, forward {forward}: {flat:?}");
+        }
+        // The round side isn't flat.
+        let side = (0..b.body.face_count()).find(|i| discs.iter().all(|(disc, _)| disc != i)).unwrap();
+        assert_eq!(doc.flat_face(&model, &dimension_face(&b, side)).unwrap(), None);
+    }
+}
+
 fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
     assert!((found.measured.value - value).abs() < 1e-8, "value: {:?}", found.measured);
     assert_eq!(found.points.len(), expected.len());

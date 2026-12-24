@@ -108,7 +108,7 @@ use crate::tolerance::{
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
-use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, SketchPlane, edge_circle, face_surface};
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
@@ -1604,10 +1604,10 @@ impl Document {
         Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.sees(b, way)?, on.sees(b, -way)?] })
     }
 
-    /// The one flat face `face` names, in the design's frame and exactly: the plane is the body's
-    /// planar face and the middle its area's centroid, never its mesh. What a tolerance zone is
-    /// described on (#36626). `None` for a face that isn't flat; an error says why it isn't found
-    /// as one face.
+    /// The one flat face `face` names, in the design's frame and exactly: the plane is the one the
+    /// kernel finds the face in, out of the material, and the middle its area's centroid, never its
+    /// mesh. What a tolerance zone is described on (#36626). A blend or a revolution the kernel finds
+    /// flat is flat too. `None` for a face that isn't; an error says why it isn't found as one face.
     pub fn flat_face(&self, model: &Model, face: &ModelFace) -> std::result::Result<Option<FlatFace>, Status> {
         let mut lookup = Lookup::new(self, model);
         let (body, own_place) = lookup.body(&face.body, face.origin_feature, &face.path)?;
@@ -1619,7 +1619,13 @@ impl Document {
             [] => return Err(lookup.lost_face(body, &face.name)),
             _ => return Err(Status::Ambiguous(face_candidates(b, &found))),
         };
-        let Some(plane) = b.body.planar_face(index) else { return Ok(None) };
+        let plane = match b.body.sketch_plane_of_face(index) {
+            SketchPlane::Flat(plane) => plane,
+            SketchPlane::NotFlat => return Ok(None),
+            SketchPlane::Undecided => {
+                return Err(Status::Unmeasurable(format!("the kernel stopped before it told whether face `{}` is flat", face.name)));
+            }
+        };
         let unmeasured = |why: &str| Status::Unmeasurable(format!("the middle of face `{}` can't be worked out: {why}", face.name));
         let (_, centroid) = b.body.face_centroid(index).map_err(|e| unmeasured(&e.to_string()))?.ok_or_else(|| unmeasured("it has no area"))?;
         // Where the world shows this copy: inside a flexible occurrence of a linked subassembly a
