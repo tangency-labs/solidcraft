@@ -842,7 +842,7 @@ pub fn solid_gap_at(
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         }
         let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
-            .map_err(|_| KernelError::Invalid("a gap needs valid placements, sufficient precision and a non-negative cutoff".into()))?;
+            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?;
         if cutoff.is_finite()
             && placement
                 .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
@@ -850,7 +850,7 @@ pub fn solid_gap_at(
         {
             return Ok(BodyGap::Apart);
         }
-        if *remaining == 0 {
+        if *remaining == 0 || !placement.can_measure() {
             return Ok(BodyGap::WorkLimit);
         }
         let [local_a, local_b] = placement.frames();
@@ -860,7 +860,10 @@ pub fn solid_gap_at(
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         };
         match a.0.solid_gap(&b.0, &placement, remaining) {
-            Ok(Some(gap)) => Ok(BodyGap::Within { distance: gap.distance, error: gap.error, at: gap.witness.map(Vec3::from) }),
+            Ok(Some(gap)) => {
+                let (distance, error, witness) = gap.into_parts();
+                Ok(BodyGap::Within { distance, error, at: witness.map(Vec3::from) })
+            }
             Ok(None) => Ok(BodyGap::Apart),
             Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => Ok(BodyGap::WorkLimit),
             Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("gap measurement cancelled".into())),

@@ -101,16 +101,22 @@ pub struct Contact {
 }
 
 /// A reported gap and its two witness points in the caller's coordinates.
+#[non_exhaustive]
 pub struct PlacedGap {
-    /// Distance at the requested precision and inclusive cutoff.
-    pub distance: f64,
-    /// Absolute error bound for the reported distance in model units.
-    pub error: f64,
-    /// The two witness points in operand order.
-    pub witness: [[f64; 3]; 2],
+    distance: f64,
+    error: f64,
+    witness: [[f64; 3]; 2],
+}
+
+impl PlacedGap {
+    /// Distance, absolute error allowance, and the two world-space witnesses.
+    pub const fn into_parts(self) -> (f64, f64, [[f64; 3]; 2]) {
+        (self.distance, self.error, self.witness)
+    }
 }
 
 /// The common local frame and rounding allowance for a placed gap query.
+#[non_exhaustive]
 pub struct GapPlacement {
     frames: [Matrix; 2],
     width: f64,
@@ -125,8 +131,14 @@ impl GapPlacement {
     /// Prepare a gap query at the given world precision and cutoff.
     ///
     /// # Errors
-    /// Invalid frames or precision too small for the rounding of the relative translation.
+    /// Invalid frames, a non-positive or non-finite precision, or an invalid cutoff.
     pub fn new(a: &Matrix, b: &Matrix, precision: f64, cutoff: f64) -> Result<Self> {
+        if !(precision.is_finite() && precision > 0.0 && cutoff >= 0.0) {
+            return Err(SolidError::invalid_input(
+                SOLID_GAP,
+                "invalid precision or cutoff",
+            ));
+        }
         let (frames, rounding) = recenter_pair(a, b)
             .map_err(|_| SolidError::invalid_input(SOLID_GAP, "invalid placements"))?;
         let width = if rounding == 0.0 {
@@ -134,12 +146,6 @@ impl GapPlacement {
         } else {
             round_down(precision - 2.0 * rounding)
         };
-        if !(width.is_finite() && width > 0.0 && cutoff >= 0.0) {
-            return Err(SolidError::invalid_input(
-                SOLID_GAP,
-                "insufficient precision or negative cutoff",
-            ));
-        }
         let [x, y, z, _] = a[3];
         Ok(Self {
             frames,
@@ -159,6 +165,12 @@ impl GapPlacement {
     /// The two body placements, relative to the first translation.
     pub const fn frames(&self) -> [Matrix; 2] {
         self.frames
+    }
+
+    /// Whether a local certificate can reach the requested world precision.
+    /// The box test can still prove separation when it cannot.
+    pub fn can_measure(&self) -> bool {
+        self.width > 0.0
     }
 
     fn world_lower(&self, lower: f64) -> f64 {
@@ -238,11 +250,39 @@ impl GapPlacement {
         } else {
             bound.hi.min(self.world_cutoff)
         };
-        Ok(Some(PlacedGap {
-            distance,
-            error: round_up((distance - bound.lo.max(0.0)).max(bound.hi - distance)),
-            witness: at.map(|point| translated_point(point.to_array(), self.origin)),
-        }))
+        let witness = at.map(|point| translated_point(point.to_array(), self.origin));
+        if witness
+            .iter()
+            .flatten()
+            .any(|coordinate| !coordinate.is_finite())
+        {
+            return Err([bound.lo, bound.hi]);
+        }
+        // TwoSum recovers the rounding of each translated coordinate. Include
+        // the two displacements so the world witnesses meet the same precision
+        // as the distance.
+        let displacement = |p: Point3, world: [f64; 3]| {
+            let p = p.to_array();
+            cad_geom::interval::norm3_upper(std::array::from_fn(|i| {
+                let recovered = world[i] - p[i];
+                ((p[i] - (world[i] - recovered)) + (self.origin[i] - recovered)).abs()
+            }))
+        };
+        let [a, b] = [
+            displacement(at[0], witness[0]),
+            displacement(at[1], witness[1]),
+        ];
+        let error =
+            round_up((distance - bound.lo.max(0.0)).max(bound.hi - distance) + round_up(a + b));
+        if error <= self.precision {
+            Ok(Some(PlacedGap {
+                distance,
+                error,
+                witness,
+            }))
+        } else {
+            Err([bound.lo, bound.hi])
+        }
     }
 }
 
@@ -1374,6 +1414,14 @@ fn solid_gap_unlocked(
     );
     if beyond(box_floor) {
         return Ok(gap_apart(box_floor));
+    }
+    if !placement.can_measure() {
+        return Ok(Contact {
+            verdict: Verdict::Undecided,
+            lower: 0.0,
+            upper: f64::INFINITY,
+            witness: None,
+        });
     }
     let scale = [a_box.0, a_box.1, b_box.0, b_box.1]
         .into_iter()
@@ -3717,6 +3765,36 @@ mod tests {
         let bounds = placement.world_bounds(100.0, 100.0);
         assert!(bounds.lo < 100.0 && bounds.hi > 100.0);
         assert!(!placement.precise(bounds));
+    }
+
+    #[test]
+    fn distant_boxes_can_prove_separation_before_gap_precision_is_available() {
+        let a = cad_geom::affine::translation([1.0, 0.0, 0.0]).unwrap();
+        let b = cad_geom::affine::translation([1e10, 0.0, 0.0]).unwrap();
+        let placement = GapPlacement::new(&a, &b, 1e-7, 1e-6).unwrap();
+        let cube = Aabb3 {
+            min: [0.0; 3].into(),
+            max: [1.0; 3].into(),
+        };
+        assert!(!placement.can_measure());
+        assert!(placement.boxes_apart((cube, 0.0), (cube, 0.0)).unwrap());
+    }
+
+    #[test]
+    fn a_gap_refuses_world_witnesses_that_cannot_keep_its_precision() {
+        let frame = cad_geom::affine::translation([1e12, 0.0, 0.0]).unwrap();
+        let placement = GapPlacement::new(&frame, &frame, 1e-6, f64::INFINITY).unwrap();
+        let p = Point3::new(1.0, 0.0, 0.0);
+        let q = Point3::new(1.00005, 0.0, 0.0);
+        let d = q.x - p.x;
+        assert!(placement
+            .answer(Contact {
+                verdict: Verdict::Yes,
+                lower: d,
+                upper: d,
+                witness: Some([p, q])
+            })
+            .is_err());
     }
 
     #[test]
