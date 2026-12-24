@@ -1857,7 +1857,7 @@ fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
         // inside the wall.
         let max = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().bbox.max;
         let (radius, height, pi) = (max.x, max.z, std::f64::consts::PI);
-        run(&mut s, "solid.fillet", json!({"body": "B", "radius": 0.2, "edges": [[radius * 1.1_f64.cos(), radius * 1.1_f64.sin(), 0]]}));
+        run(&mut s, "solid.fillet", json!({"body": "B", "radius": 0.2, "edges": [[0, radius, 0]]}));
         let inside = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi) * 0.2;
         let volume = volume - (1.0 - pi / 4.0) * 0.04 * 2.0 * pi * (radius - inside);
         let (_, now) = shape(&s);
