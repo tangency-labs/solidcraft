@@ -7,11 +7,11 @@ extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 use solidcore_record::Vec3;
 use solidcraft_kernel::{box_solid, measure_mass, transform_matrix};
 
-/// The mass and the box of a moved part come from its source's form, moved once and only to be
-/// measured: no form is made from a record, and no move proves the trims covered again. The part
-/// is a box 10 x 20 x 30, so 6000 whatever the move.
+/// The mass and the box of a moved part come from one form, made once from its record moved to be
+/// looked at; the kernel's move, which proves the trims covered again, is not run. The part is a
+/// box 10 x 20 x 30, so 6000 whatever the move.
 #[test]
-fn the_first_measure_of_a_moved_part_moves_its_source_once() {
+fn the_first_measure_of_a_moved_part_makes_one_form() {
     let source = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     source.smlib().unwrap();
     let turn = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
@@ -23,6 +23,6 @@ fn the_first_measure_of_a_moved_part_moves_its_source_once() {
     solidcraft_profile::set_enabled(false);
     assert!((mass.volume - 6000.0).abs() < 1e-9 * 6000.0, "{mass:?}");
     let ran = |name: &str| report.rows.iter().filter(|r| r.name == name).map(|r| r.count).sum::<u64>();
-    let counts = ["mass_properties", "SmBrep::Transform to measure", "SmBrep::Transform", "BrepFromFlat"].map(ran);
-    assert_eq!(counts, [1, 1, 0, 0], "{}", report.table(0));
+    let counts = ["mass_properties", "SmBrep::Transform", "BrepFromFlat"].map(ran);
+    assert_eq!(counts, [1, 0, 1], "{}", report.table(0));
 }

@@ -83,16 +83,6 @@ impl Rigid {
         true
     }
 
-    /// Whether the rotation part is no identity, yet so near one that the kernel's move may take
-    /// it for one and leave the body unturned: far from the origin even such a turn moves a body
-    /// by more than rounding (#26513). The kernel's limit is 1e-12 on each axis entry and 2e-12
-    /// on the axes' lengths, so [`ORTHONORMAL`] covers both. A translation that small is no more
-    /// than rounding.
-    pub(crate) fn turns_too_little_for_the_kernel(&self) -> bool {
-        const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        self.rotation != IDENTITY && self.rotation.iter().flatten().zip(IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() <= ORTHONORMAL)
-    }
-
     /// The tight AABB of `bb` moved by this rigid motion (Arvo's method): exact when
     /// [`Self::is_axis_aligned`], and a conservative enclosing AABB for arbitrary rotations.
     pub(crate) fn transform_aabb(&self, bb: solidcraft_geom::Aabb3) -> Option<solidcraft_geom::Aabb3> {

@@ -758,9 +758,17 @@ fn a_ray_box_of_a_placed_copy_leaves_its_record_unmoved() {
     }
 }
 
-/// #26513: the first measure of a rigidly moved part reads its source's kernel form moved, not
-/// the copy's own record, which takes seconds to write and read back where a face is an offset.
-/// So the record is still unmoved after it, and no form of the copy is kept. By hand: a box
+/// Whether two measures agree to the last digit, as a design saved with one and evaluated again
+/// with the other is asked to.
+fn same_digits(what: &str, got: &crate::MassMeasure, own: &crate::MassMeasure) {
+    assert_eq!([got.volume, got.area].map(f64::to_bits), [own.volume, own.area].map(f64::to_bits), "{what}: {got:?} against {own:?}");
+    assert_eq!((got.centroid, got.bbox), (own.centroid, own.bbox), "{what}");
+}
+
+/// #26513: the first measure of a rigidly moved part reads its record moved to be looked at, not
+/// the copy's own, which takes seconds to write and read back where a face is an offset. So the
+/// record is still unmoved after it, no form of the copy is kept, and the copy's own record
+/// measures the same to the last digit. By hand: a box
 /// 10 x 20 x 30 from the origin holds 6000 with the area 2 (200 + 300 + 600) = 2200 and the centre
 /// (5, 10, 15). The rotation takes x to (0.36, 0.48, -0.8), y to (-0.8, 0.6, 0) and z to (0.48,
 /// 0.64, 0.6), so the box reaches from -16 to 3.6 + 14.4 along x, 0 to 4.8 + 12 + 19.2 along y and
@@ -783,7 +791,7 @@ fn measuring_a_placed_copy_leaves_its_record_unmoved() {
         assert!(got.bbox.min.dist(Vec3::new(-11.0, -7.0, -5.0)) < 1e-9 && got.bbox.max.dist(Vec3::new(23.0, 29.0, 21.0)) < 1e-9, "{got:?}");
         // Read back from its own record, the copy measures the same.
         let own = crate::measure_mass(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
-        assert!((own.volume - got.volume).abs() < 1e-9 * 6000.0 && own.centroid.dist(got.centroid) < 1e-9, "{own:?} against {got:?}");
+        same_digits("the box", &got, &own);
     }
     // Rounded parts, their rounds held by definitions: a move keeps the volume and the area.
     for (what, body) in rounded_bodies() {
@@ -795,6 +803,9 @@ fn measuring_a_placed_copy_leaves_its_record_unmoved() {
         placed.record();
         assert!(!placed.record.pending(), "{what}");
         assert_eq!(after.merged, crate::merged_topology(&placed).unwrap(), "{what}");
+        let own = crate::measure(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
+        assert_eq!([after.volume, after.area].map(f64::to_bits), [own.volume, own.area].map(f64::to_bits), "{what}: {after:?} against {own:?}");
+        assert_eq!((after.centroid, after.bbox), (own.centroid, own.bbox), "{what}");
         assert!((after.volume - before.volume).abs() < 1e-7 * before.volume, "{what}: {} against {}", after.volume, before.volume);
         assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
         let c = [before.centroid.x, before.centroid.y, before.centroid.z];
@@ -802,9 +813,9 @@ fn measuring_a_placed_copy_leaves_its_record_unmoved() {
     }
 }
 
-/// #26513: a measure of a placed copy stopped while its source's form is moved ends as a stop; it
-/// does not go on to write and read back the copy's own record, the slow way for a copy that does
-/// not move so. Nothing of the stop is kept: the next measure gives the box its volume.
+/// #26513: a measure of a placed copy stopped while its form is made ends as a stop; it
+/// does not go on to write and read back the copy's own record, the slow way for a copy that is
+/// not read so. Nothing of the stop is kept: the next measure gives the box its volume.
 #[test]
 fn a_stopped_measure_of_a_placed_copy_does_not_move_its_record() {
     let turn = [[0.6, 0.8, 0.0, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 3.0, 1.0]];
@@ -821,7 +832,7 @@ fn a_stopped_measure_of_a_placed_copy_does_not_move_its_record() {
     assert!((volume - 6000.0).abs() < 1e-9 * 6000.0, "{volume}");
 }
 
-/// #26513: the kernel takes a turn under 1e-12 for none and leaves the body where it is, but far
+/// #26513: the kernel's own move takes a turn under 1e-12 for none and leaves the body, but far
 /// from the origin such a turn moves it by more than rounding. By hand: a turn of 9e-13 about z
 /// moves a point at x = 1e8 by 0.00009 along y, so the box 10 x 20 x 30 there reaches from
 /// y = 0.00009 to 20.00009, its centre at 10.00009.
