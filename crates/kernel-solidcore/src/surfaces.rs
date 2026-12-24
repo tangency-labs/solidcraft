@@ -1757,14 +1757,22 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 /// the rims, SMLib leaves the two rim walls open there). `None` for any other sheet, and where the
 /// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it.
 fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
-    use cad_geom::sheet_walls::{SheetFace, thickened_sheet};
+    use cad_geom::sheet_walls::{SheetFace, runs_along_segment, thickened_sheet};
     use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
 
     if !body.is_surface() {
         return None;
     }
     let sheet = body.kernel_record();
-    if (0..sheet.edges.len()).any(|e| body.edge_line(e).is_none()) {
+    // A straight edge by where its curve goes: a loft's edges are B-splines even between two
+    // corners, which [`Body::edge_line`] takes for no line.
+    let straight = |e: &b::Edge| {
+        let [start, end] = e.vertices.map(|v| sheet.vertices.get(v as usize).map(|v| v.point));
+        start.zip(end).is_some_and(|(start, end)| {
+            crate::point_path::curve_path(e.parameters(), e.interval).is_ok_and(|spans| runs_along_segment(&spans, [start, end]))
+        })
+    };
+    if !sheet.edges.iter().all(straight) {
         return None;
     }
     let mut faces = Vec::new();
@@ -5246,6 +5254,59 @@ mod tests {
         assert_eq!(count(<[FaceOrigin]>::is_empty), 2);
         let kept = history.edges.iter().filter(|e| matches!(e.origins.as_slice(), [EdgeOrigin::Edge { operand: 0, .. }])).count();
         assert_eq!(kept, sheet.edge_count());
+    }
+
+    /// The sheets a loft makes thicken face by face (#38581): (0,0)-(40,0)-(40,30) at z = 0 to
+    /// (0,0)-(56,0)-(56,42) at z = 20, through 3D paths, through sketch segments, and through a
+    /// third section half way, (0,0)-(48,0)-(48,36) at z = 10, which lies on the same two planes
+    /// and makes the edges up the loft splines of degree 2. No edge of them is held as a line.
+    /// The volume is the thickness times the two walls' areas half way through it: 960 and 36 L,
+    /// L = sqrt(16² + 20²), each longer by o L at offset o out from the corner. Which side a
+    /// loft's sheet faces is the loft's to say, so the outward sign is read from the wall y = 0.
+    /// One way, [`thicken`] gives the same; half each way SMLib thickens some of these itself,
+    /// with a corner of its own, so only the construction is held to the closed form there.
+    #[test]
+    fn a_lofts_own_sheet_thickens_face_by_face() {
+        use crate::{PointPath, PointPiece};
+
+        let space = |x: f64, y: f64, z: f64| {
+            let (start, corner, end) = (Vec3::new(0.0, 0.0, z), Vec3::new(x, 0.0, z), Vec3::new(x, y, z));
+            SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![start, corner]), PointPiece::Polyline(vec![corner, end])] })
+        };
+        let flat = |x: f64, y: f64, z: f64| {
+            let (start, corner, end) = (Vec2::ZERO, Vec2::new(x, 0.0), Vec2::new(x, y));
+            (Plane::XY.offset(z), vec![Seg2::Line { a: start, b: corner }, Seg2::Line { a: corner, b: end }])
+        };
+        let (low, middle, high) = ((40.0, 30.0, 0.0), (48.0, 36.0, 10.0), (56.0, 42.0, 20.0));
+        let at = |(x, y, z): (f64, f64, f64)| flat(x, y, z);
+        let sheets = [
+            (
+                "3D paths",
+                loft_sheet_space_with_rails(&[space(low.0, low.1, low.2), space(high.0, high.1, high.2)], &[], crate::RailFit::default()).unwrap(),
+            ),
+            ("two sketches", loft_sheet(&[at(low), at(high)]).unwrap()),
+            ("three sketches", loft_sheet(&[at(low), at(middle), at(high)]).unwrap()),
+        ];
+        let l = cad_geom::det::sqrt(656.0);
+        for (what, sheet) in &sheets {
+            assert_eq!((sheet.face_count(), sheet.edge_count()), (2, 7), "{what}");
+            assert!((0..7).all(|e| sheet.edge_line(e).is_none()), "{what}: a loft's edges are splines");
+            let normals = [0, 1].map(|f| sheet.planar_face(f).unwrap().normal());
+            let out = if normals.iter().any(|n| n.y < -0.5) { 0.6 } else { -0.6 };
+            for (thickness, symmetric, half_way, faces) in [(out, false, 36.6, 12), (-out, false, 35.4, 12), (0.6, true, 36.0, 14)] {
+                let volume = 0.6 * (960.0 + half_way * l);
+                let mut walls = vec![flat_walls(sheet, thickness, symmetric).unwrap()];
+                if !symmetric {
+                    walls.push(thicken(sheet, thickness, symmetric).unwrap());
+                }
+                for wall in &walls {
+                    let got = measure(wall).unwrap().volume;
+                    assert!(!wall.is_surface(), "{what} {thickness} {symmetric}");
+                    assert!(rel(got, volume) < 1e-9, "{what} {thickness} {symmetric}: {got} vs {volume}");
+                    assert_eq!(wall.face_count(), faces, "{what} {thickness} {symmetric}");
+                }
+            }
+        }
     }
 
     /// The nearest parameter is the same, bit for bit, as the search that measured each sample

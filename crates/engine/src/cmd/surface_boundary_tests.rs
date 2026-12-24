@@ -817,3 +817,28 @@ fn a_tapered_lofts_corner_thickens_into_a_closed_wall() {
         assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{m}");
     }
 }
+
+/// The same loft from two flat sketches, as most are drawn: its sheet faces out of the corner,
+/// where the one through 3D sketches faces in, so here a positive thickness grows out. The volumes
+/// one way are those of the test above, the signs changed over.
+#[test]
+fn a_tapered_loft_of_flat_sketches_thickens_into_a_closed_wall() {
+    let l = cad_geom::det::sqrt(656.0);
+    for (thickness, volume) in [(0.6, 0.6 * (960.0 + 36.6 * l)), (-0.6, 0.6 * (960.0 + 35.4 * l))] {
+        let mut s = Session::default();
+        let mut sections = Vec::new();
+        for (name, x, y, z) in [("A", 40.0, 30.0, 0.0), ("B", 56.0, 42.0, 20.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            let along = line(&mut s, [0.0, 0.0], [x, 0.0]);
+            let up = line(&mut s, [x, 0.0], [x, y]);
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": [along, up]}));
+        }
+        let skin = first(&run(&mut s, "surface.loft", json!({"sections": sections}))["created_bodies"]);
+        run(&mut s, "surface.thicken", json!({"bodies": [skin], "thickness": thickness, "body_name": "Wall"}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Wall"]}));
+        let got = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - volume).abs() < 1e-6 * volume, "{thickness}: {got} vs {volume}");
+        assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{m}");
+    }
+}

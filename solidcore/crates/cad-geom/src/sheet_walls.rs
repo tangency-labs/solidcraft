@@ -7,6 +7,12 @@
 //! line at different points: the wall is closed there by the flat triangle between the crease's
 //! end and the two points (tangency-labs/solidcraft#38581).
 
+use cad_values::Vec3;
+
+use crate::bezier::SpaceBezier;
+use crate::path::PathSpan;
+use crate::vec_geom::Vec3Geom;
+
 /// One flat face of a sheet.
 pub struct SheetFace {
     /// Its corners, as indices into the sheet's points, in the order its one loop passes them.
@@ -51,6 +57,26 @@ pub struct SheetWall {
 pub fn same_ends([a, b]: [[f64; 3]; 2], [c, d]: [[f64; 3]; 2]) -> bool {
     let at = |p, q| length(sub(p, q)) <= SAME;
     at(a, c) && at(b, d) || at(a, d) && at(b, c)
+}
+
+/// Whether the curve `spans` runs along the segment between `ends`, so that a face's edge on it
+/// is a side of a polygon: every control point of every span lies on the segment, within the
+/// distance at which two points are one, and a span of positive weights stays in the hull of its
+/// control points. Where the curve goes decides it, not its kind: a loft's straight edges are
+/// B-splines of degree 1 through two sections and of a higher degree through more. `false` for no
+/// spans and for one that does not evaluate.
+#[must_use]
+pub fn runs_along_segment(spans: &[PathSpan], ends: [[f64; 3]; 2]) -> bool {
+    let [a, b] = ends.map(Vec3::from);
+    let on = |span: &PathSpan| {
+        crate::space_section::span_beziers(span).is_some_and(|pieces| {
+            pieces
+                .iter()
+                .flat_map(SpaceBezier::ctrl)
+                .all(|q| q.project().is_some_and(|p| p.dist_to_segment(a, b) <= SAME))
+        })
+    };
+    !spans.is_empty() && spans.iter().all(on)
 }
 
 /// What lies across an edge of a face.
@@ -150,8 +176,8 @@ fn neighbour(loops: &[Vec<usize>], face: usize, a: usize, b: usize) -> Across {
 /// `None` for a sheet this does not prove: a face that is not convex, an edge of three faces, a
 /// corner of three faces, faces turned to opposite sides, a crease folded nearly back on itself
 /// or running along a rim, a thickness that turns an edge round or uses up a crease, a thickness
-/// too small for a closing triangle the crease needs, or faces that share no edge coming within
-/// each other's boxes.
+/// too small for a closing triangle the crease needs, or two faces that share no edge whose walls
+/// no plane along an axis or along either face parts.
 #[must_use]
 pub fn thickened_sheet(
     points: &[[f64; 3]],
@@ -368,31 +394,37 @@ pub fn thickened_sheet(
             }
         }
     }
-    // Faces that share no corner stay clear of each other.
-    let mut boxes = Vec::new();
+    // Faces that share no corner stay clear of each other: the wall on a face lies in the hull of
+    // its corners moved to each skin, so a direction in which two hulls' reaches do not meet
+    // parts them. The opposite walls of a leaning tube overlap in their boxes, but each lies
+    // wholly to one side of the other's plane.
+    let mut hulls = Vec::new();
     for (f, corners) in loops.iter().enumerate() {
-        let mut least = [f64::INFINITY; 3];
-        let mut most = [f64::NEG_INFINITY; 3];
+        let mut hull = Vec::new();
         for &v in corners {
             for offset in [low, high] {
-                let p = moved(f, v, offset)?;
-                for ((lo, hi), x) in least.iter_mut().zip(&mut most).zip(p) {
-                    *lo = lo.min(x);
-                    *hi = hi.max(x);
-                }
+                hull.push(moved(f, v, offset)?);
             }
         }
-        boxes.push((least, most));
+        hulls.push(hull);
     }
-    for (f, (a, one)) in loops.iter().zip(&boxes).enumerate() {
-        for (b, two) in loops.iter().zip(&boxes).skip(f + 1) {
-            let apart = one
-                .0
-                .iter()
-                .zip(&two.1)
-                .chain(two.0.iter().zip(&one.1))
-                .any(|(lo, hi)| *lo > *hi + SAME);
-            if !apart && !a.iter().any(|v| b.contains(v)) {
+    for (f, ((a, one), mine)) in loops.iter().zip(&hulls).zip(&faces).enumerate() {
+        for ((b, two), theirs) in loops.iter().zip(&hulls).zip(&faces).skip(f + 1) {
+            if a.iter().any(|v| b.contains(v)) {
+                continue;
+            }
+            let parted = |direction: [f64; 3]| {
+                let reach = |hull: &[[f64; 3]]| crate::vector::reach_along(hull, direction);
+                reach(one)
+                    .zip(reach(two))
+                    .is_some_and(|(x, y)| x.near > y.far + SAME || y.near > x.far + SAME)
+            };
+            let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            if !axes
+                .into_iter()
+                .chain([mine.normal, theirs.normal])
+                .any(parted)
+            {
                 return None;
             }
         }
@@ -466,6 +498,76 @@ mod tests {
                 enclosed(&made)
             );
         }
+    }
+
+    /// A straight edge is one whose control points lie on the segment between its ends, whatever
+    /// its kind or degree: a line, and a quadratic whose middle point is anywhere along it. A
+    /// quadratic whose middle point is 0.002 off the segment bows 0.001 off it, and one whose
+    /// middle point is past the end runs past the end.
+    #[test]
+    fn an_edge_is_straight_where_its_control_points_lie_on_its_segment() {
+        use crate::bezier::HPoint;
+
+        let (a, b) = (Vec3::new(40.0, 0.0, 0.0), Vec3::new(56.0, 0.0, 20.0));
+        let through = |points: &[Vec3]| {
+            let ctrl: Vec<HPoint> = points.iter().map(|p| HPoint::weighted(*p, 1.0)).collect();
+            PathSpan::Bezier(SpaceBezier::new(&ctrl).unwrap())
+        };
+        let runs = |spans: &[PathSpan]| runs_along_segment(spans, [a, b].map(|p| [p.x, p.y, p.z]));
+        let middle = Vec3::new(48.0, 0.0, 10.0);
+        let early = Vec3::new(44.0, 0.0, 5.0);
+        assert!(runs(&[PathSpan::Line { a, b }]));
+        assert!(runs(&[through(&[a, b])]));
+        assert!(runs(&[through(&[b, a])]));
+        assert!(runs(&[through(&[a, early, b])]));
+        assert!(runs(&[through(&[a, early, middle]), through(&[middle, b])]));
+        assert!(!runs(&[through(&[a, Vec3::new(48.0, 0.002, 10.0), b])]));
+        assert!(!runs(&[through(&[a, Vec3::new(64.0, 0.0, 30.0), b])]));
+        assert!(!runs(&[]));
+    }
+
+    /// A tube leaning over so far that its opposite walls overlap in their boxes: the square
+    /// (0,0)-(10,10) at z = 0 to the square (30,0)-(40,10) at z = 10. The walls x = 3 z and
+    /// x = 10 + 3 z are 10 / √10 apart, and each skin lies to one side of the other wall. All
+    /// four walls grow out: y = 0 and y = 10 are parallelograms of 100, the leaning two 10 L,
+    /// L = √1000. Each pair of neighbours is square to each other (one normal is along y, the
+    /// other has no part along it), so at offset o each wall grows by o L at both its creases:
+    /// 0.5 (200 + 20 L + 8 L 0.25) = 100 + 11 L.
+    #[test]
+    fn the_opposite_walls_of_a_leaning_tube_stay_clear() {
+        let square = |x: f64, z: f64| {
+            [
+                [x, 0.0, z],
+                [x + 10.0, 0.0, z],
+                [x + 10.0, 10.0, z],
+                [x, 10.0, z],
+            ]
+        };
+        let points: Vec<[f64; 3]> = square(0.0, 0.0)
+            .into_iter()
+            .chain(square(30.0, 10.0))
+            .collect();
+        let wall = |corners: [usize; 4], normal: [f64; 3]| SheetFace {
+            corners: corners.to_vec(),
+            normal,
+        };
+        let faces = [
+            wall([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+            wall([1, 2, 6, 5], [1.0, 0.0, -3.0]),
+            wall([2, 3, 7, 6], [0.0, 1.0, 0.0]),
+            wall([3, 0, 4, 7], [-1.0, 0.0, 3.0]),
+        ];
+        let made: Vec<Vec<[f64; 3]>> = thickened_sheet(&points, &faces, 0.5, false)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.corners)
+            .collect();
+        let volume = 100.0 + 11.0 * crate::det::sqrt(1000.0);
+        assert!(
+            (enclosed(&made) - volume).abs() < 1e-6,
+            "{} against {volume}",
+            enclosed(&made)
+        );
     }
 
     /// A face's normal only says which way: one whose square overflows or is far below the
