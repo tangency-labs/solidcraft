@@ -653,10 +653,10 @@ pub fn mutual_trim_noted(
                 ending_on(reach_in_turn(b, a, one_a, "second", &mut turn_b)?, a, keep_a)
             }
         };
-        match First::of(runs, up, || meeting.ask()).or_else(|e| meeting.or_parted(e))? {
+        match First::of(runs, up, || meeting.ask())? {
             First::A(grown) => (true, grown),
             First::B(grown) => (false, grown),
-            First::Both(at, met, parted) => return both_grown([a, b], one, at, *met, parted, sides),
+            First::Both(at, met) => return both_grown([a, b], one, at, *met, sides),
         }
     } else {
         (one_b || !one_a, None)
@@ -773,9 +773,8 @@ enum First {
     A(Option<Grown>),
     B(Option<Grown>),
     /// Neither alone reaches the other, and both extended meet: the sides they were extended at,
-    /// and the two ([`both_grown`]); with the point from which on there is a gap between them, where
-    /// they meet along part of the line only ([`Meeting::or_parted`]).
-    Both([Vec<Vec3>; 2], Box<(Body, Body)>, Option<Vec3>),
+    /// and the two ([`both_grown`]).
+    Both([Vec<Vec3>; 2], Box<(Body, Body)>),
 }
 
 impl First {
@@ -820,7 +819,7 @@ impl First {
         while a_open || b_open || both_open {
             if both_open {
                 match meet() {
-                    Ok(Asked::Reached((sides, met))) => return Ok(First::Both(sides, Box::new(met), None)),
+                    Ok(Asked::Reached((sides, met))) => return Ok(First::Both(sides, Box::new(met))),
                     Ok(Asked::NotYet { .. }) => {}
                     Ok(Asked::Never) => both_open = false,
                     Err(e) if halted(&e) => return Err(e),
@@ -878,28 +877,14 @@ impl<'a> Meeting<'a> {
         };
         let [at_a, at_b] = &sides;
         let (facing_a, facing_b) = (Facing { body: a, at: at_a }, Facing { body: b, at: at_b });
-        let asked = crate::surface_extend::extend_to_meet_in_turn(&facing_a, &facing_b, &mut self.turn);
-        let other = match asked {
-            Ok(Asked::Reached(met)) => return Ok(Asked::Reached((sides, met))),
-            Ok(Asked::NotYet { passed }) => Ok(Asked::NotYet { passed }),
-            Ok(Asked::Never) => Ok(Asked::Never),
-            Err(e) => Err(e),
-        };
-        self.sides = Some(sides);
-        other
-    }
-
-    /// Where nothing reaches (`e`, [`First::of`]'s refusal), the two as they meet along part of the
-    /// line only, if they were found to ([`MeetingTurn::parted`]): joined there, with a gap beside
-    /// it, which [`both_grown`] says. A stop or a failure inside ([`halted`]) stays one.
-    fn or_parted(&mut self, e: KernelError) -> Result<First> {
-        if halted(&e) {
-            return Err(e);
-        }
-        match (self.turn.parted(), self.sides.take()) {
-            (Some((met, from)), Some(sides)) => Ok(First::Both(sides, met, Some(from))),
-            _ => Err(e),
-        }
+        Ok(match crate::surface_extend::extend_to_meet_in_turn(&facing_a, &facing_b, &mut self.turn)? {
+            Asked::Reached(met) => Asked::Reached((sides, met)),
+            Asked::NotYet { passed } => {
+                self.sides = Some(sides);
+                Asked::NotYet { passed }
+            }
+            Asked::Never => Asked::Never,
+        })
     }
 }
 
@@ -944,7 +929,7 @@ fn mutual_trim_faces(
             let up = |a_goes: bool| {
                 if a_goes { grown_in_turn(a, &on_a, &mut turn_a) } else { ending_on(grown_in_turn(b, &on_b, &mut turn_b)?, a, keep_a) }
             };
-            First::of(runs, up, || meeting.ask()).or_else(|e| meeting.or_parted(e))?
+            First::of(runs, up, || meeting.ask())?
         } else {
             First::A(None)
         }
@@ -965,7 +950,7 @@ fn mutual_trim_faces(
             let (gb, ta, further) = other_cut_by(b, &gb, a, keep_a, extend, sides, ["second", "first"])?;
             (ta, gb, further)
         }
-        First::Both(at, met, parted) => return both_grown([a, b], [true, true], at, *met, parted, sides),
+        First::Both(at, met) => return both_grown([a, b], [true, true], at, *met, sides),
     };
     let further: Vec<FurtherSide> = further.into_iter().collect();
     let free = if !onto_solid && asks_left_short(runs, both_short, &further, sides) {
@@ -1031,21 +1016,19 @@ fn if_answered<T>(got: Result<Option<T>>) -> Result<Option<T>> {
 /// keep choose nothing, and the answer is the same whichever is first. `one`: whether each lies on
 /// one surface. Last, in words, where one runs on past the end of the other, so that they meet
 /// along part of the side only and the rest is left free ([`past_the_seam`]), and what other side
-/// is left short ([`left_short`]). First of these, where the two `met` along part of the line only,
-/// that there is a gap between them beside it, from the point `parted` on.
+/// is left short ([`left_short`]).
 fn both_grown(
     bodies: [&Body; 2],
     one: [bool; 2],
     at: [Vec<Vec3>; 2],
     met: (Body, Body),
-    parted: Option<Vec3>,
     sides: ShortSides,
 ) -> Result<(Body, Body, Vec<FurtherSide>, Vec<String>)> {
     let [a, b] = bodies;
     let meeting = |[at_a, at_b]: &[Vec<Vec3>; 2], within: f64| {
         crate::surface_extend::extend_to_meet(&Facing { body: a, at: at_a }, &Facing { body: b, at: at_b }, within)
     };
-    let (mut met, mut parted, mut further, mut told) = (met, parted, Vec::new(), Vec::new());
+    let (mut met, mut further, mut told) = (met, Vec::new(), Vec::new());
     let [mut more_a, mut more_b] = match sides {
         ShortSides::Every => if_answered(sides_left(bodies, one, [&met.0, &met.1]).map(Some))?.unwrap_or_default(),
         ShortSides::Nearest => Default::default(),
@@ -1064,15 +1047,12 @@ fn both_grown(
             && if_answered(joined_where(&all, &met).map(Some))? == Some(true)
             && if_answered(joined_where(&all, &there).map(Some))? == Some(true)
         {
-            (met, parted, left_short) = (all, None, None);
+            (met, left_short) = (all, None);
         }
         further.push(FurtherSide { surface: "first", at: first, left_short, nearest_let_go: false, other_cut: false });
     }
     let (ga, gb) = met;
-    let mut free: Vec<String> = parted
-        .map(|p| format!("the surfaces meet along part of their sides only: from {} on there is a gap between them", point_words(p)))
-        .into_iter()
-        .collect();
+    let mut free = Vec::new();
     for (x, grown, other, [name, other_name]) in [(a, &ga, &gb, ["first", "second"]), (b, &gb, &ga, ["second", "first"])] {
         match past_the_seam(x, grown, other) {
             Ok(None) => {}
@@ -4319,11 +4299,15 @@ mod tests {
     /// y −5…5, z 1…6, and folds back at y = 5, to (4, 2) in x and y. They meet along x = 3, z = 0,
     /// over all of y −5…5. Each fold runs on behind the other sheet's end, where only the part of the
     /// other that is cut away cuts it: at opposite ends of the line, so neither sheet has lost
-    /// anything, though each has such an edge, as two that part from each other have. With `A`
-    /// folded at y = 5 instead, to (4, −3), both fold away at the same end: the two still meet all
-    /// along x = 3, z = 0, and from (3, 5, 0) on there is a gap between the folds, which is told.
+    /// anything, though each has such an edge, as two that bite each other have.
     ///
     /// Both sheets are 10 + √10 round their fold. `A` ends at x = 3, 23 long; `B` at z = 0, 6 high.
+    ///
+    /// With `A` folded at y = 5 instead, to (4, −3), both fold away at the same end, and there the
+    /// folds cross each other too, along (3 + t/3, 5 − t, −3t) for t 0…1. `A`'s fold would be cut at x = 3
+    /// all the same, short of that line by a triangle √10 long and 1/3 wide, and `B`'s at z = 0:
+    /// the two are refused, in either order, rather than joined with a gap where a part of each is
+    /// missing.
     #[test]
     fn faces_folded_away_behind_the_line_two_sheets_meet_along_are_no_bite() {
         let bent = |plane: &Plane, points: [[f64; 2]; 3], from: f64, to: f64| {
@@ -4333,28 +4317,26 @@ mod tests {
             sheet
         };
         let across = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let a = bent(&across, [[5.0, 0.0], [-5.0, 0.0], [-4.0, -3.0]], -20.0, 0.0);
         let b = bent(&Plane::XY, [[3.0, -5.0], [3.0, 5.0], [4.0, 2.0]], 1.0, 6.0);
         let (keep_a, keep_b) = (TrimKeep::Side(Vec3::new(-15.0, 0.0, 0.0)), TrimKeep::Side(Vec3::new(3.0, 0.0, 4.0)));
         let trim = |x: &Body, y: &Body, kx, ky| mutual_trim_noted(x, y, kx, ky, true, ShortSides::Every, false).unwrap();
+        let (ta, tb, _, free) = trim(&a, &b, keep_a, keep_b);
+        let (ub, ua, _, also_free) = trim(&b, &a, keep_b, keep_a);
         let round = 10.0 + 10.0_f64.sqrt();
-        for (outline, fold_end, same_end) in [
-            ([[5.0, 0.0], [-5.0, 0.0], [-4.0, -3.0]], "(3.000, -4.000, -3.000)", false),
-            ([[-5.0, 0.0], [5.0, 0.0], [4.0, -3.0]], "(3.000, 4.000, -3.000)", true),
-        ] {
-            let a = bent(&across, outline, -20.0, 0.0);
-            let (ta, tb, _, free) = trim(&a, &b, keep_a, keep_b);
-            let (ub, ua, _, also_free) = trim(&b, &a, keep_b, keep_a);
-            for (ta, tb, free) in [(ta, tb, free), (ua, ub, also_free)] {
-                assert!(rel(area(&ta), 23.0 * round) < 1e-9, "{} against {}", area(&ta), 23.0 * round);
-                assert!(rel(area(&tb), 6.0 * round) < 1e-9, "{} against {}", area(&tb), 6.0 * round);
-                assert_eq!((ta.edge_count(), tb.edge_count(), stitch(&[&ta, &tb], 0.0).unwrap().edge_count()), (7, 7, 13));
-                // Where each fold ends free is told, and where there is a gap between the two.
-                for end in [fold_end, "(4.000, 2.000, 0.000)"] {
-                    assert!(free.iter().any(|note| note.contains(end)), "{end}: {free:?}");
-                }
-                let gap = free.iter().any(|note| note.contains("from (3.000, 5.000,") && note.contains("there is a gap between them"));
-                assert_eq!(gap, same_end, "{free:?}");
+        for (ta, tb, free) in [(ta, tb, free), (ua, ub, also_free)] {
+            assert!(rel(area(&ta), 23.0 * round) < 1e-9, "{} against {}", area(&ta), 23.0 * round);
+            assert!(rel(area(&tb), 6.0 * round) < 1e-9, "{} against {}", area(&tb), 6.0 * round);
+            assert_eq!((ta.edge_count(), tb.edge_count(), stitch(&[&ta, &tb], 0.0).unwrap().edge_count()), (7, 7, 13));
+            // Where each fold ends free is told.
+            for end in ["(3.000, -4.000, -3.000)", "(4.000, 2.000, 0.000)"] {
+                assert!(free.iter().any(|note| note.contains(end)), "{end}: {free:?}");
             }
+        }
+        let same_end = bent(&across, [[-5.0, 0.0], [5.0, 0.0], [4.0, -3.0]], -20.0, 0.0);
+        for (x, y, kx, ky) in [(&same_end, &b, keep_a, keep_b), (&b, &same_end, keep_b, keep_a)] {
+            let refused = mutual_trim_noted(x, y, kx, ky, true, ShortSides::Every, false);
+            assert!(matches!(&refused, Err(KernelError::Invalid(why)) if why.contains("both surfaces stop short")), "{refused:?}");
         }
     }
 
