@@ -902,6 +902,8 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
 
     /// Replaces the solution array (`SetSolutions`), returning the old one.
     pub fn set_solutions(&mut self, solutions: SolutionArray<O>) -> SolutionArray<O> {
+        // (it describes the old array)
+        self.highest_values.clear();
         std::mem::replace(&mut self.solutions, solutions)
     }
 
@@ -3107,6 +3109,30 @@ mod tests {
         assert_eq!(solver.highest_values.len(), whole.len());
         let ends = |s: &[Solution<Obj>]| s.iter().map(|s| s.start).collect::<Vec<_>>();
         assert_eq!(ends(solver.solutions.as_slice()), ends(&whole));
+    }
+
+    /// The values noted for one array say nothing of another one as long.
+    #[test]
+    fn a_new_array_is_searched_by_its_own_values() {
+        let count = u32::try_from(LONG_LIST).unwrap();
+        let list = |value: fn(u32) -> f64| {
+            let mut a = SolutionArray::new();
+            for i in 0..count {
+                a.add(&single(value(i), f64::from(i)));
+            }
+            a
+        };
+        let mut solver: GlobalSolver<'_, Obj> = GlobalSolver::new();
+        solver.set_solver_operation(SolverOperation::Find);
+        solver.set_solutions(list(|_| 0.0));
+        assert_eq!(solver.values_before(5.0), LONG_LIST);
+        solver.set_solutions(list(|i| 10.0 + f64::from(i)));
+        assert_eq!(solver.values_before(5.0), 0);
+        solver
+            .add_sorted_solution(&single(5.0, 0.5), SortKey::ByValueWithParameter, true)
+            .unwrap();
+        let first = solver.solutions.as_slice().first().unwrap();
+        assert_eq!(first.start.solution_value, 5.0);
     }
 
     #[test]

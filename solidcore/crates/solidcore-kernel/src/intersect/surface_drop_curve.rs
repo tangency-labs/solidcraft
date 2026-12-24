@@ -1895,8 +1895,7 @@ impl<'s> SurfaceDropCurve<'s> {
                 // Direct drops publish their UV curves but leave their starts
                 // on the list. Interpolate only this interval, starting at its
                 // actual parameter: an empty list would reset it to zero.
-                self.base.curve_points.clear();
-                self.base.curve_points.push(start);
+                let mut queued = core::mem::replace(&mut self.base.curve_points, vec![start]);
                 let made = [
                     out.curves_3d.len(),
                     out.uv_curves.len(),
@@ -1922,7 +1921,9 @@ impl<'s> SurfaceDropCurve<'s> {
                         out.uv_curves.truncate(made[1]);
                         out.max_drop_dists.truncate(made[2]);
                         out.deviations.truncate(made[3]);
-                        self.base.curve_points.truncate(pending);
+                        // (as before this call: what earlier drops left, without this start)
+                        queued.truncate(pending);
+                        self.base.curve_points = queued;
                         return Err(e);
                     }
                 }
@@ -2616,6 +2617,38 @@ mod tests {
             );
             assert!(t.base.curve_points.is_empty());
         }
+    }
+
+    /// A refused interval leaves the points earlier drops queued as they were, not its own start
+    /// in their place.
+    #[test]
+    fn a_refused_interval_leaves_the_queued_points() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.25, 0.25, 0.375), Vec3::new(0.75, 0.75, 0.375));
+        let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+        // (no knot vector: the base tracer fails before it makes a curve)
+        t.curve_breaks = Some(vec![0.5, 1.0]);
+        let [first, second] = [0.0, 0.5].map(|param| {
+            let mut p = TracePoint::zeroed();
+            p.curve_parameter = param;
+            let uv = 0.25 + 0.5 * param;
+            t.compute_point_values_with_prev(k, Vec2::new(uv, uv), &mut p, None)
+                .unwrap();
+            t.base.new_point(p)
+        });
+        let mut out = TraceOutput::default();
+        t.trace_curve_2(k, first, &mut out).unwrap();
+        assert_eq!(t.base.curve_points, [first]);
+        let cause = IntersectFailure::MoveNotProved { budget: 0. };
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let err = t.trace_curve_2(k, second, &mut out).unwrap_err();
+        assert!(REFUSE_AFTER_PIECE.take().is_none());
+        assert_eq!(err.intersect_failure(), Some(&cause));
+        assert_eq!(out.uv_curves.len(), 1);
+        assert_eq!(t.base.curve_points, [first]);
     }
 
     #[test]

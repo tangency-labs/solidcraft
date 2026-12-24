@@ -621,6 +621,7 @@ crates/solidcore-kernel/src/geom/point_set.rs	PointSet3d::set_up_centroid	int-re
 crates/solidcore-kernel/src/geom/polar_box.rs	PolarBox::are_disjoint	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/geom/pseudo_box.rs	PseudoBox::distance_to_point	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
 crates/solidcore-kernel/src/geom/section_reach.rs	close_short_segments	Vec::remove	1	proven	remove(i)	the loop runs only while i + 1 < out.len(), so i < out.len()
+crates/solidcore-kernel/src/geom/solution_array.rs	SolutionArray::insert_at	Vec::insert	1	proven	insert(index, *solution)	inside index < data.len() branch
 crates/solidcore-kernel/src/geom/solution_array.rs	SolutionArray::insert_at	Vec::split_off	1	proven	split_off(index)	inside index < data.len() branch
 crates/solidcore-kernel/src/geom/solution_array.rs	SolutionArray::swap	swap	1	proven	swap(index1, index2)	returns Err if either index >= data.len()
 crates/solidcore-kernel/src/geom/spline_interpolation.rs	System::new	windows	2	proven	windows(degree)	The preceding entry guard requires 1<=degree<=MAX_SPLINE_DEGREE=16, so the window size is nonzero
@@ -952,7 +953,6 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/planar_path.rs	Primi
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/planar_path.rs	PrimitiveCreation::create_sweep_along_planar_path_owned	with_capacity	2	proven	Vec::with_capacity(count)	count is new_breps.len(), an in-memory Vec length
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper.rs	taper	Vec::split_off	1	proven	split_off(start.min(rest.len()))	start.min(rest.len()) is at most rest.len()
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper.rs	taper	with_capacity	1	proven	Vec::with_capacity(composite.segments().len())	composite.segments().len() is an in-memory slice length
-crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	crossing	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	3	proven	(i + 1) % count	inside for i in 0..count, so count > 0

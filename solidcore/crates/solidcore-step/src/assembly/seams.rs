@@ -2499,7 +2499,7 @@ impl Assembly<'_> {
     /// was taken for a patch the file has the wrong way round.
     ///
     /// Left as read where the seams are the sphere's own already: they run along its meridians,
-    /// and a ring goes round its axis. Returns whether the face was completed; it keeps its loops
+    /// and a ring goes round its axis, or the seams reach both its poles (#39255). Returns whether the face was completed; it keeps its loops
     /// as they were if not.
     fn complete_sphere_between_rings(
         &mut self,
@@ -2533,7 +2533,7 @@ impl Assembly<'_> {
         }
         let Some(ax) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
         let about = Perpendicular::new(&ax);
-        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0));
+        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0)) || self.reach_both_poles(&seams, &ax)?;
         for &e in &seams {
             own = own && self.along_a_meridian(e, &ax)?;
         }
@@ -2549,6 +2549,24 @@ impl Assembly<'_> {
         let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
         (face.loops, face.outer) = (as_read, outer);
         Ok(false)
+    }
+
+    /// Whether `edges` have an end at each pole of `ax`: together, a seam from pole to pole.
+    fn reach_both_poles(&self, edges: &[u32], ax: &Axis) -> R<bool> {
+        let mut ends = Vec::new();
+        for &e in edges {
+            ends.extend(self.edges.get(e as usize).ok_or("edge reference")?.vertices);
+        }
+        for pole in ax.poles {
+            let mut reached = false;
+            for &v in &ends {
+                reached = reached || pole.map_or(Ok(false), |p| self.at(v, p))?;
+            }
+            if !reached {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Edge `e` runs along one meridian about `ax`, within the tolerance.

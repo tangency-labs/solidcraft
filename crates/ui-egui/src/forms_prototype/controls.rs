@@ -597,7 +597,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                     app,
                     ui.ctx(),
                     "form.prototype.extrude_drag",
-                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":true,"checkpoint":true}),
+                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":!cage::on(app),"checkpoint":true}),
                 );
                 return;
             }
