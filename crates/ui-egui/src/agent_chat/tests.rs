@@ -14690,3 +14690,30 @@ fn persistence_three_programs_with_the_same_chat_keep_every_message() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A chat went on in v2 after Save As. v1 is then saved over v2 twice, with nothing sent between.
+#[test]
+fn persistence_saving_over_the_same_design_twice_keeps_its_own_chat() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-twice-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let v1 = dir.join("v1.sc").to_string_lossy().into_owned();
+    let v2 = dir.join("v2.sc").to_string_lossy().into_owned();
+    let key = store::StoreKey::design(&v2).unwrap();
+    let save_as = |app: &mut SolveApp| {
+        let id = app.session.document_id.clone();
+        app.session.path = Some(v2.clone());
+        on_design_saved(app, &id, Some(&v2), Some(&v1));
+    };
+    let mut app = persistence_program(&dir, Some(&v1));
+    app.agent_chat.push(persistence_user_item("before"));
+    persist_active_now(&mut app);
+    save_as(&mut app);
+    app.agent_chat.push(persistence_user_item("only in v2"));
+    persist_active_now(&mut app);
+    assert!(persistence_transcripts_on_disk(&dir, &key).contains("only in v2"), "saved in v2");
+    save_as(&mut persistence_program(&dir, Some(&v1)));
+    assert!(persistence_transcripts_on_disk(&dir, &key).contains("only in v2"), "kept after saving over v2 once");
+    save_as(&mut persistence_program(&dir, Some(&v1)));
+    assert!(persistence_transcripts_on_disk(&dir, &key).contains("only in v2"), "kept after saving over v2 twice");
+    let _ = std::fs::remove_dir_all(&dir);
+}

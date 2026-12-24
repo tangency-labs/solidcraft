@@ -1608,15 +1608,6 @@ fn ensure_archive_meta(dir: &Path, fallback_id: &str) -> Result<(), String> {
     write_private_atomic(&dir.join("meta.json"), &bytes).map_err(|e| format!("write recovered meta.json: {e}"))
 }
 
-/// Move an existing `active/` folder into `key_dir/archive/` unless it still matches
-/// `expected_owner` (same valid `meta.json` id, `updated_at`, and `write_tag`) or holds no
-/// conversation content.
-///
-/// Moving `active/` via `fs::rename` (with copy+remove fallback across filesystems) leaves no
-/// stale `active/` behind if a subsequent save fails, preventing repeated retries from creating
-/// duplicate archive entries. When the moved folder has a valid id, it replaces any older
-/// archived copy of that same id so alternating saves from two programs keep the archive list
-/// concise. Returns the archived conversation id if a folder was moved to `archive/`.
 /// Whether `archive/<id>/` holds a version of the chat that this program neither loaded nor wrote:
 /// another program archived it, and it must be neither replaced nor removed.
 fn archived_by_another(archive_root: &Path, id: &str, expected: Option<&ActiveStamp>) -> bool {
@@ -1624,6 +1615,15 @@ fn archived_by_another(archive_root: &Path, id: &str, expected: Option<&ActiveSt
     is_safe_segment(id) && dir.is_dir() && !active_owned_by(&dir, expected)
 }
 
+/// Move an existing `active/` folder into `key_dir/archive/` unless it still matches
+/// `expected_owner` (same valid `meta.json` id, `updated_at`, and `write_tag`) or holds no
+/// conversation content.
+///
+/// Moving `active/` via `fs::rename` (with copy+remove fallback across filesystems) leaves no
+/// stale `active/` behind if a subsequent save fails, preventing repeated retries from creating
+/// duplicate archive entries. When the moved folder has a valid id, it takes a free folder name
+/// under `archive/` so another version of the same id (for example, a design saved over twice) is
+/// never overwritten. Returns the archived conversation id if a folder was moved to `archive/`.
 fn preserve_existing_active_to_archive(key_dir: &Path, expected_owner: Option<&ActiveStamp>) -> Result<Option<String>, String> {
     recover_pending_prev(key_dir);
     let existing_active = key_dir.join("active");
@@ -1660,7 +1660,8 @@ fn preserve_existing_active_to_archive(key_dir: &Path, expected_owner: Option<&A
         }
     };
     if let Some(archive_id) = read_meta_id(&staged) {
-        let target = archive_root.join(&archive_id);
+        // Another version of this chat is archived already (a design saved over twice): both stay.
+        let target = unique_archive_dir(&archive_root, &archive_id);
         if let Err(e) = replace_dir_staged_preserving_source(&staged, &target) {
             rollback();
             return Err(e);
