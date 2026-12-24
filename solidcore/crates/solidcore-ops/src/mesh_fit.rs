@@ -25,6 +25,9 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
 }
 
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
@@ -74,9 +77,13 @@ pub fn reconstruct_mesh(
             Ok(body) => Ok(Ok(body)),
         }
     })??;
-    let kind = body.kind;
+    let (kind, overlapping) = (body.kind, body.overlapping);
     let (body, _) = Body::new(body.body).to_record()?;
-    Ok(MeshReconstruction { body, kind })
+    Ok(MeshReconstruction {
+        body,
+        kind,
+        overlapping,
+    })
 }
 
 /// A source mesh repaired toward the closed boundary of a solid, with what was done to it.
