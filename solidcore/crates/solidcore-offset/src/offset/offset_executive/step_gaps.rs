@@ -101,7 +101,8 @@ const CHORD_BOUND_FLOOR: f64 = 1.0e-2;
 
 /// The fraction of a gap's tolerance that is its edges' own: the gap search takes ten times
 /// the larger of the two edges' tolerances and the approximation tolerance
-/// ([`OffsetExecutive::close_gaps_of_faces`]).
+/// ([`OffsetExecutive::close_gaps_of_faces`]). Under [`LoopGaps::PastTolerance`] the two are
+/// equal, and what is made to this fraction is ten times closer than the edges.
 const EDGE_OF_GAP_TOL: f64 = 0.1;
 
 fn null(reason: &'static str) -> SolidError {

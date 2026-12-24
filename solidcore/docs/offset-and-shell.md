@@ -659,7 +659,7 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   otherwise. Where the segment lies on the face and no section
   through both ends is found it is taken as well, and the result is judged with it. A section in
   a segment's place is made to a quarter of the edges' tolerance, not of the gap's, ten times
-  wider: its ends are corners of the face, which the merge matches with the other faces'. Lying
+  wider (to a fortieth where the two are equal, `LoopGaps::PastTolerance` below): its ends are corners of the face, which the merge matches with the other faces'. Lying
   on the face alone is not enough to skip the section: a segment always lies on a plane, and
   where a block's plane meets a loft's curved wall at an opened four-face corner it stood 0.003
   off the section the wall closes its own gap with, two edges for one
