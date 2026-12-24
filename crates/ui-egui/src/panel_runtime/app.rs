@@ -1574,6 +1574,7 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
                 host.set_header_action_visible(history.clone(), action.clone(), shown);
                 host.set_header_action_trailing(history.clone(), action);
             }
+            host.set_action_row_centred(history.clone());
             host.set_header_content(InstanceId("browser".into()), browser_header);
             // The open search box holds the magnifier.
             host.set_header_action_visible(InstanceId("browser".into()), ControlId("magnifier".into()), browser_header.is_none());

@@ -425,6 +425,13 @@ impl WorkspacePanelHost {
         }
     }
 
+    /// Centres the panel's actions in the row they take below the header when they don't fit in it.
+    pub fn set_action_row_centred(&mut self, instance: InstanceId) {
+        if self.options.geometry.centred_action_rows.insert(instance) {
+            self.invalidate_geometry();
+        }
+    }
+
     pub fn set_header_action_visible(&mut self, instance: InstanceId, action: ControlId, visible: bool) {
         let hidden = &mut self.options.geometry.hidden_header_actions;
         let changed = if visible {
