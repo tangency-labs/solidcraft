@@ -1,0 +1,1 @@
+blend: a chamfer or round carried on past the ends of its edge ends at an end past which one of the edge's faces goes on, in the plane square to the edge, instead of cutting a groove along the edge's line through the solid part behind that end (tangency-labs/solidcore#3795)
