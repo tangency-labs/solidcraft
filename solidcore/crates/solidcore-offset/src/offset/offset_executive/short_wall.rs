@@ -468,9 +468,11 @@ pub(super) fn closing(
         return Ok(None);
     }
     let wall = &read.wall;
-    let (Some((met, turn)), Some((_, first)), [a, b]) =
-        (wall.meeting(d, tol, parallel), wall.length(0.0, tol), wall.beside)
-    else {
+    let (Some((met, turn)), Some((_, first)), [a, b]) = (
+        wall.meeting(d, tol, parallel),
+        wall.length(0.0, tol),
+        wall.beside,
+    ) else {
         return Ok(None);
     };
     let (Some(second), Some(tip)) = (wall.p.meet(b, wall.turns[1]), a.meet(b, turn)) else {
@@ -490,7 +492,11 @@ pub(super) fn closing(
     for (out, (side, from)) in on.iter_mut().zip(sides.iter().zip(ends)) {
         let n = side.normal(tip);
         let t = [-n[1], n[0]];
-        let sense = if dot(t, sub(tip, from)) < 0.0 { -1.0 } else { 1.0 };
+        let sense = if dot(t, sub(tip, from)) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
         *out = turned(t.map(|c| c * sense));
     }
     let area = cross(sub(ends[1], ends[0]), sub(tip, ends[0])).abs() / 2.0;
@@ -542,7 +548,10 @@ pub(super) fn closes(
         return Ok(false);
     }
     let Read {
-        axes, origin: q1, slack, ..
+        axes,
+        origin: q1,
+        slack,
+        ..
     } = read;
     let v = axes[2];
     let of = |f| section(k, b, f, axes, q1, slack);

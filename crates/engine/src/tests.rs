@@ -2433,6 +2433,8 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod turned_ball_parts_saved;
 
+mod shell_short_wall_saved;
+
 mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod barrel_join;

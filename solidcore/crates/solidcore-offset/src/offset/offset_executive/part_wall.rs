@@ -150,7 +150,8 @@ pub(super) fn without_slivers(
     }
     // each plane holds the open faces only: an opening is found again by its plane
     for f in bp1::faces(b, None)? {
-        if !open.contains(&f) && plane(b, f)?.is_some_and(|p| planes.iter().any(|&q| same_plane(p, q)))
+        if !open.contains(&f)
+            && plane(b, f)?.is_some_and(|p| planes.iter().any(|&q| same_plane(p, q)))
         {
             return Ok(None);
         }
@@ -171,7 +172,8 @@ pub(super) fn without_slivers(
             return Ok(None);
         };
         // an opening on the sliver's own end would gain its section
-        let spare = openings_area(k, &mut source, &openings)? * (1.0 + 1e-9) + tolerance_area(&source);
+        let spare =
+            openings_area(k, &mut source, &openings)? * (1.0 + 1e-9) + tolerance_area(&source);
         if openings_area(k, &mut cut, &found)? > spare {
             return Ok(None);
         }
@@ -200,7 +202,11 @@ fn cut_off(k: &mut Kernel, source: &Brep, c: &Closing) -> Result<Option<Brep>> {
         return Ok(None);
     }
     // the wedge stands on its own axes' third direction
-    let foot = if x.cross(y).dot(c.along) > 0.0 { one } else { one + far };
+    let foot = if x.cross(y).dot(c.along) > 0.0 {
+        one
+    } else {
+        one + far
+    };
     let at = (tip - one).dot(x);
     let mut tool = create_wedge(
         k,
@@ -209,7 +215,13 @@ fn cut_off(k: &mut Kernel, source: &Brep, c: &Closing) -> Result<Option<Brep>> {
         [at, at],
         [0.0, c.height],
     )?;
-    bp5::transform(k, &mut tool, &Axis2Placement::from_stored(foot, x, y), None, false)?;
+    bp5::transform(
+        k,
+        &mut tool,
+        &Axis2Placement::from_stored(foot, x, y),
+        None,
+        false,
+    )?;
     let mut before = source.clone_standing_for_self_keeping_definitions()?;
     let private = source.clone_standing_for_self_keeping_definitions()?;
     let mut cut = super::cancel::privately(k, |k| boolean_difference(k, private, tool))?;
@@ -283,7 +295,13 @@ pub(super) fn too_near(
             .into_iter()
             .filter(|f| !open.contains(f))
             .collect();
-        let near = ignored(closest_to_points(k, &mut body, BrepId::from_index(0), &walls, &hollow))?;
+        let near = ignored(closest_to_points(
+            k,
+            &mut body,
+            BrepId::from_index(0),
+            &walls,
+            &hollow,
+        ))?;
         for (p, near) in hollow.iter().zip(near.unwrap_or_default()) {
             if ignored(near)?.is_some_and(|n| n.distance < d - slack) {
                 return Ok(Some(*p));
@@ -314,4 +332,71 @@ fn hollow_points(k: &Kernel, b: &Brep, made: &Brep, points: Vec<Point3>) -> Resu
         }
     }
     Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::api_brep::boolean_union;
+    use crate::math::Vec3;
+    use crate::primitive::api_primitives::create_box;
+
+    /// A 20 x 20 x 10 block with two steps cut in from x = 20: one from x = 10 and up to y = 10,
+    /// through the whole height, and one over the lowest 4 only that runs on from it, its side
+    /// leaning back from (12, 10) to (9, 19). The first step's end wall y = 10 is 2 long there,
+    /// between its corner (10, 10) and that side, and goes on to x = 20 above.
+    fn stepped(k: &mut Kernel) -> Brep {
+        let block = create_box(k, Point3::ZERO, 20.0, 20.0, 10.0).unwrap();
+        let far = create_box(k, Point3::new(10.0, -1.0, -1.0), 11.0, 11.0, 12.0).unwrap();
+        let corner = Point3::new(12.0, 10.0, -1.0);
+        let near = create_wedge(k, corner, [30.0, 9.0, 5.0], [-3.0, 30.0], [0.0, 5.0]).unwrap();
+        let both = boolean_union(k, far, near).unwrap();
+        boolean_difference(k, block, both).unwrap()
+    }
+
+    /// Inset by `d`, the short wall runs from x = 10 - d to the side's inset at y = 10 + d, that
+    /// is x = 12 - d / 3 - d sqrt(10) / 3: it is 2 - d (sqrt(10) - 2) / 3 long, nothing from
+    /// d = 5.1626. The step's own side x = 10 carried on meets the leaning one at (10, 16), so
+    /// the sliver is 2 x 6 / 2 = 6 mm2 and 4 high, and their insets at 5.3 meet at x = 4.7,
+    /// y = 16 - 5.3 (sqrt(10) - 3).
+    #[test]
+    fn a_wall_short_over_a_part_of_its_height_loses_its_sliver_from_its_distance_on() {
+        let mut k = Kernel::default();
+        let mut b = stepped(&mut k);
+        assert!(find(&k, &mut b, &[], 5.1).unwrap().is_empty());
+        let found = find(&k, &mut b, &[], 5.3).unwrap();
+        let [c] = found.as_slice() else {
+            panic!("one wall closes: {found:?}");
+        };
+        let met = Vec3::new(4.7, 16.0 - 5.3 * (10.0_f64.sqrt() - 3.0), c.met.z);
+        assert!(c.met.distance(met) < 1e-9, "{c:?}");
+        assert!(c.sliver.is_some_and(|s| (s - 6.0).abs() < 1e-9), "{c:?}");
+        assert!((c.height - 4.0).abs() < 1e-9, "{c:?}");
+
+        assert!(without_slivers(&mut k, &b, &[], 5.1).unwrap().is_none());
+        let (mut cut, open) = without_slivers(&mut k, &b, &[], 5.3).unwrap().unwrap();
+        assert!(open.is_empty());
+        let gone = brep_volume_default(&k, &mut b, 1e-10).unwrap()
+            - brep_volume_default(&k, &mut cut, 1e-10).unwrap();
+        assert!((gone - 24.0).abs() < 1e-8, "{gone}");
+    }
+
+    /// The ceiling z = 4 of the lower step open: the sliver ends on its plane, so without it the
+    /// opening would be larger, and it is left.
+    #[test]
+    fn a_sliver_that_ends_on_an_open_face_is_left() {
+        let mut k = Kernel::default();
+        let b = stepped(&mut k);
+        let mut ceiling = Vec::new();
+        for f in bp1::faces(&b, None).unwrap() {
+            let p = plane(&b, f).unwrap().unwrap();
+            if p.normal.z < -0.5 && (p.origin.z - 4.0).abs() < 1e-9 {
+                ceiling.push(f);
+            }
+        }
+        assert_eq!(ceiling.len(), 1);
+        assert!(without_slivers(&mut k, &b, &ceiling, 5.3)
+            .unwrap()
+            .is_none());
+    }
 }

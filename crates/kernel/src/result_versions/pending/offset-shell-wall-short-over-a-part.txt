@@ -1,0 +1,1 @@
+offset: a shell beside a wall that is short over a part of its length only (two slots that cross at different heights) keeps the wall thickness asked for there, and is refused where it cannot (#38871)
