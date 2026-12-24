@@ -3023,6 +3023,35 @@ fn many_waiting_agent_commands_keep_the_panel_and_fold_into_one_row() {
     assert_eq!(h.app.session.doc.features.len(), features + 1 + MAX_WAITING_SHOWN, "none of the cancelled ones ran");
 }
 
+/// The summary row's X cancels the commands it stood for when it was drawn: a queue that moved
+/// before the click does not pull in one that had a row of its own.
+#[test]
+fn the_summary_row_cancels_the_commands_it_was_drawn_for() {
+    use crate::operations::MAX_WAITING_SHOWN;
+    let (mut h, tx) = agent_harness();
+    let hole = ask(&tx, "engine.execute", second_hole());
+    let waiting: Vec<_> = (0..MAX_WAITING_SHOWN + 2).map(|_| ask(&tx, "engine.execute", boss_step())).collect();
+    h.frames(1);
+    // The first waiting one goes, with no frame between that and the click on the summary row.
+    let rows = agent_rows(&mut h);
+    let first = rows.iter().rfind(|r| r["queued"] == true).unwrap()["key"].as_str().unwrap().to_string();
+    crate::operations::cancel(&mut h.app, &first).unwrap();
+    crate::operations::cancel(&mut h.app, "agent:held:more").unwrap();
+    let status = h.app.status.as_ref().map(|s| s.0.clone());
+    assert_eq!(status.as_deref(), Some("2 waiting commands canceled"), "the two the row stood for");
+    for (i, w) in waiting.iter().enumerate() {
+        match w.try_recv() {
+            Ok(r) => assert!((i == 0 || i >= MAX_WAITING_SHOWN) && r["cancelled"] == true, "{i}: {r}"),
+            Err(_) => assert!((1..MAX_WAITING_SHOWN).contains(&i), "{i} was not answered"),
+        }
+    }
+    assert_eq!(reply_to(&mut h, &hole)["ok"], true);
+    for w in &waiting[1..MAX_WAITING_SHOWN] {
+        assert_eq!(reply_to(&mut h, w)["ok"], true);
+    }
+    until_settled(&mut h);
+}
+
 /// Waiting rows stay in queue order with the summary row above them all, also when the queue
 /// advances and a folded command unfolds into a row of its own.
 #[test]

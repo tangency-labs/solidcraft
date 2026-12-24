@@ -1830,8 +1830,9 @@ impl SavedModel {
     /// This model with fewer states, for a design file without room for all of them (#3220): the
     /// final state (what the design shows, kept whatever it costs), then the others, the slowest
     /// feature's first (the ones opening would take longest to evaluate again; of equal ones the
-    /// later first), each while what it adds still fits in `budget` bytes: the bodies no state kept
-    /// so far holds, and the records of the state, those bodies, their names and sketches.
+    /// later first; one whose time is not known counts as 100 ms, `cost_ms`), each while what it
+    /// adds still fits in `budget` bytes: the bodies no state kept so far holds, and the
+    /// records of the state, those bodies, their names and sketches.
     /// `pieces[i]` is what keeping body `i` stores, as ids and bytes: a piece that several bodies
     /// or states need counts once. A feature whose state is left out keeps none, and opening
     /// evaluates it again ([`Model::adopt`]). With the model, the index here of each body it keeps,
@@ -1897,8 +1898,11 @@ impl SavedModel {
                 return None;
             };
             let s = at(Some(state_val), states.len())?;
+            // A failing feature leaves the state before it, which that state's own feature made.
+            let failed = f.get("errored").and_then(Json::as_bool) == Some(true);
+            let took = f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0);
             if let Some(t) = ms.get_mut(s) {
-                *t += f.get("ms").and_then(Json::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+                *t += took.unwrap_or_else(|| if failed { 0.0 } else { crate::eval::cost_ms(0.0) });
             }
             last = Some(s);
         }
