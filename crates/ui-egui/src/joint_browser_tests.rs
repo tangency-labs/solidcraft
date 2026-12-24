@@ -1516,10 +1516,17 @@ fn model_annotations_keep_a_readable_size_on_screen_at_any_zoom() {
     assert!(scaled.iter().zip(&big).all(|(s, b)| s.y > b.y * 1.5), "they follow the UI scale: {scaled:?} vs {big:?}");
 }
 
-/// #39544's plate: 80 × 40 × `height` mm, 10 at first, with an annotation plane on the front view.
-fn plate_with_a_front_plane() -> (Harness, u64) {
+/// A design with the timeline away: its buttons are filled in the ink of the annotations.
+fn no_timeline() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
+    h.app.ui.show_timeline = false;
+    h
+}
+
+/// #39544's plate: 80 × 40 × `height` mm, 10 at first, with an annotation plane on the front view.
+fn plate_with_a_front_plane() -> (Harness, u64) {
+    let mut h = no_timeline();
     h.app.run("parameters.add", json!({"name": "height", "expression": "10", "unit": "mm"})).unwrap();
     h.app.run("solid.box", json!({"length": 80, "width": 40, "height": "height", "body_name": "Plate"})).unwrap();
     let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
@@ -1546,11 +1553,10 @@ fn leader_marks(h: &Harness) -> Vec<Vec<egui::Pos2>> {
     marks_in(h, solidcraft_theme::Tokens::get().text)
 }
 
-/// The filled shapes `h` painted last in `ink` over the model: the timeline's buttons are not among them.
+/// The filled shapes `h` painted last in `ink`.
 fn marks_in(h: &Harness, ink: egui::Color32) -> Vec<Vec<egui::Pos2>> {
-    let view = h.app.viewport.rect.unwrap();
     let marks = h.shapes.iter().filter_map(|s| match &s.shape {
-        egui::Shape::Path(p) if p.closed && p.fill == ink && p.points.iter().all(|p| view.contains(*p)) => Some(p.points.clone()),
+        egui::Shape::Path(p) if p.closed && p.fill == ink => Some(p.points.clone()),
         _ => None,
     });
     marks.collect()
@@ -1688,8 +1694,7 @@ fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
 /// the part, and one on a face the view sees, or sees edge-on, is not. Wireframe hides nothing.
 #[test]
 fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
-    let mut h = Harness::new();
-    h.app.home.open = false;
+    let mut h = no_timeline();
     // A sheet 1 mm thick, its large faces to the front and the back, and beside it a block 20 mm deep with
     // a hole of 6 mm radius through it, front to back.
     h.app.run("solid.box", json!({"length": 80, "width": 1, "height": 40, "body_name": "Sheet"})).unwrap();

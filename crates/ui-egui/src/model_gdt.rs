@@ -1088,6 +1088,45 @@ mod tests {
         assert_eq!(h.app.session.doc.annotations.planes[0].frames[0].at, [95.0, 25.0]);
     }
 
+    /// The preview's leader ends where the placed one's does, with the same sign (#39544): on the face
+    /// picked, with a dot, an arrowhead when the view sees the face edge-on, or a datum's triangle.
+    #[test]
+    fn the_preview_ends_its_leader_as_the_placed_one_does() {
+        use crate::model_annotations::Sign;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.call("ui.view", json!({"view": "front"}));
+        h.settle();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let painter = egui::Painter::new(h.ctx.clone(), egui::LayerId::background(), proj.rect);
+        let picked = |h: &Harness, [x, y, z]: [f64; 3], normal: Vec3| {
+            let body = h.app.session.model.body("Box").unwrap();
+            let index = (0..6).find(|i| crate::viewport::cover_plane(body, *i).unwrap().normal().dist(normal) < 1e-9).unwrap();
+            Sel::Face { body: "Box".into(), index, point: Vec3::new(x, y, z) }
+        };
+        let (front, top) = (([40.0, 0.0, 15.0], Vec3::new(0.0, -1.0, 0.0)), ([60.0, 20.0, 30.0], Vec3::new(0.0, 0.0, 1.0)));
+        for (id, (at, normal), sign) in
+            [(FRAME, front, Sign::Dot), (FRAME, top, Sign::Arrow), (DATUM, front, Sign::Triangle), (DATUM, top, Sign::Triangle)]
+        {
+            let (mut k, mut inputs) = tool(&h, id);
+            inputs[0].items = vec![picked(&h, at, normal)];
+            k.on = Some(On::Plane(plane));
+            k.at = Some([90.0, 50.0]);
+            let kind = if id == FRAME { model_annotations::Kind::Frame } else { model_annotations::Kind::Datum };
+            let drawn = |end: &End| {
+                model_annotations::drawn_end(&painter, &proj, kind, end, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(20.0, 10.0)))
+            };
+            let expected = Some((proj.to_screen(at.into()).unwrap(), sign));
+            assert_eq!(drawn(&leader_end(&h.app, &k, &inputs).unwrap()), expected, "the preview of {id} at {at:?}");
+            run(&mut h.app, &k, &inputs).unwrap();
+            let on = &h.app.session.doc.annotations.planes[0];
+            let placed = if id == FRAME { on.frames.last().unwrap().id } else { on.datums.last().unwrap().id };
+            assert_eq!(drawn(&model_annotations::end_of(&h.app, placed).unwrap()), expected, "{id} placed at {at:?}");
+        }
+    }
+
     /// A dimension on the annotation plane of a component placed away from the origin is drawn on
     /// the edges it measures, where the component is, not at the component's own coordinates
     /// (#33815).
