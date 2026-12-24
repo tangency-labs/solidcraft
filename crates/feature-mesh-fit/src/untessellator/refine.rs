@@ -372,7 +372,8 @@ type Band = (Vec<usize>, Surface);
 
 /// The two bands that `tris`, on the sphere or torus `round`, really are: two rows of facets round one axis, each
 /// between two circles, lying along a cylinder or cone much nearer than along `round`, turning unevenly on it, and
-/// the longer one over STEPS_ROUND times as far as a step round the axis.
+/// the longer one over STEPS_ROUND times as far as a step round the axis. Not when the row past one of them turns as
+/// far as it does about one centre: those two are a round in equal rows, and the other is what it runs into.
 /// Any three circles round one axis lie on a sphere or torus as exactly as on the cones between them.
 fn uneven_bands(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<[Band; 2]> {
     let radius = match *round {
@@ -398,15 +399,21 @@ fn uneven_bands(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<[Band; 2
         Surface::Cone { axis, apex, .. } => (apex, axis),
         Surface::Plane { .. } | Surface::Sphere { .. } | Surface::Torus { .. } => return None,
     };
-    // how far round the arc each row turns (half of it), from its chord
-    let turn = |part: &[usize]| -> Option<f64> {
+    let circles = |part: &[usize]| {
         let corners = part.iter().flat_map(|&t| (0..3).map(move |k| mesh.corner(t, k)));
-        Some(half_turn(two_circles(corners, origin, axis, tol)?, radius))
+        two_circles(corners, origin, axis, tol)
     };
-    let (turn_a, turn_b) = (turn(&a)?, turn(&b)?);
+    let (circles_a, circles_b) = (circles(&a)?, circles(&b)?);
+    // how far round the arc each row turns (half of it), from its chord
+    let (turn_a, turn_b) = (half_turn(circles_a, radius), half_turn(circles_b, radius));
     let step = half_step(tris.iter().map(|&t| [0, 1, 2].map(|k| mesh.corner(t, k))), origin, axis, tol)?;
     let long = turn_a.max(turn_b);
-    (long > UNEVEN * turn_a.min(turn_b) && long > STEPS_ROUND * step).then_some([(a, on_a), (b, on_b)])
+    let own: BTreeSet<usize> = tris.iter().copied().collect();
+    let goes_on = [(&a, circles_a), (&b, circles_b)].into_iter().any(|(part, circles)| {
+        let past = part.iter().flat_map(|&t| &mesh.adjacency[t]).filter(|e| !own.contains(&e.neighbor));
+        bands::turns_on_alike(circles, past.map(|e| [0, 1, 2].map(|k| mesh.corner(e.neighbor, k))), origin, axis, tol)
+    });
+    (long > UNEVEN * turn_a.min(turn_b) && long > STEPS_ROUND * step && !goes_on).then_some([(a, on_a), (b, on_b)])
 }
 
 /// Every sphere or torus that is two bands of a cylinder or cone (uneven_bands) becomes those two faces: painting

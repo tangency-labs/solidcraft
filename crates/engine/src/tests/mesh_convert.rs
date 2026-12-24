@@ -2368,3 +2368,72 @@ fn a_stack_of_cones_0_70_0_converted_too_big_says_so_when_opened() {
     let got = volume(&mut s);
     assert!((got - exact).abs() < 0.05, "after Undo: {got} against {exact}");
 }
+
+/// A shaft with a rounded top edge in two rows of 45°, 64 steps round, and the same upside down. The shaft and the
+/// first row are painted as one group, but the second row turns as far as the first about one centre, so they are the
+/// round and not two cones on the shaft (18844.72 mm³ read so).
+///
+/// The shaft and the first row are read as the torus through their circles (heights 0, 10.1488, 15.185; radii
+/// 19.4294, 19.4294, 17.3434). About its middle height 5.0744, its profile is `r(u) = c + √(S² - u²)`: equal
+/// distances to the second and third circle give `c` 0.0559 and `S` 20.0270. Then `π ∫ r² du` from -5.0744 to
+/// 10.1106 is 18017.92 mm³, and the last row's frustum, `π h (R² + R r + r²) / 3` with `h` 2.086, is 1454.21:
+/// 19472.13 mm³. The true round has 19262.63.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
+    let n = 64u32;
+    let rings: [(f64, f64); 4] = [(0.0, 19.4294), (10.1488, 19.4294), (15.185, 17.3434), (17.271, 12.3072)];
+    for upside_down in [false, true] {
+        let height = |z: f64| if upside_down { rings[3].0 - z } else { z };
+        let mut positions = Vec::new();
+        for (z, r) in rings {
+            for i in 0..n {
+                let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+                positions.extend([r * cos, r * sin, height(z)]);
+            }
+        }
+        positions.extend([0.0, 0.0, height(rings[0].0), 0.0, 0.0, height(rings[3].0)]);
+        let (bottom, top) = (4 * n, 4 * n + 1);
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            let k = (i + 1) % n;
+            for band in [0, n, 2 * n] {
+                let (a, b) = (band, band + n);
+                triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+            }
+            triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+        }
+        if upside_down {
+            // mirrored, each facet faces in until two of its corners change places
+            for facet in triangles.chunks_exact_mut(3) {
+                facet.swap(1, 2);
+            }
+        }
+        let mesh = MeshData {
+            name: "Mesh".into(),
+            positions: positions.into(),
+            triangles: triangles.into(),
+            color: None,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        };
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "shaft.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh());
+            assert!(solid.validity().is_empty());
+            let measurement = solidcraft_kernel::measure(solid).unwrap();
+            let faces = &measurement.merged.face_types;
+            assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&1), 4), "{faces:?}");
+        }
+        let got = volume(&mut s);
+        assert!((got - 19_472.13).abs() < 0.5, "upside down {upside_down}: {got}");
+        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+}

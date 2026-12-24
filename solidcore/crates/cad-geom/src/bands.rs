@@ -48,6 +48,43 @@ pub fn two_circles(
     found.try_into().ok()
 }
 
+/// Whether a facet of `past`, on the far side of one of a band's two `circles` ([`two_circles`]),
+/// leads on to a circle as far from that one as the band's other circle is, and not straight ahead:
+/// the two rows then turn by equal angles about one centre, as the rows of a round do. A row ending
+/// on the axis counts, a flat facet does not.
+#[must_use]
+pub fn turns_on_alike(
+    circles: [(f64, f64); 2],
+    past: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> bool {
+    let [p, q] = circles;
+    past.into_iter().any(|facet| {
+        let corners = facet.map(|v| meridian(v, origin, axis));
+        [(p, q), (q, p)].into_iter().any(|(shared, other)| {
+            let mut off = corners
+                .into_iter()
+                .filter(|c| (c.0 - shared.0).abs() > tol || (c.1 - shared.1).abs() > tol);
+            let (Some(next), None) = (off.next(), off.next()) else {
+                return false;
+            };
+            let chord = |to: (f64, f64)| {
+                let (up, out) = (to.0 - shared.0, to.1 - shared.1);
+                (up * up + out * out).sqrt()
+            };
+            // where the next circle would be if the band ran straight on
+            let ahead = (2.0 * shared.0 - other.0, 2.0 * shared.1 - other.1);
+            // each end of a chord is held to its circle within `tol`, so equal ones differ by twice
+            // that at most
+            (next.0 - shared.0).abs() > tol
+                && (chord(next) - chord(other)).abs() <= 2.0 * tol
+                && ((next.0 - ahead.0).abs() > 2.0 * tol || (next.1 - ahead.1).abs() > 2.0 * tol)
+        })
+    })
+}
+
 /// Half the widest angle that a side of `facets` turns round the line through `origin` along the
 /// unit `axis`, of the sides on a circle round it (both ends at one height and radius within `tol`):
 /// half the coarsest step round the axis. `None` when no side is on such a circle.
@@ -104,6 +141,28 @@ mod tests {
         };
         let facet = [[3.0, 4.0, 0.0], [-3.0, 4.0, 0.0], [3.0, 4.0, 2.0]];
         assert!((middle_off([facet], &on) - 1.0).abs() < 1e-12);
+    }
+
+    /// Heights and radii on the circle of radius 5 about (0, 0): (0, 5), (3, 4) and (4.8, 1.4) are
+    /// equal chords of √10, and (-1.4, 4.8), (3, 4) and the pole (5, 0) of √20. A flat face to the
+    /// axis, a straight run on, and a chord of 4 after one of √10 are no such row.
+    #[test]
+    fn a_round_turns_on_alike_past_its_band() {
+        let (origin, axis) = ([0.0; 3], [0.0, 0.0, 1.0]);
+        // a facet across the rim at height `h`, radius `r`, to a third corner
+        let past = |h: f64, r: f64, third: [f64; 3]| [[[r, 0.0, h], [0.0, r, h], third]];
+        let goes_on = |circles, facets| turns_on_alike(circles, facets, origin, axis, 1e-9);
+        let band = [(0.0, 5.0), (3.0, 4.0)];
+        assert!(goes_on(band, past(3.0, 4.0, [1.4, 0.0, 4.8])));
+        assert!(goes_on([band[1], band[0]], past(3.0, 4.0, [1.4, 0.0, 4.8])));
+        assert!(goes_on(
+            [(-1.4, 4.8), (3.0, 4.0)],
+            past(3.0, 4.0, [0.0, 0.0, 5.0])
+        ));
+        assert!(!goes_on(band, past(3.0, 4.0, [4.0, 0.0, 7.0])));
+        let cylinder = [(0.0, 4.0), (4.0, 4.0)];
+        assert!(!goes_on(cylinder, past(4.0, 4.0, [0.0, 0.0, 4.0])));
+        assert!(!goes_on(cylinder, past(4.0, 4.0, [4.0, 0.0, 8.0])));
     }
 
     /// From (0, 0, 1) along z: heights 0 and 4, radii 2 and 5. The chord is 5, which on an arc of
