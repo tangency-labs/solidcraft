@@ -987,7 +987,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     warning,
                     note,
                     notice,
-                    ms: r.map(|r| r.ms),
+                    ms: r.and_then(solidcraft_doc::FeatureResult::time_ms),
                 })
             })
             .collect();
@@ -1278,7 +1278,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                     .filter(|c| c.is_finite())
                     .unwrap_or(f.centroid)
                     .into(),
-                plane_normal: f.plane_normal.map(Into::into),
+                // `+ 0.0` turns a negative zero (a flat face's normal has two unused axes) into a plain zero.
+                plane_normal: f.plane_normal.map(|n| <[f64; 3]>::from(n).map(|c| c + 0.0)),
                 point: spot.map(|x| x.point.into()),
                 cylinder,
                 surface_type,
@@ -2088,7 +2089,7 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
     let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, face, found));
     let feature_time = |id: u64| {
         let name = s.doc.feature(id)?.name.clone();
-        Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
+        Some(KernelFeatureTime { id, name, ms: s.model.result(id).and_then(solidcraft_doc::FeatureResult::time_ms) })
     };
     let made_by = name.as_deref().and_then(made_by_feature).and_then(feature_time);
     let body_built_by = feature_time(b.feature);
