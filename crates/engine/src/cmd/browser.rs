@@ -4960,6 +4960,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
+    /// #38276: `doc.open` answers with the parts of a STEP file as their check healed them, so a
+    /// join right after the first open of a file builds as it does once the checked import is kept.
+    /// So does a design holding the file, saved without its model.
+    ///
+    /// The part is the prism 10 high over the region between y = 0 and the wavy curve from (40, 20)
+    /// to (0, 20), two cubic Béziers. With h the height over y = 20, a Bézier's area is the sum
+    /// over i = 0..3, j = 0..2 of 3 h_i (x_j - x_(j+1)) C(3,i) C(2,j) / (6 C(5,i+j)):
+    /// h (0, 6, 0, 1/4), x (40, 33, 26.5, 20.25) gives 4979/160, and h (1/4, 1/2, 7, 0),
+    /// x (20.25, 14, 8, 0) gives 6333/160, 70.7 together. Volume 10 (40 * 20 + 70.7) = 8707 mm3.
+    /// The box adds the half of it outside the part, 5 * 5 * 5 = 125 mm3. The file's wall lies
+    /// within 1.24e-3 mm of the curve over less than 440 mm2, which moves either by under 0.55 mm3.
+    #[test]
+    fn a_join_right_after_the_first_open_of_a_step_file_works_on_the_part_its_check_healed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-38276-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let step = dir.join("part.step");
+        std::fs::write(&step, text).unwrap();
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(text.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        let design = dir.join("holder.sc");
+        std::fs::write(&design, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        let volume = |s: &Session| {
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            solidcraft_kernel::measure_mass(&state.bodies[0].body).unwrap().volume
+        };
+        for path in [&step, &design] {
+            // Neither this process's last read nor a kept import: the check is this open's own.
+            solidcraft_kernel::forget_recent_step_imports();
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "reuse_import": false}));
+            assert!(!s.model.has_pending_import_checks(), "{}: the check ended and what it healed is in", path.display());
+            assert!((volume(&s) - 8707.0).abs() < 0.55, "{}: {}", path.display(), volume(&s));
+            let part = s.model.state().bodies[0].name.clone();
+            let corner = json!({"length": 10, "width": 5, "height": 5, "corner": [-5, 5, 2], "operation": "join", "targets": [part]});
+            run(&mut s, "solid.box", corner);
+            assert!((volume(&s) - 8832.0).abs() < 0.55, "{}: {}", path.display(), volume(&s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `doc.open` waits for the check of the parts only where the session answers with it (a
+    /// window's own open shows at the speed of the read), and a stop ends the wait: the design
+    /// opens, says the check still runs, and leaves it running.
+    #[test]
+    fn a_step_file_opens_at_once_when_the_session_does_not_wait_or_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-stop-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A name of its own, so no other test's ended check is taken.
+        let text = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoOpened'");
+        let step = dir.join("block.step");
+        std::fs::write(&step, &text).unwrap();
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(text.as_bytes(), "block.step").unwrap().kind, None).unwrap();
+        let design = dir.join("holder.sc");
+        std::fs::write(&design, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        let note = "stopped waiting for SMLib's check of the imported parts; the check is still running";
+        let noted = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str() == Some(note)));
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        for path in [&step, &design] {
+            solidcraft_kernel::forget_recent_step_imports();
+            let params = json!({"path": path.to_string_lossy(), "reuse_import": false});
+            let mut shown = Session::default();
+            shown.set_answers_import_checks(false);
+            let r = run(&mut shown, "doc.open", params.clone());
+            assert!(shown.model.checking_imports() && !noted(&r), "{r}");
+            let mut s = Session::default();
+            let stop = s.stop_token();
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                stop.stop();
+            });
+            let r = run(&mut s, "doc.open", params);
+            stopper.join().unwrap();
+            assert!(noted(&r), "{r}");
+            assert!(s.model.checking_imports(), "the check is left running");
+        }
+        drop(open);
+        // With the check free to end, the reply names the part it finds needs repair.
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = Session::default();
+        let r = run(&mut s, "doc.open", json!({"path": step.to_string_lossy(), "reuse_import": false}));
+        let named = "solid 'BlocoOpened': needs repair before it can be modelled: SMLib's check fails it: ";
+        assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with(named)))), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn body_repair_covers_bad_gap_and_unlocks_boolean_join() {
         let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
