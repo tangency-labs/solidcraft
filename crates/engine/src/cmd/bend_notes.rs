@@ -45,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<BendNotesList>)
         .noundo()
         .read_only()
-        .params("→ notes: [{id, component, body, face, status: ok|lost|ambiguous|suppressed|failed|unmeasurable, why?, text? (read from the bend now), anchor?: [x,y,z], at?, plane?, hidden}]"),
+        .params("→ notes: [{id, component, body, face, status: ok|lost|ambiguous|suppressed|failed|unmeasurable, why?, text? (read from the bend now, its radius in the design's length unit), anchor?: [x,y,z], at?, plane?, hidden}]"),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
