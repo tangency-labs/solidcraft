@@ -88,3 +88,23 @@ fn a_shell_keeps_the_walls_of_a_closed_hollow_that_touches_a_pocket_at_a_corner(
         }
     }
 }
+
+/// A 24 x 24 x 18 block with a slot of 8 x 5 x 8 from the top, the edge of the slot's floor at
+/// y = 5 rounded by 0.5, shelled with the side at y = 24 open. With a wall of 2.5, half the 5 before
+/// the slot, the hollow's narrow edge under the round was cut off without a word: 5765.744 left.
+/// The shell is right or refused.
+///
+/// By hand for 2.5: the body is 10368 - 320 + 8 * (0.25 - pi / 16) = 10048.429. The hollow is
+/// 19 * 21.5 * 13 = 5310.5, less the slot moved out by the wall, 13 * 10 * 8 = 1040, plus the corner
+/// its round of radius 3 leaves, 13 * (9 - 9 * pi / 4) = 25.108.
+#[test]
+fn a_shell_under_a_round_beside_a_wall_of_half_the_width_is_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 24, "width": 24, "height": 18}));
+    run(&mut s, "solid.box", json!({"corner": [9, 5, 10], "length": 8, "width": 5, "height": 11, "operation": "cut"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[13, 5, 10]], "radius": 0.5}));
+    if s.execute("solid.shell", &json!({"faces": [[12, 24, 5]], "thickness": 2.5})).is_ok() {
+        let got = volume(&mut s);
+        assert!((got - 5752.821).abs() < 1e-2, "{got}");
+    }
+}

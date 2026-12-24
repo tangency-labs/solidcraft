@@ -19,6 +19,7 @@
 //! [`WallRoom::NotShown`] claims nothing (the capi refuses the shell then; C++ SMLib corrupts
 //! memory on a wall with no room, solidcore#380).
 
+use crate::blend::fillet_cliff_overflow::distance_to_surface;
 use crate::error::native_failure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
@@ -850,11 +851,31 @@ pub(crate) fn wall_lost(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId]) 
             Err(e) => return Err(e),
         };
         let within = on.max(RESOLUTION * b.face(f)?.tolerance);
-        if left.clear_of(k, &objects, inside, within, usize::MAX)? {
+        // (the point can lie outside its own face, as on a cone's top with a hole a hair from its
+        // rim: then it says nothing about the face)
+        if left.clear_of(k, &objects, inside, within, usize::MAX)?
+            && lies_on(k, b, f, inside, within)?
+        {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether `p` is within `within` of face `f` of `b`; `false` where that cannot be measured.
+///
+/// # Errors
+/// Those of the closest-point solve but operation failures.
+fn lies_on(k: &mut Kernel, b: &Brep, f: FaceId, p: Point3, within: f64) -> Result<bool> {
+    let mut own = FaceSet::new();
+    if !own.add(k, b, f)? {
+        return Ok(false);
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    Ok(own.nearest(k, &objects, p)?.0 < within)
 }
 
 /// (not upstream, solidcraft#36836) Whether the inward shell `made` of the solid `b` still has every
@@ -894,6 +915,82 @@ pub(crate) fn walls_stand(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId]
             if left.clear_of(k, &objects, p, on, usize::MAX)? {
                 return Ok(false);
             }
+        }
+    }
+    Ok(true)
+}
+
+/// (not upstream, solidcraft#36836) Whether every face of the hollow of the inward shell `made` of
+/// the solid `b` is the inset of one face of `b` that is not `open`: all of it lies `wall` from
+/// that face's surface. A hollow whose narrow edge is cut off ends there in a face that is no
+/// inset, farther than the wall from the body, which [`wall_kept`] does not ask about.
+///
+/// The surface is taken past the face, as the hollow's sharp corners reach past it
+/// ([`distance_to_surface`]). Tested at a point inside each face and along its edges, to the
+/// tolerance of those edges. `false` where one cannot be measured.
+///
+/// # Errors
+/// Those of the evaluations and point solves but operation failures.
+pub(crate) fn hollow_of_insets(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let (mut all, mut walls) = (FaceSet::new(), Vec::new());
+    for f in brep_p1::faces(b, None)? {
+        if !all.add(k, b, f)? {
+            return Ok(false);
+        }
+        if !open.contains(&f) {
+            walls.push(f);
+        }
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let mut probe = made.clone_standing_for_self_keeping_definitions()?;
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    for f in brep_p1::faces(made, None)? {
+        k.check_cancelled(OP)?;
+        let inside = match calculate_an_internal_point(k, &mut probe, f) {
+            Ok(p) => p,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
+            continue;
+        }
+        let mut within = on;
+        for e in face_edges(made, f)? {
+            within = within.max(on + edge::tolerance(made, e)?);
+        }
+        let mut points = vec![inside];
+        points.extend(edge_points(k, made, f)?);
+        let mut inset = false;
+        for &w in &walls {
+            let mut holds = true;
+            for &p in &points {
+                let far = match distance_to_surface(k, b, w, p) {
+                    Ok(d) => d,
+                    Err(e) if e.is_operation_failure() => f64::INFINITY,
+                    Err(e) => return Err(e),
+                };
+                let off = (far - wall).abs();
+                if off.is_nan() || off > within {
+                    holds = false;
+                    break;
+                }
+            }
+            if holds {
+                inset = true;
+                break;
+            }
+        }
+        if !inset {
+            return Ok(false);
         }
     }
     Ok(true)

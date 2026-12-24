@@ -5854,7 +5854,7 @@ pub(in crate::offset) fn shell_brep_of_half_walls(
     faces: &[FaceId],
 ) -> Result<Brep> {
     use crate::offset::shell_seams::Clearance;
-    use crate::offset::wall_room::{wall_kept, walls_stand};
+    use crate::offset::wall_room::{hollow_of_insets, wall_kept, walls_stand};
     let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
     let made = shell_of_cleared(
         kernel,
@@ -5866,10 +5866,12 @@ pub(in crate::offset) fn shell_brep_of_half_walls(
     )?
     .shell;
     // the moved faces can touch the body's other cuts otherwise than the body's own do, and the
-    // hollow then lose walls: only one that keeps them all, each as thick as asked, is taken
+    // hollow then lose walls, or end in a face that is no inset: only one that keeps them all, each
+    // as thick as asked, is taken
     let distance = options.offset.distance;
     if walls_stand(kernel, original, &made, faces)?
         && wall_kept(kernel, original, &made, faces, -distance)?
+        && hollow_of_insets(kernel, original, &made, faces, -distance)?
     {
         return Ok(made);
     }
