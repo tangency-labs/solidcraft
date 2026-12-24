@@ -10,6 +10,36 @@ fn face() -> LinkSource {
     LinkSource::Face { body: "Case".into(), at: Vec3::ZERO }
 }
 
+/// #38476: a projected line that comes back from its other end, where the outline also gains an edge
+/// and is laid out again, keeps the way it ran, as it does where the outline is only resized: what
+/// turns about it or was offset from it stays on its side.
+#[test]
+fn a_projected_line_laid_out_again_from_its_other_end_keeps_its_direction() {
+    let names = |n: usize| (0..n).map(|i| format!("e{i}")).collect::<Vec<_>>();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &square(10.0)).unwrap();
+    sk.set_link_curve_edges(&link, &square(10.0), &names(4));
+    let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+    let ends = |sk: &Sketch, id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Line { a, b } => (sk.points[a].pos, sk.points[b].pos),
+        ref other => panic!("{other:?}"),
+    };
+    // Twice the size, a hole added, and the first edge given from its other end.
+    let mut fresh = square(20.0);
+    let LinkGeom::Line(a, b) = fresh[0] else { panic!() };
+    fresh[0] = LinkGeom::Line(b, a);
+    fresh.push(LinkGeom::Circle(Vec2::ZERO, 2.0));
+    let update = sk.update_link_named_detail(&link, &fresh, &names(5)).unwrap();
+    assert!(update.rebuilt, "another edge lays the outline out again");
+    assert_eq!(ends(&sk, &ids[0]), (a, b), "from -X to +X, as before");
+    assert_eq!(ends(&sk, &ids[1]), (b, Vec2::new(20.0, 20.0)));
+    assert!(solve(&mut sk).ok());
+    // The same outline again changes nothing.
+    let update = sk.update_link_named_detail(&link, &fresh, &names(5)).unwrap();
+    assert!(!update.rebuilt);
+    assert_eq!(ends(&sk, &ids[0]), (a, b));
+}
+
 #[test]
 fn named_projection_kind_changes_keep_ids_and_offset_direction_only_for_the_same_whole_edge() {
     for reverse in [false, true] {

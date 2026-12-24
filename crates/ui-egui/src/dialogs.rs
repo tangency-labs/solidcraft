@@ -14602,14 +14602,22 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
 }
 
-/// Which way along the sketch line `sel` the Plane at Angle being edited turns, when it is the line
-/// the plane has already and it keeps one.
-fn kept_way_round(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<bool> {
+/// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
+/// `drawn`: the way the edited plane keeps while it has that line (#38476), else the one the model
+/// gives a followed axis.
+pub(crate) fn turning_dir(app: &SolveApp, d: &Dialog, sel: &Sel, drawn: Vec3) -> Vec3 {
     use solidcraft_engine::doc::construct::GeoRef;
-    let FeatureKind::ConstructionPlane { plane } = &app.session.doc.feature(d.editing?.0)?.kind else { return None };
-    let PlaneRef::AtAngle { line: Some(line), .. } = plane.unreversed().0 else { return None };
-    let GeoRef::SketchCurve { sketch, curve } = line.as_ref() else { return None };
-    (crate::selection::curve_pick(curve, *sketch, app.session.active_sketch) == *sel).then(|| plane.along_line(line)).flatten()
+    let kept = || {
+        let FeatureKind::ConstructionPlane { plane } = &app.session.doc.feature(d.editing?.0)?.kind else { return None };
+        let PlaneRef::AtAngle { line: Some(line), .. } = plane.unreversed().0 else { return None };
+        let GeoRef::SketchCurve { sketch, curve } = line.as_ref() else { return None };
+        (crate::selection::curve_pick(curve, *sketch, app.session.active_sketch) == *sel).then(|| plane.along_line(line)).flatten()
+    };
+    match kept() {
+        Some(true) => drawn,
+        Some(false) => -drawn,
+        None => solidcraft_engine::doc::construct::canonical_dir(drawn),
+    }
 }
 
 /// The axis the Plane at Angle dialog turns about, as the command reads it: the picked axis, a
@@ -14621,12 +14629,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         // it in the direction the model gives every followed axis, or the one an edited plane keeps
         // on its line (#38476): the handle turns the same way.
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
-            let dir = |drawn: Vec3| match kept_way_round(app, d, sel) {
-                Some(true) => drawn,
-                Some(false) => -drawn,
-                None => solidcraft_engine::doc::construct::canonical_dir(drawn),
-            };
-            return axis_of(app, sel).map(|(origin, drawn)| (origin, dir(drawn)));
+            return axis_of(app, sel).map(|(origin, drawn)| (origin, turning_dir(app, d, sel, drawn)));
         }
         return picked_axis(app, sel);
     }
@@ -17839,6 +17842,34 @@ mod refused_ok_tests {
         dialog.inputs[1].items = vec![Sel::SketchCurve { id: "back".into(), sketch: Some(sketch) }];
         let (_, dir) = angle_axis(&app, &dialog).expect("the line is an axis");
         assert!(dir.x > 0.99, "{dir:?}");
+    }
+
+    /// #38476: a plane made about a sketch line keeps its side as the line turns past 135 degrees,
+    /// and the handle of its editor turns the way the plane does, with a plane picked and without.
+    /// A new plane about the turned line takes the side a new one gets there.
+    #[test]
+    fn the_angle_handle_of_an_edited_plane_turns_the_way_the_plane_keeps() {
+        for base in [json!("XY"), Value::Null] {
+            let mut session = solidcraft_engine_app::session();
+            session.execute("parameters.add", &json!({"name": "A", "expression": "134 deg"})).unwrap();
+            let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+            session.execute("sketch.line", &json!({"points":[["0 mm", "0 mm"], ["20 mm*cos(A)", "20 mm*sin(A)"]],"ids":["hinge"]})).unwrap();
+            session.execute("sketch.finish", &json!({})).unwrap();
+            let axis = json!({"sketch": sketch, "curve": "hinge"});
+            let made = session.execute("construct.plane.at_angle", &json!({"base": base, "axis": axis, "angle": "30 deg"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+            session.execute("parameters.change", &json!({"name": "A", "expression": "136 deg"})).unwrap();
+            let app = SolveApp::new(session, Default::default());
+            let about = |d: &Dialog| {
+                if base.is_null() { crate::canvas::one_line_turn(&app, d).unwrap().1.1 } else { angle_axis(&app, d).unwrap().1 }
+            };
+            let edit = for_feature(&app, made, None).expect("the plane edits");
+            assert!(about(&edit).y > 0.6, "along the line as drawn, as at 134 degrees: {:?}", about(&edit));
+            let mut new = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+            new.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+            assert!(about(&new).x > 0.6, "a new plane turns about +X there: {:?}", about(&new));
+        }
     }
 
     /// A box, and a hole dialog with a position picked on its top.

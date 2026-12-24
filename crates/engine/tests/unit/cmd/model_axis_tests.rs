@@ -546,7 +546,7 @@ fn slanted_about_a_turning_line(base: &Value, a: f64) -> Session {
 
 /// `v` turned by `degrees` about Z.
 fn turned_about_z(v: Vec3, degrees: f64) -> Vec3 {
-    let (sin, cos) = cad_geom::det::DetMath::det_sin_cos(degrees.to_radians());
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
     Vec3::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos, v.z)
 }
 
@@ -581,6 +581,41 @@ fn a_plane_turned_about_a_sketch_line_keeps_its_tilt_as_the_line_turns() {
     }
 }
 
+/// #38476: the side is the one the plane's own component gives, not the world: in a part turned half
+/// round, a line along the part's X runs against the world's. A new plane there, and one saved
+/// before that is only edited, stand where they stood.
+#[test]
+fn a_plane_turned_about_a_sketch_line_keeps_its_side_in_a_turned_part() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "180 deg", "translate": [5, 6, 7]}));
+    let guide = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}))["sketch"].clone();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l"], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"base": "XY", "axis": {"sketch": guide, "curve": "l"}, "angle": "30 deg", "name": "Slanted"});
+    run(&mut s, "construct.plane.at_angle", params.clone());
+    let made = slanted(&s).normal();
+    assert!((made.z.abs() - 30.0_f64.to_radians().det_cos()).abs() < 1e-9 && made.x.abs() < 1e-9, "tilted about the line: {made:?}");
+    let mut older: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(without_along_line(&mut older), 1);
+    let mut older = Session::new(solidcraft_doc::Document::from_json(&older.to_string()).unwrap());
+    assert!(slanted(&older).normal().dist(made) < 1e-9, "a new plane stands where one without the side does");
+    for s in [&mut s, &mut older] {
+        let feature = s.doc.find_feature("Slanted").unwrap().id;
+        run(s, "timeline.redefine", json!({"feature": feature, "command": "construct.plane.at_angle", "params": params}));
+        assert!(slanted(s).normal().dist(made) < 1e-9, "edited: {:?}, not {made:?}", slanted(s));
+    }
+}
+
+/// `v` without any `along_line`, as a design saved before #38476 is, and how many it had.
+fn without_along_line(v: &mut Value) -> usize {
+    match v {
+        Value::Object(o) => usize::from(o.remove("along_line").is_some()) + o.values_mut().map(without_along_line).sum::<usize>(),
+        Value::Array(a) => a.iter_mut().map(without_along_line).sum(),
+        _ => 0,
+    }
+}
+
 /// A design saved before #38476 names no side: it opens as it was saved, on the side the line's
 /// direction gives (past 135 degrees, the one against the line as drawn). Editing the plane keeps
 /// that side from then on.
@@ -590,14 +625,7 @@ fn a_plane_turned_about_a_sketch_line_saved_before_opens_on_the_side_it_was_save
     let first = slanted(&s).normal();
     let json = s.doc.to_json();
     let mut older: Value = serde_json::from_str(&json).unwrap();
-    fn forget(v: &mut Value) -> usize {
-        match v {
-            Value::Object(o) => usize::from(o.remove("along_line").is_some()) + o.values_mut().map(forget).sum::<usize>(),
-            Value::Array(a) => a.iter_mut().map(forget).sum(),
-            _ => 0,
-        }
-    }
-    assert_eq!(forget(&mut older), 1, "{json}");
+    assert_eq!(without_along_line(&mut older), 1, "{json}");
     let mut s = Session::new(solidcraft_doc::Document::from_json(&older.to_string()).unwrap());
     assert!(slanted(&s).normal().dist(first) < 1e-9);
     // Turned the other way about the line: the tilt from Z mirrored.

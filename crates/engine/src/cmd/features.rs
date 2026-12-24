@@ -7713,7 +7713,8 @@ fn runs_along_line(s: &Session, line: &GeoRef) -> std::result::Result<Option<boo
     if kept.is_some() {
         return Ok(kept);
     }
-    let into = if super::component::moves_into_active_frame(s) { solidcraft_doc::mat_inverse(&s.active_component_frame()) } else { None };
+    // The plane is evaluated in its component's frame, whichever frame this command's picks are in.
+    let into = if s.active_component == 0 { None } else { solidcraft_doc::mat_inverse(&s.active_component_frame()) };
     solidcraft_doc::construct::runs_along_line(&*s.world_state()?, line, into.as_ref())
 }
 
