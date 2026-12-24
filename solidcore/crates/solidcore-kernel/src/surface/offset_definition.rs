@@ -50,10 +50,11 @@ use crate::blend::fillet_section::recertify::transform_rounding;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::Point2;
-use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::math::MAX_DERIVATIVE;
 use crate::nurbs::srf_basic::Surface as Nurb;
@@ -61,7 +62,6 @@ use crate::offset::construction::sheets::{offset_net_bound, offset_net_bound_unr
 use crate::surface::procedural_blend::convert::{surface_of, surface_record};
 use crate::surface::procedural_blend::record::{OffsetDefinitionRecord, ParameterMapRecord};
 use crate::surface::procedural_blend::{Proof, UNCERTIFIED_CEILING};
-use crate::surface::procedural_sweep::ProceduralSweep;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 
 const OP: &str = "surface::offset_definition";
@@ -169,10 +169,61 @@ fn motion_deviation(rotate_n_move: &Axis2Placement) -> Result<f64> {
     Ok(eps)
 }
 
+/// How far the linear part `A` of the mirror about `mirror_plane`'s XY plane, as computed
+/// ([`Axis2Placement::mirror_matrix`]), is from a reflection: `eps = 3 max |A^T A - 1|`, the
+/// entries enclosed with the rounding of computing them. A singular value `s` of `A` has
+/// `|s - 1| <= |s^2 - 1|`, at most the norm of `A^T A - 1`, itself at most three times its
+/// largest entry; so `A` is within `eps` of the orthogonal factor of its polar decomposition.
+///
+/// # Errors
+///
+/// `InvalidInput` for a placement too far from a frame of unit axes (`eps >= 1`, NaN included).
+fn mirror_deviation(mirror_plane: &Axis2Placement) -> Result<f64> {
+    let [[xx, xy, xz, _], [yx, yy, yz, _], [zx, zy, zz, _], _] = mirror_plane.mirror_matrix();
+    let columns = [[xx, yx, zx], [xy, yy, zy], [xz, yz, zz]].map(|c| c.map(Ivl::from));
+    let dot = |[a0, a1, a2]: [Ivl; 3], [b0, b1, b2]: [Ivl; 3]| a0 * b0 + a1 * b1 + a2 * b2;
+    let [a, b, c] = columns;
+    let one = Ivl::from(1.0);
+    let most = [
+        dot(a, a) - one,
+        dot(b, b) - one,
+        dot(c, c) - one,
+        dot(a, b),
+        dot(b, c),
+        dot(c, a),
+    ]
+    .iter()
+    .fold(
+        0.0_f64,
+        |most, e| if e.mag() <= most { most } else { e.mag() },
+    );
+    let eps = round_up(3.0 * most);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+    if !(eps < 1.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the mirror plane is a frame of unit axes",
+        ));
+    }
+    Ok(eps)
+}
+
+/// How far `scale` is from the uniform scale `f`, its x: the largest `|s / f - 1|`, rounded up.
+/// The motion of a rotation read off a matrix scales by its rows' lengths, which are 1 to
+/// rounding only.
+fn scale_spread(scale: Option<Vec3>) -> f64 {
+    scale.map_or(0.0, |s| {
+        let off = |c: f64| (Ivl::from(c) / Ivl::from(s.x) - Ivl::from(1.0)).mag();
+        off(s.y).max(off(s.z))
+    })
+}
+
 /// The bound of a net within `bound` of an offset by `distance` after both move by
-/// `rotate_n_move` after the uniform scale `f` ([`OffsetDefinition::transform`]):
-/// `f (1 + eps) bound + f |d| 3 eps / (1 - eps) + rounding`, rounded up, `eps` the
-/// placement's distance from a rotation ([`motion_deviation`]; the image of the normal is
+/// `rotate_n_move` after the scale `scale`, uniform to rounding ([`OffsetDefinition::transform`]):
+/// `f (1 + eps) bound + f |d| 3 eps / (1 - eps) + rounding`, rounded up, `f` the scale's x and
+/// `eps` the motion's distance from `f` times a rotation: the placement's `e`
+/// ([`motion_deviation`]) with the scale's `s` ([`scale_spread`]), `(R + E) (1 + D)` being within
+/// `e + s (1 + e)` of `R` (the image of the normal is
 /// within `eps` of the rotated one, the moved base's unit normal within `2 eps / (1 - eps)`
 /// of it) and `rounding` that of moving what was moved
 /// ([`crate::blend::fillet_section::recertify::transform_rounding`]).
@@ -182,12 +233,28 @@ fn motion_deviation(rotate_n_move: &Axis2Placement) -> Result<f64> {
 /// Those of [`motion_deviation`]; `InvalidInput` for a bound that is not finite.
 pub(crate) fn moved_offset_bound(
     rotate_n_move: &Axis2Placement,
-    f: f64,
+    scale: Option<Vec3>,
     bound: f64,
     distance: f64,
     rounding: f64,
 ) -> Result<f64> {
-    let eps = motion_deviation(rotate_n_move)?;
+    let (e, s) = (motion_deviation(rotate_n_move)?, scale_spread(scale));
+    isometry_bound(
+        round_up(e + s * (1.0 + e)),
+        scale.map_or(1.0, |s| s.x),
+        bound,
+        distance,
+        rounding,
+    )
+}
+
+/// [`moved_offset_bound`] for a motion `f (R + E) + t`, `R` an isometry (a rotation or a
+/// reflection) and `|E| <= eps`.
+///
+/// # Errors
+///
+/// `InvalidInput` for a bound that is not finite.
+fn isometry_bound(eps: f64, f: f64, bound: f64, distance: f64, rounding: f64) -> Result<f64> {
     let bound =
         round_up(f * bound * (1.0 + eps) + f * distance.abs() * 3.0 * eps / (1.0 - eps) + rounding);
     if !bound.is_finite() {
@@ -404,11 +471,14 @@ impl OffsetDefinition {
     }
 
     /// Whether the definition follows a motion of its net by `scale`: under a rigid motion
-    /// and a uniform positive scale only, the rule a sweep's follows
-    /// ([`ProceduralSweep::follows`]).
+    /// and a uniform positive scale only. Uniform within [`crate::math::EFF_ZERO`], not exactly:
+    /// `transform_matrix` passes a rotation's rows' lengths as the scale, and they are 1 to
+    /// rounding only. The bound takes in what they differ by ([`moved_offset_bound`]).
     #[must_use]
     pub fn follows(scale: Option<Vec3>) -> bool {
-        ProceduralSweep::follows(scale)
+        scale.is_none_or(|s| {
+            s.x > 0.0 && s.x.is_finite() && scale_spread(scale) <= crate::math::EFF_ZERO
+        })
     }
 
     /// Moves the definition with its net by `rotate_n_move` after the scale `scale` (one it
@@ -447,15 +517,54 @@ impl OffsetDefinition {
             SurfaceKind::BSpline(net) => transform_rounding(net)?,
             _ => 0.0,
         };
-        let bound = moved_offset_bound(rotate_n_move, f, self.bound, self.distance, rounding)?;
+        let bound = moved_offset_bound(rotate_n_move, scale, self.bound, self.distance, rounding)?;
         self.base = base;
         self.distance *= f;
         self.bound = bound;
         Ok(())
     }
 
+    /// The definition of the net's mirror image `mirrored` about `mirror_plane`'s XY plane
+    /// ([`Surface::create_mirror_surface`], which keeps the parameters): the mirrored base,
+    /// offset by `-d`. A reflection `R` takes `S + d n` to `R S + d R n`, and the mirrored
+    /// base's own normal is `-R n`: a reflection turns the cross product of its partials over.
+    /// The bound takes in how far the mirror is from a reflection ([`mirror_deviation`]) and the
+    /// rounding of mirroring the base and the net, as a motion's does
+    /// ([`OffsetDefinition::transform`]).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a plane whose axes are no unit frame; those of the base's mirror and
+    /// of reading the nets.
+    pub(crate) fn mirrored(
+        &self,
+        k: &Kernel,
+        mirror_plane: &Axis2Placement,
+        mirrored: &BSplineSurface,
+    ) -> Result<Self> {
+        let base = self.base.create_mirror_surface(k, mirror_plane)?;
+        let mut rounding = transform_rounding(mirrored)?;
+        if let SurfaceKind::BSpline(net) = base.kind() {
+            rounding += transform_rounding(net)?;
+        }
+        let bound = isometry_bound(
+            mirror_deviation(mirror_plane)?,
+            1.0,
+            self.bound,
+            self.distance,
+            rounding,
+        )?;
+        Ok(Self {
+            base,
+            distance: -self.distance,
+            bound,
+            map: self.map.clone(),
+            uncertified: self.uncertified,
+        })
+    }
+
     /// Adds the rounding of moving the net `net` (already moved) to the bound, as a moved
-    /// sweep's ([`ProceduralSweep::add_motion_rounding`]).
+    /// sweep's ([`crate::surface::procedural_sweep::ProceduralSweep::add_motion_rounding`]).
     ///
     /// # Errors
     ///
@@ -535,6 +644,103 @@ impl OffsetDefinition {
     pub fn recertify(&self, k: &Kernel, net: &BSplineSurface) -> Result<f64> {
         crate::profile::profile_scope!(k, "offset::recertify");
         proved_net_bound(k, &self.base, net, &self.map, self.distance)
+    }
+
+    /// The offset of this definition by `by` more along its net's normal: the base's offset by the
+    /// two distances together, at the net's parameters over the net's `domain`. A regular offset's
+    /// normal is its base's at the same parameters, so the offset of `S + d n` by `by` is
+    /// `S + (d + by) n`. Nothing is taken from the net: its patches meet at small angles, and an
+    /// offset of it opens along their joints by the angle times `by`, where the offset of `S`
+    /// runs on.
+    ///
+    /// Where the two distances cancel, the offset is the base itself. `None` where the base's own
+    /// offset collapses.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetDefinition::base_at_net`] and of [`Surface::create_offset_surface`].
+    pub(crate) fn offset_by(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        by: f64,
+        approx_tol_3d: f64,
+    ) -> Result<Option<Surface>> {
+        let (base, distance) = self.base_at_net(k, domain)?;
+        let total = distance + by;
+        if total == 0.0 {
+            return Ok(Some(base));
+        }
+        base.create_offset_surface(k, total, approx_tol_3d)
+    }
+
+    /// Whether the offset of [`OffsetDefinition::offset_by`] collapses
+    /// ([`Surface::offset_collapses`] of the base by the two distances together).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetDefinition::base_at_net`] and of [`Surface::offset_collapses`].
+    pub(crate) fn offset_by_collapses(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        by: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        let (base, distance) = self.base_at_net(k, domain)?;
+        base.offset_collapses(k, distance + by, tol)
+    }
+
+    /// The base over what the net's `domain` covers of it, turned to the net's parameters by the
+    /// map, and the definition's distance along the normal it then has: a swap and each reversal
+    /// turn the normal over, so the distance changes sign with each.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a base without a NURBS form; those of cutting and turning it.
+    fn base_at_net(&self, k: &Kernel, domain: &Extent2d) -> Result<(Surface, f64)> {
+        let no_form = || SolidError::invalid_input(OP, "an offset's base has a NURBS form");
+        let mut base = if matches!(self.base.kind(), SurfaceKind::BSpline(_)) {
+            self.base.clone()
+        } else {
+            Surface::from(
+                as_b_spline(k, &self.base)?
+                    .ok_or_else(no_form)?
+                    .into_owned(),
+            )
+        };
+        let (min, max) = (
+            self.map.base_uv(domain.min()),
+            self.map.base_uv(domain.max()),
+        );
+        let whole = base.natural_uv_domain_with_nurb(k)?;
+        // (the net lies within the base's domain; the bounds take off the rounding of the map)
+        let mut covered = Extent2d::from_bounds(
+            min.x.min(max.x).max(whole.min().x),
+            min.y.min(max.y).max(whole.min().y),
+            min.x.max(max.x).min(whole.max().x),
+            min.y.max(max.y).min(whole.max().y),
+        );
+        if covered != whole {
+            base.trim_with_domain(k, &mut covered)?;
+        }
+        if self.map == OffsetMap::default() {
+            return Ok((base, self.distance));
+        }
+        let mut distance = self.distance;
+        let [b0, b1] = self.map.b;
+        for (reversed, param) in [(b0 < 0.0, SurfParamType::U), (b1 < 0.0, SurfParamType::V)] {
+            if reversed {
+                base.reverse(k, param)?;
+                distance = -distance;
+            }
+        }
+        if self.map.swapped {
+            base.swap_uv(k)?;
+            distance = -distance;
+        }
+        base.reparameterize(k, domain)?;
+        Ok((base, distance))
     }
 
     /// Whether the stated bound, which the net's proof `proved` ([`OffsetDefinition::recertify`])
@@ -1069,6 +1275,137 @@ mod tests {
         );
     }
 
+    /// A certified sheet's mirror image keeps its definition: the mirrored base's offset the other
+    /// way along its own normal, at the same parameters, its net within the bound, which proves
+    /// again on the mirrored numbers. In planes along the axes and in a tilted one off the origin,
+    /// of a sheet as made and of one with its u and v swapped. An offset of the mirror image is
+    /// the mirror image of the offset the other way.
+    #[test]
+    fn a_mirrored_sheet_keeps_its_definition() {
+        let k = Kernel::default();
+        let (c, s) = (0.6, 0.8);
+        let planes = [
+            Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::Y, Vec3::Z),
+            Axis2Placement::new(
+                Vec3::new(5.0, -7.0, 11.0),
+                Vec3::new(c, s, 0.0),
+                Vec3::new(-s * c, c * c, s),
+            ),
+        ];
+        for (i, plane) in planes.iter().enumerate() {
+            for swapped in [false, true] {
+                let (mut from, _) = sheet(&k);
+                if swapped {
+                    from.swap_uv(&k).unwrap();
+                }
+                let image = from.create_mirror_surface(&k, plane).unwrap();
+                let definition = image.offset_definition().expect("the definition is kept");
+                assert_eq!(definition.distance(), -2.0, "plane {i}");
+                assert!(!definition.is_uncertified());
+                let SurfaceKind::BSpline(net) = image.kind() else {
+                    panic!("the mirrored net");
+                };
+                assert!(definition.recertify(&k, net).unwrap() < 1e-6, "plane {i}");
+                assert!(worst(&k, &image) <= definition.bound(), "plane {i}");
+                let moved = image
+                    .create_offset_surface(&k, -1.0, 1e-6)
+                    .unwrap()
+                    .unwrap();
+                let other = from.create_offset_surface(&k, 1.0, 1e-6).unwrap().unwrap();
+                let domain = from.natural_uv_domain_with_nurb(&k).unwrap();
+                for (fu, fv) in [(0.1, 0.2), (0.5, 0.5), (0.8, 0.05)] {
+                    let uv = domain.evaluate(fu, fv);
+                    let want = plane.mirror_point(other.evaluate_point(&k, uv).unwrap());
+                    let off = (moved.evaluate_point(&k, uv).unwrap() - want).length();
+                    assert!(off < 1e-10, "plane {i} at {uv:?}: {off:e}");
+                }
+            }
+        }
+    }
+
+    /// solidcore#3307, solidcraft#33512: an offset of a sheet is its base's by the two distances
+    /// together, whatever was done to the sheet's parameters since it was certified: as made, cut,
+    /// reversed either way or both, swapped, or on another domain. The parabola's sheet at 2 moved
+    /// `by` along its net's normal is, at the net's parameters, the net's definition point moved
+    /// `by` along the definition's normal there (the base's, turned over by each reversal and by a
+    /// swap). It keeps the base's patches (one), not the net's, and by the first distance back it
+    /// is the base.
+    #[test]
+    fn an_offset_of_a_sheet_is_its_bases_offset_by_both_distances() {
+        type Turn = fn(&mut Surface, &Kernel) -> Result<()>;
+        let turns: [(&str, Turn); 7] = [
+            ("as made", |_, _| Ok(())),
+            ("cut", |s, k| {
+                s.trim_with_domain(k, &mut Extent2d::from_bounds(0.25, 0.0, 0.75, 0.5))
+            }),
+            ("reversed in u", |s, k| s.reverse(k, SurfParamType::U)),
+            ("reversed in v", |s, k| s.reverse(k, SurfParamType::V)),
+            ("reversed in both", |s, k| s.reverse(k, SurfParamType::Both)),
+            ("swapped", Surface::swap_uv),
+            ("reversed, on another domain and swapped", |s, k| {
+                s.reverse(k, SurfParamType::U)?;
+                s.reparameterize(k, &Extent2d::from_bounds(3.0, -1.0, 7.0, 1.0))?;
+                s.swap_uv(k)
+            }),
+        ];
+        let k = Kernel::default();
+        for (name, turn) in turns {
+            let (mut s, _) = sheet(&k);
+            turn(&mut s, &k).unwrap();
+            let definition = s
+                .offset_definition()
+                .expect("the sheet keeps its definition");
+            let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+            // the definition's normal at the net's parameters
+            let at = |uv: Point2| {
+                let d = definition
+                    .evaluate_definition_partials(&k, uv, 1, 1)
+                    .unwrap();
+                let n = d[1][0].cross(d[0][1]);
+                (d[0][0], n / n.length())
+            };
+            for by in [1.0, -0.5] {
+                let moved = s.create_offset_surface(&k, by, 1e-6).unwrap().unwrap();
+                assert!(!s.offset_collapses(&k, by, 1e-6).unwrap(), "{name}");
+                for (fu, fv) in [(0.1, 0.2), (0.5, 0.5), (0.35, 0.9), (0.8, 0.05)] {
+                    let uv = domain.evaluate(fu, fv);
+                    let (p, n) = at(uv);
+                    let got = moved.evaluate_point(&k, uv).unwrap();
+                    let off = (got - (p + n * by)).length();
+                    assert!(off < 1e-10, "{name} by {by} at {uv:?}: {off:e}");
+                }
+                let SurfaceKind::OffsetSurface(offset) = moved.kind() else {
+                    panic!("{name}: an offset surface");
+                };
+                let SurfaceKind::BSpline(base) = offset.base_surface().kind() else {
+                    panic!("{name}: of the base's net");
+                };
+                let (p, q) = base.gw_nurb().unwrap().degrees();
+                assert_eq!(
+                    p.max(q),
+                    2,
+                    "{name}: the parabola's own net, not the sheet's cubic"
+                );
+            }
+            // back by the first distance, along the normal the sheet now has
+            let mid = domain.evaluate(0.5, 0.5);
+            let out = at(mid).1.y;
+            let base_out = {
+                let (fresh, _) = sheet(&k);
+                let d = fresh.offset_definition().unwrap();
+                let p = d.evaluate_definition(&k, Point2::new(0.5, 0.5)).unwrap();
+                p.y - 5.0
+            };
+            let back = -2.0 * (out * base_out).signum();
+            let base = s.create_offset_surface(&k, back, 1e-6).unwrap().unwrap();
+            assert!(
+                matches!(base.kind(), SurfaceKind::BSpline(_)),
+                "{name}: the base itself"
+            );
+        }
+    }
+
     /// 35 parameters off any grid the certificate used: the largest `|net - definition|`.
     fn worst(k: &Kernel, s: &Surface) -> f64 {
         let def = s.offset_definition().unwrap();
@@ -1199,6 +1536,29 @@ mod tests {
         assert!(b >= 2.0 * bound, "{b} vs {bound}");
         let e = worst(&k, &s);
         assert!(e <= b, "{e} past {b}");
+    }
+
+    /// A turn read off a matrix scales by its rows' lengths, 1 to rounding only: the definition
+    /// follows it, its net within the bound, as far as the lengths are 1 within `EFF_ZERO`.
+    #[test]
+    fn the_definition_follows_a_turn_whose_scale_is_one_to_rounding() {
+        let k = Kernel::default();
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let place = Axis2Placement::new(
+            Vec3::new(3.0, -4.0, 5.0),
+            Vec3::new(c, c, 0.0),
+            Vec3::new(-c, c, 0.0),
+        );
+        let scale = Vec3::new(1.0 - f64::EPSILON / 2.0, 1.0, 1.0 + f64::EPSILON);
+        let (mut s, bound) = sheet(&k);
+        s.transform(&k, &place, Some(scale)).unwrap();
+        assert!(s.offset_definition().is_some(), "the definition is kept");
+        assert!(s.certified_bound() >= bound && s.certified_bound() < 1.01 * bound + 1e-12);
+        assert!(worst(&k, &s) <= s.certified_bound());
+        let (mut s, _) = sheet(&k);
+        s.transform(&k, &place, Some(Vec3::new(1.0, 1.0, 1.0 + 1e-6)))
+            .unwrap();
+        assert!(s.offset_definition().is_none());
     }
 
     #[test]

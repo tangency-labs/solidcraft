@@ -22697,3 +22697,139 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// solidcore#3307: a wall the shell made, moved. A 20 mm extrusion of the closed spline through
+/// six points, shelled 3 mm open at its top, has an inner wall that is a certified sheet: the
+/// outer wall's offset by 3, its definition, and a net in patches near it. Moved by `d`, along its
+/// normal into the cavity, the wall is the outer one's offset by `3 + d`, built from the
+/// definition. Offset from the net instead, whose patches meet at a small angle, it could open
+/// along their joints, and every move was refused (`ReachUncertified`). Moved a second time it is
+/// again an offset of the outer wall, and so is the wall of the cup's mirror image.
+///
+/// The outline is one smooth loop, so its inward offset by `s`, below its least radius of
+/// curvature, encloses Steiner's `A(s) = A0 - L s + pi s^2`, with `A0` (Green's theorem) and `L`
+/// by quadrature over its Bezier pieces. The cavity is 17 deep over the 3 mm floor, so the solid
+/// is `20 A0 - 17 A(s)`. The wall lies within the body's tolerance of its offset, over an area of
+/// at most `17 L`. It has the shell's faces, edges and vertices at every step.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shelled_spline_wall_moves_onto_the_offset_of_the_outer_wall() {
+    all_fixes();
+    let profile = closed_spline_through(&[
+        [30.0, 0.0],
+        [15.0, 22.0],
+        [-20.0, 18.0],
+        [-28.0, -5.0],
+        [-5.0, -24.0],
+        [20.0, -18.0],
+    ]);
+    let crate::sweep::Curve::Nurbs { points, .. } = &profile[0] else {
+        panic!("a spline");
+    };
+    let (mut area, mut length) = (0.0, 0.0);
+    for piece in 0..6 {
+        let p = &points[3 * piece..3 * piece + 4];
+        let at = |t: f64| {
+            let s = 1.0 - t;
+            let on = |c: usize| {
+                s * s * s * p[0][c]
+                    + 3.0 * s * s * t * p[1][c]
+                    + 3.0 * s * t * t * p[2][c]
+                    + t * t * t * p[3][c]
+            };
+            let along = |c: usize| {
+                3.0 * (s * s * (p[1][c] - p[0][c])
+                    + 2.0 * s * t * (p[2][c] - p[1][c])
+                    + t * t * (p[3][c] - p[2][c]))
+            };
+            ([on(0), on(1)], [along(0), along(1)])
+        };
+        area += integral(0.0, 1.0, |t| {
+            let (q, v) = at(t);
+            0.5 * (q[0] * v[1] - q[1] * v[0])
+        });
+        length += integral(0.0, 1.0, |t| {
+            let (_, v) = at(t);
+            (v[0] * v[0] + v[1] * v[1]).sqrt()
+        });
+    }
+    // the wall's point `s` in from the outline's start, half way up
+    let (start, next) = (points[0], points[1]);
+    let v = [next[0] - start[0], next[1] - start[1]];
+    let size = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    let on_wall = |s: f64| [start[0] - s * v[1] / size, start[1] + s * v[0] / size, 10.0];
+    let solid = |s: f64| 20.0 * area - 17.0 * (area - length * s + PI * s * s);
+    let holds = |b: &Body, s: f64, counts: Option<[usize; 3]>| {
+        let slack = b.tolerance().unwrap() * 17.0 * length;
+        let (got, want) = (volume(b), solid(s));
+        assert!(
+            (got - want).abs() <= slack + 1e-9 * want,
+            "wall {s}: {got} vs {want} within {slack}"
+        );
+        if let Some(counts) = counts {
+            assert_eq!(b.counts().unwrap(), counts, "wall {s}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "wall {s}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {s}: {}", report.text);
+    };
+    let inner = |b: &Body, o: &Order, p: [f64; 3]| {
+        let tolerance = b.tolerance().unwrap();
+        let near: Vec<usize> = (0..o.faces.len())
+            .filter(|&i| b.face_distances(o, i, &[p]).unwrap()[0].is_some_and(|d| d <= tolerance))
+            .collect();
+        assert_eq!(near.len(), 1, "faces at {p:?}: {near:?}");
+        near[0]
+    };
+    let cup = || {
+        let b = crate::sweep::extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > 19.0);
+        shell(&b, &o, &[top], -3.0).unwrap();
+        holds(&b, 3.0, None);
+        b
+    };
+    // with "Certify geometry" off, the app's default: the walls are sampled, not proved, and a
+    // moved one still counts as moved
+    let counts = session::certifying(false, || {
+        let b = cup();
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let wall = inner(&b, &o, on_wall(3.0));
+        offset_faces(&b, &o, &[wall], -1.0).unwrap_or_else(|e| panic!("sampled: {e:?}"));
+        holds(&b, 2.0, Some(counts));
+        counts
+    });
+    let b = cup();
+    let mut s = 3.0;
+    for d in [1.0, -1.5] {
+        let o = order(&b);
+        let wall = inner(&b, &o, on_wall(s));
+        offset_faces(&b, &o, &[wall], d).unwrap_or_else(|e| panic!("wall {s} by {d}: {e:?}"));
+        s += d;
+        holds(&b, s, Some(counts));
+    }
+    // the cup's mirror image, in a tilted plane off the origin
+    let (at, n) = ([5.0, -7.0, 11.0], [0.48, -0.36, 0.8]);
+    let b = cup();
+    b.transform(&crate::affine::reflection(at, n).unwrap())
+        .unwrap();
+    let o = order(&b);
+    let p = on_wall(3.0);
+    let far = 2.0 * (0..3).map(|i| (p[i] - at[i]) * n[i]).sum::<f64>();
+    let wall = inner(
+        &b,
+        &o,
+        [p[0] - far * n[0], p[1] - far * n[1], p[2] - far * n[2]],
+    );
+    offset_faces(&b, &o, &[wall], 1.0).unwrap_or_else(|e| panic!("mirrored: {e:?}"));
+    holds(&b, 4.0, Some(counts));
+}
