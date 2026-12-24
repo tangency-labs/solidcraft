@@ -163,6 +163,7 @@ use crate::surface::surface::Surface;
 use crate::surface::surface_cache::SurfaceCache;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::surface::volume::Volume;
+use crate::topology::brep::p1::HealLoopHandle;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{self as eu3, BinormalOptions};
@@ -3699,6 +3700,29 @@ pub(crate) fn has_seam_problem_in_brep_cached<O: LoopObject>(
 ) -> Result<SeamCheck<O>> {
     let objects = BrepSeamObjects::new(k, b, f)?;
     has_seam_problem_cached(k, b, f, &objects, opts, cache)
+}
+
+/// The seam problem of face `f` as the face's own check reads it (its tests 29, 31 and 36):
+/// with the default options, and none where the classification fails.
+///
+/// # Errors
+///
+/// An unported call, a cancellation or a required preparation.
+pub fn face_seam_problem(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<SeamProblem> {
+    let check = crate::error::ignored(has_seam_problem_in_brep_mut::<HealLoopHandle>(
+        k,
+        b,
+        f,
+        HasSeamProblemOptions::default(),
+    ))?;
+    Ok(check.map_or(
+        SeamProblem {
+            crossed: SurfParamType::Neither,
+            missing: SurfParamType::Neither,
+            near_miss: SurfParamType::Neither,
+        },
+        |c| c.problem,
+    ))
 }
 
 // ---- AssertValid helpers (sm_GetLoopSampleUVPoint, sm_AssertTestFace37) -------------------

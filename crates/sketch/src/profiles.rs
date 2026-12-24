@@ -139,6 +139,11 @@ impl Profile {
         self.complete_outer.as_deref()
     }
 
+    /// Complete hole boundaries, certified independently of the outer boundary's coverage.
+    pub fn whole_hole_boundaries(&self) -> Option<&[Vec<String>]> {
+        self.complete_holes.as_deref()
+    }
+
     /// If the search cannot resolve the outer loop or a hole, the result is false for every point.
     /// With the geometry kernel, test the curves of all loops in a connected
     /// component with paired cubic splines. Use cached outlines for other loops.

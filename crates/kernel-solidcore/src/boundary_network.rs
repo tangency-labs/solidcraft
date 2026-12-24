@@ -19,6 +19,7 @@ use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
+use solidcraft_smlib::flat::MAX_TOLERANCE;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
@@ -182,18 +183,24 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         )),
         R::CrossTwice { a, b } => invalid(format!("{} and {} cross more than once", label(a), label(b))),
         R::NotFitted { what, off, joint } => {
+            let field = matches!(what, Fitted::CrossTangent(_));
             let name = match what {
                 Fitted::Curve(c) => label(c),
                 Fitted::CrossTangent(c) => format!("the cross-boundary tangent along {}", label(c)),
             };
             let what = format!("{name} (off by {off:.2e} at the best fit)");
-            unsupported(match joint {
-                Some((p, angle)) => format!(
+            unsupported(match (joint, field) {
+                (Some((p, angle)), _) => format!(
                     "{what} can't be fitted closely enough; its curves meet at {} turning by {:.1}°: a curve with a sharp corner, or one that turns very sharply, can't be part of a boundary surface",
                     point_text(Vec3::new(p[0], p[1], p[2])),
                     angle.to_degrees()
                 ),
-                None => format!("{what} can't be fitted closely enough: a curve that turns very sharply can't be part of a boundary surface"),
+                (None, false) => {
+                    format!("{what} can't be fitted closely enough: a curve that turns very sharply can't be part of a boundary surface")
+                }
+                (None, true) => {
+                    format!("{what} can't be fitted closely enough: the face beside that edge bends or twists too abruptly along it")
+                }
             })
         }
         R::CrossedOutOfOrder { curve } => invalid(format!("{} is crossed out of order", label(curve))),
@@ -453,6 +460,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                 if placed.closed {
                     within_crossing(&c.label, gap)?;
                 }
+                within_tolerance_limit(&c.label, 2.0 * gap)?;
                 inputs.push((ends, 2.0 * gap));
             }
         }
@@ -604,7 +612,17 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
         cuts.push(interval[1]);
         for w in cuts.windows(2) {
             if let [a, z] = w {
-                let bound = smlib.curve_face_gap_bound(curve, [*a, *z], 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?;
+                let mut bound =
+                    smlib.curve_face_gap_bound(curve, [*a, *z], 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?;
+                // A face that turns back over its own side (a tangent's overshoot) draws the
+                // nearest points off that side, and the bound over them is far past the gap: a
+                // side it would refuse is measured along the face's side itself.
+                if bound.is_none_or(|g| 2.0 * g > MAX_TOLERANCE)
+                    && let Some(side) =
+                        smlib.curve_face_side_gap_bound(curve, [*a, *z], 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?
+                {
+                    bound = Some(bound.map_or(side, |g| g.min(side)));
+                }
                 gap = gap.max(proved_or_refused(&c.label, bound)?);
             }
         }
@@ -778,6 +796,19 @@ fn within_crossing(label: &str, gap: f64) -> Result<()> {
         return Ok(());
     }
     Err(unproved(label, &format!("the bound found, {gap:.3} mm, is past the {CROSS_TOLERANCE} mm the curves may miss each other by")))
+}
+
+/// The side `label`, whose edge needs the tolerance `needed` (mm), refused where that is past
+/// the largest a body takes ([`MAX_TOLERANCE`]): the body could be made, but not measured,
+/// thickened or listed by its faces afterwards. The sides of [`boundary_surface`] are the only
+/// edges its face gives more than the default tolerance.
+fn within_tolerance_limit(label: &str, needed: f64) -> Result<()> {
+    if needed <= MAX_TOLERANCE {
+        return Ok(());
+    }
+    Err(KernelError::Invalid(format!(
+        "boundary surface: {label}: the surface can't be built closely enough along it (its edge would need a tolerance of {needed:.3} mm, past the kernel's limit of {MAX_TOLERANCE} mm). Try another continuity on a side (Position, Tangent or Curvature)"
+    )))
 }
 
 /// The refusal of a non-point side whose distance from the surface is not proved.

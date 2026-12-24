@@ -487,6 +487,40 @@ fn a_whole_spline_pick_saved_by_0_69_0_rebuilds_at_the_crossing_near_the_corner(
 }
 
 #[test]
+fn a_trimmed_corner_and_a_spline_crossing_recover_in_the_same_selection() {
+    use cad_values::Vec2;
+    use solidcraft_doc::{WholeProfileBoundary, profile_selection_for_edit, profile_selection_indices, profile_selection_indices_lenient};
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    for points in [[[0., 0.], [0.24, 0.48], [0.9, 0.02], [2., 0.]], [[2., 0.], [0.9, 0.018], [0.18, 0.36], [0., 0.]]] {
+        run(&mut s, "sketch.spline.control_point", json!({"points":points}));
+    }
+    // The closing line crosses s1 before its first sample. A separate rectangle lost a corner.
+    run(&mut s, "sketch.line", json!({"points":[[2,0],[1,1.8],[0,0]]}));
+    run(&mut s, "sketch.line", json!({"points":[[5,0],[7,0],[8,1],[8,3],[5,3]],"closed":true,"ids":["a","trim","b","c","d"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[0];
+    let at = |x, y| solidcraft_sketch::profile_at_point(&ss.profiles, Vec2::new(x, y)).unwrap();
+    let spline = WholeProfileBoundary { outer: vec!["l1".into(), "l2".into(), "s1".into()], holes: vec![] };
+    let rectangle = WholeProfileBoundary { outer: vec!["a".into(), "b".into(), "c".into(), "d".into()], holes: vec![] };
+    let trimmed = ProfileSel::WholeBoundaries { profiles: vec![rectangle.clone()] };
+    assert_eq!(profile_selection_for_edit(ss, &trimmed).unwrap(), (vec![at(6., 1.)], false));
+    let mut profiles = vec![spline, rectangle];
+    let mut expected = vec![at(1., 0.7), at(6., 1.)];
+    for _ in 0..2 {
+        let saved = ProfileSel::WholeBoundaries { profiles: profiles.clone() };
+        assert!(profile_selection_indices(ss, &saved).is_err());
+        let (found, notes) = profile_selection_indices_lenient(ss, &saved).unwrap();
+        assert_eq!(found, expected);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(profile_selection_for_edit(ss, &saved).unwrap(), (found, true));
+        profiles.reverse();
+        expected.reverse();
+    }
+}
+
+#[test]
 fn a_default_cut_takes_all_five_regions_between_three_splines() {
     let mut s = plate_with_splines(
         300.,
