@@ -3866,6 +3866,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         trim: FilletTrim::None,
         extend: false,
         picks_on_bodies: true,
+        up: None,
     };
     let (k, (id, p)) = edit(&chamfer);
     assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));
@@ -5423,7 +5424,7 @@ fn split_body_by_a_curved_face_sends_it_as_a_tool() {
 
 /// #9305: the Split Body panel cuts with a surface body's picked faces as they are, or with the
 /// whole surface body. A 10 mm cube from (0, 0, 5), and a sheet of two faces across it: y = 5
-/// for x -3…5, then rising 1 in 2 to (13, 9), 20 mm high. "Whole surface body" sends the tool
+/// for x -3…5, then rising 1 in 2 to (13, 9), 20 mm high. "Whole body" sends the tool
 /// face alone; "Picked faces" sends the other face too, and the cube splits into
 /// 437.5 and 562.5 mm³ (the first face extended would halve it). Editing the split shows the
 /// choice and the other face again, and running it keeps the parts.
@@ -5478,7 +5479,7 @@ fn split_body_panel_sends_picked_faces_or_the_whole_surface_body() {
     assert!(parts(volumes(&app)), "{:?}", volumes(&app));
 }
 
-/// #13303: with "Whole surface body", the Split Body panel takes more surface bodies, picked
+/// #13303: with "Whole body", the Split Body panel takes more surface bodies, picked
 /// several at once. A 10 mm cube from (0, 0, 5), and flat surfaces at x = 3 (the tool), x = 8
 /// and y = 6, each 20 mm high across it. A face picked on the tool's own body is not sent again.
 /// The cube splits into slabs 3, 5 and 2 mm wide along x, each cut 6 and 4 mm along y, 10 mm
@@ -5534,10 +5535,12 @@ fn split_body_panel_sends_several_whole_surface_bodies() {
 }
 
 /// Split Body's Splitting tool takes a whole surface body, picked in the browser or with the body
-/// filter, as a face of it with "Whole surface body" does, and more surface bodies with it. The
+/// filter, as a face of it with "Whole body" does, and more surface bodies with it. The
 /// cube and surfaces of `split_body_panel_sends_several_whole_surface_bodies`, and a bent sheet
 /// whose first face extended would halve the cube: picked whole, it cuts 437.5 and 562.5 mm³ off
-/// as its two faces do. The body being split and a solid are refused when picked, and on OK.
+/// as its two faces do. A solid picked whole cuts along its faces (#2588): `Corner` reaches 3 mm
+/// along x, 4 along y and 3 down into the cube, 36 mm³. The body being split is refused when
+/// picked, and on OK.
 #[test]
 fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
     use crate::dialogs::{Kind, SPLIT_TOOL_BODIES};
@@ -5578,22 +5581,33 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
         switched.prepare_add_pick(&app.session, plane);
         switched.pick(&app.session, plane.clone());
     }
-    switched.pick(&app.session, Sel::Body { name: "Block".into() });
+    // The body it splits is refused as its own tool, which leaves the planes picked.
+    switched.pick(&app.session, Sel::Body { name: "Cube".into() });
     assert_eq!(switched.inputs[1].items, planes);
     switched.pick(&app.session, Sel::Body { name: "Bend".into() });
     assert_eq!(switched.inputs[1].items, [Sel::Body { name: "Bend".into() }]);
 
-    // The body it splits and a solid are refused, saying why, and the tool stays empty.
-    for (name, why) in
-        [("Cube", crate::tr!("ui.split_body.tool_body_itself").to_string()), ("Block", crate::tr!("ui.split_body.tool_body_solid", body = "Block"))]
-    {
-        let d = tool_pick(&mut app, name);
-        assert!(d.inputs[1].items.is_empty(), "{name}: {:?}", d.inputs[1].items);
-        assert_eq!(d.error.as_deref(), Some(why.as_str()), "{name}");
-        let mut forced = d.clone();
-        forced.inputs[1].items = vec![Sel::Body { name: name.into() }];
-        assert_eq!(apply_commands(&app, &forced).err(), Some(why), "{name} on OK");
-    }
+    // The body it splits is refused, saying why, and the tool stays empty.
+    let why = crate::tr!("ui.split_body.tool_body_itself").to_string();
+    let d = tool_pick(&mut app, "Cube");
+    assert!(d.inputs[1].items.is_empty(), "{:?}", d.inputs[1].items);
+    assert_eq!(d.error.as_deref(), Some(why.as_str()));
+    let mut forced = d.clone();
+    forced.inputs[1].items = vec![Sel::Body { name: "Cube".into() }];
+    assert_eq!(apply_commands(&app, &forced).err(), Some(why), "on OK");
+
+    // A solid picked whole cuts along its faces.
+    app.session
+        .execute("solid.box", &json!({"corner": [7, 6, 12], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Corner"}))
+        .unwrap();
+    let d = tool_pick(&mut app, "Corner");
+    assert_eq!((d.inputs[1].items.as_slice(), d.error.as_deref()), ([Sel::Body { name: "Corner".into() }].as_slice(), None));
+    let (command, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((p["tool"]["body"].as_str(), p["tool_sheet"].as_str()), (Some("Corner"), Some("body")), "{p}");
+    app.session.execute(&command, &p).unwrap();
+    assert!(near(volumes(&app), &[36.0, 964.0]), "{:?}", volumes(&app));
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
 
     // A bent sheet picked whole cuts with both its faces, whatever the Cut with choice says.
     let d = tool_pick(&mut app, "Bend");
@@ -5617,7 +5631,7 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
     let want = [80.0, 120.0, 120.0, 180.0, 200.0, 300.0];
     assert!(near(volumes(&app), &want), "{:?}", volumes(&app));
 
-    // Edited, it shows as a face of the tool with "Whole surface body" and the other bodies.
+    // Edited, it shows as a face of the tool with "Whole body" and the other bodies.
     app.edit_feature(split);
     let d = app.dialog.take().unwrap();
     assert!(matches!(d.kind, Kind::Split { sheet: 2, trim: false }));
