@@ -1,7 +1,7 @@
 //! A screwed groove cut deeper by a disc screwed along its roof or floor with the groove's own
 //! pitch and width (#39614): the disc's wall runs along the groove's own edge. 0.71.0 cut these
-//! right. After #37196 the first three came back uncut with no message, and the others were refused,
-//! one of them for a day.
+//! right. After #37196 the first came back uncut with no message, and the others were refused, one
+//! of them for a day. Two more came back uncut in 0.71.0 as well.
 
 use super::*;
 
@@ -34,14 +34,23 @@ struct Groove {
 /// of a turn: `pi / 2 * half width^2 * pitch * angle / 360`.
 #[track_caller]
 fn cuts_deeper(g: &Groove) {
+    if let Err(e) = cut_deeper(g) {
+        panic!("{e}");
+    }
+}
+
+/// [`cuts_deeper`], or the refusal of the disc's cut.
+#[track_caller]
+fn cut_deeper(g: &Groove) -> Result<(), String> {
     let [inner, outer, half] = g.ring;
     let [mid, width, height] = g.groove;
     let [x, y] = g.dir;
     let mut s = Session::default();
-    let coil = |s: &mut Session, sketch: &str, body: &str| {
+    let coil = |s: &mut Session, sketch: &str, body: &str| -> Result<(), String> {
         run(s, "sketch.finish", json!({}));
         run(s, "solid.coil", json!({"sketch": sketch, "base": [0, 0, 0], "axis": "z", "pitch": g.pitch, "turns": g.turns, "body_name": body}));
-        run(s, "solid.combine", json!({"target": "A", "tools": [body], "operation": "cut"}));
+        let cut = json!({"target": "A", "tools": [body], "operation": "cut"});
+        s.execute("solid.combine", &cut).map(drop).map_err(|e| e.to_string())
     };
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [inner, -half], "p1": [outer, half]}));
@@ -51,7 +60,7 @@ fn cuts_deeper(g: &Groove) {
     run(&mut s, "solid.move", json!({"bodies": ["A"], "axis": [0, 0, 1], "angle": format!("{} deg", g.angle / 2.0)}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, g.start], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}, "name": "Gs"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [mid - width, -height], "p1": [mid + width, height]}));
-    coil(&mut s, "Gs", "G");
+    coil(&mut s, "Gs", "G")?;
     let angle = g.angle.to_radians();
     let grooved = angle * ((outer * outer - inner * inner) * half - 4.0 * mid * width * height);
     let got = volume(&mut s);
@@ -59,27 +68,36 @@ fn cuts_deeper(g: &Groove) {
     let along = g.start + g.over + if matches!(g.wall, Wall::Roof) { height } else { -height };
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, along], "x_dir": [x, y, 0], "y_dir": [-y, x, 0]}, "name": "Ds"}));
     run(&mut s, "sketch.circle.center", json!({"center": [mid, 0], "radius": width + g.over}));
-    coil(&mut s, "Ds", "B");
+    coil(&mut s, "Ds", "B")?;
     let want = grooved - width * width * g.pitch * angle / 4.0;
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-6, "{got} against {want}, {grooved} before the cut");
+    Ok(())
 }
 
-/// The three that came back uncut.
+/// The one that came back uncut and is cut right now.
 #[test]
 fn a_disc_along_a_groove_s_roof_never_leaves_it_uncut() {
+    for g in [Groove {
+        angle: 60.0,
+        ring: [2.627256331036781, 7.691342293051532, 3.5616657775709664],
+        groove: [4.69, 1.2652446634292605, 0.4622739178567368],
+        pitch: 2.539,
+        turns: 0.595,
+        start: -0.8896038600744508,
+        dir: [-0.5896932880676813, -0.807627281614438],
+        wall: Wall::Roof,
+        over: 0.0,
+    }] {
+        cuts_deeper(&g);
+    }
+}
+
+/// Two whose cut misses the disc's whole wall, in 0.71.0 too: cut right, or refused with a message
+/// that names the place, but never handed back uncut.
+#[test]
+fn a_disc_along_a_groove_s_roof_that_is_missed_is_refused() {
     for g in [
-        Groove {
-            angle: 60.0,
-            ring: [2.627256331036781, 7.691342293051532, 3.5616657775709664],
-            groove: [4.69, 1.2652446634292605, 0.4622739178567368],
-            pitch: 2.539,
-            turns: 0.595,
-            start: -0.8896038600744508,
-            dir: [-0.5896932880676813, -0.807627281614438],
-            wall: Wall::Roof,
-            over: 0.0,
-        },
         Groove {
             angle: 60.0,
             ring: [3.920957105769112, 9.245574111376197, 2.5288246516562403],
@@ -103,7 +121,9 @@ fn a_disc_along_a_groove_s_roof_never_leaves_it_uncut() {
             over: 1e-7,
         },
     ] {
-        cuts_deeper(&g);
+        if let Err(e) = cut_deeper(&g) {
+            assert!(e.contains("inside the tool"), "{e}");
+        }
     }
 }
 
