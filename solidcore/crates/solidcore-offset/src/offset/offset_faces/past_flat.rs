@@ -17,8 +17,9 @@
 //! is only trimmed, and the local operation does that.
 //!
 //! **What is built.** The part of space M sweeps: the cone between M's two places, cut by the
-//! planes of all M's flat sides, less the round holes through M and the pins on it that reach its
-//! new place (it closes over a pin that ends or is cut into before that). It is joined to the body where
+//! planes of all M's flat sides, less the round holes through M and the pins on it that go on past
+//! its new place with their wall whole. It closes over a pin all of which ends before that, and any
+//! other pin refuses the move ([`Stand`]). It is joined to the body where
 //! M moves out and cut from it where M moves in, and the joins it leaves on the sides are taken
 //! out. M must be covered by the piece's own end exactly: a piece of either left over means
 //! that M is not the plain outline this construction reads, and refuses the move, naming the
@@ -43,7 +44,9 @@ use crate::primitive::api_primitives::{create_box_on, create_cone_on, create_cyl
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::recognise::analytic_of;
 use crate::topology::brep::p5::remove_topological_joins_between_curves;
+use crate::topology::brep::seam_turn::control_points;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+use std::collections::HashSet;
 
 /// Below this, `|u|^2` of a unit direction in a cone's equation counts as zero: the line runs
 /// along the cone's side, and does not cross it in a chord.
@@ -237,10 +240,70 @@ struct Rim {
     ends: [Option<VertexId>; 2],
     points: [Vec3; 3],
     beside: Beside,
-    /// Whether the face across stays.
+    /// The face across, and whether it stays.
+    across: FaceId,
     stays: bool,
-    /// How far in front of the plane the edges of a round face across lie.
-    heights: Vec<f64>,
+}
+
+/// What a round wall across an edge of the moved plane does on the plane's way outward.
+enum Stand {
+    /// It has no edge on the way: a hole from the plane inward, or a pin that goes on past the
+    /// plane's new place.
+    Past,
+    /// All that stands on the edge ends before the plane's new place.
+    Short,
+    /// Anything else: a tube with a cross hole, or a pin with a step or a slot, on the way.
+    Cut,
+}
+
+/// The heights over `plane` between which edge `e` lies, from its control points (their hull holds
+/// the curve); all heights where it has none.
+fn edge_heights(k: &Kernel, b: &Brep, e: EdgeId, plane: consumed::Plane) -> Result<[f64; 2]> {
+    let over = |x: Vec3| (x - plane.origin).dot(plane.normal);
+    let points = if edge::curve(b, e)?.is_some() {
+        control_points(k, b, e)?.unwrap_or_default()
+    } else {
+        // (a pole)
+        let (s, t) = edge::start_end_vertices(b, e)?;
+        let ends = [s, t].into_iter().flatten();
+        ends.map(|v| vertex::point(b, v)).collect::<Result<_>>()?
+    };
+    if points.is_empty() {
+        return Ok([f64::NEG_INFINITY, f64::INFINITY]);
+    }
+    Ok(points
+        .into_iter()
+        .map(over)
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], h| {
+            [low.min(h), high.max(h)]
+        }))
+}
+
+/// A height over `plane` that face `f` does not pass inside its edges: none (-infinity) for a
+/// plane, cylinder or cone, which a line of the surface runs through at every point to the face's
+/// edges; the whole surface's for a sphere or torus; infinity for any other surface.
+fn bulge(k: &Kernel, b: &Brep, f: FaceId, plane: consumed::Plane, tol: f64) -> Result<f64> {
+    if consumed::plane(b, f)?.is_some() || round_of(k, b, f, tol)?.is_some() {
+        return Ok(f64::NEG_INFINITY);
+    }
+    let over = |x: Vec3| (x - plane.origin).dot(plane.normal);
+    Ok(
+        match b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of) {
+            Some(AnalyticSupport::Sphere { placement, radius }) => {
+                over(placement.origin()) + radius.abs()
+            }
+            Some(AnalyticSupport::Torus {
+                placement,
+                major_radius,
+                minor_radius,
+            }) => {
+                over(placement.origin())
+                    + major_radius.abs() * placement.z_axis().cross(plane.normal).length()
+                    + minor_radius.abs()
+            }
+            _ => f64::INFINITY,
+        },
+    )
 }
 
 /// The moved plane's outline, as read from the body.
@@ -274,28 +337,76 @@ impl Outline {
             } else {
                 Beside::Other
             };
-            let mut heights = Vec::new();
-            if matches!(beside, Beside::Round(_)) {
-                for side in face_edges(b, g)? {
-                    // (not its seam, which runs all along it)
-                    if face_across(b, side, g)?.is_none_or(|other| other == g) {
-                        continue;
-                    }
-                    if let Some((ends, _)) = points(k, b, side)? {
-                        heights.extend(ends.map(|x| (x - plane.origin).dot(plane.normal)));
-                    }
-                }
-            }
             let (s, t) = edge::start_end_vertices(b, e)?;
             rims.push(Rim {
                 ends: [s, t],
                 points: at,
                 beside,
+                across: g,
                 stays: !moved.contains(&g),
-                heights,
             });
         }
         Ok(Some(Self { plane, rims, slack }))
+    }
+
+    /// What the cylinder `wall` of face `across` does as the plane, face `moved` of `b`, moves out
+    /// by `height`.
+    fn stand(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        moved: FaceId,
+        across: FaceId,
+        wall: &Round,
+        height: f64,
+    ) -> Result<Stand> {
+        let same = |r: &Round| {
+            let d = r.origin - wall.origin;
+            let off = (d - wall.axis * d.dot(wall.axis)).length();
+            let lean = r.axis.cross(wall.axis).length() * (d.length() + height);
+            r.tan == 0.0 && off.max(lean).max((r.radius - wall.radius).abs()) <= self.slack
+        };
+        // the wall's own edges, all faces of the cylinder that meet being one wall
+        let (mut faces, mut next, mut whole) = (vec![across], 0, true);
+        while let Some(&f) = faces.get(next) {
+            next += 1;
+            for e in face_edges(b, f)? {
+                // (`None`: a seam)
+                let Some(g) = face_across(b, e, f)? else {
+                    continue;
+                };
+                if faces.contains(&g) {
+                    continue;
+                }
+                if g != moved && round_of(k, b, g, self.slack)?.is_some_and(|r| same(&r)) {
+                    faces.push(g);
+                    continue;
+                }
+                let [low, high] = edge_heights(k, b, e, self.plane)?;
+                whole = whole && (high <= self.slack || low >= height - self.slack);
+            }
+        }
+        if whole {
+            return Ok(Stand::Past);
+        }
+        // all that is reached from the wall without crossing the moved plane
+        let mut seen: HashSet<FaceId> = faces.iter().copied().collect();
+        while let Some(f) = faces.pop() {
+            if bulge(k, b, f, self.plane, self.slack)? >= height - self.slack {
+                return Ok(Stand::Cut);
+            }
+            for e in face_edges(b, f)? {
+                if edge_heights(k, b, e, self.plane)?[1] >= height - self.slack {
+                    return Ok(Stand::Cut);
+                }
+                if let Some(g) = face_across(b, e, f)? {
+                    if g != moved && seen.insert(g) {
+                        faces.push(g);
+                    }
+                }
+            }
+        }
+        Ok(Stand::Short)
     }
 
     fn all_points(&self) -> Vec<Vec3> {
@@ -352,9 +463,12 @@ impl Outline {
     /// The piece of space the plane sweeps as it moves by `distance`, inside `round`, its ends
     /// and sides marked; the end at the new place carries `kept` and `codes`, the moved face's
     /// own. `None` for an outline that is more than the round, flat sides and round holes.
+    #[allow(clippy::too_many_arguments)]
     fn swept(
         &self,
         k: &mut Kernel,
+        b: &Brep,
+        moved: FaceId,
         round: &Round,
         distance: f64,
         kept: &[Attribute],
@@ -438,11 +552,12 @@ impl Outline {
                     if distance < 0.0 || other.tan != 0.0 || !square(&other, reach) {
                         return Ok(None);
                     }
-                    // a pin that ends, or is cut into, short of the new place: the piece closes
-                    // over it, where a hole drilled for it would be left open above it
-                    let short = |h: &f64| *h > self.slack && *h < height - self.slack;
-                    if rim.heights.iter().any(short) {
-                        continue;
+                    match self.stand(k, b, moved, rim.across, &other, height)? {
+                        Stand::Past => {}
+                        // the piece closes over it, where a hole drilled for it would be left
+                        // open above it
+                        Stand::Short => continue,
+                        Stand::Cut => return Ok(None),
                     }
                     let at = foot(&other);
                     let same = |d: &Round| {
@@ -544,7 +659,7 @@ impl OffsetFacesExecutive {
         let codes = FollowedBlendMark::on(b, id)
             .map(|(_, m)| m.codes.clone())
             .unwrap_or_default();
-        let Some(piece) = outline.swept(k, round, distance, &kept, &codes)? else {
+        let Some(piece) = outline.swept(k, b, face, round, distance, &kept, &codes)? else {
             return Ok(false);
         };
         FollowedBlendMark::add(b, Some(id), MARK_NEAR)?;
