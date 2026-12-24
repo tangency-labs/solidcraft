@@ -2410,6 +2410,9 @@ fn local_operation_on(
         })?;
         executive.set_thread_reach(reach, rounded_seam_joined);
     }
+    if drop_swallowed {
+        executive.set_drop_swallowed();
+    }
     // (another wall may still run on straight, which the refusals before kept out)
     let mut meets = Vec::new();
     if matches!(attempt, Attempt::NetsReadAsTori | Attempt::ArcsRunStraight) {
@@ -2429,9 +2432,6 @@ fn local_operation_on(
             return Ok(None);
         }
         meets = points;
-    }
-    if drop_swallowed {
-        executive.set_drop_swallowed();
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
@@ -2535,6 +2535,7 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
+    // (a run that is made again without the swallowed skins is judged then)
     if swallowed && !drop_swallowed {
         return Ok(Some(Run::SkinsNested));
     }
