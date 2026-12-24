@@ -955,7 +955,7 @@ fn a_side_that_comes_past_the_centre_of_a_slots_round_end_still_splits_the_plate
         (60.0 - 2.0 * d) * (40.0 - 2.0 * d) - round - strip
     };
     // the closed forms of the same plate four times as high, worked out on their own
-    for (lean, four) in [(5.0, 62_691.373_534), (8.0, 50_612.908_057)] {
+    for (lean, four) in [(5.0_f64, 62_691.373_534), (8.0, 50_612.908_057)] {
         // in parts that end where the bottom reaches the round and its centre
         let mut parts = simpson(section, 0.0, 2.0, 1);
         parts += simpson(section, 2.0, lean.min(7.0), 20_000);
