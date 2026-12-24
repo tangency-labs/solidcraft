@@ -442,6 +442,9 @@ pub struct Assembly<'t> {
     /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
     /// read as the segment between the vertices, as a line edge is.
     pub(crate) straight_splines_between_vertices: usize,
+    /// Splines that stop short of a vertex, carried on straight to it: each one's EDGE_CURVE and
+    /// the gap closed (mm).
+    pub(crate) carried: Vec<(u64, f64)>,
     /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
     pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
@@ -503,6 +506,7 @@ impl<'t> Assembly<'t> {
             sense_mismatches: 0,
             lines_between_vertices: 0,
             straight_splines_between_vertices: 0,
+            carried: Vec::new(),
             curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
@@ -1433,6 +1437,7 @@ impl<'t> Assembly<'t> {
                 self.straight_splines_between_vertices
             ));
         }
+        notes.extend(crate::topology::carried_note(&self.carried));
         if self.edges_turned > 0 {
             notes.push(format!("{} edges whose vertices lie at the other ends of their intervals turned round", self.edges_turned));
         }
