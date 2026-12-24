@@ -111,6 +111,45 @@ fn a_wall_moves_after_a_corner_chamfer_just_past_a_foot_round() {
     assert!(rel(volume(&mut s), want) < 1e-9, "{} against {want}", volume(&mut s));
 }
 
+/// An arm of the same kind, turned in space, its chamfer 0.032 past the foot round's start: the wall
+/// still moves out by 2 after it, as in every release up to 0.70.0.
+///
+/// The arm is 15.636 high: 19.878 x 58.387, 44.439 x 29.997 beside it, and half a disc of radius
+/// 9.939. The boss is 19.7905 above it. The foot round of 6.527, between the arm's two walls, is
+/// the integral of `(6.527 - sqrt(6.527^2 - (p - 16.466)^2)) p (pi - 2 acos(9.939 / p))` over p from
+/// 9.939 to 16.466: 228.643940964. The chamfer adds `15.293959971115262^2 / 2` and the moved wall
+/// 64.317 x 2, both 15.636 high.
+#[test]
+fn a_wall_moves_after_a_corner_chamfer_a_little_further_past_a_foot_round() {
+    let mut s = Session::default();
+    for (command, params) in [
+        (
+            "solid.box",
+            json!({"corner": [-59.339, 31.128, -146.778], "length": 19.878, "width": 58.387, "height": 15.636, "operation": "new", "body_name": "A"}),
+        ),
+        (
+            "solid.box",
+            json!({"corner": [-103.778, 59.518, -146.778], "length": 64.317, "width": 29.997, "height": 15.636, "operation": "new", "body_name": "B"}),
+        ),
+        ("sketch.create", json!({"plane": "XY", "offset": -146.778, "name": "T"})),
+        ("sketch.circle.center", json!({"center": [-49.4, 31.128], "radius": 9.939})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "T", "distance": 35.4265, "operation": "new", "body_name": "D"})),
+        ("solid.combine", json!({"target": "A", "tools": ["B", "D"], "operation": "join"})),
+        ("solid.move", json!({"bodies": ["A"], "origin": [-49.4, 31.128, -146.778], "axis": [0.69, 0.39, -0.82], "angle": "30.71 deg"})),
+        ("solid.fillet", json!({"edges": [[-43.685201671125874, 34.46573472881463, -129.47283244980383]], "radius": 6.527})),
+        ("solid.chamfer", json!({"edges": [[-46.31845653851519, 56.67825742349546, -129.35429831269786]], "distance": 15.293959971115262})),
+        ("solid.offset_face", json!({"faces": [[-28.094410876025712, 80.60768240555551, -122.75954191011108]], "distance": 2})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let r = 9.939;
+    let d = 15.293959971115262;
+    let arm = 19.878 * 58.387 + 44.439 * 29.997 + PI * r * r / 2.0;
+    let want = 15.636 * (arm + d * d / 2.0 + 2.0 * 64.317) + 19.7905 * PI * r * r + 228.643940964;
+    assert!(rel(volume(&mut s), want) < 1e-8, "{} against {want}", volume(&mut s));
+}
+
 /// The same steps saved by the SolidCraft 0.70.0 release
 /// (`corner-chamfer-past-a-foot-round-then-offset-0.70.0.sc`) open and rebuild with the wall moved.
 #[test]

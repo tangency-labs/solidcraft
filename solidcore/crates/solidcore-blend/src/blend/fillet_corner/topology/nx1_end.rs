@@ -856,7 +856,7 @@ pub(crate) fn rail_passes_side_edge_end(
         tol,
     };
     for edge_id in crate::topology::face::p4::edges(target, s_face, None, false, None)? {
-        if !edge_clear_of_segment(k, target, edge_id, far, &frame)? {
+        if !edge_clear_of_segment(k, target, edge_id, far, &frame, round)? {
             return Ok(None);
         }
     }
@@ -1238,7 +1238,8 @@ fn keeps_to_side(
 ///   touch the line h = 0 (within `err`) anywhere along the segment, not only at W; touching
 ///   is not crossing, and that is all this proves. A fitted B-spline tangent to the line at W
 ///   can pass it there by a part of its fit: it is held to the side within the tolerance instead,
-///   piece by piece ([`keeps_to_side`]), where it does not keep to both. A line from W running along the segment's
+///   piece by piece ([`keeps_to_side`]), where it does not keep to both, and for a `round` only: a
+///   chamfer ended past W there can leave a later face move no way to close. A line from W running along the segment's
 ///   line toward R (its far end within the tolerance of the line, ahead of W) lies on the
 ///   segment and is not clear.
 ///
@@ -1254,6 +1255,7 @@ fn edge_clear_of_segment(
     edge_id: EdgeId,
     far: VertexId,
     frame: &SegmentFrame,
+    round: bool,
 ) -> Result<bool> {
     let Some(curve) = edge::curve(target, edge_id)?.cloned() else {
         return Ok(false);
@@ -1321,6 +1323,10 @@ fn edge_clear_of_segment(
         let below = coords.iter().all(|&(_, h)| h <= err);
         if above || below {
             return Ok(true);
+        }
+        // a chamfer keeps its end at W there
+        if !round {
+            return Ok(false);
         }
         // N tangent to E at W, its curve fitted: the control points beside W can lie past the
         // line by more than the curve does
