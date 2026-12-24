@@ -1351,6 +1351,37 @@ pub(crate) fn ordered_along(cs: Vec<(usize, Vec3)>, axes: [[f64; 3]; 3]) -> Vec<
     order.into_iter().map(|(j, _)| j).collect()
 }
 
+/// The edges the numbered edge name `name` (`…~k`) finds when its pieces are sorted along each
+/// axis in turn: the axis of their widest spread changes with a design's proportions (#37144),
+/// so the edge a saved number meant is one of these. Empty for a name without a number and for
+/// a mesh body.
+pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if b.body.is_mesh() {
+        return out;
+    }
+    let Some((stem, number)) = name.rsplit_once('~') else { return out };
+    let Some(k) = number.parse::<usize>().ok().and_then(|k| k.checked_sub(1)) else { return out };
+    let names = edge_name_index(b);
+    let edges = b.body.edge_faces_and_points();
+    let pieces: Vec<(usize, Vec3)> = names
+        .names
+        .iter()
+        .zip(&edges)
+        .enumerate()
+        .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
+        .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
+        .collect();
+    for axes in WORLD_AXES {
+        if let Some(&i) = ordered_along(pieces.clone(), axes).get(k)
+            && !out.contains(&i)
+        {
+            out.push(i);
+        }
+    }
+    out
+}
+
 /// Each face's centre on its mesh, which only orders the pieces of a face ([`along_spread`]). Saved
 /// designs hold the numbers these centres gave, and where two axes tie the last bits decide them, so
 /// they stay the mesh's: the exact centroids ([`solidcraft_kernel::Body::faces`]) would renumber the
@@ -1425,7 +1456,9 @@ fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usi
         FeatureKind::Sweep { .. } | FeatureKind::Loft { .. } => {
             let sk = match &f.kind {
                 FeatureKind::Sweep { sketch, .. } => Some(*sketch),
-                FeatureKind::Loft { sections, .. } => sections.first().map(|x| x.sketch),
+                // A first section on a flat 3D sketch loop is not in its sketch's plane: its faces
+                // are not found from that plane (#32026).
+                FeatureKind::Loft { sections, .. } => sections.first().filter(|x| x.loop_3d.is_empty()).map(|x| x.sketch),
                 _ => None,
             };
             let Some(ss) = sk.and_then(|k| before.sketch(k.0)) else { return format!("F{fid}:face:{fi}") };
