@@ -448,6 +448,114 @@ fn malformed_outward_frame_queries_are_refused() {
     );
 }
 
+/// `chain_frames_outward` on a single-face sheet edge leaves strictly outward across the edge even
+/// when the paired station lies directly along the sheet's normal (or coincides with the station).
+#[test]
+fn chain_frames_outward_leaves_sheet_outward_for_normal_or_zero_chord() {
+    use solidcore::sweep::section_blend::{chain_frames_outward, ChainStation};
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 20.0, 20.0).unwrap();
+    let right = pick(&k, &b, [20.0, 10.0, 0.0]);
+    for offset in [Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO] {
+        let stations: Vec<ChainStation> = (0..5)
+            .map(|i| {
+                let p = Point3::new(20.0, f64::from(i) * 5.0, 0.0);
+                ChainStation {
+                    chain_edge: 0,
+                    point: p,
+                    toward_point: p + offset,
+                }
+            })
+            .collect();
+        let frames = chain_frames_outward(&k, &b, &[right], false, &stations).unwrap();
+        assert_eq!(frames.len(), 5);
+        for f in &frames {
+            assert!(near(f.leave, Vec3::X, 1e-12), "{offset:?}: {:?}", f.leave);
+            assert!(f.bend.length() <= 1e-12 && f.bend_change.length() <= 1e-12);
+        }
+    }
+}
+
+/// `chain_frames_outward` on a multi-edge solid chain chooses each edge's face by local chord
+/// alignment, breaking ties in favour of the face shared across the whole chain.
+#[test]
+fn chain_frames_outward_picks_shared_top_face_across_multi_edge_u_chain() {
+    use solidcore::sweep::section_blend::{chain_frames_outward, ChainStation};
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 5.0).unwrap();
+    let e_bot = pick(&k, &b, [10.0, 0.0, 5.0]);
+    let e_right = pick(&k, &b, [20.0, 10.0, 5.0]);
+    let e_top = pick(&k, &b, [10.0, 20.0, 5.0]);
+    let chain = [e_bot, e_right, e_top];
+    let stations = [
+        ChainStation {
+            chain_edge: 0,
+            point: Point3::new(10.0, 0.0, 5.0),
+            toward_point: Point3::new(30.0, 0.0, 5.0),
+        },
+        ChainStation {
+            chain_edge: 1,
+            point: Point3::new(20.0, 10.0, 5.0),
+            toward_point: Point3::new(30.0, 10.0, 5.0),
+        },
+        ChainStation {
+            chain_edge: 2,
+            point: Point3::new(10.0, 20.0, 5.0),
+            toward_point: Point3::new(30.0, 20.0, 5.0),
+        },
+    ];
+    let frames = chain_frames_outward(&k, &b, &chain, false, &stations).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert!(
+        near(frames[0].leave, Vec3::new(0.0, -1.0, 0.0), 1e-12),
+        "{:?}",
+        frames[0].leave
+    );
+    assert!(
+        near(frames[1].leave, Vec3::X, 1e-12),
+        "{:?}",
+        frames[1].leave
+    );
+    assert!(
+        near(frames[2].leave, Vec3::Y, 1e-12),
+        "{:?}",
+        frames[2].leave
+    );
+    // Refusals: empty chain, too few stations, out-of-range edge index, non-finite point.
+    assert!(matches!(
+        chain_frames_outward(&k, &b, &[], false, &stations),
+        Err(SolidError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        chain_frames_outward(&k, &b, &chain, false, &stations[..1]),
+        Err(SolidError::InvalidInput { .. })
+    ));
+    let bad_edge = [
+        ChainStation {
+            chain_edge: 9,
+            point: Point3::new(10.0, 0.0, 5.0),
+            toward_point: Point3::new(30.0, 0.0, 5.0),
+        },
+        stations[1],
+    ];
+    assert!(matches!(
+        chain_frames_outward(&k, &b, &chain, false, &bad_edge),
+        Err(SolidError::InvalidInput { .. })
+    ));
+    let bad_nan = [
+        ChainStation {
+            chain_edge: 0,
+            point: Point3::new(f64::NAN, 0.0, 5.0),
+            toward_point: Point3::new(30.0, 0.0, 5.0),
+        },
+        stations[1],
+    ];
+    assert!(matches!(
+        chain_frames_outward(&k, &b, &chain, false, &bad_nan),
+        Err(SolidError::InvalidInput { .. })
+    ));
+}
+
 /// A chain of three legs, 3, 4 and 12 long (19 in all), at 20 stations: one a unit of arc
 /// length apart, so the corners are stations 3 and 7 and the rest lie on the legs at whole
 /// lengths. Every frame leaves as asked, with no bend. Drawn the other way round, the stations

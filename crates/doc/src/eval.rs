@@ -6752,6 +6752,10 @@ fn chain_fingerprint(
     // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
+    // An unaligned Surface Blend leaves each sheet outward across its edge now (#35842), and a
+    // surface blend saves no result family that would refresh it, so a saved one rebuilds once.
+    let outward = matches!(&f.kind, FeatureKind::SurfaceBlend { align: None, .. });
+    let fp = if !rolled_back && !f.suppressed && outward { fp ^ surface_blend_outward_salt() } else { fp };
     // Exact face lookup can change a hole's start/depth or an object limit. Rebuild saved
     // results once rather than retaining the face or depth chosen from the display mesh.
     let exact_pick = match &f.kind {
@@ -6773,6 +6777,15 @@ fn chain_fingerprint(
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
+}
+
+/// The salt an unaligned Surface Blend adds to its fingerprint (#35842): a saved model's old
+/// fingerprint is the new one XOR this.
+#[doc(hidden)]
+pub fn surface_blend_outward_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "surface-blend-outward-35842".hash(&mut h);
+    h.finish()
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.

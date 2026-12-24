@@ -611,6 +611,74 @@ pub fn section_frames_ordered(
     })?
 }
 
+/// One station along an edge chain for [`chain_frames_outward_ordered`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChainStation {
+    /// Index of the edge in the chain slice.
+    pub chain_edge: usize,
+    /// The station point on that edge.
+    pub point: [f64; 3],
+    /// The paired station point on the opposite boundary.
+    pub toward_point: [f64; 3],
+}
+
+/// The outward frames of an edge chain (`edges`, indices into `body`'s record through `order`, or
+/// into the body's own edge list without one) at caller-chosen `stations`
+/// ([`solidcore::sweep::section_blend::chain_frames_outward`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an edge index not in the body; the kernel's refusals
+/// ([`Error::Refused`] in its words for input it refuses, else by their status).
+pub fn chain_frames_outward_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    closed: bool,
+    stations: &[ChainStation],
+) -> Result<Vec<BlendFrame>> {
+    use solidcore::sweep::section_blend::{
+        chain_frames_outward as kernel_frames, ChainStation as KernelStation,
+    };
+    let pt = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let kernel_stations: Vec<KernelStation> = stations
+        .iter()
+        .map(|s| KernelStation {
+            chain_edge: s.chain_edge,
+            point: pt(s.point),
+            toward_point: pt(s.toward_point),
+        })
+        .collect();
+    crate::session::read_body("chain_frames_outward", body, |k, b| {
+        let list = b.edge_list();
+        let mut chain = Vec::new();
+        for &i in edges {
+            let e = match order {
+                Some(order) => crate::order::edge(order, i).ok(),
+                None => list.get(i).copied(),
+            };
+            let Some(e) = e else {
+                return Ok(Err(Error::Argument));
+            };
+            chain.push(e);
+        }
+        Ok(
+            match kernel_frames(k, b, &chain, closed, &kernel_stations) {
+                Ok(frames) => Ok(frames
+                    .into_iter()
+                    .map(|f| BlendFrame {
+                        p: arr(f.p),
+                        leave: arr(f.leave),
+                        bend: arr(f.bend),
+                        bend_change: arr(f.bend_change),
+                    })
+                    .collect()),
+                Err(e) => Err(status(e)),
+            },
+        )
+    })?
+}
+
 /// The frames of a cross-section given by its points in order (the polyline through them), at
 /// `stations` stations of even arc length, leaving along `leave` with no bend
 /// ([`solidcore::sweep::section_blend::point_frames`]): a section for [`loft_blend`] with no

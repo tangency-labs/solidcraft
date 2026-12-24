@@ -1038,17 +1038,53 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     line.stations(count, start, backwards)
 }
 
+/// Outward frames of `body`'s edge `chain` at `stations`, delegating support-face selection and
+/// outward edgeuse-binormal evaluation to solidcore (`chain_frames_outward_ordered`).
+fn outward_frames(body: &Body, chain: &Chain, closed: bool, stations: &[Station], other: &[Station]) -> Result<Vec<Frame>> {
+    #[cfg(test)]
+    if let Some(e) = REFUSE_OUTWARD.with(|r| r.borrow().clone()) {
+        return Err(e);
+    }
+    let form = body.ops_body_result("blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
+    let (ops, order) = &*form;
+    let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let chain_stations: Vec<solidcore_ops::sweep::railed::ChainStation> = stations
+        .iter()
+        .zip(other)
+        .map(|(s, o)| solidcore_ops::sweep::railed::ChainStation { chain_edge: s.edge, point: arr(s.p), toward_point: arr(o.p) })
+        .collect();
+    let frames = solidcore_ops::sweep::railed::chain_frames_outward_ordered(ops, Some(order), &edges, closed, &chain_stations)
+        .map_err(|e| crate::body::ops_failure("blend", e))?;
+    let vec3 = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    Ok(frames.into_iter().map(|f| Frame { p: vec3(f.p), leave: vec3(f.leave), bend: vec3(f.bend), bend_change: vec3(f.bend_change) }).collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A refusal the outward frames give instead of reading the body, so a test can reach the
+    /// fallback to main's frames on chains both build.
+    static REFUSE_OUTWARD: std::cell::RefCell<Option<KernelError>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `e` is a stop rather than a refusal (cancelled, out of fuel), or the cancel token or
+/// the caller's watch asked the work to stop: then no other frames are tried.
+fn stopped(e: &KernelError) -> bool {
+    matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+}
+
 /// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves
-/// and arrives at are the faces the chains bound (along each edge, the best-facing one), and each
-/// side repeats that surface up to its requested continuity. Each side leaves its face square to
-/// the chain, on the side towards the other chain, so the blend carries the face on past its edge
-/// and its ends meet faces that run square to the chains without a corner. Two closed chains blend
-/// station to station from their seams — `seam` (a point on each chain) when given, otherwise the
-/// pairing that keeps the blend from twisting; a closed chain does not blend to an open one.
-/// `align` sets the direction each side leaves in instead (points in world space, projected into
-/// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
-/// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
-/// boundaries to the input chains.
+/// and arrives at are the faces the chains bound (along each edge, the sole bounding face or the
+/// one leaving furthest towards the opposite boundary), and each side repeats that surface up to
+/// its requested continuity. Without `align`, each side leaves its face outward across the chain
+/// (`-evaluate_binormal`), so the blend carries the face on past its edge even for parallel sheets
+/// or curved chains whose outward direction turns past 90°. Two closed chains blend station to
+/// station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
+/// that keeps the blend from twisting; a closed chain does not blend to an open one. `align` sets
+/// the direction each side leaves in instead (points in world space, projected into the face);
+/// `crown` how full each side is; `stitch` sews the blend to its two bodies where their boundaries
+/// meet. The reply's `gap`, if any, is the largest sampled distance from the blend boundaries to
+/// the input chains.
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
     a: &Body,
@@ -1068,29 +1104,47 @@ pub fn blend_between(
     let chain_a = chain(a, picks_a)?;
     let chain_b = chain(b, picks_b)?;
     let (line_a, line_b) = (ChainLine::of(a, &chain_a)?, ChainLine::of(b, &chain_b)?);
-    let (record_a, record_b) = (a.record(), b.record());
     if line_a.closed != line_b.closed {
         return Err(KernelError::Invalid("a closed chain blends only to a closed chain, and an open one only to an open one".into()));
     }
-    let (mid_a, mid_b) = (line_a.middle()?, line_b.middle()?);
-    let (leave_a, leave_b) = match align {
-        Some([p, q]) => (
-            (p - mid_a).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?,
-            (q - mid_b).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?,
-        ),
-        None => (
-            (mid_b - mid_a).normalized().ok_or_else(|| KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into()))?,
-            (mid_a - mid_b).normalized().ok_or_else(|| KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into()))?,
-        ),
-    };
-    let faces_a = support_faces(record_a, &chain_a, leave_a, a.size())?;
-    let faces_b = support_faces(record_b, &chain_b, leave_b, b.size())?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
     let stations_a = line_a.stations(samples, start_a, backwards_a)?;
     let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
-    let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
-    let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
-    let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
+    let (frames_a, frames_b) = match align {
+        Some([p, q]) => {
+            let (mid_a, mid_b) = (line_a.middle()?, line_b.middle()?);
+            let leave_a = (p - mid_a).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?;
+            let leave_b = (q - mid_b).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?;
+            let faces_a = support_faces(a.record(), &chain_a, leave_a, a.size())?;
+            let faces_b = support_faces(b.record(), &chain_b, leave_b, b.size())?;
+            (
+                frames_on(a.record(), &faces_a, &stations_a, &line_a, Leave::Along(leave_a))?,
+                frames_on(b.record(), &faces_b, &stations_b, &line_b, Leave::Along(leave_b))?,
+            )
+        }
+        None => {
+            let outward = outward_frames(a, &chain_a, line_a.closed, &stations_a, &stations_b)
+                .and_then(|fa| Ok((fa, outward_frames(b, &chain_b, line_b.closed, &stations_b, &stations_a)?)));
+            match outward {
+                Ok(frames) => frames,
+                Err(e) if stopped(&e) => return Err(e),
+                // Whatever the outward frames refuse, the frames main built the blend from
+                // (#35842 review): nothing main built becomes a refusal.
+                Err(_) => {
+                    let (mid_a, mid_b) = (line_a.middle()?, line_b.middle()?);
+                    let coincide = || KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into());
+                    let leave_a = (mid_b - mid_a).normalized().ok_or_else(coincide)?;
+                    let leave_b = (mid_a - mid_b).normalized().ok_or_else(coincide)?;
+                    let faces_a = support_faces(a.record(), &chain_a, leave_a, a.size())?;
+                    let faces_b = support_faces(b.record(), &chain_b, leave_b, b.size())?;
+                    (
+                        frames_on(a.record(), &faces_a, &stations_a, &line_a, Leave::Across(leave_a))?,
+                        frames_on(b.record(), &faces_b, &stations_b, &line_b, Leave::Across(leave_b))?,
+                    )
+                }
+            }
+        }
+    };
     let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
     let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
     // The blend's face is new to the operation over `[a, b]`.

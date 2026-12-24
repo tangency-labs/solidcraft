@@ -5782,8 +5782,12 @@ pub fn evaluate_binormal_uv(
 }
 
 /// The same evaluation with edits deferred until a trim or face cache needs to be built.
+///
+/// # Errors
+///
+/// As [`evaluate_binormal`].
 #[allow(clippy::too_many_lines)]
-pub(crate) fn evaluate_binormal_in(
+pub fn evaluate_binormal_in(
     k: &Kernel,
     brep: &mut LazyBrep<'_>,
     eu: EdgeuseId,

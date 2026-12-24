@@ -1248,23 +1248,7 @@ impl Walk {
             } else {
                 t
             };
-            let span = (ivl.max() - ivl.min()).abs();
-            let end_tol = 1e-12 * span.max(1.0);
-            let along_in_edge = if t <= ivl.min() + end_tol {
-                curve
-                    .evaluate(k, ivl.min(), 1, true, true)
-                    .ok()
-                    .and_then(|d| d.get(1).copied())
-                    .and_then(|v| v.unitize().ok())
-            } else if t >= ivl.max() - end_tol {
-                curve
-                    .evaluate(k, ivl.max(), 1, false, true)
-                    .ok()
-                    .and_then(|d| d.get(1).copied())
-                    .and_then(|v| (-v).unitize().ok())
-            } else {
-                None
-            };
+            let along_in_edge = along_in_edge(k, curve, ivl, t);
             out.push(Station {
                 edge: run.edge,
                 t,
@@ -1289,8 +1273,36 @@ impl Walk {
     }
 }
 
+/// At an end of the edge `curve` over `ivl`, the unit direction along the edge into it, `None`
+/// anywhere else on it: what [`SpanSide::Material`] takes at a parameter `t` of the edge.
+#[doc(hidden)]
+#[must_use]
+pub fn along_in_edge(
+    k: &crate::kernel::Kernel,
+    curve: &crate::curve::curve::Curve,
+    ivl: &crate::geom::extent1d::Extent1d,
+    t: f64,
+) -> Option<Vec3> {
+    let end_tol = 1e-12 * (ivl.max() - ivl.min()).abs().max(1.0);
+    let along = |t: f64, from_start: bool| {
+        curve
+            .evaluate(k, t, 1, from_start, true)
+            .ok()
+            .and_then(|d| d.get(1).copied())
+    };
+    if t <= ivl.min() + end_tol {
+        along(ivl.min(), true).and_then(|v| v.unitize().ok())
+    } else if t >= ivl.max() - end_tol {
+        along(ivl.max(), false).and_then(|v| (-v).unitize().ok())
+    } else {
+        None
+    }
+}
+
+/// Which side of a knot [`frame_at`] reads the support face's derivatives on.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq)]
-enum SpanSide {
+pub enum SpanSide {
     /// Evaluate derivatives on the span `leave` enters (`section_frames`).
     Outgoing,
     /// Evaluate derivatives on the support face's material span (`section_frames_outward`):
@@ -1302,7 +1314,12 @@ enum SpanSide {
 
 /// The frame at `p` on `surf` leaving along `leave`'s part in the tangent plane
 /// ([`section_frames`]).
-fn frame_at(
+///
+/// # Errors
+/// `InvalidInput` when `p` has no foot on `surf`, `surf` is singular at the foot, or `leave` is
+/// normal to `surf` there; those of surface projection and evaluation.
+#[doc(hidden)]
+pub fn frame_at(
     k: &crate::kernel::Kernel,
     surf: &Surface,
     p: Point3,
