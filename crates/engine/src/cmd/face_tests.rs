@@ -2275,3 +2275,92 @@ fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
         assert!((got - want).abs() < 1e-6, "{key}: {got} vs {want}");
     }
 }
+
+/// Every body's volume and the height of its centre of mass, after `s` is computed again without a
+/// failed feature.
+fn volumes_and_heights(s: &mut Session) -> std::collections::BTreeMap<String, [f64; 2]> {
+    run(s, "timeline.compute_all", json!({}));
+    let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
+    assert_eq!(failed, Vec::<String>::new());
+    let measured = run(s, "inspect.measure", json!({}));
+    let number = |v: &Value| v.as_f64().unwrap();
+    let bodies = measured["bodies"].as_array().unwrap().iter();
+    bodies.map(|b| (b["name"].as_str().unwrap().to_owned(), [number(&b["volume_mm3"]), number(&b["center_of_mass"][2])])).collect()
+}
+
+fn two_sided_caps_design() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-sided-caps-0.18.2.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// What `two-sided-caps-0.18.2.sc` holds: 20 x 20 posts, each a two-sided extrude with both caps on
+/// one side of its sketch. From the sketch plane a pin of radius 1 goes up to the cap at -33 of
+/// `Split` (a 4 wide slot cuts it in two) and of `Grooved` (the slot goes from -34.5 up). `Shelled`,
+/// 38 to 42, has 1 mm walls and is open at 38. `Rounded`, -36 to -33, has a round of 0.5 on an edge
+/// at -33.
+fn check_two_sided_caps(s: &mut Session) {
+    let found = volumes_and_heights(s);
+    let shelled = 1600.0 - 18.0 * 18.0 * 3.0;
+    let rounded = 1200.0 - (1.0 - PI / 4.0) * 0.25 * 20.0;
+    for (body, volume, height) in [
+        ("Pin to split", 33.0 * PI, Some(-16.5)),
+        ("Pin to grooved", 33.0 * PI, Some(-16.5)),
+        ("Shelled", shelled, Some((1600.0 * 40.0 - 18.0 * 18.0 * 3.0 * 39.5) / shelled)),
+        ("Rounded", rounded, None),
+    ] {
+        let [got, at] = found[body];
+        assert!((got - volume).abs() < 1e-6 * volume, "{body}: {got} mm³, not {volume}");
+        assert!(height.is_none_or(|height| (at - height).abs() < 1e-6), "{body}: its centre is at {at}, not {height:?}");
+    }
+    // the round takes material at -33, above the middle of the post
+    assert!(found["Rounded"][1] < -34.5, "{:?}", found["Rounded"]);
+}
+
+/// #37119: 0.18.2 gave both caps of such an extrude one name, `F2:bottom#1` and `F2:bottom#2`. They
+/// are `F2:bottom` and `F2:top` now. The shell and the round failed on open, and the pins went to
+/// the other cap, 3 mm longer, without a word.
+#[test]
+fn a_0_18_2_design_finds_the_cap_it_picked_of_two_with_one_name() {
+    check_two_sided_caps(&mut two_sided_caps_design());
+}
+
+/// The same caps told apart by the faces around them alone, as 0.18.2 named them where those differ.
+#[test]
+fn two_caps_with_one_old_name_are_told_apart_by_the_point_picked() {
+    let mut s = two_sided_caps_design();
+    let mut renamed = 0;
+    for f in &mut std::sync::Arc::make_mut(&mut s.doc).features {
+        for name in &mut f.face_names {
+            let without = name.replace("#2#[", "#[");
+            renamed += usize::from(without != *name);
+            *name = without;
+        }
+    }
+    assert_eq!(renamed, 2, "the two pins");
+    s.refresh();
+    check_two_sided_caps(&mut s);
+}
+
+/// A cap picked today keeps to its name when an edit moves the other cap to where it was picked:
+/// the post 38 to 42 becomes 42 to 46, and the pin up to its upper cap goes from 42 to 46.
+#[test]
+fn a_cap_picked_today_is_not_taken_for_the_other_one() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let post = json!({"sketch": "Outline", "distance": 42, "distance2": -38, "operation": "new", "name": "Post", "body_name": "Post"});
+    run(&mut s, "solid.extrude", post);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pin = json!({"sketch": "Circle", "distance": 10, "to": [5, 0, 42], "operation": "new", "name": "Pin", "body_name": "Pin"});
+    run(&mut s, "solid.extrude", pin);
+    for (distances, height) in [([42, -38], 42.0), ([46, -42], 46.0)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"distance": distances[0], "distance2": distances[1]}}));
+        let [got, _] = volumes_and_heights(&mut s)["Pin"];
+        assert!((got - height * PI).abs() < 1e-6 * got, "{got} mm³, not {}", height * PI);
+    }
+}
