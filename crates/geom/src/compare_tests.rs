@@ -145,11 +145,13 @@ fn compare_until_stops_without_running_unstarted_work() {
 #[test]
 fn line_volume_measures_what_the_crossings_bound() {
     let region = Aabb3 { min: Vec3::new(0.0, 0.0, 7.0), max: Vec3::new(10.0, 10.0, 11.0) };
-    let crossings = |at: Vec3, axis: usize| -> Option<[Vec<(f64, i8)>; 2]> {
+    let through = |at: &[Vec3], top: f64| -> Vec<Crossed> {
+        let within = |p: &Vec3| (0.0..=10.0).contains(&p.x) && (0.0..=10.0).contains(&p.y);
+        at.iter().map(|p| Some(if within(p) { vec![(0.0, 1), (top, -1)] } else { Vec::new() })).collect()
+    };
+    let crossings = |at: &[Vec3], axis: usize| -> Option<[Vec<Crossed>; 2]> {
         assert_eq!(axis, 2);
-        let within = (0.0..=10.0).contains(&at.x) && (0.0..=10.0).contains(&at.y);
-        let through = |top: f64| if within { vec![(0.0, 1), (top, -1)] } else { Vec::new() };
-        Some([through(10.0), through(8.0)])
+        Some([through(at, 10.0), through(at, 8.0)])
     };
     let a = line_volume(&region, Side::OnlyInA, 400, &|| false, &crossings).unwrap();
     assert!((a.volume - 200.0).abs() < 1e-9, "{a:?}");
@@ -159,9 +161,30 @@ fn line_volume_measures_what_the_crossings_bound() {
     let b = line_volume(&region, Side::OnlyInB, 400, &|| false, &crossings).unwrap();
     assert_eq!(b.volume, 0.0, "{b:?}");
     // A line the crossings cannot follow is left out and counted.
-    let lost = line_volume(&region, Side::OnlyInA, 400, &|| false, &|at, axis| if at.x < 5.0 { None } else { crossings(at, axis) }).unwrap();
+    let half = |at: &[Vec3], axis: usize| {
+        let [mut a, b] = crossings(at, axis)?;
+        a.iter_mut().zip(at).filter(|(_, p)| p.x < 5.0).for_each(|(line, _)| *line = None);
+        Some([a, b])
+    };
+    let lost = line_volume(&region, Side::OnlyInA, 400, &|| false, &half).unwrap();
     assert!((lost.volume - 100.0).abs() < 1e-9 && lost.lines.skipped == 200, "{lost:?}");
     assert!(line_volume(&region, Side::OnlyInA, 400, &|| true, &crossings).is_none());
+    assert!(line_volume(&region, Side::OnlyInA, 400, &|| false, &|_, _| None).is_none());
+}
+
+/// A line along each axis enters a box through its low side and leaves through its high side, and
+/// a line beside the box does not meet it.
+#[test]
+fn a_line_enters_a_mesh_on_one_side_and_leaves_on_the_other() {
+    let (lo, hi) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 22.0, 33.0));
+    let tree = TriangleTree::new(&cuboid(lo, hi));
+    let at = Vec3::new(4.0, 5.0, 7.0);
+    for (axis, ends) in [(0, (1.0, 11.0)), (1, (2.0, 22.0)), (2, (3.0, 33.0))] {
+        let mut met = tree.crossings(at, axis);
+        met.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(met, [(ends.0, 1), (ends.1, -1)], "axis {axis}");
+    }
+    assert!(tree.crossings(Vec3::new(0.0, 5.0, 7.0), 2).is_empty());
 }
 
 /// Samples of two surfaces make the regions as meshes do: a 10 mm cube `a` sampled on its top, and
@@ -213,6 +236,11 @@ fn compare_samples_find_the_material_only_one_body_has() {
     let flat = top(0, &|_| 0.0);
     let same = compare_samples(&flat, &flat, 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
     assert!(same.regions.is_empty() && same.unlisted == 0);
+    // Points whose side cannot be told deviate all the same: in no region, but counted. `a`'s
+    // 64 points over the pocket, and `b`'s 64 on its floor and 4 × 64 on its walls.
+    let untold = |_: bool, at: &[Vec3]| Some(vec![None; at.len()]);
+    let c = compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
+    assert_eq!((c.regions.len(), c.unlisted, c.unplaced, c.a_to_b.max), (0, 0, 64 + 64 + 256, 2.0));
     // A classification that gives up stops the comparison.
     assert!(compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &|_, _| None).is_none());
 }

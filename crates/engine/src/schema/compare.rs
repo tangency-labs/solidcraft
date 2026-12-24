@@ -177,8 +177,9 @@ pub struct Comparison {
     /// Regions beyond `max_regions`, counted but not measured.
     pub unlisted_regions: usize,
     /// What makes the comparison less certain: a body with faces that couldn't be read (the
-    /// comparison reads its surface without them), a cut that couldn't be made or was stopped (after 30 s or
-    /// at its work budget), a body that encloses no volume.
+    /// comparison reads its surface without them), points that couldn't be measured or whose side the
+    /// kernel couldn't tell, a cut that couldn't be made or was stopped (after 30 s or at its work
+    /// budget), a body that encloses no volume.
     pub warnings: Vec<String>,
     /// How the surfaces were sampled.
     pub sampling: Sampling,

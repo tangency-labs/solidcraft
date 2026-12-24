@@ -280,7 +280,7 @@ fn moved_hole() -> Session {
 
 /// #22140 / #24537: a cut that runs past its work budget (two sweeps of one path a tenth of a
 /// millimetre apart kept the kernel busy for minutes, then often failed) is stopped and falls back
-/// to the mesh line-sampled volume estimate (`measured_by: "sampled"`). The other side's cut,
+/// to the volume estimated along lines (`measured_by: "sampled"`). The other side's cut,
 /// within its budget, still measures its own exactly (`measured_by: "boolean"`). A budget of one
 /// check stops a cut at its first, the same on every machine, so the test needs no slow geometry.
 #[test]
@@ -637,15 +637,31 @@ fn faces_the_comparison_could_not_read_make_a_warning() {
     let points = (r["sampling"]["points_a"].as_i64(), r["sampling"]["points_b"].as_i64());
     assert!(points.0 == points.1 && points.0.is_some_and(|n| (18_744..=19_438).contains(&n)), "{r}");
     assert_eq!(f(&r["sampling"]["spacing_mm"]), 0.5, "{r}");
-    assert!(super::warnings([("A", 0), ("A (2)", 0)]).is_empty());
+    let faces = |faces: usize| super::Gaps { faces, points: 0 };
+    assert!(super::warnings([("A", faces(0)), ("A (2)", faces(0))], 0).is_empty());
     assert_eq!(
-        super::warnings([("A", 1), ("A (2)", 2)]),
+        super::warnings([("A", faces(1)), ("A (2)", faces(2))], 0),
         [
             "`A`: one of its faces could not be read, so the comparison reads its surface without them and the regions near them are unreliable",
             "`A (2)`: 2 of its faces could not be read, so the comparison reads its surface without them and the regions near them are unreliable",
         ]
     );
-    assert_eq!(super::warnings([("A", 0), ("A (2)", 3)]).len(), 1);
+    assert_eq!(super::warnings([("A", faces(0)), ("A (2)", faces(3))], 0).len(), 1);
+}
+
+/// Points the kernel could not measure, and deviating points whose side it could not tell, are
+/// said in a warning each. A comparison that left deviating points out of its regions is not
+/// "identical" though it has no region: the surfaces do lie further apart than the tolerance there.
+#[test]
+fn points_left_out_are_said_and_a_deviation_in_no_region_is_not_identical() {
+    let w = super::warnings([("A", super::Gaps { faces: 0, points: 3 }), ("B", super::Gaps::default())], 4);
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].starts_with("`A`: ") && w[0].contains("could not be measured at 3 point(s)"), "{w:?}");
+    assert!(w[1].contains("further apart than the tolerance at 4 point(s)"), "{w:?}");
+    let same = solidcraft_geom::compare::Comparison::default();
+    assert!(super::is_identical(&same));
+    assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unplaced: 1, ..same.clone() }));
+    assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unlisted: 1, ..same }));
 }
 
 /// Insert `stl` (an ASCII STL file's text) as a mesh body; its name.
