@@ -317,12 +317,11 @@ pub(super) enum Through {
 /// checked on its own on the body the one before left, with the timeline's earlier bodies for the
 /// faces that body still has ([`with_earlier`]). `None` where there is only one, where one does
 /// not heal, or where a step makes a face that comes from none of the body's (the flat end of a
-/// later round that could not run on round the sharp corner); a stop is passed on.
+/// later round that could not run on round the sharp corner) or parts the body's skin; a stop is
+/// passed on.
 pub(super) fn heal_round_by_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
-    // Not for the steps of [`heal_through_later_round`]: its selection is taken off whole.
-    if INSIDE.with(std::cell::Cell::get) {
-        return Ok(None);
-    }
+    // Also inside [`heal_through_later_round`], where another later round still holds one of the
+    // rounds once the first is off. It ends: each step has fewer rounds to take off.
     let rounds = apart(rec, del);
     if rounds.len() < 2 {
         return Ok(None);
@@ -353,9 +352,19 @@ pub(super) fn heal_round_by_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>
         if (0..healed.face_count()).any(|g| traced_face(&[history], g).is_none()) {
             return Ok(None);
         }
+        // (a cut that opened only in the round: its faces run on to meet each other alone, a
+        // closed skin through the walls instead of a cut into them, which checks valid, #38572)
+        if pieces(&healed) > pieces(&current) {
+            return Ok(None);
+        }
         current = healed;
     }
     Ok(passes(&current, stopped)?.then_some(current))
+}
+
+/// How many pieces the skin of `body` is in: groups of faces that edges join.
+fn pieces(body: &Body) -> usize {
+    crate::surface_extend::connected_faces(body.record()).len()
 }
 
 /// The faces of `del` in groups with no corner in common, the group with the lowest face first.
