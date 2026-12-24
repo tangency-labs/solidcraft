@@ -3086,6 +3086,72 @@ fn inner_outlines(b: &Brep) -> Result<usize> {
     Ok(inner)
 }
 
+/// The holes and pins of a body, read before a move: the walls beside its inner outlines and its
+/// Euler number (`V - E + 2F - L`), which a hole right through takes 2 from.
+struct Holes {
+    walls: Vec<Option<holes::Cylinder>>,
+    euler: isize,
+}
+
+impl Holes {
+    fn of(k: &Kernel, b: &Brep) -> Result<Self> {
+        let mut walls = Vec::new();
+        let mut seen = BTreeSet::new();
+        for f in crate::topology::brep::p1::faces(b, None)? {
+            let outer = crate::topology::face::p2::outer_loops(b, f)?;
+            for l in crate::topology::face::p2::loops(b, f, false, None)? {
+                if outer.contains(&l) {
+                    continue;
+                }
+                for e in crate::topology::loopuse::loop_edges(b, l)?
+                    .into_iter()
+                    .flatten()
+                {
+                    for wall in edge::faces(b, e, None)? {
+                        if wall != f && seen.insert(wall) {
+                            walls.push(holes::cylinder_of(k, b, wall, b.tolerance())?);
+                        }
+                    }
+                }
+            }
+        }
+        let euler = euler_number(b)?;
+        Ok(Self { walls, euler })
+    }
+
+    /// Whether `b`, the body after the move, surely has them all: as many handles, and each wall
+    /// still there. An outline can go without its hole: a hole that opened inside a round's face
+    /// opens over the round's edge. A wall that is no cylinder is not looked for, and counts as gone.
+    fn all_in(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+        if euler_number(b)? != self.euler {
+            return Ok(false);
+        }
+        let mut there = Vec::new();
+        for f in crate::topology::brep::p1::faces(b, None)? {
+            there.extend(holes::cylinder_of(k, b, f, b.tolerance())?);
+        }
+        let stays = |wall: &holes::Cylinder| {
+            there
+                .iter()
+                .any(|now| holes::same_cylinder(wall, now, b.tolerance()))
+        };
+        Ok(self
+            .walls
+            .iter()
+            .all(|wall| wall.as_ref().is_some_and(stays)))
+    }
+}
+
+/// `V - E + 2F - L` of `b`'s vertices, edges, faces and loops.
+fn euler_number(b: &Brep) -> Result<isize> {
+    use crate::topology::brep::p1;
+    let mut sum = p1::vertices(b, None)?.len() as isize - p1::edges(b, None)?.len() as isize;
+    for f in p1::faces(b, None)? {
+        sum += 2 - crate::topology::face::p2::loops(b, f, false, None)?.len() as isize;
+    }
+    Ok(sum)
+}
+
 /// Whether `e`, or the error of a stage it comes from, is an offset face's loops crossing.
 fn loops_crossed(e: &SolidError) -> bool {
     std::iter::successors(Some(e), |e| e.cause())
@@ -5601,8 +5667,8 @@ impl OffsetFacesExecutive {
     /// rounds left where they are ([`TrimmedRounds::Stay`]). A lug's round tip made by joining a
     /// cylinder follows the lug's side; where it cannot be taken off (the sides meet far away, or
     /// a bore cuts it), or would take the tip past a hole in it, which would be gone, the moved side
-    /// cuts it instead. That failing too, a refused first try stands; one that was made without a
-    /// hole of the part is no answer, and the second's refusal is given (#39074).
+    /// cuts it instead. That failing too, the first try stands, unless it was made without a hole of
+    /// the part ([`Holes::all_in`]): that is no answer, and the second's refusal is given (#39074).
     ///
     /// # Errors
     ///
@@ -5616,13 +5682,18 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         self.inward = distance < 0.0;
         self.trimmed = TrimmedRounds::Follow;
-        let holes = inner_outlines(b)?;
-        // (`true`: made, but with a hole of the part gone)
+        let outlines = inner_outlines(b)?;
+        let holes = Holes::of(k, b)?;
+        // whether it was made with every hole of the part, where it has fewer outlines
+        let mut sound = false;
+        // (`true`: made, but with fewer outlines)
         let first = b.with_rollback(
             |b| {
                 self.offset_faces_editing(k, b, faces, distance)?;
                 let can_stay = self.trimmed == TrimmedRounds::Met && self.inward;
-                Ok(can_stay && inner_outlines(b)? < holes)
+                let fewer = can_stay && inner_outlines(b)? < outlines;
+                sound = fewer && holes.all_in(k, b)?;
+                Ok(fewer)
             },
             |r| matches!(r, Ok(false)),
         );
@@ -5646,6 +5717,11 @@ impl OffsetFacesExecutive {
         match (second, first) {
             (Err(e), Some(first)) if !e.is_unported_or_cancelled() => {
                 self.stand_by(first, refusal, reason, followed)
+            }
+            (Err(e), None) if sound && !e.is_unported_or_cancelled() => {
+                self.refusal = OffsetFacesRefusal::None;
+                self.reason.clear();
+                self.offset_faces_editing(k, b, faces, distance)
             }
             (r, _) => r,
         }
