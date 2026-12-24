@@ -377,7 +377,7 @@ fn a_pick_that_heals_alone_adds_no_faces() {
 /// the integral of sqrt(130^2 - t^2) from -36 to 36, less 96 x 72. It is 16 deep in an 80 x 20 x 50 block.
 #[test]
 fn a_round_beside_a_floor_split_by_a_longer_sheet_heals_to_a_body_that_measures() {
-    let under_arc = 36.0 * (130.0_f64 * 130.0 - 36.0 * 36.0).sqrt() + 130.0 * 130.0 * (36.0_f64 / 130.0).asin();
+    let under_arc = 36.0 * (130.0_f64 * 130.0 - 36.0 * 36.0).sqrt() + 130.0 * 130.0 * cad_geom::det::asin(36.0 / 130.0);
     let sharp = 80.0 * 20.0 * 50.0 - 16.0 * (under_arc - 96.0 * 72.0);
     for radius in [1, 2, 3, 5] {
         let mut s = crate::session();
