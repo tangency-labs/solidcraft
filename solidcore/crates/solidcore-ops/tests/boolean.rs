@@ -20134,6 +20134,80 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
 
+/// A 100 x 80 x 20 slab whose top edge along y = 40 has a curvature-continuous round of 5, and
+/// whose end at x = 0 then has a rolling round of 3 along its top, over that round's end and down
+/// the side. Both rounds leave the top (z = 20) tangentially, at y = 35 and at x = 3, and the
+/// patch where the end's round runs over the side's touches the top at their corner (3, 35, 20).
+fn slab_rounded_over_a_curvature_round() -> Body {
+    let slab = make_box([0.0, -40.0, 0.0], [100.0, 80.0, 20.0]).unwrap();
+    let side = common::edge_at(&slab, [50.0, 40.0, 20.0]);
+    blend(
+        &slab,
+        Blend::Curvature,
+        &[side],
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    // (the point beside the side round's end section is near it, not on it)
+    let end = [
+        common::edge_at(&slab, [0.0, 0.0, 20.0]),
+        common::nearest_edge(&slab, [0.0, 38.5, 18.5]),
+        common::edge_at(&slab, [0.0, 40.0, 7.5]),
+    ];
+    blend(&slab, Blend::Round, &end, &[3.0], &[], Corners::Filled).unwrap();
+    slab
+}
+
+/// solidcore#3747: a block standing on a rounded slab, its bottom in the plane of the slab's top
+/// and reaching past the tangent lines of both rounds. The corner patch is tangent to that plane
+/// at the corner (3, 35, 20), and its fit rises 3e-10 over it beside the corner: the plane cut a
+/// sliver 0.011 long and 7.5e-5 wide off the patch, and the union was refused ("the union deleted
+/// a face and the solid it bounded merged into the outside"). It built while the block stopped
+/// short of the end's round (x >= 3).
+///
+/// The block meets the slab only in the plane z = 20: the union is the two together, the slab's
+/// volume and the block's own (50 - x) (y + 20) 30. The slab keeps its 10 faces (six sides, two
+/// rounds of the end, the side's round and the patch), and the block brings its top, its four
+/// sides and the part of its bottom that hangs past the slab's flat top: 16. A cut with the block
+/// takes nothing, and leaves the slab's 10 faces whole.
+#[test]
+fn a_block_past_two_rounds_at_a_slabs_corner_joins() {
+    all_fixes();
+    for (x, y) in [(1.0, 38.0), (-5.0, 38.0), (-5.0, 45.0), (3.5, 38.0)] {
+        let slab = slab_rounded_over_a_curvature_round;
+        let block = || make_box([x, -20.0, 20.0], [50.0 - x, y + 20.0, 30.0]).unwrap();
+        let alone = volume(&slab());
+        assert_eq!(slab().counts().unwrap()[0], 10);
+        let added = (50.0 - x) * (y + 20.0) * 30.0;
+        for (what, a, b) in [
+            ("slab and block", slab(), block()),
+            ("block and slab", block(), slab()),
+        ] {
+            let what = format!("{what}, {x} {y}");
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+                .unwrap();
+            let got = volume(&u) - alone;
+            assert!((got - added).abs() <= 1e-2, "{what}: {got} {added}");
+            assert_eq!(u.counts().unwrap()[0], 16, "{what}");
+            assert!(u.is_manifold_solid().unwrap(), "{what}");
+            assert_eq!(u.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+        }
+        let d = boolean(slab(), block(), BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{x} {y}: {e}"))
+            .unwrap();
+        assert!((volume(&d) - alone).abs() <= 1e-2, "{x} {y}");
+        assert_eq!(
+            d.counts().unwrap()[0],
+            10,
+            "{x} {y}: a cut that takes nothing"
+        );
+        assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{x} {y}");
+    }
+}
+
 /// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
 /// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
 /// and both—just as they do at 60 mm and 0.6 mm, and crossed cylinders must also union,

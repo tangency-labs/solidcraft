@@ -48,6 +48,29 @@
 //! interval of the intersection ending there other than the run's own (PROVEN by the
 //! checks: a junction on any other edge, or outside its piece, refuses the run).
 //!
+//! **A corner.** The strip may also have no edge E at all (tangency-labs/solidcore#3747).
+//! Where A meets B only at a vertex X of A, and a face at X is B's coincident piece (the
+//! corner patch where a round over a slab's end runs over a curvature-continuous round of
+//! its side: both rounds are tangent to the slab's top there), A is tangent to B at X and
+//! lies within the tolerance of it over a whole corner beside X. A's surface is known only
+//! to its fit there, and a fit that rises over B by far less than the tolerance (MEASURED
+//! 3e-10) makes the marching find a curve C from X to a point J on A's edge N at X, 0.0112
+//! along it, which cuts a sliver 7.5e-5 wide off A. Within the tolerance A meets B at X
+//! alone: X is imprinted on B by the coincident pair, and C is dropped. The region is
+//! bounded by C and N's piece from X to J (or, where C starts on another edge N0 of A at X,
+//! by N0's piece, C and N's piece), and the certificate below decides it with E's trim
+//! left out: the pieces close at X, one vertex, by identity. A curve that leaves the
+//! corner past the tolerance on either side of B is a crossing, and stays.
+//!
+//! So is a curve the tolerance alone cannot tell from that sliver. This rule holds only
+//! where B's surface passes through X itself, within the rounding of reading it
+//! ([`passes_through`]). With B δ below X, δ within the tolerance, the whole corner is still
+//! within the tolerance of B, yet the curve on A is a real part of the crossing: it joins
+//! the curves B makes on the faces beside A, about √(2rδ) from X on a face of radius r
+//! (7.7e-4 for δ = 1e-7 on a round of 3), and those end on it. Dropped, they end on
+//! nothing and the union is refused. Whether the fit's sliver is there or not, such a B is
+//! left as it was found.
+//!
 //! The decision is a certificate over A's strip, not a sample. A's surface `S` is its net
 //! (a B-spline face's own surface, or a blend's or sweep's certified net) plus the net's
 //! certified distance from its definition, `ε` (0 for a plain B-spline face). The strip is
@@ -139,6 +162,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::geom::Rectangle;
+use crate::nurbs::math::gamma;
 use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::nurbs::srf_basic::Surface as NurbSurface;
 use crate::nurbs::srf_tool::p1::{extract_patch, snap as patch_snap};
@@ -552,6 +576,17 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             };
             match x_on {
                 XOn::Vertex(x) => {
+                    if self.corner(k, brep, b, fa, x, far)? {
+                        out.push(Candidate {
+                            chain: Vec::new(),
+                            x,
+                            v: x,
+                            far,
+                            t: [tx, tn],
+                            e_at_x: None,
+                            near: None,
+                        });
+                    }
                     for e in vertex::edges(b, x, Some(fa))? {
                         k.check_cancelled(OP)?;
                         if let Some((chain, v)) = self.beside(k, brep, b, fa, e, x, far)? {
@@ -592,9 +627,23 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                             }
                             continue;
                         }
+                        if matches!(far, Far::Edge(n, _) if n == e) {
+                            continue;
+                        }
+                        if self.corner(k, brep, b, fa, x, far)? {
+                            out.push(Candidate {
+                                chain: Vec::new(),
+                                x,
+                                v: x,
+                                far,
+                                t: [tx, tn],
+                                e_at_x: None,
+                                near: Some((e, te)),
+                            });
+                        }
                         for g in vertex::edges(b, x, Some(fa))? {
                             k.check_cancelled(OP)?;
-                            if g == e || matches!(far, Far::Edge(n, _) if n == e) {
+                            if g == e {
                                 continue;
                             }
                             if let Some((chain, v)) = self.beside(k, brep, b, fa, g, x, far)? {
@@ -682,6 +731,35 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         }
     }
 
+    /// Whether the curve may cut off A's corner at `x` (module docs, "A corner"): its far
+    /// end lies on an edge N of A that ends at `x`, and a face at `x` is coincident with B
+    /// in this intersection, whose pair imprints `x` on B.
+    fn corner(
+        &self,
+        k: &Kernel,
+        brep: &impl IntersectorBrepP2<O>,
+        b: &Brep,
+        fa: FaceId,
+        x: VertexId,
+        far: Far,
+    ) -> Result<bool> {
+        let Far::Edge(n, _) = far else {
+            return Ok(false);
+        };
+        if end_at(edge::start_vertex(b, n)?, edge::end_vertex(b, n)?, x).is_none() {
+            return Ok(false);
+        }
+        for e in vertex::edges(b, x, None)? {
+            k.check_cancelled(OP)?;
+            for f in edge::faces(b, e, None)? {
+                if f != fa && self.coincident_with_b(brep, b, f) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether edge `e` of A meets A once and its neighbour across it is a face coincident
     /// with B in this intersection (E's coincident pair imprints it on B).
     fn imprinted(
@@ -698,7 +776,12 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         if faces.iter().filter(|&&f| f == fa).count() != 1 {
             return Ok(false);
         }
-        Ok(self.coincident.iter().any(|&(g1, g2)| {
+        Ok(self.coincident_with_b(brep, b, neighbour))
+    }
+
+    /// Whether face `f` of A's B-rep `b` is coincident with B in this intersection.
+    fn coincident_with_b(&self, brep: &impl IntersectorBrepP2<O>, b: &Brep, f: FaceId) -> bool {
+        self.coincident.iter().any(|&(g1, g2)| {
             let other = if g1 == self.fb {
                 g2
             } else if g2 == self.fb {
@@ -708,9 +791,9 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             };
             matches!(
                 ClassGeometry::topology_entity(brep, other),
-                Some((ob, EntityRef::Face(f))) if core::ptr::eq(ob, b) && f == neighbour
+                Some((ob, EntityRef::Face(g))) if core::ptr::eq(ob, b) && g == f
             )
-        }))
+        })
     }
 
     /// Whether the coincident pair of `e`'s neighbour face across `e` and `self.fb` has
@@ -1036,6 +1119,10 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             near,
         } = cand;
         let b = a.b;
+        // (at a corner, B passes through X: module docs, "A corner")
+        if chain.is_empty() && !passes_through(implicit, vertex::point(b, x)?) {
+            return Ok(false);
+        }
         let domain = a.net.natural_uv_domain();
         let c_range = [tx.min(tn), tx.max(tn)];
 
@@ -1118,65 +1205,55 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             };
             at = next;
         }
-        // (the chain ends at V, as `beside` found it)
-        let (Some((e_at_x, e_x_uv)), Some((e_at_v, e_v_uv)), true) = (at_x, at_end, at == v) else {
-            return Ok(false);
+        // (the chain ends at V, as `beside` found it; at a corner it has no edge and V is X)
+        let chain_ends = match (at_x, at_end) {
+            (Some(first), Some(last)) if at == v => Some((first, last)),
+            (None, None) if x == v => None,
+            _ => return Ok(false),
         };
 
-        let mut boxes: Vec<Extent2d> = Vec::new();
+        // the pieces of N0's trim between X and the curve's end on N0, and of N's between V
+        // and the curve's far end
+        let near_side = match near {
+            None => None,
+            Some((n0, t0)) => match self.side_piece(k, brep, a, n0, x, t0, &domain)? {
+                None => return Ok(false),
+                side => side,
+            },
+        };
+        let far_side = match far {
+            Far::Vertex(_) => None,
+            Far::Edge(n, tc) => match self.side_piece(k, brep, a, n, v, tc, &domain)? {
+                None => return Ok(false),
+                side => side,
+            },
+        };
+        // what meets at X and at V: the side pieces, or the curve's own ends without them
+        let from_x = near_side.as_ref().map_or((c_at_x, c_x_uv), |s| s.at_end);
+        let to_v = far_side.as_ref().map_or((c_far, c_far_uv), |s| s.at_end);
+        let mut meets = match chain_ends {
+            Some((first, last)) => vec![(from_x, first), (last, to_v)],
+            None => vec![(from_x, to_v)],
+        };
         // (the junctions of a run each lie on N0's or N's piece: counted as the sides find them)
         let mut met = 0;
-        // the pieces of N's trim between V and the curve's far end, and of N0's between X
-        // and the curve's end on N0 (their 3D curves, trims, ranges and tolerances, for the
-        // gaps below)
+        let mut boxes: Vec<Extent2d> = Vec::new();
+        // the side pieces' 3D curves, trims, ranges and tolerances, for the gaps below
         let mut n_pieces: Vec<(&Curve, &Curve, [f64; 2], f64)> = Vec::new();
-        // the junction where the curve meets E at X, or N0's piece between them
-        match near {
-            None => {
-                let Some(jx) = junction(c_at_x, e_at_x, c_x_uv, e_x_uv, &domain) else {
-                    return Ok(false);
-                };
-                boxes.push(jx);
-            }
-            Some((n0, t0)) => {
-                let Some(side) = self.side_piece(k, brep, a, n0, x, t0, &domain)? else {
-                    return Ok(false);
-                };
-                met += side.junctions;
-                let (Some(jx), Some(jc)) = (
-                    junction(side.at_end.0, e_at_x, side.at_end.1, e_x_uv, &domain),
-                    junction(side.at_curve.0, c_at_x, side.at_curve.1, c_x_uv, &domain),
-                ) else {
-                    return Ok(false);
-                };
-                boxes.extend([jx, jc]);
-                boxes.extend(side.boxes);
-                n_pieces.push(side.gap);
-            }
+        for (side, curve_end) in [(near_side, (c_at_x, c_x_uv)), (far_side, (c_far, c_far_uv))] {
+            let Some(side) = side else {
+                continue;
+            };
+            met += side.junctions;
+            meets.push((side.at_curve, curve_end));
+            boxes.extend(side.boxes);
+            n_pieces.push(side.gap);
         }
-        // the junction where the curve meets E at V, or N's piece between them
-        match far {
-            Far::Vertex(_) => {
-                let Some(jv) = junction(c_far, e_at_v, c_far_uv, e_v_uv, &domain) else {
-                    return Ok(false);
-                };
-                boxes.push(jv);
-            }
-            Far::Edge(n, tc) => {
-                let Some(side) = self.side_piece(k, brep, a, n, v, tc, &domain)? else {
-                    return Ok(false);
-                };
-                met += side.junctions;
-                let (Some(jv), Some(jc)) = (
-                    junction(side.at_end.0, e_at_v, side.at_end.1, e_v_uv, &domain),
-                    junction(side.at_curve.0, c_far, side.at_curve.1, c_far_uv, &domain),
-                ) else {
-                    return Ok(false);
-                };
-                boxes.extend([jv, jc]);
-                boxes.extend(side.boxes);
-                n_pieces.push(side.gap);
-            }
+        for ((box_a, uv_a), (box_b, uv_b)) in meets {
+            let Some(j) = junction(box_a, box_b, uv_a, uv_b, &domain) else {
+                return Ok(false);
+            };
+            boxes.push(j);
         }
         if met != self.junctions.len() {
             return Ok(false);
@@ -1349,6 +1426,18 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         let synthetic = EndOn::Edge(n, 0.5 * (piece.min() + piece.max()));
         Ok(perturbed(k).1 && event_in_piece(synthetic, n, v, w, tw, piece))
     }
+}
+
+/// Whether B's surface (`implicit`, a plane or a cone) passes through `p`: its distance is
+/// within the rounding of reading it, a few operations on coordinates and radius no larger
+/// than these. False for every other surface.
+fn passes_through(implicit: &Implicit, p: Point3) -> bool {
+    let size = match *implicit {
+        Implicit::Plane { origin, .. } => p.length() + origin.length(),
+        Implicit::Cone { origin, radius, .. } => p.length() + origin.length() + radius.abs(),
+        Implicit::Sphere { .. } | Implicit::Torus { .. } => return false,
+    };
+    implicit.distance(p) <= gamma(16) * size
 }
 
 /// Where an interval's end lies on A's B-rep: on an edge at its parameter, at a vertex,
@@ -1684,7 +1773,8 @@ const MAX_CHAIN: usize = 8;
 /// away from the curve's end at E, the curve's far end, the curve's parameters at its
 /// two ends (at E first), and the first edge's parameter at the curve's end on it when
 /// that end lies on it rather than at X, or the edge N0 of A at X (not in the chain) and
-/// its parameter when that end lies on N0 instead.
+/// its parameter when that end lies on N0 instead. At a corner ([`Strip::corner`]) the chain
+/// is empty and V is X.
 #[derive(Clone)]
 struct Candidate {
     chain: Vec<EdgeId>,
