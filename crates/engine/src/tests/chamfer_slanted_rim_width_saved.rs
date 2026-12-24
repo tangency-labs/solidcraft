@@ -230,6 +230,20 @@ fn a_chamfer_beside_a_notch_near_the_highest_point_has_its_size() {
     assert!((removed - 1.159_63).abs() < 0.001, "removed {removed}");
 }
 
+/// The loft of #39098: 10 high, from a circle of radius 10 to a 10 x 10 square with its middle at
+/// (6, 0).
+fn leaning_loft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[1, -5], [11, -5], [11, 5], [1, 5], [1, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new", "body_name": "P"}));
+    s
+}
+
 /// #39098: a loft 10 high from a circle of radius 10 to a 10 x 10 square with its middle at (6, 0),
 /// and a chamfer of 1 round its whole foot, picked by any of its four edges. It is 1 wide on both
 /// faces all round, and nothing is said of its width; it was 0.33 wide where the walls lean least.
@@ -243,18 +257,37 @@ fn a_chamfer_beside_a_notch_near_the_highest_point_has_its_size() {
 #[test]
 fn a_chamfer_round_a_leaning_lofts_foot_is_as_wide_as_asked() {
     for pick in [[9.210_609_940_028_85, 3.894_183_423_086_505, 0.0], [0.0, 10.0, 0.0], [-10.0, 0.0, 0.0], [0.0, -10.0, 0.0]] {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
-        run(&mut s, "sketch.line", json!({"points": [[1, -5], [11, -5], [11, 5], [1, 5], [1, -5]]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new", "body_name": "P"}));
+        let mut s = leaning_loft();
         let whole = volume(&mut s);
         run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": 1, "tangent_chain": true}));
         assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{pick:?}: {:?}", s.model.results);
         let removed = whole - volume(&mut s);
         assert!((removed - 26.44).abs() < 0.3, "{pick:?}: {removed}");
     }
+}
+
+/// #39098: the foot of [`leaning_loft`] with its four edges named one by one, in each of their 24
+/// orders. The same chamfer comes out every time: the 26.44 above. Named so that the edge at
+/// (0, 10) came before the one at (10, 0) and that one before the one at (0, -10), it took 10.48.
+#[test]
+fn a_leaning_lofts_foot_chamfer_is_the_same_whatever_order_its_edges_are_named_in() {
+    let picks = [[-10, 0, 0], [0, 10, 0], [10, 0, 0], [0, -10, 0]];
+    let mut s = leaning_loft();
+    let whole = volume(&mut s);
+    let mut wrong = Vec::new();
+    for order in 0..256 {
+        let order = [order / 64, order / 16 % 4, order / 4 % 4, order % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let edges = order.map(|i| picks[i]);
+        run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 1, "tangent_chain": false}));
+        let removed = whole - volume(&mut s);
+        let quiet = s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none());
+        if !quiet || (removed - 26.44).abs() > 0.3 {
+            wrong.push(format!("{edges:?}: {removed}"));
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
