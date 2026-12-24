@@ -26,6 +26,11 @@
 //! beside it (a block's rounded corner), which goes no further round. An inward corner, of a notch
 //! or a slot, counts the same: from there the notch no longer reaches M.
 //!
+//! **Where a flat ends between two others.** Both ends of M's edge on a flat are then such corners,
+//! on two more flats, and each runs along its own line: where a flat leans out, they can meet
+//! before either leaves G ([`edge_closes`]). From there the two other flats meet on M, and the flat
+//! between them ends below it in the point the three have in common.
+//!
 //! **What is built.** The part of space M sweeps: the cone between M's two places, cut by the
 //! planes of all M's flat sides (a notch's together, as one block), less the round holes through M
 //! and the pins on it that go on past its new place with their wall whole. It closes over a pin all
@@ -210,6 +215,30 @@ fn first_zero(g: f64, h: f64, e: f64, under: f64, distance: f64) -> Option<f64> 
         .min_by(|x, y| x.abs().total_cmp(&y.abs()))
 }
 
+/// The way the corner of the plane `m` between two flat sides goes for each unit `m` moves: along
+/// both flats. `None` where their common line runs along `m`.
+fn corner_way(m: consumed::Plane, flat: consumed::Plane, second: consumed::Plane) -> Option<Vec3> {
+    let line = flat.normal.cross(second.normal);
+    let rise = line.dot(m.normal);
+    (rise.abs() > ALONG).then(|| line * (1.0 / rise))
+}
+
+/// How far the plane `m`, moved as in [`leaves_at`], can go before its edge on the flat side
+/// `flat`, from `from` to `to`, closes between the flat sides `before` and `after` across its ends.
+/// `None` where it does not.
+fn edge_closes(
+    m: consumed::Plane,
+    flat: consumed::Plane,
+    [before, after]: [consumed::Plane; 2],
+    [from, to]: [Vec3; 2],
+    distance: f64,
+) -> Option<f64> {
+    let edge = to - from;
+    let closing = corner_way(m, flat, before)? - corner_way(m, flat, after)?;
+    let after = edge.dot(edge) / closing.dot(edge);
+    (after.is_finite() && after * distance > 0.0).then_some(after)
+}
+
 /// How many steps the corner between a flat side and a hole is followed in.
 const CORNER_STEPS: u32 = 64;
 
@@ -226,13 +255,7 @@ fn corner_leaves(
 ) -> Option<f64> {
     match other {
         Beside::Flat(second) => {
-            // along both flats, one unit of `m`'s own way
-            let line = flat.normal.cross(second.normal);
-            let rise = line.dot(m.normal);
-            if rise.abs() <= ALONG {
-                return None;
-            }
-            let way = line * (1.0 / rise);
+            let way = corner_way(m, flat, *second)?;
             let (g, h, e) = (round.value(at), round.slope(at, way), round.form(way, way));
             let under = h * h - e * g;
             if under.is_nan() || under < 0.0 {
@@ -649,8 +672,33 @@ impl Outline {
                     nearer(s, round, true);
                 }
             }
+            for (i, rim) in self.rims.iter().enumerate() {
+                let (Beside::Flat(flat), [Some(s), Some(t)]) = (&rim.beside, rim.ends) else {
+                    continue;
+                };
+                let (Some(before), Some(after)) = (self.flat_at(i, s), self.flat_at(i, t)) else {
+                    continue;
+                };
+                if s == t || !rim.stays || ![*flat, before, after].into_iter().all(carried) {
+                    continue;
+                }
+                let [from, _, to] = rim.points;
+                let ends = [from, to];
+                if let Some(s) = edge_closes(self.plane, *flat, [before, after], ends, distance) {
+                    nearer(s, round, true);
+                }
+            }
         }
         first
+    }
+
+    /// The flat side across another edge than the `i`-th at the vertex `v`, that stays.
+    fn flat_at(&self, i: usize, v: VertexId) -> Option<consumed::Plane> {
+        let mut others = self.rims.iter().enumerate();
+        others.find_map(|(j, r)| match r.beside {
+            Beside::Flat(flat) if j != i && r.stays && r.ends.contains(&Some(v)) => Some(flat),
+            _ => None,
+        })
     }
 
     /// The corners between a flat side and another side, flat or round, that stay.

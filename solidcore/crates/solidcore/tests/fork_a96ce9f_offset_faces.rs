@@ -30,12 +30,15 @@ use std::f64::consts::PI;
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, face_area, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
-use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
+use solidcore::primitive::api_primitives::{
+    create_box, create_box_on, create_cone, create_cylinder,
+};
 use solidcore::query::api_queries::brep_is_manifold_solid;
 use solidcore::surface::plane::Plane;
 use solidcore::topology::api_files::read_brep_from_file;
@@ -1222,5 +1225,51 @@ fn a_cones_top_moved_past_a_square_hole_that_runs_out_of_its_side() {
         let want = volume(&k, &mut raised);
         let (got, _) = plane_moved(&mut k, &mut b, h, d);
         assert!(near(got, want, 1e-8), "{x}: {got}, want {want}");
+    }
+}
+
+/// The same (#38686) where a flat ends between two others. The cone of [`cut_cone`] has two
+/// upright flats at 4 from its axis, 50 degrees to either side of +y, which meet at
+/// y = 4 / cos 50 = 6.223, and between them a flat y = 5 + (z - 50) / 5 that leans out. The top's
+/// edge on it closes where it reaches 6.223, at z = 56.114. From there the top has the corner of
+/// the two upright flats, which itself leaves the cone (25 - 0.3 z = 6.223) at z = 62.59. The part
+/// is the raised cone cut by the same three planes.
+#[test]
+fn a_cones_top_moved_past_the_end_of_a_flat_between_two_flats() {
+    for d in [5.0, 8.0, 12.0, 14.0] {
+        let mut k = Kernel::default();
+        let mut cut = |height: f64| {
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let mut b = create_cone(&mut k, origin, 25.0, 25.0 - 0.3 * height, height).unwrap();
+            let (sin, cos) = (
+                det::sin(50.0_f64.to_radians()),
+                det::cos(50.0_f64.to_radians()),
+            );
+            for (out, on) in [
+                (
+                    Vec3::new(sin, cos, 0.0),
+                    Vec3::new(4.0 * sin, 4.0 * cos, 0.0),
+                ),
+                (
+                    Vec3::new(-sin, cos, 0.0),
+                    Vec3::new(-4.0 * sin, 4.0 * cos, 0.0),
+                ),
+                (Vec3::new(0.0, 5.0, -1.0), Vec3::new(0.0, 5.0, 50.0)),
+            ] {
+                // a block of side 400 on the outer side of the plane
+                let z = out.unitize().unwrap();
+                let x = Vec3::new(0.0, 0.0, 1.0).cross(z).unitize().unwrap();
+                let y = z.cross(x);
+                let mut frame = Axis2Placement::default();
+                frame.set_canonical(on - (x + y) * 200.0, x, y).unwrap();
+                let tool = create_box_on(&mut k, &frame, 400.0, 400.0, 400.0).unwrap();
+                b = boolean_difference(&mut k, b, tool).unwrap();
+            }
+            b
+        };
+        let (mut b, mut raised) = (cut(50.0), cut(50.0 + d));
+        let want = volume(&k, &mut raised);
+        let (got, _) = plane_moved(&mut k, &mut b, 50.0, d);
+        assert!(near(got, want, 1e-8), "by {d}: {got}, want {want}");
     }
 }
