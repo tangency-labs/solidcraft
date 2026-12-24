@@ -495,7 +495,7 @@ pub(crate) fn gap_refusal(thickness: f64, failure: &SmError, first: KernelError,
     let thinner = first_that_builds(&walls, builds).map_or_else(String::new, |w| format!("; a wall of {} mm builds", mm(w)));
     KernelError::Invalid(format!(
         "shell: {} and {} no longer meet at their corner when they are moved in by {} mm{thinner}; \
-         put the Shell before the rounds at that corner, or remove those rounds, shell the body and round it again",
+         shell the body first, and round or shape that corner after the Shell",
         named(face, "a face"),
         named(beside, "the face beside it"),
         mm(thickness),

@@ -4181,7 +4181,7 @@ pub fn offset_surface_points_cover_curve(
         }
     };
     // (an enclosed point of the surface near the middle of each piece, where there is one)
-    let mut near: Vec<Option<V3<Ivl>>> = Vec::with_capacity(count);
+    let mut near: Vec<Option<V3<Ivl>>> = Vec::new();
     let mut guess = None;
     for i in 0..count {
         k.check_cancelled(OP)?;

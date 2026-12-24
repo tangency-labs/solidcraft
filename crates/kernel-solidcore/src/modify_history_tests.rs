@@ -1331,7 +1331,7 @@ mod smlib {
                 builds
             });
             assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 7 no longer meet at their corner")), "{e}");
-            assert!(e.to_string().contains("put the Shell before the rounds at that corner"), "{e}");
+            assert!(e.to_string().contains("round or shape that corner after the Shell"), "{e}");
             let mut tried = tried.into_inner().unwrap();
             tried.sort_by(f64::total_cmp);
             (tried, e.to_string())
