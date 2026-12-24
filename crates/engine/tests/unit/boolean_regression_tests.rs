@@ -7848,6 +7848,42 @@ fn a_cylinder_grazing_a_triangular_prisms_planar_face_cuts() {
     }
 }
 
+/// #38403: a cone whose point goes 4.5e-5 mm (2.3e-5 mm in the second case) into a block, through a
+/// face tilted by about a millionth of a radian. The join was refused because the check for lost
+/// material looked from the cone's point along that face, missed where the line comes through it, and
+/// took the point for outside. The volumes are block + cone - overlap, the overlap being the cone's
+/// tip above the face, under 2e-13 mm³.
+#[test]
+fn a_cone_whose_point_just_enters_a_tilted_face_is_joined() {
+    for (height, left, right, cone_first, volume) in [
+        (14.665482585573576, 14.665369715296984, 14.665504786973218, true, 959456.1014113384),
+        (9.732218249947076, 9.732135489092775, 9.732255139820714, false, 957389.5419224185),
+    ] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+        let cone = json!({
+            "base": [0, 0, 62], "radius": 20, "top_radius": 0, "height": height, "axis": "Y",
+            "operation": "new", "body_name": "C"
+        });
+        if cone_first {
+            run("solid.cone", cone.clone());
+        }
+        run("sketch.create", json!({"plane": "XY", "name": "S"}));
+        let (top_left, top_right) = ([-62.0, right + 62.0], [62.0, right + 62.0]);
+        run("sketch.line", json!({"points": [[-62, left], [62, right], top_right, top_left, [-62, left]]}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": "S", "distance": 124, "operation": "new", "body_name": "B"}));
+        if !cone_first {
+            run("solid.cone", cone);
+        }
+        run("solid.combine", json!({"operation": "join", "target": "C", "tools": ["B"]}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-3, "{measured} is not {volume}");
+    }
+}
+
 /// Runs `op` between a plate and a box flush with its lower side, and gives the total volume of
 /// the bodies left. The plate, `height` thick, lies between y 3 and the cubic spline through
 /// `points` (its control polygon, on uniform knots 1 apart, with x running evenly); the box has a
@@ -8207,38 +8243,39 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
-/// #38403: a cone whose point goes 4.5e-5 mm (2.3e-5 mm in the second case) into a block, through a
-/// face tilted by about a millionth of a radian. The join was refused because the check for lost
-/// material looked from the cone's point along that face, missed where the line comes through it, and
-/// took the point for outside. The volumes are block + cone - overlap, the overlap being the cone's
-/// tip above the face, under 2e-13 mm³.
+/// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
+/// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
+/// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
+/// opens with the shape it was saved with, rebuilds to it, and the same Combine builds in a new
+/// design with nothing measured.
 #[test]
-fn a_cone_whose_point_just_enters_a_tilted_face_is_joined() {
-    for (height, left, right, cone_first, volume) in [
-        (14.665482585573576, 14.665369715296984, 14.665504786973218, true, 959456.1014113384),
-        (9.732218249947076, 9.732135489092775, 9.732255139820714, false, 957389.5419224185),
-    ] {
-        let mut s = crate::session();
-        let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
-        let cone = json!({
-            "base": [0, 0, 62], "radius": 20, "top_radius": 0, "height": height, "axis": "Y",
-            "operation": "new", "body_name": "C"
-        });
-        if cone_first {
-            run("solid.cone", cone.clone());
-        }
-        run("sketch.create", json!({"plane": "XY", "name": "S"}));
-        let (top_left, top_right) = ([-62.0, right + 62.0], [62.0, right + 62.0]);
-        run("sketch.line", json!({"points": [[-62, left], [62, right], top_right, top_left, [-62, left]]}));
-        run("sketch.finish", json!({}));
-        run("solid.extrude", json!({"sketch": "S", "distance": 124, "operation": "new", "body_name": "B"}));
-        if !cone_first {
-            run("solid.cone", cone);
-        }
-        run("solid.combine", json!({"operation": "join", "target": "C", "tools": ["B"]}));
-        let state = s.model.state();
-        assert_eq!(state.bodies.len(), 1);
-        let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
-        assert!((measured - volume).abs() < 1e-3, "{measured} is not {volume}");
+fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
+    let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
+    new.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    new.execute(
+        "solid.box",
+        &json!({"corner": [-13.952, -6.0, -8.0], "length": 24.129, "width": 33.257, "height": 17.187, "operation": "new", "body_name": "Tool"}),
+    )
+    .unwrap();
+    new.execute("solid.combine", &json!({"target": "Tool", "tools": ["Part"], "operation": "intersect"})).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let made = volume(s, "Tool");
+        assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
     }
 }

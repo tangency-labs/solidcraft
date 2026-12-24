@@ -771,6 +771,12 @@ pub fn curve_chain_of_edges(_body: &Body, _edges: &[usize], _angle: f64) -> Resu
     refused("curve chain of edges")
 }
 
+/// The open loop edge `edge` of `body` lies on: every edge of one face running on from it round to
+/// it again. Never in the stub build, which has no record to walk: a pick takes the edge alone.
+pub fn open_loop_of_edge(_body: &Body, _edge: usize) -> Option<Vec<usize>> {
+    None
+}
+
 /// Choose the per-profile axis sign whose positive rotation follows the sketch normal.
 ///
 /// # Errors
@@ -2625,6 +2631,11 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// `f` as it is: the stub refuses every round before any size is named.
+pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
 
 /// `f` as it is: the stub refuses every blend.
