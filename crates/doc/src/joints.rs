@@ -1595,13 +1595,8 @@ pub fn moving_after_open(saved: &Document, placed: &Document) -> Vec<String> {
     let before = occurrence_worlds(saved);
     let after = occurrence_worlds(placed);
     let moved = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-6);
-    let moving: Vec<&crate::Occurrence> = saved
-        .occurrences
-        .iter()
-        .zip(before.iter().zip(&after))
-        .filter(|(_, (a, b))| moved(a, b))
-        .map(|(o, _)| o)
-        .collect();
+    let moving: Vec<&crate::Occurrence> =
+        saved.occurrences.iter().zip(before.iter().zip(&after)).filter(|(_, (a, b))| moved(a, b)).map(|(o, _)| o).collect();
     let mut said: Vec<String> = moving
         .iter()
         .take(NAMED)

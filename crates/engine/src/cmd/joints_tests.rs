@@ -5453,7 +5453,11 @@ fn joint_offset_beside_a_parameter() -> Session {
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
     let part_a = occ(&s, "PartA");
-    let r = run(&mut s, "joint.create", json!({"type": "planar", "a": {"plane": "XY"}, "b": {"occurrence": part_a, "face": [25, 5, 0]}, "offset": "1 - w"}));
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "planar", "a": {"plane": "XY"}, "b": {"occurrence": part_a, "face": [25, 5, 0]}, "offset": "1 - w"}),
+    );
     assert_eq!(r["conflicts"], json!([]));
     s
 }
