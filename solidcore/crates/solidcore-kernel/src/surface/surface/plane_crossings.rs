@@ -108,6 +108,8 @@ struct Excursion {
     far: f64,
     /// The point of the curve at that height.
     at: Point3,
+    /// The point halfway from there to the plane.
+    middle: Point3,
 }
 
 /// Where `curve`, whose control points are `nurb`'s, goes through the plane through `origin`
@@ -227,6 +229,7 @@ fn dips(excursions: &[Excursion], tolerance: f64) -> Vec<Dip> {
         .iter()
         .map(|e| Dip {
             at: [e.at.x, e.at.y, e.at.z],
+            middle: [e.middle.x, e.middle.y, e.middle.z],
             tolerances: e.far.abs() / tolerance,
         })
         .collect()
@@ -267,6 +270,7 @@ fn excursions(
                 between: [a, b],
                 far,
                 at: farthest,
+                middle: farthest - 0.5 * far * normal,
             });
         }
     }

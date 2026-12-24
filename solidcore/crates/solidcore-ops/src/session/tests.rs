@@ -1254,6 +1254,7 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
                         c.crossings().note();
                         c.crossings().note_dips(&[Dip {
                             at: [0.0; 3],
+                            middle: [0.0; 3],
                             tolerances,
                         }]);
                     }
@@ -1281,6 +1282,7 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
             CONTACTS.with(|c| {
                 c.borrow().crossings().note_dips(&[Dip {
                     at: [0.0; 3],
+                    middle: [0.0; 3],
                     tolerances: 500.0,
                 }]);
             });

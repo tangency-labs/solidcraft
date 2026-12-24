@@ -199,6 +199,9 @@ pub struct AddedCrossings {
 pub struct Dip {
     /// The point of the curve.
     pub at: [f64; 3],
+    /// The point halfway from there to the plane, in the gap or the material between the two: a
+    /// body that lost the dip can still have `at` on an edge of its own.
+    pub middle: [f64; 3],
     /// How many times the tolerance of the solve it is away from the plane.
     pub tolerances: f64,
 }

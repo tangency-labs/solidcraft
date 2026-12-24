@@ -298,7 +298,8 @@ const HELD_WITHOUT: f64 = 1000.0;
 /// the one made without the crossings is refused too where it is wrong there: at a dip far from
 /// thin, or in a second try ([`set_thread_second_try`]) at any the answer with them is held against.
 /// A second try's answer is held against the dips of every curve, whether or not a crossing was added
-/// to it: the check refused the first answer, and does not see a dip that is lost.
+/// to it, and between each dip and the plane too: the check refused the first answer, and does not see
+/// a dip that is lost.
 pub fn settling_contacts_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
@@ -317,7 +318,8 @@ pub fn settling_contacts_held<T>(
     let dips = crossings.dips();
     let deeper = |than: f64| -> Vec<[f64; 3]> {
         let deep = |d: &&Dip| d.tolerances > than;
-        dips.iter().filter(deep).map(|d| d.at).collect()
+        let points = |d: &Dip| std::iter::once(d.at).chain(second.then_some(d.middle));
+        dips.iter().filter(deep).flat_map(points).collect()
     };
     if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
         return first;
