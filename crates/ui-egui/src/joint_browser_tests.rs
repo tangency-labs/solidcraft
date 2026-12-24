@@ -1695,20 +1695,29 @@ fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
 #[test]
 fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
     let mut h = no_timeline();
-    // A sheet 1 mm thick, its large faces to the front and the back, and beside it a block 20 mm deep with
-    // a hole of 6 mm radius through it, front to back.
+    // A sheet 1 mm thick, its large faces to the front and the back.
     h.app.run("solid.box", json!({"length": 80, "width": 1, "height": 40, "body_name": "Sheet"})).unwrap();
-    let block = json!({"length": 40, "width": 20, "height": 30, "corner": [100, 0, 0], "operation": "new", "body_name": "Block"});
-    h.app.run("solid.box", block).unwrap();
-    let hole = json!({"radius": 6, "height": 22, "base": [120, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+    // A block 20 mm deep with a hole of 6 mm radius through it, front to back, in a component placed 100 mm
+    // to the right: the hole is round (120, 15).
+    let housing = h.app.run("component.create", json!({"name": "Housing", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    let hole = json!({"radius": 6, "height": 22, "base": [20, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Block"]});
     h.app.run("solid.cylinder", hole).unwrap();
-    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
-    let mut datum = |face: [f64; 3], at: [f64; 2]| {
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": housing["occurrence"], "translate": [100, 0, 0]})).unwrap();
+    let mut plane = |component: &serde_json::Value| {
+        h.app.run("annotation.plane.add", json!({"component": component, "on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap()
+    };
+    let (sheet, block) = (plane(&json!(0)), plane(&housing["component"]));
+    let mut datum = |plane: u64, face: [f64; 3], at: [f64; 2]| {
         h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at})).unwrap()["id"].as_u64().unwrap()
     };
-    let (front, back, top) = (datum([20.0, 0.0, 20.0], [20.0, 60.0]), datum([60.0, 1.0, 20.0], [60.0, 60.0]), datum([40.0, 0.5, 40.0], [40.0, 60.0]));
+    let front = datum(sheet, [20.0, 0.0, 20.0], [20.0, 60.0]);
+    let back = datum(sheet, [60.0, 1.0, 20.0], [60.0, 60.0]);
+    let top = datum(sheet, [40.0, 0.5, 40.0], [40.0, 60.0]);
     // The hole's wall, 3 mm in from the front on its left side and 10 mm in on its right.
-    let (left, right) = (datum([114.0, 3.0, 15.0], [100.0, 60.0]), datum([126.0, 10.0, 15.0], [140.0, 60.0]));
+    let left = datum(block, [114.0, 3.0, 15.0], [0.0, 60.0]);
+    let right = datum(block, [126.0, 10.0, 15.0], [40.0, 60.0]);
     let ends =
         [(front, [20.0, 0.0, 20.0]), (back, [60.0, 1.0, 20.0]), (top, [40.0, 0.5, 40.0]), (left, [114.0, 3.0, 15.0]), (right, [126.0, 10.0, 15.0])];
     // The ones dimmed: their triangles stand on their ends in 45% of the ink, the others' in all of it.
@@ -1730,7 +1739,7 @@ fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
         dimmed
     };
     // From the front, upper right, the eye is towards (1, -1, 1). The back is behind the sheet, 1 mm away.
-    // In the hole, round (120, 15), the line to the eye from its left side leaves the front at (117, 0, 18),
+    // In the hole, the line to the eye from its left side leaves the front at (117, 0, 18),
     // 4.2 mm from the axis: through the mouth. From its right side it leaves at (136, 0, 25), through the block.
     look(&mut h, "iso");
     assert_eq!(dimmed(&h), [back, right], "from the upper right");
@@ -1743,6 +1752,24 @@ fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
     h.app.ui.visual_style = 2;
     h.frames(2);
     assert_eq!(dimmed(&h), Vec::<u64>::new(), "wireframe draws no faces");
+}
+
+/// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
+/// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
+#[test]
+fn an_annotation_in_a_groove_is_not_dimmed_by_the_grooves_own_facets() {
+    let mut h = no_timeline();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    // A round groove 6 mm deep along Y in the middle of the top, its axis in the top face.
+    let groove = json!({"radius": 6, "height": 22, "base": [20, -1, 30], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+    h.app.run("solid.cylinder", groove).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+    // 3° up its side, off the corners between facets, which lie on the exact face.
+    let (across, down) = 3f64.to_radians().sin_cos();
+    let at = [20.0 + 6.0 * across, 10.0, 30.0 - 6.0 * down];
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [60, 30]})).unwrap();
+    look(&mut h, "top");
+    assert_eq!(leader_sign(&h, at), Some("triangle"), "in the full ink");
 }
 
 /// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in
