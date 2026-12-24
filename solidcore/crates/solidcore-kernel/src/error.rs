@@ -874,9 +874,6 @@ impl Failure {
     #[track_caller]
     pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
         let reason = reason.into();
-        crate::probe38168::built(core::panic::Location::caller(), || {
-            format!("{operation}: {reason:?}")
-        });
         Self {
             operation,
             entity: reason.entity(),

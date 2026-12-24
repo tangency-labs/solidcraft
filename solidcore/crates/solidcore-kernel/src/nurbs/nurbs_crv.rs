@@ -710,14 +710,6 @@ pub fn crv_split(cur: &Curve, u: f64) -> Result<(Curve, Curve)> {
 
     // Check parameter.
     if knt.is_end_param(u) {
-        crate::probe38168::say_shape(|| {
-            format!(
-                "split at an end: {u:?} of {:?}..{:?}, {}",
-                uk.first(),
-                uk.last(),
-                crate::probe38168::callers()
-            )
-        });
         return Err(SolidError::nurbs(OP, NurbsFailure::Parameter));
     }
 

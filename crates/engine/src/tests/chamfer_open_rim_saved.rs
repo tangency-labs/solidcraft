@@ -82,34 +82,73 @@ fn a_chamfer_0_69_0_made_too_wide_under_the_top_is_kept_and_its_refusal_said() {
     assert!(refused, "{:?}", s.model.results);
 }
 
+/// What a chamfer of `d` takes from the slanted edge a cut leaves on a cylinder, both of its
+/// setbacks `d` at every point of the edge, by hand. The cylinder has the radius `r` about Z and
+/// stands on z = 0, and everything past the plane `x = x0 - m z` is cut off.
+///
+/// At the angle `f` the outward normals are `(cos f, sin f, 0)` on the wall and `(1, 0, m) / l`
+/// on the cut, `l = sqrt(1 + m^2)`, and `p = cos f / l` is their product. The wedge's half angle
+/// then has the tangent `q / d`, `q = d sqrt((1 + p) / (1 - p))`: the ball of radius `q` inside
+/// both faces touches each at `d` from where the two tangents meet. Its centre is at the
+/// radius `r - q` and `q` inside the cut, so at the height `(x0 - (r - q) cos f - q l) / m`. The
+/// chamfer is the chords between its two contacts.
+///
+/// The volume is the outward flux of `(x - x0 + m z, 0, 0)`, whose divergence is 1 and which
+/// is 0 on the cut and runs along z = 0. That leaves the wall's part, over each angle
+/// `-r cos f m / 2 h^2` with `h` the height taken, and the chords' part.
+fn chamfered_off_a_slanted_edge(r: f64, x0: f64, m: f64, d: f64) -> f64 {
+    let l = (1.0 + m * m).sqrt();
+    let contacts = |f: f64| {
+        let (s, c) = cad_geom::det::sin_cos(f);
+        let p = c / l;
+        let q = d * ((1.0 + p) / (1.0 - p)).sqrt();
+        let z = (x0 - (r - q) * c - q * l) / m;
+        ([(r - q) * c + q / l, (r - q) * s, z + q * m / l], [r * c, r * s, z])
+    };
+    let steps = 4000;
+    let step = std::f64::consts::PI / f64::from(steps);
+    let mut taken = 0.0;
+    for i in 0..steps {
+        // the edge lies where x < 0
+        let f = std::f64::consts::FRAC_PI_2 + (f64::from(i) + 0.5) * step;
+        let c = cad_geom::det::cos(f);
+        let (a, b) = contacts(f);
+        let edge = (x0 - r * c) / m;
+        if edge > 0.0 {
+            let h = edge - b[2].max(0.0);
+            taken -= step * r * c * m / 2.0 * h * h;
+        }
+        // the chord from the cut down to the wall, as far as it stays above z = 0; the flux is a
+        // cubic along it at most, which Simpson's rule sums exactly
+        let near = 1e-5;
+        let ((a0, b0), (a1, b1)) = (contacts(f - near), contacts(f + near));
+        let above = (a[2] / (a[2] - b[2])).clamp(0.0, 1.0);
+        let flux = |t: f64| {
+            let on = |i: usize| a[i] + t * (b[i] - a[i]);
+            let turned = |i: usize| ((a1[i] - a0[i]) * (1.0 - t) + (b1[i] - b0[i]) * t) / (2.0 * near);
+            (on(0) - x0 + m * on(2)) * (turned(1) * (b[2] - a[2]) - turned(2) * (b[1] - a[1]))
+        };
+        taken += step * above / 6.0 * (flux(0.0) + 4.0 * flux(above / 2.0) + flux(above));
+    }
+    taken
+}
+
 /// Part 1 of #38168: a cylinder of radius 15.83 and height 23.3, turned so that its seam is at
-/// `seam` degrees, everything past the plane `x = -4.33 - 0.9129 z` cut off, and the
-/// slanted edge chamfered by `size`. The cut is a sketch extruded, its top at `top`, or a turned
-/// box. What the chamfer took.
-fn slanted_cut_chamfered(seam: f64, size: f64, top: Option<f64>) -> f64 {
+/// 14.63 degrees, everything past the plane `x = -4.33 - 0.9129 z` cut off by a sketch
+/// extruded, its top at `top`, and the slanted edge chamfered by 0.474. What the chamfer took.
+fn slanted_cut_chamfered(top: f64) -> f64 {
     let (r, x0, m, z) = (15.83_f64, -4.33_f64, 0.9129_f64, 4.7322_f64);
     let x = x0 - m * z;
     let y = -(r * r - x * x).sqrt();
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": r, "height": 23.3, "body_name": "B"}));
-    run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{} deg", seam - 35.128)}));
-    if let Some(top) = top {
-        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 50, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Q"}));
-        run(&mut s, "sketch.line", json!({"points": [[x0 + m * 23.3, -23.3], [150, -23.3], [150, top], [x0 - m * top, top]], "closed": true}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 100, "operation": "cut", "targets": ["B"]}));
-    } else {
-        let lean = cad_geom::det::atan2(m, 1.0).to_degrees();
-        run(
-            &mut s,
-            "solid.box",
-            json!({"corner": [x0 / (1.0 + m * m).sqrt(), -50, -150], "length": 150, "width": 100, "height": 300, "operation": "new", "body_name": "T"}),
-        );
-        run(&mut s, "solid.move", json!({"bodies": ["T"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": format!("{} deg", -lean)}));
-        run(&mut s, "solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"}));
-    }
+    run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{} deg", 14.63 - 35.128)}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 50, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Q"}));
+    run(&mut s, "sketch.line", json!({"points": [[x0 + m * 23.3, -23.3], [150, -23.3], [150, top], [x0 - m * top, top]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 100, "operation": "cut", "targets": ["B"]}));
     let whole = volume(&mut s);
-    run(&mut s, "solid.chamfer", json!({"edges": [[x, y, z]], "distance": size}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[x, y, z]], "distance": 0.474}));
     whole - volume(&mut s)
 }
 
@@ -134,55 +173,47 @@ fn slanted_cut_of_the_issue() -> f64 {
     whole - volume(&mut s)
 }
 
-/// Temporary probe for #38168 part 1: it fails on purpose, with what the kernel decided for each
-/// body in the message. Each body is made in a process of its own, with `PROBE38168B` set, which
-/// is what makes the kernel print.
+/// #38168 part 1: the chamfer takes its full size along the slanted edge, 4.4470 mm3, wherever
+/// the sketch that cut the cylinder ended. With one offset for the whole edge it took 2.468.
 #[test]
-fn probe_38168_part_1() {
-    const TEST: &str = "tests::chamfer_open_rim_saved::probe_38168_part_1";
-    const CASE: &str = "PROBE38168B";
-    // the first two fall back to one offset (2.468), the third is held at every station (4.447)
-    let cases = ["sketch-46.6", "issue", "sketch-30"];
+fn a_slanted_edge_is_chamfered_to_its_size_however_it_was_cut() {
+    let by_hand = chamfered_off_a_slanted_edge(15.83, -4.33, 0.9129, 0.474);
+    assert!((by_hand - 4.447).abs() < 1e-3, "{by_hand}");
+    let took = [slanted_cut_chamfered(30.0), slanted_cut_chamfered(46.6), slanted_cut_of_the_issue()];
+    assert!(took.iter().all(|t| (t - by_hand).abs() < 1e-3), "{took:?} against {by_hand}");
+}
+
+/// Temporary, for one run (#38168 part 1): it fails on purpose, with what the search for the
+/// chamfer's ends did in the message. Each body is made in a process of its own, with
+/// `PROBE38203` set, which is what makes the kernel print.
+#[test]
+fn probe_38203_the_ends_found() {
+    const TEST: &str = "tests::chamfer_open_rim_saved::probe_38203_the_ends_found";
+    const CASE: &str = "PROBE38203";
     if let Ok(case) = std::env::var(CASE) {
         let took = match case.as_str() {
-            "sketch-46.6" => slanted_cut_chamfered(14.63, 0.474, Some(46.6)),
-            "issue" => slanted_cut_of_the_issue(),
-            "sketch-30" => slanted_cut_chamfered(14.63, 0.474, Some(30.0)),
-            _ => slanted_cut_chamfered(14.63, 0.474, None),
+            "sketch-46.6" => slanted_cut_chamfered(46.6),
+            "sketch-30" => slanted_cut_chamfered(30.0),
+            _ => slanted_cut_of_the_issue(),
         };
-        eprintln!("PROBE38168B [test] {case} took {took}");
+        eprintln!("PROBE38203 [test] {case} took {took}");
         return;
     }
-    let children: Vec<_> = cases
-        .iter()
-        .map(|case| {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-                .env(CASE, case)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            (case, child)
-        })
-        .collect();
-    let mut said = String::new();
-    for (case, child) in children {
-        let out = child.wait_with_output().unwrap();
-        said += &format!("PROBE38168B ==== {case} ({})\n", out.status);
+    let mut said = Vec::new();
+    for case in ["sketch-46.6", "issue", "sketch-30"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CASE, case)
+            .output()
+            .unwrap();
+        said.push(format!("==== {case} ({})", out.status));
         let err = String::from_utf8_lossy(&out.stderr);
-        let ours: Vec<&str> = err.lines().filter(|l| l.starts_with("PROBE38168B")).collect();
-        for line in &ours {
-            said += line;
-            said.push('\n');
-        }
+        said.extend(err.lines().filter(|l| l.starts_with(CASE)).map(str::to_owned));
         // a child that failed says why at its end
         if !out.status.success() {
-            let lines: Vec<&str> = err.lines().filter(|l| !l.starts_with("PROBE38168B")).collect();
-            for line in lines.iter().rev().take(6).rev() {
-                said += &format!("PROBE38168B [child] {line}\n");
-            }
+            let lines: Vec<&str> = err.lines().filter(|l| !l.starts_with(CASE)).collect();
+            said.extend(lines.iter().rev().take(6).rev().map(|l| format!("[child] {l}")));
         }
     }
-    panic!("the readings of #38168 part 1:\n{said}");
+    panic!("what the search for the ends did:\n{}", said.join("\n"));
 }

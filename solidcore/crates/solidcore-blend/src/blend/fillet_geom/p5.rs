@@ -3792,10 +3792,6 @@ impl FilletBrep {
                         t,
                     )?;
 
-                    crate::probe38168::say_shape(|| {
-                        format!("trim: {rail:?} start {v0:?} at {pnt0:?} dropped {dropped:?} kept {t:?}")
-                    });
-
                     // set Vertexuse0->UVPoint on filletSurface
                     self.fillet_vertexuse_mut(vu0)?
                         .set_uv_point(Point2::new(t, iso_v));
@@ -3854,10 +3850,6 @@ impl FilletBrep {
                         false,
                         param2,
                     )?;
-
-                    crate::probe38168::say_shape(|| {
-                        format!("trim: {rail:?} end {v1:?} at {pnt1:?} solved {solved:?} kept {param2:?}")
-                    });
 
                     // set Vertexuse1->UVPoint on filletSurface
                     self.fillet_vertexuse_mut(vu1)?

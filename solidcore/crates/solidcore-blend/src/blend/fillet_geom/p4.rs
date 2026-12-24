@@ -2445,11 +2445,6 @@ impl FilletBrep {
             )
         };
 
-        crate::probe38168::say_shape(|| {
-            format!("face: surface {uv_domain:?} rails {rails:?} others {other_rails1:?} {other_rails2:?} sides {side_eus:?}")
-        });
-        crate::probe38168::say_body(k, self.brep(), "face, pseudo");
-
         // make 1st loop edge the MinV rail curve
         let mut start_rail_indx = 0usize;
         let mut use_uv_curves = false;
@@ -2710,16 +2705,6 @@ impl FilletBrep {
             .flatten()
             .collect();
 
-        crate::probe38168::say_shape(|| {
-            format!(
-                "face: loop of {} curves, orientations {:?}, capped {:?}, uv tol {uv_tol:e}, tol {approx_tol_3d:e}, body tol {:e}",
-                loop_curves.len(),
-                lists1.orients,
-                self.geom(g).map(|g| g.capped).ok(),
-                brep.tolerance()
-            )
-        });
-
         // set the number of curves forming this filletSurfaces boundary loop
         let curve_loops = vec![loop_curves.len()];
 
@@ -2848,8 +2833,6 @@ impl FilletBrep {
             };
             // Preserve the actual storage location even when construction failed.
             self.geom_mut(g)?.fillet_surface = Some(location);
-            crate::probe38168::say_shape(|| format!("face: made {:?}", status.as_ref().err()));
-            crate::probe38168::say_body(k, brep, "face, made");
             status?;
         } else {
             use crate::topology::trimming_tools::{

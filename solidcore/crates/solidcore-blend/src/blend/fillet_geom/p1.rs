@@ -2475,16 +2475,6 @@ impl FilletBrep {
             }
         }
 
-        crate::probe38168::say_shape(|| {
-            format!(
-                "MISS: {e:?} type {:?} middle {pnt:?} natural {:?}..{:?} candidates {edges:?}",
-                self.fillet_edge(e).map(FilletEdge::fillet_edge_type).ok(),
-                ivl.min(),
-                ivl.max()
-            )
-        });
-        crate::probe38168::say_body(k, &self.brep, "miss, pseudo");
-        crate::probe38168::say_body(k, fillet_brep, "miss, fillet");
         Err(SolidError::blend(
             OP_FIND_EDGE,
             BlendFailure::FilletEdgeMatchesNoBrepEdge {

@@ -1498,6 +1498,96 @@ fn rail_surface_point(
     with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))
 }
 
+/// Temporary (#38168), to be taken out again: a line of what the search for a rail's end did,
+/// printed only in a process started with `PROBE38203` set, and at most 600 of them.
+#[allow(clippy::print_stderr)]
+fn probe_38203(line: impl FnOnce() -> String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    if std::env::var_os("PROBE38203").is_some() && SAID.fetch_add(1, Ordering::Relaxed) < 600 {
+        eprintln!("PROBE38203 {}", line().replace('\n', " "));
+    }
+}
+
+/// The half of the filleted edge that belongs to one of its ends, where a side edge joins both
+/// its ends (the two edges a plane cut leaves on a cylinder's base). Each rail then meets that
+/// one side edge twice, once at each end of the filleted edge, and the solve finds either from
+/// a guess far enough along it.
+///
+/// The rails are traced only once their ends are placed, so there is no rail parameter to order
+/// the crossings by. Their sections are ordered along the filleted edge instead: the section
+/// through a rail point stands at that point's foot on the edge, and the rail runs with it.
+struct OwnHalf {
+    /// The filleted edge.
+    edge: EdgeId,
+    /// Its interval.
+    interval: Extent1d,
+    /// Whether the end is the edge's start.
+    at_start: bool,
+}
+
+impl OwnHalf {
+    /// The half of `solver`'s edge at its end `vertex`; `None` where `side_edge` does not join
+    /// both its ends, or the edge is closed.
+    fn new(
+        solver: &FilletSolver,
+        target: &Brep,
+        vertex: Option<VertexId>,
+        side_edge: EdgeId,
+    ) -> Result<Option<Self>> {
+        let Some(edgeuse) = solver.edgeuse(0)? else {
+            return Ok(None);
+        };
+        let Some(edge_id) = eu1::edge(target, edgeuse)? else {
+            return Ok(None);
+        };
+        let (Some(start), Some(end)) = edge::start_end_vertices(target, edge_id)? else {
+            return Ok(None);
+        };
+        let side = edge::start_end_vertices(target, side_edge)?;
+        let joins_both = side == (Some(start), Some(end)) || side == (Some(end), Some(start));
+        if start == end
+            || edge_id == side_edge
+            || !joins_both
+            || (vertex != Some(start) && vertex != Some(end))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            edge: edge_id,
+            interval: edge::interval(target, edge_id)?,
+            at_start: vertex == Some(start),
+        }))
+    }
+
+    /// The parameter on the filleted edge of the section through the rail point `at`.
+    fn station(&self, k: &Kernel, target: &Brep, at: Point3, tol: f64) -> Result<Option<f64>> {
+        let Some(curve) = edge::curve(target, self.edge)? else {
+            return Ok(None);
+        };
+        let feet = curve.global_point_solve(
+            k,
+            &self.interval,
+            SolverOperation::Minimize,
+            at,
+            tol,
+            SolutionRequested::Single,
+            &GlobalPointSolveOptions::<ObjectHandle>::default(),
+        )?;
+        feet.get(0).map(|foot| foot.start.param(0)).transpose()
+    }
+
+    /// Whether the section at `station` lies in this end's half, the edge's middle included.
+    fn holds(&self, station: f64) -> bool {
+        let middle = self.interval.evaluate(0.5);
+        if self.at_start {
+            station <= middle
+        } else {
+            station >= middle
+        }
+    }
+}
+
 /// Where the rolling ball in the normal section at the vertex touches one support.
 /// The end topology also needs this point to size a continuation along a tangent seam.
 pub(crate) fn corner_section_contact(
@@ -1538,6 +1628,7 @@ pub(crate) fn corner_section_contact(
             .natural_uv_domain_with_nurb(k)?,
     ];
     let Some(section) = edge_section(ops, k, target, &curve, t, &domains)? else {
+        probe_38203(|| format!("section at {vertex:?} rail {rail_index}: none, in {domains:?}"));
         return Ok(None);
     };
     let Some(rail) = ops.solver().surface(rail_index)? else {
@@ -1552,6 +1643,17 @@ pub(crate) fn corner_section_contact(
         .surface
         .base_surface()
         .evaluate_point(k, section.uv_pos(srf))?;
+    let pv = curve.evaluate(k, t, 1, true, false)?;
+    if let (Some(&at), Some(&along)) = (pv.first(), pv.get(1)) {
+        // off the plane through the edge's end: the second try let the plane move
+        probe_38203(|| {
+            let off = (contact - at).dot(along) / along.length();
+            format!(
+                "section at {vertex:?} {at:?} rail {rail_index}: contact {contact:?}, {off:e} off its plane, plane adjusted {}",
+                off.abs() > 1e-6
+            )
+        });
+    }
     Ok(Some(contact))
 }
 
@@ -4450,6 +4552,28 @@ impl FilletBrep {
                 &ivl,
             )?;
             let at_corner = section_vertex == cp_vertex;
+            // Not upstream (#38168): a side edge that joins both ends of the filleted edge meets
+            // the rail at both, and the solve finds either. The one at this end is the one whose
+            // section stands on this end's half of the edge; one on the other half is set aside
+            // and the next guess tried. It is taken only where no guess finds another, as before:
+            // an end that slants far enough has its own crossing past the middle.
+            let own_half = if at_corner {
+                OwnHalf::new(solvers.solver(si)?, target, section_vertex, side_edge)?
+            } else {
+                None
+            };
+            let foot_tol = solvers.solver(si)?.approx_tol_3d;
+            let tsect_before = tsect1.clone();
+            let mut set_aside: Option<(TsectPnt, f64)> = None;
+            probe_38203(|| {
+                format!(
+                    "end {v:?} at {section_vertex:?} rail {rail_index} side {side_edge:?} {:?}..{:?}: corner guess {corner_guess:?}, own half at start {:?}, setbacks {:?}",
+                    ivl.min(),
+                    ivl.max(),
+                    own_half.as_ref().map(|half| half.at_start),
+                    solvers.solver(si).ok().and_then(FilletSolver::station_setbacks)
+                )
+            });
             let mut found = false;
             let mut edgeuse_parameter = 0.0;
             if let Some(t) = joined_rollover_end(
@@ -4494,14 +4618,41 @@ impl FilletBrep {
                     guess,
                     &mut tsect1,
                 );
+                probe_38203(|| format!("end {v:?} rail {rail_index} guess {guess}: {r:?}"));
+                // a crossing already set aside outlives a later guess that fails
+                if set_aside.is_some() && r.as_ref().is_err_and(|e| !e.is_cancelled()) {
+                    break;
+                }
                 if r.is_err() {
                     self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
                 }
                 if let Some(p) = r? {
+                    if let Some(half) = &own_half {
+                        let at = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
+                        let station = half.station(k, target, at, foot_tol)?;
+                        probe_38203(|| {
+                            format!(
+                                "end {v:?} rail {rail_index} crossing {at:?} at {station:?} of the edge's {:?}..{:?}, own {:?}",
+                                half.interval.min(),
+                                half.interval.max(),
+                                station.map(|t| half.holds(t))
+                            )
+                        });
+                        if station.is_some_and(|t| !half.holds(t)) {
+                            set_aside.get_or_insert((tsect1, p));
+                            tsect1 = tsect_before.clone();
+                            continue;
+                        }
+                    }
                     found = true;
                     edgeuse_parameter = p;
                     break;
                 }
+            }
+            if let (false, Some((tsect, p))) = (found, set_aside) {
+                tsect1 = tsect;
+                edgeuse_parameter = p;
+                found = true;
             }
 
             // Try once more with a bigger extension. [B465]
@@ -4533,6 +4684,9 @@ impl FilletBrep {
                         guess,
                         &mut tsect1,
                     );
+                    probe_38203(|| {
+                        format!("end {v:?} rail {rail_index} twice extended, guess {guess}: {r:?}")
+                    });
                     if r.is_err() {
                         self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
                     }
@@ -4544,6 +4698,9 @@ impl FilletBrep {
                 }
             }
             self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
+            probe_38203(|| {
+                format!("end {v:?} rail {rail_index} taken {found} at {edgeuse_parameter}")
+            });
 
             // Not upstream (#10876): in the Roll-over's second pass (its corner at V), a
             // rail's end found on a straight side edge's line continued past its far end (the
