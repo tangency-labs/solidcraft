@@ -308,7 +308,8 @@ another curved face) and a sketch profile. **Deboss** cuts into the face (outwar
 complete cylinder or coaxial sleeve every profile wraps round the wall by arc length: straight edges
 along the axis and round the circumference keep exact radial walls, and curves, diagonals and text
 wrap too, their edges and walls fitted within the part's tolerance. Profiles may have holes and
-concave outlines, and must stay clear of seams and ends. A partial cylinder wall bounded by two arcs
+concave outlines. A raised profile may be as tall as the wall, ending on its end faces, but must not
+run past them; a sunk one may. A partial cylinder wall bounded by two arcs
 round its axis and two lines along it (a half tube, a rounded box corner, a revolved wall) wraps the
 same way; the profiles must stay inside the picked face, and raised material that runs into another
 part of the body, or sunk material that breaks through another face, is refused. On any other

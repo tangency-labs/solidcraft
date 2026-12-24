@@ -3298,6 +3298,33 @@ fn exact_stackup_inner_bottoms_are_absolute_measured_bands() {
 }
 
 #[test]
+fn exact_stackup_keeps_inner_foils_inside_a_thinner_typed_board() {
+    // In1 lies at 1.2675 to 1.3025 in the 1.4525 stackup; In2 has room in all but the last.
+    for (typed, in1) in [(1.3, (1.265, 1.3)), (1.0, (0.965, 1.0))] {
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(typed));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!((z_range(&meshes[0]).1 - typed).abs() < 0.001);
+        assert_stack_band(&meshes, "Copper In1.Cu", in1);
+        assert_stack_band(&meshes, "Copper In2.Cu", (0.25, 0.2675));
+    }
+    // With no room for both foils, one beside the other, they are left out with a warning.
+    let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(0.05));
+    assert!(!meshes.iter().any(|m| m.name.starts_with("Copper In")));
+    assert!(warnings.iter().any(|w| w.contains("thinner than the copper")), "{warnings:?}");
+}
+
+#[test]
+fn exact_stackup_says_nothing_of_a_fallback_thickness_it_does_not_use() {
+    let source = exact_stack_board(EXACT_FOUR, 5000.0);
+    let (meshes, warnings) = exact_stack_meshes(&source, true, None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.4525).abs() < 0.001);
+    let (meshes, warnings) = exact_stack_meshes(&source, false, None);
+    assert!(warnings.iter().any(|w| w.contains("so 1.6 mm is used")), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.6).abs() < 0.001);
+}
+
+#[test]
 fn exact_stackup_invalid_input_falls_back_once_with_a_reason() {
     for (stack, reason) in [
         ("", "no setup stackup"),
