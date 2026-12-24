@@ -374,6 +374,61 @@ fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     assert!(report["timeline"].as_array().unwrap().iter().any(|f| f["error"].is_string()), "{}", report["timeline"]);
 }
 
+/// #39372: a picture can be useful even with a failed feature. Keep the successful write
+/// and tell both the person reading stderr and the script reading stdout what failed.
+#[test]
+fn snapshot_and_render_warn_about_failed_features_and_keep_the_picture() {
+    let dir = Scratch::new();
+    let broken = dir.0.join("broken.sc");
+    let healthy = dir.0.join("healthy.sc");
+    let saved = cli().arg("run").arg(dir.broken_script()).args(["--allow-errors", "--save"]).arg(&broken).output().unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let repaired = cli().args(["run", "--in"]).arg(&broken).args(["--param", "r=2mm", "--save"]).arg(&healthy).output().unwrap();
+    assert!(repaired.status.success(), "{}", String::from_utf8_lossy(&repaired.stderr));
+
+    // Check the saved timeline independently of either picture command and use its exact error.
+    let eval = cli().arg("eval").arg(&broken).output().unwrap();
+    assert_eq!(eval.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&eval.stdout).unwrap();
+    let failures: Vec<_> = report["timeline"].as_array().unwrap().iter().filter(|f| f["error"].is_string()).collect();
+    assert_eq!(failures.len(), 1, "{report}");
+    let feature = failures[0];
+    assert_eq!(feature["name"], "Fillet1");
+    let error = feature["error"].as_str().unwrap();
+    assert!(!error.is_empty());
+
+    for mode in ["snapshot", "render"] {
+        for design in [&broken, &healthy] {
+            let path = design.with_extension(format!("{mode}.png"));
+            let output = cli()
+                .env("SOLIDCRAFT_GPU", "cpu")
+                .arg(mode)
+                .arg(design)
+                .args(["--width", "64", "--height", "64", "--out"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{mode}: {stderr}");
+            assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if mode == "snapshot" {
+                assert_eq!(reply["renderer"], "cpu");
+                assert_eq!(reply["warning"], solidcraft_engine::capture::CPU_WARNING);
+            } else {
+                assert!(reply["preflight"].is_object() && reply["export"]["bytes"].as_u64().unwrap() > 0, "{reply}");
+            }
+            if design == &broken {
+                assert!(stderr.contains(&format!("warning: timeline feature failed: Fillet1: {error}")), "{mode}: {stderr}");
+                assert_eq!(reply["failed_features"], json!([{"id": feature["id"], "name": "Fillet1", "error": error}]), "{mode}");
+            } else {
+                assert!(!stderr.contains("timeline feature failed"), "{mode}: {stderr}");
+                assert!(reply.get("failed_features").is_none(), "{mode}: {reply}");
+            }
+        }
+    }
+}
+
 /// #11225: a parameter change that breaks a feature made `eval` exit 0 where `run` exits 1, so
 /// a script checking the status took the broken rebuild for a good one. `eval` (and its alias
 /// `inspect`) now fails too, after printing the whole report; `--allow-errors` exits 0.
