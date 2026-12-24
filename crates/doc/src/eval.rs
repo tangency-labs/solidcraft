@@ -21466,14 +21466,15 @@ fn referenced_spots(
 /// The motion the Moves between `f` and `copier` gave `f`'s reference edges, in the frame of the
 /// body `b` they lie on now as its edges `edges`; `None` where they are where they were.
 ///
-/// A Move names the bodies it moved, and since then the edges may have come to another one: a
-/// piece split off has none of the Moves before the split, and a body others were joined into has
-/// its own, not theirs. So where the Moves of `b` and those that carried `f` differ, the points
-/// the edges were picked at decide between the two and no motion at all: the edges, taken back,
-/// lie on them again. Any shift that does that puts `f` where it was drawn, at its distances from
-/// the same lines. Where two do alike, or none (the edges have changed since they were picked),
-/// the Moves of `b` count; those of `f`, though, where `b` is newer than `f` or something was
-/// joined since, which may have brought the edges.
+/// A Move names the bodies it moved: a body older than `f` that nothing was joined to since has its
+/// own Moves. Else the edges may have come from another body: a piece split off has none of the
+/// Moves before the split, and a body others were joined into has its own, not theirs. So where
+/// the Moves of `b` and those that carried `f` differ, the points the edges were picked at decide
+/// between the two and no motion at all: the lines and circles of the edges, taken back, pass
+/// through them again. A shift that does that puts `f` where it was drawn, at its distances from
+/// the same lines; a turn can do it by chance (half a turn about a point of the line). Where two do
+/// alike, or none (the edges have changed since they were picked), the Moves of `f` count. The
+/// nearest miss would not do then: an edited plate can miss by less without its Move than with it.
 fn reference_edges_motion(
     doc: &Document,
     st: &ModelState,
@@ -21493,24 +21494,26 @@ fn reference_edges_motion(
     } else {
         crate::IDENTITY
     };
+    // A Combine of any kind or a Stitch can leave edges of one body on another.
+    let joins = |g: &Feature| {
+        matches!(g.kind, FeatureKind::Combine { .. } | FeatureKind::Stitch { .. }) || (records_kept_piece(g) && !names_pieces_by_size(g))
+    };
+    let mut between = doc.features.iter().take(copier.unwrap_or(doc.features.len())).skip(from + 1);
+    let brought = doc.feature_index(b.feature).is_some_and(|i| i > from) || between.any(|g| !g.suppressed && joins(g));
     let mut motion = moved;
-    if moved != carried {
-        let joins = |g: &Feature| !g.suppressed && records_kept_piece(g) && !names_pieces_by_size(g);
-        let brought = doc.feature_index(b.feature).is_some_and(|i| i > from)
-            || doc.features.iter().take(copier.unwrap_or(doc.features.len())).skip(from + 1).any(joins);
-        let motions = if brought { [carried, moved, crate::IDENTITY] } else { [moved, carried, crate::IDENTITY] };
+    if brought && moved != carried {
         // How far the edges, taken back by `m`, are from where they were picked: as far as the
         // picks, moved by `m`, are from the edges now.
         let missed = |m: &Mat| {
-            hole_references(f).iter().zip(edges).try_fold(0.0_f64, |far, (r, e)| {
-                let hit = b.body.closest_to_point(&[], &[*e], crate::apply_point(m, r.edge.0).into()).ok()??;
-                Some(far.max(hit.distance))
-            })
+            hole_references(f)
+                .iter()
+                .zip(edges)
+                .try_fold(0.0_f64, |far, (r, e)| Some(far.max(distance_to_whole_edge(&b.body, *e, crate::apply_point(m, r.edge.0))?)))
         };
         let tol = (b.body.size() * 1e-4).max(1e-6);
-        motion = motions[0];
+        motion = carried;
         let mut least = tol;
-        for m in motions {
+        for m in [carried, moved, crate::IDENTITY] {
             // Nearer by more than the rounding of a pick, so that the first of two alike stays.
             if let Some(far) = missed(&m).filter(|far| *far < least - tol * 1e-3) {
                 (motion, least) = (m, far);
@@ -21518,6 +21521,21 @@ fn reference_edges_motion(
         }
     }
     (motion != crate::IDENTITY).then_some(motion)
+}
+
+/// How far `p` is from the whole line or circle that edge `edge` of `b` runs along, also past
+/// where a cut has ended the edge since; from the edge itself on any other curve.
+fn distance_to_whole_edge(b: &Body, edge: usize, p: Vec3) -> Option<f64> {
+    if let Some(line) = b.edge_line(edge) {
+        return Some(kernel::distance_to_line(line.start.into(), line.direction.into(), p.into()));
+    }
+    if let Some(c) = kernel::edge_circle(b, edge) {
+        let axis: Vec3 = *c.axis;
+        let aside = kernel::distance_to_line(c.center.into(), axis.into(), p.into()) - c.radius;
+        let along = kernel::affine::distance_along(c.center.into(), axis.into(), p.into());
+        return Some(aside.abs().max(along.abs()));
+    }
+    Some(b.closest_to_point(&[], &[edge], p.into()).ok()??.distance)
 }
 
 fn hole_references(f: &Feature) -> &[crate::HoleReference] {
