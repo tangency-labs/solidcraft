@@ -2488,6 +2488,7 @@ mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
+mod leaning_common_saved;
 mod leaning_loft_shell_saved;
 mod loft_ring;
 mod loft_spacing;

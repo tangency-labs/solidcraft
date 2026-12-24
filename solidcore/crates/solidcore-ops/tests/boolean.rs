@@ -18986,6 +18986,213 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
     }
 }
 
+/// #38174: a block with two leaning sides (`LEANING_SIDES`) and a cylinder of radius 4.5 and
+/// length 8 about a leaning axis. The axis leans 0.000106 and 0.0000996 from the two sides, so over
+/// the cylinder's length its wall runs from 0.00033 past the first side to 0.00052 short of it, and
+/// from 0.00056 short of the second to 0.00024 past it: it leaves the block through a tapering
+/// sliver of each.
+const LEANING_SIDES: [[f64; 4]; 6] = [
+    [-0.99812, -0.0561, -0.02475, 1.3166],
+    [0.99538, 0.0532, -0.07997, 4.7812],
+    [0.0, 0.0, -1.0, -8.5],
+    [0.0, 0.0, 1.0, 27.52],
+    [0.0, -1.0, 0.0, -2.0],
+    [0.0, 1.0, 0.0, 9.5],
+];
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[allow(clippy::disallowed_methods)] // a test's own square root
+fn unit3(a: [f64; 3]) -> [f64; 3] {
+    let length = dot3(a, a).sqrt();
+    a.map(|c| c / length)
+}
+
+/// The block all of `LEANING_SIDES` (a·x + b·y + c·z ≤ d) bound, stitched from its six faces.
+fn leaning_block() -> Body {
+    use solidcore::curve::{curve::Curve as KernelCurve, line::Line};
+    use solidcore::geom::tol::USE_DEFAULT;
+    use solidcore::sweep::segments::build_faces;
+    use solidcore::topology::brep::{p3::new_brep, p8::create_planar_face_with_3d_curves};
+    use solidcore::Point3;
+    // the corner on a leaning side, the floor or the top, and the front or the back (Cramer)
+    let p = |x: usize, z: usize, y: usize| -> Point3 {
+        let [i, j, k] = [x, 2 + z, 4 + y].map(|s| LEANING_SIDES[s]);
+        let [a, b, c] = [i, j, k].map(|s| [s[0], s[1], s[2]]);
+        let (bc, ca, ab) = (cross3(b, c), cross3(c, a), cross3(a, b));
+        let at = |n: usize| (bc[n] * i[3] + ca[n] * j[3] + ab[n] * k[3]) / dot3(a, bc);
+        Point3::new(at(0), at(1), at(2))
+    };
+    let faces = [
+        [p(0, 0, 0), p(0, 1, 0), p(0, 1, 1), p(0, 0, 1)],
+        [p(1, 0, 0), p(1, 0, 1), p(1, 1, 1), p(1, 1, 0)],
+        [p(0, 0, 0), p(0, 0, 1), p(1, 0, 1), p(1, 0, 0)],
+        [p(0, 1, 0), p(1, 1, 0), p(1, 1, 1), p(0, 1, 1)],
+        [p(0, 0, 0), p(1, 0, 0), p(1, 1, 0), p(0, 1, 0)],
+        [p(0, 0, 1), p(0, 1, 1), p(1, 1, 1), p(1, 0, 1)],
+    ];
+    let mut k = solidcore::Kernel::default();
+    let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    for f in faces {
+        let edges: Vec<KernelCurve> = (0..4)
+            .map(|i| {
+                KernelCurve::from(Line::create_line_segment(3, f[i], f[(i + 1) % 4], None).unwrap())
+            })
+            .collect();
+        let region = b.infinite_region();
+        build_faces(&mut b, |b, env| {
+            create_planar_face_with_3d_curves(&mut k, b, region, &edges, 1e-6, env)
+        })
+        .unwrap()
+        .unwrap();
+        b.refresh_cached_topology();
+    }
+    let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut b).unwrap();
+    let sheets = Body::from_record(&record, true).unwrap().0;
+    let (body, closed) = solidcore_ops::stitch::stitch(sheets, 1e-6).unwrap();
+    assert!(closed);
+    body
+}
+
+const LEANING_LENGTH: f64 = 8.0;
+
+fn leaning_axis() -> [f64; 3] {
+    unit3([-0.05545, 1.0, -0.02618])
+}
+
+/// The cylinder's cross-section frame: the horizontal across the axis, and the direction square to both.
+fn leaning_frame() -> [[f64; 3]; 2] {
+    let axis = leaning_axis();
+    let across = unit3(cross3([0.0, 0.0, 1.0], axis));
+    [across, cross3(axis, across)]
+}
+
+fn leaning_cylinder(radius: f64, dx: f64, seam: f64) -> Body {
+    let circle = Curve::Arc {
+        center: [2.392 + dx, 2.0057, 27.5982],
+        axis: leaning_axis(),
+        reference: leaning_frame()[0],
+        radius,
+        start: seam,
+        end: seam + TAU,
+    };
+    extrude(
+        &[circle],
+        leaning_axis(),
+        LEANING_LENGTH,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// The common part's volume without the kernel: at each height along the cylinder's axis the six
+/// sides cut the section's plane in half planes, so the common section is a convex polygon (a
+/// square round the disc, clipped by each) within the disc; the midpoint rule over 20 000 slices.
+/// At radius 4.5 it gives 239.26466 (2 000 slices: 239.26472).
+fn leaning_common(radius: f64, dx: f64) -> f64 {
+    let (axis, [u, v]) = (leaning_axis(), leaning_frame());
+    let slices = 20_000_u32;
+    let step = LEANING_LENGTH / f64::from(slices);
+    let mut sum = 0.0;
+    for n in 0..slices {
+        let s = (f64::from(n) + 0.5) * step;
+        let centre = [
+            2.392 + dx + s * axis[0],
+            2.0057 + s * axis[1],
+            27.5982 + s * axis[2],
+        ];
+        let mut poly = vec![[-9.0, -9.0], [9.0, -9.0], [9.0, 9.0], [-9.0, 9.0]];
+        for side in LEANING_SIDES {
+            let normal = [side[0], side[1], side[2]];
+            let (a, b, d) = (
+                dot3(normal, u),
+                dot3(normal, v),
+                side[3] - dot3(normal, centre),
+            );
+            let past = |p: [f64; 2]| a * p[0] + b * p[1] - d;
+            let mut kept = Vec::new();
+            for (i, &p) in poly.iter().enumerate() {
+                let q = poly[(i + 1) % poly.len()];
+                let (fp, fq) = (past(p), past(q));
+                if fp <= 0.0 {
+                    kept.push(p);
+                }
+                if (fp <= 0.0) != (fq <= 0.0) {
+                    let t = fp / (fp - fq);
+                    kept.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+                }
+            }
+            poly = kept;
+        }
+        sum += polygon_in_disc(&poly, radius);
+    }
+    sum * step
+}
+
+/// #38174: the block and the cylinder share the slices' volume, `leaning_common`, whichever body
+/// comes first and wherever the cylinder's seam lies: at radius 4.5, at radii a hair to either side
+/// of it, and with the cylinder moved 0.0001 across. The other volumes follow from it: the block
+/// less the cylinder is the block less the common part, the cylinder less the block is
+/// `8 pi r^2` less it, and the two joined are both less it.
+///
+/// Each side cuts the wall in a hairpin, and the first side's is cut short by the block's top. The
+/// middle of the long branch then lies some 0.013 from the short one, and between the two the wall
+/// and the side are within 0.013^2 / (2 * 4.5) = 0.00002 of each other, which is no parting at the
+/// tolerance. The wall was read past the short branch there, on the wrong side: Intersect gave the
+/// whole cylinder, 508.938, and Union the block alone.
+#[test]
+fn a_cylinder_leaving_two_leaning_sides_in_slivers_meets_the_block_in_their_common_part() {
+    all_fixes();
+    let block = volume(&leaning_block());
+    let cases = [
+        (4.5, 0.0, 0.6131),
+        (4.5, 0.0, 0.0),
+        (4.5, 0.0, 2.5),
+        (4.5, 0.0001, 0.6131),
+        (4.5, -0.0001, 0.6131),
+        (4.499, 0.0, 0.6131),
+        (4.4999, 0.0, 0.6131),
+        (4.5001, 0.0, 0.6131),
+        (4.501, 0.0, 0.6131),
+    ];
+    for (radius, dx, seam) in cases {
+        let common = leaning_common(radius, dx);
+        let cylinder = PI * radius * radius * LEANING_LENGTH;
+        for (block_first, op, want) in [
+            (true, BooleanOp::Intersect, common),
+            (false, BooleanOp::Intersect, common),
+            (true, BooleanOp::Subtract, block - common),
+            (false, BooleanOp::Subtract, cylinder - common),
+            (true, BooleanOp::Union, block + cylinder - common),
+        ] {
+            let at = format!("radius {radius}, moved {dx}, seam {seam}, {op:?}, {block_first}");
+            let (a, b) = (leaning_block(), leaning_cylinder(radius, dx, seam));
+            let (a, b) = if block_first { (a, b) } else { (b, a) };
+            let made = boolean(a, b, op)
+                .unwrap_or_else(|e| panic!("{at}: {e}"))
+                .unwrap_or_else(|| panic!("{at}: nothing"));
+            // the slices are good to 1e-6, and each edge along the slivers may stand 1e-5 off
+            // over some 8 of length; the wrong answers were 270 off
+            let got = volume(&made);
+            assert!((got - want).abs() < 1e-3, "{at}: {got} against {want}");
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at}: {}", report.text);
+        }
+    }
+}
+
 /// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
 /// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
 /// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in
