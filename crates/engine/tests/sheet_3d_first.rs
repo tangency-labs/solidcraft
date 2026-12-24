@@ -161,7 +161,8 @@ fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
 ///
 /// The slit is cut square to the sheet, so it takes each fiber (a radius from 28 to 30) that meets the tool.
 /// The tool reaches 0.5 mm either side of the x axis, so those are the fibers within asin(0.5/28) of it. The
-/// neutral fiber is at 28 + 0.44 x 2 = 28.88 mm, so the flat is 28.88 (2π - 2 asin(0.5/28)) = 180.427 mm wide.
+/// tube is rolled, not bent, so its neutral fiber is in the middle, at 29 mm (DIN 6935: K 0.5, not the rule's
+/// 0.44 for bends), and the flat is 29 (2π - 2 asin(0.5/28)) = 181.177 mm wide.
 #[test]
 fn check_2_a_closed_tube_is_whole_with_a_warning_and_unfolds_once_slit() {
     let mut s = sheet_session(0.44);
@@ -178,7 +179,7 @@ fn check_2_a_closed_tube_is_whole_with_a_warning_and_unfolds_once_slit() {
     run(&mut s, "solid.box", slit);
     assert_eq!(warnings(&s), "", "slit, it unfolds");
     let flat = run(&mut s, "sheet.flat_pattern", json!({}));
-    let wide = 28.88 * (2.0 * PI - 2.0 * (0.5f64 / 28.0).det_asin());
+    let wide = 29.0 * (2.0 * PI - 2.0 * (0.5f64 / 28.0).det_asin());
     let size = [0, 1].map(|i| flat["flat_size_mm"][i].as_f64().unwrap_or(f64::NAN));
     near(size[0].max(size[1]), wide, 1e-3, "the flat's width");
     near(size[0].min(size[1]), 100.0, 1e-6, "the flat's length");
