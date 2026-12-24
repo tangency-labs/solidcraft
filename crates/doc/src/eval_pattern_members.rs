@@ -46,6 +46,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         | FeatureKind::Draft { .. }
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
+        | FeatureKind::Remove { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => Ok(body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -54,7 +55,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
-        FeatureKind::Rib { .. } => Ok(vec![None; more::rib_tools(vals, st, src, None)?.len()]),
+        FeatureKind::Rib { .. } => Ok(tool_keys(st, src, &more::rib_source_tools(vals, st, src)?)),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -129,6 +130,7 @@ pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec
                 | FeatureKind::SurfaceLoft { .. }
                 | FeatureKind::SurfaceNetwork { .. }
                 | FeatureKind::Pipe { .. }
+                | FeatureKind::Rib { new_body: true, .. }
                 | FeatureKind::Coil { sketch: None, .. }
         )
     {

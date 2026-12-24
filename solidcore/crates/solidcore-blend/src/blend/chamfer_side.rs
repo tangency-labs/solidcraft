@@ -100,10 +100,18 @@ pub fn faces_along(k: &Kernel, b: &mut Brep, e: EdgeId, dir: Vec3) -> Result<[(F
 /// [`SolidError::InvalidInput`] for an edge without a blend edge use or its mate (not between
 /// two faces), or a face whose normal vanishes there; the evaluators' errors.
 pub fn wedge_at_middle(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    wedge_at(k, b, e, t)
+}
+
+/// [`wedge_at_middle`] at parameter `t` of the edge.
+///
+/// # Errors
+/// As [`wedge_at_middle`].
+pub(crate) fn wedge_at(k: &Kernel, b: &mut Brep, e: EdgeId, t: f64) -> Result<f64> {
     let u0 =
         edge::blend_edgeuse(k, b, e)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
     let u1 = eu1::radial(b, u0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
-    let t = b.edge(e)?.interval.evaluate(0.5);
     let (_, n0) = outward(k, b, u0, t)?;
     let (_, n1) = outward(k, b, u1, t)?;
     Ok(det::acos(n0.dot(n1).clamp(-1.0, 1.0)))
@@ -558,6 +566,57 @@ pub fn widest_wedge_bound(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Resu
     })
 }
 
+/// How many even points of each piece of an edge [`widest_wedge_at_points`] reads, the piece's
+/// ends included.
+const WEDGE_POINTS: usize = 17;
+
+/// The widest wedge between the faces of edge `e` (radians, as [`widest_wedge_bound`] measures
+/// it) among `WEDGE_POINTS` even points of each piece of the edge between the knots of its trim
+/// curves, both ends of each piece included. Read at points, not enclosed: a wedge wider between
+/// two of them is not seen. For an edge [`widest_wedge_bound`] cannot bound, where a reading is
+/// better than none. A point where a face has no normal (a pole) is passed over.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for an edge without a blend edge use or its mate, or one that
+/// can be read at none of the points; a cancellation.
+pub fn widest_wedge_at_points(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+    let u0 =
+        edge::blend_edgeuse(k, b, e)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
+    let u1 = eu1::radial(b, u0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
+    let interval = b.edge(e)?.interval;
+    let (t0, t1) = (interval.evaluate(0.0), interval.evaluate(1.0));
+    let (t0, t1) = (t0.min(t1), t0.max(t1));
+    let mut breaks = vec![t0, t1];
+    for u in [u0, u1] {
+        let trim = eu1::uv_trim_curve(b, u)?.0.and_then(trim_b_spline);
+        if let Some(net) = trim.and_then(|c| c.nurb.as_ref()) {
+            breaks.extend(net.knots().iter().copied().filter(|&t| t0 < t && t < t1));
+        }
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    let mut widest: Option<f64> = None;
+    for piece in breaks.windows(2) {
+        let &[a, z] = piece else {
+            continue;
+        };
+        k.check_cancelled(OP)?;
+        for i in 0..WEDGE_POINTS {
+            let f = i as f64 / (WEDGE_POINTS - 1) as f64;
+            // the normals' angle is the supplement of the wedge
+            match wedge_at(k, b, e, (a + (z - a) * f).min(z)) {
+                Ok(normals) => {
+                    let w = crate::math::PI - normals;
+                    widest = Some(widest.map_or(w, |x| x.max(w)));
+                }
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    widest.ok_or_else(|| invalid("the edge's wedge can be read at none of its points"))
+}
+
 /// The parameter of edge `e` at which its faces' wedge is narrowest, to within `gap` of the
 /// least cosine of their outward normals along it where [`NARROWEST_PIECES`] allows: the
 /// station at which the least cosine was proved at a single parameter (the edge's middle and
@@ -577,6 +636,25 @@ pub fn narrowest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) ->
         (t0, t1),
         &[t_mid, t0, t1],
         -1.0,
+        gap,
+        NARROWEST_PIECES,
+    )?;
+    Ok(at)
+}
+
+/// The parameter of edge `e` at which its faces' wedge is widest: [`narrowest_wedge_station`]'s
+/// search for the largest cosine. A station, not [`widest_wedge_bound`]'s bound, so the wedge
+/// measured there is one the edge has.
+///
+/// # Errors
+/// As [`widest_wedge_bound`].
+pub fn widest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<f64> {
+    let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
+    let (_, at, _) = cosine_search(
+        &sides,
+        (t0, t1),
+        &[t_mid, t0, t1],
+        1.0,
         gap,
         NARROWEST_PIECES,
     )?;
@@ -842,6 +920,30 @@ mod tests {
         let w = widest_wedge_bound(&k, &mut b, e, 1e-9).unwrap().wedge;
         let right = 0.5 * crate::math::PI;
         assert!(w >= right && w - right < 2e-9, "{w}");
+    }
+
+    /// Read at points, a box edge's widest wedge is its right angle, and so is a cylinder's
+    /// closed rim's: the supplement of the normals' angle, as the bound measures it.
+    #[test]
+    fn the_widest_wedge_read_at_points_is_a_square_edge_s_right_angle() {
+        let mut k = Kernel::default();
+        let right = 0.5 * crate::math::PI;
+        let (mut b, e) = box_top_front(&mut k);
+        let w = widest_wedge_at_points(&k, &mut b, e).unwrap();
+        assert!((w - right).abs() < 1e-12, "{w}");
+        let mut can = create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+        let p = Vec3::new(2.0, 0.0, 5.0);
+        let rim = can
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let near = |p| edge_closest_point(&k, &can, e, p).unwrap().closest.distance;
+                near(p) < 1e-9 && near(Vec3::new(-2.0, 0.0, 5.0)) < 1e-9
+            })
+            .unwrap();
+        let w = widest_wedge_at_points(&k, &mut can, rim).unwrap();
+        assert!((w - right).abs() < 1e-9, "{w}");
     }
 
     /// The box's top front edge.

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::{IDENTITY, mat_inverse, mat_mul, rigid};
 use solidcraft_geom::prelude::*;
 
-use super::{occurrence, occurrence_path, valid_position};
+use super::{after_joints, occurrence, occurrence_path, valid_position};
 use crate::params::{bad, vec3};
 use crate::{Result, Session};
 
@@ -242,9 +242,18 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // Placements inside a component placed more than once move in every placement of it: the
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
+    let mut placed = Vec::new();
+    // Moves nothing: no turn and a translation within LINEAR_TOL, as a flush align leaves rounding
+    // in `d`. `ang` stays 0.0 unless the turn above is past its 1e-12 rad cutoff, and two normals
+    // that agree within rounding are about 1e-16 rad apart, so any turn Align makes is a real one.
+    let moves_nothing = ang == 0.0 && world_move[3][..3].iter().all(|v| v.abs() <= solidcraft_geom::LINEAR_TOL);
     if capture {
-        if world_move != IDENTITY || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
+        // An align that moves nothing captures the user's own pending moves only: a shown exploded
+        // view's placement stays the view's.
+        let updates: Vec<_> = updates.into_iter().filter(|(id, _, _)| !moves_nothing || !crate::cmd::sketch::face::view_entry(s, *id)).collect();
+        if !moves_nothing || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
             for (id, next, _) in updates {
+                placed.push((id, next));
                 s.clear_pending_move(id);
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
                     let prev = x.transform;
@@ -253,23 +262,42 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-    } else {
+    } else if !moves_nothing {
+        // Only an align that moves something is a move of the user's own: one that moves nothing
+        // leaves the pending moves alone, so a shown exploded view's placement stays the view's.
         for (id, next, local_delta) in updates {
             let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(IDENTITY);
             let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
-            s.pending_moves.insert(id, next);
+            s.set_pending_move(id, next);
             let step = crate::occurrences::captured_move_from_delta(id, solidcraft_doc::MoveSpace::Local, &local_delta, None);
             s.record_pending_move(id, doc_transform, prior_uncaptured, None, next, step);
         }
         s.revision += 1;
     }
 
+    // Joints that hold a placement to something fixed put it back when the design is solved: say
+    // so, as `occurrence.move` does, instead of answering with a move that did not happen.
+    let mut put_back = Vec::new();
+    for (id, next) in placed {
+        let held = after_joints(s, &json!({}), id, next, cmd);
+        if held.reverted
+            && let Some(warning) = held.warning
+        {
+            put_back.push(warning);
+        }
+    }
     let mut reply = json!({
         "occurrences": moved,
         "paths": paths,
         "world_transform": world_move,
         "pending": !capture,
     });
+    if !put_back.is_empty()
+        && let Some(o) = reply.as_object_mut()
+    {
+        o.insert("reverted".into(), json!(true));
+        o.insert("warning".into(), json!(put_back.join(" ")));
+    }
     if !shared.is_empty()
         && let Some(o) = reply.as_object_mut()
     {

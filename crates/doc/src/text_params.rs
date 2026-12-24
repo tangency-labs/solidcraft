@@ -100,25 +100,44 @@ struct Reads {
     count: std::cell::Cell<usize>,
 }
 
-/// The text parameters indexed by name, for reading many texts at once: the words of every built
-/// text look up the names they read in the text list, and a scan of the list per name per text
-/// made a design with many text parameters take quadratic time to list (#29895). Built once per
-/// listing; of a repeated name the first wins, as [`Document::text_param`]'s scan finds it.
+/// The text parameters by name, for reading texts: the words of every built text look up the
+/// names they read in the text list, and a scan of the list per name per text made a design with
+/// many text parameters take quadratic time to list (#29895). A few names are found by a scan of
+/// the list; a reader that asks for more gets an index, built once. Indexing every text parameter
+/// to read one of them made each `parameters.add` cost more than the list it added to (#29895).
+/// Of a repeated name the first wins, as [`Document::text_param`]'s scan finds it.
 pub(crate) struct TextLookup<'a> {
-    by_name: BTreeMap<&'a str, &'a TextParam>,
+    params: &'a [TextParam],
+    scans: std::cell::Cell<usize>,
+    by_name: std::cell::OnceCell<BTreeMap<&'a str, &'a TextParam>>,
 }
+
+/// How many names [`TextLookup`] finds by a scan before it indexes the list: enough to read one
+/// text built from a few names, and a fixed number of scans for a listing of any length.
+pub(crate) const SCANNED_NAMES: usize = 8;
 
 impl<'a> TextLookup<'a> {
     pub(crate) fn new(params: &'a [TextParam]) -> Self {
-        let mut by_name = BTreeMap::new();
-        for p in params {
-            by_name.entry(p.name.as_str()).or_insert(p);
-        }
-        Self { by_name }
+        Self { params, scans: std::cell::Cell::new(0), by_name: std::cell::OnceCell::new() }
     }
 
     fn get(&self, name: &str) -> Option<&'a TextParam> {
-        self.by_name.get(name).copied()
+        if self.by_name.get().is_none() && self.scans.get() < SCANNED_NAMES {
+            self.scans.set(self.scans.get() + 1);
+            #[cfg(test)]
+            crate::params::param_rows_tests::count_text_scan();
+            return self.params.iter().find(|p| p.name == name);
+        }
+        let by_name = self.by_name.get_or_init(|| {
+            #[cfg(test)]
+            crate::params::param_rows_tests::count_texts_indexed(self.params.len());
+            let mut by_name = BTreeMap::new();
+            for p in self.params {
+                by_name.entry(p.name.as_str()).or_insert(p);
+            }
+            by_name
+        });
+        by_name.get(name).copied()
     }
 }
 
@@ -315,7 +334,14 @@ pub fn show_number(v: Value, units: &str, show: Show) -> Result<String> {
         return Err(DocError::Expr("the number is out of range for a text".into()));
     }
     let digits = match show {
-        Show::Number(Some(d)) => format!("{value:.*}", usize::from(d)),
+        Show::Number(Some(d)) => {
+            let t = format!("{value:.*}", usize::from(d));
+            // A small negative rounds to zero: no minus sign, as the other readings show it.
+            match t.strip_prefix('-') {
+                Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+                _ => t,
+            }
+        }
         Show::Named | Show::Number(None) => {
             let t = format!("{value:.3}");
             let t = t.trim_end_matches('0').trim_end_matches('.');
@@ -605,6 +631,20 @@ mod tests {
         assert_eq!(rename_reference("number(Width, 1) + Width + 'Width'", "Width", "W"), "number(W, 1) + W + 'Width'");
         assert_eq!(show_number(Value::length(-0.0001), "mm", Show::Named).unwrap(), "0 mm");
         assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());
+    }
+
+    /// A value that rounds to nothing shows as `0`, never `-0`, whether the words give the decimals or not.
+    #[test]
+    fn a_number_that_rounds_to_zero_shows_no_minus_sign() {
+        let small = Value::length(-0.0004);
+        assert_eq!(show_number(small, "mm", Show::Named).unwrap(), "0 mm");
+        assert_eq!(show_number(small, "mm", Show::Number(None)).unwrap(), "0");
+        assert_eq!(show_number(small, "mm", Show::Number(Some(0))).unwrap(), "0");
+        assert_eq!(show_number(small, "mm", Show::Number(Some(2))).unwrap(), "0.00");
+        assert_eq!(show_number(Value::angle(-0.001f64.to_radians()), "mm", Show::Number(Some(1))).unwrap(), "0.0");
+        // A negative that does not round to zero keeps its sign.
+        assert_eq!(show_number(Value::length(-0.006), "mm", Show::Number(Some(2))).unwrap(), "-0.01");
+        assert_eq!(show_number(Value::length(-0.4), "mm", Show::Number(Some(1))).unwrap(), "-0.4");
     }
 
     /// #26038: `parameters.change` with several names reads each changed built text with that batch's

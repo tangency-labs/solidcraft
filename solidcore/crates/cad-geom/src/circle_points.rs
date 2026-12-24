@@ -1,10 +1,66 @@
 //! Points on one circle in the plane, and lines straight out from a circle's centre: the
 //! plain-number steps a drawing's pitch circle (a centre line circle through hole centres, with a
 //! radial centre line through each hole) is built from. The circle through three points is the
-//! kernel's (`three_point_circle`); these choose the three and check the rest against it.
+//! kernel's (`three_point_circle`); these choose the three and check the rest against it, or find
+//! the ends of points that lie on one line instead (a centre line through hole centres). A centre
+//! mark's arm or a centre line's end, dragged along its own line, is moved here too.
 
 use crate::prelude::*;
-use cad_values::Vec2;
+use cad_values::{Plane, Vec2, Vec3};
+
+/// The distances from the projected centre of an open arc to its supporting ellipse
+/// along the two axes of an orthonormal view. A closed rim or an edge-on projection
+/// has no open-arc reading. The axis and view are in the same frame.
+#[must_use]
+pub fn projected_arc_radii(
+    axis: Vec3,
+    angle: f64,
+    radius: f64,
+    view: &Plane,
+    same_angle: f64,
+    edge_on: f64,
+) -> Option<[f64; 2]> {
+    if !(same_angle..std::f64::consts::TAU - same_angle).contains(&angle)
+        || !radius.is_finite()
+        || radius <= 0.0
+    {
+        return None;
+    }
+    let cosine = |v: Vec3| crate::affine::direction_cosine(axis.into(), v.into());
+    let depth = cosine(view.normal())?.abs();
+    if depth <= edge_on {
+        return None;
+    }
+    // Lift a unit step along u back to the circle's plane along the view normal.
+    // Its length there is hypot(1, (axis . u) / (axis . normal)). Scale to the
+    // model radius before projecting back, keeping the denominator well scaled.
+    let along = |u| Some(radius * (depth / crate::det::hypot(depth, cosine(u)?)));
+    Some([along(view.x)?, along(view.y)?])
+}
+
+/// The horizontal and vertical strokes of a cross through a projected circle.
+/// Each arm extends beyond its own radius by the given distance (+x, +y, -x, -y).
+#[must_use]
+pub fn centre_cross_ends(
+    centre: Vec2,
+    [rx, ry]: [f64; 2],
+    [px, py, nx, ny]: [f64; 4],
+    min_arm: f64,
+) -> Option<[[Vec2; 2]; 2]> {
+    let [px, py, nx, ny] = [rx + px, ry + py, rx + nx, ry + ny];
+    if !centre.is_finite()
+        || ![px, py, nx, ny]
+            .iter()
+            .all(|arm| arm.is_finite() && *arm > min_arm)
+    {
+        return None;
+    }
+    let ends = [
+        [centre - Vec2::new(nx, 0.0), centre + Vec2::new(px, 0.0)],
+        [centre - Vec2::new(0.0, ny), centre + Vec2::new(0.0, py)],
+    ];
+    ends.iter().flatten().all(|p| p.is_finite()).then_some(ends)
+}
 
 /// How far `p` stands off the line through `a` along the unit `along`: positive on its left.
 #[must_use]
@@ -32,6 +88,24 @@ pub fn spread_three(points: &[Vec2], tol: f64) -> Option<[usize; 3]> {
     let c = farthest(&|p| off_line(a, along, p).abs())?;
     // A NaN `tol` never says "on one line": the points then fail the circle check instead.
     (!(off_line(a, along, *points.get(c)?).abs() <= tol)).then_some([0, b, c])
+}
+
+/// The ends of `points` that lie on one line, as indices: the point farthest from the first, then
+/// the point farthest from that one (of points as far, the last listed). On one line the point
+/// farthest from any of them is an end, and the point farthest from an end is the other end.
+/// `None` when there are no points.
+#[must_use]
+pub fn line_ends(points: &[Vec2]) -> Option<[usize; 2]> {
+    let farthest_from = |from: Vec2| {
+        points
+            .iter()
+            .enumerate()
+            .max_by(|(_, p), (_, q)| p.dist(from).total_cmp(&q.dist(from)))
+            .map(|(i, _)| i)
+    };
+    let a = farthest_from(*points.first()?)?;
+    let b = farthest_from(*points.get(a)?)?;
+    Some([a, b])
 }
 
 /// The first of `points` farther than `tol` off the circle of `radius` about `centre`, and how far
@@ -68,6 +142,25 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     Some(([at - reach, at + reach], unit.angle()))
 }
 
+/// How far a pointer that went `by` takes the end of the straight stroke from `from` out through
+/// `end`, along the stroke's own way: a move across the stroke takes it nowhere, one back towards
+/// `from` is negative. With [`moved_along`], a centre mark's arm or a centre line's end dragged on
+/// a drawing sheet. `None` when the stroke has no length or a value isn't finite.
+#[must_use]
+pub fn along(from: Vec2, end: Vec2, by: Vec2) -> Option<f64> {
+    let way = (end - from).normalized()?;
+    by.is_finite().then(|| by.dot(way))
+}
+
+/// The end of the straight stroke from `from` out through `end`, moved `by` along the stroke's own
+/// way (back towards `from` when negative). `None` when the stroke has no length or a value isn't
+/// finite.
+#[must_use]
+pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
+    let way = (end - from).normalized()?;
+    by.is_finite().then(|| end + way * by)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +172,45 @@ mod tests {
             .iter()
             .map(|d| centre + Vec2::from_angle(d.to_radians()) * radius)
             .collect()
+    }
+
+    #[test]
+    fn open_arc_radii_follow_the_view_and_exclude_full_or_edge_on_rims() {
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        let read =
+            |axis, angle, view: &Plane| projected_arc_radii(axis, angle, 5.0, view, 1e-9, 1e-6);
+        let half = std::f64::consts::PI;
+        let axis = Vec3::new(4.0, 0.0, 3.0);
+        let [rx, ry] = read(axis, half, &plane).unwrap();
+        assert!((rx - 3.0).abs() < 1e-12 && (ry - 5.0).abs() < 1e-12);
+        let turned = Plane {
+            x: Vec3::Y,
+            y: -Vec3::X,
+            ..plane
+        };
+        assert_eq!(read(-axis, half, &turned), Some([ry, rx]));
+        assert_eq!(read(Vec3::Z, half, &plane), Some([5.0; 2]));
+        assert_eq!(read(Vec3::X, half, &plane), None);
+        assert_eq!(read(Vec3::new(1.0, 0.0, 5e-7), half, &plane), None);
+        assert!(read(Vec3::new(1.0, 0.0, 2e-6), half, &plane).is_some());
+        assert_eq!(read(axis, std::f64::consts::TAU, &plane), None);
+        assert_eq!(read(axis, 1e-10, &plane), None);
+    }
+
+    #[test]
+    fn projected_cross_extends_each_arm_from_its_own_rim() {
+        let ends = centre_cross_ends(Vec2::ZERO, [3.0, 5.0], [1.0, 2.0, 3.0, 4.0], 0.0);
+        assert_eq!(
+            ends,
+            Some([
+                [Vec2::new(-6.0, 0.0), Vec2::new(4.0, 0.0)],
+                [Vec2::new(0.0, -9.0), Vec2::new(0.0, 7.0)],
+            ])
+        );
     }
 
     /// The left of a line is positive, its right negative, and a point on it is nothing.
@@ -129,6 +261,26 @@ mod tests {
             Some([0, 3, 2]),
             "just past the tolerance"
         );
+    }
+
+    /// The ends of points on one line are found whatever order they come in, a middle point
+    /// first included; one point is both ends, and no points have none.
+    #[test]
+    fn the_ends_of_points_on_one_line_are_found() {
+        let line = [
+            Vec2::new(20.0, 10.0),
+            Vec2::new(40.0, 20.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(30.0, 15.0),
+        ];
+        assert_eq!(
+            line_ends(&line),
+            Some([2, 1]),
+            "a middle point listed first"
+        );
+        assert_eq!(line_ends(&line[1..]), Some([1, 0]));
+        assert_eq!(line_ends(&[Vec2::new(3.0, 4.0)]), Some([0, 0]));
+        assert_eq!(line_ends(&[]), None);
     }
 
     /// Each point is checked; the first one off is named with how far off it is, and the boundary
@@ -212,6 +364,36 @@ mod tests {
             assert_eq!(radial_through(centre, Vec2::new(bad, 0.0), 1.0), None);
             assert_eq!(radial_through(Vec2::new(bad, 0.0), Vec2::ZERO, 1.0), None);
             assert_eq!(radial_through(centre, Vec2::ZERO, bad), None);
+        }
+    }
+
+    /// A dragged end follows the pointer only along its own stroke: across it, nowhere; back
+    /// towards the far end, negative. It moves along the stroke by what it is given. A stroke
+    /// with no length, or a value that isn't finite, gives neither.
+    #[test]
+    fn an_end_moves_only_along_its_own_stroke() {
+        // A stroke 5 long, its way (0.6, 0.8).
+        let (from, end) = (Vec2::new(1.0, 1.0), Vec2::new(4.0, 5.0));
+        assert!((along(from, end, Vec2::new(3.0, 4.0)).unwrap() - 5.0).abs() < 1e-12);
+        assert!(
+            along(from, end, Vec2::new(4.0, -3.0)).unwrap().abs() < 1e-12,
+            "across"
+        );
+        assert!(
+            (along(from, end, Vec2::new(-0.6, -0.8)).unwrap() + 1.0).abs() < 1e-12,
+            "back"
+        );
+        let moved = moved_along(from, end, 10.0).unwrap();
+        assert!(moved.dist(Vec2::new(10.0, 13.0)) < 1e-12, "{moved:?}");
+        let back = moved_along(from, end, -5.0).unwrap();
+        assert!(back.dist(from) < 1e-12, "{back:?}");
+        assert_eq!(along(from, from, Vec2::new(1.0, 0.0)), None);
+        assert_eq!(moved_along(from, from, 1.0), None);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(along(from, end, Vec2::new(bad, 0.0)), None);
+            assert_eq!(along(Vec2::new(bad, 0.0), end, Vec2::ZERO), None);
+            assert_eq!(moved_along(from, end, bad), None);
+            assert_eq!(moved_along(from, Vec2::new(0.0, bad), 1.0), None);
         }
     }
 }
