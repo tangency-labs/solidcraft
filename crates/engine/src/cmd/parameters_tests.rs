@@ -2141,6 +2141,29 @@ fn a_dimension_change_a_fixed_line_blocks_names_the_line() {
     assert!(((start.x * start.x + start.y * start.y).sqrt() - 13.0).abs() < 1e-6, "{start:?}");
 }
 
+/// A length held by both another dimension and a fixed line gets both causes in one refusal. The
+/// 40 and 20 long lines run end to end to `wall` at x = 60: with `wall` fixed, 50 for the first
+/// needs the second to be 10 while its dimension says 20.
+#[test]
+fn a_length_held_by_a_dimension_and_a_fixed_line_names_both() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [60, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", [60, 30]], "ids": ["wall"], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "40", "text_at": [20, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "20", "text_at": [50, 10]}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [a, b] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["wall"], "fixed": true}));
+    let before = s.doc.to_json();
+    let e = err(&mut s, "parameters.change", json!({"name": a, "expression": "50"}));
+    assert!(e.contains(&format!("`{a}` is already set by `{b}`")), "{e}: names the other dimension");
+    assert!(e.contains("`wall` (a line) is fixed, so it cannot move"), "{e}: names the fixed line");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
 /// to a third line disagree whether or not an unrelated line is fixed.
 #[test]
