@@ -956,7 +956,8 @@ fn rules_fixture() -> (Session, u64, String, String) {
 #[test]
 fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum() {
     let (mut s, plane, diameter, height) = rules_fixture();
-    // Datum C is a sphere, which gives no direction, and D a free-form wall, whose direction isn't known.
+    // Datum C is a sphere, which gives no direction, D a free-form wall, whose direction isn't known,
+    // and E the rim where the hole leaves the back, a circle about the hole's axis: along Y, as B is.
     run(&mut s, "solid.sphere", json!({"diameter": 20, "center": [60, 20, 60], "operation": "new", "body_name": "Ball"}));
     for at in [json!([60, 20, 70]), json!([20, 108, 2.5])] {
         run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
@@ -972,6 +973,7 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
     let wave = json!({"face": [20, 108, 2.5]});
     let edge = json!({"edge": {"edge": [20, 0, 30]}});
     let rim = json!({"edge": {"edge": [46, 40, 15]}});
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": rim, "at": [0, -10]}));
     let (diameter, height) = (json!({"dimension": diameter}), json!({"dimension": height}));
     // What the frame is on, its type, ⌀ zone, datums, what the pick is, and the rule it breaks ("" for none).
     let table: &[(&Value, &str, bool, &[&str], &str, &str)] = &[
@@ -1008,6 +1010,13 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
         (&slope, "angularity", false, &["A"], "flat_face", ""),
         (&slope, "parallelism", false, &["A"], "flat_face", "angle_mismatch"),
         (&slope, "perpendicularity", false, &["A"], "flat_face", "angle_mismatch"),
+        // A round edge as a datum gives its axis: it lies along the top and is square to the front.
+        (&top, "parallelism", false, &["E"], "flat_face", ""),
+        (&top, "perpendicularity", false, &["E"], "flat_face", "angle_mismatch"),
+        (&top, "circular_runout", false, &["E"], "flat_face", ""),
+        (&front, "perpendicularity", false, &["E"], "flat_face", ""),
+        (&front, "parallelism", false, &["E"], "flat_face", "angle_mismatch"),
+        (&counterbore, "parallelism", false, &["E"], "cylinder_face", ""),
         // The datum's own face.
         (&bottom, "flatness", false, &[], "flat_face", ""),
         (&bottom, "parallelism", false, &["A"], "flat_face", "self_datum"),
@@ -1046,6 +1055,9 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
         (&rim, "roundness", false, &[], "round_edge", ""),
         (&rim, "flatness", false, &[], "round_edge", "shape_mismatch"),
         (&rim, "cylindricity", false, &[], "round_edge", "unchecked"),
+        // With a tolerance on it a round edge has no direction of its own.
+        (&rim, "parallelism", false, &["A"], "round_edge", "unchecked"),
+        (&rim, "parallelism", false, &["E"], "round_edge", "self_datum"),
         // Sizes: a diameter has an axis, the distance between two flat faces a middle plane.
         (&diameter, "straightness", true, &[], "diameter", ""),
         (&diameter, "position", true, &["A"], "diameter", ""),
@@ -1433,6 +1445,67 @@ fn a_distance_on_a_part_turned_without_a_capture_is_judged_by_the_faces_it_runs_
     run(&mut s, "occurrence.move", turned);
     assert_eq!(s.pending_moves.len(), 1);
     finds(&mut s, "50", &parallel);
+}
+
+/// #36558: a point asked about is looked for where the part is shown. A block's top and its top front
+/// edge are 200 further along X after a move by that much that isn't captured: they answer there as
+/// they did before it, and nothing is left where they were.
+#[test]
+fn choices_find_a_point_where_its_part_is_shown_after_a_move_that_is_not_captured() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let path = json!([part["occurrence"]]);
+    let asked = |x: i32| {
+        [json!({"face": {"point": [x, 25, 30], "path": path}}), json!({"edge": {"edge": {"point": [x, 0, 30], "path": path}}})]
+            .map(|on| json!({"plane": plane, "controls": on}))
+    };
+    let made = asked(40).map(|on| run(&mut s, "annotation.choices", on));
+    assert_eq!([&made[0]["shape"], &made[1]["shape"]], ["flat_face", "straight_edge"]);
+    let away = json!({"occurrence": part["occurrence"], "translate": [200, 0, 0], "move_grounded": true, "capture": false});
+    run(&mut s, "occurrence.move", away);
+    assert_eq!(s.pending_moves.len(), 1);
+    assert_eq!(asked(240).map(|on| run(&mut s, "annotation.choices", on)), made);
+    for (on, gone) in asked(40).into_iter().zip(["no face at", "no edge at"]) {
+        let why = refused(&mut s, "annotation.choices", on);
+        assert!(why.contains(gone), "{why}");
+    }
+}
+
+/// #36558: listing works out what a plane's dimensions measure now once, however many frames and
+/// datums are on them, and not at all for the ones on faces and edges.
+#[test]
+fn listing_works_out_a_planes_dimensions_once_and_only_when_they_are_asked_about() {
+    use crate::cmd::sketch_project::refresh_count;
+    // Datums A and B are on faces.
+    let (mut s, plane, diameter, height) = rules_fixture();
+    let frame = |on: Value| json!({"plane": plane, "controls": on, "at": [90, 10], "characteristic": "line_profile", "tolerance_mm": 0.1});
+    for on in [json!({"face": [60, 20, 30]}), json!({"edge": {"edge": [20, 0, 30]}})] {
+        run(&mut s, "annotation.frame.add", frame(on));
+    }
+    let mut listed = |only: Value| {
+        refresh_count::take();
+        let items = run(&mut s, "annotation.list", only)["items"].as_array().unwrap().len();
+        (items, refresh_count::take())
+    };
+    assert_eq!(listed(json!({"kind": "datum"})), (2, 0));
+    assert_eq!(listed(json!({"kind": "frame"})), (2, 0));
+    assert_eq!(listed(json!({"kind": "dimension"})), (2, 1));
+    for on in [&diameter, &height] {
+        let position = json!({"plane": plane, "controls": {"dimension": on}, "at": [90, 10], "characteristic": "position", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+        run(&mut s, "annotation.frame.add", position);
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"dimension": on}, "at": [0, -10]}));
+    }
+    let mut listed = |only: Value| {
+        refresh_count::take();
+        let items = run(&mut s, "annotation.list", only)["items"].as_array().unwrap().len();
+        (items, refresh_count::take())
+    };
+    assert_eq!(listed(json!({"kind": "datum"})), (4, 1));
+    assert_eq!(listed(json!({"kind": "frame"})), (4, 1));
+    assert_eq!(listed(json!({})), (10, 1));
 }
 
 /// #36558: a height between two upright edges is told from the ends it is measured to, not from the

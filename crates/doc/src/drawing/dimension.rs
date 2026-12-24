@@ -1300,7 +1300,7 @@ impl Document {
                         .body
                         .edge_line(index)
                         .map_or(ReferenceShape::Unknown, |line| ReferenceShape::StraightEdge(apply_vector(&frame, line.direction))),
-                    EdgeCurveKind::Circle { .. } => ReferenceShape::RoundEdge,
+                    EdgeCurveKind::Circle { axis, .. } => ReferenceShape::RoundEdge(apply_vector(&frame, axis.vec())),
                     _ => ReferenceShape::Unknown,
                 };
                 Some((ReferencePart { body, path: self.own_path(b, &edge.path), edge: true, index }, shape))
@@ -2225,8 +2225,8 @@ pub enum ReferenceShape {
     FreeformFace,
     /// A straight edge, with the way it runs.
     StraightEdge(Vec3),
-    /// A circle, or an arc of one.
-    RoundEdge,
+    /// A circle, or an arc of one, with its axis.
+    RoundEdge(Vec3),
     /// Another surface or curve, or one the kernel gives no kind of.
     Unknown,
 }

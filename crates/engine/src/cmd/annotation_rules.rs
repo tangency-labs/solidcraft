@@ -197,10 +197,10 @@ impl Element {
         }
     }
 
-    /// Its direction as a datum: a cone's is its axis too.
+    /// Its direction as a datum: a cone's is its axis too, and so is a round edge's.
     fn datum_direction(&self) -> Option<(Vec3, bool)> {
         match self.shape {
-            Shape::Model(ReferenceShape::ConeFace(axis)) => Some((axis, false)),
+            Shape::Model(ReferenceShape::ConeFace(axis) | ReferenceShape::RoundEdge(axis)) => Some((axis, false)),
             _ => self.direction(),
         }
     }
@@ -214,7 +214,7 @@ impl Element {
     fn has_axis(&self) -> Option<bool> {
         use ReferenceShape as R;
         match self.shape {
-            Shape::Model(R::CylinderFace(_) | R::ConeFace(_) | R::TorusFace | R::RoundEdge) | Shape::Diameter(Some(_)) => Some(true),
+            Shape::Model(R::CylinderFace(_) | R::ConeFace(_) | R::TorusFace | R::RoundEdge(_)) | Shape::Diameter(Some(_)) => Some(true),
             Shape::Model(R::FlatFace(_)) | Shape::Width(_) => Some(false),
             Shape::Model(R::SphereFace | R::FreeformFace | R::StraightEdge(_) | R::Unknown) | Shape::Diameter(None) | Shape::Unknown => None,
         }
@@ -230,7 +230,7 @@ impl Element {
             Shape::Model(R::TorusFace) => ShapeWord::TorusFace,
             Shape::Model(R::FreeformFace) => ShapeWord::FreeformFace,
             Shape::Model(R::StraightEdge(_)) => ShapeWord::StraightEdge,
-            Shape::Model(R::RoundEdge) => ShapeWord::RoundEdge,
+            Shape::Model(R::RoundEdge(_)) => ShapeWord::RoundEdge,
             Shape::Diameter(_) => ShapeWord::Diameter,
             Shape::Width(_) => ShapeWord::Width,
             Shape::Model(R::Unknown) | Shape::Unknown => ShapeWord::Unknown,

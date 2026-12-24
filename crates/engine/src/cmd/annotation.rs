@@ -12,6 +12,8 @@
 //! the model lost) never deletes or changes it: `annotation.list` says what needs attention, and a
 //! lost reference reads lost.
 
+use std::cell::LazyCell;
+
 use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension};
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
@@ -295,15 +297,15 @@ fn plane_list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `controls` as the record saves it, read on `plane`: refused when it names nothing, or not one
-/// thing, or a dimension that isn't a size dimension on the plane.
-fn read_controls(s: &Session, plane: &AnnotationPlane, controls: &ModelControlsParam, cmd: &str) -> Result<ModelControls> {
+/// thing, or a dimension that isn't a size dimension on the plane. A point is looked for on the parts
+/// where `placed`, the design or the design as it is shown, has them.
+fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, controls: &ModelControlsParam, cmd: &str) -> Result<ModelControls> {
     let controls = match controls {
         ModelControlsParam::Face(face) => {
-            let named = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?;
+            let named = placed.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?;
             let at = match &face.pick {
                 EdgePick::Point(at) => *at,
-                EdgePick::Index { .. } => s
-                    .doc
+                EdgePick::Index { .. } => placed
                     .face_plane(&s.model, &face.pick, &face.path)
                     .map(|(at, _)| at)
                     .map_err(|_| bad(cmd, "pick a curved face by a point on it, where its leader ends"))?,
@@ -314,7 +316,7 @@ fn read_controls(s: &Session, plane: &AnnotationPlane, controls: &ModelControlsP
             if along.is_some_and(|t| !(0.0..=1.0).contains(&t)) {
                 return Err(bad(cmd, "`along` is a part of the edge from 0 to 1"));
             }
-            ModelControls::Edge { edge: s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(cmd, e.to_string()))?, along: *along }
+            ModelControls::Edge { edge: placed.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(cmd, e.to_string()))?, along: *along }
         }
         ModelControlsParam::Dimension(constraint) => {
             if !is_size_dimension(&plane.sketch, constraint) {
@@ -358,7 +360,7 @@ fn plane_of(s: &Session, id: u64, cmd: &str) -> Result<AnnotationPlane> {
 fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FrameAddParams = crate::schema::read(FRAME_ADD, p)?;
     let plane = plane_of(s, request.plane, FRAME_ADD)?;
-    let controls = read_controls(s, &plane, &request.controls, FRAME_ADD)?;
+    let controls = read_controls(s, &s.doc, &plane, &request.controls, FRAME_ADD)?;
     let zone = Zone {
         value_mm: request.tolerance_mm,
         shape: if request.diameter { ZoneShape::Diameter } else { ZoneShape::Width },
@@ -390,7 +392,7 @@ fn frame_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let set = &request.set;
     let mut new = old.clone();
     if let Some(controls) = &set.controls {
-        new.controls = read_controls(s, &plane, controls, FRAME_EDIT)?;
+        new.controls = read_controls(s, &s.doc, &plane, controls, FRAME_EDIT)?;
     }
     if let Some(at) = set.at {
         new.at = at;
@@ -465,26 +467,29 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
 }
 
 /// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
-/// is lost with what the dimension measures.
-pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
-    match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
-        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+/// is lost with what the dimension measures: only then is `now`, the plane as [`plane_now`] finds it,
+/// asked for.
+pub(super) fn reference_status<'n>(s: &Session, plane: &AnnotationPlane, now: impl FnOnce() -> &'n PlaneNow, controls: &ModelControls) -> Status {
+    match (s.doc.resolve_model_controls(&s.model, plane, controls).0, controls) {
+        (Status::Ok, ModelControls::Dimension { constraint }) if now().is_lost(constraint) => {
             Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
         }
-        status => status,
+        (status, _) => status,
     }
 }
 
 /// Why record `id` needs attention, in sentences: its reference's status first, then the findings.
-fn attention(
+/// `now` as [`reference_status`] takes it.
+fn attention<'n>(
     s: &Session,
     annotations: &solidcraft_doc::annotations::Annotations,
     plane: &AnnotationPlane,
+    now: impl FnOnce() -> &'n PlaneNow,
     controls: &ModelControls,
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = reference_status(s, plane, controls);
+    let status = reference_status(s, plane, now, controls);
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {
@@ -505,11 +510,23 @@ fn attention(
 
 fn frame_reply(s: &Session, annotations: &solidcraft_doc::annotations::Annotations, id: u64) -> Result<ItemResult> {
     let (plane, frame) = annotations.frame(id).ok_or_else(|| bad(FRAME_INSPECT, format!("no feature control frame {id}")))?;
+    let now = LazyCell::new(|| plane_now(s, plane));
+    frame_item(s, annotations, plane, || &now, frame)
+}
+
+/// `frame` of `plane` as a reply says it; `now` as [`reference_status`] takes it.
+fn frame_item<'n>(
+    s: &Session,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    plane: &AnnotationPlane,
+    now: impl FnOnce() -> &'n PlaneNow,
+    frame: &ModelFrame,
+) -> Result<ItemResult> {
     let standard = annotations.standard_in_use(plane.component, &s.doc.units);
-    let (status, attention) = attention(s, annotations, plane, &frame.controls, id);
+    let (status, attention) = attention(s, annotations, plane, now, &frame.controls, frame.id);
     Ok(ItemResult {
         kind: "frame".into(),
-        id: id.into(),
+        id: frame.id.into(),
         plane: plane.id,
         component: plane.component,
         record: json(frame)?,
@@ -533,7 +550,7 @@ fn check_free_letters(s: &Session, component: u64, letters: &str, except: Option
 fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DatumAddParams = crate::schema::read(DATUM_ADD, p)?;
     let plane = plane_of(s, request.plane, DATUM_ADD)?;
-    let controls = read_controls(s, &plane, &request.controls, DATUM_ADD)?;
+    let controls = read_controls(s, &s.doc, &plane, &request.controls, DATUM_ADD)?;
     let letters = match request.letters {
         Some(letters) => letters,
         None => s.doc.annotations.next_datum_letter(plane.component).ok_or_else(|| bad(DATUM_ADD, "every datum letter is taken"))?,
@@ -561,7 +578,7 @@ fn datum_edit(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc.annotations.datum(id).map(|(p, d)| (p.clone(), d.clone())).ok_or_else(|| bad(DATUM_EDIT, format!("no datum feature {id}")))?;
     let mut new = old.clone();
     if let Some(controls) = &request.set.controls {
-        new.controls = read_controls(s, &plane, controls, DATUM_EDIT)?;
+        new.controls = read_controls(s, &s.doc, &plane, controls, DATUM_EDIT)?;
     }
     if let Some(at) = request.set.at {
         new.at = at;
@@ -609,10 +626,22 @@ fn datum_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn datum_reply(s: &Session, annotations: &solidcraft_doc::annotations::Annotations, id: u64) -> Result<ItemResult> {
     let (plane, datum) = annotations.datum(id).ok_or_else(|| bad(DATUM_INSPECT, format!("no datum feature {id}")))?;
-    let (status, attention) = attention(s, annotations, plane, &datum.controls, id);
+    let now = LazyCell::new(|| plane_now(s, plane));
+    datum_item(s, annotations, plane, || &now, datum)
+}
+
+/// `datum` of `plane` as a reply says it; `now` as [`reference_status`] takes it.
+fn datum_item<'n>(
+    s: &Session,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    plane: &AnnotationPlane,
+    now: impl FnOnce() -> &'n PlaneNow,
+    datum: &ModelDatum,
+) -> Result<ItemResult> {
+    let (status, attention) = attention(s, annotations, plane, now, &datum.controls, datum.id);
     Ok(ItemResult {
         kind: "datum".into(),
-        id: id.into(),
+        id: datum.id.into(),
         plane: plane.id,
         component: plane.component,
         record: json(datum)?,
@@ -719,7 +748,8 @@ fn picked(s: &Session, request: &ChoicesParams) -> Result<Option<Picked>> {
     if ![0, component].contains(&request.component) {
         return Err(bad(CHOICES, format!("the plane belongs to component {component}, not {}", request.component)));
     }
-    let controls = read_controls(s, &plane, controls, CHOICES)?;
+    // A point is picked where the part is shown, also after a move that isn't captured.
+    let controls = read_controls(s, &s.placed_document(), &plane, controls, CHOICES)?;
     let pick = if matches!(controls, ModelControls::Dimension { .. }) { PickKind::Size } else { PickKind::Surface };
     if request.pick.is_some_and(|p| p != pick) {
         return Err(bad(CHOICES, "`pick` isn't what `controls` names: leave it out"));
@@ -734,6 +764,7 @@ fn picked(s: &Session, request: &ChoicesParams) -> Result<Option<Picked>> {
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ListParams = crate::schema::read(LIST, p)?;
+    let s: &Session = s;
     let annotations = &s.doc.annotations;
     let wants = |kind: KindParam| request.kind.is_none_or(|k| k == kind);
     let mut items = Vec::new();
@@ -741,11 +772,12 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         if request.component.is_some_and(|c| c != plane.component) || request.plane.is_some_and(|id| id != plane.id) {
             continue;
         }
+        // Worked out once, when the first item on one of the plane's dimensions needs it.
+        let now = LazyCell::new(|| plane_now(s, plane));
         if wants(KindParam::Dimension) && plane.sketch.constraints.iter().any(|c| c.kind.is_dimension()) {
             // Evaluated now, lazily (RFC 0025): the plane's links found again by name on the model
             // as it is. A lost link marks the dimensions on it lost; the others still read.
             let plane_status = status_words(s.doc.annotation_plane_status(&s.model, plane)).0;
-            let now = plane_now(s, plane);
             let scale = solidcraft_doc::display_units::unit_scale(&s.doc.units).0;
             let saved = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
             for (sketch, c) in saved.filter_map(|c| now.dimension(plane, &c.id)) {
@@ -778,12 +810,12 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if wants(KindParam::Datum) {
             for datum in &plane.datums {
-                items.push(datum_reply(s, annotations, datum.id)?);
+                items.push(datum_item(s, annotations, plane, || &now, datum)?);
             }
         }
         if wants(KindParam::Frame) {
             for frame in &plane.frames {
-                items.push(frame_reply(s, annotations, frame.id)?);
+                items.push(frame_item(s, annotations, plane, || &now, frame)?);
             }
         }
     }
