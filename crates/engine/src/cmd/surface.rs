@@ -3590,7 +3590,7 @@ mod tests {
             feature["up"] = up;
             solidcraft_doc::Document::from_json(&design.to_string())
         };
-        let refused = with(json!([0, 1e300, 0])).err().expect("a number no design holds").to_string();
+        let refused = with(json!([0, 1e300, 0])).expect_err("a number no design holds").to_string();
         assert!(refused.contains("is out of range"), "{refused}");
         let with = |up: Value| Session::new(with(up).unwrap());
         for up in [json!([0, 1, 0]), json!([0, solidcraft_doc::format::MAX_REAL, 0]), json!([0, 1e-300, 0])] {
