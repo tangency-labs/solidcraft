@@ -220,6 +220,7 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
 
 type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
 const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
+const OP_DISTINCT_PLANES: &str = "boolean::operand_tolerances::distinct_parallel_planes";
 
 /// A cap on a cylindrical wall. The wall continues at the rim's radius. On a sphere or
 /// another varying-radius support, a radial gap at the cap can close immediately beside it.
@@ -330,11 +331,127 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
-fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+struct PlanarFace {
+    origin: Point3,
+    normal: Point3,
+    bbox: Extent3d,
+    tol: f64,
+}
+
+/// Analytic planar faces of `body` with finite origin, unit normal, and bounding box.
+fn planar_faces(k: &Kernel, body: &Brep) -> Result<Vec<PlanarFace>> {
+    let mut out = Vec::new();
+    for id in body.faces().ids() {
+        k.check_cancelled(OP_DISTINCT_PLANES)?;
+        let face = body.face(id)?;
+        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let position = plane.position();
+        let origin = position.origin();
+        let Ok(normal) = position.z_axis().unitize() else {
+            continue;
+        };
+        if ![origin.x, origin.y, origin.z, face.tolerance]
+            .into_iter()
+            .all(f64::is_finite)
+            || face.tolerance < 0.0
+        {
+            continue;
+        }
+        let bbox = crate::query::face::p1::calculate_bounding_box(k, body, id, false)?;
+        if bbox.is_init() {
+            continue;
+        }
+        out.push(PlanarFace {
+            origin,
+            normal,
+            bbox,
+            tol: face.tolerance,
+        });
+    }
+    Ok(out)
+}
+
+/// Two overlapping near-parallel planar faces separated by more than their coincidence reach
+/// (`coincidence_reach_3d`) but still inside the summed imprint search band (`tol_a + tol_b`
+/// plus copy rounding) can be merged as coincident at the origin while cutting cleanly far
+/// from it due to IEEE-754 rounding across `2 * tol` (SolidCraft #35000). Lower the working
+/// zone only for a separation proved strictly past the coincidence reach and within that
+/// summed band, keeping contacts within the coincidence reach unchanged.
+fn parallel_supports(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    let a_planes = planar_faces(k, a)?;
+    if a_planes.is_empty() {
+        return Ok(smallest);
+    }
+    let b_planes = planar_faces(k, b)?;
+    if b_planes.is_empty() {
+        return Ok(smallest);
+    }
+    let b_index = SpatialIndex::new(b_planes.iter().map(|p| Some(p.bbox)));
+    let widest_b = b_planes.iter().fold(0.0_f64, |w, p| w.max(p.tol));
+    let max_b_dim = b_planes
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.bbox.max_dimension()));
+    for pa in &a_planes {
+        k.check_cancelled(OP_DISTINCT_PLANES)?;
+        let query_size = pa.bbox.max_dimension().max(max_b_dim);
+        let query_reach = coincidence_reach_3d(k, pa.tol, widest_b, query_size)
+            .max(zone_reach_3d(pa.tol + widest_b, query_size));
+        if !query_reach.is_finite() {
+            continue;
+        }
+        for candidate in b_index.boxes_in_box(&pa.bbox, query_reach) {
+            k.check_cancelled(OP_DISTINCT_PLANES)?;
+            let Some(pb) = b_planes.get(candidate) else {
+                continue;
+            };
+            let sin_phi = pa.normal.cross(pb.normal).length();
+            if !sin_phi.is_finite() || sin_phi > 1.0e-6 {
+                continue;
+            }
+            let union_box = pa.bbox.union(&pb.bbox);
+            let size = union_box
+                .max_dimension()
+                .max(pa.origin.max_dimension())
+                .max(pb.origin.max_dimension());
+            if !size.is_finite() {
+                continue;
+            }
+            let contact = coincidence_reach_3d(k, pa.tol, pb.tol, size);
+            let reach = contact.max(zone_reach_3d(pa.tol + pb.tol, size));
+            if !contact.is_finite() || !reach.is_finite() || pa.bbox.are_disjoint(&pb.bbox, reach) {
+                continue;
+            }
+            let raw = (pb.origin - pa.origin).dot(pa.normal).abs();
+            let span = pb.origin.distance(pa.origin) + union_box.size().length();
+            let round = gamma(16) * (pa.origin.length() + pb.origin.length())
+                + UNDERFLOW_ROOT
+                + sin_phi * span;
+            let sep = raw - round;
+            if sep.is_finite() && sep > contact && sep <= reach {
+                smallest = smallest.min(sep);
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+fn resolve_distinct_corner_feet(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    include_parallel_supports: bool,
+) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    let planes = distinct_parallel_planes(k, a, b)?;
+    let planes = if include_parallel_supports {
+        distinct_parallel_planes(k, a, b)?.min(parallel_supports(k, a, b)?)
+    } else {
+        distinct_parallel_planes(k, a, b)?
+    };
     tighten_for_clearance(k, a, b, first.min(second).min(planes))
 }
 
@@ -403,8 +520,60 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    matched_tolerances_inner(k, a, b, true)
+}
+
+/// Like [`matched_tolerances`], but omits [`parallel_supports`] (near-parallel overlapping planar
+/// faces within the summed imprint band) so a caller can snapshot the baseline operands before
+/// applying [`tighten_for_parallel_supports`] and fall back if tightening refuses a boolean
+/// (#35000).
+///
+/// # Errors
+/// Those of [`matched_tolerances`].
+pub fn matched_tolerances_without_parallel_supports(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<()> {
+    matched_tolerances_inner(k, a, b, false)
+}
+
+/// Whether [`parallel_supports`] wants a zone tolerance strictly finer than `a` or `b` currently
+/// carry, without modifying either operand.
+///
+/// # Errors
+/// Those of the planar face and bounding-box walks.
+pub fn parallel_supports_tightens(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+    let clearance = parallel_supports(k, a, b)?;
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    Ok(need > 0.0 && (need < a.tolerance() || need < b.tolerance()))
+}
+
+/// Apply [`parallel_supports`] tightening to `a` and `b` (followed by vertex-ball squeezing when
+/// either operand's tolerance shrank). Returns `true` iff at least one operand became finer.
+///
+/// # Errors
+/// Those of the planar face walk, tolerance checks, and squeezes.
+pub fn tighten_for_parallel_supports(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<bool> {
+    let before = (a.tolerance(), b.tolerance());
+    let clearance = parallel_supports(k, a, b)?;
+    tighten_for_clearance(k, a, b, clearance)?;
+    let tightened_any = a.tolerance() < before.0 || b.tolerance() < before.1;
+    if tightened_any {
+        squeezed_into_balls(k, b, a)?;
+        squeezed_into_balls(k, a, b)?;
+    }
+    Ok(tightened_any)
+}
+
+fn matched_tolerances_inner(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    include_parallel_supports: bool,
+) -> Result<()> {
     tightened_to_finer(k, a, b)?;
-    resolve_distinct_corner_feet(k, a, b)?;
+    resolve_distinct_corner_feet(k, a, b, include_parallel_supports)?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
@@ -1199,6 +1368,60 @@ mod tests {
         let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
         assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
         assert!(balls.near(5.0).is_empty());
+    }
+
+    /// SolidCraft #35000: overlapping parallel planar faces separated by more than the
+    /// coincidence reach (`1e-5`) and within the summed imprint band (`2e-5`) report their
+    /// clearance at both the origin and 1 km away; coplanar (`0`), contact-band (`1e-5`),
+    /// well-separated (`3e-5`), and horizontally disjoint faces do not trigger tightening.
+    #[test]
+    fn parallel_supports_resolves_sum_band_only_past_coincidence_reach() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        for o in [0.0_f64, 1_000_000.0_f64] {
+            let block = create_box(&mut k, Point3::new(o, o, 0.0), 50.0, 50.0, 50.0).unwrap();
+            for (d, triggers) in [
+                (0.0_f64, false),
+                (1e-5_f64, false),
+                (1.5e-5_f64, true),
+                (2e-5_f64, true),
+                (3e-5_f64, false),
+            ] {
+                let tool = create_box(
+                    &mut k,
+                    Point3::new(o + 20.0, o - 1.0, -1.0),
+                    10.0,
+                    1.0 + d,
+                    52.0,
+                )
+                .unwrap();
+                let clearance = parallel_supports(&k, &block, &tool).unwrap();
+                if triggers {
+                    assert!(
+                        clearance.is_finite() && (clearance - d).abs() < 1e-7,
+                        "o={o} d={d:e}: expected clearance ~{d:e}, got {clearance:e}"
+                    );
+                } else {
+                    assert!(
+                        clearance.is_infinite(),
+                        "o={o} d={d:e}: expected no tightening, got {clearance:e}"
+                    );
+                }
+            }
+            // Horizontally disjoint tool at the same y separation must not trigger.
+            let disjoint = create_box(
+                &mut k,
+                Point3::new(o + 100.0, o - 1.0, -1.0),
+                10.0,
+                1.0 + 2e-5,
+                52.0,
+            )
+            .unwrap();
+            assert!(parallel_supports(&k, &block, &disjoint)
+                .unwrap()
+                .is_infinite());
+        }
     }
 
     /// On the first try, `matched_tolerances` keeps `main`'s edge-length budget and leaves a

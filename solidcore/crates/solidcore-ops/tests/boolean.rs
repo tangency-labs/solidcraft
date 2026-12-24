@@ -18448,6 +18448,242 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
     }
 }
 
+/// tangency-labs/solidcraft#35000: a 10 × (1 + d) × 52 box cutting a groove `d` deep into the
+/// -Y face of a 50 mm cube at corner `(o, o, 0)` must cut the groove consistently at both the
+/// origin (`o = 0`) and 1 km away (`o = 1_000_000`), including at `d = 0.000015` and `0.00002`
+/// mm (acid-10 stage 4, #19188), matching the exact removed volume `500 * d` and 10 faces; a
+/// `0.00001` mm overlap within the coincidence tolerance behaves identically at both places.
+#[test]
+fn issue_35000_shallow_groove_cut_matches_at_origin_and_far() {
+    all_fixes();
+    for o in [0.0_f64, 1_000_000.0_f64] {
+        for d in [1.5e-5_f64, 2e-5, 3e-5, 1e-4] {
+            let block = make_box([o, o, 0.0], [50.0, 50.0, 50.0]).unwrap();
+            let tool = make_box([o + 20.0, o - 1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+            let res = boolean(block, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("o={o} d={d:e} refused: {e:?}"))
+                .unwrap_or_else(|| panic!("o={o} d={d:e} returned empty"));
+            let report = res.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "o={o} d={d:e} invalid: {}", report.text);
+            let [faces, _, _] = res.counts().unwrap();
+            assert_eq!(faces, 10, "o={o} d={d:e}: expected 10 faces, got {faces}");
+            let vol = res.volume(1e-9).unwrap();
+            let removed = 125_000.0 - vol;
+            let want_removed = 500.0 * d;
+            assert!(
+                (removed - want_removed).abs() <= 1e-3 * want_removed,
+                "o={o} d={d:e}: removed {removed:e} vs expected {want_removed:e} (vol={vol})"
+            );
+        }
+
+        // Within the coincidence reach (`1e-5`): unchanged 6-face block at both placements.
+        let block = make_box([o, o, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([o + 20.0, o - 1.0, -1.0], [10.0, 1.0 + 1e-5, 52.0]).unwrap();
+        let res = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+        assert_eq!(res.counts().unwrap()[0], 6, "o={o} d=1e-5");
+    }
+
+    // Union and intersect at o = 0, d = 2e-5 agree with the cut.
+    let d = 2e-5_f64;
+    {
+        let block = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([20.0, -1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+        let joined = boolean(block, tool, BooleanOp::Union).unwrap().unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let want = 125_000.0 + 10.0 * (1.0 + d) * 52.0 - 500.0 * d;
+        assert!((joined.volume(1e-9).unwrap() - want).abs() <= 1e-6);
+
+        let block = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([20.0, -1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+        let common = boolean(block, tool, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(common.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(common.counts().unwrap()[0], 6);
+        let want_common = 500.0 * d;
+        assert!((common.volume(1e-9).unwrap() - want_common).abs() <= 1e-3 * want_common);
+    }
+
+    // Rotated by a 3-4-5 turn about Z at d = 2e-5 cuts cleanly with 10 faces and exact removed volume.
+    {
+        let (sn, cs) = (0.6_f64, 0.8_f64);
+        let rot = [
+            [cs, -sn, 0.0, 0.0],
+            [sn, cs, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let block = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([20.0, -1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+        block.transform(&rot).unwrap();
+        tool.transform(&rot).unwrap();
+        let res = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(res.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(res.counts().unwrap()[0], 10);
+        let removed = 125_000.0 - res.volume(1e-9).unwrap();
+        assert!((removed - 500.0 * d).abs() <= 1e-3 * (500.0 * d));
+    }
+}
+
+/// #35000 review (Script 2): a 10 × 8 × 6 box cut 0.0000118 mm deep by a radius-4 cylinder
+/// tangent to both Y walls must still build cleanly with exact volume `480 - π·16·0.0000118`
+/// (`479.999407 mm³`).
+#[test]
+fn issue_35000_tangent_cylinder_shallow_cut_keeps_exact_volume() {
+    all_fixes();
+    let block = make_box([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]).unwrap();
+    let cyl = solidcore_ops::make_cylinder([5.0, 4.0, 5.999_988_2], 4.0, 3.0).unwrap();
+    let res = boolean(block, cyl, BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("tangent cylinder shallow cut refused: {e:?}"))
+        .expect("cut must not be empty");
+    let report = res.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "invalid body: {}", report.text);
+    let want = 480.0 - PI * 16.0 * 0.000_011_8;
+    let got = res.volume(1e-9).unwrap();
+    assert!(
+        (got - want).abs() <= 1e-5,
+        "volume {got:.6} vs expected {want:.6}"
+    );
+}
+
+/// #35000 review (rev-q8): joining a block `A` with two slightly tilted blocks (`T0` going into
+/// `A`, `T1` standing on `A`'s `y = 10.4` wall `0.00002` mm deep) via `union_all` must retry the
+/// whole list without `parallel_supports` if tightening an earlier pair causes a later pair or
+/// final validity check to fail, returning a valid closed solid matching the exact volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // test operand setup and closed-form volume oracle
+fn issue_35000_multi_tool_join_with_tilted_blocks_matches_exact_volume() {
+    all_fixes();
+    let a = make_box([0.0, 0.0, 0.0], [19.3, 10.4, 47.4]).unwrap();
+    let tilt = 1e-8_f64;
+    let inv = (1.0 + tilt * tilt).sqrt().recip();
+    let x_dir = [inv, tilt * inv, 0.0];
+    let y_dir = [0.0, 0.0, 1.0];
+    let z_dir = [tilt * inv, -inv, 0.0];
+    let rect_tool = |origin: [f64; 3], dist: f64| -> Body {
+        let pt = |u: f64, v: f64| -> [f64; 3] {
+            [
+                origin[0] + u * x_dir[0] + v * y_dir[0],
+                origin[1] + u * x_dir[1] + v * y_dir[1],
+                origin[2] + u * x_dir[2] + v * y_dir[2],
+            ]
+        };
+        let corners = [pt(0.0, 0.0), pt(3.86, 0.0), pt(3.86, 23.7), pt(0.0, 23.7)];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let dir = if dist >= 0.0 {
+            z_dir
+        } else {
+            z_dir.map(|c| -c)
+        };
+        extrude(&profile, dir, dist.abs(), 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let t0 = rect_tool([1.93, 10.39998, 11.85], 7.49);
+    let t1 = rect_tool([11.58, 10.39998, 11.85], -1.28);
+    let joined = union_all(vec![a, t0, t1])
+        .unwrap_or_else(|e| panic!("multi-tool tilted join refused: {e:?}"));
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "invalid joined body: {}", report.text);
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let vol_a = 19.3 * 10.4 * 47.4;
+    let vol_t1 = 3.86 * 23.7 * 1.28;
+    // T0 lies wholly inside A; T1 embeds ~0.00002 mm past y = 10.4 across its 3.86 x 23.7 base.
+    let avg_embed = 0.00002 - 0.5 * 3.86 * tilt * inv;
+    let vol_overlap = 3.86 * 23.7 * avg_embed / inv;
+    let want = vol_a + vol_t1 - vol_overlap;
+    let got = joined.volume(1e-9).unwrap();
+    assert!(
+        (got - want).abs() <= 1e-4,
+        "volume {got:.6} vs expected {want:.6}"
+    );
+}
+
+/// #35000 review (rev-q8): a round pocket touching both side walls of a 20 × 16 × 12 block with
+/// two radius-1 top fillets must cut cleanly when the cutter ends 0.000010 to 0.000015 mm above
+/// the top (`z0 = 6.000010..6.000015`, height 6), falling back cleanly if a tightened attempt
+/// produces a curve cusp.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form volume oracle in test
+fn issue_35000_round_pocket_through_filleted_block_cuts_across_shallow_band() {
+    all_fixes();
+    let make_filleted_block = || -> Body {
+        let block = make_box([0.0, 0.0, 0.0], [20.0, 16.0, 12.0]).unwrap();
+        let (rec, ord) = block.to_record().unwrap();
+        let edge_near = |target: [f64; 3]| -> usize {
+            rec.edges
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let mid = |e: &solidcore_record::brep::Edge| {
+                        let [s, t] = e.vertices;
+                        let ps = rec.vertices[s as usize].point;
+                        let pt = rec.vertices[t as usize].point;
+                        [
+                            0.5 * (ps[0] + pt[0]),
+                            0.5 * (ps[1] + pt[1]),
+                            0.5 * (ps[2] + pt[2]),
+                        ]
+                    };
+                    let d2 = |p: [f64; 3]| {
+                        (p[0] - target[0]).powi(2)
+                            + (p[1] - target[1]).powi(2)
+                            + (p[2] - target[2]).powi(2)
+                    };
+                    d2(mid(a)).total_cmp(&d2(mid(b)))
+                })
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        let e1 = edge_near([10.0, 0.0, 12.0]);
+        let e2 = edge_near([0.0, 8.0, 12.0]);
+        blend::blend_ordered(
+            &block,
+            &ord,
+            Blend::Round,
+            &[e1, e2],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+            blend::BlendOptions::default(),
+        )
+        .unwrap();
+        block
+    };
+    let filleted = make_filleted_block();
+    let v_filleted = filleted.volume(1e-9).unwrap();
+    // Volume of the cylinder (center (10, 8), r = 8) intersecting the air left by the y = 0, z = 12
+    // radius-1 fillet: \int_0^1 2*sqrt(16*y - y^2) * (1 - sqrt(1 - (1 - y)^2)) dy.
+    let n = 20_000_u32;
+    let dy = 1.0 / f64::from(n);
+    let mut cyl_in_fillet_void = 0.0;
+    for i in 0..n {
+        let y = (f64::from(i) + 0.5) * dy;
+        let chord = 2.0 * (16.0 * y - y * y).sqrt();
+        let void_h = 1.0 - (1.0 - (1.0 - y) * (1.0 - y)).sqrt();
+        cyl_in_fillet_void += chord * void_h * dy;
+    }
+
+    for past in [0.000010_f64, 0.000011, 0.000012, 0.000013, 0.000015] {
+        let z0 = 6.0 + past;
+        let cutter = solidcore_ops::make_cylinder([10.0, 8.0, z0], 8.0, 6.0).unwrap();
+        let cut = boolean(filleted.copy().unwrap(), cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("past={past}: pocket cut refused: {e:?}"))
+            .unwrap_or_else(|| panic!("past={past}: pocket cut returned empty"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "past={past}: invalid: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "past={past}");
+        let want = v_filleted - (PI * 64.0 * (12.0 - z0) - cyl_in_fillet_void);
+        let got = cut.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-4,
+            "past={past}: volume {got:.6} vs expected {want:.6}"
+        );
+    }
+}
+
 /// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
 /// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
 /// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),

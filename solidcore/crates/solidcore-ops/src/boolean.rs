@@ -20,7 +20,8 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, CoarserTolerance,
+    matched_tolerances, matched_tolerances_without_parallel_supports, parallel_supports_tightens,
+    sized_tolerances, tighten_for_parallel_supports, CoarserTolerance,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -44,6 +45,7 @@ use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::topology::Snapshot;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
@@ -298,35 +300,36 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             latitudes_from_axis(&mut ca, true)?;
             latitudes_from_axis(&mut cb, true)?;
         }
-        sized_tolerances(k, &mut ca, &mut cb)?;
-        matched_tolerances(k, &mut ca, &mut cb)?;
-        let primary_orig_slots = ca
-            .faces()
-            .ids()
-            .next_back()
-            .map_or(0, |f| f.index().saturating_add(1));
-        let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let coarser = CoarserTolerance::of([&ca, &cb]);
-        let held = if op == BooleanOp::Union {
-            Held::of(k, &[&ca, &cb], expect)?
-        } else {
-            Held::default()
-        };
-        let res = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
-        } else {
-            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
-        };
-        let done = finish_or_refute_empty(
-            k,
-            res,
-            witnesses,
-            expect,
-            contract,
-            primary_orig_slots,
-            coarser,
-        )
-        .and_then(|d| held.refute(k, d));
+        let done =
+            run_done_with_parallel_supports_fallback(k, ca, cb, expect, contract, |k, ca, cb| {
+                let primary_orig_slots = ca
+                    .faces()
+                    .ids()
+                    .next_back()
+                    .map_or(0, |f| f.index().saturating_add(1));
+                let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
+                let coarser = CoarserTolerance::of([&ca, &cb]);
+                let held = if op == BooleanOp::Union {
+                    Held::of(k, &[&ca, &cb], expect)?
+                } else {
+                    Held::default()
+                };
+                let res = if op == BooleanOp::Union {
+                    sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
+                } else {
+                    sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
+                };
+                finish_or_refute_empty(
+                    k,
+                    res,
+                    witnesses,
+                    expect,
+                    contract,
+                    primary_orig_slots,
+                    coarser,
+                )
+                .and_then(|d| held.refute(k, d))
+            });
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -515,38 +518,164 @@ fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError
     original
 }
 
-fn union_pair(
+/// Prepares `(a, b)` with `sized_tolerances` and baseline
+/// `matched_tolerances_without_parallel_supports`, then tightens for `parallel_supports` only when
+/// needed. Returns `(was_tightened, pre_tighten_snapshot)` (#35000).
+fn prepare_with_parallel_supports_fallback(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> KernelResult<(bool, Option<(Snapshot, Snapshot)>)> {
+    sized_tolerances(k, a, b)?;
+    matched_tolerances_without_parallel_supports(k, a, b)?;
+    if !parallel_supports_tightens(k, a, b)? {
+        return Ok((false, None));
+    }
+    let snap = (a.snapshot(), b.snapshot());
+    if !tighten_for_parallel_supports(k, a, b)? {
+        return Ok((false, None));
+    }
+    match snap {
+        (Ok(sa), Ok(sb)) => Ok((true, Some((sa, sb)))),
+        (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => Err(e),
+        _ => Ok((true, None)),
+    }
+}
+
+/// Whether an `Ok` outcome from a baseline retry counts as a usable result rather than a refusal.
+trait RetryOutcome {
+    fn is_usable(&self) -> bool;
+}
+
+impl RetryOutcome for Brep {
+    fn is_usable(&self) -> bool {
+        true
+    }
+}
+
+impl RetryOutcome for Done {
+    fn is_usable(&self) -> bool {
+        matches!(self, Done::Body(..) | Done::Empty)
+    }
+}
+
+/// Applies `sized_tolerances` and baseline `matched_tolerances_without_parallel_supports`,
+/// tightens for `parallel_supports` when needed (snapshotting only in that rare case), and if
+/// the tightened attempt fails `accept_first`, retries once with the baseline tolerances so no
+/// boolean that `main` builds becomes a refusal (#35000).
+///
+/// When `kept_tightened` is given, it is set to `true` whenever `parallel_supports` tightened
+/// the operands and the tightened result was kept (not replaced by the baseline retry), so a
+/// multi-step caller like [`union_all_with`] knows the accumulated body carries tightened
+/// tolerances.
+fn run_with_parallel_supports_fallback<T, F, A>(
     k: &mut Kernel,
     mut a: Brep,
     mut b: Brep,
+    kept_tightened: Option<&AtomicBool>,
+    mut run: F,
+    mut accept_first: A,
+) -> KernelResult<T>
+where
+    T: RetryOutcome,
+    F: FnMut(&mut Kernel, Brep, Brep) -> KernelResult<T>,
+    A: FnMut(&mut Kernel, &mut KernelResult<T>) -> KernelResult<bool>,
+{
+    let (was_tightened, fallback) = prepare_with_parallel_supports_fallback(k, &mut a, &mut b)?;
+    let mut first = run(k, a, b);
+    if !was_tightened
+        || matches!(
+            first,
+            Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
+        )
+    {
+        return first;
+    }
+    if accept_first(k, &mut first)? {
+        if let Some(flag) = kept_tightened {
+            flag.store(true, Ordering::Relaxed);
+        }
+        return first;
+    }
+    if let Some((sa, sb)) = fallback {
+        let mut ra = Brep::new();
+        ra.restore(sa);
+        let mut rb = Brep::new();
+        rb.restore(sb);
+        let retry = run(k, ra, rb);
+        if matches!(
+            retry,
+            Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
+        ) || retry.as_ref().is_ok_and(RetryOutcome::is_usable)
+        {
+            return retry;
+        }
+    } else if let Some(flag) = kept_tightened {
+        flag.store(true, Ordering::Relaxed);
+    }
+    first
+}
+
+/// Pairwise [`Done`] helper over [`run_with_parallel_supports_fallback`]. When `parallel_supports`
+/// tightened a solid [`Contract::Closed`] boolean, also checks [`validity_failure`] on the
+/// tightened body before accepting it so a curve cusp or validity failure falls back to baseline
+/// tolerances instead of being refused downstream.
+fn run_done_with_parallel_supports_fallback<F>(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    expect: Expect,
+    contract: Contract,
+    run: F,
+) -> KernelResult<Done>
+where
+    F: FnMut(&mut Kernel, Brep, Brep) -> KernelResult<Done>,
+{
+    run_with_parallel_supports_fallback(k, a, b, None, run, |k, outcome| match outcome {
+        Ok(Done::Empty) => Ok(true),
+        Ok(Done::Body(body, _)) => {
+            if contract == Contract::Closed && expect.solid() {
+                Ok(validity_failure(k, body)?.is_none())
+            } else {
+                Ok(true)
+            }
+        }
+        Ok(Done::Refused(_)) | Err(_) => Ok(false),
+    })
+}
+
+fn union_pair(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> KernelResult<Done> {
-    sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
-    let held = Held::of(k, &[&a, &b], expect)?;
-    let coarser = CoarserTolerance::of([&a, &b]);
-    let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r, coarser)?;
-    let done = finished(k, r, expect, contract)?;
-    held.refute(k, done)
+    run_done_with_parallel_supports_fallback(k, a, b, expect, contract, |k, a, b| {
+        let held = Held::of(k, &[&a, &b], expect)?;
+        let coarser = CoarserTolerance::of([&a, &b]);
+        let mut r = sm::boolean_union(k, a, b)?;
+        after_boolean(k, &mut r, coarser)?;
+        let done = finished(k, r, expect, contract)?;
+        held.refute(k, done)
+    })
 }
 
 fn union_pair_constrained(
     k: &mut Kernel,
-    mut a: Brep,
-    mut b: Brep,
+    a: Brep,
+    b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> KernelResult<Done> {
-    sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
-    let held = Held::of(k, &[&a, &b], expect)?;
-    let coarser = CoarserTolerance::of([&a, &b]);
-    let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r, coarser)?;
-    let done = finished(k, r, expect, contract)?;
-    held.refute(k, done)
+    run_done_with_parallel_supports_fallback(k, a, b, expect, contract, |k, a, b| {
+        let held = Held::of(k, &[&a, &b], expect)?;
+        let coarser = CoarserTolerance::of([&a, &b]);
+        let mut r = sm::boolean_union_constrained(k, a, b)?;
+        after_boolean(k, &mut r, coarser)?;
+        let done = finished(k, r, expect, contract)?;
+        held.refute(k, done)
+    })
 }
 
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -613,30 +742,31 @@ fn is_settled_intersect(outcome: &KernelResult<Done>) -> bool {
 
 fn intersect_pair(
     k: &mut Kernel,
-    mut a: Brep,
-    mut b: Brep,
+    a: Brep,
+    b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> KernelResult<Done> {
-    sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
-    let primary_orig_slots = a
-        .faces()
-        .ids()
-        .next_back()
-        .map_or(0, |f| f.index().saturating_add(1));
-    let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let coarser = CoarserTolerance::of([&a, &b]);
-    let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
-    finish_or_refute_empty(
-        k,
-        res,
-        witnesses,
-        expect,
-        contract,
-        primary_orig_slots,
-        coarser,
-    )
+    run_done_with_parallel_supports_fallback(k, a, b, expect, contract, |k, a, b| {
+        let primary_orig_slots = a
+            .faces()
+            .ids()
+            .next_back()
+            .map_or(0, |f| f.index().saturating_add(1));
+        let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
+        let coarser = CoarserTolerance::of([&a, &b]);
+        let res =
+            sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
+        finish_or_refute_empty(
+            k,
+            res,
+            witnesses,
+            expect,
+            contract,
+            primary_orig_slots,
+            coarser,
+        )
+    })
 }
 
 /// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
@@ -1111,34 +1241,79 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
             }
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
-        let booleans = AtomicBool::new(false);
-        let done = match sm::union_all_breps_with(k, breps, |kernel, pairs| {
-            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                union_step(wk, a, b, &booleans)
-            })
-        })? {
-            Some(mut r) => {
-                // a pairwise boolean can build geometry the check refuses (#26689), which the
-                // topology tests of `Contract::Closed` let through
-                if contract == Contract::Closed
-                    && expect.solid()
-                    && booleans.load(Ordering::Relaxed)
-                {
-                    if let Some(test) = validity_failure(k, &mut r)? {
-                        // a pairwise union's intersection curve can leave a tangent contact
-                        // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
-                        // the certified cusp heal refits such a curve within half its edge's
-                        // tolerance, raising none, and the result is kept only if it then passes
-                        if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
-                            return Ok(Done::Refused(Error::NotSolidBecause(test)));
+        let fallback_breps = if expect.solid() || breps.len() < 2 {
+            None
+        } else {
+            let mut copies = Vec::with_capacity(breps.len());
+            for b in &breps {
+                copies.push(brep_copy(k, b)?);
+            }
+            Some(copies)
+        };
+        let tightened = AtomicBool::new(false);
+        let run_once = |k: &mut Kernel,
+                        breps: Vec<Brep>,
+                        allow_parallel_supports: bool|
+         -> KernelResult<Done> {
+            let booleans = AtomicBool::new(false);
+            let tighten_flag = allow_parallel_supports.then_some(&tightened);
+            let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
+                crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
+                    union_step(wk, a, b, &booleans, tighten_flag)
+                })
+            })?;
+            match united {
+                Some(mut r) => {
+                    // a pairwise boolean can build geometry the check refuses (#26689), which the
+                    // topology tests of `Contract::Closed` let through
+                    if contract == Contract::Closed
+                        && expect.solid()
+                        && booleans.load(Ordering::Relaxed)
+                    {
+                        if let Some(test) = validity_failure(k, &mut r)? {
+                            // a pairwise union's intersection curve can leave a tangent contact
+                            // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
+                            // the certified cusp heal refits such a curve within half its edge's
+                            // tolerance, raising none, and the result is kept only if it then passes
+                            if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
+                                return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                            }
                         }
                     }
+                    let done = finished(k, r, expect, contract)?;
+                    kept.refute(k, done)
                 }
-                let done = finished(k, r, expect, contract)?;
-                kept.refute(k, done)
+                None => Ok(Done::Empty),
             }
-            None => Ok(Done::Empty),
-        }?;
+        };
+        let first = run_once(k, breps, true);
+        let done = if matches!(
+            first,
+            Ok(Done::Body(..)) | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
+        ) || !tightened.load(Ordering::Relaxed)
+        {
+            first?
+        } else {
+            let retry_breps = if let Some(copies) = fallback_breps {
+                copies
+            } else {
+                let mut copies = Vec::with_capacity(kept.operands.len());
+                for b in &kept.operands {
+                    copies.push(brep_copy(k, b)?);
+                }
+                copies
+            };
+            let retry = run_once(k, retry_breps, false);
+            if matches!(
+                retry,
+                Ok(Done::Body(..))
+                    | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
+            ) {
+                retry?
+            } else {
+                first?
+            }
+        };
         if from_axis {
             return latitudes_put_back(done);
         }
@@ -1157,19 +1332,27 @@ fn union_step(
     mut a: Brep,
     mut b: Brep,
     booleans: &AtomicBool,
+    tightened: Option<&AtomicBool>,
 ) -> KernelResult<Brep> {
-    sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
-    let coarser = CoarserTolerance::of([&a, &b]);
-    let mut r = match union_if_apart(k, a, b)? {
-        Apart::United(r) => *r,
-        Apart::NotProved(a, b) => {
-            booleans.store(true, Ordering::Relaxed);
-            sm::boolean_union_constrained(k, *a, *b)?
-        }
+    let attempt = |k: &mut Kernel, a: Brep, b: Brep| -> KernelResult<Brep> {
+        let coarser = CoarserTolerance::of([&a, &b]);
+        let mut r = match union_if_apart(k, a, b)? {
+            Apart::United(r) => *r,
+            Apart::NotProved(a, b) => {
+                booleans.store(true, Ordering::Relaxed);
+                sm::boolean_union_constrained(k, *a, *b)?
+            }
+        };
+        after_boolean(k, &mut r, coarser)?;
+        Ok(r)
     };
-    after_boolean(k, &mut r, coarser)?;
-    Ok(r)
+    if let Some(flag) = tightened {
+        run_with_parallel_supports_fallback(k, a, b, Some(flag), attempt, |_, r| Ok(r.is_ok()))
+    } else {
+        sized_tolerances(k, &mut a, &mut b)?;
+        matched_tolerances_without_parallel_supports(k, &mut a, &mut b)?;
+        attempt(k, a, b)
+    }
 }
 
 /// `a` op `b` for sheets of planar faces on one plane (`SmApiBoolean2d`): `None` when either has
