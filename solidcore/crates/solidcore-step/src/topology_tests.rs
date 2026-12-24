@@ -8680,6 +8680,142 @@ fn a_whole_spline_patch_with_edges_off_its_boundary_by_micrometres_needs_no_kern
     assert!(kernel.0.load(std::sync::atomic::Ordering::Relaxed) > 0, "past the cap, the kernel is asked");
 }
 
+/// A loft between the circle of radius `r[0]` at z = 0 and the one of radius `r[1]` at `height`,
+/// as an exporter writes one between two circles whose points are not matched evenly: 32 steps
+/// of 11.25 degrees round, in each of which first the lower rim turns by the step less `slow` while
+/// the upper turns by `slow` (radians), then the upper by the step less `slow` and the lower by
+/// `slow`. Every span is an exact quadratic arc on either rim, ruled across (each point of the face
+/// lies on the segment between the two rims' points at its u, whatever their weights). Four faces
+/// of a quarter each, the rims written as their nets' own rational splines, and two flat caps.
+/// With `split`, a face for every span instead of every sixteen.
+fn staggered_loft(r: [f64; 2], height: f64, slow: f64, split: bool) -> p21::Exchange {
+    const SPANS: usize = 64;
+    let step = TAU / 32.0;
+    // Each rim's angle at the knots, exact at every whole step.
+    let angle = |side: usize, k: usize| {
+        let turned = (k / 2) as f64 * step;
+        if k.is_multiple_of(2) { turned } else { turned + if side == 0 { step - slow } else { slow } }
+    };
+    let z = [0.0, height];
+    let on = |side: usize, radius: f64, a: f64| [radius * det::cos(a), radius * det::sin(a), z[side]];
+    let mut w = W::default();
+    let per_face = if split { 1 } else { SPANS / 4 };
+    let faces = SPANS / per_face;
+    // A rim's points and weights over a face's spans; the last face ends on the first's start.
+    let net = |side: usize, face: usize| -> Vec<(V, f64)> {
+        let mut out = Vec::new();
+        for k in face * per_face..(face + 1) * per_face {
+            let (a, b) = (angle(side, k), angle(side, k + 1));
+            if out.is_empty() {
+                out.push((on(side, r[side], a), 1.0));
+            }
+            let half = 0.5 * (b - a);
+            out.push((on(side, r[side] / det::cos(half), 0.5 * (a + b)), det::cos(half)));
+            out.push((on(side, r[side], if k + 1 == SPANS { 0.0 } else { b }), 1.0));
+        }
+        out
+    };
+    let multiplicities = (0..=per_face).map(|i| if i == 0 || i == per_face { "3" } else { "2" }).collect::<Vec<_>>().join(",");
+    let knots = (0..=per_face).map(|i| real(i as f64)).collect::<Vec<_>>().join(",");
+    let corners: [Vec<(u64, V)>; 2] = [0, 1].map(|side| {
+        (0..faces)
+            .map(|f| {
+                let p = net(side, f)[0].0;
+                (w.vertex(p), p)
+            })
+            .collect()
+    });
+    let rulings: Vec<u64> =
+        (0..faces).map(|f| w.line_edge(corners[0][f], corners[1][f], true, len3(sub3(corners[1][f].1, corners[0][f].1)))).collect();
+    let mut rims = [Vec::new(), Vec::new()];
+    let mut surfaces = Vec::new();
+    for f in 0..faces {
+        let nets = [net(0, f), net(1, f)];
+        for side in 0..2 {
+            let points: Vec<u64> = nets[side].iter().map(|(p, _)| w.pt(*p)).collect();
+            let weights = nets[side].iter().map(|(_, x)| real(*x)).collect::<Vec<_>>().join(",");
+            let curve = w.add(format!(
+                "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({multiplicities}),({knots}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({weights}))REPRESENTATION_ITEM(''))",
+                list(&points)
+            ));
+            rims[side].push(w.add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", corners[side][f].0, corners[side][(f + 1) % faces].0)));
+        }
+        let (mut rows, mut weights) = (Vec::new(), Vec::new());
+        for (a, b) in nets[0].iter().zip(&nets[1]) {
+            rows.push(format!("(#{},#{})", w.pt(a.0), w.pt(b.0)));
+            weights.push(format!("({},{})", real(a.1), real(b.1)));
+        }
+        surfaces.push(w.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS(({multiplicities}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            rows.join(","),
+            weights.join(",")
+        )));
+    }
+    let mut shell = Vec::new();
+    for f in 0..faces {
+        let uses = [(rims[0][f], true), (rulings[(f + 1) % faces], true), (rims[1][f], false), (rulings[f], false)];
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        shell.push(w.face(&[bound], surfaces[f], true));
+    }
+    for side in 0..2 {
+        let up = side == 1;
+        let mut oes: Vec<u64> = rims[side].iter().map(|&e| w.oe(e, up)).collect();
+        if !up {
+            oes.reverse();
+        }
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane([0.0, 0.0, z[side]], [0.0, 0.0, if up { 1.0 } else { -1.0 }], [1.0, 0.0, 0.0]);
+        shell.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &shell);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('loft',#{shell})"));
+    w.file(&[solid])
+}
+
+/// #33440: a loft's ruled faces, whose nets write their round rims as arcs of 11.25 degrees and of
+/// 5e-6 rad in turn. The rims are read as circles, which run at another pace than the nets, and the
+/// faces' pcurves along them are exact all the same: no kernel is asked for one (SMLib's fit was
+/// 0.79 mm off on two of the issue's four faces, which were left out). The solid is closed, and so
+/// is the same loft written with a face for every span, with the same volume.
+///
+/// The volume. At height s H the section is the curve `(1 - s) B0(u) + s B1(u)`, whose area is
+/// `(1 - s)^2 π r0^2 + s^2 π r1^2 + 2 s (1 - s) A`, `A = r0 r1 / 2 ∮ cos(θ0 - θ1) (dθ0 + dθ1) / 2`
+/// the mixed area of the two circles as they are matched, so `V = H / 3 (π r0^2 + π r1^2 + A)`.
+/// With `d = step - 2 slow` the lag `θ0 - θ1` runs from 0 to `d` and back in each of the 32 steps:
+/// `dθ0 + dθ1` is `|d(θ0 - θ1)|` plus twice the slower rim's turn, so the integral over a step is
+/// `2 sin d + 4 slow c`, `c` in `[cos d, 1]`: known to `4 slow (1 - cos d)`, under 1e-6 of it.
+#[test]
+fn a_loft_whose_nets_write_their_round_rims_as_uneven_arcs_is_read_with_no_kernel() {
+    let (r, height, slow) = ([40.0, 30.0], 3500.0, 5e-6);
+    let d = TAU / 32.0 - 2.0 * slow;
+    let volume = |c: f64| {
+        let mixed = 0.5 * r[0] * r[1] * 0.5 * 32.0 * (2.0 * det::sin(d) + 4.0 * slow * c);
+        height / 3.0 * (PI * r[0] * r[0] + PI * r[1] * r[1] + mixed)
+    };
+    let (least, most) = (volume(det::cos(d)), volume(1.0));
+    for (split, faces) in [(false, 6), (true, 66)] {
+        let ex = staggered_loft(r, height, slow, split);
+        let kernel = Counting(Default::default());
+        let read = read_solids_with(&ex, &kernel);
+        assert!(read.failures.is_empty(), "split {split}: {:?}", read.failures);
+        assert_eq!(kernel.0.load(std::sync::atomic::Ordering::Relaxed), 0, "split {split}: the kernel was asked for pcurves");
+        let s = one_solid(&ex);
+        assert!(!s.sheet, "split {split}: a closed solid");
+        assert_eq!(s.brep.faces.len(), faces);
+        assert!(s.brep.edges.iter().all(|e| e.tolerance <= 1e-7), "split {split}: no edge's tolerance is raised to hide a gap");
+        // As read, with nothing healed.
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, true).unwrap();
+        // Nothing but the file's own creases: a ruled face turns by an edge at its nets' knots,
+        // where the rim that moved stops, and only a face of several spans holds such a knot.
+        let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        let creases = check.text.matches("SmSurface::Test #4 Bad Surf Discontinuity").count();
+        assert_eq!([check.failures, creases], [if split { 0 } else { 4 }; 2], "split {split}: {check:?}");
+        let got = body.mass_properties(1e-9).unwrap().volume;
+        assert!(got > least * (1.0 - 1e-8) && got < most * (1.0 + 1e-8), "split {split}: {got}, not in [{least}, {most}]");
+    }
+}
+
 /// A kernel standing in for SMLib on [`block_under_a_patch`]'s patch, which is on (u, v) =
 /// (x / 10, y / 10): each pcurve it is asked for is the straight line between those of its edge's
 /// ends, and it counts them.
