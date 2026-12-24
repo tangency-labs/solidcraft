@@ -316,6 +316,22 @@ mod plane_surely_new_tests {
         assert!(!has_a_new_surface(&block, &block, &[]));
     }
 
+    /// A Combine's check for tools clear of the target measures the target's exact box only for
+    /// a tool that may be clear: on a body with many curved faces that costs minutes (#18821).
+    #[test]
+    fn a_combine_measures_its_target_only_for_a_tool_that_may_be_clear() {
+        let solid = |min: Vec3, max: Vec3| kernel::box_solid(min, max).unwrap();
+        let target = ModelBody::new("Base".to_string(), solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)), 0);
+        let tool = |x: f64| Traced::unnamed(solid(Vec3::new(x, 10.0, 10.0), Vec3::new(x + 10.0, 20.0, 30.0)));
+        let names = ["A".to_string(), "B".to_string()];
+        for op in [Operation::Cut, Operation::Intersect] {
+            assert_eq!(tools_clear_note(&target, &names, &[tool(-5.0), tool(15.0)], op, "Base"), None);
+            assert!(!target.body.has_cached_exact_bounds(), "no tool can be clear, yet the target was measured");
+        }
+        let note = tools_clear_note(&target, &names, &[tool(15.0), tool(60.0)], Operation::Cut, "Base");
+        assert_eq!(note.as_deref(), Some("1 of the 2 tools lies clear of `Base` and cuts nothing from it: `B`"));
+    }
+
     /// Hints only order the comparisons ([`has_a_new_surface`]): with no hints, with each
     /// face's own face, with every face pointed at face 0, or at faces past the end, the answers
     /// are the same, for cuts that leave new planes, a new cylinder, or nothing new.
@@ -16608,7 +16624,12 @@ fn warn_empty_cut(
 /// and so give nothing to the result (all of them: the cut says it removes no material, and the
 /// intersect is refused). Judged by exact boxes, so a tool that is named is certainly clear; one
 /// whose box meets the target's is not looked at further.
-fn tools_clear_note(target: &Body, names: &[String], tools: &[Traced], op: Operation, onto: &str) -> Option<String> {
+///
+/// Measuring the exact box of a body with many curved faces costs the kernel minutes (#18821), so
+/// it is not measured for a tool that is already known not to be apart: one whose vertices' box
+/// meets the target's (both lie in their exact boxes), or whose box meets the target's vertices'
+/// box or lies inside its mesh's box, as the cut itself does.
+fn tools_clear_note(target: &ModelBody, names: &[String], tools: &[Traced], op: Operation, onto: &str) -> Option<String> {
     let gives = match op {
         Operation::Cut => "cuts nothing from",
         Operation::Intersect => "keeps nothing of",
@@ -16617,9 +16638,19 @@ fn tools_clear_note(target: &Body, names: &[String], tools: &[Traced], op: Opera
     if tools.len() < 2 || names.len() != tools.len() {
         return None;
     }
-    let bounds = Some(target.exact_bounds().ok()?.inflated(1e-6));
-    let clear: Vec<&String> =
-        names.iter().zip(tools).filter(|(_, t)| more::boxes_apart(&bounds, &t.body.exact_bounds().ok())).map(|(n, _)| n).collect();
+    let corners = more::vertex_box(&target.body).inflated(1e-6);
+    let may_be_clear: Vec<(&String, Option<solidcraft_geom::Aabb3>)> = names
+        .iter()
+        .zip(tools)
+        .filter(|(_, t)| !corners.meets(&more::vertex_box(&t.body)))
+        .map(|(n, t)| (n, t.body.exact_bounds().ok()))
+        .filter(|(_, b)| !more::tools_meet_vertices(target, std::slice::from_ref(b)) && !more::tools_inside(target, std::slice::from_ref(b)))
+        .collect();
+    if may_be_clear.is_empty() {
+        return None;
+    }
+    let bounds = Some(target.body.exact_bounds().ok()?.inflated(1e-6));
+    let clear: Vec<&String> = may_be_clear.into_iter().filter(|(_, b)| more::boxes_apart(&bounds, b)).map(|(n, _)| n).collect();
     if clear.is_empty() || clear.len() == tools.len() {
         return None;
     }
@@ -38787,7 +38818,7 @@ fn eval_feature_kind(
                     .collect::<Result<Vec<_>>>()?,
             };
             // Read before the target changes.
-            let clear = st.body(target).and_then(|b| tools_clear_note(&b.body, &names, &tb, op, &target.0));
+            let clear = st.body(target).and_then(|b| tools_clear_note(b, &names, &tb, op, &target.0));
             warn_empty_cut(st, f, op, &format!("`{target}`"), warning, |st| apply_traced(doc, st, f, tb, op, std::slice::from_ref(&target.0)))?;
             if let Some(note) = clear {
                 append_warning(warning, note);
