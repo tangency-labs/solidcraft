@@ -1688,9 +1688,7 @@ fn classify_edge_faces(
         {
             continue;
         }
-        let clear = if !at_clear_edges {
-            None
-        } else {
+        let clear = if at_clear_edges {
             let clear = if reverse {
                 ignored(edge::find_radial_sector_at_edge(
                     kernels.primary,
@@ -1717,6 +1715,8 @@ fn classify_edge_faces(
                 radial_edgeuse: Some(clear),
                 ..Default::default()
             })
+        } else {
+            None
         };
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
         // operand by a hair past the contact tolerance meets it at this edge at an angle
