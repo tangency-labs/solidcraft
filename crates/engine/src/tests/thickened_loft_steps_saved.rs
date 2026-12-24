@@ -165,3 +165,29 @@ fn a_split_thickened_loft_saved_by_0_70_0_opens_as_saved_and_takes_the_chamfer()
         last_body(&mut s, "Body2", "volume_mm3", TUBE_CHAMFERED, 13);
     });
 }
+
+/// A thickened loft split down the middle and one half cut by the other's mirror image, saved by
+/// 0.70.0 (#36677). The halves only touch, so the cut leaves its target as it was: the 11 faces the
+/// split gave it. 0.70.0 also left slivers beside the edge the halves share: 15 faces in the kernel,
+/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; the
+/// rebuild says that it came out differently and keeps it, and Undo shows it without the slivers,
+/// with the volume it had: the edges fitted on its walls differ by the build that fitted them (see
+/// `last_body`), which moves 13142 mm³ by 0.00005 mm³, 4e-9 of it.
+#[test]
+fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
+    let half = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Body2"]}));
+        let b = &m["bodies"][0];
+        assert_eq!(b["name"], "Body2", "{m}");
+        (b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap())
+    };
+    let mut s = open("mirrored-halves-cut-0.70.0.sc");
+    let (saved, faces) = half(&mut s);
+    assert_eq!(faces, 12, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body2 came out differently") && said.contains("15 faces saved, 11 rebuilt"), "{said}");
+    assert_eq!(half(&mut s), (saved, 12), "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (volume, faces) = half(&mut s);
+    assert!(rel(volume, saved) < 1e-7 && faces == 11, "rebuilt: {volume} with {faces} faces, against {saved}");
+}

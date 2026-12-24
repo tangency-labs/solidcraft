@@ -1,0 +1,118 @@
+//! Automatic centre marks and centre lines on the sheet (#34859). A click picks one, the pointer
+//! lights the one under it, and Delete or the menu's Hide takes the picked one out of its view with
+//! `drawing.auto_center_mark.exclude`, one undo step; the view's menu brings them all back with
+//! `drawing.auto_center_mark.include`. The pick is kept beside the selection, which names drawing
+//! objects (the scene draws an automatic mark as part of its view), as a model note's callout is.
+
+use std::sync::Arc;
+
+use cad_values::Vec2;
+use egui::{Color32, Pos2, Stroke};
+use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::encode;
+use solidcraft_engine::drawing_scene::{self, AutoMarkState};
+use solidcraft_engine::geom::Seg2Geom;
+use solidcraft_engine::geom::paper::Item;
+
+use super::{HOVER_BAND, OnScreen};
+use crate::SolveApp;
+
+#[derive(Default)]
+pub(crate) struct State {
+    /// What the last frame drew, in paint order.
+    drawn: Arc<[AutoMarkState]>,
+    /// The one picked, as the last frame drew it.
+    picked: Option<AutoMarkState>,
+}
+
+fn same(a: &AutoMarkState, b: &AutoMarkState) -> bool {
+    a.view == b.view && a.reference == b.reference
+}
+
+/// Keep what the frame drew. A pick follows its mark to where the frame drew it, as when its view
+/// moves; one that is no longer drawn goes, and so does one given up for a selection made since.
+pub(super) fn keep(app: &mut SolveApp, drawn: Arc<[AutoMarkState]>) {
+    let selected = app.session.has_selection();
+    let state = &mut app.drawing_workspace.page.auto_marks;
+    state.picked = state.picked.take().filter(|_| !selected).and_then(|picked| drawn.iter().find(|mark| same(mark, &picked)).cloned());
+    state.drawn = drawn;
+}
+
+/// The automatic mark whose stroke is under paper point `point`, within the page's hover band.
+pub(super) fn at(app: &SolveApp, point: Vec2, on: OnScreen) -> Option<AutoMarkState> {
+    let drawn = &app.drawing_workspace.page.auto_marks.drawn;
+    drawing_scene::auto_mark_hit(drawn, point, HOVER_BAND / on.scale).and_then(|index| drawn.get(index)).cloned()
+}
+
+/// Pick `mark`, in place of the selection, as a click on anything else replaces it.
+pub(crate) fn pick(app: &mut SolveApp, mark: AutoMarkState) {
+    if app.session.has_selection() {
+        crate::viewport::select(app, None, false, false);
+    }
+    app.drawing_workspace.page.auto_marks.picked = Some(mark);
+}
+
+/// The automatic mark picked on the sheet, while the sheet has the selection and nothing is
+/// selected: a pick kept for a sheet since left never answers for the model, and something
+/// selected since the last frame comes before it.
+pub(crate) fn picked(app: &SolveApp) -> Option<&AutoMarkState> {
+    let picked = app.drawing_workspace.page.auto_marks.picked.as_ref();
+    picked.filter(|_| crate::drawing_workspace::selection_is_drawings(app) && !app.session.has_selection())
+}
+
+/// Let go of the picked mark (Escape, or a click on empty paper): whether one was picked.
+pub(super) fn clear(app: &mut SolveApp) -> bool {
+    app.drawing_workspace.page.auto_marks.picked.take().is_some()
+}
+
+/// Draw `marks` again over the sheet in `colour`, a touch wider than their lines, as a lit object
+/// is drawn: what the pointer is over and what is picked.
+pub(super) fn paint<'a>(painter: &egui::Painter, on: OnScreen, marks: impl IntoIterator<Item = &'a AutoMarkState>, colour: Color32, width: f32) {
+    // Flattened within a quarter of a point, as fine as the eye can tell.
+    let tolerance = 0.25 / on.scale.max(f64::MIN_POSITIVE);
+    for mark in marks {
+        for item in &mark.items {
+            let Item::Stroke { path, .. } = item else { continue };
+            for seg in path {
+                let points: Vec<Pos2> = seg.polyline(tolerance).into_iter().map(|p| on.screen(p)).collect();
+                if points.len() > 1 {
+                    painter.add(egui::Shape::line(points, Stroke::new(width, colour)));
+                }
+            }
+        }
+    }
+}
+
+/// Paint the picked mark, and the one under `hover`, in the accent.
+pub(super) fn paint_lit(app: &SolveApp, painter: &egui::Painter, on: OnScreen, hover: Option<&AutoMarkState>) {
+    let t = solidcraft_theme::Tokens::get();
+    let picked = picked(app);
+    paint(painter, on, picked.into_iter().chain(hover), t.accent, t.space_2);
+}
+
+/// The reference `drawing.auto_center_mark.exclude` and `include` take for `mark`'s rim.
+pub(crate) fn reference(mark: &AutoMarkState) -> Value {
+    serde_json::to_value(&mark.reference).unwrap_or(Value::Null)
+}
+
+/// Hide the automatic mark of view `view` that rim `reference` names, in one undo step.
+pub(crate) fn hide(app: &mut SolveApp, view: u64, reference: Value) {
+    app.drawing_workspace.page.auto_marks.picked = None;
+    if let Err(error) = app.run("drawing.auto_center_mark.exclude", json!({"view": encode(view), "reference": reference})) {
+        app.set_status(error, true);
+    }
+}
+
+/// Delete with an automatic mark picked hides it: whether one was.
+pub(crate) fn hide_picked(app: &mut SolveApp) -> bool {
+    let Some(mark) = picked(app).cloned() else { return false };
+    hide(app, mark.view, reference(&mark));
+    true
+}
+
+/// Bring back every automatic mark hidden in view `view`, in one undo step.
+pub(crate) fn show_hidden(app: &mut SolveApp, view: u64) {
+    if let Err(error) = app.run("drawing.auto_center_mark.include", json!({"view": encode(view), "all": true})) {
+        app.set_status(error, true);
+    }
+}
