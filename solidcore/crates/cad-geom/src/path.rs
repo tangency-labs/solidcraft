@@ -827,7 +827,7 @@ mod tests {
                 line(f, e),
                 line(e, a),
             ];
-            let plane = plane_new(a, v(1.0, 0.0, 0.0), up).unwrap();
+            let plane = plane_new(a, v(1.0, 0.0), up).unwrap();
             profile_corner(&path, &plane, v(1.0, 0.0), 32, 1e-6)
         };
         assert_eq!(dips(1e-4), Some(ProfileCorner::Arriving(6)));
