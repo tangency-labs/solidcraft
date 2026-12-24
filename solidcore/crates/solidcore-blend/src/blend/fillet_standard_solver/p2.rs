@@ -3775,7 +3775,8 @@ impl CircularCrossSectionFsg {
     /// WR-698): a ball of one radius between faces that are NURBS surfaces is the round by
     /// its definition, the order-1 section's `Build` with the rails and uv curves
     /// replaced ([`GnSectionFsg::build_given_ball`]), unless the rails or the centre line
-    /// turn at a knot (`sm_FilletCurveCorners`: the pieces are built as before), a face is
+    /// turn at a knot (`sm_FilletCurveCorners`: the pieces are built as before) or the radius
+    /// law has a corner there however slight ([`round_corners`](super::touch_circle::round_corners), not the fork's), a face is
     /// not an offset of a NURBS surface (or is a blend by its definition, unless the ball is
     /// of one radius and the face a round of one radius between NURBS faces: c5b6bb7,
     /// WR-714), the circle is
@@ -3816,9 +3817,7 @@ impl CircularCrossSectionFsg {
             rolled_on, ArcSection, GnLawRound, GnSectionFsg,
         };
         use crate::blend::fillet_section::shared_profile::SharedProfile;
-        use crate::blend::fillet_standard_solver::touch_circle::{
-            corner_angle, fillet_curve_corners,
-        };
+        use crate::blend::fillet_standard_solver::touch_circle::round_corners;
         use crate::surface::surface::SurfaceKind;
         // (not upstream: the definition is the rolling ball's; a round square to its edge
         // is the skin of its stations' circles)
@@ -3826,8 +3825,7 @@ impl CircularCrossSectionFsg {
             return Ok(None);
         }
         let [rail1, rail2] = rails;
-        let corners =
-            fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
+        let corners = round_corners(center_line, rail1, rail2, points, ball)?;
         if !corners.is_empty() {
             return Ok(None);
         }
@@ -5808,7 +5806,7 @@ mod tests {
     /// first guess is the edge point at the fan's middle, also off the seam.
     #[test]
     fn an_edge_support_s_foot_guess_is_on_the_edge_at_the_fan_s_middle() {
-        use crate::blend::edge_support::edge_support;
+        use crate::blend::edge_support::{edge_support, FanReach};
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
 
@@ -5818,9 +5816,18 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            &k,
+            &curve,
+            ivl,
+            [Vec3::Z, Vec3::X],
+            0.0,
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         let base = &e.surface;
         let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
         let mid_v = 0.5 * (domain.min().y + domain.max().y);
