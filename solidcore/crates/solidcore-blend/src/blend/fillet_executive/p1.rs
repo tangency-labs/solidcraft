@@ -510,7 +510,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             concave_overflow_trim: true,
             keep_edges: false,
             split_ends_at_notches: false,
+            tolerance_factor: 1.0,
             took_concave_overflow_trim: false,
+            ride_edges: false,
+            took_edge_ride: false,
+            left_edge_ride: false,
+            crossed_gap: false,
             overflow_edges: Vec::new(),
             mitred_edges: Vec::new(),
             overflow_end_pairs: Vec::new(),
@@ -523,6 +528,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             fit_setback: -1.0,
             rollover_adjusting: false,
             rail_retry: None,
+            polygons_at_their_limit: false,
+            polygons_near_their_limit: false,
         }
     }
 
