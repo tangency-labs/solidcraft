@@ -60,23 +60,30 @@ fn ends_in_a_step(radius: f64, short: f64) -> bool {
     short > 0.0 && short * short > radius * radius - low * low
 }
 
-/// How far from the edge's line a round of `radius` touches a flat face, seen along the edge: `other`
-/// is the other face's outward unit normal and `up` its direction off the edge, each along the flat
-/// face's direction off the edge and along its normal, and `plain` the distance where the round
+/// How far from the edge's line a round of `radius` touches a flat face, seen along the edge: the
+/// two pairs are the other face's outward unit normal and its direction off the edge, each along the
+/// flat face's direction off the edge and along its normal, and `plain` the distance where the round
 /// touches both planes. Where the other face turns back sooner than that (`turns`), the ball rolls on
 /// onto what it turns into and comes nearer: it lies on the flat face and against that round, whose
 /// centre is a radius behind the other face's plane. A shape that isn't known to be a round counts as
 /// one as large as it is deep.
-fn contact(radius: f64, plain: f64, [other, up]: [[f64; 2]; 2], turns: Option<TurnsBack>) -> f64 {
+fn contact(
+    radius: f64,
+    plain: f64,
+    [[behind, below], [out, up]]: [[f64; 2]; 2],
+    turns: Option<TurnsBack>,
+) -> f64 {
     let Some(turns) = turns.filter(|t| t.from < plain) else {
         return plain;
     };
     let turn = turns.radius.unwrap_or(turns.back);
-    let centre = [0, 1].map(|i| turns.from * up[i] - turn * other[i]);
-    let (apart, high) = (radius + turn, radius - centre[1]);
+    // off the edge's line and over the flat face
+    let centre = turns.from * out - turn * behind;
+    let height = turns.from * up - turn * below;
+    let (apart, high) = (radius + turn, radius - height);
     let aside = apart * apart - high * high;
     if aside >= 0.0 {
-        plain.min(centre[0] + aside.sqrt())
+        plain.min(centre + aside.sqrt())
     } else {
         plain
     }
