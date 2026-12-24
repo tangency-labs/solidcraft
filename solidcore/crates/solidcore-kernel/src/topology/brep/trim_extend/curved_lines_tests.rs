@@ -7,6 +7,10 @@ use super::ends_tests::{
     area, assert_grown, circle, cone, cylinder_part, every, sphere, torus, On, PI,
 };
 use super::*;
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::surface::torus::{Torus, TorusOptions};
+use crate::topology::brep::sheet::sheet_on;
+use crate::topology::brep::side_extend::on_edge;
 
 /// The sheet over `s` -7 to 7 and `h` 0 to 10.
 fn square(on: &On) -> Vec<Curve> {
@@ -786,5 +790,103 @@ fn a_joint_that_turns_by_a_hair_is_smoothed_nearer_to_it() {
         let run = out.evaluate(now.min(), 1, false, true).expect("a tangent");
         let run = run.get(1).expect("a tangent");
         assert!(run.y.abs() < 1e-12 && run.x > 0.0, "{run:?}");
+    }
+}
+
+/// The part of the torus of radii 20 and 10 about z over a quarter turn round z and over the tube
+/// from `from` to `to` degrees, 0 its outer equator.
+fn tube(k: &Kernel, from: f64, to: f64) -> Surface {
+    let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let part = Extent2d::from_bounds(0.0, from, 90.0, to);
+    let options = TorusOptions::default();
+    let t = Torus::create_canonical(k, &frame, 20.0, 10.0, options, Some(&part));
+    Surface::from(t.expect("a torus"))
+}
+
+/// The point of [`tube`]'s torus at `tube` degrees round its tube and `turn` degrees round z.
+fn on_tube(tube: f64, turn: f64) -> Point3 {
+    let (sin, cos) = det::sin_cos(tube.to_radians());
+    let (y, x) = det::sin_cos(turn.to_radians());
+    let r = 20.0 + 10.0 * cos;
+    Point3::new(r * x, r * y, 10.0 * sin)
+}
+
+/// A torus over the tube from -108.75 to 118.75 degrees leaves 132.5 open. To grow a trim by `d` it
+/// is continued by 3 `d` where that is less than 0.45 of it (59.625 degrees: `d` = 2 asks for 6 of
+/// the tube, 34.3775 degrees), by 59.625 for `d` = 8 (45.8366 degrees and a quarter more are less),
+/// by a quarter more than `d` for 12 (85.9437 degrees), and never by all of it (132.3675 for 25).
+/// One side is continued as far as two are, and the other then stays where it is.
+#[test]
+fn a_torus_runs_on_round_its_tube_short_of_its_other_side() {
+    let k = Kernel::default();
+    let own = tube(&k, -108.75, 118.75);
+    let ends = |s: &Surface| {
+        let whole = s.natural_uv_domain_with_nurb(&k).expect("a box");
+        [0.0, 1.0].map(|v| {
+            s.evaluate_point(&k, whole.evaluate(0.5, v))
+                .expect("a point")
+        })
+    };
+    let off = |p: Point3, tube: f64| {
+        let r = (p.x * p.x + p.y * p.y).sqrt();
+        let q = on_tube(tube, 0.0);
+        ((r - q.x) * (r - q.x) + (p.z - q.z) * (p.z - q.z)).sqrt()
+    };
+    for (d, by) in [
+        (2.0, 34.377_467_707_849_4),
+        (8.0, 59.625),
+        (12.0, 85.943_669_269_623_5),
+        (25.0, 132.3675),
+    ] {
+        let on = |sides: &[BoxSide]| {
+            grown(&k, &own, sides, Continuity::Natural, GROWTH * d).expect("continued")
+        };
+        let [low, high] = ends(&on(&BoxSide::ALL));
+        assert!(off(low, -108.75 - by) < 1e-6, "{d}: {low:?}");
+        assert!(off(high, 118.75 + by) < 1e-6, "{d}: {high:?}");
+        let [low, high] = ends(&on(&[BoxSide::VMax]));
+        assert!(off(low, -108.75) < 1e-6, "{d}: {low:?}");
+        assert!(off(high, 118.75 + by) < 1e-6, "{d}: {high:?}");
+    }
+}
+
+/// The meridian side of a sheet more than half round a torus's tube, moved out so far that the
+/// surface continued by three times that would meet itself round the tube: both circles beside it
+/// still run on along themselves. The gains are integrated apart from the kernel: with `K` the
+/// torus's curvature, the meridian's strip from the geodesics square to it (their spread `J` has
+/// J'' = -K J), cut off at the two circles, and the corner between each circle and the moved side,
+/// which runs on along its own geodesic, from the band `(20 + 10 cos t) 10 dt` under it. With one
+/// of the circles left for its geodesic the sheet is smaller by 5 (`d` = 8 on the longer tube).
+#[test]
+fn both_circles_run_on_beside_a_side_most_of_the_way_round_a_tube() {
+    let mut k = Kernel::default();
+    for (from, to, d, gain) in [
+        (-108.75, 84.375, 8.34, 284.780_513),
+        (-108.75, 84.375, 8.5, 290.402_636),
+        (-108.75, 118.75, 8.0, 322.452_878),
+        (-108.75, 118.75, 12.0, 494.713_866),
+    ] {
+        let what = format!("{from} to {to}, {d}");
+        let own = tube(&k, from, to);
+        let (mut b, f) = sheet_on(&mut k, own, 1e-5).expect("a sheet");
+        let p = on_tube(0.0, 0.0);
+        let e = *b
+            .edge_list()
+            .iter()
+            .find(|&&e| on_edge(&k, &b, e, p, 1e-5))
+            .expect("the side at y = 0");
+        let mut out = extend_trim_on_surface(&mut k, &b, f, e, d, Continuity::Natural)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let got = area(&k, &mut out.brep, out.face) - area(&k, &mut b, f);
+        assert!((got - gain).abs() < 1e-3, "{what}: {got}, not {gain}");
+        assert_eq!(out.brep.edge_list().len(), 4, "{what}");
+        // every corner is on one of the two circles
+        let [low, high] = [from, to].map(|tube| on_tube(tube, 0.0));
+        for v in out.brep.vertex_list() {
+            let p = out.brep.vertex(*v).expect("vertex").point;
+            let r = (p.x * p.x + p.y * p.y).sqrt();
+            let off = |q: Point3| ((r - q.x) * (r - q.x) + (p.z - q.z) * (p.z - q.z)).sqrt();
+            assert!(off(low).min(off(high)) < 2e-5, "{what}: a corner at {p:?}");
+        }
     }
 }
