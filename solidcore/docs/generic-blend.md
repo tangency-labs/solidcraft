@@ -84,6 +84,14 @@ or a law r(t).
   at each pair of support feet. The local tangent planes give the radius from their wedge and
   the requested distance. As the normals approach those of an adjacent planar strip, both
   constructions give the same radius and the same end chord.
+  A distance and an angle hold the same way (`HeldAngle`): the distance d along one support and
+  the angle a from it. With q the dot product of the normals towards the centre and
+  s = sqrt(1 - q^2), D = s cos a - q sin a, the offsets are d (s sin a + q cos a) / D on that
+  support and d cos a / D on the other. D and the second are positive where the angle fits the wedge.
+  At a wall whose lean is the angle, the chamfer is square to the other support and the offset on
+  the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
+  distance's face). The solver's radius is therefore the other offset, positive wherever the angle
+  fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
@@ -682,6 +690,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 | **Join** | two blends meeting G1 and continuing each other, or one closed blend meeting itself G1, every other edge at the vertex tangent, its faces meeting so closely that the two balls are one within the corner's tolerance (faces meeting at an angle a put balls of radius r a distance r a apart), so an upright edge a degree or two off tangent between them makes a Turn | one shared section, the first blend's. Where it lies over the second blend (the edges turning towards the face they share), it crosses that blend short of its end, and the blend is cut there, not moved onto it: its trim is the section lifted onto the blend, proved within the corner's tolerance of the section over its whole length, or the Join is refused (`blend_corner/proved_trim.rs`) |
 | **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or at a vertex of four edges where an end face lies between the blends' other faces, or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
 | **Ball** | equal rounds of one convexity on every edge at a vertex without setback. Four or more rounds can share a ball on a ring of planes or a ring of spheres | the corner ball's sphere |
+| **Support change** | three equal constant convex rounds at a vertex of four edges, the fourth not blended and a straight smooth seam where a plane W runs into a cylinder Y; the face beside W square to Y's axis, the face H past Y a plane or a cylinder. A foot round that runs out on a rib's back at the plate's edge is one: H closes to a point there, and the ball still fits | the round beside W ends on its section at the seam. From there its ball rolls on over Y, a torus about Y's axis, to the first ball, within half a turn, that touches H too, and that ball's sphere patch closes the corner between the three rounds. Where Y or H is convex it has to be wider than the ball that rolls within it; a concave one can have any radius (`blend_corner/support_ball.rs`) |
 | **Chamfer** | every edge at the vertex chamfered, each chamfer a plane between two planes, the chamfers of one convexity, or three of both convexities (Mitre only) | **Mitre** (default): the chamfer planes run on to their common point; or **Facet** (option): one plane through the rails' crossings |
 | **Roll-over** | a convex round and a concave round sharing a face at the vertex, with no crossing to mitre on, every other edge at the vertex unblended | one Roll-over event runs the convex pass, then the concave pass: the convex round ends as it would alone; the concave round rolls over the convex round's surface and end face, and any overflow is trimmed at the crease (§3.4). The order is fixed by convexity, convex first, so the result does not depend on the order of selection. Every face is exact: the corner is a `Circle`-class torus where the convex round is a cylinder square to the end face, otherwise a procedural blend; the crease is certified with its pcurve (`crease.rs` of the Roll-over build). Until that build lands, this corner is refused with `CornerUnsupported` (`FilletErrorType`, from `session/trim_at_creases.rs`: "a corner's face between blends that add and blends that take off material"; `tests/fork_smlib125_open_setbacks.rs`) The notch (#23148) is a Roll-over too: the seam between the convex round's face and the face beyond it sharp and concave, and that face's edge with the end face sharp and convex (a rib whose slope starts at a block's front edge, or a wall flush with a plate's notch); there is no cliff, and the second pass is a plain pass of the chain, handed the first pass's faces. Where B1 and B2 continue each other G1 across V they meet end to end on F3; where they meet at a sharp angle, the second pass runs only where B1 left an end arc on E continuing B2 G1 whose free end meets a smooth seam on B1's face (`notch_chain_rolls_over`), its ball rolling over the convex round down to the seam. The second pass asked on its own also takes a concave round along the foot of a cylinder that stands through its end face (a tube above a fin's top whose root is rounded tangent into the tube): the cylinder is in B1's place, and the round has a cliff at each end (#19476). A seam of that cylinder is no event: where its vertex lies on the chain and the round has no whole section there (its rail leaves the end face at the seam's section), the pass turns the cylinder's face about its axis in its own copy, so the seam misses the chain, and gives the face its surface back afterwards, so the result's seam is on the input's ruling (#19505). |
 | **Setback** | every corner not named above: unequal radii, mixed convexity with every edge rounded, any corner where G2 is selected, and three equal constant rounds of one convexity between planes at a vertex set back by a given distance (marked set back with no distance, such a vertex stays the N x N corner; a marked corner of rounds the Setback does not take, such as variable rounds or G1 rounds of mixed convexity, keeps the N x N corner's uncertified patch. A marked corner beside a curved face keeps that patch too until the curved Setback is the default; the design makes it a Setback, and the curved Setback of `blend_setback/curved.rs` is that step) | the setback hole and its certified fill: convex at a corner of one convexity, a saddle with a certified normal at a mixed one |
@@ -705,6 +714,16 @@ tolerance, so an end face that passes within the tolerance of a section between 
 not planned either. Tests:
 `a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`
 and its neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
+
+An end that is not planned, whose rail passes the far end of its side edge and rolls over a
+smooth edge there, wholly before the end face, ends on the edge between the face reached and
+the end face; the rollover after the trace finds that point. A straight side edge gives the
+rail a stand-in end on its line until then; a curved one gives none, so the rail's traced end
+stands in and the end rib waits for the rollover (`EndEdges::AwaitsRollover`). Where the
+rollover does not solve that end, the stand-in is dropped and the round is refused. Not built:
+a smooth edge that ends on the round's own edge, at the end's vertex, where the rail's face has
+no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
+`seam_beside_a_slanted_end`.
 
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
@@ -815,6 +834,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   there. That round has no face to run on along past the vertex, while the other runs on over
   the side edge, so the mitre starts where the rails cross ahead of the vertex along the
   closing round's rail, not ahead along both (`rails_crossing`, `fillet_geom/p2.rs`).
+  Where the shared face turns back at the vertex (a notch between the rounded edges: the face
+  is all round the vertex but for the notch) the rails cross behind the vertex along both.
+  Neither round ends at its edge's end: each runs on past it, over its other face continued,
+  as far as the other's rail, and the mitre runs from that crossing to the side edge. Two
+  equal chamfers `d` in a notch of angle `a` between planes cross `d / tan(a / 2)` behind
+  the vertex. Faces that are not planes are continued along the edge as far as twice that
+  distance, taken between the rails' tangent lines at the vertex (`rails_crossing_behind`:
+  a face that ends there runs on along its tangent), not by a share of their own length,
+  which says nothing of where the rails cross.
   Where four edges meet at the vertex, the two rounds' other faces do not meet in one side edge:
   an end face lies between them, bounded by the two side edges. The mitre is the same crease,
   from the rails' crossing on the shared face to where it meets the end face, and each round
@@ -959,6 +987,16 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   ending at a corner whose every edge is picked never leaves (in turns that corner would be the
   mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
+- **A concave and a convex chamfer meeting across an earlier chamfer's flat.** The corner of one
+  concave and two convex edges, one of the convex ones chamfered before (a step's foot and the
+  floor's outer edge after the step's upright edge): the two picks end at the two vertices of the
+  floor's edge along that flat, each an End on its plane. The concave chamfer's fill stops there,
+  where the mitre of the three has it run on under the flat to the other chamfer. What is missing
+  is the tetrahedron between the floor and the three flats, a 3x3 solve per corner. It is planned
+  before the chamfers and joined on after them, only where the three flats meet strictly between
+  the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
+  #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
+  Mitre only.
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
@@ -1128,6 +1166,9 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
+The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
+straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
+`tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
 fillets, per the owner (2026-12-10, #2541, #30466). It is a per-fillet choice, the blend's
