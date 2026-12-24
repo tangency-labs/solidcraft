@@ -11326,6 +11326,35 @@ fn perforations_that_overlap_in_part_take_out_the_union_of_their_holes() {
     }
 }
 
+/// #38734: Perforate warns of an overlap where the flat pattern's holes overlap, and only there. A
+/// field's grid starts at the lowest point of its outline, so its rows are elsewhere when they are
+/// counted from the top. Field A, 4 mm holes from y = 7 to 33 at 10 mm with 1 mm margin, has its rows
+/// at 10, 20 and 30 either way. An outline from 7 to 28 has rows at 10 and 20 (15 and 25 from the
+/// top), each hole one of A's; one from 12 to 33 has rows at 15 and 25 (20 and 30 from the top),
+/// between A's.
+#[test]
+fn perforate_warns_of_an_overlap_where_the_flat_pattern_has_one() {
+    let hole = PI * 4.0;
+    for (low, high, overlap, holes) in [(7.0, 28.0, true, 15.0), (12.0, 33.0, false, 25.0)] {
+        let mut s = two_mm_plate();
+        for (name, y0, y1) in [("A", 7.0, 33.0), ("B", low, high)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [6.5, y0], "p1": [53.5, y1]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let field = |sketch: &str| json!({"diameter": 4, "pitch": 10, "margin": 1, "pattern": "square", "sketch": sketch});
+        run(&mut s, "sheet.perforate", field("A"));
+        let made = run(&mut s, "sheet.perforate", field("B"));
+        let warned = made["warning"].as_str().is_some_and(|w| w.contains("10 of its 10 holes overlap"));
+        assert_eq!(warned, overlap, "{low} to {high}: {made}");
+        assert!(overlap || !made["warning"].as_str().unwrap_or_default().contains("overlap"), "{low} to {high}: {made}");
+        let list = flat(&mut s)["perforations"].clone();
+        assert_eq!(list[1]["repeated"].as_u64().unwrap_or(0), if overlap { 10 } else { 0 }, "{list}");
+        let v = volume(&mut s);
+        assert!(rel(v, 2.0 * (6000.0 - holes * hole)) < 1e-9, "{low} to {high}: {v}");
+    }
+}
+
 /// #732: a real mesh panel - 400 x 470 with Rv 1.0-1.5 is about 94 000 holes - is quick to perforate, measure and
 /// export (the holes never enter the flat-geometry budget).
 #[test]

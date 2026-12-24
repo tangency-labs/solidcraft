@@ -150,14 +150,17 @@ pub(crate) fn fields(sk: &SurfaceSheet) -> Vec<PerforationField> {
 }
 
 /// What to say of `sk`'s last field when holes of it overlap holes of the fields before it, as when
-/// Perforate is run again over a field left in the timeline: how many do, and whose they are.
+/// Perforate is run again over a field left in the timeline: how many do, and whose they are. The
+/// holes are where the measure and the flat pattern have them, in the flat as it is read: a field's
+/// grid starts at its outline's lowest point there.
 pub(crate) fn overlap_note(sk: &SurfaceSheet) -> Option<String> {
-    let (last, before) = sk.perforations.split_last()?;
-    if before.is_empty() {
+    if sk.perforations.len() < 2 {
         return None;
     }
+    let shown = sk.shown();
+    let (last, before) = shown.perforations.split_last()?;
     let disks = |p: &crate::sheet::SheetPerforation, fixed: bool| -> Vec<(Disk, bool)> {
-        sk.perforation_holes(p).into_iter().map(|c| ((c, p.diameter / 2.0), fixed)).collect()
+        shown.perforation_holes(p).into_iter().map(|c| ((c, p.diameter / 2.0), fixed)).collect()
     };
     let own = disks(last, false);
     let overlapping = |fixed: Vec<(Disk, bool)>| {
