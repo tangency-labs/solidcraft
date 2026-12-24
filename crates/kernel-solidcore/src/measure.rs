@@ -354,8 +354,8 @@ mod tests {
     /// what every later question gets, its copies' too.
     #[test]
     fn a_rough_volume_never_stands_in_for_the_exact_one() {
-        let exact = torus(Vec3::ZERO, Vec3::Z, 10.0, 3.0).unwrap().measured_volume().unwrap();
-        let ring = torus(Vec3::ZERO, Vec3::Z, 10.0, 3.0).unwrap();
+        let exact = torus(Vec3::ZERO, 10.0, 3.0).unwrap().measured_volume().unwrap();
+        let ring = torus(Vec3::ZERO, 10.0, 3.0).unwrap();
         let kept = |b: &Body| b.volume.as_ref().and_then(|c| *c.lock().unwrap());
         let rough = ring.rough_volume().unwrap();
         assert!((rough - exact).abs() <= 10.0 * crate::body::ROUGH * exact, "{rough} vs {exact}");
