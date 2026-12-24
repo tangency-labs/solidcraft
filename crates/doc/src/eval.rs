@@ -10527,8 +10527,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
     if let FeatureKind::Move { point_to_point: Some(points), bodies, .. } = &f.kind {
-        // A fixed world point does not follow a rotation of the consumer's frame.
+        // The offset turns with the frame it is measured in: the first body's (below), or for a
+        // copy its component's.
         hash_placement(&doc.component_transform(f.component), &mut h);
+        if !points.placement.is_empty() {
+            reads.paths.push(points.placement.clone());
+        }
         for saved in &points.picks {
             if let Some(owner) = &saved.owner {
                 reads.placed_body(st, &owner.0);
@@ -15118,8 +15122,7 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, point_to_point, rotate_axis, rotate_about, origin, angle, copy_frames, .. } = &f.kind
-    else {
+    let FeatureKind::Move { bodies, body_features, translate, point_to_point, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = if let Some(points) = point_to_point {
@@ -15131,16 +15134,7 @@ pub(crate) fn move_motion(
             return Err(DocError::Invalid("The saved offset has changed. Edit the Move and choose the points or the offset again.".into()));
         }
         let world = world_state(doc, st)?;
-        let frame = if let Some(copy_frame) = copy_frames.first() {
-            crate::mat_mul(&doc.component_transform(f.component), copy_frame)
-        } else {
-            let first = bodies
-                .iter()
-                .find_map(|name| st.body(&name.0))
-                .or_else(|| body_features.iter().flat_map(|id| st.feature_body_names(id.0)).find_map(|name| st.body(name)))
-                .ok_or_else(|| DocError::Invalid("the moved body is missing".into()))?;
-            body_world(doc, first)
-        };
+        let frame = crate::construct::saved_move_frame(doc, st, f)?;
         crate::construct::move_delta(doc, &world, &points.picks, &frame)?
     } else {
         Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?)

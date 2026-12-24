@@ -312,6 +312,20 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Mirror { bodies, placements, .. } => {
                 carry_picked_placements(bodies, placements);
             }
+            // The placement a Move's points were picked in, too: of the first body it moves, or
+            // of the component a copy is made in.
+            FeatureKind::Move { bodies, copy, point_to_point: Some(points), .. } if !points.placement.is_empty() => {
+                if !*copy {
+                    if let Some(first) = bodies.first() {
+                        carry_picked_placements(std::slice::from_ref(first), std::slice::from_mut(&mut points.placement));
+                    }
+                } else if authored_here
+                    && let Some(old) = s.doc.feature(f.id)
+                    && let Some(path) = carried_path(&s.doc, &points.placement, old.component, dest)
+                {
+                    points.placement = path;
+                }
+            }
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);

@@ -5018,6 +5018,37 @@ fn point_to_point_reopens_and_tracks_the_source_corner_and_target_face() {
     assert!(corner(&h).dist(Vec3::new(25.0, 4.0, 4.0)) < 1e-6);
 }
 
+/// An edited Move shows its fixed points where the world has them now, on the turned second copy
+/// they were picked on, and confirming it unchanged changes nothing.
+#[test]
+fn an_edited_point_to_point_shows_its_fixed_points_on_the_copy_they_were_picked_on() {
+    let mut h = crate::scenario::Harness::new();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    run("component.create", json!({"name":"Part","grounded":false}));
+    run("solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+    run("component.activate", json!({"component":"root"}));
+    let second = run("occurrence.copy", json!({"component":"Part"}))["occurrence"].as_u64().unwrap();
+    run("occurrence.move", json!({"occurrence":second,"axis":[0,0,1],"origin":[0,0,0],"angle":"90 deg","capture":true}));
+    let pair = json!([{"point":[0,0,0]},{"point":[10,0,0]}]);
+    let id = run("solid.move", json!({"bodies":["Block (Part:2)"],"point_to_point":pair}))["feature"].as_u64().unwrap();
+    for (slide, y) in [(false, 0.0), (true, 50.0)] {
+        if slide {
+            h.app.run("occurrence.move", json!({"occurrence":second,"translate":[0,50,0],"capture":true})).unwrap();
+        }
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert_eq!(items(&d, 0).body_names(), ["Block (Part:2)"]);
+        near(sel_point(&h.app, &d, items(&d, 1).first()).unwrap(), Vec3::new(0.0, y, 0.0));
+        near(sel_point(&h.app, &d, items(&d, 2).first()).unwrap(), Vec3::new(10.0, y, 0.0));
+        let before = h.app.session.doc.feature(id).unwrap().kind.clone();
+        let p = params(&h.app, &d).unwrap();
+        assert_eq!(p["placement"], json!([second]), "{p}");
+        h.app.run("timeline.redefine", json!({"feature":id,"command":"solid.move","params":p})).unwrap();
+        assert_eq!(h.app.session.doc.feature(id).unwrap().kind, before);
+        let moved = h.app.session.world_state().unwrap().body("Block (Part:2)").unwrap().mesh().bounds();
+        near(moved.min, Vec3::new(7.0, y, 0.0));
+    }
+}
+
 #[test]
 fn point_to_point_refuses_a_lost_reference_or_a_partial_pair() {
     let mut h = crate::scenario::Harness::new();
@@ -5066,12 +5097,19 @@ fn point_to_point_requires_the_saved_owner_for_duplicate_corners_and_faces() {
     other.name = "Other".into();
     st.bodies.push(other);
     let mut corner = move_corner(st.body("B").unwrap(), Vec3::ZERO).unwrap();
-    assert_eq!(move_point(&h.app.session.doc, &st, &corner).unwrap(), Vec3::ZERO);
+    assert_eq!(move_point(&h.app.session.doc, &st, &corner, &solidcraft_engine::doc::IDENTITY).unwrap(), Vec3::ZERO);
     corner.owner = None;
-    assert!(move_point(&h.app.session.doc, &st, &corner).is_err());
+    assert!(move_point(&h.app.session.doc, &st, &corner, &solidcraft_engine::doc::IDENTITY).is_err());
     corner.owner = Some(BodyName("Gone".into()));
-    assert!(move_point(&h.app.session.doc, &st, &corner).is_err());
-    let resolve = |body| move_point(&h.app.session.doc, &st, &MovePick { geo: GeoRef::Face { at, name: Some(name.clone()), body }, owner: None });
+    assert!(move_point(&h.app.session.doc, &st, &corner, &solidcraft_engine::doc::IDENTITY).is_err());
+    let resolve = |body| {
+        move_point(
+            &h.app.session.doc,
+            &st,
+            &MovePick { geo: GeoRef::Face { at, name: Some(name.clone()), body }, owner: None },
+            &solidcraft_engine::doc::IDENTITY,
+        )
+    };
     assert!(resolve(None).is_err());
     assert!(resolve(Some(BodyName("Gone".into()))).is_err());
     assert!(resolve(Some(BodyName("B".into()))).unwrap().dist(at) < 1e-7);

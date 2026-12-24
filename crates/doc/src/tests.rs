@@ -7571,6 +7571,26 @@ fn older_editor_changing_a_referenced_moves_offset_requires_repair() {
     assert!(error.to_string().contains("saved offset has changed"), "{error}");
 }
 
+/// A Point to Point Move taken into a frame turned 90 deg about Z (its feature moved to another
+/// component) turns its offset and its fixed points, and still reads that offset as its own.
+#[test]
+fn a_referenced_move_taken_into_a_turned_frame_keeps_its_captured_offset() {
+    let mut feature: Feature = serde_json::from_value(serde_json::json!({
+        "id": 2, "name":"Move", "type":"move", "bodies":["Box"], "translate":["10","0","0"],
+        "point_to_point":{"captured":["10","0","0"],"picks":[{"type":"point","p":[1,0,0]}, {"type":"point","p":[11,0,0]}]}
+    }))
+    .unwrap();
+    feature.kind.transform_geometry(&rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+    let FeatureKind::Move { translate, point_to_point: Some(points), .. } = &feature.kind else { panic!("a Move") };
+    assert_eq!(points.captured.each_ref().map(String::as_str), translate.each_ref().map(|e| e.as_str()));
+    let doc = Document::new("Turned frame");
+    let delta = crate::construct::move_delta(&doc, &Default::default(), &points.picks, &IDENTITY).unwrap();
+    assert!(delta.dist(Vec3::new(0.0, 10.0, 0.0)) < 1e-9, "{delta:?}");
+    for (e, want) in translate.iter().zip([0.0, 10.0, 0.0]) {
+        assert!((doc.eval(e, crate::expr::Kind::Length).unwrap() - want).abs() < 1e-9, "{translate:?}");
+    }
+}
+
 #[test]
 fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     let mut doc = Document::new("model cache & adopt");

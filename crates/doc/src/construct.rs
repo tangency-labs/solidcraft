@@ -853,7 +853,9 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
-/// The picked occurrence owns a corner or edge even when a sibling has identical names.
+/// The picked occurrence owns a corner or edge even when a sibling has identical names. A fixed
+/// point ([`GeoRef::Point`]) is in the frame of the bodies the Move moves ([`move_frame`]), so it
+/// goes along when their part is moved or turned.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MovePick {
     #[serde(flatten)]
@@ -867,6 +869,15 @@ pub struct MovePick {
 pub struct MovePoints {
     pub picks: [MovePick; 2],
     pub captured: [String; 3],
+    /// Which placement of a part placed more than once the picks were made in, as occurrence ids
+    /// from the design down: the moved bodies' part, or for a copy the part it is made in. Empty
+    /// for the first placement, the one the plain body names mean.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement: Vec<u64>,
+}
+
+fn lost_move_point() -> DocError {
+    bad("the Move point is missing or ambiguous. Edit the Move and pick it again")
 }
 
 // A Move cannot choose among copies or fragments by distance to a stale coordinate.
@@ -946,21 +957,83 @@ fn move_face<'a>(st: &'a ModelState, pick: &GeoRef) -> Option<(&'a ModelBody, us
     found
 }
 
-/// The same offset is captured for older readers and recomputed for the Move.
-/// Both points are in world coordinates, so only the vector changes frame.
+/// The frame a Point to Point Move of `component` measures in, in the world: that of `body`, the
+/// first body it moves, as `placement` places it. A copy measures in the frame its first source
+/// had when it was made (`copy_frames`), seen from the placement it was made in.
+pub fn move_frame(doc: &Document, component: u64, body: Option<&ModelBody>, copy_frames: &[crate::Mat], placement: &[u64]) -> Result<crate::Mat> {
+    let frame = match copy_frames.first() {
+        Some(copy) => crate::EmbossFace::component_frame(doc, component, placement).map(|m| crate::mat_mul(&m, copy)),
+        None => doc.body_frame_at(body.ok_or_else(|| bad("the moved body is missing"))?, placement),
+    };
+    // The picked placement can be gone, as a picked corner can.
+    if placement.is_empty() { frame } else { frame.map_err(|_| lost_move_point()) }
+}
+
+/// [`move_frame`] of a saved Move, where `st` is the model just before it.
+pub fn saved_move_frame(doc: &Document, st: &ModelState, f: &crate::Feature) -> Result<crate::Mat> {
+    let crate::FeatureKind::Move { bodies, body_features, point_to_point, copy_frames, .. } = &f.kind else { return Err(bad("not a move")) };
+    let body = bodies
+        .iter()
+        .find_map(|name| st.body(&name.0))
+        .or_else(|| body_features.iter().flat_map(|id| st.feature_body_names(id.0)).find_map(|name| st.body(name)));
+    move_frame(doc, f.component, body, copy_frames, point_to_point.as_ref().map_or(&[], |points| &points.placement))
+}
+
+impl MovePick {
+    /// The world point `at` as a fixed point of the Move measuring in `frame`.
+    pub fn fixed(at: Vec3, frame: &crate::Mat) -> Result<Self> {
+        let inverse = crate::mat_inverse(frame).ok_or_else(|| bad("invalid Move frame"))?;
+        Ok(Self { geo: GeoRef::Point { p: crate::apply_point(&inverse, at) }, owner: None })
+    }
+
+    /// The bodies the pick is on, as the world names them: its owner, and a face's own body.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut crate::BodyName> {
+        let geo = match &mut self.geo {
+            GeoRef::Snap { of, .. } => of.as_mut(),
+            geo => geo,
+        };
+        let face = match geo {
+            GeoRef::Face { body, .. } => body.as_mut(),
+            _ => None,
+        };
+        self.owner.iter_mut().chain(face)
+    }
+
+    /// This new pick, or the fixed point where its reference finds another place than the point
+    /// picked: a snap at the middle of a whole arc is named on one of its pieces, which has a
+    /// middle of its own. `shown` is the model it was picked in and `built` the one the Move reads
+    /// it in, which can place a sketch elsewhere. A reference that finds nothing is refused.
+    pub fn as_picked(self, doc: &Document, shown: &ModelState, built: &ModelState, frame: &crate::Mat) -> Result<Self> {
+        let found = move_point(doc, built, &self, frame)?;
+        let picked = match &self.geo {
+            GeoRef::Point { .. } => return Ok(self),
+            GeoRef::Vertex { at, .. } | GeoRef::Face { at, name: Some(_), .. } | GeoRef::Snap { at, .. } => *at,
+            // An edge stands for its circle's centre, and the others are named, not placed.
+            _ => move_point(doc, shown, &self, frame)?,
+        };
+        if found.dist(picked) <= point_tolerance(picked) { Ok(self) } else { Self::fixed(picked, frame) }
+    }
+}
+
+/// The offset between two picks in `frame` ([`move_frame`]), captured for older readers and worked
+/// out again for the Move. Two fixed points are in that frame already.
 pub fn move_delta(doc: &Document, world: &ModelState, points: &[MovePick; 2], frame: &crate::Mat) -> Result<Vec3> {
-    let from = move_point(doc, world, &points[0])?;
-    let to = move_point(doc, world, &points[1])?;
+    let [from, to] = points;
+    if let (GeoRef::Point { p: from }, GeoRef::Point { p: to }) = (&from.geo, &to.geo) {
+        return Ok(*to - *from);
+    }
+    let (from, to) = (move_point(doc, world, from, frame)?, move_point(doc, world, to, frame)?);
     let inverse = crate::mat_inverse(frame).ok_or_else(|| bad("invalid Move frame"))?;
     Ok(crate::apply_vector(&inverse, to - from))
 }
 
-/// Resolve a pick in the placed model just before the Move. A missing
-/// reference needs repair, even if another corner now occupies the old point.
-pub fn move_point(doc: &Document, st: &ModelState, saved: &MovePick) -> Result<Vec3> {
+/// Resolve a pick in the placed model just before the Move, in the world. A missing
+/// reference needs repair, even if another corner now occupies the old point. `frame` is where the
+/// Move's fixed points are ([`move_frame`]).
+pub fn move_point(doc: &Document, st: &ModelState, saved: &MovePick, frame: &crate::Mat) -> Result<Vec3> {
     let pick = &saved.geo;
     let owner = saved.owner.as_ref().map(|n| n.0.as_str());
-    let lost = || bad("the Move point is missing or ambiguous. Edit the Move and pick it again");
+    let lost = lost_move_point;
     let vals = BTreeMap::new();
     let ctx = Ctx { doc, st, vals: &vals, component: 0, depth: 0 };
     let p = match pick {
@@ -991,9 +1064,8 @@ pub fn move_point(doc: &Document, st: &ModelState, saved: &MovePick) -> Result<V
             GeoRef::SketchCurve { .. } => snap_point_ctx(&ctx, of, *kind, *at)?,
             _ => return Err(lost()),
         },
-        GeoRef::Origin | GeoRef::Point { .. } | GeoRef::SketchPoint { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. } => {
-            point(&ctx, pick)?
-        }
+        GeoRef::Point { p } => crate::apply_point(frame, *p),
+        GeoRef::Origin | GeoRef::SketchPoint { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. } => point(&ctx, pick)?,
         _ => return Err(lost()),
     };
     if p.is_finite() && [p.x, p.y, p.z].iter().all(|v| v.abs() < 1e9) { Ok(p) } else { Err(lost()) }

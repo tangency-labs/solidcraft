@@ -938,6 +938,9 @@ impl crate::Feature {
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
             K::Move { point_to_point: Some(points), .. } => {
+                if !points.placement.is_empty() {
+                    placements.remap(&mut points.placement, false)?;
+                }
                 for pick in &mut points.picks {
                     let faces = pick.owner.as_ref().map_or(frozen_faces, |owner| frozen_faces.on_copy(owner, bodies));
                     remap_geo(&mut pick.geo, ids, bodies, 0, placements, frozen_body_imports, faces)?;
@@ -1236,6 +1239,23 @@ mod clone_tests {
         assert_eq!(picks[0]["feature"], 17);
         assert_eq!(picks[1]["body"], "Copy");
         assert_eq!(picks[1]["name"], "F17:+x");
+    }
+
+    #[test]
+    fn a_copied_moves_placement_is_the_copys() {
+        // The Move was picked in the second placement (2) of the part copied to occurrence 9.
+        let mut doc = crate::Document::new("copied Move placement");
+        let part = doc.add_component(Some("Copy"), 0).unwrap();
+        let root = doc.first_path(part);
+        let mut feature: crate::Feature = serde_json::from_value(serde_json::json!({
+            "id":9,"name":"Move","type":"move","bodies":["Box"],"translate":["1","0","0"],
+            "point_to_point":{"captured":["1","0","0"],"placement":[2],"picks":[{"type":"point","p":[0,0,0]},{"type":"point","p":[1,0,0]}]}
+        }))
+        .unwrap();
+        let roots = BTreeSet::from([1, 2]);
+        let placements = ClonePlacements { occurrences: &BTreeMap::new(), source_roots: &roots, root_path: &root, doc: &doc, same_document: true };
+        feature.remap_clone(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), Some(&placements)).unwrap();
+        assert_eq!(serde_json::to_value(feature).unwrap()["point_to_point"]["placement"], serde_json::json!(root));
     }
 
     #[test]

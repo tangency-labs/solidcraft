@@ -17195,9 +17195,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     st.feature_body_names(fid.0).into_iter().next()
                 })
             });
-            let frame = copy_frames
-                .first()
-                .map(|m| solidcraft_engine::doc::mat_mul(&feature_frame(s, f.component), m))
+            // Point to Point measures in the placement it was picked in.
+            let points = match kind {
+                FeatureKind::Move { point_to_point: Some(points), .. } => Some(points),
+                _ => None,
+            };
+            let placed = s.placed_document();
+            let picked_in = points.and_then(|_| solidcraft_engine::doc::construct::saved_move_frame(&placed, &s.model.state_before(id), &f).ok());
+            let frame = picked_in
+                .or_else(|| copy_frames.first().map(|m| solidcraft_engine::doc::mat_mul(&feature_frame(s, f.component), m)))
                 .or_else(|| {
                     first_body.and_then(|body| {
                         s.placed_document()
@@ -17208,14 +17214,30 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                 })
                 .unwrap_or_else(|| feature_frame(s, f.component));
-            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame);
-            if let FeatureKind::Move { point_to_point: Some(points), .. } = kind {
-                let placed = s.placed_document();
+            let mut shown = kind.clone();
+            if let FeatureKind::Move { bodies, copy: false, point_to_point: Some(points), .. } = &mut shown
+                && !points.placement.is_empty()
+            {
+                // The bodies are those of the placement picked, not of the part's first one.
+                let frames = placed.body_frames_with_source(&s.model.state_before(id));
+                for body in bodies {
+                    if let Some((world, ..)) = frames.iter().find(|(_, own, _, path, _)| *own == body.0 && *path == points.placement) {
+                        body.0.clone_from(world);
+                    }
+                }
+            }
+            crate::dialogs_move::for_feature(&s.doc, &mut d, &shown, &frame);
+            if let (Some(points), Some(frame)) = (points, picked_in) {
                 let before = solidcraft_engine::doc::world_state(&placed, &s.model.state_before(id)).ok()?;
-                for (i, reference) in points.picks.iter().enumerate() {
-                    let Ok(point) = solidcraft_engine::doc::construct::move_point(&placed, &before, reference) else {
+                for (i, saved) in points.picks.iter().enumerate() {
+                    let Ok(point) = solidcraft_engine::doc::construct::move_point(&placed, &before, saved, &frame) else {
                         // Leave a lost pick empty for repair instead of choosing another body.
                         continue;
+                    };
+                    // A fixed point is saved in its part's frame. The dialog works in the world.
+                    let reference = match &saved.geo {
+                        solidcraft_engine::doc::construct::GeoRef::Point { .. } => json!({"point": [point.x, point.y, point.z]}),
+                        _ => json!(saved),
                     };
                     let pick = Sel::Vertex { body: String::new(), point };
                     let key = if i == 0 { "move_from" } else { "move_to" };

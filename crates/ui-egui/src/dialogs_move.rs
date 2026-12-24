@@ -1720,6 +1720,15 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
             p["translate"] = point_delta(to - from);
             if chain(d).is_none() && placements(d).is_empty() && components.is_empty() {
                 p["point_to_point"] = json!([move_pick(app, d, 1, from)?, move_pick(app, d, 2, to)?]);
+                // An edit names the placement it moves, or the one saved with the Move would stay.
+                if let Some((id, _)) = d.editing
+                    && !copies(d)
+                    && let Some(body) = bodies.first()
+                    && let Some(placement) = app.session.body_placement(&app.session.model.state_before(id), body)
+                    && !app.session.doc.occurrences.is_empty()
+                {
+                    p["placement"] = json!(placement);
+                }
             }
         }
         _ => {

@@ -35,6 +35,7 @@ fn schemas_and_the_key_check_agree() {
             "occurrences",
             "origin",
             "participants",
+            "placement",
             "point_to_point",
             "tolerance",
             "translate",

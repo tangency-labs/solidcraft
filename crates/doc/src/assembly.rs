@@ -1010,10 +1010,17 @@ impl FeatureKind {
         }
         // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
         // in, not a point.
-        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+        if let FeatureKind::Move { translate, rotate_axis, point_to_point, .. } = self
             && m[..3] != IDENTITY[..3]
         {
+            // The offset captured with a pair of points stays the one saved beside it, or the
+            // Move would read this as an edit of its offset.
+            let captured = |saved: &[String; 3], now: &[crate::Expr; 3]| saved.iter().zip(now).all(|(saved, now)| saved == now.as_str());
+            let points = point_to_point.as_mut().filter(|points| captured(&points.captured, translate));
             map_vector_expr(m, translate);
+            if let Some(points) = points {
+                points.captured = translate.each_ref().map(|e| e.as_str().to_owned());
+            }
             if linear_determinant(m) < 0.0
                 && let Some(axis) = rotate_axis
             {
