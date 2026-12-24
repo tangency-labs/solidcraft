@@ -454,6 +454,9 @@ pub enum HeldSplitTool<'a> {
         curves: &'a [Vec<crate::Seg2>],
         /// The direction they are swept along.
         along: Option<crate::Vec3>,
+        /// Which segments carry on the one before as one curve, as
+        /// [`crate::SplitTool::Curves`] says.
+        one_curve: &'a [Vec<bool>],
     },
     /// Curves in space, each swept along its own direction, as [`crate::SplitTool::Curves3d`]
     /// says.
@@ -1320,7 +1323,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _d1: f64,
         _side: crate::ChamferSide,
-        _flip: bool,
+        _first: crate::FirstFace,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
