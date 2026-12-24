@@ -1,6 +1,8 @@
 //! An infinite line (#1359) is drawn across the whole view and picked along its whole line,
 //! and the Sketch Palette's Infinite mode draws one.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -45,7 +47,7 @@ fn it_is_picked_far_beyond_its_two_points() {
     let rect = h.app.viewport.rect.unwrap();
     let proj = projection(&h.app, rect);
     let ss_plane = h.app.session.world_state().unwrap().sketch(h.app.session.active_sketch.unwrap()).unwrap().plane;
-    let far = proj.to_screen(ss_plane.to_world(solidcore_record::Vec2::new(150.0, 0.0))).unwrap();
+    let far = proj.to_screen(ss_plane.to_world(cad_values::Vec2::new(150.0, 0.0))).unwrap();
     assert!(rect.contains(far));
     let hits = pick(&h.app, &proj, far);
     assert!(hits.iter().any(|h| matches!(h, Hit::SketchCurve { id, .. } if id == "inf")), "{hits:?}");
@@ -74,7 +76,7 @@ fn dash_starts(h: &Harness) -> (Vec<f64>, f64) {
     let st = h.app.session.world_state().unwrap();
     let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     let i = ss.sketch.curve_index("inf").unwrap();
-    let unit = solidcraft_engine::view::grid_step(h.app.cam.half_height()).0;
+    let unit = crate::viewport::dash_unit(h.app.cam.half_height());
     let dash = 0.3 * unit;
     let mut starts = Vec::new();
     for part in super::curve_parts(&ss.sketch, i, &ss.plane, &proj, 1.0) {
@@ -111,4 +113,22 @@ fn its_dashes_stay_put_on_the_line_while_the_view_pans() {
     }
     let shared = before.iter().filter(|s| after.iter().any(|t| (*s - t).abs() < 1e-6 * unit)).count();
     assert!(shared > 2, "the pan must keep dashes it still shows where they were: {before:?} vs {after:?}");
+}
+
+/// #37053: a dash is about as long on screen at every zoom, with any grid: between 1.2 and 3 % of
+/// the way from the middle of the view to its top edge.
+#[test]
+fn dashes_keep_their_length_on_screen_at_every_zoom() {
+    for step in -120..=160 {
+        let half_height = 10f64.det_powf(f64::from(step) / 40.0);
+        let unit = crate::viewport::dash_unit(half_height);
+        let line = [Vec3::ZERO, Vec3::X * (10.0 * unit)];
+        let (a, b) = crate::viewport::sketch_segments(&line, 1, unit, 0.0)[0];
+        let share = a.dist(b) / half_height;
+        assert!((0.0119..=0.0301).contains(&share), "{half_height} mm: {share}");
+    }
+    assert_eq!([29.0, 99.0].map(crate::viewport::dash_unit), [2.0, 5.0], "as before 0.69.0");
+    for none in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(crate::viewport::dash_unit(none), 1.0);
+    }
 }

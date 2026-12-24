@@ -254,6 +254,25 @@ fn a_drawing_file_round_trips_through_both_forms_byte_for_byte() {
     assert_eq!((again.to_json().unwrap(), &again), (json, &d));
 }
 
+/// A design or drawing saved as plain JSON by an editor that puts a UTF-8 byte order mark in
+/// front (Windows Notepad) opens as the same file without it, and is still told apart.
+#[test]
+fn a_json_design_or_drawing_with_a_byte_order_mark_opens() {
+    let mark = b"\xEF\xBB\xBF";
+    let doc = Document::new("Plate");
+    let design = [&mark[..], write_design(&doc).unwrap().as_slice()].concat();
+    assert_eq!(read_design(&design).unwrap(), doc);
+    assert_eq!(file_kind(&design).unwrap(), FileKind::Design);
+    assert!(error(read_drawing(&design)).contains("is a SolidCraft design, not a drawing"));
+    let d = drawing();
+    let sheet = [&mark[..], d.to_json().unwrap().as_bytes()].concat();
+    assert_eq!(read_drawing(&sheet).unwrap(), d);
+    assert_eq!(file_kind(&sheet).unwrap(), FileKind::Drawing);
+    assert!(error(read_design(&sheet)).contains("is a SolidCraft drawing, not a design"));
+    // The mark alone is an empty file, not a design.
+    assert!(read_design(mark).is_err());
+}
+
 /// Each file is the kind it says: a design container's `container.json` has no `content`, a
 /// drawing's says `drawing`, and plain JSON is a drawing when its format is one.
 #[test]
@@ -281,7 +300,7 @@ fn file_kind_tells_designs_and_drawings_apart() {
 fn a_design_is_never_read_as_a_drawing_nor_a_drawing_as_a_design() {
     let d = drawing();
     for bytes in [write_drawing_container(&d).unwrap(), d.to_json().unwrap().into_bytes()] {
-        assert!(error(read_design(&bytes)).contains("is a SolidCraft drawing, not a design"));
+        assert!(error(read_design(&bytes)).contains("is a SolidCraft drawing, not a design: give it a .scdwg name"));
     }
     let doc = Document::new("Plate");
     for bytes in [write_design_container(&doc).unwrap(), write_design(&doc).unwrap()] {
@@ -325,8 +344,13 @@ fn a_drawing_container_refuses_what_it_cant_take() {
 fn drawing_files_open_from_disk_in_either_form() {
     // The browsers' file pickers take only ASCII letters, digits, `+` and `.`, up to 16 long.
     assert!(crate::DRAWING_EXT.len() < 16 && crate::DRAWING_EXT.bytes().all(|b| b.is_ascii_alphanumeric()), "{}", crate::DRAWING_EXT);
-    for (path, drawing) in [("a.scdwg", true), ("A.SCDWG", true), ("a.sc", false), ("scdwg", false), ("a.dwg", false)] {
+    for (path, drawing) in [("a.scdwg", true), ("A.SCDWG", true), ("a.sc", false), ("scdwg", false), ("a.dwg", false), ("a.scdwgt", false)] {
         assert_eq!(is_drawing_path(path), drawing, "{path}");
+    }
+    // Templates are saved as .scdwgt and read from that or a drawing file (.scdwg); plain JSON is not a container.
+    assert!(crate::TEMPLATE_EXT.len() < 16 && crate::TEMPLATE_EXT.bytes().all(|b| b.is_ascii_alphanumeric()), "{}", crate::TEMPLATE_EXT);
+    for (path, template) in [("a.scdwgt", true), ("A.SCDWGT", true), ("a.scdwg", true), ("a.json", false), ("scdwgt", false), ("a.sc", false)] {
+        assert_eq!(crate::is_template_path(path), template, "{path}");
     }
     let d = drawing();
     let dir = std::env::temp_dir().join(format!("solidcraft-drawing-files-{}", std::process::id()));
@@ -342,7 +366,7 @@ fn drawing_files_open_from_disk_in_either_form() {
 
 // W38a acceptance through the real design container, not only Drawing JSON.
 fn design_with_sheet_sketches() -> Document {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_doc::drawing::{Owner, SheetSketch, Units};
     use solidcraft_doc::sketch::{ConstraintKind, PointExprs, Sketch};
 
@@ -364,7 +388,13 @@ fn design_with_sheet_sketches() -> Document {
         d.units = Units::Fixed { unit: "in".into() };
         // Identical sketch ids in different drawings are legal: the namespace
         // is drawing-local, just as the curve/point ids are sketch-local.
-        d.sketches.push(Arc::new(SheetSketch { id: shared_id, owner: Owner::Sheet(d.sheets[0].id), name: format!("Outline {i}"), sketch }));
+        d.sketches.push(Arc::new(SheetSketch {
+            id: shared_id,
+            owner: Owner::Sheet(d.sheets[0].id),
+            name: format!("Outline {i}"),
+            sketch,
+            format: false,
+        }));
         d.validate().unwrap();
     }
     doc

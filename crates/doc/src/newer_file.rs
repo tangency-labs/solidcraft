@@ -87,7 +87,7 @@ pub(crate) fn read(
     };
     let mut upgraded = read_as;
     // Compared with what was read, the file's own shape after the same upgrade.
-    DESIGN.upgrade(&mut upgraded, version, applied_names)?;
+    format::upgrade(&mut upgraded, version, applied_names)?;
     let known = serde_json::to_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     // Repairs are understood edits, not fields to restore from the newer file.
     // Keep unknown fields on surviving curves while aligning only repair-owned data.
@@ -102,7 +102,7 @@ pub(crate) fn read(
                 for curve in repaired {
                     let mut value = curve.get("id").and_then(Value::as_str).and_then(|id| original.remove(id)).unwrap_or_else(|| curve.clone());
                     if let Some(object) = value.as_object_mut() {
-                        for key in ["handles", "spline_handle_of", "spline_control_polygon_of", "construction"] {
+                        for key in ["handles", "spline_handle_of", "spline_control_polygon_of", "cut_from", "construction"] {
                             if let Some(v) = curve.get(key) {
                                 object.insert(key.into(), v.clone());
                             } else {
@@ -132,6 +132,12 @@ pub(crate) fn read(
                 raw["counters"] = counters.clone();
             }
         }
+    }
+    // Files reads legacy plugin data and saves it as container parts. Exclude only this
+    // understood top-level field: restoring stale legacy text would make a partial copy's
+    // documented omissions look like new read failures on every reopen.
+    if let Some(object) = upgraded.as_object_mut() {
+        object.remove("plugin_data");
     }
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
     if newer.format > newer.reads_up_to {

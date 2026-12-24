@@ -5,9 +5,12 @@ pub use craft_plugin::ui;
 pub use craft_plugin::{
     API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
     MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
-    check_input, conditions, dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
+    check_input, conditions, dialog, directory_read_fields, images, screen, shader, swatches, theme, valid_icon_path, valid_id,
 };
 use craft_plugin::{CommandSchema, PluginHost};
+/// A live screen's runtime (`screen@0.1`), for the app's worker thread.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use craft_plugin_wasm::{RuntimeOptions, ScreenSession, screen_thread_stack_bytes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,6 +99,9 @@ pub struct AppState {
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
     pub listener_entry_failures: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each plugin's last failed run, until its next successful one: shown in its panels and read
+    /// by the plugin (`plugin.last_failure`). Application state, never design data.
+    pub run_failures: run_failures::RunFailures,
     /// Last successful listener result; the future panel adapter may consume this data.
     pub listener_data: std::sync::Arc<BTreeMap<String, Value>>,
     /// Latest linked-file observations, outside saved designs and undo snapshots.
@@ -393,12 +399,20 @@ pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
 
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
+    "assembly.propagate",
     "canvas.insert",
     "component.insert_design",
     "component.links",
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
+    "drawing.image.add",
+    "drawing.open_file",
+    "drawing.print",
+    "drawing.save_file",
+    "drawing.template.import",
+    "drawing.template.save",
+    "inspect.where_used",
     "motion.export",
     "motion.export_animation",
     "parameters.export",
@@ -414,8 +428,39 @@ const FILE_COMMANDS: &[&str] = &[
     "timeline.export_script",
 ];
 
+/// The linked designs plugins brought in (inserted, relinked, replaced with a link, or in a design
+/// a plugin opened; the app adds those a model that reaches files only through it brings in), by
+/// the file each link names, with the folders that plugin could read then: the app's own later
+/// reads of those links stay within them. Process wide; the newest entry for
+/// a file wins. Never trimmed, since a plugin could otherwise push its own entry out: once it
+/// holds [`MAX_LINK_SCOPES`], plugins' file and design commands are refused instead.
+static LINK_SCOPES: std::sync::Mutex<Vec<(String, solidcraft_io::vfs::PathScope)>> = std::sync::Mutex::new(Vec::new());
+const MAX_LINK_SCOPES: usize = 4096;
+
+/// Remember that a plugin brought in a link to `file` (a link path as the design keeps it in
+/// memory) while it could read only within `scope`.
+pub fn remember_link_scope(file: &str, scope: solidcraft_io::vfs::PathScope) {
+    let Ok(mut scopes) = LINK_SCOPES.lock() else { return };
+    match scopes.iter_mut().find(|(f, _)| f == file) {
+        Some(entry) => entry.1 = scope,
+        None => scopes.push((file.to_string(), scope)),
+    }
+}
+
+/// Whether plugins have brought in as many links as are remembered ([`remember_link_scope`]).
+fn link_scopes_full() -> bool {
+    LINK_SCOPES.lock().map_or(true, |scopes| scopes.len() >= MAX_LINK_SCOPES)
+}
+
+/// The folders a plugin could read when it inserted the link to `file`, if one did.
+pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
+    LINK_SCOPES.lock().ok()?.iter().find(|(f, _)| f == file).map(|(_, s)| s.clone())
+}
+
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
+/// Even a reader that can also write (a STEP insert's `split_to_files`) never writes there:
+/// its scope holds those folders read-only ([`solidcraft_io::vfs::PathScope::with_read_only`]).
 fn input_only_command(id: &str) -> bool {
     matches!(
         id,
@@ -424,6 +469,13 @@ fn input_only_command(id: &str) -> bool {
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
+            | "drawing.create"
+            | "drawing.image.add"
+            | "drawing.open_file"
+            | "drawing.template.apply"
+            | "drawing.template.import"
+            | "drawing.title_block.logo"
+            | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
             | "file.insert_gerber"
@@ -433,7 +485,28 @@ fn input_only_command(id: &str) -> bool {
     )
 }
 
-/// Whether a plugin changed the design, sketch being edited, pending moves or visibility.
+/// Whether a drawing command is accessing an external file (`template`/`source` on `drawing.create`
+/// or `drawing.template.apply`, non-null `path` on `drawing.export`, or non-null `file` on
+/// `drawing.title_block.logo`) so it needs the `file` group and granted-folder scope without
+/// forcing plugins that only perform document-only drawing operations (blank/built-in drawings,
+/// inline SVG/DXF export without `path`, or removing a logo with `file: null`) to request `file`
+/// (#33495).
+fn drawing_file_access(name: &str, params: &Value) -> bool {
+    match name {
+        "drawing.create" | "drawing.template.apply" => {
+            let file_template =
+                params.get("template").and_then(Value::as_str).is_some_and(|t| solidcraft_doc::drawing::template::built_in(t).is_none());
+            let file_source = name == "drawing.create" && params.get("source").and_then(Value::as_str).is_some();
+            file_template || file_source
+        }
+        "drawing.export" => params.get("path").is_some_and(|v| !v.is_null()),
+        "drawing.title_block.logo" => params.get("file").is_some_and(|v| !v.is_null()),
+        _ => false,
+    }
+}
+
+/// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
+/// active component or the open drawing.
 fn changed_by(live: &Session, computed: &Session) -> bool {
     !std::sync::Arc::ptr_eq(&live.doc, &computed.doc)
         || live.active_sketch != computed.active_sketch
@@ -442,25 +515,57 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || computed.edit_start_sequence != 0
         || live.pending_moves != computed.pending_moves
         || live.visibility != computed.visibility
+        || live.active_component != computed.active_component
+        || live.active_occurrence_path != computed.active_occurrence_path
+        || live.open_drawing != computed.open_drawing
+}
+
+/// The first feature of `after` that fails and did not fail the same way in `before`, or that the
+/// run added or changed: a plugin run may not leave one behind.
+fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcraft_doc::FeatureResult> {
+    after.model.results.iter().find(|r| {
+        r.error.is_some()
+            && (before.model.result(r.id).map(|was| &was.error) != Some(&r.error) || before.doc.feature(r.id) != after.doc.feature(r.id))
+    })
 }
 
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    let analysis = computed.analysis;
+    let limits = computed.thickness_limits.clone();
     if changed_by(live, &computed) {
-        return live.accept_computed(computed);
+        live.accept_computed(computed)?;
+        adopt_analysis(live, analysis, limits);
+        return Ok(());
     }
     if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
         live.selection = computed.selection;
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();
     }
+    adopt_analysis(live, analysis, limits);
     live.plugin_state.link_changes = computed.plugin_state.link_changes;
     std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
     for message in computed.log {
         live.echo(message);
     }
     Ok(())
+}
+
+/// A surface analysis the run turned on stays on, as after the same command called directly: the
+/// activation counts even when the settings match the live ones, which decides what a later
+/// single-analysis policy keeps. (The run starts with none, so it cannot be seen turning one off.)
+fn adopt_analysis(live: &mut Session, analysis: Option<crate::SurfaceAnalysis>, limits: [Option<String>; 3]) {
+    let Some(analysis) = analysis else { return };
+    live.analysis = Some(analysis);
+    if matches!(analysis, crate::SurfaceAnalysis::Thickness { .. }) {
+        // The limits' expressions go with their values, so they follow the parameters.
+        live.thickness_limits = limits;
+    }
+    live.analyses_off(Some(analysis.command()));
+    live.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));
+    live.refresh_display();
 }
 
 /// Both the manifest and the user must approve a folder for the intended access.
@@ -493,8 +598,9 @@ fn resolve_grant_paths(params: &Value, grants: &[(&str, &Path)]) -> std::io::Res
 
 /// The sensitive group of a command, or `None` when it acts on the open design alone.
 pub fn command_group(id: &str) -> Option<&'static str> {
-    // Whether the run is a preview: it reads nothing past the run itself.
-    if id == "plugin.preview" {
+    // Whether the run is a preview, and the plugin's own last failure: they read nothing past
+    // the plugin itself.
+    if id == "plugin.preview" || id == "plugin.last_failure" {
         return None;
     }
     // Closing a design blanks the host session and drops its path, like `doc.new`.
@@ -503,13 +609,28 @@ pub fn command_group(id: &str) -> Option<&'static str> {
     }
     let family = id.split_once('.').map_or(id, |(family, _)| family);
     match family {
+        // The library places are app settings, so a plugin never adds a folder it was granted.
+        _ if id.starts_with("library.places.") => Some("app"),
         "plugin" => Some("plugin"),
         "doc" => Some("doc"),
-        "file" | "library" => Some("file"),
+        // Markups are a file beside the design, with their pictures.
+        "file" | "library" | "markup" => Some("file"),
         "settings" | "ui" | "diagnostics" => Some("app"),
-        _ if FILE_COMMANDS.contains(&id) || id.starts_with("sketch.insert_") => Some("file"),
+        _ if FILE_COMMANDS.contains(&id) => Some("file"),
         _ => None,
     }
+}
+
+/// The sensitive group of a command call given its parameters, or `None` when the call acts on
+/// the open design alone. `sketch.insert_*` commands accept inline `text` in memory without
+/// touching disk and require `file` only when reading a file `path`; `drawing.*` file parameters
+/// follow the same rule.
+pub fn command_group_for(id: &str, params: &Value) -> Option<&'static str> {
+    if id.starts_with("sketch.insert_") {
+        let inline_text = params.get("text").is_some_and(Value::is_string) && params.get("path").is_none_or(Value::is_null);
+        return (!inline_text).then_some("file");
+    }
+    command_group(id).or_else(|| drawing_file_access(id, params).then_some("file"))
 }
 
 /// A command of the MCP catalog: every command that is built, by its exact id.
@@ -541,6 +662,35 @@ pub fn read_package(path: &str) -> Result<Package> {
     let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
     Ok(Package { requested_limits, manifest, approval, component })
+}
+
+/// A live-screen plugin (`screen@0.1`) ready to start, checked as a run is: the package at `path`
+/// still has the approved hash, is enabled, and asks for no more than the app allows. Its code
+/// runs only when the app starts the screen ([`craft_plugin_wasm::ScreenSession`]).
+pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Package> {
+    let package = with_installed(session, path, || read_package(path))?;
+    if package.approval != approval {
+        return Err(
+            HostError::PermissionDenied { permission: "the package changed since it was reviewed; install and review it again".into() }.into()
+        );
+    }
+    if session.disabled_plugins.contains(&package.manifest.id) {
+        return Err(error("plugin is disabled"));
+    }
+    if let Some(grants) = session.plugin_state.grants.get(&package.manifest.id)
+        && grants.package_hash.as_deref() != Some(package.approval.as_str())
+    {
+        return Err(HostError::PermissionDenied {
+            permission: "stored plugin grants need re-approval for this manifest and component; install and review again".into(),
+        }
+        .into());
+    }
+    let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
+    if rt.screen.is_none() {
+        return Err(error("this plugin has no screen"));
+    }
+    host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
+    Ok(package)
 }
 
 /// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).
@@ -671,7 +821,7 @@ fn update_dialog_with_schema(
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let result = {
+    let (messages, result) = {
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
@@ -691,9 +841,10 @@ fn update_dialog_with_schema(
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
-        let (_, result) = craft_plugin_wasm::dialog_fields(
+        let (host, result) = craft_plugin_wasm::dialog_fields(
             host,
             &package.manifest,
             &package.component,
@@ -701,13 +852,14 @@ fn update_dialog_with_schema(
             &baseline,
             host_limits_for(session, &package.manifest.id, &package.approval),
         );
-        result
+        (host.messages, result)
     };
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    let result: craft_plugin::Result<String> = Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() });
+    let (messages, result): (Vec<_>, craft_plugin::Result<String>) =
+        (Vec::new(), Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() }));
     match result {
         Ok(reply) => dialog::apply(schema, &baseline, protected, Some(&reply), complete).map_err(Into::into),
-        Err(error) if complete => Err(error.into()),
+        Err(error) if complete => Err(messages::with_log(error, messages)),
         Err(error) => {
             let mut update = dialog::apply(schema, &baseline, protected, None, false)?;
             update.warning = Some(error.to_string());
@@ -796,6 +948,7 @@ pub fn run_workspace_hook(
                     view: None,
                     param_warnings: vec![],
                     messages: vec![],
+                    usage: None,
                 },
                 PanelUpdates { plugin, approval, ..Default::default() },
             ));
@@ -833,7 +986,7 @@ pub fn run_workspace_hook(
         result.view = None;
         Ok((result, updates))
     })();
-    result.map_err(messages::named_with_limits(&name, None, false, requested_limits))
+    result.map_err(messages::named_fixed_budget(&name, requested_limits))
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
@@ -853,9 +1006,13 @@ pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
     }
 }
 
+/// The most fuel a design listener or workspace hook runs on, whatever it asks for or Max plugin
+/// fuel allows.
+pub(crate) const FIXED_ENTRY_FUEL: u64 = 1_000_000;
+
 fn workspace_hook_limits(requested: &Limits, ceilings: HostLimits) -> Limits {
     Limits {
-        fuel: requested.fuel.min(1_000_000).min(ceilings.max_fuel),
+        fuel: requested.fuel.min(FIXED_ENTRY_FUEL).min(ceilings.max_fuel),
         memory_mib: requested.memory_mib.min(32).min(ceilings.max_memory_mib),
         deadline_ms: requested.deadline_ms.min(ui::WORKSPACE_HOOK_DEADLINE_MS),
         host_calls: requested.host_calls.min(ceilings.max_host_calls),
@@ -937,6 +1094,7 @@ fn run_package(
             forms: Vec::new(),
             form_source: Some((package.manifest.id.clone(), rt.entries.clone())),
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         let approved = host.granted_folders();
@@ -948,7 +1106,11 @@ fn run_package(
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
         };
-        let value = result?;
+        // Keep what the plugin logged before it failed: after a panic it is all its author gets.
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return Err(messages::with_log(error, host.messages)),
+        };
         session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
         accept_plugin_session(session, host.session)?;
         Ok(crate::schema::plugin::RunResult {
@@ -959,6 +1121,7 @@ fn run_package(
             view: host.view,
             param_warnings: vec![],
             messages: host.messages,
+            usage: host.usage,
         })
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -988,6 +1151,7 @@ pub mod messages;
 mod package;
 mod panels;
 pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
+pub mod run_failures;
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1024,6 +1188,8 @@ pub struct SolidCraftHost {
     forms: Vec<crate::schema::plugin::FormRequest>,
     form_source: Option<(String, Vec<Entry>)>,
     messages: Vec<crate::schema::plugin::PluginMessage>,
+    /// What the finished entry used of its budgets, for the run's reply.
+    usage: Option<craft_plugin::RunUsage>,
     /// User settings staged for this call; never copied into a document or undo snapshot.
     user_data: Option<user_storage::Pending>,
 }
@@ -1083,6 +1249,23 @@ fn storage_error(call: &str, error: crate::EngineError) -> HostError {
     }
 }
 
+/// A command's error as the plugin that ran it gets it (#25682). A refusal of the plugin's
+/// authority (the app's command check, a path outside its folders) is `permission_denied` and
+/// cancellation is `cancelled`: both end the run. Anything else is the command's own answer,
+/// `command_failed`: the command left the design as it was, and the plugin may go on.
+fn command_error(command: &str, error: EngineError, refused_path: bool) -> HostError {
+    // A refusal the host already typed (another plugin's data it may not read) stays as it is.
+    if let Some(host) = error.host_error().filter(|host| !matches!(host, HostError::CommandFailed { .. })) {
+        return host.clone();
+    }
+    match error {
+        EngineError::Refused { reason, .. } => HostError::PermissionDenied { permission: format!("command {command}: {reason}") },
+        EngineError::Cancelled(_) => HostError::Cancelled,
+        error if refused_path => HostError::PermissionDenied { permission: format!("command {command}: {error}") },
+        error => HostError::CommandFailed { command: command.into(), reason: error.to_string() },
+    }
+}
+
 /// The commands an importer may run on its own design to check it: they read the model, and
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
@@ -1130,7 +1313,11 @@ impl PluginHost for SolidCraftHost {
             return Err(HostError::PermissionDenied { permission: format!("evaluate: {command} is not one of {}", EVALUATE_COMMANDS.join(", ")) });
         }
         let s = self.evaluation.as_mut().ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
-        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || s.execute(command, args)).unwrap_or_else(|e| json!({"error": e.to_string()})))
+        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || {
+            let _frame = crate::frames::host_call();
+            s.execute(command, args)
+        })
+        .unwrap_or_else(|e| json!({"error": e.to_string()})))
     }
     fn evaluate_close(&mut self) {
         self.evaluation = None;
@@ -1157,7 +1344,7 @@ impl PluginHost for SolidCraftHost {
             .map(|c| CommandSchema {
                 name: c.id.into(),
                 input_schema: c.contract.map(|c| c.input_schema().to_value()).unwrap_or_else(|| json!({"type":"object"})),
-                output_schema: c.output.map(|f| f().to_value()).unwrap_or(json!({})),
+                output_schema: c.output.map(|f| crate::schema::published_output_schema(c.id, f)).unwrap_or(json!({})),
                 effect: c.effect,
                 group: command_group(c.id).map(String::from),
             })
@@ -1169,8 +1356,9 @@ impl PluginHost for SolidCraftHost {
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {
             return Err(HostError::PermissionDenied { permission: format!("work command {name} from read entry") });
         }
+        let group = command_group_for(name, params);
         if self.session.plugin_state.listener_design.is_some()
-            && (command_group(name).is_some()
+            && (group.is_some()
                 || name.starts_with("render.")
                 || name.starts_with("jobs.")
                 || catalog_command(name).is_none_or(|command| command.effect != Effect::Read))
@@ -1179,15 +1367,12 @@ impl PluginHost for SolidCraftHost {
         }
         // A workspace hook may not reach files: only the input readers, which are confined to
         // read-only folders, and no other grouped command, whatever its declared effect.
-        if self.session.plugin_state.workspace_hook
-            && command_group(name).is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name)))
-        {
+        if self.session.plugin_state.workspace_hook && group.is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name))) {
             return Err(HostError::PermissionDenied { permission: format!("command {name} from a workspace hook") });
         }
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
-        let group = command_group(name);
         if let Some(group) = group
             && !self.groups.contains(group)
         {
@@ -1208,35 +1393,65 @@ impl PluginHost for SolidCraftHost {
                     .map(|g| (g.name.as_str(), g.folder.as_path()))
                     .collect();
                 let resolved = resolve_grant_paths(params, &named).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-                (solidcraft_io::vfs::PathScope::new(folders.iter().cloned()), Some(resolved))
+                // An input reader reaches folders granted for reading only, but never writes in
+                // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
+                // write, new folder and removal there is refused by the scope itself.
+                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
+                let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
+                let scope = match solidcraft_io::vfs::current_scope() {
+                    Some(caller) => own.intersect(&caller),
+                    None => own,
+                };
+                (scope, Some(resolved))
             }
             _ => (Default::default(), None),
         };
+        // A file or design command may bring in links, and the folders of each are remembered.
+        let brings_links = matches!(group, Some("file" | "doc"));
+        if brings_links && link_scopes_full() {
+            return Err(HostError::PermissionDenied { permission: format!("command {name}: plugins brought in too many linked designs") });
+        }
         let params = granted_params.as_ref().unwrap_or(params);
         let s = self.transaction.as_mut().ok_or_else(|| HostError::CommandFailed { command: name.into(), reason: "no active transaction".into() })?;
         let finish_sequence = s.sketch_finish_sequence;
         let camera_before = s.camera;
         let before = s.doc.clone();
-        let previous: BTreeMap<_, _> = s.model.results.iter().map(|r| (r.id, r.error.clone())).collect();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
-        let reply = solidcraft_io::vfs::scoped(Some(scope), || s.execute(name, params));
+        let link_scope = scope.clone();
+        let refused_paths = solidcraft_io::vfs::refused_paths();
+        let reply = solidcraft_io::vfs::scoped(Some(scope), || {
+            let _frame = crate::frames::host_call();
+            s.execute(name, params)
+        });
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
-        let reply = reply.map_err(|e| HostError::CommandFailed { command: name.into(), reason: e.to_string() })?;
-        if let Some(failed) = s
-            .model
-            .results
-            .iter()
-            .find(|r| r.error.is_some() && (previous.get(&r.id) != Some(&r.error) || before.feature(r.id) != s.doc.feature(r.id)))
-        {
-            return Err(HostError::CommandFailed { command: name.into(), reason: failed.error.clone().unwrap_or_default() });
+        let refused_path = solidcraft_io::vfs::refused_paths() != refused_paths;
+        if reply.is_err() {
+            // A failed command restores the session as it was once its edit started. A sketch
+            // closed by that start (`sketch.edit` closes the open one first) stays closed; one the
+            // command closed itself is open again, so that exit is dropped.
+            let open = s.active_sketch;
+            s.sketch_finish_events
+                .retain(|event| event.sequence <= finish_sequence || event.domain != crate::SketchDomain::Model || Some(event.sketch) != open);
         }
-        let camera_after = s.camera;
+        // The plugin goes on after a command's own error, so the exits stay with the run.
         for event in s.sketch_finish_events.iter().filter(|event| event.sequence > finish_sequence && event.domain == crate::SketchDomain::Model) {
             self.sketch_exits.push(Some(event.sketch));
         }
+        let reply = reply.map_err(|e| command_error(name, e, refused_path))?;
+        // A linked design the plugin brought in (any link its file or design command added or
+        // pointed elsewhere, those of a design it opened too) is read again later, by the app,
+        // within the folders the plugin could read then (`link_read_scope`).
+        if brings_links {
+            for (c, link) in &s.doc.links {
+                if before.links.get(c).is_none_or(|was| was.path != link.path) {
+                    remember_link_scope(&link.path, link_scope.clone());
+                }
+            }
+        }
+        let camera_after = s.camera;
         if matches!(name, "sketch.finish" | "sketch.cancel") {
             self.sketch_exits.push(reply.get("sketch").and_then(Value::as_u64));
         }
@@ -1252,8 +1467,14 @@ impl PluginHost for SolidCraftHost {
         Ok(())
     }
     fn commit_transaction(&mut self) -> craft_plugin::Result<()> {
-        if self.transaction.is_none() {
+        let Some(computed) = &self.transaction else {
             return Err(HostError::InvalidInput { field: "transaction".into(), reason: "not active".into() });
+        };
+        // A feature that fails is in the command's reply, as from a script, so the plugin can
+        // delete or change it (#24815); the run may not leave one behind.
+        if let Some(failed) = newly_failing(&self.session, computed) {
+            let reason = format!("feature `{}` fails: {}", failed.name, failed.error.as_deref().unwrap_or_default());
+            return Err(HostError::CommandFailed { command: "plugin.run".into(), reason });
         }
         // What the outer session had staged before this run; anything the transaction holds beyond
         // it was staged by a nested import (`doc.open`) and must survive the commit.
@@ -1337,6 +1558,9 @@ impl PluginHost for SolidCraftHost {
             None => Ok(false),
         }
     }
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        solidcraft_io::vfs::hidden_beneath(folder, relative)
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.clone()
     }
@@ -1374,6 +1598,9 @@ impl PluginHost for SolidCraftHost {
             });
         }
         grant_covers(&self.input_folders, path, false)
+    }
+    fn run_usage(&mut self, usage: craft_plugin::RunUsage) {
+        self.usage = Some(usage);
     }
     fn log(&mut self, message: &str) {
         self.log_level(craft_plugin::LogLevel::Info, message);
@@ -1418,10 +1645,7 @@ fn grant_covers_or(grants: &[FileGrant], path: &Path, write: bool, missing: impl
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, relative)| relative)
         .ok_or_else(|| HostError::PermissionDenied { permission: missing() })?;
-    if relative.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        name.starts_with('.') || (cfg!(windows) && name.eq_ignore_ascii_case("AppData"))
-    }) {
+    if relative.components().any(|c| solidcraft_io::vfs::hidden(c.as_os_str())) {
         return Err(HostError::PermissionDenied { permission: "hidden file path requires an explicit caller scope grant".into() });
     }
     Ok(())

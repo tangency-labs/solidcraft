@@ -3,10 +3,10 @@
 //!
 //! Pages runs it on the release build it publishes (dist/web), right after building it, so a wasm
 //! that grows shows up on the push to main that grew it. It measures every `*_bg.wasm` under the
-//! site: the app (`solidcraft-web-<hash>_bg.wasm`) and the compute worker
-//! (`workers/<id>/solidcraft-compute-worker_bg.wasm`), each named without its content hash. For
-//! each it prints the raw size, the gzip size (what a browser downloads) and the code section,
-//! and, when the wasm still has a name section, the code each crate adds.
+//! site: the app (`solidcraft-web-<hash>_bg.wasm`, which also runs the Forms compute worker),
+//! named without its content hash. For each it prints the raw size, the gzip size (what a browser
+//! downloads) and the code section, and, when the wasm still has a name section, the code each
+//! crate adds.
 //!
 //! Budgets live in xtask/web-size-budget.toml, one table per wasm. Going over fails with the
 //! lines to put there; a raise is a reviewed line in a diff, never silent. A wasm with no table, or
@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+
+/// Chromium cannot cache a file this large in a private window.
+const PRIVATE_WINDOW_LIMIT: u64 = 256 * 1024 * 1024;
 
 const BUDGET_FILE: &str = "xtask/web-size-budget.toml";
 /// The headroom a new budget line gets over the size it was measured at.
@@ -47,6 +50,9 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
             return Err(format!("web-size: two wasm files are both named `{name}` once their hashes are dropped"));
         }
         report.push_str(&format!("{name} ({shown}): raw {}, gzip {}, code section {}\n", mb(m.raw), mb(m.gzip), mb(m.code)));
+        if let Some(warning) = private_window_warning(m.raw) {
+            report.push_str(&format!("  {warning}\n"));
+        }
         if m.crates.is_empty() {
             report.push_str("  no name section (stripped by wasm-opt), so no per-crate table\n");
         } else {
@@ -91,6 +97,13 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
     } else {
         Err(format!("web-size:\n{}", failures.join("\n\n")))
     }
+}
+
+/// Advisory only: the reviewed size budget remains the pass/fail criterion.
+fn private_window_warning(raw: u64) -> Option<&'static str> {
+    (raw >= PRIVATE_WINDOW_LIMIT).then_some(
+        "WARNING: wasm reaches Chromium's private-window cache limit of 256 MiB (268,435,456 bytes); offline installation may fail in a private window.",
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -375,6 +388,17 @@ fn mb(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn warns_at_the_private_window_limit() {
+        assert_eq!(private_window_warning(PRIVATE_WINDOW_LIMIT - 1), None);
+        for bytes in [PRIVATE_WINDOW_LIMIT, PRIVATE_WINDOW_LIMIT + 1] {
+            let warning = private_window_warning(bytes).unwrap();
+            assert!(warning.contains("WARNING"));
+            assert!(warning.contains("private-window"));
+            assert!(warning.contains("256 MiB (268,435,456 bytes)"));
+        }
+    }
+
     fn leb(mut v: u64, out: &mut Vec<u8>) {
         loop {
             let b = (v & 0x7f) as u8;
@@ -440,7 +464,7 @@ mod tests {
     #[test]
     fn names_drop_the_content_hash_only() {
         assert_eq!(wasm_name("solidcraft-web-8939e1fc068a0728"), "solidcraft-web");
-        assert_eq!(wasm_name("solidcraft-compute-worker"), "solidcraft-compute-worker");
+        assert_eq!(wasm_name("solidcraft-web"), "solidcraft-web");
         assert_eq!(crate_of("_ZN9solidcore3ops6fillet17h0123E"), "solidcore");
         assert_eq!(crate_of("&mut dyn egui::Widget"), "egui");
         assert_eq!(crate_of("memcpy"), "(other)");
@@ -458,6 +482,6 @@ mod tests {
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("web-size-budget.toml")).unwrap();
         let budgets = parse_budgets(&text).unwrap();
         assert!(budgets.contains_key("solidcraft-web"));
-        assert!(budgets.contains_key("solidcraft-compute-worker"));
+        assert_eq!(budgets.len(), 1, "one wasm: the app, which also runs the Forms compute worker");
     }
 }

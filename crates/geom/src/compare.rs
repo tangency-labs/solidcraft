@@ -17,13 +17,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::{Aabb3, Mesh};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// Runs a job for every index below `n`: the jobs are independent, so any order and any number
 /// of threads will do. [`serial`] runs them one after another; a caller with threads passes one
 /// that spreads them. A job that did not run (it panicked on another thread) runs again on the
 /// calling thread.
 pub type Each<'a> = &'a (dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync);
+
+/// Poll checked periodically during [`compare_until`] to cancel long work.
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+fn stopped(stop: Option<Stop>) -> bool {
+    stop.is_some_and(|s| s())
+}
 
 /// [`Each`] on the calling thread.
 pub fn serial(n: usize, job: &(dyn Fn(usize) + Sync)) {
@@ -405,7 +412,10 @@ fn for_each_sample(t: &[Vec3; 3], h: f64, stack: &mut Vec<[Vec3; 3]>, mut f: imp
 
 /// The spacing at which `mesh` needs about `max` sample points (at least `want`; a mesh whose
 /// triangles alone need more gets one piece per triangle).
-fn spacing_for(mesh: &Mesh, want: f64, max: usize) -> f64 {
+fn spacing_for(mesh: &Mesh, want: f64, max: usize, stop: Option<Stop>) -> Option<f64> {
+    if stopped(stop) {
+        return None;
+    }
     let tris: Vec<[Vec3; 3]> = mesh.triangles.iter().filter_map(|t| mesh.tri(t)).filter(|t| t.iter().all(|p| p.is_finite())).collect();
     // Every piece is sampled at its centre and its corners, each corner once: a triangulated
     // surface has about half as many corners as triangles, so 1.5 samples a piece.
@@ -418,6 +428,9 @@ fn spacing_for(mesh: &Mesh, want: f64, max: usize) -> f64 {
     // First from the estimate, cheaply; then from the exact count, which the estimate can be
     // a few times under (long thin triangles, the halving's steps).
     for _ in 0..40 {
+        if stopped(stop) {
+            return None;
+        }
         let total = tris.iter().map(|t| 1.5 * pieces_estimate(t, h)).sum::<f64>();
         if total <= max || total <= fewest * 1.001 {
             break;
@@ -426,35 +439,38 @@ fn spacing_for(mesh: &Mesh, want: f64, max: usize) -> f64 {
         h = coarser(h, total);
     }
     let mut stack = Vec::new();
-    let mut count = |h: f64| {
+    let mut count = |h: f64| -> Option<f64> {
         let mut pieces = 0usize;
-        for t in &tris {
+        for (i, t) in tris.iter().enumerate() {
+            if i & 1023 == 0 && stopped(stop) {
+                return None;
+            }
             for_each_sample(t, h, &mut stack, |_, w| pieces += usize::from(w > 0.0));
         }
-        1.5 * pieces as f64
+        Some(1.5 * pieces as f64)
     };
-    let mut total = count(h);
+    let mut total = count(h)?;
     for _ in 0..12 {
         if total <= max || total <= fewest * 1.001 {
             break;
         }
         over = Some(h);
         h = coarser(h, total);
-        total = count(h);
+        total = count(h)?;
     }
     // The count falls in steps (each halving doubles a triangle's pieces), so the last step may
     // have gone a step too far: the finest spacing within the budget lies between.
     if let Some(mut lo) = over.filter(|_| total <= max) {
         for _ in 0..10 {
             let mid = (lo * h).sqrt();
-            if count(mid) <= max {
+            if count(mid)? <= max {
                 h = mid;
             } else {
                 lo = mid;
             }
         }
     }
-    h
+    Some(h)
 }
 
 /// Triangles one job samples.
@@ -481,25 +497,38 @@ struct Part {
     face_area: HashMap<u32, f64>,
 }
 
-/// Runs `job` for every index below `n` through `each` and returns the results in order.
-fn gather<T: Send + Sync>(n: usize, each: Each, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let slots: Vec<OnceLock<T>> = (0..n).map(|_| OnceLock::new()).collect();
+/// Runs `job` for every index below `n` through `each` and returns the results in order, or
+/// `None` if `stop` fires (skipping any inline fallback for unfinished items).
+fn gather<T: Send + Sync>(n: usize, each: Each, stop: Option<Stop>, job: impl Fn(usize) -> Option<T> + Sync) -> Option<Vec<T>> {
+    if stopped(stop) {
+        return None;
+    }
+    let slots: Vec<OnceLock<Option<T>>> = (0..n).map(|_| OnceLock::new()).collect();
     each(n, &|i| {
+        if stopped(stop) {
+            return;
+        }
         if let Some(slot) = slots.get(i) {
             let _ = slot.set(job(i));
         }
     });
-    slots.into_iter().enumerate().map(|(i, s)| s.into_inner().unwrap_or_else(|| job(i))).collect()
+    if stopped(stop) {
+        return None;
+    }
+    slots.into_iter().enumerate().map(|(i, s)| s.into_inner().unwrap_or_else(|| if stopped(stop) { None } else { job(i) })).collect()
 }
 
 /// How far the samples of `from` lie from the surface in `to` (distances capped at `cap`).
-fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Each) -> Part {
+fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Each, stop: Option<Stop>) -> Option<Part> {
     let n = from.triangles.len();
-    let parts = gather(n.div_ceil(CHUNK), each, |k| {
+    let parts = gather(n.div_ceil(CHUNK), each, stop, |k| {
         let mut part = Part::default();
         let mut seen: HashSet<[u64; 3]> = HashSet::new();
         let mut stack = Vec::new();
         for ti in k * CHUNK..((k + 1) * CHUNK).min(n) {
+            if (ti & 63) == 0 && stopped(stop) {
+                return None;
+            }
             let Some(t) = from.triangles.get(ti).and_then(|t| from.tri(t)) else { continue };
             if !t.iter().all(|p| p.is_finite()) {
                 continue;
@@ -527,8 +556,8 @@ fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Eac
                 }
             });
         }
-        part
-    });
+        Some(part)
+    })?;
     let mut all = Part::default();
     for p in parts {
         if p.max > all.max {
@@ -544,7 +573,7 @@ fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Eac
             *all.face_area.entry(f).or_default() += w;
         }
     }
-    all
+    Some(all)
 }
 
 fn deviation(p: &Part) -> Deviation {
@@ -571,28 +600,35 @@ struct Pt {
 
 /// The deviating samples of `from` with their sides: outside the other mesh, they bound
 /// material only `from` has; inside it, material only the other has.
-fn sided(mut off: Vec<Off>, other: &Mesh, from_a: bool, each: Each) -> Vec<Pt> {
+fn sided(mut off: Vec<Off>, other: &Mesh, from_a: bool, each: Each, stop: Option<Stop>) -> Option<Vec<Pt>> {
     if off.len() > MAX_OFF {
         let k = off.len().div_ceil(MAX_OFF);
         off = off.into_iter().step_by(k).map(|o| Off { w: o.w * k as f64, ..o }).collect();
     }
     if off.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
+    }
+    if stopped(stop) {
+        return None;
     }
     let inside = other.inside_index();
     let off = &off;
-    let parts = gather(off.len().div_ceil(CHUNK), each, |k| {
-        off.iter()
-            .skip(k * CHUNK)
-            .take(CHUNK)
-            .map(|o| {
-                let within = inside.contains(o.p);
-                let side = if within == from_a { Side::OnlyInB } else { Side::OnlyInA };
-                Pt { off: *o, from_a, side }
-            })
-            .collect::<Vec<_>>()
-    });
-    parts.into_iter().flatten().collect()
+    let parts = gather(off.len().div_ceil(CHUNK), each, stop, |k| {
+        if stopped(stop) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(CHUNK.min(off.len().saturating_sub(k * CHUNK)));
+        for (idx, o) in off.iter().skip(k * CHUNK).take(CHUNK).enumerate() {
+            if idx & 63 == 0 && stopped(stop) {
+                return None;
+            }
+            let within = inside.contains(o.p);
+            let side = if within == from_a { Side::OnlyInB } else { Side::OnlyInA };
+            out.push(Pt { off: *o, from_a, side });
+        }
+        Some(out)
+    })?;
+    Some(parts.into_iter().flatten().collect())
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -624,17 +660,26 @@ fn union(parent: &mut [usize], a: usize, b: usize) -> bool {
 /// Groups of samples (indices into `pts`), one side each: samples in the same or neighbouring
 /// cells of a grid of `cell` join, and so do groups of one side whose boxes, grown by `cell`,
 /// overlap (so that no two regions measure the same material).
-fn clusters(pts: &[Pt], cell: f64) -> Vec<Vec<usize>> {
+fn clusters(pts: &[Pt], cell: f64, stop: Option<Stop>) -> Option<Vec<Vec<usize>>> {
+    if stopped(stop) {
+        return None;
+    }
     let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
     let mut cells: HashMap<(bool, i64, i64, i64), usize> = HashMap::new();
     let mut of_point = Vec::with_capacity(pts.len());
-    for pt in pts {
+    for (i, pt) in pts.iter().enumerate() {
+        if i & 1023 == 0 && stopped(stop) {
+            return None;
+        }
         let (x, y, z) = key(pt.off.p);
         let next = cells.len();
         of_point.push(*cells.entry((pt.side == Side::OnlyInA, x, y, z)).or_insert(next));
     }
     let mut parent: Vec<usize> = (0..cells.len()).collect();
-    for (&(s, x, y, z), &id) in &cells {
+    for (ci, (&(s, x, y, z), &id)) in cells.iter().enumerate() {
+        if ci & 1023 == 0 && stopped(stop) {
+            return None;
+        }
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
@@ -648,6 +693,9 @@ fn clusters(pts: &[Pt], cell: f64) -> Vec<Vec<usize>> {
     let groups_of = |parent: &mut [usize]| -> Vec<usize> { of_point.iter().map(|&c| find(parent, c)).collect() };
     // Join groups of one side whose grown boxes overlap, until none do (sort and sweep along X).
     for _ in 0..16 {
+        if stopped(stop) {
+            return None;
+        }
         let groups = groups_of(&mut parent);
         let mut boxes: HashMap<usize, (Side, Aabb3)> = HashMap::new();
         for (pt, g) in pts.iter().zip(&groups) {
@@ -676,7 +724,7 @@ fn clusters(pts: &[Pt], cell: f64) -> Vec<Vec<usize>> {
     }
     let mut out: Vec<Vec<usize>> = by.into_values().collect();
     out.sort_by_key(|g| g.first().copied().unwrap_or(0));
-    out
+    Some(out)
 }
 
 /// Line and triangle pairs tested for one region, at most; beyond it, its volume is not measured.
@@ -686,9 +734,15 @@ const MAX_LINE_WORK: usize = 200_000_000;
 /// the edges and corners of a mesh are rare).
 const LINE_OFFSET: [f64; 2] = [0.513_72, 0.527_18];
 
+enum VolumeResult {
+    Done((f64, Vec3, Aabb3, Lines)),
+    OverWork,
+    Cancelled,
+}
+
 /// The volume of the material only `side`'s mesh has inside `bx`, from lines along the box's
-/// shortest axis: (volume, centre, box, lines), or `None` when that would take too much work.
-fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: usize) -> Option<(f64, Vec3, Aabb3, Lines)> {
+/// shortest axis: `Done`, `OverWork` when that would take too much work, or `Cancelled`.
+fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: usize, stop: Option<Stop>) -> VolumeResult {
     let size = bx.size();
     let k = if size.x <= size.y && size.x <= size.z {
         0
@@ -720,7 +774,10 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
     let mut hits: Vec<(u32, f64, i8, u8)> = Vec::new();
     let mut work = 0usize;
     for (m, tree) in trees.iter().enumerate() {
-        for ti in tree.column(bx, k) {
+        for (idx, ti) in tree.column(bx, k).into_iter().enumerate() {
+            if idx & 63 == 0 && stopped(stop) {
+                return VolumeResult::Cancelled;
+            }
             let Some(t) = tree.tris.get(ti) else { continue };
             let nk = comp((t[1] - t[0]).cross(t[2] - t[0]), k);
             if nk == 0.0 || !nk.is_finite() {
@@ -737,7 +794,7 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
             };
             work = work.saturating_add((i1 - i0 + 1).saturating_mul(j1 - j0 + 1));
             if work > MAX_LINE_WORK {
-                return None;
+                return VolumeResult::OverWork;
             }
             for i in i0..=i1 {
                 let pu = line_u(i);
@@ -773,7 +830,12 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
     let (mut length, mut moment, mut found, mut skipped) = (0.0, Vec3::ZERO, Aabb3::EMPTY, 0);
     let mut pieces: Vec<(f64, f64)> = Vec::new();
     let mut rest = hits.as_slice();
+    let mut line_steps = 0usize;
     while let Some(first) = rest.first() {
+        if line_steps & 255 == 0 && stopped(stop) {
+            return VolumeResult::Cancelled;
+        }
+        line_steps += 1;
         let line = first.0;
         let (this, after) = rest.split_at(rest.iter().take_while(|h| h.0 == line).count());
         rest = after;
@@ -817,24 +879,33 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
         }
     }
     let centre = if length > 0.0 { moment / length } else { bx.center() };
-    Some((length * du * dv, centre, found, Lines { axis: k, spacing: [du, dv], count: nu * nv, skipped }))
+    VolumeResult::Done((length * du * dv, centre, found, Lines { axis: k, spacing: [du, dv], count: nu * nv, skipped }))
 }
 
 /// Compare the closed meshes `a` and `b` (in one frame): see the module documentation.
 pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison {
+    compare_inner(a, b, o, each, None).unwrap_or_default()
+}
+
+/// Like [`compare`], stopping early and returning `None` once `stop()` turns true.
+pub fn compare_until(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Stop) -> Option<Comparison> {
+    compare_inner(a, b, o, each, Some(stop))
+}
+
+fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Option<Stop>) -> Option<Comparison> {
     let tol = if o.tolerance.is_finite() { o.tolerance.max(0.0) } else { 0.01 };
     let max_points = o.max_points.max(1);
-    let h = spacing_for(a, o.spacing, max_points).max(spacing_for(b, o.spacing, max_points));
+    let h = spacing_for(a, o.spacing, max_points, stop)?.max(spacing_for(b, o.spacing, max_points, stop)?);
     let cap = a.bounds().union(&b.bounds()).diagonal().max(1.0);
-    let Ok([ta, tb]) = <[TriangleTree; 2]>::try_from(gather(2, each, |i| TriangleTree::new(if i == 0 { a } else { b }))) else {
-        return Comparison::default();
+    let Ok([ta, tb]) = <[TriangleTree; 2]>::try_from(gather(2, each, stop, |i| Some(TriangleTree::new(if i == 0 { a } else { b })))?) else {
+        return Some(Comparison::default());
     };
-    let mut pa = deviate(a, &tb, h, tol, cap, each);
-    let mut pb = deviate(b, &ta, h, tol, cap, each);
+    let mut pa = deviate(a, &tb, h, tol, cap, each, stop)?;
+    let mut pb = deviate(b, &ta, h, tol, cap, each, stop)?;
     let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
     let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
-    let mut pts = sided(pa.off, b, true, each);
-    pts.extend(sided(pb.off, a, false, each));
+    let mut pts = sided(pa.off, b, true, each, stop)?;
+    pts.extend(sided(pb.off, a, false, each, stop)?);
     // Samples on one surface are at most `h` apart, and the two surfaces at a region's rim come
     // within the tolerance of each other: cells of that size keep a region together.
     let cell = h.max(3.0 * tol).max(1e-6);
@@ -847,7 +918,7 @@ pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison
         faces: [Vec<(u32, f64)>; 2],
         weight: f64,
     }
-    let mut found: Vec<Found> = clusters(&pts, cell)
+    let mut found: Vec<Found> = clusters(&pts, cell, stop)?
         .iter()
         .filter_map(|g| {
             let first = pts.get(*g.first()?)?;
@@ -887,10 +958,17 @@ pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison
     found.sort_by(|x, y| y.weight.total_cmp(&x.weight).then(y.max.total_cmp(&x.max)));
     let unlisted = found.len().saturating_sub(o.max_regions);
     found.truncate(o.max_regions);
-    let measured = gather(found.len(), each, |i| {
-        let f = found.get(i)?;
-        region_volume([&ta, &tb], &f.bbox.inflated(cell), f.side, o.max_lines)
-    });
+    let measured = gather(found.len(), each, stop, |i| {
+        let res = match found.get(i) {
+            Some(f) => region_volume([&ta, &tb], &f.bbox.inflated(cell), f.side, o.max_lines, stop),
+            None => VolumeResult::OverWork,
+        };
+        match res {
+            VolumeResult::Cancelled => None,
+            VolumeResult::OverWork => Some(None),
+            VolumeResult::Done(v) => Some(Some(v)),
+        }
+    })?;
     let mut regions: Vec<Region> = found
         .into_iter()
         .zip(measured)
@@ -918,7 +996,7 @@ pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison
         .collect();
     let key = |r: &Region| if r.volume.is_finite() { r.volume } else { -1.0 };
     regions.sort_by(|x, y| key(y).total_cmp(&key(x)).then(y.max_deviation.total_cmp(&x.max_deviation)));
-    Comparison { a_to_b, b_to_a, regions, unlisted, spacing: h, face_area }
+    Some(Comparison { a_to_b, b_to_a, regions, unlisted, spacing: h, face_area })
 }
 
 #[cfg(test)]

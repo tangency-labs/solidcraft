@@ -36,24 +36,50 @@ pub struct ButtonSize {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelSize {
     pub buttons: Vec<ButtonSize>,
+    /// The last button is the small-icon ribbon's gallery, which stays while the large buttons go
+    /// to the drop-down. Off: any gallery is an ordinary last button, the first to go.
+    pub gallery: bool,
 }
 
-/// Where [`fit`] put a panel: its first buttons and their individual fitted widths.
+/// Where [`fit`] put a panel: how many of its buttons show and their individual fitted widths.
+/// A panel with a gallery keeps it while it hands its large buttons to the drop-down, so `shown`
+/// then counts the first `shown - 1` large buttons and the gallery.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub fit: Fit,
     pub shown: usize,
     pub widths: Vec<f32>,
+    pub gallery: bool,
 }
 
 impl Plan {
     /// Every button at its full width.
     pub fn full(panel: &PanelSize) -> Self {
-        Self { fit: Fit::Buttons, shown: panel.buttons.len(), widths: panel.buttons.iter().map(|b| b.width).collect() }
+        Self { fit: Fit::Buttons, shown: panel.buttons.len(), widths: panel.buttons.iter().map(|b| b.width).collect(), gallery: panel.gallery }
     }
 
     fn more() -> Self {
-        Self { fit: Fit::More, shown: 0, widths: Vec::new() }
+        Self { fit: Fit::More, shown: 0, widths: Vec::new(), gallery: false }
+    }
+
+    /// The gallery is on the toolbar: with at least one large button, or on its own (`shown` 1).
+    pub fn gallery_shown(&self) -> bool {
+        self.gallery && self.fit == Fit::Buttons && self.shown >= 1
+    }
+
+    /// The widths of the buttons on the toolbar, in order (the gallery last).
+    pub fn visible(&self) -> Vec<f32> {
+        if self.fit != Fit::Buttons {
+            return Vec::new();
+        }
+        let mut out: Vec<f32> = self.widths.iter().copied().take(self.shown).collect();
+        if self.gallery_shown()
+            && self.shown < self.widths.len()
+            && let (Some(slot), Some(gallery)) = (out.last_mut(), self.widths.last())
+        {
+            *slot = *gallery;
+        }
+        out
     }
 
     /// The panel's width on the toolbar (0 in the » menu).
@@ -61,7 +87,7 @@ impl Plan {
         match self.fit {
             Fit::More => 0.0,
             Fit::Collapsed => COLLAPSED_WIDTH,
-            Fit::Buttons => panel_width(self.widths.get(..self.shown).unwrap_or_default()),
+            Fit::Buttons => panel_width(&self.visible()),
         }
     }
 }
@@ -84,6 +110,10 @@ pub const ICON_GROUP_HEIGHT: f32 = 62.0;
 pub const BUTTON_GAP: f32 = 3.0;
 pub const BUTTON_MIN_WIDTH: f32 = 54.0;
 pub const BUTTON_MAX_WIDTH: f32 = 76.0;
+/// How wide a button may grow for a one-word label wider than [`BUTTON_MAX_WIDTH`]
+/// ("Interference", "Perpendicular", German "Schnittansicht"), so the word shows whole instead of
+/// cut with an ellipsis (#9083). A label that can wrap still wraps at [`BUTTON_MAX_WIDTH`].
+pub const BUTTON_WORD_MAX_WIDTH: f32 = 100.0;
 pub const BUTTON_LABEL_PADDING: f32 = 10.0;
 /// Where a button's label starts below the button's top edge, under its icon.
 pub const BUTTON_LABEL_TOP: f32 = 32.0;
@@ -96,8 +126,9 @@ pub const MORE_ROOM: f32 = 40.0;
 
 /// Fit panels into `room`, giving up as little as it takes, one small step at a time:
 /// 1. buttons narrow from their measured label widths to their minimum, wrapping and truncating;
-/// 2. panels hand their last buttons to their drop-down one at a time, the panel showing the
-///    most buttons first (the rightmost of equals), down to one button (collapsed);
+/// 2. panels hand their last large buttons to their drop-down one at a time, the panel showing
+///    the most buttons first (the rightmost of equals), keeping their galleries and one large
+///    button beside them; then the galleries go, then panels collapse to one button;
 /// 3. the last panels go into the » menu, and any room that frees goes back to buttons.
 ///
 /// Each removal frees at most one button (or the fixed-width constraint gallery), so the toolbar
@@ -133,7 +164,7 @@ fn shrink(panels: &[PanelSize], room: f32) -> Option<Vec<Plan>> {
     }
     // 1. Narrow together in one-pixel steps, keeping each button's measured width until it
     // reaches its minimum. The gallery's minimum equals its full width.
-    for reduction in 1..=((BUTTON_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
+    for reduction in 1..=((BUTTON_WORD_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
         for (plan, panel) in plans.iter_mut().zip(panels) {
             for (width, button) in plan.widths.iter_mut().zip(&panel.buttons) {
                 *width = (button.width - reduction as f32).max(button.min_width);
@@ -144,17 +175,17 @@ fn shrink(panels: &[PanelSize], room: f32) -> Option<Vec<Plan>> {
         }
     }
     // 2. One button at a time into the drop-downs: from the panel showing the most (the
-    // rightmost of equals), down to one button each.
+    // rightmost of equals), down to one button each. Galleries stay while any large button can go.
     while used(&plans) > room {
-        let pick = plans
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.fit == Fit::Buttons && (p.shown > 1 || p.width() > COLLAPSED_WIDTH))
-            .max_by(|(i, a), (j, b)| a.shown.cmp(&b.shown).then(i.cmp(j)));
+        let candidates = || plans.iter().enumerate().filter(|(_, p)| p.fit == Fit::Buttons && (p.shown > 1 || p.width() > COLLAPSED_WIDTH));
+        let most = |(i, a): &(usize, &Plan), (j, b): &(usize, &Plan)| a.shown.cmp(&b.shown).then(i.cmp(j));
+        let pick = candidates().filter(|(_, p)| !p.gallery_shown() || p.shown > 2).max_by(most).or_else(|| candidates().max_by(most));
         let (i, _) = pick?;
         if let Some(p) = plans.get_mut(i) {
+            // The last large button goes before the gallery does: the gallery alone, then collapsed.
+            let gallery_alone = p.gallery && p.shown == 2 && p.widths.len() > 1;
             p.shown = p.shown.saturating_sub(1).max(1);
-            if p.shown == 1 {
+            if p.shown == 1 && !gallery_alone {
                 p.fit = Fit::Collapsed;
             }
         }
@@ -171,6 +202,72 @@ pub fn gallery_columns(labels: bool, cells: usize) -> usize {
     if labels { cells.div_ceil(2).max(3) } else { cells.max(6) }
 }
 
+/// Rows of the small-icon ribbon's galleries under labelled buttons, filled column by column.
+pub const SMALL_ICON_ROWS: usize = 3;
+
+/// How far (points) the pointer must move from where a ribbon button was pressed before the press
+/// drags the button. A press released on its button nearer than this runs it however long it was
+/// held: egui takes a press held a moment, or moved a few points, for a drag and reports no click,
+/// which lost slow or slightly moving clicks.
+pub const REORDER_START: f32 = 10.0;
+
+/// Whether the press on `resp` ran it: egui's click, or a press egui took for a drag that was
+/// released on it before it moved [`REORDER_START`]. Call it every frame the button is drawn: it
+/// keeps how far each press has moved.
+pub fn pressed(resp: &egui::Response) -> bool {
+    let key = resp.id.with("ribbon_press_travel");
+    if resp.dragged() {
+        let travel = resp.total_drag_delta().map_or(0.0, egui::Vec2::length);
+        let far = resp.ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0).max(travel);
+        resp.ctx.data_mut(|d| d.insert_temp(key, far));
+    }
+    if resp.clicked() {
+        return true;
+    }
+    if resp.drag_stopped() {
+        let far = resp.ctx.data_mut(|d| d.remove_temp::<f32>(key)).unwrap_or(f32::INFINITY);
+        let over = resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.interact_rect.contains(p));
+        return far < REORDER_START && over;
+    }
+    false
+}
+
+/// The width of a gallery of `cells` cells. The standard ribbon's has two rows of at least three
+/// with labels (one row of at least six without); `small_icons` galleries are three rows high
+/// (one without labels) and only as wide as their cells.
+pub fn gallery_width(cells: usize, labels: bool, small_icons: bool) -> f32 {
+    if small_icons {
+        let rows = if labels { SMALL_ICON_ROWS } else { 1 };
+        cells.div_ceil(rows).max(1) as f32 * 26.0 - 2.0
+    } else if labels {
+        GALLERY_WIDTH + gallery_columns(true, cells).saturating_sub(3) as f32 * 27.0
+    } else {
+        gallery_columns(false, cells) as f32 * 27.0
+    }
+}
+
+/// Cell `index` of a gallery whose top left corner is `at` (the group's top).
+pub fn gallery_cell(at: Pos2, index: usize, labels: bool, small_icons: bool) -> Rect {
+    let (column, line, offset, step) = if small_icons {
+        let rows = if labels { SMALL_ICON_ROWS } else { 1 };
+        (index / rows, index % rows, if labels { 3.0 } else { 10.0 }, vec2(26.0, 21.0))
+    } else if !labels {
+        (index, 0, 6.0, vec2(27.0, 23.0))
+    } else if index < 6 {
+        // The default six keep their 3 x 2 places; pinned ones fill further columns top to bottom.
+        (index % 3, index / 3, 6.0, vec2(27.0, 23.0))
+    } else {
+        (3 + (index - 6) / 2, (index - 6) % 2, 6.0, vec2(27.0, 23.0))
+    };
+    Rect::from_min_size(at + vec2(column as f32 * step.x, offset + line as f32 * step.y), vec2(24.0, 20.0))
+}
+
+/// The label row under a group's buttons; the small-icon ribbon's is lower, leaving room for
+/// three rows of cells.
+pub fn section_height(small_icons: bool) -> f32 {
+    if small_icons { 16.0 } else { SECTION_HEIGHT }
+}
+
 /// Choose at most two lines at spaces or after `/`, then truncate each line at
 /// Unicode character boundaries. An oversized word stays on one line with an ellipsis.
 pub fn button_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<String> {
@@ -179,22 +276,45 @@ pub fn button_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Str
     // so a shortened line loses characters on the left, where the ellipsis then goes.
     let rtl = solidcraft_ui_text::bidi::has_rtl(label);
     for line in &mut lines {
-        if label_width(painter, line) > width {
-            while !line.is_empty() {
-                if rtl {
-                    line.remove(0);
-                } else {
-                    line.pop();
-                }
-                let shortened = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-                if label_width(painter, &shortened) <= width {
-                    break;
-                }
-            }
-            *line = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-        }
+        *line = shortened(line, width, rtl, |text| label_width(painter, text));
     }
     lines
+}
+
+/// `line` as it fits in `width` by `measure`: whole, or cut at Unicode character boundaries with
+/// an ellipsis where the cut is (on the left of a right-to-left line, which comes in display
+/// order).
+fn shortened(line: &str, width: f32, rtl: bool, measure: impl Fn(&str) -> f32) -> String {
+    if measure(line) <= width {
+        return line.to_owned();
+    }
+    let mut line = line.to_owned();
+    let cut = |line: &str| if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
+    while !line.is_empty() {
+        if rtl {
+            line.remove(0);
+        } else {
+            line.pop();
+        }
+        if measure(&cut(&line)) <= width {
+            break;
+        }
+    }
+    cut(&line)
+}
+
+/// The room a group's name keeps beside it for its drop-down arrow.
+const SECTION_ARROW_ROOM: f32 = 12.0;
+
+/// A group's name as it is drawn in a label row `room` wide: whole when it fits beside its arrow
+/// (the exit group has none), otherwise shortened with an ellipsis, so it never runs past the
+/// group's edges (#31460). Measured in the semibold face the name takes when hovered or open, so
+/// hovering never changes where it is cut.
+pub fn section_label(painter: &egui::Painter, label: &str, room: f32, arrow: bool) -> String {
+    let font = crate::type_face::semibold(solidcraft_theme::Tokens::get().font_caption);
+    let room = (room - if arrow { SECTION_ARROW_ROOM } else { 0.0 }).max(0.0);
+    let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x;
+    shortened(label, room, solidcraft_ui_text::bidi::has_rtl(label), measure)
 }
 
 pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
@@ -209,10 +329,18 @@ pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
     painter.layout_job(job).size().x
 }
 
+/// A button's width for `label`: its lines wrapped at [`BUTTON_MAX_WIDTH`], or up to
+/// [`BUTTON_WORD_MAX_WIDTH`] for a single word that has nowhere to wrap.
 pub fn button_width(painter: &egui::Painter, label: &str) -> f32 {
     let widest =
         label_lines(painter, label, BUTTON_MAX_WIDTH - BUTTON_LABEL_PADDING).iter().map(|line| label_width(painter, line)).fold(0.0_f32, f32::max);
-    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, BUTTON_MAX_WIDTH)
+    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, button_max_width(label))
+}
+
+/// The widest a button for `label` may be: [`BUTTON_WORD_MAX_WIDTH`] for one word (no space,
+/// slash or line break to wrap at), otherwise [`BUTTON_MAX_WIDTH`].
+pub fn button_max_width(label: &str) -> f32 {
+    if label.trim().chars().any(|c| c.is_whitespace() || c == '/') { BUTTON_MAX_WIDTH } else { BUTTON_WORD_MAX_WIDTH }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -383,6 +511,8 @@ pub struct Row<'a> {
     pub groups: Vec<Group<'a>>,
     /// Buttons carry their labels (taller buttons, wider cells).
     pub labels: bool,
+    /// Galleries are three rows of small icons, filled column by column, over a lower label row.
+    pub small_icons: bool,
     /// The active tab's accent: pressed buttons, open and running labels.
     pub accent: TabAccent,
     /// The last group leaves the mode (Finish): room is always kept for it, it never collapses,
@@ -584,6 +714,14 @@ fn handle(prefix: &str, key: &str) -> String {
     format!("{prefix}{key}")
 }
 
+/// The side of a button's icon: the room around it, so the icon reads at a glance (#22061). 28
+/// points above a label, where the icon, centred 16 points down, ends where a two-line label
+/// (raised to fit the button, [`label_top`]) starts, and 32 points in an icon-only button, which
+/// fits its 36 points of height. The exit button takes the same room as the others.
+pub fn button_icon_side(labels: bool) -> f32 {
+    if labels { 28.0 } else { 32.0 }
+}
+
 /// Draws the groups in `rect`, fitting them to its width. Overflow groups are shared menu
 /// definitions; `more_items` may provide entries in place of each group's default commands.
 pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut(usize) -> Option<Vec<crate::Item>>) -> Out {
@@ -593,14 +731,6 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
     let h = &row.handles;
     let button_height = if labels { BUTTON_HEIGHT } else { ICON_BUTTON_HEIGHT };
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
-    // Pinned constraints join the grid, which widens a column at a time beyond its default six.
-    let gallery_width = |cells: usize| {
-        if labels {
-            GALLERY_WIDTH + gallery_columns(true, cells).saturating_sub(3) as f32 * 27.0
-        } else {
-            gallery_columns(false, cells) as f32 * 27.0
-        }
-    };
     let (top, right) = (rect.top(), rect.right());
     let mut px = rect.left();
     let sizes: Vec<PanelSize> = row
@@ -609,10 +739,11 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         .map(|g| {
             let mut buttons: Vec<ButtonSize> = g.buttons.iter().map(|b| b.size).collect();
             if !g.cells.is_empty() {
-                let width = gallery_width(g.cells.len());
+                // Pinned constraints join the gallery, which widens a column at a time.
+                let width = gallery_width(g.cells.len(), labels, row.small_icons);
                 buttons.push(ButtonSize { width, min_width: width });
             }
-            PanelSize { buttons }
+            PanelSize { buttons, gallery: row.small_icons && !g.cells.is_empty() }
         })
         .collect();
     // The exit group follows the last group and always keeps its room, so it stays reachable at
@@ -649,9 +780,11 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             px = right - exit_width;
             painter.line_segment([pos2(px, top), pos2(px, rect.bottom() - 1.0)], t.tertiary_border(t.border));
         }
-        let button_widths = &plan.widths;
-        let drawn = if collapsed { 0 } else { plan.shown.min(button_widths.len()) };
-        let cells = !collapsed && drawn > group.buttons.len();
+        let button_widths = plan.visible();
+        let drawn = if collapsed { 0 } else { button_widths.len() };
+        // The gallery keeps its place while large buttons go to the drop-down.
+        let cells = !collapsed && (plan.gallery_shown() || (!group.cells.is_empty() && drawn == plan.widths.len()));
+        let large_drawn = drawn.saturating_sub(usize::from(cells));
         // Buttons narrower than the group's minimum width (a one-button group) are centred.
         let buttons_width = button_widths.iter().take(drawn).sum::<f32>() + drawn.saturating_sub(1) as f32 * BUTTON_GAP;
         let inset = if drawn == 0 { 0.0 } else { ((width - 8.0 - buttons_width) / 2.0).max(0.0).floor() };
@@ -688,7 +821,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             }
         }
         let mut button_x = bx;
-        for (bi, (b, button_width)) in group.buttons.iter().zip(button_widths.iter().copied()).take(drawn).enumerate() {
+        for (bi, (b, button_width)) in group.buttons.iter().zip(button_widths.iter().copied()).take(large_drawn).enumerate() {
             let whole = Rect::from_min_size(pos2(button_x, top + 2.0), vec2(button_width, button_height));
             button_x += button_width + BUTTON_GAP;
             let mut br = whole;
@@ -738,7 +871,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 paint_reveal(&painter, whole, &accent, r.strength, true);
                 solidcraft_ui_registry::publish_rect(h.reveal, whole);
             }
-            let side = if exit { 30.0 } else { 26.0 };
+            let side = button_icon_side(labels);
             let icon_rect =
                 Rect::from_center_size(pos2(br.center().x, whole.top() + if labels { 16.0 } else { button_height / 2.0 }), vec2(side, side));
             crate::tint::button(&painter, whole, t.radius_sm, t.toolbar, b.enabled);
@@ -746,7 +879,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             if !b.app_paints {
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && b.enabled, b.name));
             }
-            if resp.clicked() && b.enabled {
+            if pressed(&resp) && b.enabled {
                 out.actions.push(Action::Run { id: b.run.to_string(), rect: whole, place: Place::Button });
             }
             let mut drawn_button = Drawn { group: gi, index: bi, cell: false, whole, rect: br, response: resp, split: None, deferred: None };
@@ -814,15 +947,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 t.toolbar.lerp_to_gamma(t.border, 0.5),
             );
             for (index, c) in group.cells.iter().enumerate() {
-                // The default six keep their 3 x 2 places; pinned ones fill further columns top to bottom.
-                let (column, line) = if !labels {
-                    (index, 0)
-                } else if index < 6 {
-                    (index % 3, index / 3)
-                } else {
-                    (3 + (index - 6) / 2, (index - 6) % 2)
-                };
-                let cell = Rect::from_min_size(pos2(button_x + column as f32 * 27.0, top + 6.0 + line as f32 * 23.0), vec2(24.0, 20.0));
+                let cell = gallery_cell(pos2(button_x, top), index, labels, row.small_icons);
                 let resp = ui.interact(cell, ui.scope_id().with(("cmd", c.id)), Sense::click_and_drag());
                 let (fill, stroke) = if c.pressed {
                     if accent.color == t.accent {
@@ -849,7 +974,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 if resp.secondary_clicked() {
                     out.actions.push(Action::Menu { id: c.id.to_string(), at: resp.interact_pointer_pos().unwrap_or(cell.left_bottom()) });
                 }
-                if resp.clicked() && c.enabled {
+                if pressed(&resp) && c.enabled {
                     out.actions.push(Action::Run { id: c.id.to_string(), rect: cell, place: Place::Cell });
                 }
                 drag_onto(&painter, &resp, c.id, None, gi, &mut out.actions);
@@ -860,8 +985,8 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         // card's bottom edge, so the highlight is CARD_INSET from the card's bottom edge (and
         // from its left edge in the first group): its corner is concentric with the card's.
         let lr = Rect::from_min_size(
-            pos2(px + CARD_INSET, top + group_height - SECTION_HEIGHT - (CARD_INSET - 1.0)),
-            vec2((width - 2.0 * CARD_INSET).max(0.0), SECTION_HEIGHT),
+            pos2(px + CARD_INSET, top + group_height - section_height(row.small_icons) - (CARD_INSET - 1.0)),
+            vec2((width - 2.0 * CARD_INSET).max(0.0), section_height(row.small_icons)),
         );
         let lresp = ui.interact(lr, ui.scope_id().with(("panel", group.key)), Sense::click());
         solidcraft_ui_registry::publish_handle(&handle(h.section, group.key), lr.center());
@@ -870,7 +995,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         let drawn_ids: Vec<&str> = group
             .buttons
             .iter()
-            .take(drawn)
+            .take(large_drawn)
             .flat_map(|b| if b.covers.is_empty() { vec![b.id] } else { b.covers.to_vec() })
             .chain(group.cells.iter().filter(|_| cells).map(|c| c.id))
             .collect();
@@ -891,9 +1016,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         }
         let open = group.open || hidden_running;
         let font = if open || hot { crate::type_face::semibold(t.font_caption) } else { FontId::proportional(t.font_caption) };
-        let label_width = painter.layout_no_wrap(group.label.to_string(), font, t.text_dim).size().x;
+        let label = section_label(&painter, group.label, lr.width(), !exit);
+        let label_width = painter.layout_no_wrap(label.clone(), font, t.text_dim).size().x;
         let ink = if open { accent.ink } else { t.text_dim };
-        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), group.label, t.font_caption, ink, open || hot);
+        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), &label, t.font_caption, ink, open || hot);
         if !exit {
             dropdown_arrow(&painter, pos2(lr.center().x + label_width / 2.0 + 1.0, lr.center().y + 0.5), ink);
         }
@@ -921,7 +1047,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             label_response: lresp,
             collapsed,
             trimmed,
-            buttons: drawn.min(group.buttons.len()),
+            buttons: large_drawn,
             cells,
             slots,
             hot: group.enabled && !exit && (hot || collapsed_hovered),
@@ -1023,6 +1149,8 @@ pub struct Tabs<'a> {
     pub menu_open_from: &'a dyn Fn(Rect) -> bool,
     /// Room kept at the right for the search field (0: the field is elsewhere).
     pub search_width: f32,
+    /// The search field folds to its magnifier when the tabs need its room (a small window).
+    pub fold_search: bool,
     /// Buttons after the search field.
     pub buttons: Vec<TabButton<'a>>,
     /// The ribbon is a floating card: rounder tabs, concentric with its corners.
@@ -1068,7 +1196,10 @@ pub struct TabStyle {
 pub fn tab_style(t: &Tokens, accent: TabAccent, contextual: bool, active: bool, hovered: bool) -> TabStyle {
     let idle = if hovered { t.hover } else { Color32::TRANSPARENT };
     let (fill, ink, outline) = match (contextual, active) {
-        (true, true) => (accent.color, accent.on_fill(t), Color32::TRANSPARENT),
+        (true, true) => {
+            let (fill, ink) = accent.pill(t);
+            (fill, ink, Color32::TRANSPARENT)
+        }
         (true, false) => (idle, t.text, accent.color),
         (false, true) => (accent.soft, accent.ink, Color32::TRANSPARENT),
         (false, false) => (idle, t.text, Color32::TRANSPARENT),
@@ -1099,9 +1230,16 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
     let corner = if row_data.floating { t.radius_lg.saturating_sub(inset as u8).max(t.radius_sm / 2) } else { t.control_radius.saturating_sub(1) };
     let button_widths: Vec<f32> = row_data.buttons.iter().map(|b| tab_width(ui, b.label)).collect();
     let buttons_width = if row_data.buttons.is_empty() { 0.0 } else { button_widths.iter().sum::<f32>() + 2.0 * t.space_2 };
+    // The field gives its room to the tabs, down to its magnifier, when they would scroll.
+    let tab_room = row.width() - 2.0 * inset - row_data.search_width - 6.0 - buttons_width;
+    let search_width = if row_data.fold_search && row_data.search_width > 0.0 && tabs_width > tab_room {
+        crate::CommandSearch::compact_width(TAB_ROW_HEIGHT - 2.0 * inset).min(row_data.search_width)
+    } else {
+        row_data.search_width
+    };
     let search = Rect::from_min_size(
-        pos2(row.right() - row_data.search_width - inset - buttons_width, row.top() + inset),
-        vec2(row_data.search_width, TAB_ROW_HEIGHT - 2.0 * inset),
+        pos2(row.right() - search_width - inset - buttons_width, row.top() + inset),
+        vec2(search_width, TAB_ROW_HEIGHT - 2.0 * inset),
     );
     let mut actions = Vec::new();
     let mut x = search.right() + t.space_2;
@@ -1125,7 +1263,7 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
         d.insert_temp(id, state);
         changed
     });
-    let end = if row_data.search_width > 0.0 { search.left() - 6.0 } else { row.right() - inset };
+    let end = if search_width > 0.0 { search.left() - 6.0 } else { row.right() - inset };
     let span = Rect::from_min_max(row.left_top() + vec2(inset, 0.0), pos2(end.max(row.left() + inset), row.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(span), |ui| {
         ui.set_clip_rect(span);
@@ -1210,11 +1348,14 @@ pub fn dragging(ctx: &egui::Context) -> bool {
     egui::DragAndDrop::has_payload_of_type::<DragPayload>(ctx)
 }
 
-/// A row button's or cell's part in dragging: it starts a drag, shows where a command dragged
-/// over a button (`marker`: its rect) goes, and takes one dropped on it.
+/// A row button's or cell's part in dragging: once its press has moved [`REORDER_START`] it starts
+/// a drag, shows where a command dragged over a button (`marker`: its rect) goes, and takes one
+/// dropped on it.
 fn drag_onto(painter: &egui::Painter, resp: &egui::Response, id: &str, marker: Option<Rect>, group: usize, actions: &mut Vec<Action>) {
-    if resp.drag_started() {
-        resp.dnd_set_drag_payload(DragPayload { id: id.to_string(), from_menu: false });
+    if resp.dragged() && !dragging(&resp.ctx) && resp.total_drag_delta().is_some_and(|d| d.length() >= REORDER_START) {
+        // Not `dnd_set_drag_payload`, which only takes it on the frame egui starts the drag: this
+        // one starts later, once the press has moved far enough.
+        egui::DragAndDrop::set_payload(&resp.ctx, DragPayload { id: id.to_string(), from_menu: false });
     }
     if let Some(at) = marker
         && let Some(dragged) = resp.dnd_hover_payload::<DragPayload>()

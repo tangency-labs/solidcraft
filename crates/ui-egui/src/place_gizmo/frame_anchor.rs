@@ -20,12 +20,13 @@
 //! no option. The handles are published as `frame_anchor:<anchor>`, `frame_anchor:position`,
 //! `frame_anchor:arrow_a`, `frame_anchor:arrow_b` and `frame_anchor:rotate` for `ui.handles`.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, vec2};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{Anchor, SectionView};
 use solidcraft_engine::doc::{Document, ModelState};
@@ -329,13 +330,14 @@ fn set_anchor(d: &mut Dialog, index: usize) {
         m.anchor = index;
         m.offset = Default::default();
         m.locate = None;
+        m.from_anchor = None;
     }
     d.error = None;
 }
 
 /// Move the section `off` (Offset A and B, mm) from its anchor: the offsets marked in `write`
 /// written as lengths (the others kept as typed) and `locate` with them, so the section is drawn
-/// there at once. Nothing past the largest profile; true when written.
+/// there at once. Nothing for an offset too large; true when written.
 fn set_offset(app: &SolveApp, d: &mut Dialog, view: &SectionView, off: [f64; 2], write: [bool; 2]) -> bool {
     let Kind::Frame(m) = &mut d.kind else { return false };
     let Some(at) = locate_for(view, m.anchor, off) else { return false };
@@ -345,17 +347,18 @@ fn set_offset(app: &SolveApp, d: &mut Dialog, view: &SectionView, off: [f64; 2],
         }
     }
     m.locate = Some(at);
+    m.from_anchor = Some(off);
     d.error = None;
     true
 }
 
-/// An offset's text in mm (empty is 0), none while it is not a length within the largest profile.
+/// An offset's text in mm (empty is 0), none while it is not a length the engine takes.
 fn offset_value(app: &SolveApp, text: &str) -> Option<f64> {
     let text = text.trim();
     if text.is_empty() {
         return Some(0.0);
     }
-    crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| solidcraft_engine::doc::frame::within_profile_size(*v))
+    crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| solidcraft_engine::doc::frame::within_offset(*v))
 }
 
 /// `v` rounded to a millionth, so a value at the press plus whole steps reads as typed plus the
@@ -420,7 +423,7 @@ impl Moved {
     const NONE: Moved = Moved { turn: 0.0, shift: [0.0, 0.0] };
 
     fn apply(&self, at: Vec2, p: Vec2) -> Vec2 {
-        let (c, s) = (self.turn.cos(), self.turn.sin());
+        let (c, s) = (self.turn.det_cos(), self.turn.det_sin());
         let (dx, dy) = (p.x - at.x, p.y - at.y);
         Vec2::new(at.x + dx * c - dy * s + self.shift[0], at.y + dx * s + dy * c + self.shift[1])
     }
@@ -493,7 +496,7 @@ fn turn_of(sh: &Shown, proj: &Proj) -> Option<Turn> {
 /// out from the circle and `t_px` along it (screen points), as [`ring`] takes it.
 fn arc_point(view: &SectionView, proj: &Proj, arc: Turn, a: f64, r_px: f32, t_px: f32) -> Option<Pos2> {
     let (r, t) = (arc.radius + f64::from(r_px) * arc.per_px, f64::from(t_px) * arc.per_px);
-    let (c, s) = (a.cos(), a.sin());
+    let (c, s) = (a.det_cos(), a.det_sin());
     proj.to_screen(view.world(Vec2::new(view.at.x + r * c - t * s, view.at.y + r * s + t * c)))
 }
 
@@ -607,11 +610,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
             }
             Target::Arrow(i) => {
                 if let (Some(slot), Some(id), Some(Some(a))) = (arrow_hits.get_mut(i), arrow_ids.get(i), arrows.get(i)) {
-                    *slot = Some(ui.interact(arrow_area(a), *id, egui::Sense::drag()));
+                    *slot = Some(motion::handle(ui, arrow_area(a), *id, egui::Sense::drag()));
                 }
             }
-            Target::Rotate => rotate = Some(ui.interact(press_area(at), rotate_id, egui::Sense::drag())),
-            Target::Marker => marker = Some(ui.interact(press_area(at), marker_id, egui::Sense::drag())),
+            Target::Rotate => rotate = Some(motion::handle(ui, press_area(at), rotate_id, egui::Sense::drag())),
+            Target::Marker => marker = Some(motion::handle(ui, press_area(at), marker_id, egui::Sense::drag())),
         }
     }
     if marker.iter().chain(arrow_hits.iter().flatten()).chain(rotate.iter()).any(egui::Response::dragged) {
@@ -813,7 +816,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         crate::scenario::publish_handle(handle, a.grip);
         DRAWN.with(|h| h.borrow_mut().push(a.grip));
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr_by_id(tip));
+            r.clone().backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), app.tr_by_id(tip)));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move });
@@ -843,7 +846,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
             }
         }
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr(ROTATE_TIP));
+            r.clone().backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), app.tr(ROTATE_TIP)));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });

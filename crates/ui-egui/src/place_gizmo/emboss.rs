@@ -31,7 +31,8 @@
 //! The landing on a wall repeats what the kernel's `emboss_project_face` and its wrap do
 //! (`laid`, `wall_frame`); `emboss_tests.rs` holds it to what the build makes.
 
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{FeatureKind, ProfileSel, SolvedSketch};
@@ -121,7 +122,7 @@ impl Picked {
             Onto::Flat { lies, .. } => lies.intersect_ray(from, self.plane.normal()).map(|on| (on, lies.normal())),
             Onto::Wall { unrolled, radius, .. } => {
                 let across = unrolled.to_local(from);
-                let (sin, cos) = (across.x / radius).sin_cos();
+                let (sin, cos) = (across.x / radius).det_sin_cos();
                 let out = unrolled.normal() * cos + unrolled.x * sin;
                 Some((unrolled.origin + unrolled.y * across.y + out * *radius, out))
             }
@@ -171,7 +172,7 @@ impl Picked {
 
     /// The way the profiles' x runs in the sketch.
     fn x(&self) -> Vec2 {
-        Vec2::new(self.angle.cos(), self.angle.sin())
+        Vec2::new(self.angle.det_cos(), self.angle.det_sin())
     }
 
     /// The way it runs on the model: from where a point a little before the middle is built to
@@ -365,7 +366,8 @@ fn read(app: &SolveApp, text: &str, kind: ValueKind) -> f64 {
 /// left by half a step keeps its text, a typed value or an expression: the profiles have not
 /// moved that way.
 fn write_length(app: &SolveApp, field: &mut String, mm: f64) {
-    let (doc, step) = (&app.session.doc, crate::canvas::snap_step(app.cam.half_height()));
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, 0.0);
+    let (doc, step) = (&app.session.doc, crate::canvas::snap_step(app.cam.half_height(), grid_ctx));
     let free = crate::tool_modifiers::manipulator_free();
     if (read(app, field, ValueKind::Length) - mm).abs() < step * if free { STILL } else { 0.5 } {
         return;

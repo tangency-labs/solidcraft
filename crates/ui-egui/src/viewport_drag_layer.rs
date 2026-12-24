@@ -6,6 +6,11 @@
 //! moved on the GPU by the drag's motion, and the rest of the model stays as it was, so a step
 //! meshes, builds and uploads no geometry. The model scene is whole again as soon as anything
 //! else changes: the move captured, the design edited, a section, an analysis or isocurves shown.
+//!
+//! A part dragged in Assemble mode is drawn the same way (#35177): its drag places the component
+//! in the design at every step (one undo step for the whole drag), so the design is that step's
+//! while the bodies are the ones the drag began with, moved by one rigid motion. On a 426-part
+//! imported assembly the whole scene built at each step held the drag to about 6 frames a second.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -24,8 +29,8 @@ const SAME_MOVE: f64 = 1e-7;
 /// display refinement ([`super::base_scene_key`]: a layer keeps the refinement it began with).
 #[derive(Clone)]
 pub(crate) struct SceneWorld {
-    world: Arc<ModelState>,
-    doc: Arc<Document>,
+    pub(super) world: Arc<ModelState>,
+    pub(super) doc: Arc<Document>,
     base: u64,
 }
 
@@ -49,8 +54,21 @@ pub(crate) struct DragLayer {
 
 /// A whole model scene was built from the world shown now: a drag starting next draws from it.
 pub(super) fn whole_scene_built(app: &mut SolveApp) {
-    app.viewport.scene_world =
-        Some(SceneWorld { world: crate::open_meshing::shown_world(app), doc: app.session.doc.clone(), base: super::base_scene_key(app) });
+    let world = crate::open_meshing::shown_world(app);
+    let base = layer_base(app, &world);
+    app.viewport.scene_world = Some(SceneWorld { world, doc: app.session.doc.clone(), base });
+}
+
+/// The view a layer is drawn in: [`super::base_scene_key`] and the colouring of the Components
+/// and Surface Types views, which the whole scene's key holds beside it and which Assemble mode
+/// lets a command switch while a part is dragged (#35185 review). Without it a layer built
+/// before the switch went on drawing the old colours until the part was let go.
+fn layer_base(app: &SolveApp, world: &Arc<ModelState>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    super::base_scene_key(app, world).hash(&mut h);
+    app.session.colored_components.hash(&mut h);
+    app.session.surface_types.hash(&mut h);
+    h.finish()
 }
 
 /// Follow a component's drag: whether this frame draws it as a layer.
@@ -70,6 +88,8 @@ pub(super) fn follow(app: &mut SolveApp) -> bool {
 /// again.
 pub(super) fn holds_pointer(app: &SolveApp, layered: bool, manipulator_dragging: bool) -> bool {
     let move_layer = crate::dialogs_move::drawn_as_layer(app) && (manipulator_dragging || crate::dialogs_move::dragging(app));
+    // (a part dragged in Assemble mode keeps picking under the pointer, as on main: holding the
+    // pointer there would change a default, #35185 review)
     ((layered && manipulator_dragging) || move_layer) && !app.preferences.move_drag_highlights
 }
 
@@ -81,13 +101,17 @@ fn transform(delta: &Mat) -> [[f32; 4]; 4] {
 /// being captured, and no section, analysis or isocurve is shown (their outlines, colours and
 /// curves follow the bodies' places).
 fn drawable(app: &SolveApp) -> bool {
-    app.viewport.gpu.is_some() && !app.session.pending_moves.is_empty() && plain(app)
+    app.viewport.gpu.is_some() && (!app.session.pending_moves.is_empty() || crate::occurrence_drag::owns_design(app)) && plain(app)
 }
 
-/// No section, analysis or isocurve is shown (their outlines, colours and curves follow the
-/// bodies' places, which a layer moves on the GPU alone).
+/// No section, analysis, isocurve or control net is shown (their outlines, colours and curves
+/// follow the bodies' places, which a layer moves on the GPU alone).
 fn plain(app: &SolveApp) -> bool {
-    app.session.analysis.is_none() && app.session.continuity.is_empty() && app.session.isocurves.is_empty() && super::section_planes(app).is_empty()
+    app.session.analysis.is_none()
+        && app.session.continuity.is_empty()
+        && app.session.isocurves.is_empty()
+        && app.session.control_nets.is_empty()
+        && super::section_planes(app).is_empty()
 }
 
 /// Whether a preview may have the renderer's one moving layer for the bodies it moves: the
@@ -103,9 +127,12 @@ pub(super) fn free_for_preview(app: &SolveApp) -> bool {
 /// world's body boxes are those of the layer's world, the dragged ones moved, so no step works out
 /// a box from a mesh.
 fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
-    let base = super::base_scene_key(app);
     let now = crate::open_meshing::shown_world(app);
-    let valid = |w: &SceneWorld| w.base == base && Arc::ptr_eq(&w.doc, &app.session.doc) && !Arc::ptr_eq(&w.world, &now);
+    let base = layer_base(app, &now);
+    // (an Assemble-mode drag places the component in the design at each step: the design is the
+    // drag's own step, and `moved_bodies` still checks the bodies are the layer's, moved rigidly)
+    let dragged = crate::occurrence_drag::owns_design(app);
+    let valid = |w: &SceneWorld| w.base == base && (dragged || Arc::ptr_eq(&w.doc, &app.session.doc)) && !Arc::ptr_eq(&w.world, &now);
     // The same step of the drag (a frame without a move) draws as it did.
     let layer = match layer {
         Some(l) if Arc::ptr_eq(&l.shown, &now) && valid(&l.from) => return Some(l),
@@ -302,7 +329,7 @@ mod tests {
 
     /// A session with a body that stays and a placed copy of a part, moved off the part.
     fn two_parts() -> (solidcraft_engine::Session, u64) {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Stays"})).unwrap();
         let first = s.execute("component.create", &json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4, "body_name": "Block", "operation": "new"})).unwrap();
@@ -418,7 +445,7 @@ mod tests {
         let base = app.session.doc.occurrences.iter().find(|o| o.id == dragged).map(|o| o.transform).unwrap();
         app.run("occurrence.move", json!({"occurrence": dragged, "base_transform": base, "translate": [4, 0, 0], "capture": false})).unwrap();
         assert!(drawable(&app), "a plain drag is drawn as a layer");
-        let at = solidcore_record::Vec3::new(2.5, 2.5, 5.0);
+        let at = cad_values::Vec3::new(2.5, 2.5, 5.0);
         app.session.isocurves.push(solidcraft_engine::IsoPick { body: "Stays".into(), at, count: 3 });
         assert!(!drawable(&app), "with isocurves shown the model is drawn whole");
     }

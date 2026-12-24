@@ -1,0 +1,197 @@
+//! A loft between straight sections has planar side faces, so a lofted duct converts to sheet
+//! metal (#13331).
+
+use cad_geom::det::DetMath;
+use serde_json::Value;
+use solidcraft_derive::json;
+
+use crate::Session;
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    match s.execute(id, &p) {
+        Ok(v) => v,
+        Err(e) => panic!("{id} {p}: {e}"),
+    }
+}
+
+/// The face types of body `b`, as `inspect.measure` counts them.
+fn face_types(s: &mut Session, b: &str) -> Value {
+    run(s, "inspect.measure", json!({ "bodies": [b] }))["bodies"][0]["face_types"].clone()
+}
+
+/// A square of half-width `half` sketched on the plane `z` up.
+fn square(s: &mut Session, name: &str, half: f64, z: f64) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-half, -half], "p1": [half, half]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #13331: a 110 mm square lofted to a 200 mm square 120 mm above it is a hopper whose four
+/// sides each join two parallel lines, so they are planes; shelled 1.5 mm with both ends open,
+/// it is a thin solid, which Recognize makes sheet metal with three corner bends (#6748: Convert
+/// turns every face into a panel, Recognize reads a thin solid as a sheet metal part).
+#[test]
+fn a_loft_between_parallel_squares_converts_to_sheet_metal() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "Steel 1.5mm", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "k_factor": "0.4", "active": true}),
+    );
+    square(&mut s, "Bottom", 55.0, 0.0);
+    square(&mut s, "Top", 100.0, 120.0);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "body_name": "Hopper"}));
+    let types = face_types(&mut s, "Hopper");
+    assert_eq!(types["plane"].as_u64(), Some(6), "{types}");
+    run(&mut s, "solid.shell", json!({"body": "Hopper", "faces": [[0, 0, 120], [0, 0, 0]], "thickness": "1.5 mm", "direction": "inside"}));
+    let types = face_types(&mut s, "Hopper");
+    assert_eq!(types["plane"].as_u64(), Some(10), "{types}");
+    run(
+        &mut s,
+        "sheet.recognize",
+        json!({"body": "Hopper", "face": [0, -77.5, 60], "bends": [[77.5, 77.5, 60], [77.5, -77.5, 60], [-77.5, -77.5, 60]]}),
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    // The three corners picked are bends of the rule's R 1.5, the fourth is cut open. Each bend
+    // turns as far as its two sides' normals part: a side rises 120 while it runs out
+    // 100 − 55 = 45, so its outward normal is (1, 0, −45/120) and the next side's (0, 1, −45/120),
+    // and the bend is acos(0.375² / (1 + 0.375²)) = acos(0.140625 / 1.140625) = 82.9181°.
+    let flat = run(&mut s, "sheet.flat_pattern", json!({"body": "Hopper"}));
+    let bends = flat["bends"].as_array().cloned().unwrap_or_default();
+    assert_eq!(bends.len(), 3, "{flat}");
+    let turn = (0.140625f64 / 1.140625).det_acos().to_degrees();
+    for b in &bends {
+        assert!((b["radius"].as_f64().unwrap_or(f64::NAN) - 1.5).abs() < 1e-9, "{b}");
+        assert!((b["angle_deg"].as_f64().unwrap_or(f64::NAN).abs() - turn).abs() < 1e-6, "{b} vs {turn}");
+    }
+}
+
+/// Two equal squares loft to a square prism: six planes.
+#[test]
+fn a_loft_between_equal_squares_is_a_prism_of_planes() {
+    let mut s = crate::session();
+    square(&mut s, "Bottom", 55.0, 0.0);
+    square(&mut s, "Top", 55.0, 120.0);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "body_name": "Prism"}));
+    let types = face_types(&mut s, "Prism");
+    assert_eq!(types["plane"].as_u64(), Some(6), "{types}");
+}
+
+/// A loft between two equal 20 x 10 rectangles on planes 45° apart that share one of their long
+/// sides on the planes' common line (the x axis) is a ruled wedge: each cross-section across x
+/// is the triangle (0, 0), (10, 0), 10·(cos 45°, sin 45°), so the volume is 20 · ½ · 10 · 10 ·
+/// sin 45° mm³. It may also be refused in words, but today it fails with a bare "SMLib failed
+/// (status 1001)" ([T-156](https://tickets.solidcraft.io/t/156)). With the rectangles 5 mm off
+/// the line it builds.
+#[test]
+fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedge() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "X", "angle": "45 deg", "name": "Tilt"}));
+    run(&mut s, "sketch.create", json!({"plane": "Tilt", "name": "B"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let loft = json!({"sections": [{"sketch": "A", "profiles": [0]}, {"sketch": "B", "profiles": [0]}], "operation": "new", "body_name": "Wedge"});
+    match s.execute("solid.loft", &loft) {
+        Ok(_) => {
+            let want = 20.0 * 0.5 * 10.0 * 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+            let got = run(&mut s, "inspect.measure", json!({"bodies": ["Wedge"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+        }
+        Err(e) => assert!(!e.to_string().contains("status 1001"), "{e}"),
+    }
+}
+
+/// `loft-walls-cross-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI: #30969's loft
+/// through three rounded rectangles at x = 70, 120 and 200 (top 97.6, 182.6 and 357.6 mm, corner
+/// radii 43, 67 and 67), whose top wall passes through itself between the first two sections. That
+/// release built it, 4,631,961.9 mm³. Opened now, the user is told the loft came out differently,
+/// the saved body is shown and kept, and Undo shows the rebuilt loft refused because its walls cross.
+#[test]
+fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-walls-cross-0.67.1.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross"));
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.iter().map(|name| run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let as_saved = |volumes: &[f64]| matches!(volumes, [only] if (only - 4_631_961.9).abs() < 0.1);
+    // Opening forgives: the saved body is shown and kept, as a base feature. The Loft itself says
+    // why it is no longer built.
+    let shown = volumes(&mut opened);
+    assert!(as_saved(&shown), "the saved body is shown: {shown:?}");
+    assert!(refused(&opened), "the loft says its walls cross");
+    // Undo shows the rebuild instead, where the refused loft leaves no body.
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(refused(&opened), "the rebuilt loft is refused");
+    let rebuilt = volumes(&mut opened);
+    assert!(rebuilt.is_empty(), "the refused loft leaves no body: {rebuilt:?}");
+    // Redo keeps the saved body again.
+    run(&mut opened, "edit.redo", json!({}));
+    let kept = volumes(&mut opened);
+    assert!(as_saved(&kept), "the saved body is kept after redo: {kept:?}");
+}
+
+/// `loft-groove-floor-turns-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: #36702's
+/// plate 60 x 30 with a V-groove 15 deep, its flat floor 10, 0.5 and 0.5 mm wide at x = 0, 30 and
+/// 60. The smooth curve through those widths goes below zero between the last two sections, so
+/// the groove's sides cross there. That release built it, 101,625.02 mm³. Opened now, the saved
+/// body is shown and kept and the user is told why it is no longer built.
+#[test]
+fn a_loft_whose_flat_floor_turns_round_saved_by_0_70_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-groove-floor-turns-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let names: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let volumes: Vec<f64> = names
+        .iter()
+        .map(|name| run(&mut opened, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap())
+        .collect();
+    assert!(matches!(volumes.as_slice(), [only] if (only - 101_625.02).abs() < 0.1), "the saved body is shown: {volumes:?}");
+}
+
+/// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
+/// z = 1016). 0.69.0 spaced its sections by homogeneous control points, so lying at z = 1000 shrank
+/// the loft to 378.038785 mm³. A saved design keeps its shape: opened now it rebuilds to that,
+/// without a word. The same loft made new beside it has the volume it has at z = 0.
+#[test]
+fn a_shifted_loft_saved_by_0_69_0_keeps_its_shape_and_a_new_one_does_not_shrink() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shifted-sections-0.69.0.sc");
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let vol = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    let saved = 378.03878487781975;
+    let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    for s in [&mut opened, &mut rebuilt] {
+        let kept = vol(s, "Loft");
+        assert!((kept - saved).abs() < 1e-9 * saved, "as 0.69.0 made it: {kept} vs {saved}");
+    }
+    let sections = json!([{"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}]);
+    run(&mut opened, "solid.loft", json!({"sections": sections, "body_name": "New"}));
+    let shifted = vol(&mut opened, "New");
+
+    let mut origin = crate::session();
+    square(&mut origin, "S1", 2.0, 0.0);
+    run(&mut origin, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}));
+    run(&mut origin, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut origin, "sketch.finish", json!({}));
+    square(&mut origin, "S3", 6.0, 16.0);
+    run(&mut origin, "solid.loft", json!({"sections": sections, "body_name": "Loft"}));
+    let at_origin = vol(&mut origin, "Loft");
+    assert!((shifted - at_origin).abs() < 1e-5 * at_origin, "new at z = 1000 {shifted}, at z = 0 {at_origin}");
+    assert!((shifted - saved).abs() > 10.0, "0.69.0's was {saved}, a new one is {shifted}");
+}

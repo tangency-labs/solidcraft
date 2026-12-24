@@ -178,6 +178,12 @@ There are two nets:
 it when its bound is at most `ZONE_TOL_3D`; otherwise it keeps the fitted net, with a definition
 where `create_path` certifies one. A scaled sweep gets neither.
 
+A fitted net without a definition whose control net alone doubles back takes knots along the
+profile (`refined_along_profile`): a profile's control points lie off the profile (a circle's
+corner points at √2 times its radius), so along a bend tighter than they reach but wider than
+the profile the net folds where the wall does not. Knot insertion keeps the surface; the net is
+not refitted. A wall that folds through itself still fails the check and is refused.
+
 ## 4. The exact classes
 
 ![Plan view of the exact net of a line followed by a quarter arc.](procedural-sweep/exact-net-line-arc.svg)
@@ -330,7 +336,7 @@ until λ E_l and the law's term meet the tolerance asked. A wall is cut at the l
 every half turn when any profile line runs along the axis, since that line sweeps an exact
 cylinder face (`cylinder_piece`) that cannot turn on itself; that cylinder keeps no definition
 (`screw-cylinder`). A profile curve on the axis sweeps no face: its wall is left out, and the walls
-and caps beside it meet along the axis (#23809). The stations are the wall's knots across the turns: double inside, triple at
+and caps beside it meet along the axis (#23809). A profile that crosses the axis on a plane through it is refused (`refuse_crossing`): its two sides' coils meet along the axis alone where the sweep starts and ends, which no solid holds. The stations are the wall's knots across the turns: double inside, triple at
 the ends. A wall's first and last stations are the caps' points by construction.
 
 **Turns that meet** (`sweep::screw::overlap`, `sweep_meeting_turns`). When the section is wider
@@ -422,7 +428,9 @@ A reviewer can check each of these against the code and the tests.
     a bound not finite are refused with `InvalidInput`; hostile definitions are refused, never a
     panic (`hostile_definitions_are_refused`).
 11. A sweep's net is never refitted to "look closer": it is today's wall (screw, fitted path) or
-    the definition's exact NURBS (lines and arcs). No tolerance was loosened to admit it.
+    the definition's exact NURBS (lines and arcs). No tolerance was loosened to admit it. Knots
+    inserted along the profile of a fitted wall without a definition, where its net doubles
+    back, keep the surface (§3.4).
 
 ## 9. Status
 

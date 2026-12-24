@@ -8,9 +8,9 @@
 //! protocol through these steps (twenty-two page launches, which failures are numbered by):
 //!
 //! 1. online, build v1: the page loads, the service worker takes over and keeps every file; the
-//!    app's wasm, which the browser's HTTP cache can't hold, is downloaded once (by the page); the
-//!    compute worker's files are kept only once the app has started (not asked for before);
-//! 2. offline: v1 starts from the kept copy, including a worker with module and Wasm imports;
+//!    app's wasm, which the browser's HTTP cache can't hold, is downloaded once (by the page);
+//! 2. offline: v1 starts from the kept copy, including its compute worker (the real
+//!    `compute-worker.js`, running the page's own script and wasm);
 //! 3. the other copy (build v2) is opened and kept; offline, v1 still starts (copies at
 //!    different paths keep their own builds);
 //! 4. build v2 deployed, but only `build.json` and `sw.js` download: v1 still starts (never a
@@ -23,8 +23,6 @@
 //! 7. v3's files download, but v4 is deployed meanwhile (its `index.html` comes): v1 starts, and
 //!    v3 isn't marked complete (a kept build never mixes deployments);
 //! 8. online: the first launch already gets v3 (resuming its download), and only v3 stays kept;
-//!    before its app has started, its compute worker isn't kept: offline its first use fails with a
-//!    message saying so, online it is downloaded and kept, and then it works offline;
 //! 9. offline: v3 starts;
 //! 10. network hangs: after waiting for it a few seconds, v3 starts from the kept copy;
 //! 11. build v4 deployed, but the check for it is held back while v4's worker takes over (as
@@ -56,7 +54,9 @@
 //!
 //! The stand-in app has a content-named script, a wasm the page fetches itself (served `no-store`),
 //! a `shared.js` whose name is the same in every build (a page must get its own build's), more files under `icons/` than the browser asks for
-//! at once, and an on-demand file under `fonts/` (not kept).
+//! at once, and an on-demand file under `fonts/` (not kept). Builds v1, v3 and v4 also have the
+//! app's compute worker: the real `compute-worker.js` and a script and wasm for it to run, named
+//! the same in each of them (a worker must get its page's build's, as the page does).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -81,11 +81,6 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(240);
 const SLOW_NETWORK_WAIT: Duration = Duration::from_secs(3);
 /// Where Mode::SignIn redirects to (on `localhost`: another origin than the 127.0.0.1 app).
 const SIGN_IN: &str = "/sign-in";
-/// The files of a compute worker bundle (loader, glue, wasm), kept once the app has started.
-const COMPUTE_FILES: usize = 3;
-/// Run before a stand-in page's scripts: its app doesn't take the loading screen away (has not
-/// started) until the test does.
-const HOLD_START: &str = "window.holdAppStart = true;";
 /// How many requests Chrome sends to one server at a time over HTTP/1.1; the rest wait for a
 /// free connection.
 const CONNECTIONS_PER_SERVER: usize = 6;
@@ -131,7 +126,7 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     println!("web-api-test: {result}");
-    let form_check = cdp.eval(FORM_CHECK_TEST)?;
+    let form_check = cdp.eval(&format!("{FORM_CHECK_TEST}({PULLED_BOX}, false)"))?;
     println!("web-api-test: {form_check}");
     let keys = cdp.eval(KEYS_TEST)?;
     println!("web-api-test: {keys}");
@@ -149,6 +144,10 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn startup_failure(loading_text: Option<&str>) -> Option<String> {
+    loading_text.filter(|text| text.contains("failed to start")).map(|text| format!("web-api-test smoke: startup: {text}"))
+}
+
 /// One launch, a synthetic saved design opened through the real UI thread, and three
 /// token-correlated frames after camera changes. The full API and offline tests remain separate.
 fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> {
@@ -158,7 +157,7 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
     cdp.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false}))?;
     cdp.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}")}))?;
     loop {
-        let state = match cdp.eval("({error: window.smokeError, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
+        let state = match cdp.eval("({error: window.smokeError, loadingText: document.getElementById('solidcraft_loading')?.textContent, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
             Ok(state) => state,
             // Navigation can replace about:blank's execution context during the first poll.
             Err(e) if e.contains("Execution context was destroyed") || e.contains("Cannot find context") => Value::Null,
@@ -166,6 +165,9 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
         };
         if let Some(error) = state["error"].as_str() {
             return Err(format!("web-api-test smoke: startup: {error}"));
+        }
+        if let Some(error) = startup_failure(state["loadingText"].as_str()) {
+            return Err(error);
         }
         if state["ready"] == true {
             break;
@@ -214,7 +216,8 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
         }
         previous_image = image;
     }
-    println!("web-api-test smoke: three token-correlated model frames; passed in {:.1}s", started.elapsed().as_secs_f64());
+    let form = cdp.eval(&format!("window.smokeRun(() => {FORM_CHECK_TEST}({PULLED_BOX}, true))"))?;
+    println!("web-api-test smoke: three token-correlated model frames; {form}; passed in {:.1}s", started.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -511,9 +514,10 @@ fn mouse_test(cdp: &mut Cdp) -> Result<String, String> {
     Ok("chords, a drag let go outside, a lost release and blur leave none held; focus moving inside the page lets go of none".into())
 }
 
-// Drive the normal Form panel and hold one *real worker reply* to make
-// supersession deterministic without depending on the time spent fitting.
-const FORM_CHECK_TEST: &str = r#"(async () => {
+const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_box.json");
+// Drive the normal Form panel. The full suite also holds a real worker reply
+// to make supersession deterministic without depending on the time spent fitting.
+const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
     const Worker = window.Worker;
     let hold = false;
@@ -545,19 +549,62 @@ const FORM_CHECK_TEST: &str = r#"(async () => {
         await app.execute('form.prototype.create', {primitive:'face', segments:[1,1,1], levels:0});
         await app.execute('form.prototype.refine', {faces:[0], counts:[2,2]});
     };
+    // Check is on the FORM tab (the shared environment card has no Check button of its own).
     const openCheck = async () => {
+        const button = 'button:form.prototype.validate';
         const handles = await wait(
-            () => app.request('ui.handles', {prefix:'forms_check_cad'}),
-            values => values.some(h => h.name === 'forms_check_cad'),
+            () => app.request('ui.handles', {prefix:button}),
+            values => values.some(h => h.name === button),
             'Form CAD check button did not appear',
         );
-        const {x, y} = handles.find(h => h.name === 'forms_check_cad');
+        const {x, y} = handles.find(h => h.name === button);
         await app.request('ui.click', {x, y});
     };
     const current = () => wait(inspect, value => !value.pending && (value.report || value.error), 'Form CAD check did not settle');
-    try {
-        await app.request('ui.prefs', {forms_compact_editor:false, forms_cad_tolerance:0.05});
+    const roundTrip = async () => {
+        const check = (ok, message) => { if (!ok) throw new Error('saved Form: ' + message); };
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const body = result => {
+            check(result.bodies.length === 1, 'expected one measured body');
+            const b = result.bodies[0];
+            check(b.closed === true && Number.isFinite(b.volume_mm3) && b.volume_mm3 > 0, 'body must enclose positive volume');
+            return b;
+        };
+        const [created, pulled, committed, measured] = await app.request('engine.script', recipe);
+        check(created.points.length === 8 && same(created.points[0], [-4,-4,4]), 'unexpected box before pulling');
+        check(same(pulled.points[0], [-4,-4,5]) && same(pulled.points.slice(1), created.points.slice(1)), 'the pull must move only vertex zero');
+        check(pulled.faces.length === 6 && pulled.faces.every(face => face.length === 4) && same(pulled.faces, created.faces), 'expected six intact quad faces');
+        check(Number.isSafeInteger(committed.feature), 'commit did not return a feature identity');
+        const before = body(measured);
+        const kept = await app.request('document.export');
+        check((await app.request('document.saved', {revision:kept.revision})).dirty === false, 'exported revision was not acknowledged');
         await app.execute('file.new');
+        check((await app.inspect()).bodies.length === 0, 'new document must be empty');
+        check((await app.request('document.import', {text:kept.text})).errors === 0, 'reopened document has feature errors');
+        const reopened = await app.inspect();
+        check(reopened.bodies.length === 1 && reopened.bodies[0].feature === committed.feature, 'body lost its originating Form');
+        const after = body(await app.execute('inspect.measure'));
+        check(after.name === before.name && after.faces === before.faces && after.edges === before.edges && after.vertices === before.vertices,
+            'reopened body name or topology changed');
+        check(Math.abs(after.volume_mm3 - before.volume_mm3) <= 1e-9 * before.volume_mm3, 'reopened body volume changed');
+        await app.execute('form.edit', {feature:committed.feature});
+        const editable = await app.execute('form.prototype.inspect');
+        check(editable.editing_feature === committed.feature && same(editable.points, pulled.points) && same(editable.faces, pulled.faces),
+            'reopened cage lost the authored pull or its topology');
+        const replies = completed;
+        await openCheck();
+        const checked = await current();
+        check(completed === replies + 1 && !checked.error && checked.report?.stage === 'complete'
+            && checked.report.shape === 'solid' && checked.report.conversion.status === 'passed',
+            'worker did not certify the reopened solid: ' + JSON.stringify(checked));
+    };
+    try {
+        await app.request('ui.prefs', {forms_cad_tolerance:0.05});
+        await app.execute('file.new');
+        await roundTrip();
+        if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
+        await app.execute('file.new');
+        completed = 0;
         await create();
         const source = JSON.stringify(await app.execute('form.prototype.inspect'));
         const canonical = await app.execute('form.prototype.validate', {tolerance:0.05});
@@ -585,12 +632,12 @@ const FORM_CHECK_TEST: &str = r#"(async () => {
         await openCheck();
         const replacement = await current();
         if (replacement.error || completed !== 3 || !replacement.report) throw new Error('replacement check did not acquire the drained worker');
-        return 'Refined Form CAD worker result, read-only source and stale-reply drain passed';
+        return 'Sculpted Form save/reopen, refined Form CAD worker result, read-only source and stale-reply drain passed';
     } finally {
         window.Worker = Worker;
         await app.execute('file.new');
     }
-})()"#;
+})"#;
 
 /// Hold the worker's message after it computes the real Boolean. The page must still answer
 /// inspect while the preview waits, then display the result without committing the Form.
@@ -617,7 +664,6 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         throw new Error(label);
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false});
         await app.execute('file.new');
         await app.execute('solid.box', {corner:[-0.5,-0.5,-0.5], length:1, width:1, height:1, body_name:'Base'});
         await app.execute('form.prototype.create', {size:8, segments:[1,1,1], levels:2});
@@ -764,10 +810,12 @@ const API_TEST: &str = r#"(async () => {
         const imported = await app.execute('parameters.import', {path: sharedPath});
         check(imported.imported.includes('newer_value'), 'save completion preserves the newer virtual file');
     }
+    // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
+    await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
-    await app.execute('file.save', {path: '/upload/linked-part.sc'});
+    await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
-    const linked = await app.execute('component.insert_design', {path: '/upload/linked-part.sc'});
+    const linked = await app.execute('component.insert_design', {path: '/opfs/linked-part.sc'});
     // The browser's persistence promise controls when Save can acknowledge this revision.
     const handle = FileSystemFileHandle.prototype;
     const createWritable = handle.createWritable;
@@ -828,8 +876,8 @@ const API_TEST: &str = r#"(async () => {
     check(!(await app.request('document.export')).dirty, 'successful OPFS save acknowledges its design');
     const links = await app.execute('component.links');
     check(links.links[0].found === true, 'linked part is found in browser storage');
-    check(links.links[0].path === '../upload/linked-part.sc', 'assembly stores a relative link');
-    check(links.links[0].file === '/upload/linked-part.sc', 'relative link resolves to a browser storage key');
+    check(links.links[0].path === 'linked-part.sc', 'assembly stores a relative link');
+    check(links.links[0].file === '/opfs/linked-part.sc', 'relative link resolves to a browser storage key');
     await app.request('ui.menu', {x: 200, y: 300, target: {type: 'occurrence', path: [linked.occurrence]}});
     let menu;
     for (let frame = 0; frame < 120; frame++) {
@@ -880,14 +928,16 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
                 let html = std::fs::read_to_string(&index).map_err(|e| format!("{}: {e}", index.display()))?;
                 std::fs::write(&index, mark(&html, build)?).map_err(|e| format!("{}: {e}", index.display()))?;
             }
-            // The wasm ran: the loading message is gone (started) or says why it couldn't start.
-            "(() => { const el = document.getElementById('solidcraft_loading'); return !el || !el.innerText.startsWith('Loading'); })()"
+            // The wasm ran: the loading screen is gone (started) or says why it couldn't start.
+            "(() => { const el = document.getElementById('solidcraft_loading'); return !el || el.innerText.includes('failed to start'); })()"
         }
         None => {
             let registration = registration_script(root)?;
+            let loader = root.join("apps/solidcraft-web/compute-worker.js");
+            let loader = std::fs::read_to_string(&loader).map_err(|e| format!("{}: {e}", loader.display()))?;
             for (to, build) in &builds {
                 // The site without the app doesn't register a worker.
-                stand_in(to, build, if *build == "gone" { "" } else { &registration })?;
+                stand_in(to, build, if *build == "gone" { "" } else { &registration }, &loader)?;
             }
             "['started', 'shared'].every((k) => document.documentElement.dataset[k] === document.documentElement.dataset.build)"
         }
@@ -956,35 +1006,14 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     };
     let step = |what: &str, t: Duration| println!("ok    {what} ({:.1}s)", t.as_secs_f64());
 
-    server.set(Mode::Serve(v1));
-    // The stand-in's app doesn't start yet: the worker keeps all but the compute worker's files.
-    // Scripts to run on a new document only run with the Page domain enabled.
-    cdp.call("Page.enable", json!({}))?;
-    let held = if site.is_none() { Some(cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": HOLD_START }))?) } else { None };
+    server.set(Mode::Serve(v1.clone()));
     let t = launch(&mut cdp, "v1")?;
-    if let Some(held) = held {
-        if cdp.eval("Boolean(document.getElementById('solidcraft_loading'))")? != true {
-            return Err("the stand-in's app started although the test held it".into());
-        }
-        let (name, main) = kept.first().map(|(v, n)| (cache_name(PREFIX, v), n.saturating_sub(COMPUTE_FILES))).unwrap_or_default();
-        wait_for(&mut cdp, &state_js, "the worker keeps build v1's app", |s| {
-            s["controlled"] == true && s["usable"] == json!([name.clone()]) && s["kept"] == json!({ name.clone(): main })
-        })?;
-        std::thread::sleep(Duration::from_millis(500));
-        let s = cdp.eval(&state_js)?;
-        let asked = server.compute.load(Ordering::SeqCst);
-        if asked != 0 || s["complete"] != json!([]) {
-            return Err(format!("the compute worker was kept before the app started ({asked} requests): {s}"));
-        }
-        cdp.eval("document.getElementById('solidcraft_loading').remove(), true")?;
-        cdp.call("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": held["identifier"] }))?;
-    }
     wait_for(&mut cdp, &state_js, "the worker keeps build v1", keeps(0))?;
     // The worker kept the page's own download of the app's wasm instead of asking again.
     if site.is_none() && server.app_wasm.load(Ordering::SeqCst) != 1 {
         return Err(format!("app-v1.wasm was asked for {} times, not once (by the page)", server.app_wasm.load(Ordering::SeqCst)));
     }
-    step("online: build v1 starts and is kept for offline use, the app downloaded once, the compute worker once it started", t);
+    step("online: build v1 starts and is kept for offline use, the app downloaded once", t);
 
     server.set(Mode::Refuse);
     step("offline: build v1 starts from the kept copy", launch(&mut cdp, "v1")?);
@@ -1019,8 +1048,10 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // The other files of v2 are asked for (and held) around the page's failure; let them go.
     // Only as many as the browser sends at once (less the page's connection) are sure to be
     // asked for: the page's failure cancels the download, and with it the files still waiting
-    // for a connection (a real build has more files than that).
-    let others = kept.get(1).map_or(0, |(_, n)| n.saturating_sub(1));
+    // for a connection (a real build has more files than that). And only the files v1 doesn't
+    // have with the same bytes: the worker takes the others from the browser's HTTP cache, as a
+    // real build's copies share most files. All of them but `index.html`, which fails at once.
+    let others = changed_by(&v2, &v1)?.saturating_sub(1);
     server.wait_asked_slowly(asked + others.min(CONNECTIONS_PER_SERVER - 1))?;
     server.release();
     wait_for(&mut cdp, &state_js, "no download is left marked in progress", |s| s["caches"].get(&name2_).is_some() && s["filling"] == json!([]))?;
@@ -1033,34 +1064,9 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     step("deployed mid-download: v4's page doesn't fit v3's files, so v1 starts", t);
 
     server.set(Mode::Serve(v3.clone()));
-    let held = if site.is_none() { Some(cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": HOLD_START }))?) } else { None };
     let t = launch(&mut cdp, "v3")?;
-    if let Some(held) = held {
-        // The app hasn't started, so v3's compute worker isn't kept yet. Its first use offline fails
-        // visibly (never another build's); online it is downloaded, kept, and then works offline.
-        let (name, main) = kept.get(2).map(|(v, n)| (cache_name(PREFIX, v), n.saturating_sub(COMPUTE_FILES))).unwrap_or_default();
-        wait_for(&mut cdp, &state_js, "the worker keeps build v3's app only", |s| {
-            s["usable"].as_array().is_some_and(|u| u.contains(&json!(name))) && s["kept"] == json!({ name.clone(): main })
-        })?;
-        server.set(Mode::Refuse);
-        let refused =
-            cdp.eval("fetch(document.querySelector('meta[name=solidcraft-compute-worker]').content).then(async (r) => [r.status, await r.text()])")?;
-        if refused[0] != 503 || !refused[1].as_str().is_some_and(|t| t.contains("isn't kept for offline use yet")) {
-            return Err(format!("offline, a compute worker not kept yet was answered with {refused}, not the visible failure"));
-        }
-        if check_compute_bundle(&mut cdp, "v3").is_ok() {
-            return Err("offline, a compute worker not kept yet started".into());
-        }
-        server.set(Mode::Serve(v3.clone()));
-        check_compute_bundle(&mut cdp, "v3")?;
-        wait_for(&mut cdp, &state_js, "its first use keeps v3's compute worker", keeps(2))?;
-        server.set(Mode::Refuse);
-        check_compute_bundle(&mut cdp, "v3")?;
-        server.set(Mode::Serve(v3.clone()));
-        cdp.call("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": held["identifier"] }))?;
-    }
     wait_for(&mut cdp, &state_js, "the worker keeps build v3 only", keeps(2))?;
-    step("update: build v3 starts on the first launch; only it stays kept; its compute worker on first use (offline: a clear failure)", t);
+    step("update: build v3 starts on the first launch; only it stays kept", t);
 
     server.set(Mode::Refuse);
     step("offline: build v3 starts from the kept copy", launch(&mut cdp, "v3")?);
@@ -1187,8 +1193,8 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
     server.release();
-    // Usable: no page of v5 starts its app, so a real build's compute worker isn't kept yet.
-    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["usable"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
+    // The app and its Forms worker are one wasm (#24433), so a finished download is a complete build.
+    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["complete"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v6", keeps(5))?;
     step("overlapping downloads: v6 starts; v5's worker still finishes its own; v6 takes over", t);
@@ -1240,7 +1246,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 const STATE_JS: &str = "(async () => {
   const scope = new URL('.', location.href).href;
   const prefix = 'solidcraft-app ' + new URL(scope).pathname + ' ';
-  const caches_ = {}, kept = {}, retired = [], complete = [], usable = [];
+  const caches_ = {}, kept = {}, retired = [], complete = [];
   // Each cache is read with `caches.match`, never opened: opening a cache that a worker has just
   // deleted makes it again (empty), and nothing would delete it after that.
   const marks = ['build-complete', 'build-retired'];
@@ -1251,7 +1257,6 @@ const STATE_JS: &str = "(async () => {
     for (const file of BUILD_FILES.concat(marks)) if (await here(file)) n += 1;
     caches_[k] = n;
     if (await here('build-complete')) complete.push(k);
-    if (await here('build-usable')) usable.push(k);
     if (await here('build-retired')) retired.push(k);
     else kept[k] = n;
   }
@@ -1259,7 +1264,7 @@ const STATE_JS: &str = "(async () => {
   return { search: location.search, ready: document.readyState, build: document.documentElement.dataset.build ?? null,
     scriptStartedBuild: document.documentElement.dataset.started ?? null,
     scriptSharedBuild: document.documentElement.dataset.shared ?? null,
-    started: STARTED, controlled: !!navigator.serviceWorker.controller, caches: caches_, kept, retired, complete, usable, filling,
+    started: STARTED, controlled: !!navigator.serviceWorker.controller, caches: caches_, kept, retired, complete, filling,
     registered: (await navigator.serviceWorker.getRegistrations()).filter((r) => r.scope === scope).length,
     // The newest worker is active and controls this page (not still taking over from an older one).
     settled: await navigator.serviceWorker.getRegistration(scope).then((r) => Boolean(r && r.active && r.active.state === 'activated'
@@ -1334,51 +1339,51 @@ fn registration_script(root: &Path) -> Result<String, String> {
     html.get(start..end).map(str::to_string).ok_or_else(|| "index.html: bad registration script".into())
 }
 
-/// Start the stand-in's actual dedicated worker and run its exact cached glue and Wasm.
+/// The stand-in's script and wasm for the compute worker, named as Trunk names the app's.
+const STAND_IN_GLUE: &str = "solidcraft-web-0123456789abcdef.js";
+const STAND_IN_WASM: &str = "solidcraft-web-0123456789abcdef_bg.wasm";
+
+/// Start the stand-in's compute worker as the app does (`compute-worker.js`, sent the app's script
+/// and wasm) and read which build's script it ran.
 fn check_compute_bundle(cdp: &mut Cdp, build: &str) -> Result<(), String> {
-    let result = cdp.eval(
-        "new Promise((resolve, reject) => {
-            const loader = document.querySelector('meta[name=solidcraft-compute-worker]').content;
-            const worker = new Worker(loader, {type: 'module'});
-            const timeout = setTimeout(() => { worker.terminate(); reject(new Error('compute bundle timed out')); }, 15000);
-            worker.onmessage = e => { clearTimeout(timeout); worker.terminate(); resolve(e.data); };
-            worker.onerror = e => { clearTimeout(timeout); worker.terminate(); reject(new Error(e.message || 'compute bundle could not start')); };
-        })",
-    )?;
+    let result = cdp.eval(&format!(
+        "new Promise((resolve, reject) => {{
+            const worker = new Worker('compute-worker.js', {{type: 'module'}});
+            const timeout = setTimeout(() => {{ worker.terminate(); reject(new Error('compute worker timed out')); }}, 15000);
+            worker.onmessage = e => {{ clearTimeout(timeout); worker.terminate(); resolve(e.data); }};
+            worker.onerror = e => {{ clearTimeout(timeout); worker.terminate(); reject(new Error(e.message || 'compute worker could not start')); }};
+            worker.postMessage({{glue: './{STAND_IN_GLUE}', wasm: './{STAND_IN_WASM}'}});
+        }})"
+    ))?;
     if result != build {
-        return Err(format!("the compute bundle for {build} returned {result}"));
+        return Err(format!("the compute worker for {build} returned {result}"));
     }
     Ok(())
 }
 
 /// A stand-in app: a page and a content-named script, as Trunk builds them.
-fn stand_in(dir: &Path, build: &str, registration: &str) -> Result<(), String> {
+fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let page = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<div id=\"solidcraft_loading\">Loading</div>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n<script type=\"module\">await WebAssembly.instantiateStreaming(fetch(\"app-{build}.wasm\"));</script>\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n<script type=\"module\">await WebAssembly.instantiateStreaming(fetch(\"app-{build}.wasm\"));</script>\n</body>\n</html>\n"
     );
     write("index.html", mark(&page, build)?)?;
-    // The app has started: its loading screen goes (not while the test holds it, HOLD_START).
-    write(
-        &format!("app-{build}.js"),
-        format!(
-            "document.documentElement.dataset.started = \"{build}\";\nif (!window.holdAppStart) document.getElementById(\"solidcraft_loading\").remove();\n"
-        ),
-    )?;
+    write(&format!("app-{build}.js"), format!("document.documentElement.dataset.started = \"{build}\";\n"))?;
     write("shared.js", format!("document.documentElement.dataset.shared = \"{build}\";\n"))?;
     // The app's wasm, which the page fetches itself (as Trunk's loader does) and keeps for the worker.
     std::fs::write(dir.join(format!("app-{build}.wasm")), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
     if matches!(build, "v1" | "v3" | "v4") {
-        write("solidcraft-compute-worker_loader.js", "import { build } from './solidcraft-compute-worker.js';\nself.postMessage(build);\n".into())?;
+        write("compute-worker.js", loader.to_string())?;
+        // As wasm-bindgen's script: `init` instantiates the wasm (the app's `main` then runs).
         write(
-            "solidcraft-compute-worker.js",
+            STAND_IN_GLUE,
             format!(
-                "await WebAssembly.instantiateStreaming(fetch(new URL('./solidcraft-compute-worker_bg.wasm', import.meta.url)));\nexport const build = \"{build}\";\n"
+                "export default async function init({{ module_or_path }}) {{\n  const wasm = module_or_path instanceof WebAssembly.Module ? module_or_path : await (await fetch(module_or_path)).arrayBuffer();\n  await WebAssembly.instantiate(wasm);\n  self.postMessage(\"{build}\");\n}}\n"
             ),
         )?;
         // A valid empty module: the Wasm magic bytes followed by binary format version 1.
-        std::fs::write(dir.join("solidcraft-compute-worker_bg.wasm"), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(STAND_IN_WASM), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
     }
     // More files than the browser asks for at once, as in a real build (icons, styles, wasm).
     std::fs::create_dir_all(dir.join("icons")).map_err(|e| format!("icons: {e}"))?;
@@ -1460,8 +1465,6 @@ struct Server {
     checks: Arc<AtomicUsize>,
     /// How many times the stand-in's own wasm (`app-<build>.wasm`) was asked for at PREFIX.
     app_wasm: Arc<AtomicUsize>,
-    /// How many times a compute worker file (under `workers/`) was asked for at PREFIX.
-    compute: Arc<AtomicUsize>,
     /// Closed by Mode::SlowFiles, Mode::FailFast and Mode::SlowCheck: their held files wait until it opens
     /// (`Server::release`, or the first held `build.json`).
     gate: Arc<Gate>,
@@ -1502,21 +1505,18 @@ impl Server {
         let slow = Arc::new(AtomicUsize::new(0));
         let checks = Arc::new(AtomicUsize::new(0));
         let app_wasm = Arc::new(AtomicUsize::new(0));
-        let compute = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(Gate { open: Mutex::new(true), changed: Condvar::new() });
-        let (shared, asked, held, wasm, workers, door) =
-            (mode.clone(), slow.clone(), checks.clone(), app_wasm.clone(), compute.clone(), gate.clone());
+        let (shared, asked, held, wasm, door) = (mode.clone(), slow.clone(), checks.clone(), app_wasm.clone(), gate.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (shared, asked, held, wasm, workers, door, elsewhere) =
-                    (shared.clone(), asked.clone(), held.clone(), wasm.clone(), workers.clone(), door.clone(), elsewhere.clone());
+                let (shared, asked, held, wasm, door, elsewhere) =
+                    (shared.clone(), asked.clone(), held.clone(), wasm.clone(), door.clone(), elsewhere.clone());
                 std::thread::spawn(move || {
-                    let seen = Counters { slow: &asked, checks: &held, app_wasm: &wasm, compute: &workers, gate: &door };
-                    answer(stream, &shared, &seen, &elsewhere)
+                    answer(stream, &shared, &Counters { slow: &asked, checks: &held, app_wasm: &wasm, gate: &door }, &elsewhere)
                 });
             }
         });
-        Ok(Server { port, mode, slow, checks, app_wasm, compute, gate })
+        Ok(Server { port, mode, slow, checks, app_wasm, gate })
     }
 
     /// Wait until `n` files in all were asked for in Mode::SlowFiles.
@@ -1560,7 +1560,6 @@ struct Counters<'a> {
     slow: &'a AtomicUsize,
     checks: &'a AtomicUsize,
     app_wasm: &'a AtomicUsize,
-    compute: &'a AtomicUsize,
     gate: &'a Gate,
 }
 
@@ -1604,9 +1603,6 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     let app_wasm = file.is_some_and(|f| f.starts_with("app-") && f.ends_with(".wasm"));
     if app_wasm && !other {
         seen.app_wasm.fetch_add(1, Ordering::SeqCst);
-    }
-    if file.is_some_and(|f| f.starts_with("workers/")) && !other {
-        seen.compute.fetch_add(1, Ordering::SeqCst);
     }
     // The mode when the request comes, not when the connection was opened: Chrome opens
     // connections ahead of use.
@@ -1929,6 +1925,15 @@ impl Cdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_failure_reports_the_loading_error() {
+        let text = "SolidCraft failed to start: failed to create wgpu surface: webgl2 not available. A browser with WebGPU or WebGL2 is required.";
+        assert_eq!(startup_failure(Some(text)), Some(format!("web-api-test smoke: startup: {text}")));
+        assert_eq!(startup_failure(Some("Loading 23.4 / 61.2 MB (38%)")), None);
+        assert_eq!(startup_failure(Some("Starting…")), None);
+        assert_eq!(startup_failure(None), None);
+    }
 
     #[test]
     fn the_registration_comes_from_the_web_apps_page() {

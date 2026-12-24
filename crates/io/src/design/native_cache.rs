@@ -8,6 +8,19 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
+// Only caches with drafted or separate walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features. A design
+// with both names both, so a reader that knows only one of them evaluates it again.
+fn model_format(records: &Value) -> &'static str {
+    let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    match (has("rib_draft_records"), has("rib_new_body_records")) {
+        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
+        (true, false) => "solidcraft-model-cache/10+rib-draft",
+        (false, true) => "solidcraft-model-cache/10+rib-new-body",
+        (false, false) => FORMAT,
+    }
+}
+
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
 const MANIFEST: &str = "cache/model.json";
 const PAYLOAD: &str = "cache/bodies.bin";
@@ -25,9 +38,23 @@ pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
 }
 
-/// The build that wrote a cache (recorded; earlier builds read only their own caches).
+/// The most text a kept model's records can take: a model with more is never kept, so a caller
+/// that keeps a copy only to open faster need not make one
+/// ([`solidcraft_doc::Model::final_sketches_fit`]).
+pub fn max_model_records() -> usize {
+    max_manifest()
+}
+
+/// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
+/// that never set its commit (a test or an example, `crate::set_source_commit`) is a build of its
+/// own for each run, so it never takes the import caches of another build.
 fn build() -> String {
-    format!("{}/{}-{}", env!("SOLIDCRAFT_SOURCE_COMMIT"), std::env::consts::ARCH, std::env::consts::OS)
+    static UNSET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use std::hash::BuildHasher as _;
+        format!("unset-{:016x}", std::collections::hash_map::RandomState::new().hash_one(0_u8))
+    });
+    let commit = crate::source_commit_set().unwrap_or(UNSET.as_str());
+    format!("{commit}/{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
 /// What computed a cache: the same evaluation source (build.rs), compiled for the same platform,
@@ -38,13 +65,44 @@ fn evaluation() -> String {
     format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
 }
 
-/// The geometry kernel that computed a cache. A cache another kernel wrote (the C++ SMLib, which
-/// earlier builds could run on) is not this build's result: the kernels differ in tolerances and in
-/// what they refuse, so a design opened from it evaluates again.
-pub(super) const KERNEL: &str = "solidcore";
-
 pub(super) fn identity() -> Value {
-    json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build()])
+    identity_for_route(solidcraft_kernel::active_backend(), &solidcraft_kernel::held_kernel::route().spelling())
+}
+
+/// What a model kept for an opened design is keyed by ([`super::ImportCache::design_key`]): the
+/// cache's format and producer and the kernel by name (with its route when that asks other
+/// kernels), never the version, commit or source of the build that computed it, so the next
+/// day's build takes it too, as a design's own saved model.
+pub(super) fn kept_identity() -> Value {
+    let route = solidcraft_kernel::held_kernel::route().spelling();
+    let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(solidcraft_kernel::active_backend())];
+    if !route.is_empty() {
+        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
+        identity.push(json!(format!("route:{}", spelled.join(","))));
+    }
+    Value::Array(identity)
+}
+
+/// Keep the normal import identity unchanged and separate caches from other kernels.
+#[cfg(test)]
+pub(super) fn identity_for_kernel(kernel: &str) -> Value {
+    identity_for_route(kernel, &std::collections::BTreeMap::new())
+}
+
+/// [`identity_for_kernel`] on a route that asks registered kernels for some operations (its
+/// spelling, `docs/design/kernel-layer.md` §8: "the route enters the evaluation cache key only
+/// when it isn't all-solidcore"): its bodies are those kernels', so its caches are its own. The
+/// all-solidcore route (empty) keeps the identity every cache has today.
+pub(super) fn identity_for_route(kernel: &str, route: &std::collections::BTreeMap<String, String>) -> Value {
+    let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(env!("CARGO_PKG_VERSION")), json!(build())];
+    if kernel != "solidcore" {
+        identity.push(json!(kernel));
+    }
+    if !route.is_empty() {
+        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
+        identity.push(json!(format!("route:{}", spelled.join(","))));
+    }
+    Value::Array(identity)
 }
 
 /// A 4 x 4 matrix as its 16 numbers, in storage order.
@@ -134,6 +192,9 @@ pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) ->
 /// note of what was left out is [`take_last_cache_partial`], and an error naming the body, its
 /// feature and why ([`take_last_cache_refusal`]) only when the final state holds it (#21610).
 pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file_space: usize, expanded_space: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    if solidcraft_kernel::persistent_cache_backend().is_none() {
+        return Err(invalid("model cache disabled after an explicit kernel override"));
+    }
     let encoded = Encoded::of(model, document)?;
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let max_payload = max_design();
@@ -336,12 +397,14 @@ const MESH_TAG: &[u8; 8] = b"SCMESH01";
 const MAX_MESH_HEADER: usize = 16 << 20;
 
 /// A mesh body's slice: the tag, the header's length (u32) and the header (JSON: the counts,
-/// colour and paint), then each vertex as three f64 and each triangle as three u32, little-endian.
+/// colour and paint), then each vertex as three f64, each triangle as three u32 and each fan
+/// diagonal as two u32, little-endian.
 fn encode_mesh_body(body: &solidcraft_kernel::Body) -> Option<Vec<u8>> {
     let (positions, triangles) = body.triangle_mesh()?;
     let normals = body.triangle_corner_normals()?;
+    let diagonals = body.fan_diagonals()?;
     let header =
-        serde_json::to_vec(&json!({"positions": positions.len(), "triangles": triangles.len(), "corner_normals": normals.len(), "color": body.color(), "paint": body.paint()}))
+        serde_json::to_vec(&json!({"positions": positions.len(), "triangles": triangles.len(), "corner_normals": normals.len(), "fan_diagonals": diagonals.len(), "color": body.color(), "paint": body.paint()}))
             .ok()?;
     if header.len() > MAX_MESH_HEADER {
         return None;
@@ -351,6 +414,7 @@ fn encode_mesh_body(body: &solidcraft_kernel::Body) -> Option<Vec<u8>> {
         .checked_mul(24)?
         .checked_add(triangles.len().checked_mul(12)?)?
         .checked_add(normals.len().checked_mul(72)?)?
+        .checked_add(diagonals.len().checked_mul(8)?)?
         .checked_add(12 + header.len())?;
     let mut out = Vec::with_capacity(size);
     out.extend_from_slice(MESH_TAG);
@@ -371,6 +435,11 @@ fn encode_mesh_body(body: &solidcraft_kernel::Body) -> Option<Vec<u8>> {
             out.extend_from_slice(&x.to_le_bytes());
         }
     }
+    for d in diagonals {
+        for i in d {
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+    }
     Some(out)
 }
 
@@ -387,53 +456,63 @@ fn decode_mesh_body(bytes: &[u8]) -> Option<solidcraft_kernel::Body> {
     if normals != 0 && normals != triangles {
         return None;
     }
+    let diagonals = count("fan_diagonals").unwrap_or(0);
     if triangles > solidcraft_kernel::MAX_TRIANGLES {
         return None;
     }
     // The counts must account for every byte, so nothing is allocated for data that is not there.
     let split = vertices.checked_mul(24)?;
     let normal_start = split.checked_add(triangles.checked_mul(12)?)?;
-    if normal_start.checked_add(normals.checked_mul(72)?)? != data.len() {
+    let diagonal_start = normal_start.checked_add(normals.checked_mul(72)?)?;
+    if diagonal_start.checked_add(diagonals.checked_mul(8)?)? != data.len() {
         return None;
     }
     let (coordinates, rest) = data.split_at_checked(split)?;
-    let (corners, shading) = rest.split_at_checked(triangles.checked_mul(12)?)?;
+    let (corners, rest) = rest.split_at_checked(triangles.checked_mul(12)?)?;
+    let (shading, rest) = rest.split_at_checked(normals.checked_mul(72)?)?;
+    let marked = rest.split_at_checked(diagonals.checked_mul(8)?)?.0;
     let f64_at = |c: &[u8], at: usize| c.get(at..at + 8)?.try_into().ok().map(f64::from_le_bytes);
     let u32_at = |c: &[u8], at: usize| c.get(at..at + 4)?.try_into().ok().map(u32::from_le_bytes);
-    let positions: Vec<solidcore_record::Vec3> = coordinates
+    let positions: Vec<cad_values::Vec3> = coordinates
         .as_chunks::<24>()
         .0
         .iter()
-        .map(|c| Some(solidcore_record::Vec3::new(f64_at(c, 0)?, f64_at(c, 8)?, f64_at(c, 16)?)))
+        .map(|c| Some(cad_values::Vec3::new(f64_at(c, 0)?, f64_at(c, 8)?, f64_at(c, 16)?)))
         .collect::<Option<_>>()?;
     let triangles: Vec<[u32; 3]> =
         corners.as_chunks::<12>().0.iter().map(|c| Some([u32_at(c, 0)?, u32_at(c, 4)?, u32_at(c, 8)?])).collect::<Option<_>>()?;
-    let normals: Vec<[solidcore_record::Vec3; 3]> = shading
+    let normals: Vec<[cad_values::Vec3; 3]> = shading
         .as_chunks::<72>()
         .0
         .iter()
         .map(|c| {
-            let n = |offset| Some(solidcore_record::Vec3::new(f64_at(c, offset)?, f64_at(c, offset + 8)?, f64_at(c, offset + 16)?));
+            let n = |offset| Some(cad_values::Vec3::new(f64_at(c, offset)?, f64_at(c, offset + 8)?, f64_at(c, offset + 16)?));
             Some([n(0)?, n(24)?, n(48)?])
         })
         .collect::<Option<_>>()?;
+    let diagonals: Vec<[u32; 2]> = marked.as_chunks::<8>().0.iter().map(|c| Some([u32_at(c, 0)?, u32_at(c, 4)?])).collect::<Option<_>>()?;
     let color: Option<[f32; 3]> = serde_json::from_value(header.get("color").cloned().unwrap_or(Value::Null)).ok()?;
     let paint: Option<solidcraft_kernel::Paint> = serde_json::from_value(header.get("paint").cloned().unwrap_or(Value::Null)).ok()?;
     if color.is_some_and(|c| c.iter().any(|x| !x.is_finite())) {
         return None;
     }
-    Some(solidcraft_kernel::mesh_body_with_normals(&positions, &triangles, &normals).ok()?.with_color(color).with_paint(paint))
+    Some(solidcraft_kernel::mesh_body_with_fan_diagonals(&positions, &triangles, &normals, &diagonals).ok()?.with_color(color).with_paint(paint))
 }
 
 /// A mesh body decoded is the one encoded: the same vertices, bit for bit, the same triangles,
-/// colour and paint.
+/// fan diagonals, colour and paint.
 fn same_mesh(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
     let (Some((pa, ta)), Some((pb, tb))) = (a.triangle_mesh(), b.triangle_mesh()) else { return false };
-    let bits = |p: &[solidcore_record::Vec3]| p.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
+    let bits = |p: &[cad_values::Vec3]| p.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
     let normals = |body: &solidcraft_kernel::Body| {
         body.triangle_corner_normals().unwrap_or_default().iter().flatten().map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()]).collect::<Vec<_>>()
     };
-    ta == tb && bits(pa) == bits(pb) && normals(a) == normals(b) && a.color() == b.color() && a.paint() == b.paint()
+    ta == tb
+        && bits(pa) == bits(pb)
+        && normals(a) == normals(b)
+        && a.fan_diagonals().unwrap_or_default() == b.fan_diagonals().unwrap_or_default()
+        && a.color() == b.color()
+        && a.paint() == b.paint()
 }
 
 /// A body of the cache's payload, mesh or B-rep by the slice's tag.
@@ -462,7 +541,8 @@ impl<'a> BodyEncodeKey<'a> {
     fn of(b: &'a solidcraft_kernel::Body) -> Self {
         Self {
             is_mesh: b.is_mesh(),
-            record_ptr: std::ptr::from_ref(b.record()).addr(),
+            // The body's form (record, placed copy or another kernel's), no record made for it.
+            record_ptr: b.solid_id(),
             mesh_ptr: b.triangle_mesh().map_or(0, |(p, _)| p.as_ptr() as usize),
             size_bits: b.size().to_bits(),
             color_bits: b.color().map(|[r, g, bl]| [r.to_bits(), g.to_bits(), bl.to_bits()]),
@@ -523,14 +603,21 @@ impl Encoded {
                 body_to_unique.push(u);
             }
         }
+        // A body the last save encoded, unchanged since ([`LastEncoded`]), takes those bytes:
+        // they were checked to decode to it then.
+        let kept: Vec<Option<std::sync::Arc<[u8]>>> = LastEncoded::bytes_for(&unique_bodies);
         #[cfg(test)]
-        ENCODED_UNIQUE.with(|n| n.set(n.get() + unique_bodies.len()));
+        ENCODED_UNIQUE.with(|n| n.set(n.get() + kept.iter().filter(|k| k.is_none()).count()));
+        let work: Vec<(&solidcraft_kernel::Body, Option<std::sync::Arc<[u8]>>)> = unique_bodies.iter().copied().zip(kept).collect();
         // A body is kept only when it decodes to itself: one the codec gave back with other
         // topology (two loose vertices more on a pattern copy cut by an extrude) would open as
         // another body. Then no state that holds it is kept (a state lists all of its bodies, so
         // it cannot be kept without one), and opening the design evaluates those again; when
         // the final state holds it, nothing is kept ([`encode_model_with_budget`]).
-        let encoded = solidcraft_kernel::map_on_threads(&unique_bodies, 16, |b| {
+        let encoded = solidcraft_kernel::map_on_threads(&work, 16, |(b, kept)| {
+            if let Some(bytes) = kept {
+                return Ok(bytes.to_vec());
+            }
             if b.is_mesh() {
                 let Some(bytes) = encode_mesh_body(b) else {
                     return Err("mesh body could not be encoded".into());
@@ -554,6 +641,7 @@ impl Encoded {
             }
             Ok(bytes)
         });
+        LastEncoded::keep(&unique_bodies, &encoded);
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
         let mut unique_slices = Vec::with_capacity(encoded.len());
@@ -690,14 +778,22 @@ impl Encoded {
             slices.push(json!([data.len(), bytes.len()]));
             data.extend_from_slice(bytes);
         }
+        let kernel = solidcraft_kernel::persistent_cache_kernel().ok_or_else(|| invalid("model cache disabled after an explicit kernel override"))?;
         let manifest = serde_json::to_vec(&Manifest {
             app: env!("CARGO_PKG_VERSION"),
             bodies: table,
             build: build(),
             document: digest(document),
-            evaluation: evaluation(),
-            format: FORMAT,
-            kernel: KERNEL,
+            // A model saved while its checks still ran ([`SavedModel::is_unchecked`]) is written
+            // as another build's: no build takes it as the design's model, and a window shows it
+            // at once while it rebuilds the design.
+            evaluation: if records.get("unchecked").and_then(Value::as_bool) == Some(true) {
+                format!("{}/unchecked", evaluation())
+            } else {
+                evaluation()
+            },
+            format: model_format(records),
+            kernel: &kernel,
             model: records,
             payload: digest(&data),
             producer: PRODUCER,
@@ -756,13 +852,141 @@ pub enum CacheStanding {
 /// that wrote it are not asked: another version of the same evaluation source computed the
 /// same model.
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", KERNEL) && is("document", &digest(document))) {
+    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
+    {
         return None;
     }
     let ours =
         is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
+}
+
+/// The fitted rounds a model cache another build wrote holds, and where the bodies they were made
+/// on are in its payload.
+#[derive(Default)]
+pub(super) struct OtherRounds {
+    /// `None` where this build wrote the cache.
+    rounds: Option<solidcraft_doc::saved_radii::RecordedRounds>,
+    slices: Value,
+    bodies: Value,
+    payload: Value,
+}
+
+impl OtherRounds {
+    /// Those of `manifest`; none where this build wrote it.
+    pub(super) fn of(manifest: &Value) -> Self {
+        let rounds = manifest.get("model").filter(|_| by_another_build(manifest)).map(solidcraft_doc::saved_radii::rounds_in_records);
+        if rounds.is_none() {
+            return Self::default();
+        }
+        let part = |k: &str| manifest.get(k).cloned().unwrap_or(Value::Null);
+        Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
+    }
+
+    /// Whether another build wrote the cache.
+    pub(super) fn by_another(&self) -> bool {
+        self.rounds.is_some()
+    }
+
+    /// Give `doc`'s reduced fillets the radii they have here, reading the bodies they were made on
+    /// from `reader`'s payload with the checks [`decode_geometry`] has. The fillets whose saved
+    /// round is not all here are returned ([`Document::keep_saved_radii`]).
+    pub(super) fn keep<R: Read + Seek>(&self, reader: &mut PackageReader<R>, doc: &mut Document) -> Vec<String> {
+        let Some(rounds) = &self.rounds else { return Vec::new() };
+        let mut data: Option<Option<Vec<u8>>> = None;
+        let mut read = std::collections::BTreeMap::new();
+        let mut body = |i: usize| -> Option<solidcraft_kernel::Body> {
+            let number = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            let slice = number(self.bodies.get(i)?.get(0))?;
+            let data = data.get_or_insert_with(|| {
+                let data = reader.limited_part(PAYLOAD, max_design()).ok()?;
+                (self.payload.as_str() == Some(digest(&data).as_str())).then_some(data)
+            });
+            let data = data.as_ref()?;
+            read.entry(slice)
+                .or_insert_with(|| {
+                    let at = self.slices.get(slice)?;
+                    let (offset, length) = (number(at.get(0))?, number(at.get(1))?);
+                    decode_cached_body(data.get(offset..offset.checked_add(length)?)?)
+                })
+                .clone()
+        };
+        doc.keep_saved_radii(rounds, &mut body)
+    }
+}
+
+/// Whether another build's evaluation wrote `manifest`: not one this build saved while its checks
+/// still ran, which stands as another's ([`CacheStanding::Stale`]) though its sizes are ours.
+pub(super) fn by_another_build(manifest: &Value) -> bool {
+    let by = manifest.get("evaluation").and_then(Value::as_str).unwrap_or_default();
+    by.strip_suffix("/unchecked").unwrap_or(by) != evaluation()
+}
+
+/// The native bodies the last save encoded, by [`solidcraft_kernel::EncodedIdentity`] (#28222):
+/// the next save takes the bytes of a body unchanged since instead of encoding it and decoding it
+/// back again. Only the last save's bodies are kept, at most [`LAST_ENCODED_BYTES`] of them, and a
+/// save replaces them all, so a body no longer saved is let go at the next save.
+struct LastEncoded;
+
+/// The most bytes [`LastEncoded`] keeps.
+const LAST_ENCODED_BYTES: usize = 256 << 20;
+
+type LastEncodedMap = std::collections::HashMap<usize, Vec<(solidcraft_kernel::EncodedIdentity, std::sync::Arc<[u8]>)>>;
+
+#[cfg(not(test))]
+static LAST_ENCODED: std::sync::Mutex<Option<LastEncodedMap>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// [`LAST_ENCODED`] of this test's thread: tests run side by side, and one's saves must not
+    /// change what another's encode.
+    static LAST_ENCODED: std::sync::Mutex<Option<LastEncodedMap>> = const { std::sync::Mutex::new(None) };
+}
+
+/// `f` on the kept bodies; `None` when their lock was poisoned (nothing is kept then).
+fn with_last_encoded<R>(f: impl FnOnce(&mut Option<LastEncodedMap>) -> R) -> Option<R> {
+    #[cfg(not(test))]
+    return LAST_ENCODED.lock().ok().map(|mut last| f(&mut last));
+    #[cfg(test)]
+    return LAST_ENCODED.with(|last| last.lock().ok().map(|mut last| f(&mut last)));
+}
+
+impl LastEncoded {
+    /// For each body, the bytes the last save encoded it to, when it is unchanged since.
+    fn bytes_for(bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+        with_last_encoded(|last| last.as_ref().map(|last| Self::find(last, bodies))).flatten().unwrap_or_else(|| vec![None; bodies.len()])
+    }
+
+    fn find(last: &LastEncodedMap, bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+        bodies
+            .iter()
+            .map(|b| {
+                if b.is_mesh() {
+                    return None;
+                }
+                let bucket = last.get(&b.solid_id())?;
+                bucket.iter().find(|(id, _)| id.matches(b)).map(|(_, bytes)| bytes.clone())
+            })
+            .collect()
+    }
+
+    /// Keep what this save encoded, for the next save, in place of what the last one did.
+    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<Vec<u8>, String>>]) {
+        let mut map = LastEncodedMap::new();
+        let mut total = 0usize;
+        for (b, res) in bodies.iter().zip(encoded) {
+            let Some(Ok(bytes)) = res else { continue };
+            if b.is_mesh() || total.saturating_add(bytes.len()) > LAST_ENCODED_BYTES {
+                continue;
+            }
+            total = total.saturating_add(bytes.len());
+            let id = solidcraft_kernel::encoded_identity(b);
+            map.entry(id.bucket()).or_default().push((id, std::sync::Arc::from(bytes.as_slice())));
+        }
+        with_last_encoded(|last| *last = Some(map));
+    }
 }
 
 #[cfg(test)]
@@ -773,14 +997,30 @@ thread_local! {
     pub(super) static ENCODED_UNIQUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
+/// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
+/// build trusts no cache (its source could not be hashed) or its kernel keeps none.
+pub fn import_store_identity() -> Option<String> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
+    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
+        return None;
+    }
+    Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
+}
+
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,
 /// unless `in_tests` (the `trust-unknown-source` feature is only enabled by dev-dependencies).
 pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
     source != "unknown" || in_tests
 }
 
+/// [`read_geometry_with`], a cache another build computed too, saying which it read.
+pub(super) fn read_geometry_any_build<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
+    read_geometry(reader, document)
+}
+
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
-    current_only(read_geometry(reader, document, true))
+    current_only(read_geometry(reader, document))
 }
 
 fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel> {
@@ -790,29 +1030,32 @@ fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel>
     }
 }
 
-/// [`read_geometry_with`] for a reader whose document is read next: reading it runs the same
-/// migrations and validation and fails the open when they fail, so validating it here as well
-/// parsed and validated a large design twice (the model is dropped with the failed open).
-/// It reads a stale cache too ([`CacheStanding::Stale`]), and says which it read.
-pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document, false)
-}
-
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
+    let (manifest, standing) = read_manifest(reader, document)?;
+    // Validate the small parametric metadata before decoding any geometry.
+    #[cfg(test)]
+    VALIDATED.with(|n| n.set(n.get() + 1));
+    Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
+    Ok((decode_geometry(reader, manifest)?, standing))
+}
+
+/// The model cache's manifest and how it stands for `document`, its bodies not read yet
+/// ([`decode_geometry`]).
+pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(Value, CacheStanding)> {
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
     if container.get("format").and_then(Value::as_str) != Some(VERSION) {
         return Err(invalid("container version"));
     }
-    let mut manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
+    let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
     let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
-    // Validate the small parametric metadata before decoding any geometry.
-    if validate {
-        #[cfg(test)]
-        VALIDATED.with(|n| n.set(n.get() + 1));
-        Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
-    }
+    Ok((manifest, standing))
+}
+
+/// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
+/// payload.
+pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
     let data = reader.limited_part(PAYLOAD, max_design())?;
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
@@ -863,7 +1106,10 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
         bodies.push(b);
     }
     let records = manifest.get_mut("model").map(Value::take).ok_or_else(|| invalid("cached model"))?;
-    Ok((SavedModel { records, bodies }, standing))
+    if solidcraft_kernel::persistent_cache_backend().is_none() {
+        return Err(invalid("model cache disabled after an explicit kernel override"));
+    }
+    Ok(SavedModel { records, bodies })
 }
 
 /// A 4 x 4 matrix from its 16 numbers in storage order, finite.
@@ -914,6 +1160,7 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
             triangles: faces.iter().flatten().copied().collect(),
             color: entry.body.color(),
             corner_normals: entry.body.triangle_corner_normals().unwrap_or_default().iter().flatten().flat_map(|n| [n.x, n.y, n.z]).collect(),
+            fan_diagonals: Default::default(),
         };
         validate_mesh(&displayed)?;
         preview.meshes.push(displayed);

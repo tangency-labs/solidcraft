@@ -42,8 +42,67 @@ fn budgets_are_kept_when_writing() {
     for i in 0..7 {
         writer.part(&format!("{i}.json"), b"x", false).unwrap();
     }
-    assert_eq!(writer.part("one-more.json", b"x", false), Err(FormatError::Invalid("package too large".into())));
+    let refused = writer.part("one-more.json", b"x", false).unwrap_err().to_string();
+    assert_eq!(refused, "too many parts for one file, which holds at most 8");
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
+}
+
+/// A name that is not UTF-8 is read as code page 437. Looking up such names, or names the
+/// container lacks, takes no longer for the other parts it holds: with a search through all of
+/// them for each, this took minutes.
+#[test]
+fn parts_with_old_names_are_found_at_once() {
+    const COUNT: usize = 30_000;
+    let limits = Limits { max_entries: 65_534, max_expanded: || 64 << 20, check_size: |_| Ok(()), ..LIMITS };
+    let mut writer = Writer::new(limits);
+    for i in 0..COUNT {
+        writer.part(&format!("future/#{i}"), i.to_string().as_bytes(), false).unwrap();
+    }
+    let mut bytes = writer.finish().unwrap();
+    let names: Vec<_> = bytes.windows(8).enumerate().filter_map(|(at, v)| (v == b"future/#").then_some(at)).collect();
+    assert_eq!(names.len(), 2 * COUNT, "in front of each part and in the directory");
+    for at in names {
+        bytes[at + 7] = 0x82;
+    }
+    let mut reader = Reader::new(Cursor::new(bytes), limits).unwrap();
+    let start = std::time::Instant::now();
+    for i in 0..COUNT {
+        assert_eq!(reader.limited_part(&format!("future/é{i}"), 16).unwrap(), i.to_string().as_bytes());
+        assert!(!reader.has_part(&format!("future/#{i}")));
+    }
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let missing = reader.limited_part("missing", 16).unwrap_err().to_string();
+    assert!(missing.starts_with("required part `missing`: "), "{missing}");
+}
+
+#[test]
+fn a_refused_part_does_not_consume_space_or_reserve_its_name() {
+    let limits = Limits { max_expanded: || 8, ..LIMITS };
+    let mut writer = Writer::new(limits);
+    writer.part("document.json", b"123456", false).unwrap();
+    assert!(writer.part("extra.bin", b"123", false).is_err());
+    assert_eq!(writer.expanded_space(1), 2);
+    writer.part("extra.bin", b"12", false).unwrap();
+    let mut reader = Reader::new(Cursor::new(writer.finish().unwrap()), limits).unwrap();
+    assert_eq!(reader.limited_part("extra.bin", 2).unwrap(), b"12");
+}
+
+#[test]
+fn a_refused_blob_copy_does_not_consume_the_writer_budgets() {
+    let mut source = Writer::new(LIMITS);
+    let reference = source.blob(b"123", "bin", false).unwrap();
+    let mut source = Reader::new(Cursor::new(source.finish().unwrap()), LIMITS).unwrap();
+
+    let limits = Limits { max_expanded: || 8, ..LIMITS };
+    let mut writer = Writer::new(limits);
+    writer.part("document.json", b"123456", false).unwrap();
+    assert!(writer.blob_reusing(b"123", "bin", false, Some(&mut source)).is_err());
+    assert_eq!(writer.expanded_space(1), 2);
+    assert_eq!(writer.resolved, 0);
+    let small = writer.blob(b"12", "bin", false).unwrap();
+    let mut reader = Reader::new(Cursor::new(writer.finish().unwrap()), limits).unwrap();
+    assert!(!reader.has_part(reference.as_str().unwrap()));
+    assert_eq!(reader.blob(&serde_json::json!({"blob": small}), "blob", "bin").unwrap(), b"12");
 }
 
 /// A thumbnail is kept only for the file it shows.
@@ -150,4 +209,15 @@ fn a_blob_whose_part_does_not_hold_the_content_is_encoded_not_copied() {
     let mut copy = Writer::new(LIMITS);
     copy.blob_reusing(&payload, "bin", true, Some(&mut reader)).unwrap();
     assert_eq!(copy.finish().unwrap(), expected, "absent: encoded");
+}
+
+#[test]
+fn a_container_over_the_expanded_limit_reports_the_whole_total() {
+    let mut writer = Writer::new(LIMITS);
+    writer.part("a.json", b"123456", false).unwrap();
+    writer.part("b.json", b"123", false).unwrap();
+    writer.part("c.json", b"12", false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let limits = Limits { max_expanded: || 8, ..LIMITS };
+    assert_eq!(Reader::new(Cursor::new(bytes), limits).err(), Some(FormatError::TooLarge { size: 11, limit: 8 }));
 }

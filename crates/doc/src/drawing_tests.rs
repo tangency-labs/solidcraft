@@ -49,6 +49,9 @@ pub(crate) fn plate() -> Drawing {
         documents: Some(SheetComponent { source: plate_id, component: 0 }),
         excluded: Excluded { count: false, print: true },
         line_group: None,
+        terminator: None,
+        saved_zones: false,
+        scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -56,7 +59,19 @@ pub(crate) fn plate() -> Drawing {
     let (assembly, bolt_sheet) = (d.sheets[0].id, d.sheets[1].id);
     let mut add = |d: &mut Drawing, sheet, kind, place, settings, reference_shown_percent| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent,
+            centre_marks: None,
+            breaks: None,
+            label: None,
+            rotation: 0.0,
+            name: String::new(),
+        })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -70,12 +85,17 @@ pub(crate) fn plate() -> Drawing {
     let iso = ViewKind::Base { source: plate_id, view: ViewDirection::Named(NamedView::IsoFrontRight) };
     let full_size = ViewOverrides { scale: Some("1:1".parse().unwrap()), tangent_edges: Some(TangentEdges::Show), ..ViewOverrides::default() };
     add(&mut d, bolt_sheet, iso, ViewPlace::At([105.0, 148.5]), full_size, 5.0);
-    let corner = |edges: [&str; 2]| ModelPoint {
-        body: "Plate".into(),
-        origin_feature: 1,
-        edges: edges.map(String::from).to_vec(),
-        centre: false,
-        path: Vec::new(),
+    let corner = |edges: [&str; 2]| {
+        ModelPoint::Body(crate::drawing::dimension::BodyPoint {
+            body: "Plate".into(),
+            origin_feature: 1,
+            edges: edges.map(String::from).to_vec(),
+            centre: false,
+            end_of_first: None,
+            extreme: None,
+            extreme_along: None,
+            path: Vec::new(),
+        })
     };
     let edge = |name: &str| ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: vec![3, 7] };
     let measures = [
@@ -86,7 +106,7 @@ pub(crate) fn plate() -> Drawing {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Along(Vec2::new(1.0, 1.0)), reading: Reading::Projected },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::True, other_side: true },
+        DimensionKind::Angle { a: edge("F1:front|F1:top").into(), b: edge("F2:chamfer|F1:front").into(), reading: Reading::True, other_side: true },
     ];
     let texts = [(TextPlace::Centred, None), (TextPlace::At([0.0, -20.0]), None), (TextPlace::At([12.5, 30.0]), Some("≈45°".to_string()))];
     for (kind, (text, override_text)) in measures.into_iter().zip(texts) {
@@ -99,12 +119,27 @@ pub(crate) fn plate() -> Drawing {
             text,
             decimals: 1,
             override_text,
+            tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
+            first_end: None,
+            second_end: None,
+            extension_from_point: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
-    d.balloons.add([Arc::new(Balloon { id, view: front, edge: edge("F1:front|F1:top"), at: [60.0, 45.0], parts_list: None, along: None })]);
+    d.balloons.add([Arc::new(Balloon {
+        id,
+        view: front,
+        edge: edge("F1:front|F1:top"),
+        at: [60.0, 45.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
     d.validate().unwrap();
     d
 }
@@ -133,6 +168,45 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     refusal(&v)
+}
+
+/// An ANSI sheet's border stays where the default zones put it until the drawing is set to ASME, whose
+/// wider strip then moves only the drawing border in. A drafting profile saved with the drawing goes
+/// before that setting. (A drawing 0.69.0 saved as ASME keeps its border:
+/// `an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again`, in the engine.)
+#[test]
+fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
+    use crate::drafting_profile::DraftingProfile;
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    sheet.border = Some(DrawingBorderProfile::iso());
+
+    let assert_zone_cap = |layout: &SheetLayout, cap_mm| {
+        let labels = layout.frame_labels();
+        assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+        assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == cap_mm));
+    };
+    let original = sheet.border_layout().unwrap().unwrap();
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    assert_eq!(saved.sheet_border_layout(sheet).unwrap().as_ref(), Some(&original));
+    assert_eq!(saved.sheet_drawing_space(sheet).unwrap(), original.drawing_border);
+    assert_zone_cap(&original, 3.5);
+
+    drawing.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    let asme = saved.sheet_border_layout(sheet).unwrap().unwrap();
+    assert!(asme.drawing_border.min.x > original.drawing_border.min.x);
+    assert_eq!(asme.grid_border, original.grid_border);
+    assert_zone_cap(&asme, 6.0);
+
+    drawing.drafting_profile = Some(DraftingProfile::default());
+    let saved = read(&file(&drawing)).unwrap();
+    assert_eq!(saved.sheet_border_layout(&saved.sheets[0]).unwrap().as_ref(), Some(&original));
 }
 
 /// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
@@ -363,6 +437,24 @@ fn a_drawings_line_group_is_always_saved_and_an_older_one_reads_0_5() {
     }
 }
 
+/// A drawing always saves its dimension text height, so a later default never changes it, and an
+/// older drawing, which saved none, reads 3.5; anything but a height in 1 to 50 mm is refused.
+#[test]
+fn a_drawings_text_height_is_always_saved_and_an_older_one_reads_3_5() {
+    let d = bare();
+    let v = file(&d);
+    assert_eq!(v["text_height"], json!(3.5));
+    let mut older = v.clone();
+    older.as_object_mut().unwrap().remove("text_height");
+    assert_eq!(read(&older).unwrap().text_height, 3.5);
+    let mut taller = v;
+    taller["text_height"] = json!(7.0);
+    assert_eq!(read(&taller).unwrap().text_height, 7.0);
+    for hostile in [json!(0.5), json!(50.5), json!(null), json!("3.5"), json!([3.5])] {
+        assert_ne!(refused(&d, |v| v["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
 /// A sheet saves a line group only when it sets one of its own; otherwise it follows the drawing's.
 #[test]
 fn a_sheets_line_group_is_saved_only_when_it_sets_one() {
@@ -574,7 +666,7 @@ fn damaged_files_are_refused_and_never_patched() {
     let unknown: [fn(&mut Value); 8] = [
         |v| v["annotations"] = json!([]),
         |v| v["sources"][0]["name"] = json!("Plate"),
-        |v| v["sheets"][0]["scale"] = json!(1),
+        |v| v["sheets"][0]["zoom"] = json!(1),
         |v| v["sheets"][0]["sheet"]["colour"] = json!("white"),
         |v| v["sheets"][0]["border"]["style"] = json!("iso"),
         |v| v["sheets"][0]["documents"]["view"] = json!(1),
@@ -1019,6 +1111,98 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
 }
 
 #[test]
+fn a_newer_drawing_loads_its_saved_drafting_profile() {
+    let profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["drafting_profile"] = profile.clone();
+
+    let opened = read(&saved).unwrap();
+    assert!(opened.newer_file.is_some(), "the drawing opens through the newer-file reader");
+    // Serialize the editable drawing directly, before the file writer restores unreadable fields.
+    let editable = serde_json::to_value(&opened).unwrap();
+    assert_eq!(editable.get("drafting_profile"), Some(&profile), "the newer-file reader loads the saved drafting profile");
+}
+
+#[test]
+fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
+    let mut profile = crate::drafting_profile::DraftingProfile {
+        id: "shop_rules".into(),
+        trailing_zeros_outside_mm: true,
+        ..crate::drafting_profile::DraftingProfile::default()
+    };
+    profile.number.trailing_zeros = false;
+    let mut saved = file(&bare());
+    saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
+    let drawing = read(&saved).unwrap();
+
+    assert!(!drawing.dimension_number_format("mm").trailing_zeros);
+    assert!(drawing.dimension_number_format("in").trailing_zeros);
+
+    saved["drafting_profile"]["trailing_zeros_outside_mm"] = json!(false);
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    // An older saved profile without the opt-in still follows its own number format.
+    saved["drafting_profile"].as_object_mut().unwrap().remove("trailing_zeros_outside_mm");
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    let mut built_in = bare();
+    built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    assert!(!built_in.dimension_number_format("mm").trailing_zeros);
+    assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
+fn a_sheet_border_uses_saved_zone_dimensions_not_the_profile_name() {
+    use crate::drafting_profile::{BorderZones, DraftingProfile};
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let record = Arc::make_mut(&mut drawing.sheets[0]);
+    record.sheet = drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape);
+    record.border = Some(DrawingBorderProfile::iso());
+    let base = record.border.unwrap();
+    let iso = base.layout(&record.sheet).unwrap();
+    let profile = DraftingProfile {
+        id: "house_border".into(),
+        border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
+        ..DraftingProfile::default()
+    };
+    drawing.drafting_profile = Some(profile);
+    let opened = read(&file(&drawing)).unwrap();
+    let sheet = &opened.sheets[0];
+    let resolved = opened.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(sheet.border, Some(base));
+    assert_eq!(resolved.grid_border, iso.grid_border);
+    assert!(resolved.drawing_border.min.x > iso.drawing_border.min.x);
+    let labels = resolved.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
+fn a_title_block_keeps_its_space_with_the_tighter_zone_strip() {
+    use solidcraft_geom::drawing_sheet::{LabelAlign, SheetSize};
+    use solidcraft_geom::gdt::Standard;
+
+    let mut drawing = bare();
+    drawing.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
+    sheet.border = Some(DrawingBorderProfile::iso());
+    sheet.title_block = Some(solidcraft_geom::title_block::default_block());
+    let original = sheet.border.unwrap().layout(&sheet.sheet).unwrap();
+    let sheet = &drawing.sheets[0];
+    let tight = drawing.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(tight.drawing_border, original.drawing_border);
+    assert!(drawing.sheet_title_block_layout(sheet).unwrap().is_some());
+    let labels = tight.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
 fn newer_drawing_list_elements_are_reported_and_restored() {
     use table::{Kind, Place, SheetTable};
 
@@ -1092,7 +1276,13 @@ fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
     use solidcraft_sketch::{MAX_CONSTRAINTS, MAX_CURVES, MAX_POINTS, Sketch};
 
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 1000, owner: Owner::Sheet(d.sheets[0].id), name: "Editable sketch".into(), sketch: Sketch::new() }));
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 1000,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Editable sketch".into(),
+        sketch: Sketch::new(),
+        format: false,
+    }));
     let mut saved = file(&d);
     saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
     // The readable origin and the unknown sketch entities together use the full budget.
@@ -1262,7 +1452,7 @@ fn paper_sketch_file() -> Value {
     let mut sketch = solidcraft_sketch::Sketch::new();
     let pts = [(15.0, 10.0), (55.0, 10.0), (55.0, 30.0), (15.0, 30.0)];
     for (i, (x, y)) in pts.into_iter().enumerate() {
-        sketch.add_point(solidcore_record::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
+        sketch.add_point(cad_values::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..4 {
         sketch.add_line_pts(i + 1, (i + 1) % 4 + 1, Some(&format!("l{i}"))).unwrap();
@@ -1291,7 +1481,7 @@ fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
     use solidcraft_sketch::{CurveKind, Sketch};
     let mut sketch = Sketch::new();
     for (x, y) in [(10.0, 10.0), (30.0, 20.0), (15.0, 15.0), (25.0, 20.0)] {
-        sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap();
+        sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap();
     }
     sketch
         .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
@@ -1714,7 +1904,7 @@ fn sheet_sketch_resolution_reads_source_values_without_changing_the_record_or_mo
     assert_eq!(solved.report.dof, 0);
     let (width, height) = sheet_rectangle_size(&solved.sketch);
     assert!((width - 40.0).abs() < 1e-6 && (height - 20.0).abs() < 1e-6);
-    assert_eq!(solved.sketch.points[1].pos, solidcore_record::Vec2::new(15.0, 10.0));
+    assert_eq!(solved.sketch.points[1].pos, cad_values::Vec2::new(15.0, 10.0));
     assert_eq!(solved.sketch.points[1].exprs, owner.sketches[0].sketch.points[1].exprs);
     assert_eq!(solved.sketch.constraints[0].param.as_deref(), Some("Width"));
     assert_eq!(doc.to_json(), before);
@@ -1944,7 +2134,7 @@ fn staged_sheet_sketch_edit_changes_only_the_given_drawing_not_the_source_design
     assert!((sheet_rectangle_size(&staged.sheet_sketch(41).unwrap().sketch).0 - 60.0).abs() < 1e-6);
     assert_eq!(doc.to_json(), source, "a staged Drawing operation never publishes to the source design");
     assert!(Arc::ptr_eq(doc.drawing(id).unwrap().sheet_sketch(41).unwrap(), &old_record));
-    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, solidcore_record::Vec2::ZERO);
+    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, cad_values::Vec2::ZERO);
     assert_eq!(staged.sheet_sketch(41).unwrap().owner, Owner::Sheet(staged.sheets[0].id));
 }
 
@@ -1954,7 +2144,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let mut d = bare();
     let mut payload = Sketch::new();
     for i in 1..80 {
-        payload.add_point(solidcore_record::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
+        payload.add_point(cad_values::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..1000 {
         d.sketches.push(Arc::new(SheetSketch {
@@ -1962,6 +2152,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
             owner: Owner::Sheet(d.sheets[0].id),
             name: format!("Sketch {i}"),
             sketch: payload.clone(),
+            format: false,
         }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
@@ -1971,7 +2162,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let record = d.sheet_sketch(1000).unwrap().clone();
     let e = d
         .edit_sheet_sketch(&crate::Document::default(), 1000, |sketch| {
-            sketch.add_point(solidcore_record::Vec2::new(3.0, 4.0), Some("over_cap"))?;
+            sketch.add_point(cad_values::Vec2::new(3.0, 4.0), Some("over_cap"))?;
             Ok(())
         })
         .unwrap_err()
@@ -1983,7 +2174,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
 
 #[test]
 fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{Constraint, ConstraintKind as K, Sketch};
     let mut sk = Sketch::new();
     let line = sk.add_line(Vec2::new(20.0, 15.0), Vec2::new(60.0, 15.0), None, None, None).unwrap();
@@ -2000,6 +2191,9 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
     }
     sk.add_constraint(K::Radius { c: a, value: 5.0 }, None).unwrap();
@@ -2008,7 +2202,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk }));
+    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();
@@ -2021,6 +2215,9 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
                 driven: false,
                 driven_param: None,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
             assert_eq!(sketch.constraints.len(), 707);
             assert_eq!(4 * sketch.constraints.len().pow(2) + sketch.constraints.len() - 1, 2_000_102);
@@ -2101,6 +2298,52 @@ fn sheet_fill_records_keep_sorted_snapshots_global_ids_and_sheet_ownership() {
     assert_eq!(removed.patterns, reopened.patterns, "patterns belong to the drawing, not a removed sheet");
     removed.validate().unwrap();
     assert_eq!(file(&reopened), value);
+}
+
+/// A template's format sketches bring their fills, on the copies, and a hatch's pattern once: the
+/// drawing's own when it has one just like it. The same format, its sketches in another order or
+/// read back from a file, changes nothing; another fill is another format.
+#[test]
+fn a_templates_format_brings_its_fills_and_compares_in_any_order() {
+    use crate::drawing::template;
+    use crate::ids::IdSource;
+    let (doc, id, _) = w38d_record_fixture(false);
+    let source = (**doc.drawing(id).unwrap()).clone();
+    let mut chosen = template::built_in("iso-a3-part").unwrap().unwrap();
+    let on = chosen.sheets[0].id;
+    let framed = SheetSketch { id: 41, owner: Owner::Sheet(on), format: true, ..(*source.sketches[0]).clone() };
+    let other = SheetSketch { id: 42, name: "Second frame".into(), ..framed.clone() };
+    chosen.sketches.extend([Arc::new(framed), Arc::new(other)]);
+    chosen.patterns.push(source.patterns[0].clone());
+    let solid = (*source.fills[0]).clone();
+    let hatched = SketchFill { id: 73, paint: FillPaint::Hatch { pattern: 71, pen_width_mm: 0.25 }, ..solid.clone() };
+    let second = SketchFill { id: 74, sketch: 42, ..hatched.clone() };
+    chosen.fills.extend([solid, hatched, second].map(Arc::new));
+    template::check(&chosen).unwrap();
+    let target =
+        template::instantiate(&template::built_in("iso-a3-part").unwrap().unwrap(), "Filled", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
+    let mut ids = IdSource::seeded(2);
+    let (applied, changed) = template::apply(&target, &chosen, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((applied.sketches.len(), applied.fills.len(), applied.patterns.len()), (2, 3, 1), "one pattern for both hatches");
+    let copies: BTreeSet<u64> = applied.sketches.iter().map(|s| s.id).collect();
+    assert!(applied.fills.iter().all(|f| copies.contains(&f.sketch) && ![70, 73, 74].contains(&f.id)), "{:?}", applied.fills);
+    let pattern = applied.patterns[0].id;
+    let hatches = applied.fills.iter().filter(|f| matches!(f.paint, FillPaint::Hatch { .. }));
+    assert!(hatches.clone().count() == 2 && hatches.into_iter().all(|f| f.paint == FillPaint::Hatch { pattern, pen_width_mm: 0.25 }));
+    let mut turned = applied.clone();
+    turned.sketches.reverse();
+    let reopened = read(&file(&applied)).unwrap();
+    for d in [&applied, &turned, &reopened] {
+        let (again, changed) = template::apply(d, &chosen, &mut ids).unwrap();
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(again.patterns.len(), 1);
+    }
+    let mut refilled = chosen.clone();
+    Arc::make_mut(&mut refilled.fills[0]).paint = FillPaint::Hatch { pattern: 71, pen_width_mm: 0.5 };
+    let (again, changed) = template::apply(&applied, &refilled, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((again.fills.len(), again.patterns.len()), (3, 1), "the old fills go, and the pattern is the one it has");
 }
 
 /// A fill's region is in its sketch's units and goes on paper as it is. A view sketch's are model
@@ -2262,7 +2505,7 @@ fn sheet_fill_typed_caps_cover_zero_piece_holes_and_cumulative_identity_storage(
     let (doc, id, _) = w38d_record_fixture(false);
     let original = doc.drawing(id).unwrap();
     let mut holes = (**original).clone();
-    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![solidcore_record::Loop2 { segs: vec![] }; 129];
+    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![cad_values::Loop2 { segs: vec![] }; 129];
     assert!(holes.validate().unwrap_err().to_string().contains("128 holes"));
     let mut families = (**original).clone();
     let family = families.patterns[0].pattern.families[0].clone();
@@ -2325,7 +2568,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let CurveKind::Conic { rho, .. } = source.curves[0].kind else { panic!("missing authored conic") };
             assert!(rho > 0.0 && rho < 1.0 && 1.0 - rho < 1e-9);
             let pieces = source.exact_segs(0).unwrap();
-            let solidcore_record::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
+            let cad_values::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
             assert!(w < rho / (1.0 - rho), "precondition: shared conversion clamps the actual authored weight");
         } else {
             let CurveKind::Arc { c, a, b } = source.curves[0].kind else { panic!("missing authored arc") };
@@ -2334,7 +2577,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let authored = ((end - center).angle() - (start - center).angle()).rem_euclid(std::f64::consts::TAU);
             assert!(authored > 0.0 && authored <= 1e-12);
             let pieces = source.segs(0);
-            let solidcore_record::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
+            let cad_values::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
             assert!(sweep >= std::f64::consts::TAU, "precondition: shared conversion widens the actual noncoincident tiny arc");
         }
         let why = reopened.sheet_fill_profiles(&doc, 41).unwrap_err().to_string();
@@ -2344,18 +2587,20 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
 }
 
 #[test]
-fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving_or_saving() {
+fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solving_or_saving() {
     for centerline in [false, true] {
         let mut drawing = read(&paper_sketch_file()).unwrap();
         let record = Arc::make_mut(&mut drawing.sketches[0]);
         let expected = if centerline {
             record.sketch.curves[0].centerline = true;
+            record.sketch.curves[0].construction = true;
             "centerline"
         } else {
             record.sketch.equations.push(solidcraft_sketch::EquationCurve {
                 curve: record.sketch.curves[0].id.clone(),
                 x: None,
                 y: "x".into(),
+                z: None,
                 start: "0".into(),
                 end: "1".into(),
                 tolerance: 0.01,
@@ -2451,4 +2696,74 @@ fn current_version_drawing_direct_path_matches_round_trip_and_errors() {
     with_null_legacy["images"] = Value::Null;
     let restored = crate::blob::with_parts(parts.into_iter().collect(), || Drawing::from_json(&with_null_legacy.to_string())).unwrap();
     assert_eq!(restored, with_image);
+}
+
+/// The field names a derived `Deserialize` of a struct asks its deserializer for (serde's own
+/// list: renames applied, skipped fields left out).
+fn serde_fields<'a, T: serde::Deserialize<'a>>() -> Vec<&'static str> {
+    use serde::de::{self, Visitor};
+    struct Probe<'a>(&'a mut Vec<&'static str>);
+    impl<'de> de::Deserializer<'de> for Probe<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(de::Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            self.0.extend_from_slice(fields);
+            Err(de::Error::custom("fields read"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields = Vec::new();
+    let _ = T::deserialize(Probe(&mut fields));
+    fields
+}
+
+/// The streamed reader of a current drawing (`DrawingWire`, #21257) refuses any field it doesn't
+/// list, so a field a drawing saves and the reader misses makes every drawing that has it fail to
+/// open (`placed_symbols` and `centre_circles` were missed in two merges). Each field
+/// [`Drawing`] saves is one the reader reads, and the reader reads exactly [`RECORD_FIELDS`].
+#[test]
+fn the_streamed_reader_reads_every_field_a_drawing_saves() {
+    let mut wire = serde_fields::<DrawingWire>();
+    let drawing = serde_fields::<Drawing>();
+    assert!(!drawing.is_empty() && !wire.is_empty(), "serde lists both structs' fields");
+    let missed: Vec<_> = drawing.iter().filter(|f| !wire.contains(f)).collect();
+    assert!(missed.is_empty(), "Drawing saves {missed:?}, which DrawingWire doesn't read");
+    let mut record = RECORD_FIELDS.to_vec();
+    wire.sort_unstable();
+    record.sort_unstable();
+    assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
+}
+
+/// A design whose drawings alone changed is told from one that changed more by one field-by-field
+/// compare that leaves the named parts out (#30731), with no copy of either design.
+#[test]
+fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
+    use crate::DesignPart;
+    let mut before = crate::Document::new("Plate");
+    before.drawings = vec![Arc::new(plate())];
+    let mut after = before.clone();
+    after.drawings = vec![Arc::new(Drawing { name: "Details".into(), ..plate() })];
+    assert!(after.differs_only_in_drawings(&before));
+    assert!(after.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(after != before && !after.same_apart_from(&before, &[]), "the drawings differ");
+    assert!(!after.same_apart_from(&before, &[DesignPart::Render]), "only the parts named are left out");
+    let mut more = after.clone();
+    more.name = "Plate 2".into();
+    assert!(!more.differs_only_in_drawings(&before), "its name changed too");
+    assert!(!more.same_apart_from(&before, &[DesignPart::Drawings]));
+    let mut id = before.clone();
+    id.next_id += 1;
+    assert!(id.same_apart_from(&before, &[DesignPart::Browser]), "a new browser group takes an id");
+    assert!(!id.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(before.clone() == before, "a copy is the same design");
 }

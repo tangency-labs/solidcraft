@@ -229,12 +229,17 @@ impl Brep {
     /// A loft (skin) through `sections` (at least two closed loops), `degree` (1 ruled, 2 or 3)
     /// across them.
     pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Brep> {
-        let r = core::sweep::loft(sections, degree, cap).map(Brep::made_core);
+        Self::loft_with(sections, degree, cap, solidcore_ops::sweep::LoftOptions::default())
+    }
+
+    /// [`Brep::loft`] with solidcore's `options`.
+    pub fn loft_with(sections: &[Vec<Curve>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Brep> {
+        let r = core::sweep::loft(sections, degree, cap, options).map(Brep::made_core);
         trace::made(
             "loft",
             &[],
             &r,
-            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap}),
+            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing}),
         );
         r
     }
@@ -260,6 +265,15 @@ impl Brep {
     pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
         let r = core::sweep::loft_to_point(section, apex).map(Brep::made_core);
         trace::made("loft_to_point", &[], &r, || json!({"section": trace::curves(section), "apex": apex}));
+        r
+    }
+
+    /// A loft from the planar `section` (one closed loop of curves, in order) to the point `apex`
+    /// off its plane with a tangent tip: a dome, its base the section and one curved wall on each
+    /// curve, reaching the apex tangent to the plane through it parallel to the section's.
+    pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
+        let r = core::sweep::loft_to_point_tangent(section, apex).map(Brep::made_core);
+        trace::made("loft_to_point_tangent", &[], &r, || json!({"section": trace::curves(section), "apex": apex}));
         r
     }
 

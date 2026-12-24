@@ -64,9 +64,27 @@ pub fn mixed_color_field(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f6
     response
 }
 
+/// The same picker drawn as a sample of a [`super::centred_swatch_grid`]: the colour of the
+/// user's own beside the listed ones, ringed as they are when it is the one in use.
+pub fn color_field_swatch(ui: &mut Ui, rgb: &mut [u8; 3], selected: bool, tip: &str) -> Response {
+    let t = Tokens::get();
+    let side = t.control_height + t.space_6;
+    let (allocation, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let rect = allocation.shrink(t.space_2);
+    if selected {
+        ui.painter().rect_stroke(allocation, t.radius_lg, egui::Stroke::new(t.space_2, t.form_primary), egui::StrokeKind::Inside);
+    }
+    let color = solidcraft_theme::srgb(rgb.map(|c| f32::from(c) / 255.0));
+    ui.painter().rect(rect, t.control_radius, color, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
+    // a plus tells it from a listed colour, in the theme's ink that reads on it
+    let ink = super::layout::ink_on(&t, color, t.form_ink, 3.0);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(t.font_subtitle), ink);
+    color_popup(ui, response, rgb, None, false).backing_on_hover_text(tip)
+}
+
 fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, mixed: bool) -> Response {
     let t = Tokens::get();
-    let (rect, mut response) = ui.allocate_exact_size(vec2(t.control_height + t.space_6, t.control_height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(t.control_height + t.space_6, t.control_height), Sense::click());
     ui.painter().rect(
         rect,
         t.control_radius,
@@ -74,13 +92,20 @@ fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, 
         t.control_border_stroke(t.control_border),
         egui::StrokeKind::Inside,
     );
+    let response = color_popup(ui, response, rgb, opacity, mixed);
+    if ui.style().explanation_tooltips { response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.edit")) } else { response }
+}
+
+/// The picker's popover, opened by a click on `response`.
+fn color_popup(ui: &mut Ui, mut response: Response, rgb: &mut [u8; 3], opacity: Option<&mut f64>, mixed: bool) -> Response {
+    let t = Tokens::get();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), solidcraft_ui_text::tr_by_id("color.edit")));
     publish(&format!("dialog:color:{}", label(ui)), &response);
     let mut edited = false;
     let popup = Container::new(ui.ctx(), Surface::Popup)
         .menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(t.form_card_width + t.space_24 + t.space_12)
+        .width(t.form_card_width)
         .frame(
             Container::popup_frame(ui.style())
                 .fill(t.control_fill)
@@ -99,8 +124,7 @@ fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, 
     if edited {
         response.mark_changed();
     }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.style().explanation_tooltips { response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.edit")) } else { response }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A wheel button for an opaque picker with a single copyable hex field.
@@ -325,7 +349,7 @@ fn color_popover_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], mut opacity: Optio
             graphical_edit = true;
         }
         let width = dimension(ui.available_width());
-        graphical_edit |= color_gradients(ui, &mut hsv, width, t.control_height * 7.0 + t.space_4);
+        graphical_edit |= color_gradients(ui, &mut hsv, width, t.control_height * 5.0 + t.space_4);
         if graphical_edit {
             let c = Color32::from(hsv);
             *rgb = [c.r(), c.g(), c.b()];
@@ -465,8 +489,13 @@ fn spin_channel(ui: &mut Ui, name: &str, tip: Option<&str>, value: &mut f64, spi
             ui.spacing_mut().item_spacing.x = t.space_2;
             let width = dimension(ui.available_width() - t.space_14 - t.space_2);
             let response = ui.add_sized(vec2(width, t.control_height), |ui: &mut Ui| {
+                let step_changed = super::step_f64(ui, value, Some(0.0..=max), step);
                 let drag = egui::DragValue::new(&mut *value).range(0.0..=max).speed(speed);
-                super::add_number(ui, drag, move |v, _| format!("{v:.decimals$}"), super::parse_number)
+                let mut resp = super::add_number(ui, drag, move |v, _| format!("{v:.decimals$}"), super::parse_number);
+                if step_changed {
+                    resp.mark_changed();
+                }
+                resp
             });
             response.widget_info(|| {
                 let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), *value);
@@ -614,19 +643,35 @@ fn color_gradients(ui: &mut Ui, hsv: &mut HsvaGamma, width: f32, height: f32) ->
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), solidcraft_ui_text::tr_by_id("color.saturation_value")));
     publish("color:sv", &response);
     response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.saturation_value"));
-    let (hue, response) = ui.allocate_exact_size(vec2(width, t.space_14), Sense::click_and_drag());
+    graphical_edit |= gradient_strip(
+        ui,
+        width,
+        &mut hsv.h,
+        |x| Color32::from(HsvaGamma { h: x, s: 1.0, v: 1.0, a: 1.0 }),
+        solidcraft_ui_text::tr_by_id("color.hue"),
+        "color:hue",
+    );
+    graphical_edit
+}
+
+/// A draggable gradient strip with a marker: `value` is 0..=1 along it and `color` the colour at each position.
+/// The general colour picker's hue strip and the accent popover's strips are this one.
+pub(crate) fn gradient_strip(ui: &mut Ui, width: f32, value: &mut f32, color: impl Fn(f32) -> Color32, name: &str, key: &str) -> bool {
+    let t = Tokens::get();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.space_14), Sense::click_and_drag());
+    let mut edited = false;
     if (response.clicked() || response.dragged())
         && let Some(pos) = response.interact_pointer_pos()
     {
-        hsv.h = ((pos.x - hue.left()) / hue.width()).clamp(0.0, 1.0);
-        graphical_edit = true;
+        *value = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        edited = true;
     }
-    gradient(ui, hue, |x, _| Color32::from(HsvaGamma { h: x, s: 1.0, v: 1.0, a: 1.0 }));
-    marker(ui, pos2(hue.left() + hsv.h * hue.width(), hue.center().y), t.space_8);
-    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(hsv.h), solidcraft_ui_text::tr_by_id("color.hue")));
-    publish("color:hue", &response);
-    response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.hue"));
-    graphical_edit
+    gradient(ui, rect, |x, _| color(x));
+    marker(ui, pos2(rect.left() + *value * rect.width(), rect.center().y), t.space_8);
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), name));
+    publish(key, &response);
+    response.backing_on_hover_text(name);
+    edited
 }
 
 fn marker(ui: &Ui, at: egui::Pos2, radius: f32) {

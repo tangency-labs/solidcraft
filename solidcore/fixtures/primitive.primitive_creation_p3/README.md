@@ -99,8 +99,8 @@ Two Rust regressions compare 25 surface samples for lazy profile/path/both
 against eagerly built line NURBs and pin an existing two-ULP cache discrepancy.
 These are builder/dispatch regressions, not native topology comparisons.
 
-The third review update merges canonical main while retaining both sides of
-`plan/findings.md`. `review_negative_tolerances.json` adds negative skin and swung
+The third review update merges canonical main while retaining both sides of its
+findings. `review_negative_tolerances.json` adds negative skin and swung
 tolerances, including a swung call with no profiles whose tolerance is never read.
 The FFI still validates finite values, record lengths, degrees and path counts.
 The no-profile case compares the successful empty return; skin and nonempty swung

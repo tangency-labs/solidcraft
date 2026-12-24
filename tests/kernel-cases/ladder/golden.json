@@ -618,7 +618,7 @@
         "body_count": 1,
         "edges": 1096,
         "faces": 388,
-        "vertices": 584,
+        "vertices": 712,
         "volume_mm3": 44443.490940549775
       },
       "seconds": 2.5890755690000002,
@@ -626,12 +626,12 @@
     },
     "ladder/04-spline-profiles/012-loft-ribs-joined-to-a-rounded-pad": {
       "measured": {
-        "area_mm2": 13275.842714137438,
+        "area_mm2": 13275.842714118042,
         "body_count": 1,
-        "edges": 78,
+        "edges": 77,
         "faces": 28,
-        "vertices": 52,
-        "volume_mm3": 100193.00305173994
+        "vertices": 51,
+        "volume_mm3": 100193.0031530932
       },
       "seconds": 1.03017509,
       "status": "pass"
@@ -688,9 +688,9 @@
       "measured": {
         "area_mm2": 9122.95856023932,
         "body_count": 1,
-        "edges": 18,
+        "edges": 17,
         "faces": 8,
-        "vertices": 12,
+        "vertices": 11,
         "volume_mm3": 47219.57183620124
       },
       "seconds": 0.079761114,
@@ -2001,5 +2001,5 @@
       "status": "pass"
     }
   },
-  "reason": "surface-first sheet metal (#6748, #9245): a sheet is built from its panels and bends, so the corner-relief trays of 12-sheet-metal/006 (round) and 007 (rectangular) have the relief walls of each bend, flange and panel as faces of their own (006: 74 faces, 184 edges, 112 vertices; 007: 132 edges, 88 vertices). 006 was 73 faces, 181 edges, 110 vertices before main cdd3b92e5 was merged: its corner of l3 and l4 kept one end face on l3's bend where the other three corners have two relief walls; now all four corners are alike. The measured volumes and areas of 006 to 009 are this branch's: each case's expected volume (its expected.json) and every check pass"
+  "reason": "Measure (#35280): merged_topology now uses the body's own tolerance instead of size * 1e-6, stopping over-welding of 128 distinct vertices in 04-spline-profiles/011-crossing-pleated-loft-skins-joined (genus-1 ring solid with F=388 faces, E=1096 edges, H=4 annular face holes: Euler-Poincare gives V = E - F + H + (2 - 2g) = 1096 - 388 + 4 + 0 = 712, where the old golden 584 implied g=65). Faces (388), edges (1096), volume and area are unchanged"
 }

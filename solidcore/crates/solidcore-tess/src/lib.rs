@@ -19,8 +19,10 @@
 //! - [`preview`]: a bounded coarse mesh of a decoded body;
 //! - [`eval`]: the plan evaluator's basis, partials and parameters, for clients that evaluate a
 //!   plan's forms themselves.
+//! - [`ray`]: bounded ray proofs against a record's faces, which face a ray meets first,
+//!   certified (picking on the drawn faces);
 //! - [`weld_symbol`]: a welding symbol's contour mark and V groove depth, the kernel's
-//!   ([`solidcore::weld_symbol`]) on the record's plane types.
+//!   (`solidcraft_feature_weld::weld_symbol`) on the record's plane types.
 //!
 //! A display mesh decides nothing a model depends on: it is drawn, never measured.
 //!
@@ -31,7 +33,8 @@ mod curve;
 pub mod eval;
 #[cfg(test)]
 mod fixtures;
-mod hash;
+// The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
+use cad_geom::hash;
 mod iso;
 mod mesh;
 // SolidCraft's mesher, moved here (RFC 0003, item 1.1) and kept in SolidCraft's formatting so it
@@ -42,19 +45,25 @@ mod par;
 mod plan;
 mod pole;
 pub mod preview;
+// Moved from SolidCraft's kernel services and kept in SolidCraft's formatting, as `mesher` is.
+#[rustfmt::skip]
+pub mod ray;
 mod ring;
-pub mod simplify;
+/// Display levels of detail of a large mesh: cad-geom's ([`cad_geom::simplify`]), under its old path.
+pub use cad_geom::simplify;
 mod spec;
 mod stats;
 mod tolerance;
 mod vec;
-pub mod weld_symbol;
 
-pub use curve::curve_points;
+pub use curve::{curve_points, edge_curve_points};
 pub use iso::MAX_ISOPARMS;
 pub use iso::isoparms;
 pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
+pub use mesh::facet_inside;
+pub use mesh::faceted;
+pub use mesh::subdivide_flat_edges;
 pub use mesher::MAX_ANGLE_BOUNDARY;
 pub use mesher::guided::DisplayGuide;
 pub use mesher::guided::DisplayGuidePoint;
@@ -70,8 +79,11 @@ pub use pole::PoleRule;
 pub use spec::MAX_MESH_MIN_ANGLE;
 pub use spec::MESH_MIN_ANGLE;
 pub use spec::MeshSpec;
+pub use spec::PlanarFaces;
 pub use spec::WeldedMesh;
 pub use spec::mesh;
+pub use spec::mesh_with_planar;
+pub use spec::{CurvedFaces, FaceModes};
 pub use stats::Cap;
 pub use stats::CappedEdge;
 pub use stats::EdgeCap;
@@ -247,14 +259,6 @@ pub(crate) fn eval_message(e: solidcore::eval::EvalError) -> String {
     }
 }
 
-/// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
-/// `Vec::with_capacity` would panic).
-pub(crate) fn with_room<T>(n: usize) -> Option<Vec<T>> {
-    let mut v = Vec::new();
-    v.try_reserve(n).ok()?;
-    Some(v)
-}
-
 #[cfg(test)]
 mod reexport_tests {
     use solidcore_record::Vec3;
@@ -302,14 +306,14 @@ mod reexport_tests {
     #[test]
     fn a_plans_surfaces_are_built_and_read_through_this_crate() {
         let plane = crate::EvalSurface::Plane {
-            origin: crate::vec3(Vec3::new(1.0, 2.0, 3.0)),
-            du: crate::vec3(Vec3::new(1.0, 0.0, 0.0)),
-            dv: crate::vec3(Vec3::new(0.0, 1.0, 0.0)),
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            du: Vec3::new(1.0, 0.0, 0.0),
+            dv: Vec3::new(0.0, 1.0, 0.0),
         };
         let crate::EvalSurface::Plane { origin, .. } = &plane else {
             panic!("{plane:?}")
         };
-        assert_eq!(crate::record_vec3(*origin), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(*origin, Vec3::new(1.0, 2.0, 3.0));
         let plan = crate::TessPlan {
             surfaces: vec![plane.clone()],
             ..Default::default()

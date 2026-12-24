@@ -18,6 +18,17 @@ pub const SEMIBOLD_FAMILY: &str = "ui-semibold";
 /// Name of the bold (700) interface family, and of its face in a host's definitions.
 pub const BOLD_FAMILY: &str = "ui-bold";
 
+/// The family a font installed by name at run time is laid out in (a weld symbol's lettering in
+/// one of the computer's fonts), named `installed:<name>` in the host's definitions.
+pub fn installed_family(name: &str) -> FontFamily {
+    FontFamily::Name(installed_entry(name).into())
+}
+
+/// The definitions entry of the installed font `name`: its face and its family ([`installed_family`]).
+pub fn installed_entry(name: &str) -> String {
+    format!("installed:{name}")
+}
+
 fn medium_family() -> FontFamily {
     FontFamily::Name(MEDIUM_FAMILY.into())
 }
@@ -124,6 +135,10 @@ pub const GEORGIAN_FALLBACK: &str = "georgian_fallback";
 
 pub const LAO_FALLBACK: &str = "lao_fallback";
 
+/// Name of the Devanagari fallback entry in [`egui::FontDefinitions`], placed first among script
+/// fallbacks for Hindi (`hi`).
+pub const DEVANAGARI_FALLBACK: &str = "devanagari_fallback";
+
 /// egui's built-in monospace face, also the last fallback of every sans family (#2955).
 pub const SYMBOL_FALLBACK: &str = "Hack";
 
@@ -151,19 +166,46 @@ pub fn has_cjk(text: &str) -> bool {
     })
 }
 
+/// Whether `c` is a Chinese character: one that Chinese and Japanese fonts share, if they have it.
+pub fn is_ideograph(c: char) -> bool {
+    matches!(u32::from(c),
+        0x3400..=0x4DBF // CJK Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x3FFFF // The later extensions
+    )
+}
+
+/// Whether `c` is a kana letter, which only Japanese text has. The marks Chinese text uses too
+/// (the middle dot of a foreign name) are left out.
+pub fn is_kana(c: char) -> bool {
+    matches!(u32::from(c),
+        0x3041..=0x309F // Hiragana
+        | 0x30A1..=0x30FA // Katakana
+        | 0x31F0..=0x31FF // Katakana phonetic extensions
+        | 0xFF66..=0xFF9D // Half-width katakana
+    )
+}
+
 /// Whether any text painted so far this frame has CJK characters (see [`has_cjk`]). The web app
 /// calls it after drawing the UI, until its CJK font is loaded, so a Japanese design name, file
 /// name or typed text fetches the font whatever the UI language (#720).
 pub fn painted_cjk(ctx: &egui::Context) -> bool {
-    let mut layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
-    layers.push(egui::LayerId::background());
-    ctx.graphics(|g| layers.iter().filter_map(|l| g.get(*l)).any(|list| list.all_entries().any(|c| shape_has_cjk(&c.shape))))
+    any_painted_text(ctx, &mut has_cjk)
 }
 
-fn shape_has_cjk(shape: &egui::Shape) -> bool {
+/// Whether `test` holds for any text painted so far this frame in the current window. It looks no
+/// further after the first that does. `test` must not use `ctx`, which is locked meanwhile.
+pub fn any_painted_text(ctx: &egui::Context, test: &mut dyn FnMut(&str) -> bool) -> bool {
+    let mut layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    layers.push(egui::LayerId::background());
+    ctx.graphics(|g| layers.iter().filter_map(|l| g.get(*l)).any(|list| list.all_entries().any(|c| shape_has_text(&c.shape, test))))
+}
+
+fn shape_has_text(shape: &egui::Shape, test: &mut dyn FnMut(&str) -> bool) -> bool {
     match shape {
-        egui::Shape::Text(t) => has_cjk(&t.galley.job.text),
-        egui::Shape::Vec(shapes) => shapes.iter().any(shape_has_cjk),
+        egui::Shape::Text(t) => test(&t.galley.job.text),
+        egui::Shape::Vec(shapes) => shapes.iter().any(|s| shape_has_text(s, test)),
         _ => false,
     }
 }
@@ -274,15 +316,76 @@ impl CjkFontLoader {
 /// Thai, Hebrew, Arabic and Georgian come last whatever the language: no other face draws them. Arabic
 /// goes first for `ar` instead: a CJK font such as Arial Unicode also has Arabic letters, without
 /// the shaping data that joins them.
-pub fn fallback_order(language: &str) -> [&'static str; 8] {
+/// Japanese goes before Chinese for the other languages, until a window shows Chinese text (the
+/// host moves the two then).
+pub fn fallback_order(language: &str) -> [&'static str; 9] {
     match language {
-        "zh" | "zh-TW" => {
-            [CHINESE_FALLBACK, CJK_FALLBACK, HANGUL_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, ARABIC_FALLBACK, GEORGIAN_FALLBACK, LAO_FALLBACK]
-        }
-        "ko" => [HANGUL_FALLBACK, CJK_FALLBACK, CHINESE_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, ARABIC_FALLBACK, GEORGIAN_FALLBACK, LAO_FALLBACK],
-        "ar" => [ARABIC_FALLBACK, CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, GEORGIAN_FALLBACK, LAO_FALLBACK],
-        "lo" => [LAO_FALLBACK, CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, ARABIC_FALLBACK, GEORGIAN_FALLBACK],
-        _ => [CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, ARABIC_FALLBACK, GEORGIAN_FALLBACK, LAO_FALLBACK],
+        "zh" | "zh-TW" => [
+            CHINESE_FALLBACK,
+            CJK_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "ko" => [
+            HANGUL_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "ar" => [
+            ARABIC_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "lo" => [
+            LAO_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "hi" => [
+            DEVANAGARI_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+        ],
+        _ => [
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
     }
 }
 

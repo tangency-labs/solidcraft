@@ -23,7 +23,11 @@ pub(super) fn validate_manifest(manifest: &Manifest, runtime: &craft_plugin::Run
 pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest) -> Result<()> {
     if !enabled(runtime) {
         let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
-        if component.component_type().imports(engine).any(|(name, _)| name.starts_with(&format!("{package}/ui@"))) {
+        if component
+            .component_type()
+            .imports(engine)
+            .any(|(name, _)| name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@")))
+        {
             return Err(HostError::PermissionDenied { permission: "ui capability and panel declarations are not granted".into() });
         }
     }
@@ -87,7 +91,7 @@ fn zone(value: wit::DockZone) -> model::DockZone {
     enum_from!(value, DockZone, DockZone, Left, Right, Bottom)
 }
 fn button(value: wit::ButtonSpec) -> model::ButtonSpec {
-    model::ButtonSpec { label: value.label, icon: value.icon, entry: value.entry }
+    model::ButtonSpec { label: value.label, icon: value.icon, entry: value.entry, enabled: None }
 }
 fn widget(value: wit::Widget) -> model::Widget {
     match value {
@@ -163,6 +167,8 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 id: panel.id,
                 title: panel.title,
                 zones: panel.zones.into_iter().map(zone).collect(),
+                initially_visible: true,
+                default_height: None,
                 layout: model::Layout {
                     root: panel.layout.root,
                     nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
@@ -213,7 +219,16 @@ fn event(value: &model::UiEvent) -> wit::UiEvent {
         },
     }
 }
-fn validate(value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
+fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
+    // Whether a panel starts hidden, and its opening height, are manifest hints the WIT declarations do not carry.
+    if let Some(approved) = runtime.ui.as_ref() {
+        for panel in &mut value.panels {
+            if let Some(declared) = approved.panel(&panel.id) {
+                panel.initially_visible = declared.initially_visible;
+                panel.default_height = declared.default_height;
+            }
+        }
+    }
     value.validate(runtime)?;
     if runtime.ui.as_ref().is_some_and(|approved| approved != &value) {
         return Err(HostError::InvalidManifest {
@@ -234,6 +249,8 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     action: Option<&model::UiEvent>,
 ) -> wasmtime::Result<Result<String>> {
     let mut linker = Linker::new(engine);
+    // A panel plugin may read folder fields as any command plugin does (#25305).
+    folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     // Instantiation and static approval declarations run without command, file or clock
     // authority, even when the eventual entry is an edit. A swallowed refusal fails the call.
@@ -330,13 +347,13 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         user_storage: false,
         folders: BTreeMap::new(),
         input_folders: BTreeMap::new(),
-        folder_bytes: 0,
         folder_files: BTreeSet::new(),
         staged: BTreeMap::new(),
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 10_000),
         failed: None,
         calls: 0,
@@ -351,6 +368,8 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
+            // The component instantiates with its `folders` import bound; describing grants no folder.
+            folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
             panel_provider!(guest).call_describe(&mut store)
@@ -367,6 +386,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         }
         validate(declarations(result), runtime)
     })();
+    let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;
-    (host, outcome.map_err(|error| with_limits(error, limits.deadline_ms)))
+    (host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
 }
