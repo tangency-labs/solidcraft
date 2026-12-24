@@ -5065,6 +5065,15 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 }
                 return Ok(());
             }
+            // Not the fork's (#38477): the rollover did not find the rail's end this End
+            // waited for: the traced end that stood in for it is none, and the rib fails
+            for &(waiting, rail_end) in &executive.awaiting_rollover {
+                if executive.rollover_adjusting && waiting == FilletObject::Corner(id) {
+                    pseudo
+                        .fillet_vertex_mut(rail_end)?
+                        .set_status(crate::blend::fillet_geom::p1::FilStatus::NoIntRailEu);
+                }
+            }
             // Not the fork's (#24779): the rims of the concave overflow trim (not the
             // Roll-over's pass), whose walls continued trim the blends over them
             let concave_rims: Vec<EdgeId> = if cliff_overflow
@@ -5095,6 +5104,23 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 crate::blend::blend_corner::end::EndEdges::Built => None,
                 crate::blend::blend_corner::end::EndEdges::GlobalMerge => {
                     executive.options.global_merge = true;
+                    None
+                }
+                // Not the fork's (#38477): built in the adjusted corner's pass, the rail's
+                // traced end standing in until the rollover finds its end. With no rollover
+                // to come the rib is computed now, and fails for its missing end
+                crate::blend::blend_corner::end::EndEdges::AwaitsRollover(rail_end) => {
+                    if rolls_over
+                        && !executive.rollover_adjusting
+                        && crate::blend::blend_corner::end::place_at_traced_end(
+                            k, target, pseudo, corner, rail_end,
+                        )?
+                    {
+                        executive
+                            .awaiting_rollover
+                            .push((FilletObject::Corner(id), rail_end));
+                        return Ok(());
+                    }
                     None
                 }
                 crate::blend::blend_corner::end::EndEdges::Refused(refusal) => Some(refusal),
