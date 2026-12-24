@@ -885,4 +885,56 @@ mod issue_35697_a_crumb_beside_the_body {
         let e = boolean_intersection(&mut k, a, b).unwrap_err();
         assert!(kept_twice(&e), "{e:?}");
     }
+
+    /// The block x by y by z at the default tolerance, cut through along z by a bar 1 wide whose
+    /// two ends stand `near` past y = 0 and `far` past y = `size[1]`, each at the bar's low x and
+    /// high x, and which ends at z = `top`.
+    fn barred(
+        size: [f64; 3],
+        x: f64,
+        near: [f64; 2],
+        far: [f64; 2],
+        top: f64,
+    ) -> Result<(usize, bool, usize, f64), SolidError> {
+        let mut k = kernel();
+        let [l, w, h] = size;
+        // the sweep runs along x, so the block's x, y, z lie along y, z, x
+        let a = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), h, l, w)?;
+        let section = [
+            (x, -near[0]),
+            (x + 1.0, -near[1]),
+            (x + 1.0, w + far[1]),
+            (x, w + far[0]),
+        ];
+        let b = prism(&mut k, &section, -1.0, top);
+        let mut r = boolean_difference(&mut k, a, b)?;
+        let (solids, manifold, failures) = shape(&mut k, &mut r);
+        Ok((solids, manifold, failures, volume(&k, &mut r)))
+    }
+
+    /// tangency-labs/solidcraft#35742, in review: a bar that divides the block and ends a few 1e-6
+    /// past its far side at one corner and short of it at the other. The larger piece, open to the
+    /// outside there, has the outside on both sides of each of its faces, as a stray sheet has;
+    /// they were taken for sheets one by one, and the smaller piece was returned as one sound
+    /// solid (36 mm³ of 234 in the first case). A result that is a manifold solid holds both.
+    #[test]
+    fn a_piece_open_to_the_outside_is_no_sheet() {
+        for (size, x, near, far, top) in [
+            ([14.0, 6.0, 3.0], 11.0, [1.0, 1.0], [-6e-6, 4e-6], 4.0),
+            ([9.0, 6.0, 2.0], 2.0, [-7e-6, -1e-6], [-1e-5, 3e-6], 4.0),
+            ([14.0, 6.0, 3.0], 8.0, [1.0, 1.0], [-9e-6, -1e-6], 3.000_006),
+        ] {
+            let Ok((solids, manifold, failures, v)) = barred(size, x, near, far, top) else {
+                continue;
+            };
+            let [l, w, h] = size;
+            let want = (l - 1.0) * w * h;
+            // both ends within the intersection tolerance of the block's sides
+            let bound = 2.0 * 2e-5 * (h + w);
+            assert!(
+                !manifold || ((solids, failures) == (2, 0) && (v - want).abs() <= bound),
+                "bar at {x}, ends {near:?} {far:?}: {solids} solids of {v}, want 2 of {want}"
+            );
+        }
+    }
 }

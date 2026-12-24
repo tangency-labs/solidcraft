@@ -7671,6 +7671,31 @@ fn a_cut_whose_tool_corner_is_a_hair_above_the_face_it_ends_in_builds() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #35742: a 14 x 6 x 3 block cut by a 1 mm bar that ends 4e-6 mm past the block's far side at one
+/// corner and 6e-6 mm short of it at the other. The cut leaves pieces of 198 and 36 mm³. Where the
+/// boolean can't tell the bar's end from the block's side it may refuse the cut, but it must not
+/// give one of the two pieces for the whole: the 198 mm³ piece was once taken for a stray sheet.
+#[test]
+fn a_cut_through_to_a_hair_beside_the_far_side_never_loses_a_piece() {
+    let mut s = crate::session();
+    let mut built = Ok(());
+    for (command, params) in [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 14, "width": 6, "height": 3, "body_name": "P"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, -1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"})),
+        ("sketch.line", json!({"points": [[11, -1], [12, -1], [12, 6.000004], [11, 5.999994]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "new", "body_name": "T"})),
+        ("solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"})),
+    ] {
+        built.unwrap();
+        built = s.execute(command, &params).map(drop);
+    }
+    let total = s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    // refused, the block (252) and the bar (1 x 7 x 5, less 5e-6 at its end) stay as they were
+    let want = if built.is_ok() { 234.0 } else { 252.0 + 35.0 };
+    assert!((total - want).abs() < 1e-4, "{total} mm³, not {want}; the cut: {built:?}");
+}
+
 /// #29630: a cylinder along X whose lowest line passes within 0.0001 mm of a triangular prism's
 /// sloping bottom face. At Ø15.1 the slit it leaves there ends in a tip of radius
 /// 7.55 * 0.0002 / 4.7862 = 3.15e-4 mm, and the cut was refused ("Bad CurveCusp"); 0.01 mm either

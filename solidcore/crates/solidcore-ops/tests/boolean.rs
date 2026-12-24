@@ -18213,6 +18213,61 @@ fn a_cut_leaves_no_crumb_beside_the_block() {
     assert!(r.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// tangency-labs/solidcraft#35742, in review: a block divided by a bar 1 wide whose ends stand up
+/// to 1.8e-5 past or short of the block's sides, its corners each by another distance. The two
+/// pieces come back, or the cut is refused; one piece never passes for the whole. (Of these cuts
+/// the first gave 36 mm³ for 180, the second 63 for 72 and the third 18 for 234.)
+#[test]
+fn a_cut_beside_the_sides_loses_no_piece() {
+    all_fixes();
+    for ([l, w, h], x, near, far, top) in [
+        (
+            [11.0, 6.0, 3.0],
+            8.0,
+            [6e-6, -1.8e-5],
+            [1.6e-5, 1.1e-5],
+            4.0,
+        ),
+        ([9.0, 3.0, 3.0], 1.0, [5e-6, -1.8e-5], [2e-6, 7e-6], 4.0),
+        (
+            [14.0, 6.0, 3.0],
+            1.0,
+            [-1.0, -1.0],
+            [-1.4e-5, 1.4e-5],
+            3.000_003,
+        ),
+    ] {
+        let at = |x: f64, y: f64| Vec2 { x, y };
+        let corners = [
+            at(x, near[0]),
+            at(x + 1.0, near[1]),
+            at(x + 1.0, w + far[0]),
+            at(x, w + far[1]),
+        ];
+        let segs = (0..4)
+            .map(|i| Seg2::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            })
+            .collect();
+        let bar = Region2 {
+            outer: Loop2 { segs },
+            holes: Vec::new(),
+        };
+        let tool = extrude_planar_regions(&Plane::XY, &[bar], -1.0, top).unwrap();
+        let block = make_box([0.0; 3], [l, w, h]).unwrap();
+        let Ok(result) = boolean(block, tool, BooleanOp::Subtract) else {
+            continue;
+        };
+        let (result, want) = (result.unwrap(), (l - 1.0) * w * h);
+        assert_eq!(result.solid_count().unwrap(), 2, "bar at {x}");
+        // every end within the operands' intersection tolerance, 4e-5, of the block's sides
+        let bound = 4e-5 * (2.0 * h + w);
+        let v = volume(&result);
+        assert!((v - want).abs() <= bound, "bar at {x}: {v}, want {want}");
+    }
+}
+
 /// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
 /// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
 /// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in
