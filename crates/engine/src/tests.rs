@@ -2386,6 +2386,7 @@ mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod bore_rim_box_side;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
@@ -2410,6 +2411,8 @@ mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod flush_join_loft;
+mod flush_side_that_dips;
+mod flush_side_that_dips_saved;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_side_saved;
@@ -2427,6 +2430,7 @@ mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
+mod leaning_loft_shell_saved;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
@@ -2463,6 +2467,7 @@ mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
 mod round_under_taller_wall_saved;
+mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_blind_beside_through_hole_saved;
@@ -2483,6 +2488,7 @@ mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod window_round_saved;
 mod xz_plane;
@@ -16953,6 +16959,138 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.len(), 4);
     assert_eq!(s.undo.first().unwrap().label, "rec-2");
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
+}
+
+/// The undo history's byte budget, as it was worked out before each step's design was first
+/// compared with the one counted before it: what [`Session::trim_undo_history_with`] evicts.
+fn undo_evictions_counted_afresh(live: &Arc<Document>, undo: &[Snapshot], max_steps: usize, max_bytes: usize, min_steps: usize) -> usize {
+    let mut evict = undo.len().saturating_sub(max_steps);
+    let remaining = &undo[evict..];
+    if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
+        let mut seen_docs = std::collections::HashSet::new();
+        let mut seen_steps = std::collections::HashSet::new();
+        let mut seen_records = std::collections::HashSet::new();
+        seen_docs.insert(Arc::as_ptr(live) as usize);
+        let _ = collect_doc_import_payloads(live, &mut seen_steps, &mut seen_records);
+        let mut retained = 0usize;
+        for (offset_from_end, step) in remaining.iter().rev().enumerate() {
+            let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
+                collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+            } else {
+                0
+            };
+            if offset_from_end + 1 > min_steps && added > 0 && retained.saturating_add(added) > max_bytes {
+                evict += remaining.len() - offset_from_end;
+                break;
+            }
+            retained = retained.saturating_add(added);
+        }
+    }
+    evict
+}
+
+/// Trimming the undo history keeps and drops the steps it did when every step's imports were
+/// hashed: for histories whose designs share their imports with the live design and with each
+/// other (as a drag's steps do), hold new ones, repeat a design, or have none, at every budget,
+/// least step count and depth tried.
+#[test]
+fn undo_trim_keeps_the_steps_it_did_when_every_design_was_hashed() {
+    let payload = |i: usize| -> Arc<str> { Arc::from(format!("P{i:03}{}", "A".repeat(100 + 50 * i))) };
+    let records = |i: usize| {
+        solidcraft_kernel::SharedRecords::new(solidcraft_kernel::ImportRecords::new(
+            Vec::new(),
+            Vec::new(),
+            vec![format!("R{i:03}{}", "B".repeat(80 + 40 * i))],
+            "synthetic".into(),
+        ))
+    };
+    let import = |doc: &mut Document, step: Arc<str>, records: Option<solidcraft_kernel::SharedRecords>| {
+        let name = format!("I{}", doc.features.len());
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Import {
+                file: format!("{name}.step"),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records,
+                body_index: None,
+            },
+            Some(&name),
+        )
+        .unwrap();
+    };
+    let steps: Vec<Arc<str>> = (0..6).map(payload).collect();
+    let recs: Vec<_> = (0..3).map(records).collect();
+    // The live design: three imports, one of them with its records.
+    let mut live = Document::new("live");
+    import(&mut live, steps[0].clone(), None);
+    import(&mut live, steps[1].clone(), Some(recs[0].clone()));
+    import(&mut live, Arc::from(""), None);
+    let live = Arc::new(live);
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut cases = 0;
+    for round in 0..240 {
+        let len = 1 + next(24);
+        let mut undo: Vec<Snapshot> = Vec::new();
+        for k in 0..len {
+            let doc = match next(6) {
+                // A drag's step: the live design's imports, in a design of its own.
+                0 | 1 => Arc::new((*live).clone()),
+                // The design of the step before (or the live one) again.
+                2 => undo.last().map_or_else(|| live.clone(), |s: &Snapshot| s.doc.clone()),
+                // No imports.
+                3 => Arc::new(Document::new("none")),
+                // The live design's imports and more, shared or new.
+                _ => {
+                    let mut doc = (*live).clone();
+                    for _ in 0..1 + next(2) {
+                        let step = if next(3) == 0 { payload(next(6)) } else { steps[next(steps.len())].clone() };
+                        let rec = match next(3) {
+                            0 => Some(recs[next(recs.len())].clone()),
+                            1 => Some(records(next(3))),
+                            _ => None,
+                        };
+                        import(&mut doc, step, rec);
+                    }
+                    Arc::new(doc)
+                }
+            };
+            let mut snap = Snapshot::with_doc(doc);
+            snap.label = format!("step-{k}");
+            undo.push(snap);
+        }
+        for (max_steps, max_bytes, min_steps) in
+            [(MAX_UNDO, 0, 0), (MAX_UNDO, 200, 1), (MAX_UNDO, 600, 2), (8, 900, 4), (MAX_UNDO, 2000, 3), (5, 1 << 20, 4)]
+        {
+            let expected = undo_evictions_counted_afresh(&live, &undo, max_steps, max_bytes, min_steps);
+            let mut s = Session { doc: live.clone(), undo: undo.clone(), ..Default::default() };
+            assert_eq!(s.trim_undo_history_with(max_steps, max_bytes, min_steps), expected, "round {round}: {max_steps} {max_bytes} {min_steps}");
+            let kept: Vec<&str> = s.undo.iter().map(|step| step.label.as_str()).collect();
+            let want: Vec<&str> = undo[expected..].iter().map(|step| step.label.as_str()).collect();
+            assert_eq!(kept, want, "round {round}");
+            cases += usize::from(expected > undo.len().saturating_sub(max_steps));
+        }
+    }
+    // Some of them evicted steps for their bytes.
+    assert!(cases > 50, "{cases}");
+    // A drag's history: every step shares the live design's imports. None is evicted, however
+    // small the budget, and none would be if every design were hashed.
+    let undo: Vec<Snapshot> = (0..MAX_UNDO).map(|_| Snapshot::with_doc(Arc::new((*live).clone()))).collect();
+    let mut s = Session { doc: live.clone(), undo: undo.clone(), ..Default::default() };
+    assert_eq!(undo_evictions_counted_afresh(&live, &undo, MAX_UNDO, 0, MIN_UNDO_STEPS), 0);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 0, MIN_UNDO_STEPS), 0);
+    // Once the live design has none of them, the newest step holds them all: the others add
+    // nothing, and the steps past the least count stay.
+    let mut s = Session { doc: Arc::new(Document::new("empty")), undo, ..Default::default() };
+    let expected = undo_evictions_counted_afresh(&s.doc.clone(), &s.undo, MAX_UNDO, 1, MIN_UNDO_STEPS);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 1, MIN_UNDO_STEPS), expected);
+    assert_eq!(s.undo.len(), MAX_UNDO);
 }
 
 /// Refs #7946: closing a rounded gasket path must keep every segment of the pipe.
