@@ -199,6 +199,21 @@ fn a_barrel_0_70_0_ran_on_straight_is_a_barrel_when_rebuilt() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// `offset-face-barrel-past-tip-0.70.0.sc`, saved by SolidCraft 0.70.0: a barrel (5 / 8 / 8) whose end
+/// was moved out by 3.731, past the tip at 11.431 where its wall meets the axis. Such a move is refused
+/// now. Opened, the design is shown as saved; the rebuild keeps that body and says that the move can't
+/// be rebuilt.
+#[test]
+fn a_barrel_0_70_0_moved_past_its_tip_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-barrel-past-tip-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 2_684.056_089_698) < 1e-9, "shown as 0.70.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("The body as it was saved is kept") && said.contains("OffsetFace1 can't be rebuilt in this version"), "{said}");
+    assert!(rel(volume(&mut s), 2_684.056_089_698) < 1e-9, "kept as 0.70.0 saved it: {}", volume(&mut s));
+}
+
 /// A 30 x 24 x 20 block, its upright edges rounded by `side` and then its top's edges by `top`,
 /// or a pocket of that outline, 8 deep in a block, with its floor rounded the same way.
 fn rounded_all_round(pocket: bool, side: f64, top: f64) -> Session {
