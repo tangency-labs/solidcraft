@@ -158,27 +158,15 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 /// round-off in their directions would make the turns at their ends disagree, so the regions on
 /// both sides would be lost (#635). Each piece left out is given as the kept piece it lies on, so
 /// the curve it belongs to still bounds the regions beside it (#20503).
-fn without_overlaps(edges: &[Edge], exact: &std::collections::HashMap<usize, Vec<Seg2>>, tol: f64) -> Vec<Option<usize>> {
-    let part = |e: &Edge| {
-        let (ci, k, _, _) = e.tag?;
-        exact_between(exact.get(&ci)?.get(k)?, e.seg.start(), e.seg.end(), tol)
-    };
-    let same_course = |a: &Edge, b: &Edge| {
-        let (Some(a), Some(b)) = (part(a), part(b)) else { return false };
-        [0.25, 0.5, 0.75].iter().all(|t| {
-            let p = a.point_at(*t);
-            b.point_at(b.closest_param(p)).dist(p) <= tol
-        })
-    };
+fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
     // line and an arc never do, nor does a sampled piece of a free-form curve: a chord and its
     // curve bound a region, however thin. Two sampled pieces do where a crossing cut one: that
     // is their two curves crossing next to a sample point, with nothing between them. Kept both,
-    // they turn one way at one end and the other way at the other (#38165). So do two whose
-    // curves stay within `tol` of each other all the way, as near the ends of a side drawn twice.
+    // they turn one way at one end and the other way at the other (#38165).
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
-        (Seg2::Line { .. }, Seg2::Line { .. }) if a.tag.is_some() && b.tag.is_some() && a.curve != b.curve => a.cut || b.cut || same_course(a, b),
+        (Seg2::Line { .. }, Seg2::Line { .. }) if a.tag.is_some() && b.tag.is_some() && a.curve != b.curve => a.cut || b.cut,
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
@@ -364,8 +352,7 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
         // the exact curve.
         let crossing = refine_crossing(ra, rb, p0).filter(|(p, ..)| p.dist(p0) < 1e-2).or_else(|| project_junction(ra, rb, p0));
         match crossing {
-            // Not where the search went past an end of either run: the curves don't cross there.
-            Some((p, ta, tb)) if p.dist(p0) < 1e-2 && ra.may_end_at(ta) && rb.may_start_at(tb) => {
+            Some((p, ta, tb)) if p.dist(p0) < 1e-2 => {
                 if let Some(x) = runs.get_mut(a) {
                     x.set_end(p, ta);
                 }
@@ -436,14 +423,6 @@ impl Run {
             Run::Exact { seg, t0, .. } => Some((*seg, *t0)),
         }
     }
-    /// Whether a crossing at parameter `t` can be the run's end: after its start, and on the
-    /// curve rather than past its end.
-    fn may_end_at(&self, t: f64) -> bool {
-        !matches!(self, Run::Exact { t0, .. } if t - t0 <= 1e-9 || t > 1.0 + 1e-9)
-    }
-    fn may_start_at(&self, t: f64) -> bool {
-        !matches!(self, Run::Exact { t1, .. } if t1 - t <= 1e-9 || t < -1e-9)
-    }
     fn set_end(&mut self, p: Vec2, t: f64) {
         match self {
             Run::Plain(v) => {
@@ -451,7 +430,7 @@ impl Run {
                     *s = with_end(*s, p);
                 }
             }
-            Run::Exact { t1, fixed, .. } => (*t1, fixed.1) = (t, true),
+            Run::Exact { t1, .. } => *t1 = t,
         }
     }
     fn set_start(&mut self, p: Vec2, t: f64) {
@@ -461,7 +440,7 @@ impl Run {
                     *s = with_end(s.reversed(), p).reversed();
                 }
             }
-            Run::Exact { t0, fixed, .. } => (*t0, fixed.0) = (t, true),
+            Run::Exact { t0, .. } => *t0 = t,
         }
     }
     /// No exact crossing at the end: the exact curve stops at the last piece's start, a chord after.
@@ -476,15 +455,7 @@ impl Run {
             if t - *t0 > 1e-9 {
                 (*t1, fixed.1, chords.1) = (t, true, true);
             } else {
-                // Its start stays where the run before it was joined to it.
-                let mut plain = std::mem::take(plain);
-                if fixed.0
-                    && !chords.0
-                    && let Some(first) = plain.first_mut()
-                {
-                    *first = set_start(*first, seg.point_at(*t0));
-                }
-                *self = Run::Plain(plain);
+                *self = Run::Plain(std::mem::take(plain));
             }
         }
     }
@@ -500,15 +471,7 @@ impl Run {
             if *t1 - t > 1e-9 {
                 (*t0, fixed.0, chords.0) = (t, true, true);
             } else {
-                // Its end stays where the run after it was joined to it.
-                let mut plain = std::mem::take(plain);
-                if fixed.1
-                    && !chords.1
-                    && let Some(last) = plain.last_mut()
-                {
-                    *last = with_end(*last, seg.point_at(*t1));
-                }
-                *self = Run::Plain(plain);
+                *self = Run::Plain(std::mem::take(plain));
             }
         }
     }
@@ -516,13 +479,9 @@ impl Run {
         match self {
             Run::Plain(v) => v,
             Run::Exact { seg, t0, t1, plain, chords, .. } => {
-                // A piece kept beside the curve meets it on the curve: where a crossing cut the
-                // piece's neighbour, their joint lies on the chord, off the curve.
-                let head = plain.first().filter(|_| chords.0).map(|s| with_end(*s, seg.point_at(t0)));
-                let tail = plain.last().filter(|_| chords.1).map(|s| set_start(*s, seg.point_at(t1)));
-                // A part of no length between two crossings at one point is no segment.
-                let part = (t1 - t0 > 1e-9).then(|| exact_part(seg, t0, t1)).filter(|s| s.length() > MERGE_TOL);
-                head.into_iter().chain(part).chain(tail).collect()
+                let head = plain.first().filter(|_| chords.0).copied();
+                let tail = plain.last().filter(|_| chords.1).copied();
+                head.into_iter().chain([exact_part(seg, t0, t1)]).chain(tail).collect()
             }
         }
     }
@@ -2811,7 +2770,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     });
     let n = nodes.len();
     // One edge where pieces overlap, then prune dangling edges.
-    let twins = without_overlaps(&edges, &exact, tol);
+    let twins = without_overlaps(&edges, tol);
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
     let mut also: Vec<Vec<String>> = vec![Vec::new(); edges.len()];
@@ -2905,22 +2864,12 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         // crossing of two chords stands for no exact part of its curve, so of two curves close
         // together one would be turned to by its chord and the other by its tangent, further
         // apart than the curves are, and the walk would leave the region it goes round (#38165).
-        // The direction is from node to node: a piece starts up to the tolerance from its node,
-        // which between two curves that far apart is enough to turn the wrong way.
-        let from_node = |h: usize| -> Option<Seg2> {
-            let (seg, from, to) = half(h)?;
-            let ends = nodes.get(from).copied().zip(nodes.get(to).copied()).filter(|(a, b)| a.dist(*b) > MERGE_TOL);
-            Some(match (seg, ends) {
-                (Seg2::Line { .. }, Some((a, b))) => Seg2::Line { a, b },
-                _ => seg,
-            })
-        };
         let by_chord: Vec<bool> = outgoing
             .iter()
             .map(|hs| {
                 let mut curves = hs.iter().filter_map(|h| edges.get(h / 2).and_then(|e| e.tag)).map(|t| t.0);
                 let several = curves.next().is_some_and(|first| curves.any(|c| c != first));
-                several && turns_are_clear(hs.iter().filter_map(|h| from_node(*h)))
+                several && turns_are_clear(hs.iter().filter_map(|h| half(*h).map(|(seg, _, _)| seg)))
             })
             .collect();
         let mut visited = vec![false; edges.len() * 2];
@@ -2961,7 +2910,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     edge_analytic.push(false);
                 }
                 let straight = by_chord.get(to).copied().unwrap_or(false);
-                let way = |h: usize| if straight { from_node(h) } else { course(h) };
+                let way = |h: usize| if straight { half(h).map(|(seg, _, _)| seg) } else { course(h) };
                 let back = (-way(h).unwrap_or(seg).end_tangent()).angle();
                 let twin = h ^ 1;
                 let kt = way(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
@@ -4212,83 +4161,6 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
     did_split
 }
 
-/// Whether a closed run of segments is thinner than `width` (twice its area over its length).
-fn thinner_than(segs: &[Seg2], width: f64) -> bool {
-    2.0 * area_about_start(segs).abs() < width * segs.iter().map(Seg2::length).sum::<f64>()
-}
-
-/// The loop `segs` of a union without the hairlines left between two regions' copies of one
-/// shared boundary. Where two free-form curves run side by side, no exact crossing is found and
-/// one region keeps the chords there while its neighbour has the curve itself ([`restore_exact`]):
-/// the two copies don't cancel, and the strip between them, no wider than a sliver, is no gap
-/// anyone drew (#38165). `from` is the source loop of each segment; a strip of one source loop
-/// alone, or of slivers alone (`wide`), is a region that was picked, and stays, and so does a
-/// slot of lines and arcs, however narrow: those are drawn as they are, never as chords.
-fn without_hairlines(mut segs: Vec<Seg2>, mut from: Vec<usize>, wide: &[bool], tol: f64) -> Vec<Seg2> {
-    let hairline = |segs: &[Seg2], from: &[usize]| {
-        from.iter().any(|f| Some(f) != from.first())
-            && from.iter().any(|&f| wide.get(f).copied().unwrap_or(false))
-            && segs.iter().any(|s| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }))
-            && thinner_than(segs, SLIVER_WIDTH)
-    };
-    if hairline(&segs, &from) {
-        return Vec::new();
-    }
-    // A strip that touches the outline is a stretch of it, back to the corner it left. Most
-    // outlines pass each corner once and have none.
-    let mut corners = PointGrid::new(tol, segs.len());
-    for (i, s) in segs.iter().enumerate() {
-        corners.insert(s.start(), i);
-    }
-    let twice = |i: usize, p: Vec2| corners.any_near(p, |j| j != i && segs.get(j).is_some_and(|s| s.start().dist(p) <= tol));
-    if from.iter().all(|f| Some(f) == from.first()) || !segs.iter().enumerate().any(|(i, s)| twice(i, s.start())) {
-        return segs;
-    }
-    let mut i = 0;
-    while i < segs.len() {
-        let Some(corner) = segs.get(i).map(Seg2::start) else { break };
-        // The corner after the last segment is the first one's start.
-        let back = |j: usize| segs.get(j % segs.len()).is_some_and(|s| s.start().dist(corner) <= tol);
-        let mut strip = None;
-        for j in (i + 1..=segs.len()).filter(|&j| (i, j) != (0, segs.len()) && back(j)) {
-            if segs.get(i..j).zip(from.get(i..j)).is_some_and(|(s, f)| hairline(s, f)) {
-                strip = Some((j, false));
-                break;
-            }
-            // The rest of the loop is the strip where the loop starts inside it.
-            let rest: Vec<Seg2> = segs.iter().skip(j).chain(segs.iter().take(i)).copied().collect();
-            let rest_from: Vec<usize> = from.iter().skip(j).chain(from.iter().take(i)).copied().collect();
-            if hairline(&rest, &rest_from) {
-                strip = Some((j, true));
-                break;
-            }
-        }
-        match strip {
-            Some((j, true)) => {
-                segs = segs.drain(i..j).collect();
-                from = from.drain(i..j).collect();
-                // It closes at the corner the strip left from.
-                if let Some(end) = segs.last().map(Seg2::end)
-                    && let Some(s) = segs.first_mut()
-                {
-                    *s = started_at(*s, end);
-                }
-                i = 0;
-            }
-            Some((j, false)) => {
-                segs.drain(i..j);
-                from.drain(i..j);
-                let next = if i < segs.len() { i } else { 0 };
-                if let Some(s) = segs.get_mut(next) {
-                    *s = started_at(*s, corner);
-                }
-            }
-            None => i += 1,
-        }
-    }
-    segs
-}
-
 /// Union of regions that touch along shared boundary segments (one extrude of several adjacent
 /// profiles makes one body). Disjoint regions stay separate.
 pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
@@ -4307,10 +4179,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     let mut segs: Vec<Seg2> = Vec::new();
     let mut loop_ids: Vec<usize> = Vec::new();
     let mut next_loop_id = 0usize;
-    // Whether each source loop is wider than a sliver.
-    let mut wide: Vec<bool> = Vec::new();
     for r in regions {
-        wide.extend(std::iter::once(&r.outer).chain(&r.holes).map(|l| !thinner_than(&l.segs, SLIVER_WIDTH)));
         let outer = r.outer.ccw().segs;
         loop_ids.extend(std::iter::repeat_n(next_loop_id, outer.len()));
         segs.extend(outer);
@@ -4350,7 +4219,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         }
         _ => false,
     };
-    let (rest, rest_loops): (Vec<Seg2>, Vec<usize>) = segs.iter().zip(&loop_ids).zip(&alive).filter(|(_, a)| **a).map(|((s, l), _)| (*s, *l)).unzip();
+    let rest: Vec<Seg2> = segs.iter().zip(&alive).filter(|(_, a)| **a).map(|(s, _)| *s).collect();
     let mut start_grid = PointGrid::new(tol, rest.len());
     for (k, s) in rest.iter().enumerate() {
         start_grid.insert(s.start(), k);
@@ -4365,7 +4234,6 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             continue;
         }
         let mut lp: Vec<Seg2> = Vec::new();
-        let mut from: Vec<usize> = Vec::new();
         let mut cur = start;
         // Where the segment taken last ends: the next starts there, so each corner closes
         // exactly where two regions' corners were apart.
@@ -4377,7 +4245,6 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             let Some(seg) = rest.get(cur).copied() else { break };
             let seg = corner.map_or(seg, |p| started_at(seg, p));
             lp.push(seg);
-            from.push(rest_loops.get(cur).copied().unwrap_or(usize::MAX));
             let end = seg.end();
             let close_dist = rest.get(start).map_or(f64::INFINITY, |first| end.dist(first.start()));
             nearby.clear();
@@ -4416,7 +4283,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         // line shorter than `tol`) is no boundary.
         let is_single_line = lp.len() == 1 && matches!(lp.first(), Some(Seg2::Line { .. }));
         if !lp.is_empty() && !is_single_line && lp.first().zip(lp.last()).is_some_and(|(f, l)| l.end().dist(f.start()) <= tol) {
-            let lp = Loop2 { segs: rejoined(without_hairlines(lp, from, &wide, tol), &rejoin) };
+            let lp = Loop2 { segs: rejoined(lp, &rejoin) };
             if area_about_start(&lp.segs).abs() > 1e-9 {
                 loops.push(lp);
             }
@@ -4822,100 +4689,6 @@ mod tests {
         (a.iter().zip(&b).map(|(x, y)| x.min(*y) * dx).sum(), a.iter().zip(&b).map(|(x, y)| x.max(*y) * dx).sum())
     }
 
-    /// #38165: the areas on both sides of a curve drawn twice share one boundary, so all of them
-    /// picked make the box they fill, without a hairline where one has the curve's chords and the
-    /// other the curve.
-    #[test]
-    fn areas_beside_a_curve_drawn_twice_unite_to_the_whole() {
-        // A 4.4 by 3.528 mm box with one spline across it drawn twice, 0.3 micrometres apart in
-        // the middle; then the same with a spline near the ends of which the two are one.
-        let across = |size: (f64, f64), through: [&[(f64, f64)]; 2]| {
-            let mut sk = Sketch::new();
-            let corners = [(0.0, 0.0), (size.0, 0.0), size, (0.0, size.1)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
-            for i in 0..4 {
-                sk.add_curve(CurveKind::Line { a: corners[i], b: corners[(i + 1) % 4] }, None).unwrap();
-            }
-            for points in through {
-                let pts = points.iter().map(|p| sk.add_point(Vec2::new(p.0, p.1), None).unwrap()).collect();
-                sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
-            }
-            sk
-        };
-        let (from, to) = ((0.0, 1.8690659672981573), (4.4, 2.8779500124078137));
-        let apart =
-            across((4.4, 3.528), [&[from, (2.2174831106547574, 0.7378534748723943), to], &[from, (2.2172306008954292, 0.7380125861425241), to]]);
-        let near =
-            across((4.4, 3.528), [&[from, (2.2174831106547574, 0.7378534748723943), to], &[from, (2.2174821106547574, 0.7378544748723943), to]]);
-        for (name, sk) in [("apart", apart), ("near", near)] {
-            let regions: Vec<Region2> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
-            let large: Vec<f64> = regions.iter().map(Region2::area).filter(|a| *a > 1.0).collect();
-            // The spline's two sides, 5.896 and 9.626 mm², make the box's 15.5232 mm².
-            assert_eq!(large.len(), 2, "{name}: {large:?}");
-            assert!((large.iter().sum::<f64>() - 4.4 * 3.528).abs() < 2e-3, "{name}: {large:?}");
-            let whole = merge_regions(&regions);
-            assert_eq!(whole.len(), 1, "{name}: {whole:?}");
-            assert!(whole[0].holes.is_empty() && whole[0].outer.segs.len() == 4, "{name}: {whole:?}");
-            assert!((whole[0].area() - 4.4 * 3.528).abs() < 1e-9, "{name}: {}", whole[0].area());
-        }
-    }
-
-    /// A hairline that touches the outline goes wherever the outline's list of segments starts,
-    /// also inside the hairline.
-    #[test]
-    fn a_hairline_at_the_outline_goes_wherever_the_outline_starts() {
-        let at = Vec2::new;
-        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
-        // A 10 by 10 square; at (0, 5) a strip 0.15 micrometres high runs 1 mm in and back.
-        let (corner, tip) = (at(0.0, 5.0), at(1.0, 5.0));
-        let over = Seg2::Cubic { p0: tip, p1: at(0.7, 5.0002), p2: at(0.3, 5.0002), p3: corner };
-        let segs = [
-            line(at(0.0, 0.0), at(10.0, 0.0)),
-            line(at(10.0, 0.0), at(10.0, 10.0)),
-            line(at(10.0, 10.0), at(0.0, 10.0)),
-            line(at(0.0, 10.0), corner),
-            line(corner, at(0.5, 5.0)),
-            line(at(0.5, 5.0), tip),
-            over,
-            line(corner, at(0.0, 0.0)),
-        ];
-        let from = [0, 0, 1, 1, 1, 1, 0, 0];
-        for turn in 0..segs.len() {
-            let (mut s, mut f) = (segs.to_vec(), from.to_vec());
-            s.rotate_left(turn);
-            f.rotate_left(turn);
-            let left = Loop2 { segs: without_hairlines(s.clone(), f, &[true, true], ENDPOINT_JOIN_TOL) };
-            assert_eq!(left.segs.len(), 5, "from {turn}: {left:?}");
-            assert!((left.signed_area() - 100.0).abs() < 1e-12, "from {turn}: {}", left.signed_area());
-            assert!(left.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-12), "from {turn}: {left:?}");
-            // Of one area alone it is drawn that way, and stays.
-            assert_eq!(without_hairlines(s, vec![0; 8], &[true], ENDPOINT_JOIN_TOL).len(), 8);
-        }
-    }
-
-    /// The strips of a side drawn twice, picked without the areas beside them, stay.
-    #[test]
-    fn slivers_picked_alone_are_united_and_stay() {
-        let half = |x0: f64, x1: f64| {
-            let c = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(1.0, 0.0005), p2: Vec2::new(2.0, 0.0005), p3: Vec2::new(3.0, 0.0) };
-            let top = exact_part(c, x0 / 3.0, x1 / 3.0).reversed();
-            let mut segs = vec![Seg2::Line { a: Vec2::new(x0, 0.0), b: Vec2::new(x1, 0.0) }];
-            if x1 < 3.0 {
-                segs.push(Seg2::Line { a: Vec2::new(x1, 0.0), b: top.start() });
-            }
-            segs.push(top);
-            if x0 > 0.0 {
-                segs.push(Seg2::Line { a: top.end(), b: Vec2::new(x0, 0.0) });
-            }
-            Region2 { outer: Loop2 { segs }, holes: Vec::new() }
-        };
-        let halves = [half(0.0, 1.5), half(1.5, 3.0)];
-        let picked: f64 = halves.iter().map(Region2::area).sum();
-        assert!(2.0 * picked / 6.0 < SLIVER_WIDTH);
-        let whole = merge_regions(&halves);
-        assert_eq!(whole.len(), 1, "{whole:?}");
-        assert!((whole[0].area() - picked).abs() < 1e-12, "{} of {picked}", whole[0].area());
-    }
-
     /// #38165: a side drawn twice, a few hundredths of a millimetre apart and split at other
     /// points (an SVG's fill and line), leaves the area it closes: the first case is the
     /// report's, the others are one top split at two places with its points moved a little.
@@ -4962,21 +4735,6 @@ mod tests {
             // at a very shallow crossing can close there only to a few micrometres.
             if largest < inner - 0.07 || all > outer + 0.07 || (i == 0 && all < outer - 0.07) {
                 lost.push(format!("{i}: largest {largest:.4}, all {all:.4} of {}, drawn {inner:.4} to {outer:.4}", profiles.len()));
-            }
-            // Each area's outline closes: what an open one builds is no solid.
-            for (k, p) in profiles.iter().enumerate() {
-                let gap = std::iter::once(&p.region.outer)
-                    .chain(&p.region.holes)
-                    .flat_map(|l| l.joints().map(|(a, b)| a.end().dist(b.start())).collect::<Vec<_>>())
-                    .fold(0.0, f64::max);
-                if gap > 2.0 * MERGE_TOL {
-                    lost.push(format!("{i}: area {k} of {:.4} is open by {gap:.6}", p.area));
-                }
-            }
-            // Picked together they have no hole.
-            let whole = merge_regions(&profiles.iter().map(|p| p.region.clone()).collect::<Vec<_>>());
-            if whole.iter().any(|r| !r.holes.is_empty()) {
-                lost.push(format!("{i}: all together have {} holes", whole.iter().map(|r| r.holes.len()).sum::<usize>()));
             }
         }
         assert!(lost.is_empty(), "{} of {} lost area:\n{}", lost.len(), cases.len(), lost.join("\n"));
