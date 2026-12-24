@@ -1144,7 +1144,7 @@ fn pin_centres(s: &mut Session, bodies: &[&str]) -> Vec<[f64; 2]> {
 
 /// Plate A, 50 x 40 x 10 at the origin, with a round pin or cone `F` at (12, 30) on its top, 12
 /// from the left edge and 30 from the front one: placed from the edges `from` names, on A
-/// (`"join"`) or as a body `Pin` of its own (`"new"`).
+/// (`"join"`), on whatever body it touches (`"join any"`) or as a body `Pin` of its own (`"new"`).
 fn plate_with_pin(command: &str, from: &str, operation: &str) -> Session {
     let mut s = Session::default();
     add_plate_and_pin(&mut s, command, from, operation);
@@ -1154,22 +1154,24 @@ fn plate_with_pin(command: &str, from: &str, operation: &str) -> Session {
 fn add_plate_and_pin(s: &mut Session, command: &str, from: &str, operation: &str) {
     let left = json!({"edge": [0, 20, 10], "distance": 12});
     let front = json!({"edge": [25, 0, 10], "distance": 30});
+    let back = json!({"edge": [25, 40, 10], "distance": 10});
     let references = match from {
         "left" => json!([left]),
         "front" => json!([front]),
         "both" => json!([left, front]),
+        "left and back" => json!([left, back]),
         _ => json!([]),
     };
     run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 40, "height": 10, "body_name": "A"}));
     let mut pin = json!({"base": [12, 30, 10], "axis": [0, 0, 1], "radius": 2, "height": 3,
-                         "operation": operation, "references": references, "name": "F"});
+                         "operation": if operation == "new" { "new" } else { "join" }, "references": references, "name": "F"});
     if command == "solid.cone" {
         pin["top_radius"] = json!(1);
     }
     if operation == "new" {
         pin["body_name"] = json!("Pin");
     } else {
-        pin["targets"] = json!(["A"]);
+        pin["targets"] = if operation == "join" { json!(["A"]) } else { json!([]) };
     }
     run(s, command, pin);
 }
@@ -1311,6 +1313,96 @@ fn a_pin_placed_from_two_edges_is_copied_beside_them_when_another_plate_stays() 
     run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, -5, 0]}));
     run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
     assert_eq!(pin_centres(&mut s, &["A"]), vec![[12.0, 25.0], [38.0, 25.0]]);
+}
+
+/// #38753: the pin's edges on another body than the one that was moved, the piece `A (1)` split off
+/// the plate since: that piece has no Move of its own before the split. Moved by (7, -5) the pin is
+/// at (19, 25), and mirrored about x = 25 its copy is at (31, 25). Split at x = 30 instead, the
+/// piece ends short of where the back edge was picked, at (32, 35) by then; mirrored about y = 15
+/// the copy is at (19, 5). A Move of everything by (2, 0) after the split takes the pin to (21, 25)
+/// and the copies to (29, 25) and (21, 5). A pin placed from the left edge alone had its copies 5
+/// off along that edge.
+#[test]
+fn a_pin_placed_from_edges_is_copied_where_it_is_after_its_plate_was_split() {
+    for from in ["none", "left", "left and back"] {
+        for operation in ["join any", "new"] {
+            for (cut, plane, copies) in [
+                (
+                    json!({"origin": [0, 10, 0], "normal": [0, -1, 0]}),
+                    json!({"origin": [25, 0, 0], "normal": [1, 0, 0]}),
+                    [[31.0, 25.0], [29.0, 25.0]],
+                ),
+                (json!({"origin": [30, 0, 0], "normal": [1, 0, 0]}), json!({"origin": [0, 15, 0], "normal": [0, 1, 0]}), [[19.0, 5.0], [21.0, 5.0]]),
+            ] {
+                for later in [false, true] {
+                    let mut s = plate_with_pin("solid.cylinder", from, operation);
+                    let own = operation == "new";
+                    let moved = if own { json!(["A", "Pin"]) } else { json!(["A"]) };
+                    run(&mut s, "solid.move", json!({"bodies": moved, "translate": [7, -5, 0]}));
+                    run(&mut s, "solid.split_body", json!({"body": "A", "plane": cut}));
+                    if later {
+                        let moved = if own { json!(["A", "A (1)", "Pin"]) } else { json!(["A", "A (1)"]) };
+                        run(&mut s, "solid.move", json!({"bodies": moved, "translate": [2, 0, 0]}));
+                    }
+                    let (pin, copy) = if later { ([21.0, 25.0], copies[1]) } else { ([19.0, 25.0], copies[0]) };
+                    run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": plane}));
+                    let (body, mut expected) = if own { (last_body(&s), vec![copy]) } else { ("A (1)".to_string(), vec![pin, copy]) };
+                    expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    assert_eq!(pin_centres(&mut s, &[&body]), expected, "{operation} from {from}, split at {cut}, moved again: {later}");
+                }
+            }
+        }
+    }
+}
+
+/// #38753: the pin's edges on a plate `Z` that its own plate A was joined into since, by a bar, so
+/// that Z's Moves are not the edges'. Mirrored about x = 25, a pin moved with A by (7, -5) to
+/// (19, 25) has its copy at (31, 25), whether Z was moved by (0, 3) before or not; moved on with Z
+/// by (2, 0) after the join, at (29, 25). A pin that stayed with A at (12, 30) has it at (38, 30).
+#[test]
+fn a_pin_placed_from_edges_is_copied_where_it_is_after_its_plate_was_joined_to_another() {
+    let shift = |bodies: [&str; 2], by: [i32; 2]| json!({"bodies": bodies, "translate": [by[0], by[1], 0]});
+    for from in ["none", "left", "left and back"] {
+        for (before, after, copy) in [
+            (vec![json!({"bodies": ["Z"], "translate": [0, 3, 0]}), shift(["A", "Pin"], [7, -5])], None, [31.0, 25.0]),
+            (vec![shift(["A", "Pin"], [7, -5])], Some(shift(["Z", "Pin"], [2, 0])), [29.0, 25.0]),
+            (vec![json!({"bodies": ["Z"], "translate": [0, 3, 0]})], None, [38.0, 30.0]),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [60, -5, 0], "length": 20, "width": 40, "height": 10, "body_name": "Z"}));
+            add_plate_and_pin(&mut s, "solid.cylinder", from, "new");
+            for motion in before {
+                run(&mut s, "solid.move", motion);
+            }
+            let bar = json!({"corner": [50, 0, 0], "length": 20, "width": 5, "height": 5, "operation": "join", "targets": ["Z", "A"]});
+            run(&mut s, "solid.box", bar);
+            if let Some(motion) = after {
+                run(&mut s, "solid.move", motion);
+            }
+            run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+            let made = last_body(&s);
+            assert_eq!(pin_centres(&mut s, &[&made]), vec![copy], "from {from}, copy {copy:?}");
+        }
+    }
+}
+
+/// #38753: a pin moved alone by (7, -5) to (19, 25), while a plate X somewhere else was moved and
+/// then joined into another: X's Move is none of the pin's edges'. Mirrored about x = 25 the copy
+/// is at (31, 25), not at (38, 30), where the pin was drawn.
+#[test]
+fn a_pin_moved_alone_is_copied_where_it_is_when_another_moved_plate_was_joined_away() {
+    for from in ["none", "left", "left and back"] {
+        let mut s = plate_with_pin("solid.cylinder", from, "new");
+        for (x, name) in [(200, "X"), (245, "Y")] {
+            run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 50, "width": 40, "height": 10, "body_name": name}));
+        }
+        run(&mut s, "solid.move", json!({"bodies": ["X"], "translate": [0, 1, 0]}));
+        run(&mut s, "solid.move", json!({"bodies": ["Pin"], "translate": [7, -5, 0]}));
+        run(&mut s, "solid.combine", json!({"target": "Y", "tools": ["X"], "operation": "join"}));
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+        let made = last_body(&s);
+        assert_eq!(pin_centres(&mut s, &[&made]), vec![[31.0, 25.0]], "from {from}");
+    }
 }
 
 /// #38753 in a component turned a quarter turn about Z, mirrored by the root component's Mirror

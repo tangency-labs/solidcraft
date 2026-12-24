@@ -5509,10 +5509,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             "nested-body-copy-undo-32727".hash(&mut h);
         }
         if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
-            && replayed_sources(doc, features).iter().any(|g| !hole_references(g).is_empty())
+            && let Some(from) =
+                replayed_sources(doc, features).iter().filter(|g| !hole_references(g).is_empty()).filter_map(|g| doc.feature_index(g.id)).min()
+            && let Some(to) = doc.feature_index(f.id)
+            && doc.features.iter().take(to).skip(from + 1).any(|g| !g.suppressed && matches!(g.kind, FeatureKind::Move { copy: false, .. }))
         {
             // Saved Mirrors and Patterns of a cylinder, cone or hole placed by reference edges
-            // whose copies missed a Move along a single edge (#38753) rebuild once.
+            // before a Move, whose copies missed it along a single edge (#38753), rebuild once.
             "referenced-copy-as-drawn-38753".hash(&mut h);
         }
     }
@@ -21402,8 +21405,8 @@ fn carried_once(
 /// A Cylinder or Cone placed by reference edges is rebuilt where its edges are now: the shift, in
 /// `own`'s frame, that takes the rebuilt base back to where it was drawn ([`referenced_spots`]),
 /// so that the carry moves it once, and turns its drawn axis as it turns any other copy (#32379
-/// review). `None` for any other source, where no Move moved its edges, and where they are not
-/// found now: its copy is then built from the model before it ran, where its edges are as drawn.
+/// review). `None` for any other source, where its edges are where they were, and where they are
+/// not found now: its copy is then built from the model before it ran, where its edges are as drawn.
 /// Also `None` where the Moves moved only some of its bodies, unless its copies are `carried`: no
 /// one place is the source's then, and its copy stays beside its edges.
 fn referenced_base_back(
@@ -21435,8 +21438,9 @@ fn referenced_base_back(
 /// model now, and where it was drawn, before the Moves after it (up to `copier`): placed the same
 /// way on the body its edges lie on, taken back to where those Moves found it. Undoing the Moves
 /// on the spot found now is not the same: along a single edge that spot is the stored one, which
-/// no Move carried, and a copy of a cylinder missed the Move (#38753). `None` where no Move moved
-/// that body, so the spot now is as drawn, and where the edges are not found now.
+/// no Move carried, and a copy of a cylinder missed the Move (#38753). `None` where no Move lies
+/// between, where the edges are not found now, and where they are taken to be where they were
+/// ([`reference_edges_motion`]), so that the spot now is as drawn.
 #[allow(clippy::too_many_arguments)]
 fn referenced_spots(
     doc: &Document,
@@ -21449,25 +21453,71 @@ fn referenced_spots(
     dir: Vec3,
     on_face: bool,
 ) -> Option<(Vec3, Vec3)> {
+    // Finding the edges takes time, and nothing moved them without a Move.
+    moves_between(doc, st, f, copier).next()?;
     let (now, on) = with_references_on(vals, st, f, at, dir, on_face).ok()?;
-    let on = [on?];
-    // The edges' body has no Move of its own to tell where a body that was moved is gone since
-    // (joined into it), nor where a body transfer of it lies between: it moved as the source did.
-    let gone = |r: &MoveRecord| r.bodies.iter().any(|n| st.bodies.iter().all(|b| b.name != *n));
-    if !moved_between(doc, st, f, copier, &on) && !moves_between(doc, st, f, copier).any(gone) {
-        return None;
-    }
-    let motion = motion_as_kept(doc, st, f, own, doc.feature_index(f.id)?, copier, &on)
-        .map(|(_, motion)| motion)
-        .or_else(|| moves_since(doc, st, f, own, copier))?;
-    let back = crate::mat_inverse(&motion)?;
-    let drawn = st
-        .bodies
-        .iter()
-        .find(|b| on.contains(&b.name))
-        .and_then(|b| st.body_in_frame(b, &back).ok())
-        .and_then(|b| with_references(vals, &st.with_bodies(vec![b]), f, at, dir, false).ok());
+    let (name, edges) = on?;
+    let b = st.body(&name)?;
+    let back = crate::mat_inverse(&reference_edges_motion(doc, st, f, own, copier, b, &edges)?)?;
+    let drawn = st.body_in_frame(b, &back).ok().and_then(|b| with_references(vals, &st.with_bodies(vec![b]), f, at, dir, false).ok());
     Some((now, drawn.unwrap_or_else(|| crate::apply_point(&back, now))))
+}
+
+/// The motion the Moves between `f` and `copier` gave `f`'s reference edges, in the frame of the
+/// body `b` they lie on now as its edges `edges`; `None` where they are where they were.
+///
+/// A Move names the bodies it moved, and since then the edges may have come to another one: a
+/// piece split off has none of the Moves before the split, and a body others were joined into has
+/// its own, not theirs. So where the Moves of `b` and those that carried `f` differ, the points
+/// the edges were picked at decide between the two and no motion at all: the edges, taken back,
+/// lie on them again. Any shift that does that puts `f` where it was drawn, at its distances from
+/// the same lines. Where two do alike, or none (the edges have changed since they were picked),
+/// the Moves of `b` count; those of `f`, though, where `b` is newer than `f` or something was
+/// joined since, which may have brought the edges.
+fn reference_edges_motion(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    own: u64,
+    copier: Option<usize>,
+    b: &ModelBody,
+    edges: &[usize],
+) -> Option<Mat> {
+    let from = doc.feature_index(f.id)?;
+    let carried = moves_since(doc, st, f, own, copier).and_then(|m| body_in(doc, own, b).map_or(Some(m), |at| moved_in(&m, &at).ok()));
+    let carried = carried.unwrap_or(crate::IDENTITY);
+    let on = [b.name.clone()];
+    // No one motion is known where a body transfer of `b` lies between: it moved as `f` did.
+    let moved = if moved_between(doc, st, f, copier, &on) {
+        motion_as_kept(doc, st, f, own, from, copier, &on).map_or(carried, |(_, m)| m)
+    } else {
+        crate::IDENTITY
+    };
+    let mut motion = moved;
+    if moved != carried {
+        let joins = |g: &Feature| !g.suppressed && records_kept_piece(g) && !names_pieces_by_size(g);
+        let brought = doc.feature_index(b.feature).is_some_and(|i| i > from)
+            || doc.features.iter().take(copier.unwrap_or(doc.features.len())).skip(from + 1).any(joins);
+        let motions = if brought { [carried, moved, crate::IDENTITY] } else { [moved, carried, crate::IDENTITY] };
+        // How far the edges, taken back by `m`, are from where they were picked: as far as the
+        // picks, moved by `m`, are from the edges now.
+        let missed = |m: &Mat| {
+            hole_references(f).iter().zip(edges).try_fold(0.0_f64, |far, (r, e)| {
+                let hit = b.body.closest_to_point(&[], &[*e], crate::apply_point(m, r.edge.0).into()).ok()??;
+                Some(far.max(hit.distance))
+            })
+        };
+        let tol = (b.body.size() * 1e-4).max(1e-6);
+        motion = motions[0];
+        let mut least = tol;
+        for m in motions {
+            // Nearer by more than the rounding of a pick, so that the first of two alike stays.
+            if let Some(far) = missed(&m).filter(|far| *far < least - tol * 1e-3) {
+                (motion, least) = (m, far);
+            }
+        }
+    }
+    (motion != crate::IDENTITY).then_some(motion)
 }
 
 fn hole_references(f: &Feature) -> &[crate::HoleReference] {
@@ -21512,7 +21562,8 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     Ok(with_references_on(vals, st, f, at, dir, on_face)?.0)
 }
 
-/// [`with_references`], with the name of the body the reference edges lie on.
+/// [`with_references`], with the name of the body the reference edges lie on and their indices in
+/// it, one for each reference.
 fn with_references_on(
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
@@ -21520,7 +21571,7 @@ fn with_references_on(
     at: Vec3,
     dir: Vec3,
     on_face: bool,
-) -> Result<(Vec3, Option<String>)> {
+) -> Result<(Vec3, Option<(String, Vec<usize>)>)> {
     let references = hole_references(f);
     if references.is_empty() {
         return Ok((at, None));
@@ -21532,7 +21583,7 @@ fn with_references_on(
         let offset = [Document::eval_in(vals, &o.x, Kind::Length)?, Document::eval_in(vals, &o.y, Kind::Length)?];
         let name = f.edge_names.first().map(String::as_str);
         let frame = crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?;
-        return Ok((frame.place(offset)?, Some(frame.body)));
+        return Ok((frame.place(offset)?, Some((frame.body, vec![frame.edge]))));
     }
     if references.iter().any(|r| r.circle.is_some()) {
         return Err(DocError::Invalid("a reference circle is the only reference".into()));
@@ -21547,7 +21598,7 @@ fn with_references_on(
     if on_face && !crate::hole_reference::on_reference_face(st, &frame, centre) {
         return Err(DocError::Invalid("the reference distances put the hole's centre off its face".into()));
     }
-    Ok((centre, Some(frame.body)))
+    Ok((centre, Some((frame.body, frame.edges))))
 }
 
 /// Where a hole placed by position is drilled: its `at` expressions evaluated, so it follows the
