@@ -5751,6 +5751,8 @@ fn blend_routes(
                 Error::TooLarge { face, .. } => *face,
                 _ => None,
             };
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
             match crate::attempts::run_opt("ops.blend.with_earlier_round", || {
                 with_earlier_round(body, asked, options, limit)
             }) {
@@ -5758,7 +5760,11 @@ fn blend_routes(
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     Err(e)
                 }
-                Ok(None) | Err(_) => Err(refused),
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
             }
         }
         other => other,
@@ -5828,8 +5834,8 @@ fn paired_riser(
 /// something else with it), or the blend is refused.
 ///
 /// # Errors
-/// The kernel's errors from tagging and reading the copy; a cancellation, and the session
-/// running out of fuel.
+/// The kernel's errors from tagging and reading the copy; a cancellation, the session running
+/// out of fuel, and [`Error::ChangedMeanwhile`] where `body` changed while this was built.
 fn with_earlier_round(
     body: &Body,
     asked: Asked<'_>,
@@ -5843,10 +5849,18 @@ fn with_earlier_round(
         split,
         ..
     } = asked;
-    let Some(places) = native_places(body, order, edges)? else {
+    let (out, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let Some(places) = native_places(&out, copied_order.as_ref(), edges)? else {
         return Ok(None);
     };
-    let out = body.copy()?;
+    // `body` as it was, to judge by: measuring `body` itself would count as a change to it
+    let before = out.copy()?;
     let planned = with_body("blend_with_earlier_round", &out, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
@@ -6044,7 +6058,7 @@ fn with_earlier_round(
     // the earlier round alone, built again, is the body it was taken off (judged last: a
     // refused blend does not pay for it), by any route a round of its own may take
     let same = round(&again, &sharp, &vec![radius; sharp.len()], InTurn::No)?.is_some()
-        && same_solid(body, &again, &lost)?;
+        && same_solid(&before, &again, &lost)?;
     if !same {
         return Ok(None);
     }
@@ -6066,7 +6080,9 @@ fn with_earlier_round(
         });
     }
     let made = still_the_earlier_round(&out, rounded.made, &was)?;
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     Ok(Some(Blended {
         dropped,
         holes: Vec::new(),
