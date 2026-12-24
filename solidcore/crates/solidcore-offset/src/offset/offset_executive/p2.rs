@@ -5699,8 +5699,10 @@ pub fn shell_brep_simple_reporting(
         kernel.short_walls.leave_alone(met);
         let square = shell_with_square_ends(kernel, original, options, faces, met);
         kernel.short_walls.leave_alone(false);
-        if let Some(made) = square? {
-            return Ok(made);
+        match square {
+            Ok(Some(made)) => return Ok(made),
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => {}
         }
     }
     Err(refused)
@@ -5797,7 +5799,7 @@ fn shell_with_square_ends(
         };
     let mut copy = made.shell.clone_standing_for_self()?;
     let checked = crate::error::ignored(standing(kernel, &mut copy))?;
-    if !checked.is_some_and(|s| s.check.failures().next().is_none())
+    if checked.is_none_or(|s| s.check.failures().next().is_some())
         || wall_room::opening_lost(kernel, original, &made.shell, faces, wall)?
         || short_walls_left && !wall_room::wall_kept(kernel, original, &made.shell, faces, wall)?
     {
