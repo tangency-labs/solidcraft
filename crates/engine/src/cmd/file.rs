@@ -1632,8 +1632,11 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
     let (placement, placement_key) = match (p.get("matrix").filter(|v| !v.is_null()), p.get("translate").filter(|v| !v.is_null())) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give either matrix or translate, not both")),
         (Some(m), None) => {
-            let (numbers, names) =
-                super::component::matrix::with_exprs(m, |e| s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()), cmd)?;
+            let (numbers, names) = super::component::matrix::with_exprs(
+                m,
+                |e| crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()),
+                cmd,
+            )?;
             kept = names;
             (Some(super::component::matrix::rigid(&numbers, super::component::matrix::tolerance(p, cmd)?, cmd)?), "matrix")
         }
@@ -2721,6 +2724,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
     let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    // The pieces a join of an older design split a body into, named as that design has them. One
+    // taken as saved is looked at when its rebuild ends.
+    let mut opened = opened;
+    if !rebuild && opened.doc.pieces_named_before {
+        read_stale(&mut file.stale, &mut unread);
+        linked.extend(super::piece_names::settle(&mut opened, file.stale.as_ref()));
+    }
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
@@ -4074,7 +4084,7 @@ impl Session {
     ) -> solidcraft_io::Result<(Self, Vec<String>)> {
         let reuse = reuse && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none();
         let (doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
-        let warnings = super::design_link::component_link_open_warning(&doc, path)
+        let mut warnings: Vec<String> = super::design_link::component_link_open_warning(&doc, path)
             .into_iter()
             .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
             .collect();
@@ -4083,6 +4093,12 @@ impl Session {
         let opened = Self::opened_at_validating(doc, model, Some(path), validation);
         if let Some(keep) = kept.and_then(|k| k.prepare(&opened)) {
             keep.write(&opened);
+        }
+        let mut opened = opened;
+        if opened.doc.pieces_named_before {
+            // Only its pieces' names are taken from an older build's model (#37253).
+            let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
+            warnings.extend(super::piece_names::settle(&mut opened, stale.as_ref()));
         }
         Ok((opened, warnings))
     }

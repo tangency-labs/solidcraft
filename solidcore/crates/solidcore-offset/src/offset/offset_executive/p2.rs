@@ -5641,6 +5641,13 @@ pub struct SimpleShell {
 /// ([`crate::offset::wall_room::opening_lost`]), is made again without those cuts, as it was made before them. One that lost
 /// that hollow either way is refused.
 ///
+/// (not upstream) An inward shell refused after a short wall was taken out of its inset
+/// (`short_wall`, solidcraft#37233) is made again with those walls left to the merge, as it was
+/// before them: beside another wall that closes up too, the two walls next to the short one are
+/// not those that meet. That shell is kept only where it lost no hollow and its wall is nowhere
+/// thinner than asked
+/// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
+///
 /// Where an edge of the wall still closes to nothing without those cuts and walls were to end on
 /// an open face they run smoothly into, the shell is made once more, last, with those walls ending
 /// square at the face's edges ([`OpenSplits::Square`]), kept only where it passes the full check,
@@ -5656,9 +5663,53 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.short_walls.leave_alone(false);
+    let mut edge_vanishes = false;
+    let first = shell_cutting_again(kernel, original, options, faces, &mut edge_vanishes);
+    let met = kernel.short_walls.leave_alone(false);
+    let refused = match first {
+        Err(e) if !e.is_cancelled() => e,
+        r => return r,
+    };
+    if met {
+        kernel.short_walls.leave_alone(true);
+        let again = shell_trying_splits(kernel, original, options, faces);
+        kernel.short_walls.leave_alone(false);
+        let wall = -options.offset.distance;
+        let kept = again.and_then(|made| {
+            let shell = &made.shell;
+            let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+                && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+            Ok(whole.then_some(made))
+        });
+        match kept {
+            Ok(Some(made)) => return Ok(made),
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => {}
+        }
+    }
+    if edge_vanishes {
+        if let Some(made) = shell_with_square_ends(kernel, original, options, faces)? {
+            return Ok(made);
+        }
+    }
+    Err(refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the short walls of its inset taken as the
+/// kernel says: with the insets cut where they cross again, then without. `edge_vanishes` is set
+/// where the last of these is refused because an edge of the wall closes to nothing.
+fn shell_cutting_again(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    edge_vanishes: &mut bool,
+) -> Result<SimpleShell> {
     let wall = -options.offset.distance;
     kernel.inset_crossings.set_cut(true);
     let first = shell_trying_splits(kernel, original, options, faces);
@@ -5699,14 +5750,10 @@ pub fn shell_brep_simple_reporting(
         }
     }
     let last = if cut { &refused_uncut } else { &refused };
-    if matches!(
+    *edge_vanishes = matches!(
         last.as_ref().and_then(|e| e.failure()).map(|f| &f.reason),
         Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
-    ) {
-        if let Some(made) = shell_with_square_ends(kernel, original, options, faces)? {
-            return Ok(made);
-        }
-    }
+    );
     Err(refused.or(refused_uncut).unwrap_or_else(|| {
         let what = crate::error::offset::Unsoundness::NotManifoldSolid;
         SolidError::offset(OP_EXTENDED, OffsetFailure::Unsound { what })
