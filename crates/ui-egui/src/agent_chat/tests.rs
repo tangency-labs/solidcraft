@@ -461,12 +461,12 @@ fn streamed_text_joins_and_tool_updates_change_their_call() {
 #[test]
 fn a_sign_in_request_keeps_the_question_for_after_the_login() {
     let mut c = chat();
-    c.last = Some(("make a cube".into(), false, None, vec![attach::Attachment::imported("motor.step".into())]));
+    c.last = Some(("make a cube".into(), false, None, vec![attach::Attachment::imported("motor.step".into())], "make a cube".into()));
     c.state = Some(State::Busy);
     assert!(c.on_event(Event::TurnEnded { reason: "auth".into() }).is_some());
     c.on_event(Event::AuthRequired { methods: vec![] });
     assert_eq!(c.state(), State::NeedsAuth);
-    let (text, image, _, files) = c.queued.clone().expect("queued for after the login");
+    let (text, image, _, files, _) = c.queued.clone().expect("queued for after the login");
     assert_eq!((text.as_str(), image), ("make a cube", false));
     assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["motor.step"], "its files go again too");
 }
@@ -570,6 +570,313 @@ fn a_messages_changes_undo_as_one_step() {
     undo_changes(&mut app, n);
     assert!(Arc::ptr_eq(&app.session.doc, &before), "back to the design before the message");
     assert!(matches!(app.agent_chat.items[n], Item::Changes { undone: true, .. }));
+}
+
+/// #33142: with the design's notes off (the default), a turn that changes the design records
+/// nothing and the design saves no notes.
+#[test]
+fn a_turn_records_no_design_note_while_notes_are_off() {
+    let (mut app, tx) = app_in_a_turn();
+    let reply = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Changes { steps: 1, .. })), "the turn changed the design");
+    assert!(app.session.doc.design_notes.is_empty(), "{:?}", app.session.doc.design_notes);
+    assert!(!app.session.doc.to_json().contains("design_notes"));
+}
+
+/// #33142: with the design's notes on, each turn that changes the design adds one entry (the
+/// request, the agent, the features it added and edited, by id), a turn that changes nothing adds
+/// none, and undoing the turn's changes takes its entry away with them.
+#[test]
+fn each_turn_that_changes_the_design_records_one_design_note() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    assert!(!panel::PanelView::of(&mut app, &crate::fonts::test_context()).save_notes, "off by default");
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    assert!(panel::PanelView::of(&mut app, &crate::fonts::test_context()).save_notes, "the checkbox shows the design's choice");
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.agent_chat.state = Some(State::Busy);
+    app.agent_chat.agent = "Test agent".into();
+    let had: HashSet<u64> = app.session.doc.features.iter().map(|f| f.id).collect();
+    start_turn(&mut app, "  two boxes, 10 mm apart  ".into(), false, None, Vec::new());
+    let replies: Vec<_> = [0.0, 20.0].into_iter().map(|x| ask(&tx, "engine.execute", boxed(x))).collect();
+    frame(&mut app);
+    for r in replies {
+        assert_eq!(r.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    }
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let entries = &app.session.doc.design_notes.entries;
+    assert_eq!(entries.len(), 1, "one entry for the turn: {entries:?}");
+    let added: Vec<u64> = app.session.doc.features.iter().map(|f| f.id).filter(|id| !had.contains(id)).collect();
+    assert_eq!(added.len(), 2, "two boxes");
+    assert_eq!(entries[0].added, added, "the two boxes, by id");
+    assert!(entries[0].edited.is_empty() && entries[0].deleted.is_empty());
+    assert_eq!(entries[0].request, "two boxes, 10 mm apart", "trimmed");
+    assert_eq!(entries[0].agent, "Test agent");
+    assert!(entries[0].at > 0 && entries[0].text.is_empty(), "a time, and no text the turn did not write");
+    let back = solidcraft_engine::doc::format::read(&app.session.doc.to_json()).unwrap();
+    assert_eq!(back.design_notes, app.session.doc.design_notes, "saved with the design");
+
+    // A turn that only talks adds nothing.
+    app.agent_chat.state = Some(State::Busy);
+    start_turn(&mut app, "why 10 mm?".into(), false, None, Vec::new());
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1);
+
+    // A second changing turn adds a second entry; undoing it from the chat takes the entry too.
+    app.agent_chat.state = Some(State::Busy);
+    start_turn(&mut app, "one more".into(), false, None, Vec::new());
+    let reply = ask(&tx, "engine.execute", boxed(40.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert_eq!(app.session.doc.design_notes.entries.len(), 2);
+    assert_eq!(app.session.doc.design_notes.entries[1].request, "one more");
+    let n = app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Changes { .. })).unwrap();
+    undo_changes(&mut app, n);
+    assert!(matches!(app.agent_chat.items[n], Item::Changes { undone: true, .. }), "the entry does not stop the chat's Undo");
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1);
+}
+
+/// #33142 (review): the request a design note keeps is what the user typed, not the prompt: a long
+/// quote before the words is written out for the agent but left out of the request, for a message
+/// sent at once and for one queued until the agent is ready.
+#[test]
+fn a_design_note_keeps_the_request_as_typed_not_the_prompt() {
+    let (mut app, script, ctx) = app_with_script();
+    let quoted = "an earlier reply ".repeat(50);
+    quote_selection(&mut app, &ctx, &quoted);
+    app.agent_chat.input.push_str("make the wall 3 mm");
+    let typed = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, typed);
+    assert!(text_of(&script.prompts()[0]).contains("> an earlier reply"), "the agent gets the quote written out");
+    assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.request.as_str()), Some("make the wall 3 mm"));
+
+    // Queued before the agent is ready, then sent: the same.
+    app.agent_chat.state = Some(State::Starting);
+    quote_selection(&mut app, &ctx, &quoted);
+    app.agent_chat.input.push_str("and the floor 2 mm");
+    let typed = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, typed);
+    let (text, image, _at, files, request) = app.agent_chat.queued.take().unwrap();
+    assert!(text.contains("> an earlier reply"), "the queued prompt carries the quote: {text}");
+    assert_eq!(request, "and the floor 2 mm", "the queue carries the request as typed");
+    // The conversation's copy is gone by the time it goes: the request does not depend on it.
+    app.agent_chat.items.clear();
+    app.agent_chat.state = Some(State::Ready);
+    start_turn_with(&mut app, text, image, None, files, Some(request), None);
+    assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.request.as_str()), Some("and the floor 2 mm"));
+}
+
+/// #33142 (review): a message sent while the agent is starting, then held by a tab switch
+/// (`leave_document` moves the prompt, quotes written out, to the queue and takes its item out of
+/// the conversation), keeps the request as typed when the queue is sent later.
+#[test]
+fn a_startup_message_held_by_a_tab_switch_keeps_its_typed_request() {
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let mut other = solidcraft_engine_app::session();
+    other.doc_mut().name = "TabB".into();
+    crate::documents::open_tab(&mut app, other).unwrap();
+    crate::documents::switch(&mut app, 0);
+    app.agent_chat.state = Some(State::Starting);
+    quote_selection(&mut app, &ctx, &"an earlier reply ".repeat(50));
+    app.agent_chat.input.push_str("change tab A");
+    let typed = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, typed);
+    assert!(app.agent_chat.queued.is_some(), "queued while starting");
+
+    crate::documents::switch(&mut app, 1);
+    assert!(app.agent_chat.queued.is_none() && app.agent_chat.pending.len() == 1, "held in the queue");
+    assert!(app.agent_chat.pending[0].text.contains("> an earlier reply"), "the queue holds the prompt");
+    script.report(Event::Ready { agent: "fake".into(), images: false });
+    poll(&mut app, &ctx);
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.agent_chat.state(), State::Ready, "the agent is ready");
+    send_now(&mut app, &ctx);
+    let prompts = script.prompts();
+    assert!(prompts.last().is_some_and(|p| text_of(p).contains("> an earlier reply")), "the agent gets the quote");
+    assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.request.as_str()), Some("change tab A"));
+}
+
+/// #33142 (review): a turn that changes the model and then a drawing has no merged step (each part
+/// undoes on its own) but still records its note; undoing its model step takes the note away and
+/// redoing brings it back, so no note is left about undone changes.
+#[test]
+fn a_turn_without_a_merged_step_records_its_note_and_model_undo_takes_it() {
+    let (mut app, tx) = app_in_a_turn();
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    let reply = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    // A drawing's step after the model's, as a drawing command in the same turn makes.
+    let mut drawing_step = app.session.undo.last().cloned().unwrap();
+    drawing_step.part = Some(7);
+    app.session.undo.push(drawing_step);
+    let boxes = app.session.doc.features.len();
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert!(!app.agent_chat.items.iter().any(|i| matches!(i, Item::Changes { .. })), "no merged step");
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1, "the note is recorded all the same");
+    assert_eq!(app.session.doc.design_notes.entries[0].added.len(), 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.features.len() < boxes, "the model step was undone");
+    assert!(app.session.doc.design_notes.entries.is_empty(), "and its note with it");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1, "redo brings the note back");
+}
+
+/// #33142 (review): what the user changes by hand while the agent works is not the agent's: the
+/// note lists only the features and parameters the agent's own requests changed.
+#[test]
+fn a_design_note_leaves_out_what_the_user_changed_by_hand_during_the_turn() {
+    let (mut app, tx) = app_in_a_turn();
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    let had: HashSet<u64> = app.session.doc.features.iter().map(|f| f.id).collect();
+    let reply = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    let agents: Vec<u64> = app.session.doc.features.iter().map(|f| f.id).filter(|id| !had.contains(id)).collect();
+    // The user, by hand, meanwhile.
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
+    app.run("parameters.change", json!({"name": "by_hand", "expression": "4 mm"})).unwrap();
+    assert!(app.session.doc.features.len() > had.len() + agents.len(), "the user's box is there");
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let entries = &app.session.doc.design_notes.entries;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].added, agents, "only the agent's box");
+    assert!(entries[0].parameters.is_empty(), "not the user's parameter: {:?}", entries[0].parameters);
+}
+
+/// Give the open design `count` saved notes, with recording on.
+fn save_notes(app: &mut SolveApp, count: usize) {
+    use solidcraft_engine::doc::design_notes::DesignNote;
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    for n in 1..=count {
+        app.session.doc_mut().design_notes.push(DesignNote { request: format!("request {n}"), added: vec![1], ..DesignNote::default() });
+    }
+}
+
+/// #33142 (review): the Assistant's ⋯ menu deletes the saved notes. The row is there only while the
+/// design has some and says how many; it is no button in the header. One undo step brings them back.
+#[test]
+fn the_assistant_menu_deletes_the_saved_notes() {
+    use crate::panel_runtime::{HostControlTarget, HostPointerTarget};
+    use solidcraft_engine::panels::{ControlId, InstanceId};
+    crate::i18n::install();
+    let (mut h, script) = shared_assistant_harness();
+    let instance = InstanceId::new("assistant").unwrap();
+    let action = ControlId::new("delete-notes").unwrap();
+    let find = |h: &crate::scenario::Harness, target: HostControlTarget| {
+        let control = h.app.universal_panel_frame()?.controls.iter().find(|control| control.target == target)?.clone();
+        let at = control.bounds.origin;
+        Some((egui::pos2(at.x + control.bounds.size.width / 2.0, at.y + control.bounds.size.height / 2.0), control.accessible_name))
+    };
+    let menu = HostControlTarget::Pointer(HostPointerTarget::Menu { instance: instance.clone() });
+    let row = HostControlTarget::Content { instance: instance.clone(), action: action.clone() };
+    let header = HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: instance.clone(), action: action.clone() });
+    let toggle_menu = |h: &mut crate::scenario::Harness| {
+        let (at, _) = find(h, menu.clone()).expect("the panel's menu");
+        click_at(h, at, egui::PointerButton::Primary);
+        h.frames(3);
+    };
+
+    // Recording alone is nothing to delete.
+    h.app.run("design_notes.record", json!({"on": true})).unwrap();
+    h.frames(3);
+    toggle_menu(&mut h);
+    let close = HostControlTarget::Shared { instance: instance.clone(), action: crate::panel_runtime::HostSharedAction::Close };
+    assert!(find(&h, close).is_some(), "the menu is open");
+    assert!(find(&h, row.clone()).is_none(), "no row without notes");
+    toggle_menu(&mut h);
+
+    save_notes(&mut h.app, 3);
+    h.frames(3);
+    assert!(find(&h, header.clone()).is_none(), "not a header button");
+    toggle_menu(&mut h);
+    let (at, name) = find(&h, row.clone()).expect("the row");
+    assert_eq!(name, "Delete saved notes (3)");
+    let undo = h.app.session.undo.len();
+    click_at(&mut h, at, egui::PointerButton::Primary);
+    h.frames(3);
+    assert!(h.app.session.doc.design_notes.entries.is_empty() && h.app.session.doc.design_notes.record, "deleted, and still recording");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step, with no question first");
+    assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((tr!("ui.agent_chat_notes_deleted"), false)));
+    toggle_menu(&mut h);
+    assert!(find(&h, row).is_none(), "nothing left to delete");
+    toggle_menu(&mut h);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.design_notes.entries.len(), 3, "undo brings them back");
+    assert!(script.calls().is_empty(), "the agent hears nothing of it");
+}
+
+/// The Assistant's own window has the same row, in a menu that is there only while there are notes.
+#[test]
+fn the_popped_out_assistant_deletes_the_saved_notes() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let (mut h, _script) = shared_assistant_harness();
+    h.call("ui.agent_chat", json!({"popped": true}));
+    h.frames(4);
+    let window = rect_of("agent_chat:window").expect("the popped-out Assistant");
+    assert!(handle_at("agent_chat:more").is_none(), "no menu without notes");
+    save_notes(&mut h.app, 1);
+    h.frames(3);
+    let more = handle_at("agent_chat:more").expect("the header's menu");
+    assert!(window.contains(more));
+    click_at(&mut h, more, egui::PointerButton::Primary);
+    h.frames(3);
+    assert!(any_drawn_contains(&h, "Delete saved notes (1)"));
+    click_handle(&mut h, "agent_chat:delete_notes");
+    assert!(h.app.session.doc.design_notes.entries.is_empty());
+    assert!(handle_at("agent_chat:more").is_none());
+}
+
+/// #33142 (review): the notes deleted while the agent works stay deleted: the turn's own note is
+/// the only one after it. The turn undoes as one step with what the user did meanwhile, so
+/// undoing it brings the deleted notes back too, as it does any other edit made then.
+#[test]
+fn notes_deleted_during_a_turn_do_not_come_back_with_its_note() {
+    let (mut app, tx) = app_in_a_turn();
+    save_notes(&mut app, 3);
+    // The turn starts with the notes there.
+    app.agent_chat.turn = None;
+    start_turn(&mut app, "one box".into(), false, None, Vec::new());
+    let ask_for = |app: &mut SolveApp, x: f64| {
+        let reply = ask(&tx, "engine.execute", boxed(x));
+        frame(app);
+        assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    };
+    ask_for(&mut app, 0.0);
+    panel::run(&mut app, &crate::fonts::test_context(), panel::PanelAction::DeleteSavedNotes);
+    assert!(app.session.doc.design_notes.entries.is_empty());
+    ask_for(&mut app, 20.0);
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let requests = |app: &SolveApp| app.session.doc.design_notes.entries.iter().map(|e| e.request.clone()).collect::<Vec<_>>();
+    assert_eq!(requests(&app), ["one box"], "the turn's note alone");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(requests(&app), ["request 1", "request 2", "request 3"], "undoing the turn undoes the deletion made during it");
+}
+
+/// #33142 (review): the checkbox says that the notes are in the design file and go with it.
+#[test]
+fn the_save_notes_tooltip_says_the_notes_go_with_the_file() {
+    crate::i18n::install();
+    let (mut h, _script) = shared_assistant_harness();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    resize_chat(&mut h, 500.0);
+    h.frames(3);
+    let at = solidcraft_ui_registry::handle_at("agent_chat:save_notes").expect("the checkbox");
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frames(4);
+    assert!(any_drawn_contains(&h, "saved in the design file and go with it when you share it"));
 }
 
 fn hole_proposal(diameter: f64) -> Value {
@@ -4955,7 +5262,7 @@ fn modern_model_restore_then_mode_restore_are_acknowledged_before_queued_prompt(
     app.agent_chat.running_id = "modern".into();
     app.preferences.agent_models.insert("modern".into(), "smart".into());
     app.agent_chat.restore_mode = Some("plan".into());
-    app.agent_chat.queued = Some(("describe the model".into(), false, None, Vec::new()));
+    app.agent_chat.queued = Some(("describe the model".into(), false, None, Vec::new(), "describe the model".into()));
     script.report(Event::ConfigOptions(modern_options("fast")));
     script.report(Event::Ready { agent: "modern".into(), images: false });
     poll(&mut app, &ctx);
@@ -6603,14 +6910,18 @@ fn a_message_sent_again_after_sign_in_stays_the_message_it_was() {
     app.agent_chat.attach_view = true;
     send(&mut app, &ctx, "the new one".into());
     let place = app.agent_chat.items.len() - 1;
-    assert_eq!(app.agent_chat.last, Some(("the new one".into(), true, Some(place), Vec::new())), "the turn knows its message");
+    assert_eq!(app.agent_chat.last, Some(("the new one".into(), true, Some(place), Vec::new(), "the new one".into())), "the turn knows its message");
     // The agent asked for a sign-in; after it the message goes again, as it is done on a sign-in.
     ended(&script, "");
     poll(&mut app, &ctx);
     app.agent_chat.queued = app.agent_chat.last.take();
     script.report(Event::Ready { agent: "fake".into(), images: true });
     poll(&mut app, &ctx);
-    assert_eq!(app.agent_chat.last, Some(("the new one".into(), true, Some(place), Vec::new())), "sent again, still for the same message");
+    assert_eq!(
+        app.agent_chat.last,
+        Some(("the new one".into(), true, Some(place), Vec::new(), "the new one".into())),
+        "sent again, still for the same message"
+    );
     assert_eq!(app.agent_chat.items.iter().filter(|i| matches!(i, Item::User { .. })).count(), 2, "not a new message");
     // Its picture goes there, once; the older message gets none.
     app.agent_chat.keep_picture(Some(place), test_png([1, 2, 3, 255], 4));
@@ -6961,7 +7272,7 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
     app.agent_chat.pending = (0..MAX_PENDING)
-        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new() })
+        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new(), request: None })
         .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
@@ -8623,6 +8934,7 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         context: Context::default(),
         files: Vec::new(),
         quotes: Vec::new(),
+        request: None,
     });
     h.app.preferences.agents =
         (0..24).map(|n| agents::AgentConfig { id: format!("review-{n}"), name: format!("Review provider {n}"), ..Default::default() }).collect();
@@ -8771,8 +9083,14 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
     let mut context = context::describe(&mut app.session, &sels[3..]).in_group(1, "Body1");
     context.merge(context::describe(&mut app.session, &sels[2..3]).in_group(2, "the feature"));
     context.merge(context::describe(&mut app.session, &sels[..1]));
-    let mut queued =
-        Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new(), quotes: Vec::new() };
+    let mut queued = Pending {
+        text: "fit «1: Body1» to «2: the feature» now".into(),
+        image: false,
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+        request: None,
+    };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();
     assert_eq!(queued.text, "fit «1: the feature» to ‹9: typed› now");
@@ -10336,7 +10654,7 @@ fn the_assistant_button_counts_the_designs_that_work() {
     assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the failure behind wins over the shown design's finished turn");
     h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::NeedsAuth);
     h.app.agent_chat.unread_done = false;
-    h.app.agent_chat.unfinished = Some(("make a plate".into(), false, None, Vec::new()));
+    h.app.agent_chat.unfinished = Some(("make a plate".into(), false, None, Vec::new(), "make a plate".into()));
     assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the shown design's turn ended with an error");
 }
 
