@@ -2559,7 +2559,7 @@ fn a_saved_mesh_section_without_scan_fit_mark_keeps_following_extrude_edits() {
     assert_eq!(edited.get("restored").and_then(Value::as_u64).unwrap_or(0), 0, "edit must not restore saved body: {edited}");
     assert!((pad_height(&opened) - 6.0).abs() < 1e-3, "extrude height should follow edit to 6 mm, got {}", pad_height(&opened));
     let computed = run(&mut opened, "timeline.compute_all", json!({}));
-    assert_eq!(computed.get("errors").and_then(Value::as_array).map_or(0, Vec::len), 0, "compute_all errors: {computed}");
+    assert_eq!(computed.get("errors").and_then(Value::as_u64), Some(0), "compute_all errors: {computed}");
     assert!((pad_height(&opened) - 6.0).abs() < 1e-3, "height after compute_all: {}", pad_height(&opened));
 }
 
