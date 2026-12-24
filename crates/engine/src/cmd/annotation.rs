@@ -792,7 +792,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 #[derive(Clone, Debug)]
 pub struct PlaneNow {
     pub sketch: solidcraft_sketch::Sketch,
-    /// The ids of the dimensions whose links' names find nothing now.
+    /// The ids of the dimensions with a link that finds nothing now: its name does, or the placed
+    /// part it was picked on is gone.
     pub lost: Vec<String>,
 }
 
@@ -822,7 +823,10 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
             c.kind.set_value(v);
         }
     }
-    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+    // A link that can't be read for another reason than its name, such as the placed part it was
+    // picked on being deleted, is only marked, and keeps its last geometry.
+    let marked = sketch.links.iter().filter(|l| l.lost).map(|l| l.id.as_str());
+    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).chain(marked).collect();
     let lost = sketch
         .constraints
         .iter()

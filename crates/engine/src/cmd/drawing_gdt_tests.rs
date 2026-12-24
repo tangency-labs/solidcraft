@@ -1243,6 +1243,35 @@ fn a_datum_not_found_leaves_self_datum_unchecked_and_choices_bring_the_model_up_
     assert!(!s.model.is_stale());
 }
 
+/// #36558: a diameter on one placement of a part is lost when that placement is deleted, though the
+/// part and its hole are still there. As a datum it gives no axis then that a runout is judged by.
+#[test]
+fn a_diameter_on_a_deleted_placement_is_lost_and_gives_no_datum_axis() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [40, 25, -1], "axis": "Z", "radius": 8, "height": 14, "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [200, 0, 0]}))["occurrence"].clone();
+    run(&mut s, "solid.cylinder", json!({"base": [240, 25, 40], "axis": "Z", "radius": 10, "height": 30, "body_name": "Shaft"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [248, 25, 12], "body": "Plate", "path": [copy]}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [300, 60]}));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [300, 80]}));
+    let runout = json!({"plane": plane, "controls": {"face": [250, 25, 55]}, "at": [260, -20], "characteristic": "circular_runout", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    let frame = run(&mut s, "annotation.frame.add", runout)["id"].clone();
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!((&checked["findings"], checked.get("unchecked")), (&json!([]), None), "{checked}");
+
+    run(&mut s, "selection.delete", json!({"occurrences": [copy]}));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "lost", "count": 2}]), "the dimension and the datum on it: {checked}");
+    let unchecked = checked["unchecked"].as_array().unwrap();
+    assert_eq!((unchecked.len(), &unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (1, &json!("no_datum_axis"), &frame), "{checked}");
+    let listed = run(&mut s, "annotation.list", json!({"kind": "dimension"}));
+    assert_eq!(listed["items"][0]["status"], "lost", "{listed}");
+}
+
 /// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
 /// for a frame that fits and one that doesn't, and no finding.
 #[test]
