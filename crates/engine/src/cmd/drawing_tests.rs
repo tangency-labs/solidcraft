@@ -5813,6 +5813,26 @@ fn a_drawing_file_changed_on_disk_is_replaced_only_with_overwrite() {
     assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Mine again");
 }
 
+/// Opened read-only, as the "open elsewhere" question offers, a drawing file is not replaced by
+/// `drawing.save_file` either, not even with `overwrite`; another file takes the drawing.
+#[test]
+fn a_drawing_file_opened_read_only_is_not_replaced() {
+    let folder = Folder::new("drawing-file-opened-read-only");
+    let (_, _, file) = with_drawing_file(&folder);
+    let before = std::fs::read(&file).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": file, "read_only": true}));
+    run(&mut s, "drawing.set", json!({"name": "Changed"}));
+    for overwrite in [false, true] {
+        let why = refused(&mut s, "drawing.save_file", json!({"path": file, "overwrite": overwrite}));
+        assert!(why.contains("read-only"), "{why}");
+    }
+    assert!(std::fs::read(&file).unwrap() == before);
+    let other = folder.path("sheet.scdwg");
+    run(&mut s, "drawing.save_file", json!({"path": other}));
+    assert_eq!(solidcraft_io::read_drawing_file(&other).unwrap().name, "Changed");
+}
+
 /// Saving a change of the part alone leaves the drawing file as it is, byte for byte: here plain
 /// JSON, which a rewrite would turn into a container. A changed drawing replaces it, kept as `.bak`.
 #[test]

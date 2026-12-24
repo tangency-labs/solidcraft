@@ -200,6 +200,11 @@ fn save_file(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Its own file again: guarded as the design's saves guard it.
     let own = s.drawing_files.get(&id).is_some_and(|kept| same_file(Path::new(kept), Path::new(&whole_file)));
+    // Opened read-only, that file stays as it is too. A design only marked read-only on disk (a PDM
+    // does, checked in) leaves its drawing file, checked out on its own, to be saved.
+    if own && s.read_only && !solidcraft_io::safe_write::is_read_only_on_disk(Path::new(&design)) {
+        return Err(bad(cmd, format!("{file}: the design was opened read-only; save the drawing to another file")));
+    }
     if own && request.overwrite != Some(true) && s.changed_drawings().contains(&id) {
         return Err(EngineError::FileChangedOnDisk(vec![whole_file]));
     }
