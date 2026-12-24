@@ -721,7 +721,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         // into its own frame.
                         let j = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                         let limit = at(kernel::ExtendLimit::UpToBody(&shown.body));
-                        let (out, grown) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
+                        let (out, grown, notes) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
                         if let Some(grown) = grown {
                             let grown = match placed {
                                 Some(m) => {
@@ -735,9 +735,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                                 *slot = own.remade(Traced::step(grown, &[&own.traced()]));
                             }
                         }
-                        (out, Vec::new())
+                        (out, notes)
                     } else {
-                        (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?, Vec::new())
+                        kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
@@ -760,8 +760,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
             };
-            // Never silent: a tangent extension that bends with the surface says so.
-            for said in notes.iter().filter_map(tangent_bends) {
+            // Never silent: a tangent extension that bends with the surface says so, and so does
+            // one whose sides could not run square to the edge.
+            for said in notes.iter().filter_map(|n| tangent_bends(n).or_else(|| square_sides_not_built(n))) {
                 append_warning(warning, said);
             }
             // Nor a sheet that a side of this one lay on and no longer does (#37159).
@@ -4167,6 +4168,18 @@ fn side_comes_away(part: &kernel::SidePart, sheet: &str, beside: &str) -> String
         mm(at.y),
         mm(at.z)
     )
+}
+
+/// What a Surface Extend says where its sides were asked to run square to the edge
+/// (`neighbours: false`) and that is not built yet on the sheet, so the neighbours were
+/// lengthened instead (#32057); nothing of another note.
+fn square_sides_not_built(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::SquareSidesNotBuilt { why } => Some(format!(
+            "Surface Extend: sides square to the edge are not built yet {why}, so the edges next to it are lengthened to meet it, as with neighbours on."
+        )),
+        _ => None,
+    }
 }
 
 /// What a Surface Extend says of a tangent extension that could not run off flat and follows

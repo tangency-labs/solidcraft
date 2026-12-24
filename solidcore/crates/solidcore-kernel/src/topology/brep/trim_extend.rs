@@ -403,11 +403,14 @@ pub fn extend_trim(
 /// within the plane as [`extend_trim`] moves it, but with the extension's sides square to the
 /// edge: its neighbouring edges are kept as they are, and a straight side is added from each
 /// end of the edge along the edge's in-plane normal there to the moved edge's end (module
-/// docs). A straight edge so grows by a rectangle of its length by `distance`; a curved one by
+/// docs). At an end where a straight neighbour already runs along that normal (a rectangle's
+/// side), the side is that neighbour lengthened, as [`extend_trim`] lengthens it: one edge, not
+/// two in line. A straight edge so grows by a rectangle of its length by `distance`; a curved one by
 /// the band between it and its offset. `b` is unchanged.
 ///
 /// The [`TrimExtension`]'s `edges` pair each old edge with its new one (the picked edge's is
-/// the moved edge, each neighbour's itself); `added` holds the two sides.
+/// the moved edge, each neighbour's itself or itself lengthened); `added` holds the sides added,
+/// none, one or two.
 ///
 /// # Errors
 ///
@@ -744,9 +747,17 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         corners.push(w1);
         // the curves from the edge after the picked one round to the edge before it, then the
         // edge before carried, the moved edge, the edge after carried; with the sides square to
-        // the edge, neither is carried: each is kept, and a side added from the edge's end
-        let carried_before = !square && is_straight(&before.curve, tol)?;
-        let carried_after = !square && is_straight(&after.curve, tol)?;
+        // the edge, a straight neighbour already running square to it at that end (its line
+        // through the moved end, within the tolerance: a rectangle's side) is carried as before,
+        // so it stays one edge, and any other is kept, a side added from the edge's end
+        let runs_to = |end: Point3, moved_end: Point3, along: Vec3| {
+            let out = moved_end - end;
+            out.cross(along).length() <= tol && out.dot(along) > 0.0
+        };
+        let carried_before = is_straight(&before.curve, tol)?
+            && (!square || runs_to(v0, w0, before.direction(k, true)?));
+        let carried_after = is_straight(&after.curve, tol)?
+            && (!square || runs_to(v1, w1, -after.direction(k, false)?));
         let last = round.len().saturating_sub(1);
         if last == 0 && !carried_before {
             // the one other edge, kept below as the edge after, carried at its far end too
@@ -1191,7 +1202,8 @@ mod tests {
     }
 
     /// On the 9 by 8 rectangle the sides square to an edge are its neighbours lengthened: the
-    /// same box as [`a_rectangle_grows_on_the_side_of_its_edge`], [0, 0]-[9, 13] for the top.
+    /// same box as [`a_rectangle_grows_on_the_side_of_its_edge`], [0, 0]-[9, 13] for the top,
+    /// and the same four edges, each side one edge (none added in line with it).
     #[test]
     fn a_rectangle_grows_the_same_with_sides_square_to_its_edge() {
         let mut k = Kernel::default();
@@ -1203,6 +1215,54 @@ mod tests {
             near(bounds(&out.brep), [0.0, 0.0, 9.0, 13.0]),
             "{:?}",
             bounds(&out.brep)
+        );
+        assert_eq!(out.edges.len(), 4);
+        assert!(out.added.is_empty());
+        assert_eq!(out.brep.edge_list().len(), 4);
+    }
+
+    /// Each end on its own: the right trapezoid (0, 0)-(10, 0)-(10, 6)-(2, 6), its top moved up
+    /// 5 with the sides square to it. At (10, 6) the side x = 10 already runs square to the top:
+    /// it is lengthened to (10, 11). At (2, 6) the leaning side is kept and a side added up to
+    /// (2, 11). Four old edges and one added, five edges; the box is [0, 0]-[10, 11].
+    #[test]
+    fn only_a_neighbour_not_square_to_the_edge_gets_a_side() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [10.0, 0.0]),
+                line([10.0, 0.0], [10.0, 6.0]),
+                line([10.0, 6.0], [2.0, 6.0]),
+                line([2.0, 6.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [10.0, 6.0], [2.0, 6.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 5.0).expect("extended");
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 10.0, 11.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!(out.edges.len(), 4);
+        assert_eq!(out.added.len(), 1);
+        assert_eq!(out.brep.edge_list().len(), 5);
+        let right = edge_between(&b, [10.0, 0.0], [10.0, 6.0]);
+        let long = out
+            .edges
+            .iter()
+            .find(|(old, _)| *old == right)
+            .map(|(_, new)| *new)
+            .expect("the right side");
+        let [a, z] = out.brep.edge(long).expect("edge").vertices;
+        let mut ys = [
+            out.brep.vertex(a).expect("vertex").point.y,
+            out.brep.vertex(z).expect("vertex").point.y,
+        ];
+        ys.sort_by(f64::total_cmp);
+        assert!(
+            (ys[0]).abs() < 1e-9 && (ys[1] - 11.0).abs() < 1e-9,
+            "{ys:?}"
         );
     }
 

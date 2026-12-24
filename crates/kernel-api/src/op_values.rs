@@ -285,6 +285,14 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// The extension's sides were asked to run square to the edge (`neighbours: false`), which
+    /// is not built yet on this sheet (#32057), so the edges next to it were lengthened to meet
+    /// it, as designs saved before square sides were built still build.
+    SquareSidesNotBuilt {
+        /// Where square sides are not built yet: "on a curved surface", "on a sheet of several
+        /// faces", "for two picked edges that meet at a corner".
+        why: String,
+    },
 }
 
 /// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).

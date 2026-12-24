@@ -288,11 +288,16 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_
 /// [`extend_surface`] up to a body whose faces it stops on grow to meet it where it would miss
 /// them ([`adapter::extend_surface_growing_target`]), with the target grown, when it was. Of the
 /// offset family as [`extend_surface`] is: the crate root's re-export of the adapter's function
-/// marked no family, so a saved Surface Extend that grew its target named no offset number.
+/// marked no family, so a saved Surface Extend that grew its target named no offset number. The
+/// notes are [`extend_surface_noted`]'s.
 ///
 /// # Errors
 /// The kernel's refusal, as [`extend_surface`]'s.
-pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Option<Body>)> {
+pub fn extend_surface_growing_target(
+    body: &Body,
+    at: &[Vec3],
+    opts: &adapter::ExtendOptions<'_>,
+) -> Result<(Body, Option<Body>, Vec<crate::ExtendNote>)> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     adapter::extend_surface_growing_target(body, at, opts)
 }
