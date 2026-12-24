@@ -30,8 +30,8 @@ mod common;
 
 use std::f64::consts::PI;
 
-use common::{built, edge_at};
-use solidcore_ops::blend::{blend, Blend, Corners};
+use common::edge_at;
+use solidcore_ops::blend::{blend, Blend, Corners, EdgeOverflow};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
@@ -528,7 +528,7 @@ fn mitre_strip_body(s: &MitreStrip) -> Body {
     use solidcore::math::Point3;
     use solidcore::primitive::api_curves::{create_arc, create_line_segment};
     use solidcore::sweep::api_brep::create_linear_sweep;
-    built(|k| {
+    common::built(|k| {
         let p = |q: (f64, f64)| Point3::new(q.0, q.1, 0.0);
         let on = |a: f64| {
             (
@@ -746,7 +746,7 @@ fn arm_and_boss() -> Body {
     use solidcore::math::Point3;
     use solidcore::primitive::api_curves::{create_arc, create_line_segment};
     use solidcore::sweep::api_brep::create_linear_sweep;
-    built(|k| {
+    common::built(|k| {
         let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
         let curves = [
             KCurve::from(create_line_segment(p(0.0, -65.0), p(0.0, -40.0))?),
@@ -1401,7 +1401,7 @@ fn arm_and_tall_boss(seam_deg: Option<f64>) -> Body {
     use solidcore::sweep::api_brep::create_linear_sweep;
     let boss = match seam_deg {
         None => make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap(),
-        Some(seam) => built(|k| {
+        Some(seam) => common::built(|k| {
             let circle = KCurve::from(create_arc(
                 Point3::new(-54.0, -90.0, 0.0),
                 18.0,
@@ -2617,7 +2617,7 @@ fn seamed_cylinder(([cx, cy], r): ([f64; 2], f64), seam_deg: f64, z0: f64, z1: f
     use solidcore::math::Point3;
     use solidcore::primitive::api_curves::create_arc;
     use solidcore::sweep::api_brep::create_linear_sweep;
-    built(|k| {
+    common::built(|k| {
         let circle = KCurve::from(create_arc(
             Point3::new(cx, cy, z0),
             r,
@@ -2912,7 +2912,7 @@ fn a_lone_round_between_two_cylinders_rolls_onto_a_sharp_edge_and_ends_on_the_ca
         (p2.0 + out.0, p2.1 + out.1),
         (p1.0 + out.0, p1.1 + out.1),
     ];
-    let cutter = built(|k| {
+    let cutter = common::built(|k| {
         use solidcore::curve::curve::Curve as KCurve;
         use solidcore::math::Point3;
         use solidcore::primitive::api_curves::create_line_segment;
@@ -4324,7 +4324,7 @@ fn a_seam_turned_off_the_chain_and_back_leaves_the_body_as_it_was() {
         (brep.face_list().len(), brep.edge_list().len()),
         (faces, edge_count)
     );
-    let back = built(|_| Ok(std::mem::take(&mut brep)));
+    let back = common::built(|_| Ok(std::mem::take(&mut brep)));
     let report = back.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     // each volume is asked to 1e-9
@@ -5536,7 +5536,7 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         let (theta, h, r) = (80.0_f64, 0.4121759_f64, 2.0_f64);
         let d = h / theta.to_radians().tan();
         let p = make_box([-10.0, -10.0, -2.0], [20.0, 20.0, 2.0]).unwrap();
-        let w = built(|k| {
+        let w = common::built(|k| {
             use solidcore::curve::curve::Curve as KCurve;
             use solidcore::math::{Point3, Vec3};
             use solidcore::primitive::api_curves::create_line_segment;
@@ -5569,7 +5569,7 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         let rc = (1.0 + sag * sag) / (2.0 * sag);
         let zc = h + sag - rc;
         let p = make_box([-10.0, -10.0, -2.0], [20.0, 20.0, 2.0]).unwrap();
-        let w = built(|k| {
+        let w = common::built(|k| {
             use solidcore::curve::curve::Curve as KCurve;
             use solidcore::math::{Point3, Vec3};
             use solidcore::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
@@ -5625,7 +5625,7 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         let outer = make_cylinder([0.0, 0.0, -2.0], 14.0, 2.0).unwrap();
         let inner = make_cylinder([0.0, 0.0, -2.0], 13.0, 2.0).unwrap();
         let ring = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
-        let wedge = built(|k| {
+        let wedge = common::built(|k| {
             use solidcore::curve::curve::Curve as KCurve;
             use solidcore::math::{Point3, Vec3};
             use solidcore::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
@@ -8989,7 +8989,7 @@ fn partway_chained_tangent_rollover_refuses_too_large() {
 /// The prism of the counter-clockwise polygon `pts` (in xy) from z = 0 to `h`.
 fn polygon_prism(pts: &[(f64, f64)], h: f64) -> Body {
     let pts = pts.to_vec();
-    built(move |k| {
+    common::built(move |k| {
         let mut curves = Vec::new();
         for (i, a) in pts.iter().enumerate() {
             let c = pts[(i + 1) % pts.len()];
@@ -9050,14 +9050,23 @@ fn left_by_chamfer(pts: &[(f64, f64)], i: usize, d: f64) -> Vec<(f64, f64)> {
     right_of(pts, second, first)
 }
 
-/// Chamfers `d` along the edges at `at` of `b`, and the volume the result has more than `b`,
+/// Chamfers `d` along the edges at `at` of `b`, `overflow` saying what happens past a face's end.
+fn chamfered(b: &Body, at: &[[f64; 3]], d: f64, overflow: EdgeOverflow) -> Result<(), Error> {
+    let edges: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+    let sizes = vec![d; edges.len()];
+    let options = BlendOptions {
+        edge_overflow: overflow,
+        ..BlendOptions::default()
+    };
+    let corners = Corners::Filled;
+    blend_with(b, Blend::Chamfer, &edges, &sizes, &[], corners, options).map(|_| ())
+}
+
+/// The volume `b` has more once chamfered `d` along the edges at `at` as SolidCraft does it,
 /// checked valid.
 fn chamfer_changes(b: &Body, at: &[[f64; 3]], d: f64, label: &str) -> f64 {
     let before = b.volume(1e-12).unwrap();
-    let edges: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
-    let sizes = vec![d; edges.len()];
-    blend(b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled)
-        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    chamfered(b, at, d, EdgeOverflow::RollPast).unwrap_or_else(|e| panic!("{label}: {e:?}"));
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{label}: {report}");
     b.volume(1e-12).unwrap() - before
@@ -9105,37 +9114,20 @@ fn a_chamfer_past_a_short_side_keeps_its_flat_over_a_slight_crease() {
     }
 }
 
-/// The same chamfer mitred with one along the long side's top edge. What each takes off is its
-/// wedge's prism: under the top `d` the outline left by the upright chamfer, and in it the same
-/// less a strip along the long side that widens from 0 to `d`. Its area is a quadratic of the
-/// strip's width between the outline's corners, so the sum by Simpson's rule is exact but for
-/// the slice a corner lies in. It took 31.3061.
+/// The same chamfer mitred with one along the long side's top edge is refused. The flat past the
+/// short side would take 29.3327 of the block with the other chamfer; the one rolled over the
+/// crease took 31.3061.
 #[test]
-fn a_chamfer_past_a_short_side_mitred_with_a_top_edge_keeps_its_flat() {
+fn a_chamfer_past_a_short_side_mitred_with_a_top_edge_is_refused() {
     fixes();
-    let (d, h) = (1.43, 12.0);
-    let left = left_by_chamfer(&SHORT_SIDE, 4, d);
-    // the long side runs from corner 3 to corner 4, the part to its left
-    let (from, to) = (SHORT_SIDE[3], SHORT_SIDE[4]);
-    let unit = towards((0.0, 0.0), (to.0 - from.0, to.1 - from.1), 1.0);
-    let within = |s: f64| {
-        let shift = |p: (f64, f64)| (p.0 - unit.1 * s, p.1 + unit.0 * s);
-        polygon_area(&right_of(&left, shift(to), shift(from)))
-    };
-    let n = 1000;
-    let step = d / f64::from(n);
-    let top: f64 = (0..n)
-        .map(|i| {
-            let s = step * f64::from(i);
-            (within(s) + 4.0 * within(s + 0.5 * step) + within(s + step)) * step / 6.0
-        })
-        .sum();
-    let want = (h - d) * polygon_area(&left) + top - h * polygon_area(&SHORT_SIDE);
-    assert!((want + 29.332_745).abs() < 1e-5, "{want}");
+    let h = 12.0;
     let b = polygon_prism(&SHORT_SIDE, h);
+    let (from, to) = (SHORT_SIDE[3], SHORT_SIDE[4]);
     let middle = [0.5 * (from.0 + to.0), 0.5 * (from.1 + to.1), h];
-    let got = chamfer_changes(&b, &[[5.5152, 23.8976, 6.0], middle], d, "mitred");
-    assert!((got - want).abs() < 1e-6, "{got}, expected {want}");
+    for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+        let got = chamfered(&b, &[[5.5152, 23.8976, 6.0], middle], 1.43, overflow);
+        assert!(matches!(got, Err(Error::NoRoom)), "{overflow:?}: {got:?}");
+    }
 }
 
 /// The chamfer 2 of an edge between a side of 20 and one of 1.4 at 135 degrees, the next side
@@ -9179,11 +9171,10 @@ fn a_chamfer_over_a_crease_takes_the_same_flat_however_slight_the_turn() {
 }
 
 /// The chamfer 2 at a wall's foot past a ledge 1.4 wide whose far side falls away by 12 or 30
-/// degrees: it ends flush with the ledge's rim, as at any cliff, so it adds the triangle 2 x 2 / 2
-/// less the one 0.6 x 0.6 / 2 past the rim, 1.82 over the height 12. A fall of less than 10
-/// degrees is not covered: there a chamfer that adds material still rolls onto the far side.
+/// degrees doesn't fit on the ledge, and the kernel says so: ending it flush with the ledge's rim
+/// is its caller's to do.
 #[test]
-fn a_chamfer_at_a_wall_s_foot_ends_flush_with_a_ledge_that_falls_away() {
+fn a_chamfer_at_a_wall_s_foot_past_a_ledge_that_falls_away_is_too_large() {
     fixes();
     for fall in [12.0_f64, 30.0] {
         let angle = fall.to_radians();
@@ -9200,8 +9191,13 @@ fn a_chamfer_at_a_wall_s_foot_ends_flush_with_a_ledge_that_falls_away() {
             ],
             12.0,
         );
-        let got = chamfer_changes(&b, &[[0.0, 0.0, 6.0]], 2.0, &format!("fall {fall}"));
-        assert!((got - 12.0 * 1.82).abs() < 1e-6, "fall {fall}: {got}");
+        for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+            let got = chamfered(&b, &[[0.0, 0.0, 6.0]], 2.0, overflow);
+            assert!(
+                matches!(got, Err(Error::TooLarge { .. })),
+                "fall {fall}: {got:?}"
+            );
+        }
     }
 }
 
