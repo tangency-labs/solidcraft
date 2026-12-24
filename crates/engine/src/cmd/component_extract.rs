@@ -2910,6 +2910,9 @@ mod tests {
         let mut p = Session::default();
         run(&mut p, "parameters.add", json!({"name": "Gap", "expression": "10 mm"}));
         run(&mut p, "parameters.add", json!({"name": "Reach", "expression": "4 mm"}));
+        // A name the renamed `Gap` takes, and one only a study that does not come along reads.
+        run(&mut p, "parameters.add", json!({"name": "Gap_2", "expression": "2 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "Spare", "expression": "1 mm"}));
         let fixed = run(&mut p, "component.create", json!({"name": "Support"}))["occurrence"].as_u64().unwrap();
         run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "SupportBox"}));
         run(&mut p, "occurrence.ground", json!({"occurrence": fixed, "grounded": true}));
@@ -2921,7 +2924,7 @@ mod tests {
         run(&mut p, "joint.edit", json!({"joint": rail, "offset": "Gap"}));
         let mut wheel = |name: &str, x: i32| {
             let made = run(&mut p, "component.create", json!({"name": name}))["occurrence"].as_u64().unwrap();
-            run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, 0, 0], "body_name": name}));
+            run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": "Gap_2", "corner": [x, 0, 0], "body_name": name}));
             run(&mut p, "component.activate", json!({"component": 0}));
             run(&mut p, "joint.as_built", json!({"type": "revolute", "a": fixed, "b": made}))["joint"].as_u64().unwrap()
         };
@@ -2933,7 +2936,8 @@ mod tests {
             json!({"name": "Travel", "steps": 10, "keys": [{"joint": rail, "points": [[0, 0], [10, "Reach"]], "curves": ["Reach * t"]}],
                 "params": [{"step": 0, "name": "Gap", "value": "Reach + 6 mm"}]}),
         );
-        run(&mut p, "component.capture_position", json!({"joints": [{"joint": rail, "values": [4], "exprs": ["Reach"]}]}));
+        run(&mut p, "motion.study", json!({"name": "Only", "steps": 2, "params": [{"step": 0, "name": "Spare", "value": "2 mm"}]}));
+        run(&mut p, "component.capture_position", json!({"joints": [{"joint": rail, "values": [10], "exprs": ["Gap"]}]}));
         run(&mut p, "file.save", json!({"path": part}));
         let read = |s: &Session| {
             let a = &s.doc.assembly;
@@ -2968,7 +2972,8 @@ mod tests {
                 FeatureKind::CapturePosition { joints, .. } => joints.first().and_then(|j| j.exprs.first().cloned().flatten()),
                 _ => None,
             });
-            assert_eq!(captured, Some(reach), "{own:?}");
+            assert_eq!(captured.as_deref(), Some(gap), "{own:?}");
+            assert!(s.doc.params.iter().all(|p| p.name != "Spare"), "{own:?}: {r}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

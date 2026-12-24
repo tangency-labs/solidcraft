@@ -1725,7 +1725,7 @@ fn build_to(
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
     if into.is_some() {
-        rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &features, &parameters);
+        rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &parameters);
     }
     if !origin.other_design {
         scratch.doc_mut().clone_joint_configs(&joint_map)?;
@@ -2361,10 +2361,12 @@ fn renamed_words(source: &str, parameters: &BTreeMap<String, String>) -> String 
 }
 
 /// The expressions a design's joints, couplings, motion studies and Capture Position features read
-/// parameters with. Traces and motion link offsets are left out: a copy keeps neither.
+/// parameters with. Traces, motion link offsets and studies that key no joint are left out: a copy
+/// keeps none of them.
 fn motion_expressions(source: &Document) -> Vec<String> {
     let mut a = source.assembly.clone();
     a.traces.clear();
+    a.studies.retain(|study| !study.keys.is_empty());
     a.links.iter_mut().for_each(|l| l.offset_expr = None);
     let mut out: Vec<String> = a.exprs().into_iter().map(|(_, _, e)| e.to_string()).collect();
     let curves = a.study_curve_exprs().into_iter().flat_map(solidcraft_doc::expr::references);
@@ -2385,10 +2387,10 @@ fn motion_expressions(source: &Document) -> Vec<String> {
     out
 }
 
-/// Give the joints, motion links, motion studies and Capture Positions just copied into `doc`
-/// (those after the counts in `before`, and those of the copied `features`) the names their
-/// parameters have here.
-fn rename_motion_parameters(doc: &mut Document, before: (usize, usize, usize), features: &BTreeMap<u64, u64>, parameters: &BTreeMap<String, String>) {
+/// Give the joints, motion links and motion studies just copied into `doc` (those after the counts
+/// in `before`) the names their parameters have here. Capture Position features are renamed with
+/// the other features.
+fn rename_motion_parameters(doc: &mut Document, before: (usize, usize, usize), parameters: &BTreeMap<String, String>) {
     let a = &mut doc.assembly;
     let mut copied = solidcraft_doc::joints::Assembly {
         joints: a.joints.split_off(before.0.min(a.joints.len())),
@@ -2417,12 +2419,6 @@ fn rename_motion_parameters(doc: &mut Document, before: (usize, usize, usize), f
     a.joints.append(&mut copied.joints);
     a.links.append(&mut copied.links);
     a.studies.append(&mut copied.studies);
-    let copies: BTreeSet<u64> = features.values().copied().collect();
-    for f in doc.features.iter_mut().filter(|f| copies.contains(&f.id)) {
-        if let FeatureKind::CapturePosition { joints, .. } = &mut f.kind {
-            joints.iter_mut().flat_map(|j| j.exprs.iter_mut().flatten()).for_each(rename);
-        }
-    }
 }
 
 /// The user parameters copied features use (their expressions, their dimensions' and those placing
