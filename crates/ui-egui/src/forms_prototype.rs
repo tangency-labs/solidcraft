@@ -4724,6 +4724,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_batch_whose_save_fails_in_background_tab_clears_stale_form_state_when_restored() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_off_thread = true;
+        h.app.session.execute("form.prototype.create", &json!({"segments": [1, 1, 1], "size": 10})).unwrap();
+        opened(&mut h.app);
+        h.app.session.execute("form.prototype.finish_options", &json!({"operation": "new_component", "tolerance": "0.02 mm"})).unwrap();
+        controls::load(&mut h.app);
+        let orig_tab = h.app.docs.active_tab();
+        crate::documents::open_tab_behind(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        let other_tab = h.app.docs.background_mut().next().expect("a tab behind").tab;
+
+        let bad = h.dir.join("missing").join("Form.sc");
+        let steps = json!([
+            {"command": "form.prototype.close", "params": {}},
+            {"command": "file.save", "params": {"path": bad}},
+        ]);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps}));
+        h.app.run_control(&h.ctx, req);
+        assert!(h.app.saving.is_some());
+        assert!(h.app.session.forms_prototype.is_none(), "form.prototype.close ran before worker save");
+
+        // Another design is shown while the save runs, as a detached window does, so the closing
+        // Form tab waits in background with its stale default `forms`.
+        assert!(crate::documents::select_tab(&mut h.app, other_tab));
+        assert_ne!(h.app.docs.current_tab(), orig_tab);
+
+        crate::save_job::tick(&mut h.app, true);
+        let got = reply.try_recv().expect("batch answers after save fails in background tab");
+        assert_eq!(got["result"]["rolled_back"], json!(true), "{got}");
+
+        assert!(crate::documents::select_tab(&mut h.app, orig_tab));
+        let finish = &h.app.session.forms_prototype.as_ref().expect("form restored").finish_options;
+        assert_eq!(finish.tolerance.as_deref(), Some("0.02 mm"));
+        assert_eq!(finish.operation.as_deref(), Some("new_component"));
+        assert_eq!(h.app.forms_prototype.controls.tolerance, "0.02 mm");
+        assert_eq!(controls::finish_params(&mut h.app).unwrap()["operation"], "new_component");
+    }
+
     /// Regression test for #35053: the Edit Form transform gizmo must paint above the form
     /// viewport, yet strictly below floating windows such as Settings/Preferences.
     #[test]
