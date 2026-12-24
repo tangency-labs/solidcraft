@@ -1541,13 +1541,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
-            let sheets = mid::sheets_with(&mb.body, &chosen, &mid::Build { carry_holes: *carry_holes, suppress_holes_below: below })?;
+            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
+            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch)?;
             let notes = mid::report_chosen(&analysis, &chosen, &sheets);
             mid::something_built(&sheets, &notes)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
-            for (k, made) in mid::surface_bodies(&sheets, *stitch)?.into_iter().enumerate() {
+            for (k, made) in bodies?.into_iter().enumerate() {
                 let name = new_name(st, f, k);
                 let made = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
                     Some(offset) => kernel::transform_matrix(&made, offset)?,
