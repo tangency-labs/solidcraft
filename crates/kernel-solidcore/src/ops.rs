@@ -195,15 +195,6 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
     body.with_face_sources(Some(std::sync::Arc::new(mapped)))
 }
 
-/// The union of `pieces` that `join` makes one at a time, where their union in one call was
-/// `refused` for material it lost: a union of two on the way may then hold anything, as the next
-/// piece can still put it right, and what comes out (`body` of it) is kept only where it is shown
-/// to hold every piece and nothing else. Four quarters of a ball join only that way (#38366).
-/// `None` where it was refused for anything else, `join` makes nothing, or that is not shown.
-pub fn joined_whole<T>(pieces: &[&Body], refused: &KernelError, join: impl FnOnce() -> Option<T>, body: fn(&T) -> &Body) -> Result<T> {
-    crate::smlib_boolean::joined_whole(pieces, refused, join, body)
-}
-
 /// The union of bodies when no two of them meet or touch, as one body of several pieces (see
 /// [`join_apart`]); `None` when fewer than two are given, one is a mesh, or two of them are not
 /// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex

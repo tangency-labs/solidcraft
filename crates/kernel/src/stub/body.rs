@@ -2448,7 +2448,7 @@ pub mod surfaces {
 
 /// The stub build's joining of pieces, as `solidcraft_kernel::ops` in the solidcore build.
 pub mod ops {
-    use super::{Body, KernelError, Result, refused};
+    use super::{Body, Result, refused};
 
     /// The boolean operations and the plain body edits, as the solidcore build's `ops` names them.
     pub use super::{BoolOp, transform_matrix, union_all};
@@ -2464,12 +2464,6 @@ pub mod ops {
             1 => Ok(pieces.into_iter().next()),
             _ => refused("join"),
         }
-    }
-
-    /// The union of pieces made one at a time where their union in one call lost material: none,
-    /// since the stub joins nothing.
-    pub fn joined_whole<T>(_pieces: &[&Body], _refused: &KernelError, _join: impl FnOnce() -> Option<T>, _body: fn(&T) -> &Body) -> Result<T> {
-        refused("join")
     }
 }
 

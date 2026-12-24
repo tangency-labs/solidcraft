@@ -58,11 +58,11 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points))
 }
 
-/// Whether `union` is shown to be the union of `pieces` ([`ops::holds_every_piece`]).
-pub(crate) fn holds_every_piece(union: &Body, pieces: &[&Body]) -> Result<bool> {
+/// Whether nothing shows that `union` lost material of `pieces` ([`ops::shows_no_loss`]).
+fn shows_no_loss(union: &Body, pieces: &[&Body]) -> Result<bool> {
     usable("classify_points", &[union])?;
     usable("classify_points", pieces)?;
-    call::ops_on("classify_points", &operands(pieces), || ops::holds_every_piece(union, pieces))
+    call::ops_on("classify_points", &operands(pieces), || ops::shows_no_loss(union, pieces))
 }
 
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
@@ -183,45 +183,27 @@ fn lost_a_pair(e: &Error) -> bool {
 }
 
 /// The union of `bodies` after the level scheme failed with `first`, each try on `fresh` copies:
-/// one at a time ([`union_one_by_one`]) after the failures [`union_all`] names. Where a pair
-/// lost material, there or in the level scheme, they are united one at a time once more whatever
-/// each pair holds, and the result is kept only where it is shown to hold every one of them
-/// ([`ops::holds_every_piece`]): a pair that says nothing of what it holds can still be put right
-/// by the next body (SolidCraft issue #38366). Any other failure is `first`, or the retry's own.
+/// one at a time ([`union_one_by_one`]) after the failures [`union_all`] names. Where that shows
+/// material lost ([`ops::shows_no_loss`]), once more with each union of two held to both of its
+/// bodies (SolidCraft issue #38366). Any other failure is `first`, or the retry's own.
 fn union_again(first: Error, bodies: &[&Body], fresh: impl Fn() -> Result<Vec<Body>>) -> Result<Body> {
-    let refusal = if lost_a_pair(&first) {
-        first
-    } else if matches!(first, Error::NotOneFoot { .. }) {
-        match union_one_by_one(fresh()?, boolean_pair_held) {
-            Ok(b) => return Ok(b),
-            // the retry's own classification refusal keeps the level scheme's; any other
-            // failure of the retry - a deliberate refusal, an unported step, a cancellation -
-            // is the answer, not masked by the level scheme's refusal
-            Err(Error::NotOneFoot { .. }) => first,
-            Err(e) => e,
-        }
-    } else if first.is_radial_sector_failure() {
-        match union_one_by_one(fresh()?, boolean_pair_held) {
-            Ok(b) => return Ok(b),
-            Err(e) if matches!(e, Error::Cancelled(_)) || lost_a_pair(&e) => e,
-            Err(_) => first,
-        }
-    } else {
-        first
-    };
-    if !lost_a_pair(&refusal) {
-        return Err(refusal);
+    let one_foot = matches!(first, Error::NotOneFoot { .. });
+    if !one_foot && !first.is_radial_sector_failure() {
+        return Err(first);
     }
     let made = match union_one_by_one(fresh()?, boolean_pair_unmeasured) {
-        Ok(made) => made,
-        Err(e @ Error::Cancelled(_)) => return Err(e),
-        Err(_) => return Err(refusal),
+        Ok(made) if shows_no_loss(&made, bodies)? => Ok(made),
+        Ok(_) => union_one_by_one(fresh()?, boolean_pair_held),
+        Err(e) => Err(e),
     };
-    match call::ops_on("smlib_boolean_union_all", &operands(bodies), || ops::holds_every_piece(&made, bodies)) {
-        Ok(true) => Ok(made),
-        Err(e @ Error::Cancelled(_)) => Err(e),
-        Ok(false) | Err(_) => Err(refusal),
-    }
+    made.map_err(|e| match e {
+        e if matches!(e, Error::Cancelled(_)) || lost_a_pair(&e) => e,
+        // the retry's own classification refusal keeps the level scheme's; any other failure of
+        // the retry - a deliberate refusal, an unported step - is the answer, not masked by the
+        // level scheme's refusal
+        e if one_foot && !matches!(e, Error::NotOneFoot { .. }) => e,
+        _ => first,
+    })
 }
 
 /// Not upstream: the same bodies united one at a time, each into the result so far by `pair`. A pair that

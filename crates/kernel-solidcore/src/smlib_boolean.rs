@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 pub(crate) use smlib::tries;
-pub(crate) use smlib::{boolean as smlib_boolean, joined_whole, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -77,49 +77,19 @@ mod smlib {
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
     /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
     /// union that cannot be measured says nothing here, nor do sheets, which have no volume. A union
-    /// of a list is held to the same at each pair it is made of, inside the call: what comes of a
-    /// lost pair can be as large as the largest piece (#38366).
+    /// of a list is looked at with all its pieces inside the call: what comes of a pair that lost one
+    /// can be as large as the largest piece (#38366).
     fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
         let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
         volume < largest * (1.0 - solidcore_ops::boolean::LOST_IN_UNION)
     }
 
-    /// What [`lost_material`] says.
-    const LOST_MATERIAL: &str = "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again";
-
     /// The refusal of a union that [`lost_a_piece`], or of a list's with a pair that did.
     fn lost_material() -> KernelError {
-        KernelError::Failed(LOST_MATERIAL.into())
-    }
-
-    /// [`crate::ops::joined_whole`].
-    pub(crate) fn joined_whole<T>(pieces: &[&Body], refused: &KernelError, join: impl FnOnce() -> Option<T>, body: fn(&T) -> &Body) -> Result<T> {
-        if !matches!(refused, KernelError::Failed(why) if why == LOST_MATERIAL) {
-            return Err(KernelError::Failed(format!("PROBE refused otherwise: {refused}")));
-        }
-        let Some(made) = solidcore_ops::session::whatever_a_pair_holds(join) else {
-            return Err(KernelError::Failed("PROBE no join".into()));
-        };
-        let held = pieces.iter().map(|p| p.smlib()).collect::<Result<Vec<_>>>()?;
-        let held: Vec<&solidcraft_smlib::Brep> = held.iter().map(|p| &**p).collect();
-        let whole = |union: &Body| union.smlib().is_ok_and(|u| matches!(u.holds_every_piece(&held), Ok(true)));
-        // The faces of one surface become one at the feature's end. Until then the pieces of a
-        // ball can meet at its poles in edges that measure as a different body (four quarters,
-        // 0.5 % less), so a union not shown whole as it stands is asked again as it is kept.
-        let union = body(&made);
-        let healed = crate::boolean_record::healed(union);
-        let kept = whole(union) || healed.as_ref().is_ok_and(whole);
-        if kept {
-            return Ok(made);
-        }
-        let says = |b: &Body| {
-            let holds = b.smlib().map(|u| u.holds_every_piece(&held));
-            format!("volume {:?}, faces {}, holds {holds:?}", b.measured_volume(), b.kernel_record().faces.len())
-        };
-        let volumes: Vec<_> = pieces.iter().map(|p| p.measured_volume()).collect();
-        let healed = healed.map_or_else(|e| format!("refused: {e}"), |h| says(&h));
-        Err(KernelError::Failed(format!("PROBE pieces {volumes:?}; made {}; healed {healed}", says(union))))
+        KernelError::Failed(
+            "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
+        )
     }
 
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong

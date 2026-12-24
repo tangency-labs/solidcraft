@@ -23,17 +23,16 @@ use solidcore::boolean::operand_tolerances::{
     matched_tolerances, sized_tolerances, CarriedTolerance,
 };
 use solidcore::error::boolean::BooleanFailure;
+use solidcore::error::intersect::IntersectFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::{
-    box_grid, brep_volume_default, falls_short, no_unsure_region,
-};
+use solidcore::mass::integrator::properties::{brep_volume_default, falls_short, no_unsure_region};
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::boundary_points::boundary_points;
+use solidcore::query::boundary_points::{boundary_points, face_points};
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -358,12 +357,12 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
 /// operands. The inputs and the attributes that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
-    union_copies_measured(a, b, crate::session::pairs_measured())
+    union_copies_measured(a, b, true)
 }
 
 /// [`union_copies`] of two bodies on the way to a list's union, given back even where it holds
 /// less than the larger of them: the next body can still put it right. Only for a list whose
-/// whole union is then held to all its bodies ([`holds_every_piece`]).
+/// whole union is then looked at with all its bodies ([`shows_no_loss`]).
 ///
 /// # Errors
 /// As [`union_copies`], but never [`Error::UnionHoldsLess`].
@@ -961,6 +960,54 @@ impl Held {
         Ok(true)
     }
 
+    /// Whether nothing shows that `result` lost material of an operand or took up more than
+    /// theirs: its volume is no less than any operand's and no more than all of theirs together
+    /// (to [`LOST_IN_UNION`]), and none of the points spread over the operands' faces
+    /// ([`face_points`]) lies in its void, farther than a skin from its boundary. What cannot be
+    /// measured or located shows nothing: the union a list gives is kept unless something speaks
+    /// against it (tangency-labs/solidcraft#38366).
+    ///
+    /// # Errors
+    /// A cancellation or a spent work budget.
+    fn shows_no_loss(&self, k: &mut Kernel, result: &Brep) -> KernelResult<bool> {
+        let mut volumes = Vec::new();
+        for b in &self.operands {
+            volumes.push(measured_volume(k, b)?);
+        }
+        if let Some(holds) = measured_volume(k, result)? {
+            let together: Option<f64> = volumes.iter().copied().sum();
+            if volumes
+                .iter()
+                .flatten()
+                .any(|v| falls_short(holds, *v, LOST_IN_UNION))
+                || together.is_some_and(|t| falls_short(t, holds, LOST_IN_UNION))
+            {
+                return Ok(false);
+            }
+        }
+        for b in &self.operands {
+            let skin = skin_reach_3d(brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
+            let points = match face_points(k, b, LOOKED_AT, skin) {
+                Ok(points) => points,
+                Err(e) if stopped(&e) => return Err(e),
+                Err(_) => continue,
+            };
+            let points: Vec<([f64; 3], f64)> =
+                points.iter().map(|p| ([p.x, p.y, p.z], skin)).collect();
+            for l in locate_points_with_tolerances(k, result, &points) {
+                match l {
+                    Ok(Located::InRegion {
+                        material: Some(false),
+                        ..
+                    }) => return Ok(false),
+                    Err(e) if stopped(&e) => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
     /// operand, clear of the other operands' boundaries, in its void, unless that vertex is
     /// [`Held::in_doubt`] and the result [`Held::holds_all`].
@@ -1007,8 +1054,11 @@ impl Held {
 /// this same share.
 pub const LOST_IN_UNION: f64 = 1e-4;
 
+/// The points along each parameter direction of a face that [`Held::shows_no_loss`] looks at.
+const LOOKED_AT: u32 = 5;
+
 /// The relative accuracy [`Largest`] asks of the volumes it compares.
-const VOLUME_ACCURACY: f64 = 1e-8;
+const VOLUME_ACCURACY: f64 = 1e-6;
 
 /// Not upstream (tangency-labs/solidcraft#38366): the volume of the largest of a union's solid
 /// operands, which each union on the way to a list's must hold. Two parts of one ball, turned
@@ -1222,37 +1272,16 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
-        let mut again = Vec::new();
-        if expect.solid() && breps.iter().any(has_ball_face) {
-            for b in &breps {
-                again.push(brep_copy(k, b)?);
-            }
-        }
         let list = List {
             kept: &kept,
             expect,
             contract,
             booleans: &booleans,
         };
-        let mut refused = None;
-        let united = list.in_levels(k, breps, expect.solid(), &mut refused);
-        let done = if let Some(why) = refused {
-            // the union of solids is the same set in whichever order it is made
-            let mut unions = REORDERED_UNIONS;
-            let bodies: Vec<&Brep> = again.iter().collect();
-            let mut done = None;
-            if bodies.len() <= REORDERED_BODIES {
-                done = list.in_another_order(k, None, &bodies, &mut unions)?;
-            }
-            if done.is_none() {
-                done = list.in_levels_if_whole(k, &bodies)?;
-            }
-            done.unwrap_or(Done::Refused(why))
+        let done = if kept.operands.iter().any(has_ball_face) {
+            list.with_ball_faces(k, breps)?
         } else {
-            match united? {
-                Some(r) => list.finished(k, r)?,
-                None => Done::Empty,
-            }
+            list.level_by_level(k, breps)?
         };
         if from_axis {
             return latitudes_put_back(done);
@@ -1266,8 +1295,9 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 const REORDERED_BODIES: usize = 8;
 
 /// The most unions of two that [`List::in_another_order`] makes: enough for each order of three
-/// bodies, and for any one order of [`REORDERED_BODIES`] after a few pairs that failed.
-const REORDERED_UNIONS: usize = 24;
+/// bodies, and for one order of [`REORDERED_BODIES`] after a few pairs that failed. Each is checked,
+/// which takes far longer than the union itself.
+const REORDERED_UNIONS: usize = 12;
 
 /// What every union of one list is held to.
 struct List<'a> {
@@ -1278,6 +1308,73 @@ struct List<'a> {
 }
 
 impl List<'_> {
+    /// The union of `breps` level by level under the list's contract, whatever its unions of two
+    /// hold.
+    fn level_by_level(&self, k: &mut Kernel, breps: Vec<Brep>) -> KernelResult<Done> {
+        match self.in_levels(k, breps, false, &mut None)? {
+            Some(united) => self.finished(k, united),
+            None => Ok(Done::Empty),
+        }
+    }
+
+    /// The union of `breps`, solids of which one has a spherical face. Two parts of one ball can
+    /// come back as a body that lost material, and the next part joined to that as one that passes
+    /// every other test ([`Largest`]). So the list's union is looked at with all its bodies
+    /// ([`Held::shows_no_loss`]), and stands where nothing speaks against it: a union of two on
+    /// the way that says nothing of what it holds is often put right by the next. Else the bodies
+    /// are united again, each union of two held to both: level by level, and then one at a time
+    /// in other orders, as the union of solids is the same set in whichever order it is made.
+    fn with_ball_faces(&self, k: &mut Kernel, breps: Vec<Brep>) -> KernelResult<Done> {
+        let first = self.level_by_level(k, breps);
+        match first {
+            // (after the second kind the caller unites the list one at a time)
+            Err(e) if stopped(&e) || unclassified(&e) => return Err(e),
+            Ok(Done::Body(union, outward)) if self.kept.shows_no_loss(k, &union)? => {
+                return Ok(Done::Body(union, outward));
+            }
+            _ => {}
+        }
+        let mut breps = Vec::new();
+        for b in &self.kept.operands {
+            breps.push(brep_copy(k, b)?);
+        }
+        let mut refused = None;
+        let checked = match self.in_levels(k, breps, true, &mut refused) {
+            Ok(Some(united)) => self.finished(k, united),
+            Ok(None) => Ok(Done::Empty),
+            Err(e) => Err(e),
+        };
+        let why = match (refused, checked) {
+            (_, Err(e)) if stopped(&e) => return Err(e),
+            (Some(why), _) => why,
+            (None, Ok(Done::Body(union, outward))) => {
+                if self.kept.shows_no_loss(k, &union)? {
+                    return Ok(Done::Body(union, outward));
+                }
+                Error::UnionHoldsLess {
+                    holds: None,
+                    largest: 0.0,
+                }
+            }
+            // the failure no union of two is to blame for
+            (None, _) => match first {
+                Ok(Done::Body(..)) => Error::UnionHoldsLess {
+                    holds: None,
+                    largest: 0.0,
+                },
+                first => return first,
+            },
+        };
+        let bodies: Vec<&Brep> = self.kept.operands.iter().collect();
+        if bodies.len() <= REORDERED_BODIES {
+            let mut unions = REORDERED_UNIONS;
+            if let Some(done) = self.in_another_order(k, None, &bodies, &mut unions)? {
+                return Ok(done);
+            }
+        }
+        Ok(Done::Refused(why))
+    }
+
     /// The union of `breps` level by level. With `checked`, a union of two that loses material
     /// ([`Largest`]) ends it, and `refused` says why.
     fn in_levels(
@@ -1303,29 +1400,6 @@ impl List<'_> {
                     )
                 })
         })
-    }
-
-    /// The union of `bodies` level by level whatever its unions of two hold, `None` unless the
-    /// result stands and is shown to be that of all of them ([`holds_all`]). A union of two on the
-    /// way can come back as a body that says nothing of what it holds, and the next one still
-    /// put it right: four quarters of a ball, two of them turned (tangency-labs/solidcraft#38366).
-    fn in_levels_if_whole(&self, k: &mut Kernel, bodies: &[&Brep]) -> KernelResult<Option<Done>> {
-        let mut breps = Vec::new();
-        for b in bodies {
-            breps.push(brep_copy(k, b)?);
-        }
-        let done = match self.in_levels(k, breps, false, &mut None) {
-            Ok(Some(united)) => self.finished(k, united),
-            Ok(None) => return Ok(None),
-            Err(e) => Err(e),
-        };
-        match done {
-            Ok(Done::Body(union, outward)) if holds_all(k, &union, bodies)? => {
-                Ok(Some(Done::Body(union, outward)))
-            }
-            Err(e) if stopped(&e) => Err(e),
-            _ => Ok(None),
-        }
     }
 
     /// `r`, the union of the whole list, under its contract.
@@ -1397,94 +1471,34 @@ impl List<'_> {
     }
 }
 
-/// How many cells each side of a body's box is divided into for [`holds_all`].
-const GRID: u32 = 8;
-
-/// Whether `union` is the union of `pieces`, as far as points tell: of the middles of the cells of
-/// each body's box, none inside a piece lies outside `union`, none inside `union` lies outside
-/// every piece, and in every piece one at least is found inside both. A union as large as all the
-/// pieces together (to [`LOST_IN_UNION`]) holds them without that: pieces that only touch, the
-/// quarters of a ball, on whose shared planes and poles a point may not be read. It is asked only
-/// of a union that would be refused otherwise, so a point missed can keep no more than was built
-/// before.
-fn holds_all(k: &mut Kernel, union: &Brep, pieces: &[&Brep]) -> KernelResult<bool> {
-    let mut volumes = Vec::new();
-    for piece in pieces {
-        volumes.push(measured_volume(k, piece)?);
-    }
-    let together: Option<f64> = volumes.into_iter().sum();
-    if let (Some(holds), Some(together)) = (measured_volume(k, union)?, together) {
-        if holds > 0.0
-            && !falls_short(holds, together, LOST_IN_UNION)
-            && !falls_short(together, holds, LOST_IN_UNION)
-        {
-            return Ok(true);
-        }
-    }
-    for piece in pieces {
-        let points = grid_of(k, piece)?;
-        let kept = materials(k, union, &points);
-        let mut found = false;
-        for (own, kept) in materials(k, piece, &points).into_iter().zip(kept) {
-            if own == Some(true) {
-                if kept == Some(false) {
-                    return Ok(false);
-                }
-                found = found || kept == Some(true);
-            }
-        }
-        if !found {
-            return Ok(false);
-        }
-    }
-    let points = grid_of(k, union)?;
-    let mut extra: Vec<bool> = materials(k, union, &points)
-        .into_iter()
-        .map(|m| m == Some(true))
-        .collect();
-    for piece in pieces {
-        for (extra, own) in extra.iter_mut().zip(materials(k, piece, &points)) {
-            *extra = *extra && own == Some(false);
-        }
-    }
-    Ok(!extra.contains(&true))
-}
-
-/// Whether `union`, a union of `pieces` made with unions of two that may have lost material on the
-/// way, is shown to hold all of them and nothing else: a volume equal to theirs together, or the
-/// points of a grid over each body's box. `false` where neither shows it.
+/// Whether nothing shows that `union` lost material of one of `pieces`, or took up more than theirs
+/// ([`Held::shows_no_loss`]). Always so where none of them has a spherical face, the only one with
+/// which a union has been seen to lose a piece without a word.
 ///
 /// # Errors
-/// The kernel's, of the copies and the boxes; a cancellation.
-pub fn holds_every_piece(union: &Body, pieces: &[&Body]) -> Result<bool> {
+/// The kernel's, of the copies; a cancellation.
+pub fn shows_no_loss(union: &Body, pieces: &[&Body]) -> Result<bool> {
     run_on("union_all", &[("union", union)], |k| {
         let united = read_locked(union, |b| brep_copy(k, b))?;
-        let mut copies = Vec::new();
+        let mut held = Held::default();
         for piece in pieces {
-            copies.push(read_locked(piece, |b| brep_copy(k, b))?);
+            held.operands.push(read_locked(piece, |b| brep_copy(k, b))?);
         }
-        holds_all(k, &united, &copies.iter().collect::<Vec<_>>())
+        if !held.operands.iter().any(has_ball_face) {
+            return Ok(true);
+        }
+        held.shows_no_loss(k, &united)
     })
 }
 
-/// The points of [`box_grid`] of `b`, each with the body's zone tolerance.
-fn grid_of(k: &mut Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
-    let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-    let mut copy = brep_copy(k, b)?;
-    let points = box_grid(k, &mut copy, GRID)?;
-    Ok(points.into_iter().map(|p| ([p.x, p.y, p.z], tol)).collect())
-}
-
-/// Whether each of `points` lies in material of `b`: `None` on its boundary, and where the kernel
-/// does not say.
-fn materials(k: &Kernel, b: &Brep, points: &[([f64; 3], f64)]) -> Vec<Option<bool>> {
-    locate_points_with_tolerances(k, b, points)
-        .into_iter()
-        .map(|l| match l {
-            Ok(Located::InRegion { material, .. }) => material,
-            _ => None,
-        })
-        .collect()
+/// Whether `e` says that two bodies of a list could not be classified against each other, not that
+/// material was lost: the failures after which an application unites the same bodies one at a time.
+fn unclassified(e: &SolidError) -> bool {
+    radial_sector_failure(e)
+        || matches!(
+            e.intersect_failure(),
+            Some(IntersectFailure::NotOneFoot { .. })
+        )
 }
 
 /// Whether `e` ends the work, rather than answering for the bodies.

@@ -67,16 +67,13 @@ level by level; two solids of a pair that are proved apart are put side by side 
 intersected (`boolean/apart.rs`): every shell's certified box lies farther than their intersection
 tolerance from every shell box of the other, so a boolean would pair none of their faces, and
 the second operand's topology is copied into the first (`MergeBrep`) with the boolean's operand
-preparation and union tail. A union of two solids of the list, one with a ball's face, that holds
-less volume than the larger of them lost material, and one the validity check fails does not show
-what it holds. Neither goes on to the next level (`Largest`, ops `Error::UnionHoldsLess`): a list of
-up to eight bodies is united one at a time in other orders, leaving out each pair that failed
-(`List::in_another_order`, at most 24 unions of two). Where no order holds, the list is united level
-by level as it stands, and the result is kept only if it is valid and holds all the bodies and
-nothing else (`List::in_levels_if_whole`, `holds_all`): its volume is that of all of them together, or
-the middles of an 8 by 8 by 8 grid over each body's box and its own say so. An application that
-unites a list one at a time itself asks the same with `holds_every_piece`. Otherwise the list is
-refused.
+preparation and union tail. A list with a ball's face can lose material on the way without a
+word, so its union is looked at with all its bodies (`Held::shows_no_loss`): no less volume than the
+largest, no more than all of them, and no point of a 5 by 5 grid over each of their faces in its
+void. Where one speaks against it, or the list failed, it is united again with each union of two held
+to both bodies (`Largest`, ops `Error::UnionHoldsLess`): by volume, and by the validity check. A list
+of up to eight bodies is then united one at a time in other orders, leaving out each pair that failed
+(`List::in_another_order`, at most 12 unions of two), and refused where none holds.
 
 **Out**, each with its own page:
 - Surface/surface intersection, its curves and their certification: [ssi.md](ssi.md).
