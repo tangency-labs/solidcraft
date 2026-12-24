@@ -35,6 +35,9 @@ const PLACEHOLDERS: usize = 6;
 
 /// A List entry's width in a wide panel's row: enough for most names, several in view at once.
 const LIST_ENTRY_WIDTH: f32 = 180.0;
+/// The least room for the search field beside the folder: with less, it has its own row. At the
+/// default width it always does, however short the folder's name.
+const SEARCH_WIDTH: f32 = 160.0;
 /// How long the cards slide when the columns change (s).
 const SLIDE: f64 = 0.22;
 /// A body this many times wider than tall lays the cards out in one scrolling row, as when the
@@ -704,7 +707,8 @@ struct Acts {
     select: Option<PathBuf>,
 }
 
-/// The shared panel's body: the folder's breadcrumb, the search, the size, the cards and the hint.
+/// The shared panel's body: the folder's breadcrumb with the size, the search (in the same row when
+/// it fits), the cards and the hint.
 /// The list scrolls inside the room the host gives it; the panel reports its natural height, so
 /// a short folder makes a short panel.
 pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -828,8 +832,9 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
         return ui.cursor().top() - top;
     };
     let here = current(app).unwrap_or_else(|| root.clone());
-    breadcrumb(app, ui, &root, &here, acts);
-    search(app, ui, acts);
+    if !breadcrumb(app, ui, &root, &here, acts) {
+        search(app, ui, acts);
+    }
     let room = ui.available_height() - crate::ui_kit::catalog_footer_height(ui) - t.space_8;
     let list = egui::ScrollArea::vertical().id_salt("library_list").max_height(room.max(0.0)).auto_shrink([false, true]);
     // How much taller the whole list is than the part of it that shows.
@@ -997,10 +1002,24 @@ fn item_count(app: &SolveApp) -> String {
     solidcraft_ui_text::format(if n == 1 { "parts_library.items_one" } else { "parts_library.items" }, &[("n", &n.to_string())])
 }
 
+/// The width kept for [`item_count`] beside the search field: that of any count up to the folder's,
+/// so the field neither moves nor changes rows as the search leaves fewer.
+fn item_count_room(app: &SolveApp, ui: &egui::Ui) -> f32 {
+    let any = "0".repeat(app.parts_library.entries.len().to_string().len().max(2));
+    small_text_width(ui, &solidcraft_ui_text::format("parts_library.items", &[("n", &any)]))
+        .max(small_text_width(ui, &solidcraft_ui_text::format("parts_library.items_one", &[("n", "1")])))
+}
+
+fn small_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(t.font_small), t.text_dim).size().x
+}
+
 /// Up a level inside a subfolder, the folder button (another folder), the folder shown (cut short;
 /// an ellipsis stands for the levels between, named in its tooltip), the card size button and the item
-/// count on the right.
-fn breadcrumb(app: &mut SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, acts: &mut Acts) {
+/// count on the right. The search field fills the space between when the row has room for it with
+/// nothing cut short; returns whether it did.
+fn breadcrumb(app: &mut SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, acts: &mut Acts) -> bool {
     let t = Tokens::get();
     let name = |p: &Path| p.file_name().map_or_else(|| p.to_string_lossy().to_string(), |n| n.to_string_lossy().to_string());
     let count = item_count(app);
@@ -1018,15 +1037,35 @@ fn breadcrumb(app: &mut SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, a
                 acts.enter = here.parent().map(Path::to_path_buf).filter(|p| p.starts_with(root)).or_else(|| Some(root.to_path_buf()));
             }
         }
+        // Only the panel's width and what the row holds decide, never the last frame, so the layout
+        // is steady at every width and changes once on the way across.
+        let gap = ui.spacing().item_spacing.x;
+        let mut path = crate::ui_kit::folder_button_width(ui, &name(root));
+        if levels.len() > 1 {
+            path += small_text_width(ui, "/") + small_text_width(ui, "…") + 2.0 * gap;
+        }
+        if let Some(last) = levels.last() {
+            path += small_text_width(ui, "/") + small_text_width(ui, last) + 2.0 * gap;
+        }
+        // The search field's inset for its glyph, and its hint.
+        let least = SEARCH_WIDTH.max(small_text_width(ui, tr!("parts_library.search")) + t.space_24 + t.space_8);
+        let end = item_count_room(app, ui) + t.space_24 + gap + t.space_8;
+        let beside = path + t.space_8 + least + end <= ui.available_width();
         let room = ui.available_width() - counted - t.space_8;
         let folder = crate::ui_kit::folder_button(
             ui,
             &name(root),
-            if levels.is_empty() { room } else { room * 0.5 },
+            if beside {
+                f32::INFINITY
+            } else if levels.is_empty() {
+                room
+            } else {
+                room * 0.5
+            },
             crate::workspace::tab_accent(&t, "MODEL"),
         )
         .on_hover_text(format!("{}\n{}", tr!("parts_library.choose_another"), root.to_string_lossy()));
-        crate::scenario::publish_handle("library:folder", folder.rect.center());
+        crate::scenario::publish_target("library:folder", folder.rect);
         if folder.clicked() {
             acts.choose = true;
         }
@@ -1043,12 +1082,22 @@ fn breadcrumb(app: &mut SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, a
                 ui.add(egui::Label::new(egui::RichText::new(last).size(t.font_small).color(t.form_ink)).truncate());
             });
         }
+        if beside {
+            // Before the card size button, so Tab goes along the row.
+            let rest = ui.available_rect_before_wrap();
+            let field = egui::Rect::from_x_y_ranges(rest.left() - gap + t.space_8..=rest.right() - end, folder.rect.y_range());
+            let row = egui::Layout::left_to_right(egui::Align::Center);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(field).layout(row), |ui| search(app, ui, acts));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (at, _) = ui.allocate_exact_size(egui::vec2(t.space_24, t.space_24), egui::Sense::hover());
             size_menu(app, ui, at);
-            ui.label(dim(&count));
+            let count = ui.label(dim(&count));
+            crate::scenario::publish_target("library:count", count.rect);
         });
-    });
+        beside
+    })
+    .inner
 }
 
 /// The card size (Small, Medium, Large or List), out of the way in a menu at the row's end.
@@ -1077,12 +1126,13 @@ fn size_menu(app: &mut SolveApp, ui: &mut egui::Ui, at: egui::Rect) {
     crate::scenario::publish_handle("library:size", menu.response.rect.center());
 }
 
-/// The search field. Esc clears it, then closes the panel; Ctrl+F or `/` over the panel focuses it;
+/// The search field; one id wherever it is drawn, so the text and the focus outlast a change of
+/// rows. Esc clears it, then closes the panel; Ctrl+F or `/` over the panel focuses it;
 /// F5 reads the folder again.
 fn search(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) {
     let id = egui::Id::unique("library_search");
     let r = crate::ui_kit::search_field(ui, id, &mut app.parts_library.filter, tr!("parts_library.search"));
-    crate::scenario::publish_handle("library:search", r.rect.center());
+    crate::scenario::publish_target("library:search", r.rect);
     let over = app.parts_library.shown.is_some_and(|c| ui.ctx().pointer_hover_pos().is_some_and(|p| c.contains(p)));
     let nothing_focused = ui.ctx().memory(|m| m.focused().is_none());
     if over && nothing_focused && ui.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::F)) || i.key_pressed(egui::Key::Slash)) {
@@ -2564,7 +2614,7 @@ mod tests {
                     let rect = |what: &str| crate::scenario::rect_of(&format!("library:{what}")).unwrap_or_else(|| panic!("no {what}"));
                     let (folder, search, count) = (rect("folder"), rect("search"), rect("count"));
                     assert!(folder.right() < search.left() && search.right() < count.left(), "{folder:?} {search:?} {count:?}");
-                    assert!(search.width() >= 159.0, "room to type: {search:?}");
+                    assert!(search.width() >= SEARCH_WIDTH - 1.0, "room to type: {search:?}");
                 }
                 beside
             })
