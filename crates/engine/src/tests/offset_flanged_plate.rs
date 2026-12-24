@@ -438,7 +438,29 @@ fn a_side_that_would_take_the_tip_past_its_bore_is_refused_where_it_cannot_cut_t
     assert!(rel(volume, whole) < 1e-9 && now == faces, "{volume} with {now} faces, {whole} with {faces} before");
 }
 
-/// A lug like the one above whose tip is cut at the first try, with the bore and the hole there: the
+/// A lug like the one above that the side can cut, with a hole through the corner round that lies
+/// inside a face after the move and not before: its new outline makes up for the bore's, so the
+/// count of them did not tell that the bore was gone (18619.516 mm³). The bore stays, as in 0.70.0.
+#[test]
+fn a_lost_bore_is_seen_where_another_holes_outline_makes_up_for_it() {
+    let (tip, corner) = ([-54.652761696, -25.152777341], [-0.586147135, -7.791712527]);
+    let outline = [
+        [-4.555914125, 9.899236399],
+        [-57.859127143, -19.299445245],
+        [-52.292226756, -31.395385033],
+        [0.754342439, -11.336735475],
+        corner,
+        [2.856732489, -6.207200017],
+        [-4.555914125, 9.899236399],
+    ];
+    let hole = (1.202, [-88.976188028, -24.738708456], [0.982111565, 0.188299955]);
+    let mut s = drilled_lug(&outline, 20.68, [tip, corner], [6.674, 3.79], 2.212, hole);
+    run(&mut s, "solid.offset_face", json!({"faces": [[-20.829312727, -19.498224177, 1.4476]], "distance": -1.402}));
+    let (volume, _) = sheet(&mut s);
+    assert!((volume - 20876.989907).abs() < 1e-3, "{volume}");
+}
+
+/// A lug like these whose tip is cut at the first try, with the bore and the hole there: the
 /// hole now opens over the corner round's edge, so there is one outline fewer, and no hole is gone.
 /// The same lug drawn with the side at its new place has 8120.044625 mm³.
 #[test]
