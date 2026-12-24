@@ -42,7 +42,7 @@ use solidcraft_kernel::midsurface::{
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch_sheets,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_sheets,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -4930,7 +4930,17 @@ pub fn something_built(sheets: &[Sheet], notes: &[String]) -> Result<()> {
 /// share an edge. Sheets that meet nowhere stay separate faces of the one body; edges that more
 /// than two sheets meet along are left open (a T junction), which an FEA pre-processor merges.
 pub fn surface_body(sheets: &[Sheet]) -> Result<Body> {
-    let mut bodies = surface_bodies(sheets, true)?;
+    only_body(surface_bodies(sheets, true)?)
+}
+
+/// [`surface_body`] with no sheet facing the opposite way to the one it runs on into across a seam
+/// a wall's sheet stands on ([`stitch_sheets`]).
+pub fn surface_body_facing_one_way(sheets: &[Sheet]) -> Result<Body> {
+    only_body(sewn_bodies(sheets, Some(stitch_sheets))?)
+}
+
+/// The one body the sheets were sewn into.
+fn only_body(mut bodies: Vec<Body>) -> Result<Body> {
     match (bodies.pop(), bodies.is_empty()) {
         (Some(b), true) => Ok(b),
         _ => Err(DocError::Invalid("midsurface: the sheets did not make one body".into())),
@@ -4958,6 +4968,14 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
 /// sheet, joined to none. Sheets that close up when sewn (a sealed hollow box's six walls) give a
 /// solid, as every sewing does (`surface.stitch`): the same faces, with the side they bound.
 pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
+    sewn_bodies(sheets, sew.then_some(stitch as Sew))
+}
+
+/// How sheets are sewn: the kernel's stitch of some bodies within a tolerance.
+type Sew = fn(&[&Body], f64) -> std::result::Result<Body, KernelError>;
+
+/// [`surface_bodies`], sewn with `sew`; a body per sheet without.
+fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let mut patches: Vec<Body> = Vec::with_capacity(sheets.len());
     for sheet in sheets.iter().filter(|s| !s.collapsed) {
@@ -4997,13 +5015,12 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
             patches.push(patch_region(&plane, r).map_err(|e| bad(format!("sheet of faces {:?}: {e}", sheet.faces)))?);
         }
     }
-    match patches.as_slice() {
-        [] => Err(bad("no sheets to make a body of".into())),
-        [_] => Ok(patches),
-        _ if !sew => Ok(patches),
-        many => {
+    match (patches.as_slice(), sew) {
+        ([], _) => Err(bad("no sheets to make a body of".into())),
+        ([_], _) | (_, None) => Ok(patches),
+        (many, Some(sew)) => {
             let refs: Vec<&Body> = many.iter().collect();
-            Ok(vec![stitch_sheets(&refs, 0.0).map_err(|e| bad(format!("sewing the sheets: {e}")))?])
+            Ok(vec![sew(&refs, 0.0).map_err(|e| bad(format!("sewing the sheets: {e}")))?])
         }
     }
 }

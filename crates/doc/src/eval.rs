@@ -33304,7 +33304,7 @@ fn replay_planned(
         // As a Combine's copies change its target, the copies sew into the same body, or into this
         // pattern's copy of it for the same instance where the pattern copies that body too. A
         // refined weld of two Forms is still refused.
-        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None } = &src.kind {
+        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None, faces_one_way } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -33373,8 +33373,8 @@ fn replay_planned(
                     .map(|b| Ok(moved_copy(b, transform_pattern_copy(&f.kind, &b.body, m)?, placement.instance)))
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> = std::iter::once(&mb.body).chain(copies.iter().map(|c| &c.body)).collect();
-                // its sheets face one way across a seam, as the Stitch's own do
-                let made = kernel::stitch_sheets(&refs, tol)?;
+                // its sheets face one way across a seam where the Stitch's own do
+                let made = if *faces_one_way { kernel::stitch_sheets(&refs, tol)? } else { kernel::stitch(&refs, tol)? };
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
                 let mut sewn_copy = Traced::step(made, &operands);

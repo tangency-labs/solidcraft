@@ -122,6 +122,11 @@ pub struct StitchParams {
     /// Suppress the open-boundary warning when an open sheet is intended. Default: false.
     #[serde(default)]
     pub allow_open: bool,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

@@ -688,6 +688,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// Sew for the explicit Sew command, its sheets facing one way across a seam.
+///
+/// # Errors
+/// This kernel cannot sew bodies.
+pub fn stitch_sheets_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
 /// A body's faces taken apart: each picked face its own surface body, and the faces left, if
 /// any, one surface body.
 ///

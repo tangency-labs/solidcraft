@@ -224,6 +224,16 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
 }
 
+/// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_sheets_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets_at_requested_tolerance(bodies, tol))
+}
+
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
 ///
 /// # Errors

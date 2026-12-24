@@ -458,8 +458,13 @@ fn floors_on_both_sides_of_a_wall_face_one_way_in_every_order() {
         // the Sew command's own call joins the same sheets
         let gathered = gather(&picked).unwrap();
         let (asked, _) =
-            solidcore_ops::stitch::stitch_at_requested_tolerance(gathered, 1e-6).unwrap();
+            solidcore_ops::stitch::stitch_sheets_at_requested_tolerance(gathered, 1e-6).unwrap();
         assert_eq!(sewing(&asked), now, "{names:?}");
+        // and without joining them it sews as `stitch` does
+        let gathered = gather(&picked).unwrap();
+        let (asked, _) =
+            solidcore_ops::stitch::stitch_at_requested_tolerance(gathered, 1e-6).unwrap();
+        assert_eq!(sewing(&asked), was, "{names:?}");
     }
     assert_eq!((apart, on_a), (8, 8));
 }

@@ -28,11 +28,18 @@ impl Brep {
         r
     }
 
-    /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty,
-    /// joining sheets at a seam as [`Brep::stitch_sheets`] does.
+    /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
     pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
         trace::call("stitch_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
+    /// [`Brep::stitch_at_requested_tolerance`], joining sheets at a seam as [`Brep::stitch_sheets`]
+    /// does.
+    pub fn stitch_sheets_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sheets_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sheets_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
         r
     }
 

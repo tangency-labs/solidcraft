@@ -36,6 +36,11 @@ pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Resu
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)
 }
 
+/// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
+pub(crate) fn stitch_sheets_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_at_requested_tolerance)
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`solidcore_ops::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
 pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {

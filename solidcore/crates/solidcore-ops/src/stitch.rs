@@ -17,7 +17,7 @@
 //! the body came with.
 //!
 //! **Sheets round a seam.** Where three sheets or more end on one curve, `StitchFaces` joins the
-//! first two in their stored order. [`stitch_sheets`] and [`stitch_at_requested_tolerance`] then
+//! first two in their stored order. [`stitch_sheets`] and [`stitch_sheets_at_requested_tolerance`] then
 //! look for sheets that run on into each other there and face opposite ways, and sew again with
 //! those joined first; the other callers' joining stays as it is.
 //!
@@ -97,12 +97,24 @@ pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_with(body, How::construction(tolerance))
 }
 
-/// Sew a body with the requested tolerance as a hard pairing distance, as [`stitch_sheets`] joins
-/// the sheets at a seam more than two of them share.
+/// Sew a body with the requested tolerance as a hard pairing distance.
 ///
 /// # Errors
 /// Those of [`stitch`].
 pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    let how = How {
+        requested: true,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
+/// [`stitch_at_requested_tolerance`], joining the sheets at a seam more than two of them share as
+/// [`stitch_sheets`] does.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_sheets_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     let how = How {
         requested: true,
         sheets: true,

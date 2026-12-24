@@ -1713,10 +1713,14 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Sheets)
 }
 
-/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes and
-/// joining sheets at a seam as [`stitch_sheets`] does.
+/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes.
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Requested)
+}
+
+/// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
+pub fn stitch_sheets_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::RequestedSheets)
 }
 
 /// Which of the kernel's sewings a stitch runs.
@@ -1730,6 +1734,9 @@ enum Sew {
     Sheets,
     /// The Sew command's ([`stitch_at_requested_tolerance`]).
     Requested,
+    /// The Sew command's, for sheets a user sees each side of
+    /// ([`stitch_sheets_at_requested_tolerance`]).
+    RequestedSheets,
 }
 
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew) -> Result<Body> {
@@ -4681,6 +4688,7 @@ mod imp {
             Sew::Uncovered => tagged.stitch_uncovered(tol),
             Sew::Sheets => tagged.stitch_sheets(tol),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
+            Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
         }
         .map_err(sm("stitch"))?;
         // The record-level history the carried-fault verdict judges per curve is proven before the
