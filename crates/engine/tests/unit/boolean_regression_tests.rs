@@ -141,6 +141,22 @@ fn two_of_the_fan(turn: f64) -> f64 {
     2.0 * std::f64::consts::PI * r * r * h - common * step / 3.0
 }
 
+/// Whether `tools` join onto `target`. A refused join must leave every body with the name, volume, and
+/// numbers of faces, edges, and corners it had.
+fn joined_or_as_before(s: &mut Session, target: &str, tools: &[String]) -> bool {
+    let bodies = |s: &Session| -> Vec<(String, f64, [usize; 3])> {
+        let state = s.model.state();
+        let counts = |b: &solidcraft_kernel::Body| [b.face_count(), b.edge_count(), b.vertex_count()];
+        state.bodies.iter().map(|b| (b.name.clone(), volume(s, &b.name), counts(&b.body))).collect()
+    };
+    let before = bodies(s);
+    let joined = s.execute("solid.combine", &json!({"target": target, "tools": tools, "operation": "join"})).is_ok();
+    if !joined {
+        assert_eq!(bodies(s), before, "a refused join of {tools:?} onto {target}");
+    }
+    joined
+}
+
 /// #38554: joined onto the other four, the fifth of these cylinders lost the strip of its wall that
 /// stands out of them, 3.57 mm³ of 123.65, with no message: its only two vertices lie on the wall's
 /// other side, which was kept. In any order, at once or in turn, the join holds all of it or is
@@ -150,13 +166,12 @@ fn cylinders_fanned_out_by_half_a_degree_join_whole_or_are_refused() {
     for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [1, 0, 2, 3, 4], [2, 0, 1, 3, 4]] {
         let [target, tools @ ..] = order.map(|i| format!("B{i}"));
         let mut s = half_degree_fan(FAN_BASES);
-        let joined = s.execute("solid.combine", &json!({"target": target, "tools": tools, "operation": "join"}));
-        if joined.is_ok() {
+        if joined_or_as_before(&mut s, &target, &tools) {
             let got = volume(&s, &target);
             assert!((got - FAN_VOLUME).abs() < 1e-6 * FAN_VOLUME, "{order:?} at once: {got}");
         }
         let mut s = half_degree_fan(FAN_BASES);
-        let in_turn = tools.iter().all(|tool| s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"})).is_ok());
+        let in_turn = tools.iter().all(|tool| joined_or_as_before(&mut s, &target, std::slice::from_ref(tool)));
         if in_turn {
             let got = volume(&s, &target);
             assert!((got - FAN_VOLUME).abs() < 1e-6 * FAN_VOLUME, "{order:?} in turn: {got}");
