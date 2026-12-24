@@ -279,7 +279,7 @@ fn singularity_status(
 /// `blend.fillet_geom_p1` (PR #147), re-exported here.
 pub use crate::blend::fillet_geom::p1::BoundaryTrimmingType;
 pub use crate::blend::fillet_law::{FilletLaw, FilletLawKind};
-use crate::blend::fillet_law::{PastEnd, ONE_DERIVATIVE};
+use crate::blend::fillet_law::{RunOn, ONE_DERIVATIVE};
 
 // ---- the SmFilletSolver base --------------------------------------------------------------
 
@@ -1956,8 +1956,8 @@ pub struct CurveBasedFs {
     pub original: Option<Curve>,
     /// `m_pExtended`: the extended edge curve, when one was made.
     pub extended: Option<BSplineCurve>,
-    /// Not upstream (#29650): the attempt at the round this solver is part of ([`PastEnd`]).
-    pub past_end: PastEnd,
+    /// Not upstream (#29650): the law's run-on of the round this solver is part of.
+    pub run_on: RunOn,
 }
 
 /// The `SmBSplineCurve` part of a curve that is one (`IsKindOf(SmBSplineCurve_TYPE)`:
@@ -1988,7 +1988,7 @@ impl CurveBasedFs {
             solver: FilletSolver::new(approx_tol_3d, ang_tol_rad, tangency_tolerance),
             original: None,
             extended: None,
-            past_end: PastEnd::default(),
+            run_on: RunOn::Held,
         }
     }
 
@@ -2018,7 +2018,7 @@ impl CurveBasedFs {
             )?,
             original: None,
             extended: None,
-            past_end: PastEnd::default(),
+            run_on: RunOn::Held,
         })
     }
 
@@ -2168,11 +2168,10 @@ impl CurveBasedFs {
                     (parameter - own.max(), extend_param - own.max())
                 };
                 let tol = self.solver.approx_tol_3d;
-                let room = match self.past_end {
-                    PastEnd::Extension => None,
-                    PastEnd::ShortExtension | PastEnd::NearerEnd => {
-                        super::p2::curve_room_to_run_on(k, original, tol)?
-                    }
+                let room = if self.run_on.stops_short() {
+                    super::p2::curve_room_to_run_on(k, original, tol)?
+                } else {
+                    None
                 };
                 if let Some(room) = room {
                     let most = room * own.length();
@@ -4850,7 +4849,7 @@ mod tests {
             for past in [1e-4, 0.015] {
                 for end in [true, false] {
                     let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
-                    fs.past_end = PastEnd::NearerEnd;
+                    fs.run_on = RunOn::NearerEnd;
                     fs.set_original_curve(Some(Curve::from(arc.clone())));
                     let t = if end {
                         ivl.max() + past * len

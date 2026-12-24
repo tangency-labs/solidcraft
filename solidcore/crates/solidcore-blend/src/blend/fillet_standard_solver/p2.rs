@@ -116,7 +116,7 @@ use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletGeomId, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_intersector::FilletIntersector;
-use crate::blend::fillet_law::{PastEnd, RoundSection};
+use crate::blend::fillet_law::{RoundSection, RunOn};
 use crate::blend::fillet_solver::p1::{
     seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
     OffsetSurfaceSlot, SeamDomain,
@@ -1702,7 +1702,7 @@ const TURN_SPANS: usize = 64;
 const TURN_TOL: f64 = 1.0e-9;
 
 /// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
-/// ([`VariableRadiusFs::cap_run_on`]).
+/// before the trace stops that extension.
 const LAW_RUN_ON_SHARE: f64 = 0.9;
 
 /// The turn (radians) of `curve` over `ivl`: the sum of the angles between its tangents at
@@ -1759,31 +1759,100 @@ pub(crate) fn curve_room_to_run_on(k: &Kernel, curve: &Curve, tol: f64) -> Resul
     Ok(room_to_run_on(turn_of(k, curve, &whole)?))
 }
 
-/// The ways past its ends to try for a variable round along an edge of `curve`, in their order
-/// ([`PastEnd`], #29650). An open curve that turns through more than half of a full turn, a rim
-/// cut by a notch or a flat, nearly closes: its ends face each other across a gap that upstream's
-/// run-on can cross, so the ways that stop short of the other end come first. One that turns
-/// through more than a third, a rim's half between two notches, can be run on that far too, by
-/// half of its length ([`LAW_RUN_ON`]): upstream's way comes first there, then the one that stops
-/// short. Any other has upstream's way alone.
+/// The other ways to run a variable round along an edge of `curve` on past its ends where the ways
+/// of any edge ([`RunOn::Held`], [`RunOn::PerEnd`]) are refused, in the order to try them
+/// (#29650). An open curve that turns through more than half of a full turn, a rim cut by a notch
+/// or a flat, nearly closes: its ends face each other across a gap that the run-on can cross, so
+/// it can stop short of that, and a point near the other end be taken as that end's. One that
+/// turns through more than a third, a rim's half between two notches, can be run on that far too,
+/// by half of its length ([`LAW_RUN_ON`]), and can stop short. Any other has no other way.
 ///
 /// # Errors
 ///
 /// [`SolidError::Unported`] and a cancellation from the curve's evaluation.
-pub fn curve_ways_past_end(k: &Kernel, curve: &Curve, tol: f64) -> Result<&'static [PastEnd]> {
+pub fn curve_other_run_ons(k: &Kernel, curve: &Curve, tol: f64) -> Result<&'static [RunOn]> {
     Ok(match curve_room_to_run_on(k, curve, tol)? {
         // the gap's turn is less than the curve's own
-        Some(room) if room < 0.25 => &[
-            PastEnd::ShortExtension,
-            PastEnd::NearerEnd,
-            PastEnd::Extension,
-        ],
-        Some(room) if room < LAW_RUN_ON => &[PastEnd::Extension, PastEnd::ShortExtension],
-        _ => &[PastEnd::Extension],
+        Some(room) if room < 0.25 => &[RunOn::ShortOfOtherEnd, RunOn::NearerEnd],
+        Some(room) if room < LAW_RUN_ON => &[RunOn::ShortOfOtherEnd],
+        _ => &[],
     })
 }
 
 impl VariableRadiusFs {
+    /// Pure read-only evaluation of `self.law` at `tsect`'s edge parameter (`user_doubles[0]`),
+    /// without mutating the solver's offset surfaces. Applies only to edge-based variable
+    /// fillets (`from_edgeuse`); corner solvers constructed `from_surfaces` (no edgeuses)
+    /// return `Ok(None)` so corner transitions keep their full extension.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or evaluation errors from `self.law`.
+    pub fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let [radius, _, _] = self
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        Ok(Some(radius))
+    }
+
+    /// Minimum positive radius allowed on a curved-support extension at `tsect`: when `tsect`
+    /// lies past an end of `law_interval` where the law falls outward, holds that end to a
+    /// tenth of its end radius (`(1 - LAW_RUN_ON_SHARE) * r_end`) without shrinking the
+    /// opposite end's run-on. Applies only to edge-based variable fillets (`from_edgeuse`).
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from `self.law`.
+    pub fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let ivl = self.law_interval;
+        let (t_end, outward) = if t < ivl.min() {
+            (ivl.min(), -1.0)
+        } else if t > ivl.max() {
+            (ivl.max(), 1.0)
+        } else {
+            return Ok(None);
+        };
+        let [r_end, slope, _] = match self.law.evaluate(t_end, &ivl, self.law_orientation) {
+            Ok(values) => values,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let tol = self.curve_based.solver.approx_tol_3d;
+        if slope * outward < 0.0 && r_end > tol {
+            Ok(Some(((1.0 - LAW_RUN_ON_SHARE) * r_end).max(tol)))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Not upstream: caps how far the trace's base surface domains run on past their own
     /// (the solver's extension factor, upstream's 0.5 of each domain's size) where a variable
     /// round would run on past what it can use.
@@ -1857,8 +1926,8 @@ impl VariableRadiusFs {
                 }
             }
             // a turning edge's law: from each end where it falls outward, as far as a tenth
-            // of the end's radius
-            if turn > TURN_TOL {
+            // of the end's radius ([`RunOn::PerEnd`] stops each end in the trace instead)
+            if turn > TURN_TOL && self.law.run_on != RunOn::PerEnd {
                 for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
                     let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
                         Ok(values) => values,
@@ -1920,7 +1989,7 @@ impl VariableRadiusFs {
             ang_tol_rad,
             tangency_tolerance,
         )?;
-        curve_based.past_end = law.past_end;
+        curve_based.run_on = law.run_on;
         curve_based.solver.edgeuses = [Some(edgeuse), edgeuse::radial(brep, edgeuse)?];
         let e = edgeuse::edge(brep, edgeuse)?
             .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
@@ -2677,8 +2746,8 @@ impl VariableRadiusFs {
 
     /// Not upstream (#29650): the station of `pnt`, whose foot `t` is on the edge curve's
     /// extension past one end, where the point is nearer the edge's other end: the one past
-    /// that end. `None` where it is not, or the curve is not extended, or the law asks for the
-    /// extension's stations ([`PastEnd::Extension`]).
+    /// that end. `None` where it is not, or the curve is not extended, or the law does not ask for
+    /// it ([`RunOn::NearerEnd`]).
     ///
     /// The curve is extended past one end at a time. On an edge that nearly closes (a rim with
     /// a notch) that extension runs on towards the other end, and a point just before the
@@ -2686,10 +2755,10 @@ impl VariableRadiusFs {
     /// start the parameters and the radii of the end.
     ///
     /// A trace that runs on through the gap between the ends gets there too, and the change of
-    /// end stops it, which can lose a round the extension builds. So this is only the second
+    /// end stops it, which can lose a round the extension builds. So this is only the last
     /// attempt at a round (`solidcore_ops`'s variable fillets).
     fn nearer_other_end(&self, k: &Kernel, t: f64, pnt: Point3) -> Result<Option<f64>> {
-        if self.law.past_end != PastEnd::NearerEnd {
+        if self.law.run_on != RunOn::NearerEnd {
             return Ok(None);
         }
         let (Some(_), Some(original)) = (&self.curve_based.extended, &self.curve_based.original)
@@ -2959,6 +3028,18 @@ impl FilletSolverOps for VariableRadiusFs {
     /// `SmVariableRadiusFS::OffsetRadiiCanChange`.
     fn offset_radii_can_change(&self) -> Result<bool> {
         VariableRadiusFs::offset_radii_can_change(self)
+    }
+
+    fn has_variable_radius_law(&self) -> bool {
+        self.law.run_on == RunOn::PerEnd
+    }
+
+    fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::law_radius_at(self, tsect)
+    }
+
+    fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::extension_radius_floor(self, tsect)
     }
 
     /// `SmVariableRadiusFS::LoadJacobian` ([`VariableRadiusFs::load_jacobian`], which
@@ -4030,6 +4111,7 @@ impl CircularCrossSectionFsg {
         let mut radius = 0.0;
         let mut law_curves: Option<(BSplineCurve, BSplineCurve, Vec<TsectPnt>, Option<Extent1d>)> =
             None;
+        let mut constant_law_radius: Option<f64> = None;
         match (solver_type, ball.radii, ball.law.as_ref()) {
             (FilletSolverType::ConstRadius, Some([r0, r1]), _) => {
                 let above_tol = r0 > approx_tol_3d;
@@ -4052,11 +4134,10 @@ impl CircularCrossSectionFsg {
                 // its t unwrapped to the loop's end)
                 let unwrapped = closed_loop_ts(&leader, points, approx_tol_3d)?;
                 let points = unwrapped.as_deref().unwrap_or(points);
-                let own_end = match lb.law.past_end {
-                    PastEnd::Extension => None,
-                    PastEnd::ShortExtension | PastEnd::NearerEnd => {
-                        stations_of_own_end(&leader, &lb.interval, points)
-                    }
+                let own_end = if lb.law.run_on.stops_short() {
+                    stations_of_own_end(&leader, &lb.interval, points)
+                } else {
+                    None
                 };
                 let points = own_end.as_deref().unwrap_or(points);
                 // The edge's curve cut to where the stations are: an unbounded line is held as a
@@ -4145,6 +4226,19 @@ impl CircularCrossSectionFsg {
                     if !whole {
                         return Ok(None);
                     }
+                    // Record when the law is identically one positive radius so that if
+                    // normal-plane certification along the edge curve fails to certify
+                    // (e.g. near an evolute of a tightly curved continuation edge), we can
+                    // retry with the rolling-ball centre-line parameterization while
+                    // keeping the law-parameterized definition everywhere it certifies.
+                    let c = law.canonical()?;
+                    constant_law_radius = c.control_points.first().map(|p| p.x).filter(|&r0| {
+                        r0.is_finite()
+                            && r0 > approx_tol_3d
+                            && c.control_points.iter().all(|p| p.x == r0)
+                            && (c.weights.is_empty()
+                                || c.weights.iter().all(|&w| w.is_finite() && w > 0.0))
+                    });
                     law_curves = Some((leader, law, points.to_vec(), None));
                 } else {
                     let positive = |a: &TsectPnt, b: &TsectPnt| stays(t_of(a), t_of(b));
@@ -4302,8 +4396,11 @@ impl CircularCrossSectionFsg {
                 Ok(None) | Err(_) => {}
             }
         }
-        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::circle(arcs);
+        let shortly = ball.law.as_ref().filter(|b| b.law.proves_shortly());
+        if let Some(b) = shortly {
+            gn = gn.proving_shortly(b.law.proof_pieces_left());
+        }
         let law_round = law_curves
             .as_ref()
             .map(|(leader, law, kept, range)| GnLawRound {
@@ -4312,16 +4409,42 @@ impl CircularCrossSectionFsg {
                 points: kept,
                 range: *range,
             });
-        gn.build_given_ball(
+        let first = gn.build_given_ball(
             k,
             center_line,
-            [rail1, rail2],
+            [&mut *rail1, &mut *rail2],
             approx_tol_3d,
             bases,
-            uv,
+            [&mut *uv_a, &mut *uv_b],
             radius,
             law_round.as_ref(),
-        )
+        );
+        if let Some(b) = shortly {
+            b.law.count_proof_pieces(gn.pieces);
+        }
+        match first {
+            Err(ref e) if matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })) => {
+                if let (Some(r0), Some(b)) = (constant_law_radius, ball.law.as_ref()) {
+                    let left = b.law.proof_pieces_left();
+                    let mut gn_const = GnSectionFsg::circle(arcs).proving_shortly(left);
+                    let second = gn_const.build_given_ball(
+                        k,
+                        center_line,
+                        [rail1, rail2],
+                        approx_tol_3d,
+                        bases,
+                        [uv_a, uv_b],
+                        r0,
+                        None,
+                    );
+                    b.law.count_proof_pieces(gn_const.pieces);
+                    second
+                } else {
+                    first
+                }
+            }
+            other => other,
+        }
     }
 }
 

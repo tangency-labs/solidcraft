@@ -488,82 +488,48 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     assert!(coupled.is_ok(), "{coupled:?}");
 }
 
-/// A try at a round beside upstream's own way of building it runs with a limit on its fuel
-/// (#29650) and is refused by name where that runs out: [`past_either_end`] then tries only
-/// upstream's way, which has no limit. A caller's own smaller limit stands, and running out of it
-/// is the stop it is without this.
+/// A variable round is tried as before first, and in the other ways only where that is refused
+/// (#29650): the first that builds is the round, and where none does the first refusal is the
+/// answer. A stop, and a refusal that no run-on changes, is passed on at once.
 #[test]
-fn another_try_at_a_round_has_a_limit_of_its_own() {
-    use crate::fuel::{self, Fuel};
-    use std::cell::Cell;
-    use PastEnd::{Extension, NearerEnd, ShortExtension};
-    let spent = |limit| Error::OutOfFuel {
-        op: "fillet_variable_chain",
-        spent: limit + 1,
-        limit,
-    };
-    let seen = Cell::new(Fuel::Default);
-    let out = |limit| {
-        move |seen: &Cell<Fuel>| -> Result<()> {
-            seen.set(fuel::current());
-            Err(spent(limit))
-        }
-    };
-    let too_much = Err(Error::Unsupported(TOO_MUCH_WORK));
-    assert_eq!(another_try(10, || out(10)(&seen)), too_much);
-    assert_eq!(seen.get(), Fuel::Limit(10));
-    let within = |own| fuel::within(Fuel::Limit(own), || another_try(10, || out(own)(&seen)));
-    assert_eq!(within(100), too_much);
-    assert_eq!(seen.get(), Fuel::Limit(10));
-    assert_eq!(within(5), Err(spent(5)));
-    assert_eq!(seen.get(), Fuel::Limit(5));
-
-    // the ways past the ends are tried in their order; every one refused, upstream's says why
-    let plain = Error::Unsupported("the short way's");
-    let last = Error::Unsupported("upstream's");
-    let ran_out = spent(MOST_FUEL_OF_ANOTHER_TRY);
-    let closing = [ShortExtension, NearerEnd, Extension];
-    let tried_of = |ways: &[PastEnd], new_pass: bool, short: &Error, upstreams: &Error| {
+fn a_round_s_other_run_ons_are_tried_only_after_it_is_refused() {
+    use RunOn::{Held, NearerEnd, ShortOfOtherEnd};
+    let tried_of = |says: [Result<()>; 3]| {
         let tried = std::cell::RefCell::new(Vec::new());
-        let refused = past_either_end(ways, new_pass, |past| -> Result<()> {
-            let limited = fuel::current() == Fuel::Limit(MOST_FUEL_OF_ANOTHER_TRY);
-            tried.borrow_mut().push((past, limited));
-            Err(if past == Extension { upstreams } else { short }.clone())
-        });
-        (refused, tried.into_inner())
+        let done = held_then_short(
+            || &[ShortOfOtherEnd, NearerEnd],
+            |run_on| {
+                tried.borrow_mut().push(run_on);
+                let [held, short, nearer] = &says;
+                match run_on {
+                    Held => held.clone(),
+                    ShortOfOtherEnd => short.clone(),
+                    _ => nearer.clone(),
+                }
+            },
+        );
+        (done, tried.into_inner())
     };
-    let (short, nearer, upstreams) = (
-        (ShortExtension, true),
-        (NearerEnd, true),
-        (Extension, false),
-    );
-    for (ways, short_says, upstreams_says, want) in [
-        (&closing[..], &plain, &last, &[short, nearer, upstreams][..]),
-        // after a try that took too much work only upstream's way is left
-        (&closing[..], &ran_out, &last, &[short, upstreams][..]),
+    let no = |why| Err(Error::Unsupported(why));
+    let stop = || Err(Error::Cancelled);
+    for (says, want, tried) in [
+        ([Ok(()), no("b"), no("c")], Ok(()), &[Held][..]),
+        ([no("a"), Ok(()), no("c")], Ok(()), &[Held, ShortOfOtherEnd]),
         (
-            &[Extension, ShortExtension][..],
-            &plain,
-            &last,
-            &[upstreams, short][..],
+            [no("a"), no("b"), no("c")],
+            no("a"),
+            &[Held, ShortOfOtherEnd, NearerEnd],
         ),
-        (&[Extension][..], &plain, &last, &[upstreams][..]),
+        ([stop(), Ok(()), Ok(())], stop(), &[Held]),
+        ([no("a"), stop(), Ok(())], stop(), &[Held, ShortOfOtherEnd]),
+        (
+            [Err(Error::Argument), Ok(()), Ok(())],
+            Err(Error::Argument),
+            &[Held],
+        ),
     ] {
-        let (refused, tried) = tried_of(ways, false, short_says, upstreams_says);
-        assert_eq!(refused, Err(last.clone()));
-        assert_eq!(tried, want);
+        assert_eq!(tried_of(says), (want, tried.to_vec()));
     }
-    // a pass that upstream doesn't make: a limit on each way, and the first refusal
-    let (refused, tried) = tried_of(&closing[..2], true, &plain, &last);
-    assert_eq!((refused, tried), (Err(plain.clone()), vec![short, nearer]));
-    let (_, tried) = tried_of(&[Extension], true, &plain, &last);
-    assert_eq!(tried, [(Extension, true)]);
-    // a stop is passed on
-    let cancelled = past_either_end(&closing, false, |past| match past {
-        ShortExtension => Err(Error::Cancelled),
-        _ => Ok(()),
-    });
-    assert_eq!(cancelled, Err(Error::Cancelled));
 }
 
 /// The ledge's concave foot and a convex edge meet at its end. Even when the

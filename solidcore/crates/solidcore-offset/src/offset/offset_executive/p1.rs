@@ -348,6 +348,9 @@ pub struct OffsetExecutive {
     /// over the same angles on the band's other side: the edges the neighbours' new surfaces
     /// are mated across.
     pub(super) band_opposites: BTreeMap<EdgeId, EdgeId>,
+    /// Not upstream (solidcraft#38694): the last pieces of rounds an inset passes, also among
+    /// [`Self::collapsed_faces`], and the edge uses across them.
+    pub(super) round_ends: super::round_end::RoundEnds,
     /// Not upstream (solidcraft#16983): the offset faces with an edge whose offset is
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
@@ -489,6 +492,7 @@ impl OffsetExecutive {
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
+            round_ends: super::round_end::RoundEnds::default(),
             inverted_faces: BTreeSet::new(),
             rebuilt_with_seam: false,
             periodic_boundary_ends: Vec::new(),
@@ -906,6 +910,9 @@ impl OffsetExecutive {
         if eu::edge(original, edgeuse)?.is_some_and(|e| self.band_opposites.contains_key(&e)) {
             return Ok(true);
         }
+        if eu::face(original, edgeuse)?.is_some_and(|f| self.round_ends.faces.contains(&f)) {
+            return Ok(self.round_ends.rails.contains_key(&edgeuse));
+        }
         if let Some(rails) =
             eu::face(original, edgeuse)?.and_then(|f| self.eliminated_strips.get(&f))
         {
@@ -971,6 +978,12 @@ impl OffsetExecutive {
             return Ok(None);
         };
         match eu::face(original, edgeuse)? {
+            Some(face) if self.round_ends.faces.contains(&face) => {
+                return match self.round_ends.rails.get(&edgeuse) {
+                    Some(&across) => Ok(Some(across)),
+                    None => self.round_ends.across_side(original, edgeuse, from),
+                };
+            }
             Some(face) if self.is_collapsed_face(face) => {}
             _ => return Ok(None),
         }

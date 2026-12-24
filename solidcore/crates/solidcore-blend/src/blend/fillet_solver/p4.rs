@@ -2470,9 +2470,8 @@ fn c3_make_intersector<'s>(
         // Not upstream (#29650): a variable round tried again, or of several chains, stops its
         // trace half of the way to where the edge's two ends meet, past which its law would be
         // read for the other end.
-        let as_far = crate::blend::fillet_law::PastEnd::Extension;
         let variable = ops.variable_radius_mut();
-        if let Some(vr) = variable.filter(|vr| vr.law.past_end != as_far) {
+        if let Some(vr) = variable.filter(|vr| vr.law.run_on.stops_short()) {
             if let Some(curve) = vr.curve_based.original_curve() {
                 let room_of = crate::blend::fillet_standard_solver::p2::curve_room_to_run_on;
                 if let Some(room) = room_of(k, curve, approx_tol)? {
@@ -5538,6 +5537,21 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     /// The solver's virtual `OffsetRadiiCanChange`.
     fn offset_radii_can_change(&self) -> Result<bool> {
         self.ops.offset_radii_can_change()
+    }
+
+    fn has_variable_radius_law(&self) -> bool {
+        self.ops.has_variable_radius_law()
+    }
+
+    fn offset_radius_at(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
+        if !self.ops.has_variable_radius_law() || !self.ops.offset_radii_can_change()? {
+            return Ok(None);
+        }
+        self.ops.law_radius_at(point)
+    }
+
+    fn extension_radius_floor(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
+        self.ops.extension_radius_floor(point)
     }
 
     /// The solver's virtual `GetRadiusCornerParameters` (the fork's 6eecf04).
