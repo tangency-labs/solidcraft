@@ -3970,6 +3970,8 @@ fn paint_cloud_snap(
     let galley = painter.layout_no_wrap(label, font, tk.text);
     // Kept inside the view, so the offset still reads with the sample by an edge or corner.
     let rect = keep_inside(egui::Align2::LEFT_BOTTOM.anchor_size(anchor, galley.size()), proj.rect.shrink(3.0));
+    // In a view from straight above the sample is at the pointer, where the tool's badge is.
+    let rect = crate::tool_cursor::clear_of_badge(app, painter, proj.rect, rect);
     painter.rect_filled(rect.expand(3.0), tk.radius_sm.saturating_sub(1), tk.panel.gamma_multiply(0.85));
     painter.galley(rect.min, galley, tk.text);
     crate::scenario::publish_rect("viewport:cloud_snap_offset", rect);
