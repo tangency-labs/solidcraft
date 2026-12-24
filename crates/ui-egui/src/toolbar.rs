@@ -6185,50 +6185,6 @@ mod header_report_tests {
         assert_eq!(told(&h), ours);
     }
 
-    /// A second export asked for while the first is written waits its turn and is written after it;
-    /// one that fails says on the status line, in Messages and in the log what main said (#29139).
-    #[test]
-    fn a_second_export_waits_its_turn_and_a_failure_is_said_as_before() {
-        let mut h = crate::scenario::Harness::new();
-        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
-        let (first, second) = (h.dir.join("a").join("part.step"), h.dir.join("b").join("part.step"));
-        for file in [&first, &second] {
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        }
-        let not_a_folder = h.dir.join("not-a-folder");
-        std::fs::write(&not_a_folder, b"a file").unwrap();
-        let refused = not_a_folder.join("part.step");
-        answers(&mut h, &[first.as_path(), second.as_path(), refused.as_path()]);
-        let (started_tx, started) = std::sync::mpsc::channel();
-        let (release, release_rx) = std::sync::mpsc::channel();
-        h.app.file_load.worker_gate = Some((started_tx, release_rx));
-        export(&mut h.app, "step");
-        held_export(&mut h, &started);
-        export(&mut h.app, "step");
-        for _ in 0..20 {
-            if !h.app.file_load.queued_requests().is_empty() {
-                break;
-            }
-            h.frame();
-        }
-        assert_eq!(h.app.file_load.queued_requests().len(), 1, "the second waits for the first");
-        assert!(!first.exists() && !second.exists());
-        release.send(()).unwrap();
-        h.settle();
-        assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap(), "both written, one after the other");
-
-        h.app.messages.clear();
-        export(&mut h.app, "step");
-        h.frames(3);
-        h.settle();
-        let ours = told(&h);
-        assert!(ours.0.as_ref().is_some_and(|(_, error)| *error), "{ours:?}");
-        h.app.messages.clear();
-        export_on_the_window(&mut h, &refused.to_string_lossy());
-        assert_eq!(told(&h), ours);
-        assert!(!refused.exists());
-    }
-
     /// A part turning on a grounded one, with no effort or velocity given for its joint: a robot
     /// whose URDF has something to warn about. The exports go to the folder returned.
     fn jointed_pair(h: &mut crate::scenario::Harness) -> std::path::PathBuf {
@@ -6318,6 +6274,50 @@ mod header_report_tests {
             assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "{chosen}: nothing written");
             assert!(!h.app.messages.iter().any(|m| m.text.starts_with("Exported ")), "{chosen}");
         }
+    }
+
+    /// A second export asked for while the first is written waits its turn and is written after it;
+    /// one that fails says on the status line, in Messages and in the log what main said (#29139).
+    #[test]
+    fn a_second_export_waits_its_turn_and_a_failure_is_said_as_before() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        let (first, second) = (h.dir.join("a").join("part.step"), h.dir.join("b").join("part.step"));
+        for file in [&first, &second] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let not_a_folder = h.dir.join("not-a-folder");
+        std::fs::write(&not_a_folder, b"a file").unwrap();
+        let refused = not_a_folder.join("part.step");
+        answers(&mut h, &[first.as_path(), second.as_path(), refused.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        export(&mut h.app, "step");
+        for _ in 0..20 {
+            if !h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        assert_eq!(h.app.file_load.queued_requests().len(), 1, "the second waits for the first");
+        assert!(!first.exists() && !second.exists());
+        release.send(()).unwrap();
+        h.settle();
+        assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap(), "both written, one after the other");
+
+        h.app.messages.clear();
+        export(&mut h.app, "step");
+        h.frames(3);
+        h.settle();
+        let ours = told(&h);
+        assert!(ours.0.as_ref().is_some_and(|(_, error)| *error), "{ours:?}");
+        h.app.messages.clear();
+        export_on_the_window(&mut h, &refused.to_string_lossy());
+        assert_eq!(told(&h), ours);
+        assert!(!refused.exists());
     }
 
     /// The bench of #29139 (`--include-ignored`, `profiling` build): how long File › Export STEP of
