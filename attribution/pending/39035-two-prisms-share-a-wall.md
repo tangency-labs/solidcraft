@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/step-two-prisms-share-a-wall-0.71.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.71.0 release: our own STEP file of two triangular prisms that share a wall; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

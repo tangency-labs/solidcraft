@@ -94,3 +94,26 @@ fn an_import_brought_back_from_suppressed_keeps_its_shape() {
     let got = volume(&mut s);
     assert!((got - 12000.0).abs() < 1e-6, "{got}: {:?}", s.model.results);
 }
+
+/// #39035: `step-two-prisms-share-a-wall-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run
+/// --save`), imports a surface model of two closed shells: triangular prisms on a base of 50 mm², 5 and
+/// 7 mm high, one on the other, each listing the wall between them. 0.71.0 lost one copy of that wall
+/// and took one prism away from the other, 350 - 250 = 100 mm³. The design opens as saved. The part
+/// follows its STEP file, so it is then shown as rebuilt, 250 + 350 = 600 mm³, and the note says so.
+#[test]
+fn two_solids_that_share_a_wall_misread_by_0_71_0_say_that_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-two-prisms-share-a-wall-0.71.0.sc");
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let volume = |s: &mut Session| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+    };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = volume(&mut s);
+    assert!((shown - 100.0).abs() < 1e-6, "as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("part came out differently") && said.contains("it is shown as rebuilt, not kept as saved"), "{said}");
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 600.0).abs() < 1e-6, "rebuilt: {rebuilt}");
+}
