@@ -146,11 +146,13 @@ fn faces_at(
 }
 
 /// The solids of a round of `size` on the picked edge `e` ending on `at`'s faces; `None` where
-/// they are not the shapes of the module docs.
+/// they are not the shapes of the module docs, or where another edge of `picked` runs behind the
+/// wall so near that the material given back there ([`EndAcrossWall::behind`]) would undo its round.
 #[allow(clippy::many_single_char_names)] // the frame's axes and the section's lengths
 fn measure(
     k: &Kernel,
     b: &mut Brep,
+    picked: &[EdgeId],
     e: EdgeId,
     at: &Faces,
     size: f64,
@@ -259,6 +261,26 @@ fn measure(
         .fold(end_w.max(top_at(-thick)), f64::max)
         + size;
     let wide = rho + REACH * size;
+    // another picked edge behind the wall, its round's reach about it
+    let reach = REACH * size;
+    for &q in picked.iter().filter(|&&q| q != e) {
+        let ivl = b.edge(q)?.interval;
+        let Some(curve) = edge::curve(b, q)?.cloned() else {
+            return Ok(None);
+        };
+        for i in 0..=2 * RUN {
+            let t = f64::from(i) / f64::from(2 * RUN);
+            let (u, v, w) = read(curve.evaluate_point(k, ivl.evaluate(t))?);
+            if v < -tolerance
+                && v > -thick - reach
+                && u.abs() < wide + reach
+                && w > floor - reach
+                && w < ceiling + reach
+            {
+                return Ok(None);
+            }
+        }
+    }
     // F's inside from H to the plane behind it: an arc of F either side, a line at each depth
     let half = |v: f64| (rho * rho - (front - v) * (front - v)).sqrt();
     let (near_u, back_u) = (half(0.0), half(-back));
@@ -353,7 +375,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
             let Some(at) = faces_at(k, b, picked, e, v)? else {
                 continue;
             };
-            if let Some(end) = measure(k, b, e, &at, size)? {
+            if let Some(end) = measure(k, b, picked, e, &at, size)? {
                 found.push(end);
             }
         }
