@@ -381,6 +381,31 @@ fn name_before_the_clash(k: &KeptBody, saved: &solidcraft_doc::SavedModel) -> St
     then.map(|b| b.name.clone()).unwrap_or_else(|| if numbered() { k.rebuilt.clone() } else { k.body.clone() })
 }
 
+/// Give the features after the first of the bodies `again` the body names their file has. Opened with
+/// both bodies there, a later one whose name the kept body had taken was pinned under another: the
+/// copy a pattern called `Block (2)` as `Block (2) (2)`, and what was done to `Block (2)` failed.
+fn names_from_the_file(s: &mut Session, again: &[KeptBody]) {
+    let Some((file, pinned)) = s.names_in_file.take() else { return };
+    let Some(first) = again.iter().filter_map(|k| s.doc.feature_index(k.base)).min() else { return };
+    let later: Vec<u64> = s.doc.features.iter().skip(first).map(|f| f.id).collect();
+    let doc = s.doc_mut();
+    for id in later {
+        let (Some(f), Some(was), Some(then)) = (doc.feature_mut(id), file.feature(id), pinned.feature(id)) else { continue };
+        // A name given since stays.
+        if f.body_names == then.body_names {
+            f.body_names.clone_from(&was.body_names);
+            f.pattern_names_by_place = was.pattern_names_by_place;
+            f.pattern_names_in_order = was.pattern_names_in_order;
+        }
+        if f.kept_names == then.kept_names {
+            f.kept_names.clone_from(&was.kept_names);
+        }
+    }
+    if doc.reserved_body_names == pinned.reserved_body_names {
+        doc.reserved_body_names.clone_from(&file.reserved_body_names);
+    }
+}
+
 /// Whether anything in `doc`, its drawings included, still names the feature `id`, which is gone: a
 /// drawing's dimension on an edge of the body it made ([`use_rebuilt`] moves none of those).
 fn still_named(doc: &Document, id: u64) -> bool {
@@ -413,6 +438,7 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
             (k, by, base)
         })
         .collect();
+    names_from_the_file(s, &named.iter().map(|(k, _, _)| k.clone()).collect::<Vec<_>>());
     for (k, _, _) in &named {
         if let Some(f) = s.doc_mut().feature_mut(k.base) {
             f.body_names = vec![k.body.clone()];
