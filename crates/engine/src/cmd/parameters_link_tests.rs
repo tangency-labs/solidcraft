@@ -331,6 +331,36 @@ fn an_edit_faces_move_uses_a_linked_parameter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A part pasted from another design keeps the move it was typed with when that names a linked
+/// parameter: the parameter comes along as the design's own, with the value last read (9.5 mm), and the part
+/// follows it.
+#[test]
+fn a_pasted_part_keeps_a_move_typed_with_a_linked_parameter() {
+    let dir = folder("paste-move");
+    let std_file = dir.join("std").join("standard.sc");
+    standard(&std_file);
+    let mut source = Session::default();
+    run(&mut source, "parameters.link_design", json!({"path": std_file}));
+    let knob = run(&mut source, "component.create", json!({"name": "Knob", "grounded": false}));
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "parent": knob["component"], "grounded": false}));
+    run(&mut source, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob["component"]}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": [0, "Q_InsLen", 0]}));
+    let occurrence = knob["occurrence"].as_u64().unwrap();
+    let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
+    let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() };
+    let pasted = run(&mut target, "component.paste_from_design", json!({}));
+    let placed =
+        |s: &Session| s.doc.occurrences.iter().find(|o| !o.expressed_moves.is_empty()).map(|o| (o.expressed_moves[0].clone(), o.transform[3][1]));
+    let Some((moved, y)) = placed(&target) else { panic!("the pasted part lost its move: {pasted}") };
+    assert_eq!(moved.translate[1].as_deref(), Some("Q_InsLen"));
+    assert_eq!(target.doc.param("Q_InsLen").map(|p| p.expr.as_str()), Some("9.5 mm"));
+    run(&mut target, "parameters.change", json!({"name": "Q_InsLen", "expression": "12 mm"}));
+    let after = placed(&target).map(|(_, y)| y).unwrap_or(f64::NAN);
+    assert!(close(after - y, 2.5), "{y} to {after}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #4423: sheet metal and plastic rules are users of a parameter, linked ones too, so an update
 /// that would take away a parameter a rule reads is refused, naming the rules, and changes nothing.
 #[test]

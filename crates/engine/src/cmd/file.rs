@@ -98,6 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "components?: bool (default true); ",
             "copper?: \"overlay\" (default: flat copper just above the board), \"none\" (leave the traces out) or \"mesh\" (modelled with thickness; true also means mesh; pads are included whenever copper is enabled); ",
             "silkscreen?: bool (default true: the silk shapes and text); ",
+            "stackup?: off|exact (default off: exact uses complete stackup dielectric dimensions); ",
             "holes?: none|mounting|pads|all (default mounting: the board's mounting holes, every unplated hole and each hole of a MountingHole footprint; pads adds the plated holes of through-hole pads, all adds vias; a hole left out is solid board and closed copper, and a hole that reaches the board's edge or a cutout is always kept); ",
             "color?: \"#rrggbb\" or [r, g, b] (board substrate colour); ",
             "solder_mask?: none|mesh (front and back solder mask with openings over pads; default none); ",
@@ -1802,6 +1803,13 @@ pub(super) fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::Kicad
             }
         };
     }
+    if let Some(v) = p.get("stackup").filter(|v| !v.is_null()) {
+        options.stackup_exact = match v.as_str() {
+            Some("off") => false,
+            Some("exact") => true,
+            _ => return Err(bad(cmd, "`stackup` must be \"off\" or \"exact\"")),
+        };
+    }
     if let Some(v) = p.get("solder_mask").filter(|v| !v.is_null()) {
         let refused = || bad(cmd, "`solder_mask` must be \"none\" or \"mesh\"");
         options.solder_mask = solidcraft_io::KicadSolderMask::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
@@ -1866,6 +1874,7 @@ fn kicad_options_record(options: &solidcraft_io::KicadOptions) -> Value {
         "solder_mask": options.solder_mask.as_str(),
         "silkscreen": options.silkscreen,
         "holes": options.holes.as_str(),
+        "stackup": if options.stackup_exact { "exact" } else { "off" },
         "component_bodies": options.component_bodies.as_str(),
     });
     if let Some(thickness) = options.thickness {
@@ -6092,7 +6101,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }
@@ -6383,7 +6392,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }
@@ -6547,7 +6556,7 @@ fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Resul
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }
@@ -6689,7 +6698,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
             let before = if written.is_empty() { "none".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{t}: {e} (this file may be incomplete; written before it: {before})")));
+            return Err(EngineError::Other(format!("{t}: {e} (written before it: {before})")));
         }
         written.push(t.clone());
     }
