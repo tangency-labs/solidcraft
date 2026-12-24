@@ -33,8 +33,10 @@ use crate::geom::object::ObjectRef;
 use crate::geom::tol::Relation;
 use crate::kernel::Kernel;
 use crate::math::{Point3, PI};
+use crate::query::edge::closest_point;
 use crate::sweep::topology_sweep::access::SweepAccess;
 use crate::sweep::topology_sweep::store::{SweepIdentities, SweepStore};
+use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2 as bp2;
 use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId, RegionId, VertexId};
 
@@ -99,7 +101,8 @@ impl SweepIdentities for OffsetMergeIdentities<'_> {
 /// The merge path's tail (cpp:2453–2474): a new merge B-rep with `tolerance` (the
 /// original's) and editing enabled, then `SmMerge(ctx, merge, offset, tolerance,
 /// 20°)` and `PiecewiseMerge(&no_ssi, TRUE, TRUE)`. `no_ssi` relates faces of
-/// `offset` whose surfaces need no intersection. Returns the merged B-rep and hands
+/// `offset` whose surfaces need no intersection, and the faces `first` merge before the others.
+/// Returns the merged B-rep and hands
 /// `offset` back (upstream keeps `m_pOffsetBrep` for its caller to delete), also
 /// when the merge fails.
 ///
@@ -110,10 +113,33 @@ impl SweepIdentities for OffsetMergeIdentities<'_> {
 /// [`crate::boolean::merge::p3::piecewise_merge`].
 pub(crate) fn merge_offset(
     kernel: &mut Kernel,
+    offset: Brep,
+    tolerance: f64,
+    no_ssi: &Relation<FaceId, FaceId>,
+    first: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+) -> (Result<Brep>, Option<Brep>) {
+    merge_offset_after(
+        kernel,
+        offset,
+        tolerance,
+        no_ssi,
+        first,
+        notifications,
+        unify_coincident_vertex_tolerances,
+    )
+}
+
+/// [`merge_offset`] with `unify` as the step that evens out the corner tolerances before the
+/// faces merge.
+fn merge_offset_after(
+    kernel: &mut Kernel,
     mut offset: Brep,
     tolerance: f64,
     no_ssi: &Relation<FaceId, FaceId>,
+    first: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
+    unify: impl FnOnce(&Kernel, &mut Brep) -> Result<()>,
 ) -> (Result<Brep>, Option<Brep>) {
     let Some(bodies) = notifications.merge_identities else {
         return (
@@ -134,11 +160,15 @@ pub(crate) fn merge_offset(
                 skip.relate_pair(sa, sb)?;
             }
         }
-        Ok(())
+        first
+            .iter()
+            .map(|&face| KernelManifoldIntersector::surface_identity(&offset, face))
+            .collect::<Result<Vec<ObjectRef>>>()
     })();
-    if let Err(error) = related {
-        return (Err(error), Some(offset));
-    }
+    let first = match related {
+        Ok(first) => first,
+        Err(error) => return (Err(error), Some(offset)),
+    };
 
     let identities = OffsetMergeIdentities {
         result_brep: notifications.result_brep,
@@ -158,8 +188,11 @@ pub(crate) fn merge_offset(
             Some(offset),
         );
     }
-    if let Err(error) = unify_coincident_vertex_tolerances(kernel, &mut offset) {
-        return (Err(error), Some(offset));
+    // the step only prepares the merge: where it cannot answer, the faces merge with the
+    // tolerances they came with; a stop the caller asked for still stops the offset
+    match unify(kernel, &mut offset) {
+        Err(error) if error.is_cancelled() => return (Err(error), Some(offset)),
+        Ok(()) | Err(_) => {}
     }
     let mut next_handle = 0;
     let mut store = SweepStore::new(
@@ -191,7 +224,7 @@ pub(crate) fn merge_offset(
         let angle_tol = 20.0 * PI / 180.0;
         let result =
             store.with_merge(merged, merged, offset_id, merge_tol, angle_tol, |s, id| {
-                s.piecewise_merge_skipping(id, Some(&skip), true, true)
+                s.piecewise_merge_skipping(id, Some(&skip), &first, true, true)
             })?;
         Ok((result, store.take_brep(result)?))
     })();
@@ -209,6 +242,40 @@ pub(crate) fn merge_offset(
         Ok(merged)
     });
     (result, offset)
+}
+
+/// (not upstream, solidcraft#32440) Whether the merge left two edges of `result` in one place:
+/// both run between the same two points, and the middle of one lies on the other, all within
+/// `tol`. The faces on the two edges are then not joined to each other there, so a region they
+/// should bound together is open.
+///
+/// # Errors
+///
+/// Those of the topology queries, the evaluations and the point solves, and the cancel token.
+pub(super) fn leaves_doubled_edge(kernel: &Kernel, result: &Brep, tol: f64) -> Result<bool> {
+    let mut seen: Vec<(EdgeId, [Point3; 2])> = Vec::new();
+    for e in bp1::edges(result, None)? {
+        kernel.check_cancelled(OP)?;
+        let record = result.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            continue;
+        };
+        let span = record.interval;
+        let start = curve.evaluate_point(kernel, span.min())?;
+        let end = curve.evaluate_point(kernel, span.max())?;
+        let middle = curve.evaluate_point(kernel, span.evaluate(0.5))?;
+        for &(other, [a, b]) in &seen {
+            let same_ends = (start.distance(a) <= tol && end.distance(b) <= tol)
+                || (start.distance(b) <= tol && end.distance(a) <= tol);
+            if same_ends
+                && closest_point(kernel, result, other, middle)?.is_some_and(|p| p.distance <= tol)
+            {
+                return Ok(true);
+            }
+        }
+        seen.push((e, [start, end]));
+    }
+    Ok(false)
 }
 
 /// (not upstream: upstream's attributes stay on the objects.) The merged B-rep takes
@@ -546,6 +613,77 @@ mod tests {
             }
         }
         found.unwrap()
+    }
+
+    /// The six loose faces of a unit cube merged by [`merge_offset_after`] with `unify`.
+    fn merge_loose_cube(unify: impl FnOnce(&Kernel, &mut Brep) -> Result<()>) -> Result<Brep> {
+        use super::super::attributes;
+        use crate::geom::attribute::AttributeStore;
+        use crate::topology::brep::p3::rebind_geometry_owners;
+        use crate::topology::{BrepId, NamingScheme};
+
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, 10.0, 1e-5).unwrap();
+        bp2::set_tolerance(&k, &mut b, 1e-5, false, true).unwrap();
+        b.set_editing_enabled(true);
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        for quad in [
+            [p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+            [p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+            [p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+            [p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.), p(1., 1., 0.)],
+            [p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.), p(0., 1., 0.)],
+            [p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+        ] {
+            add_quad(&mut k, &mut b, quad);
+        }
+        // the faces and their geometry named by the result identities, as the offset names its own
+        rebind_geometry_owners(&mut b, notify_ref, attributes::result_key).unwrap();
+        b.set_naming(NamingScheme::Caller);
+        let result_brep = attributes::result_key(EntityRef::Brep(BrepId::from_index(0)));
+        b.set_key(result_brep.key);
+        let mut records = attributes::simple_records(&b);
+        let mut store = AttributeStore::default();
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut store,
+            original_key_of: &attributes::original_key,
+            result_key_of: &attributes::result_key,
+            original_curve_ref: &attributes::original_curve,
+            result_curve_ref: &attributes::result_curve,
+            boolean_source_lists: &attributes::source_lists,
+            result_brep,
+            merge_identities: Some(&attributes::SimpleIdentities),
+        };
+        let none = Relation::default();
+        merge_offset_after(&mut k, b, 1e-5, &none, &[], &mut notifications, unify).0
+    }
+
+    #[test]
+    fn a_failed_tolerance_step_leaves_the_merge_as_it_was_and_a_cancel_stops_it() {
+        let counts = |b: &Brep| {
+            (
+                b.face_list().len(),
+                b.edge_list().len(),
+                b.vertex_list().len(),
+            )
+        };
+        // without the step: the cube's own 6 faces, 12 edges and 8 corners
+        let without = merge_loose_cube(|_, _| Ok(())).unwrap();
+        assert_eq!(counts(&without), (6, 12, 8));
+        let failed =
+            merge_loose_cube(|_, _| Err(SolidError::invalid_input("test", "no answer"))).unwrap();
+        assert_eq!(counts(&failed), counts(&without));
+        let tolerances = |b: &Brep| {
+            b.vertex_list()
+                .iter()
+                .map(|&v| b.vertex(v).unwrap().tolerance.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tolerances(&failed), tolerances(&without));
+
+        let stopped = merge_loose_cube(|_, _| Err(SolidError::cancelled("test")));
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
     }
 
     #[test]

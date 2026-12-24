@@ -88,7 +88,9 @@ use crate::blend::blend_corner::piece::{
 };
 use crate::blend::blend_corner::swept::fmt_g;
 use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent};
-use crate::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+use crate::blend::blend_refusal::{
+    BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
+};
 use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
     fill_hole_probe, fill_hole_probe_with_spring_lifts, fill_hole_with_spring_lifts,
@@ -518,10 +520,11 @@ pub struct SetbackRefusal {
     /// `NoteFitSetBack(dSetBack)`: `Some` where the corner notes one.
     pub fit_setback: Option<f64>,
     /// Not the fork's: the refusal as data, where it is one of a setback asked for that
-    /// stops short of the rails' crossing or does not fit on the corner's edges, or a growth
-    /// stopped by the rounds' rail reach with no certifying fill
+    /// stops short of the rails' crossing or does not fit on the corner's edges, of a corner
+    /// that no setback is certified to build, or of a growth stopped by the rounds' rail
+    /// reach with no certifying fill
     /// ([`BlendRefusal::SetbackTooShort`], [`BlendRefusal::SetbackTooLong`],
-    /// [`BlendRefusal::SetbackUncertifiedWithinRails`]).
+    /// [`BlendRefusal::SetbackUncertified`], [`BlendRefusal::SetbackUncertifiedWithinRails`]).
     pub refusal: Option<BlendRefusal>,
 }
 
@@ -549,6 +552,20 @@ impl SetbackRefusal {
             comment: why.into(),
             fit_setback,
             refusal: None,
+        }
+    }
+
+    /// [`Self::no_room`] at a corner that no setback is certified to build: it names none,
+    /// and is [`BlendRefusal::SetbackUncertified`] as data at the corner's `vertex`.
+    fn none_certified(
+        comment: impl Into<String>,
+        vertex: Option<VertexId>,
+        why: SetbackUncertifiedWhy,
+    ) -> Self {
+        let refusal = Self::no_room(comment, Some(0.0));
+        match vertex {
+            Some(vertex) => refusal.typed(BlendRefusal::SetbackUncertified { vertex, why }),
+            None => refusal,
         }
     }
 }
@@ -1627,7 +1644,11 @@ pub fn make_setback_topology(
                     list.join(", ")
                 )
             };
-            return Ok(Err(SetbackRefusal::no_room(why, Some(0.0))));
+            return Ok(Err(SetbackRefusal::none_certified(
+                why,
+                Some(vtx),
+                SetbackUncertifiedWhy::ConvexFill,
+            )));
         }
         if let Some(a) = asked.filter(|_| scale.scale > 1.0) {
             let mut fits_room = true;
@@ -1638,13 +1659,14 @@ pub fn make_setback_topology(
             }
             // none that would build fits: refused here, naming none
             if !fits_room {
-                return Ok(Err(SetbackRefusal::no_room(
+                return Ok(Err(SetbackRefusal::none_certified(
                     format!(
                         "Fillet Error: a setback of {} is too short for the setback corner's fill to stay convex, and the {} that would be does not fit on its edges",
                         fmt_g(a.setback),
                         fmt_g(scale.scale * a.setback)
                     ),
-                    Some(0.0),
+                    Some(vtx),
+                    SetbackUncertifiedWhy::PastRoom,
                 )));
             }
             // the corner is made at the grown setbacks, and refused once their fill on the
@@ -2214,21 +2236,18 @@ impl Growth<'_> {
         let Some(ends) = self.place(pseudo, corner, solvers, scale)? else {
             return Ok(false);
         };
-        let Some(fit) = self.cylindrical_springs(pseudo, corner)? else {
+        let Springs::Clear(fit) = self.cylindrical_springs(pseudo, corner)? else {
             return Ok(false);
         };
         trial_certifies(self.k, &self.planes.planes, self.tol, &ends, &fit.lifts)
     }
 
-    fn cylindrical_springs(
-        &self,
-        pseudo: &FilletBrep,
-        corner: &FilletCorner,
-    ) -> Result<Option<FittedSprings>> {
+    /// Where the lifted springs stand at the setbacks placed; clear where none is lifted.
+    fn cylindrical_springs(&self, pseudo: &FilletBrep, corner: &FilletCorner) -> Result<Springs> {
         if !self.lift_springs {
-            return Ok(Some(FittedSprings::default()));
+            return Ok(Springs::Clear(FittedSprings::default()));
         }
-        match springs_on_faces(
+        springs_on_faces(
             self.k,
             self.target,
             pseudo,
@@ -2236,10 +2255,7 @@ impl Growth<'_> {
             self.planes,
             self.tol,
             true,
-        )? {
-            Springs::Clear(fit) => Ok(Some(fit)),
-            _ => Ok(None),
-        }
+        )
     }
 }
 
@@ -2293,8 +2309,8 @@ fn trial_certifies(
 /// (12 where the next thousandth was asked first). A trial is certified only by more than its
 /// certificate's rounding bound (`Probe::rounding_margin`, #2243), so that the corner built
 /// afresh there, as the caller builds it or a caller asking that setback would, is certified
-/// too. None up to twice them: refused, naming none; where the rails' reach
-/// (`Growth::rail_bound`) held the growth, refused as
+/// too. None up to twice them: refused as [`BlendRefusal::SetbackUncertified`], naming none;
+/// where the rails' reach (`Growth::rail_bound`) held the growth, refused as
 /// [`BlendRefusal::SetbackUncertifiedWithinRails`] naming that reach. One asked for that
 /// certifies only grown: refused, naming the setback that builds, held at its `most` (or
 /// none, where that one does not fit with its ease). Returns the blends' ends where the
@@ -2323,20 +2339,24 @@ fn grow_curved<S: SetbackSolvers>(
         };
     let top = (hi_scale * 1000.0) as i32;
     let mut clear_top = top;
-    let mut trim_limited = false;
+    let mut trim_limit = None;
     if growth.lift_springs {
         // Bracket the scales with both placed ends and proved springs before
         // testing curvature. Each rejection replaces the upper end of the
-        // bracket. Only a spring failure after placement sets a trim limit.
+        // bracket. Only a spring failure after placement sets a trim limit, the
+        // one just above the scales left.
         let mut blocked = |step| -> Result<bool> {
             let scale = f64::from(step) / 1000.0;
-            match growth.place(pseudo, corner, solvers, scale)? {
-                None => trim_limited = false,
-                Some(_) if growth.cylindrical_springs(pseudo, corner)?.is_none() => {
-                    trim_limited = true;
-                }
-                Some(_) => return Ok(false),
-            }
+            trim_limit = match growth.place(pseudo, corner, solvers, scale)? {
+                None => None,
+                Some(_) => match growth.cylindrical_springs(pseudo, corner)? {
+                    Springs::Clear(_) => return Ok(false),
+                    Springs::Leave => Some(SetbackUncertifiedWhy::SpringLeaves),
+                    Springs::Holds => Some(SetbackUncertifiedWhy::PieceHoldsEdge),
+                    // no spring, so no fill is made there
+                    Springs::Unmade => Some(SetbackUncertifiedWhy::ConcaveFill),
+                },
+            };
             Ok(true)
         };
         if blocked(top)? {
@@ -2349,10 +2369,16 @@ fn grow_curved<S: SetbackSolvers>(
         f64::from(clear_top) / 1000.0
     };
     if !next && (clear_top <= 1000 || !growth.trial(pseudo, corner, solvers, trial_scale)?) {
-        if trim_limited {
-            return Ok(Err(SetbackRefusal::no_room(
-                "Fillet Error: no setback fill is certified within the spring curve's trim limit",
-                Some(0.0),
+        if let Some(why_kind) = trim_limit {
+            let why = if why_kind == SetbackUncertifiedWhy::PieceHoldsEdge {
+                "Fillet Error: no setback fill is certified below where the corner's piece of a face is not shown to hold no other edge or loop of it"
+            } else {
+                "Fillet Error: no setback fill is certified within the spring curve's trim limit"
+            };
+            return Ok(Err(SetbackRefusal::none_certified(
+                why,
+                corner.vertex,
+                why_kind,
             )));
         }
         if let Some(reach) = growth.rail_bound {
@@ -2391,7 +2417,16 @@ fn grow_curved<S: SetbackSolvers>(
         } else {
             "Fillet Error: no setbacks within the corner's edges keep its fill no more concave than its faces".to_owned()
         };
-        return Ok(Err(SetbackRefusal::no_room(why, Some(0.0))));
+        let why_kind = if curved {
+            SetbackUncertifiedWhy::ConcaveFill
+        } else {
+            SetbackUncertifiedWhy::ConvexFill
+        };
+        return Ok(Err(SetbackRefusal::none_certified(
+            why,
+            corner.vertex,
+            why_kind,
+        )));
     }
     // The planar search's (`certified_scale`, #2382, the fork's 20b1c01): the smallest
     // certifying scale on the grid of thousandths whose neighbour below fails, by bisection
@@ -2426,17 +2461,24 @@ fn grow_curved<S: SetbackSolvers>(
         Springs::Clear(FittedSprings::default())
     };
     if matches!(springs, Springs::Leave | Springs::Holds) {
-        let what = if matches!(springs, Springs::Leave) {
-            "a spring curve is not shown to stay on its face"
+        let (what, why_kind) = if matches!(springs, Springs::Leave) {
+            (
+                "a spring curve is not shown to stay on its face",
+                SetbackUncertifiedWhy::SpringLeaves,
+            )
         } else {
-            "the corner's piece of a face is not shown to hold no other edge or loop of it"
+            (
+                "the corner's piece of a face is not shown to hold no other edge or loop of it",
+                SetbackUncertifiedWhy::PieceHoldsEdge,
+            )
         };
-        return Ok(Err(SetbackRefusal::no_room(
+        return Ok(Err(SetbackRefusal::none_certified(
             format!(
                 "Fillet Error: the setback corner's fill stays no more concave than its faces only from {} times its setbacks, where {what}: no setback builds",
                 fmt_g(hi)
             ),
-            Some(0.0),
+            corner.vertex,
+            why_kind,
         )));
     }
     if let Some(a) = asked {
@@ -2474,10 +2516,16 @@ fn grow_curved<S: SetbackSolvers>(
                 fmt_g(grown)
             )
         };
+        // the least setback that builds, or, where that one does not fit, none
+        if !fits_room {
+            return Ok(Err(SetbackRefusal::none_certified(
+                why,
+                corner.vertex,
+                SetbackUncertifiedWhy::PastRoom,
+            )));
+        }
         let refusal = SetbackRefusal::no_room(why, Some(builds));
-        // as data where a setback builds: the least one (none fits otherwise, so none is
-        // named)
-        return Ok(Err(match corner.vertex.filter(|_| fits_room) {
+        return Ok(Err(match corner.vertex {
             Some(vertex) => refusal.typed(BlendRefusal::SetbackTooShort {
                 vertex,
                 least: builds,
@@ -3120,7 +3168,9 @@ fn largest_clear_scale(
 /// as the growth does). One asked for is refused as [`BlendRefusal::SetbackTooLong`] naming
 /// that scale times it, [`SetbackTooLongWhy::SpringLeaves`] or
 /// [`SetbackTooLongWhy::PieceHoldsEdge`] by which condition the asked setbacks fail; the
-/// rule's, naming those setbacks. None at or above the least: no setback builds. A trial whose
+/// rule's, naming those setbacks. None at or above the least: no setback builds, refused as
+/// [`BlendRefusal::SetbackUncertified`] by the condition the corner's own setbacks fail (at a
+/// smaller one it may be the other). A trial whose
 /// vertices are not placed counts as failing, which again can only make the scale named
 /// smaller; whether the fill certifies there is the fill's to say when that setback is asked.
 /// Returns the fitted springs where both checks hold. If the ends cannot make a spring,
@@ -3137,19 +3187,21 @@ fn springs_refusal<S: SetbackSolvers>(
     tol: f64,
 ) -> Result<core::result::Result<FittedSprings, SetbackRefusal>> {
     let at_base = springs_at_setback(k, target, pseudo, corner, planes, tol)?;
-    let (why, test, none, rule) = match at_base {
+    let (why, test, none, none_why, rule) = match at_base {
         Springs::Clear(fit) => return Ok(Ok(fit)),
         Springs::Unmade => return Ok(Ok(FittedSprings::default())),
         Springs::Leave => (
             SPRING_LEAVES,
             SetbackTooLongWhy::SpringLeaves,
             "Fillet Error: no setback at or above where the rails cross keeps the setback corner's spring curves on their faces",
+            SetbackUncertifiedWhy::SpringLeaves,
             "the rule's setbacks take a setback corner's spring curve off its face (it comes within the tolerances of another edge of the face, or is not shown not to): setbacks of",
         ),
         Springs::Holds => (
             PIECE_HOLDS,
             SetbackTooLongWhy::PieceHoldsEdge,
             "Fillet Error: no setback at or above where the rails cross keeps the setback corner's spring curves on their faces and takes no other edge or loop of a face",
+            SetbackUncertifiedWhy::PieceHoldsEdge,
             "the rule's setbacks take a piece out of a face at the setback corner that holds another edge or loop of the face (or is not shown not to): setbacks of",
         ),
     };
@@ -3187,7 +3239,11 @@ fn springs_refusal<S: SetbackSolvers>(
         })
     })?;
     let Some(fit) = fit else {
-        return Ok(Err(SetbackRefusal::no_room(none, Some(0.0))));
+        return Ok(Err(SetbackRefusal::none_certified(
+            none,
+            Some(vtx),
+            none_why,
+        )));
     };
     if let Some(a) = asked {
         return Ok(Err(setback_too_long(a, vtx, fit * a.setback, why, test)));
@@ -3276,10 +3332,14 @@ fn overlap_or_past_rails(
 }
 
 /// Whether a second thread can take the growth's first trial beside the named fill
-/// ([`build_setback_fill`]): not on wasm, and with at least two threads. Either way the
-/// result is the same.
-fn beside_threads() -> bool {
+/// ([`build_setback_fill`]): not on wasm, with at least two threads, and without a token
+/// that counts or observes polls (an unjoined speculative trial would otherwise race on the
+/// shared fuel or poll total). Either way the result is the same.
+fn beside_threads(k: &Kernel) -> bool {
     !cfg!(target_arch = "wasm32")
+        && !k
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
         && std::thread::available_parallelism().map_or(1, usize::from) >= 2
 }
 
@@ -3694,7 +3754,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     // refused from the setback named before the trial moved it, which ends the session (its
     // pseudo B-rep and solvers unread). One thread or wasm: in turn, as before.
     let mut early = None;
-    let first = if model_named.is_some() && !curved && order == 1 && beside_threads() {
+    let first = if model_named.is_some() && !curved && order == 1 && beside_threads(k) {
         match setback_growth(
             k,
             target,
@@ -4430,8 +4490,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unplaced_growth_preserves_the_typed_rail_reach_refusal() {
+    /// The refusal of a growth whose setback vertices are placed at no scale, held by
+    /// `rail_bound`, beside a curved face or not, and its corner's vertex.
+    fn unplaced_growth(rail_bound: Option<f64>, curved: bool) -> (SetbackRefusal, VertexId) {
         let k = Kernel::default();
         let mut target = Brep::new();
         let vertex = target.add_vertex_record(Vertex::default()).unwrap();
@@ -4477,7 +4538,6 @@ mod tests {
                 },
             ],
         };
-        let reach = 1.25;
         let growth = Growth {
             k: &k,
             target: &target,
@@ -4487,8 +4547,8 @@ mod tests {
             lift_springs: true,
             model_grown: false,
             base: vec![1.0],
-            most: vec![reach],
-            rail_bound: Some(reach),
+            most: vec![1.25],
+            rail_bound,
         };
 
         let Err(refusal) = grow_curved(
@@ -4497,19 +4557,46 @@ mod tests {
             &mut corner,
             &mut UnplacedSetback,
             None,
-            true,
+            curved,
             2.0,
             None,
         )
         .unwrap() else {
             panic!("a fill cannot certify without placed ends");
         };
+        (refusal, vertex)
+    }
+
+    #[test]
+    fn unplaced_growth_preserves_the_typed_rail_reach_refusal() {
+        let reach = 1.25;
+        let (refusal, vertex) = unplaced_growth(Some(reach), true);
         assert_eq!(
             refusal.refusal,
             Some(BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach }),
             "{}",
             refusal.comment
         );
+    }
+
+    /// A growth that certifies no fill, the rails' reach not holding it (here no scale places
+    /// the vertices), is refused at its vertex by the certificate asked for: convex between
+    /// planes, else no more concave than the faces.
+    #[test]
+    fn growth_that_certifies_nothing_is_refused_at_its_vertex() {
+        for (curved, why) in [
+            (true, SetbackUncertifiedWhy::ConcaveFill),
+            (false, SetbackUncertifiedWhy::ConvexFill),
+        ] {
+            let (refusal, vertex) = unplaced_growth(None, curved);
+            assert_eq!(refusal.fit_setback, Some(0.0));
+            assert_eq!(
+                refusal.refusal,
+                Some(BlendRefusal::SetbackUncertified { vertex, why }),
+                "{}",
+                refusal.comment
+            );
+        }
     }
 
     /// A box with its first edge's curve taken away, the edge and its start vertex.
@@ -4612,5 +4699,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn beside_threads_is_disabled_when_polls_are_counted() {
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        k.set_cancel_token(CancelToken::with_fuel(u64::MAX));
+        assert!(!beside_threads(&k));
+
+        k.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(!beside_threads(&k));
+
+        let joined = CancelToken::new().either(&CancelToken::with_fuel(u64::MAX));
+        k.set_cancel_token(joined);
+        assert!(!beside_threads(&k));
+
+        // A plain cancel token counts no polls, so it does not suppress the worker.
+        k.set_cancel_token(CancelToken::new());
+        let expected = !cfg!(target_arch = "wasm32")
+            && std::thread::available_parallelism().map_or(1, usize::from) >= 2;
+        assert_eq!(beside_threads(&k), expected);
     }
 }
