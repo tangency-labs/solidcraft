@@ -9363,7 +9363,9 @@ fn a_round_of_one_piece_of_an_arc_parted_by_its_seam_names_the_size_that_fits() 
 /// The top rim of a cone cut by three notches, radius 1 and reaching 0.5 in: all three arcs
 /// rounded, each round run on past both its ends to the next. One that does not build so is
 /// refused as too large, not as a step that failed, so that a caller after a size that fits
-/// goes on to a smaller one; 0.55, past the notches' depth too, builds.
+/// goes on to a smaller one; 0.55 and 1, past the notches' depth too, build. At 1 it was
+/// refused with the notches' own seams where they are here, and built with most others
+/// (solidcraft#36240).
 ///
 /// The cone leaves its rim of radius 10 with a slope of 4: the ball of the round is r below the
 /// top and r inside the wall 4 (rho - 10) + (z - 20) = 0, and the round takes off what is
@@ -9381,57 +9383,63 @@ fn a_round_run_on_past_three_notches_of_a_cone_is_refused_as_too_large() {
         line([10.0, 0.0, 20.0], [0.0, 0.0, 20.0]),
         line([0.0, 0.0, 20.0], [0.0; 3]),
     ];
-    let mut cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
     let at = |rho: f64, sixths: f64, z: f64| {
         let a = sixths * PI / 3.0;
         [rho * a.cos(), rho * a.sin(), z]
     };
-    for sixths in [0.0, 2.0, 4.0] {
-        // seamed at 0.6131 past y: the seam decides which of these sizes build
-        let circle = [Curve::Arc {
-            center: at(10.5, sixths, 12.0),
-            axis: [0.0, 0.0, 1.0],
-            reference: [0.0, 1.0, 0.0],
-            radius: 1.0,
-            start: 0.6131,
-            end: 0.6131 + 2.0 * PI,
-        }];
-        let up = [0.0, 0.0, 1.0];
-        let notch = extrude(&circle, up, 9.0, 0.0, DraftCorner::default(), true).unwrap();
-        cone = boolean(cone, notch, BooleanOp::Subtract).unwrap().unwrap();
-    }
-    let arcs: Vec<usize> = [1.0, 3.0, 5.0]
-        .iter()
-        .map(|&sixths| edge_at(&cone, at(10.0, sixths, 20.0)))
-        .collect();
-    let arcs = tangent_chain(&cone, None, &arcs, &[], 0.0349)
-        .unwrap()
-        .members;
-    let round = |r: f64| blend(&cone, Blend::Round, &arcs, &[r], &[], Corners::Filled);
-    let before = volume(&cone);
-    for r in [0.65, 1.0] {
-        let refused = round(r);
-        assert!(
-            matches!(refused, Err(Error::NoRoom | Error::TooLarge { .. })),
-            "{r}: {refused:?}"
-        );
-        assert_eq!(volume(&cone), before, "{r}: the body changed");
-    }
-    let r = 0.55;
-    round(r).unwrap();
-    let report = cone.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    let root = 17.0_f64.sqrt();
-    let c = 10.0 + (r - root * r) / 4.0;
-    let h = |rho: f64| {
-        let ball = 20.0 - r + (r * r - (rho - c).powi(2)).max(0.0).sqrt();
-        (20.0 - 4.0 * (rho - 10.0)).min(20.0) - ball
+    let notched = || {
+        let mut cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
+        for sixths in [0.0, 2.0, 4.0] {
+            // seamed at 0.6131 past y: at 0.65 the seam decides whether the round builds
+            let circle = [Curve::Arc {
+                center: at(10.5, sixths, 12.0),
+                axis: [0.0, 0.0, 1.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 1.0,
+                start: 0.6131,
+                end: 0.6131 + 2.0 * PI,
+            }];
+            let up = [0.0, 0.0, 1.0];
+            let notch = extrude(&circle, up, 9.0, 0.0, DraftCorner::default(), true).unwrap();
+            cone = boolean(cone, notch, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let arcs: Vec<usize> = [1.0, 3.0, 5.0]
+            .iter()
+            .map(|&sixths| edge_at(&cone, at(10.0, sixths, 20.0)))
+            .collect();
+        let arcs = tangent_chain(&cone, None, &arcs, &[], 0.0349)
+            .unwrap()
+            .members;
+        (cone, arcs)
     };
-    let notches = [10.5, 1.0];
-    let off = over_circles(c, 10.0, notches, 3.0, &h)
-        + over_circles(10.0, c + 4.0 * r / root, notches, 3.0, &h);
-    let (got, want) = (volume(&cone), before - off);
-    assert!((got - want).abs() <= 1e-5, "{got}, not {want}");
+    let round = |cone: &Body, arcs: &[usize], r: f64| {
+        blend(cone, Blend::Round, arcs, &[r], &[], Corners::Filled)
+    };
+    let (cone, arcs) = notched();
+    let before = volume(&cone);
+    let refused = round(&cone, &arcs, 0.65);
+    assert!(
+        matches!(refused, Err(Error::NoRoom | Error::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(volume(&cone), before, "the body changed");
+    for r in [0.55, 1.0] {
+        let (cone, arcs) = notched();
+        round(&cone, &arcs, r).unwrap();
+        let report = cone.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{r}: {report}");
+        let root = 17.0_f64.sqrt();
+        let c = 10.0 + (r - root * r) / 4.0;
+        let h = |rho: f64| {
+            let ball = 20.0 - r + (r * r - (rho - c).powi(2)).max(0.0).sqrt();
+            (20.0 - 4.0 * (rho - 10.0)).min(20.0) - ball
+        };
+        let notches = [10.5, 1.0];
+        let off = over_circles(c, 10.0, notches, 3.0, &h)
+            + over_circles(10.0, c + 4.0 * r / root, notches, 3.0, &h);
+        let (got, want) = (volume(&cone), before - off);
+        assert!((got - want).abs() <= 1e-5, "{r}: {got}, not {want}");
+    }
 }
 
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
