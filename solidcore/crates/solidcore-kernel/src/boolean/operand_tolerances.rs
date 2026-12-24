@@ -36,8 +36,7 @@ use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::face::p4::vertices as face_vertices;
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
 /// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
 /// `direction`, times the length of `direction`. A body moved or turned into place stores each
@@ -219,6 +218,66 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
 }
 
 const OP_SUNK_CYLINDERS: &str = "boolean::operand_tolerances::distinct_sunk_cylinders";
+const OP_RESTS_PAST: &str = "boolean::operand_tolerances::rests_past";
+
+/// The sine up to which the plane intersection takes two planes for parallel
+/// (`Plane::intersect_with_plane`), so that they can be one.
+const PARALLEL_SINE: f64 = 1e-8;
+
+/// The support of a flat or a cylindrical face.
+#[derive(Clone, Copy)]
+enum Support {
+    Flat {
+        on: Point3,
+        normal: Point3,
+    },
+    /// `along` is the stretch of the axis the surface covers, from `on`.
+    Wall {
+        on: Point3,
+        axis: Point3,
+        radius: f64,
+        along: [f64; 2],
+    },
+}
+
+impl Support {
+    fn of(surface: &SurfaceKind) -> Option<Self> {
+        match surface {
+            SurfaceKind::Plane(plane) => Some(Self::Flat {
+                on: plane.position().origin(),
+                normal: plane.position().z_axis(),
+            }),
+            SurfaceKind::Cone(c) if c.is_cylinder_class() => {
+                let along = c.rev().anal_uv_domain;
+                let place = c.rev().position();
+                Some(Self::Wall {
+                    on: place.origin(),
+                    axis: place.z_axis(),
+                    radius: c.base_radius(),
+                    along: [along.min().y, along.max().y],
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The flat and cylindrical faces of `b`.
+fn supports(k: &Kernel, b: &Brep, operation: &'static str) -> Result<Vec<(FaceId, Support)>> {
+    let mut found = Vec::new();
+    for f in b.faces().ids() {
+        k.check_cancelled(operation)?;
+        if let Some(support) = b
+            .face(f)?
+            .surface
+            .as_ref()
+            .and_then(|s| Support::of(s.kind()))
+        {
+            found.push((f, support));
+        }
+    }
+    Ok(found)
+}
 
 /// A cylinder lying along a flat face and crossing it by a depth past the coincidence
 /// tolerance leaves a groove, or a ridge, that deep: its two lines on the plane and its lowest
@@ -231,93 +290,99 @@ const OP_SUNK_CYLINDERS: &str = "boolean::operand_tolerances::distinct_sunk_cyli
 /// The rim circle at a height along the axis reaches `r cos φ` to either side of its centre,
 /// square to the plane, where φ is the axis's angle to it. The depth is that less the centre's
 /// distance from the plane, linear along the axis on either side of the plane, so its smallest
-/// value over the face is at an end. An axis square to the plane has no reach, and no depth.
+/// value over a stretch of the axis is at an end of it. The stretch is the one that both faces'
+/// boxes reach: a wall trimmed shorter than its surface, or running on past the flat face, has
+/// no groove there. An axis square to the plane has no reach, and no depth.
 fn distinct_sunk_cylinders(k: &Kernel, flats: &Brep, rounds: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
-    let mut cylinders = Vec::new();
-    for f in rounds.faces().ids() {
-        k.check_cancelled(OP_SUNK_CYLINDERS)?;
-        if let Some(SurfaceKind::Cone(c)) = rounds.face(f)?.surface.as_ref().map(Surface::kind) {
-            if c.is_cylinder_class() {
-                let along = c.rev().anal_uv_domain;
-                let place = c.rev().position();
-                let axis = place.z_axis();
-                let ends = [along.min().y, along.max().y].map(|h| place.origin() + h * axis);
-                cylinders.push((f, c.base_radius(), axis, ends));
-            }
-        }
-    }
-    if cylinders.is_empty() {
+    let walls = supports(k, rounds, OP_SUNK_CYLINDERS)?;
+    if !walls.iter().any(|(_, s)| matches!(s, Support::Wall { .. })) {
         return Ok(smallest);
     }
     let band = flats.tolerance() + rounds.tolerance();
-    for f in flats.faces().ids() {
+    for (f, flat) in supports(k, flats, OP_SUNK_CYLINDERS)? {
         k.check_cancelled(OP_SUNK_CYLINDERS)?;
-        let Some(SurfaceKind::Plane(plane)) = flats.face(f)?.surface.as_ref().map(Surface::kind)
-        else {
+        let Support::Flat { on, normal } = flat else {
             continue;
         };
-        let on = plane.position().origin();
-        let normal = plane.position().z_axis();
-        for &(wall, radius, axis, ends) in &cylinders {
+        for &(w, wall) in &walls {
+            let Support::Wall {
+                on: foot,
+                axis,
+                radius,
+                along,
+            } = wall
+            else {
+                continue;
+            };
             let lean = axis.dot(normal);
             let level = (1.0 - lean * lean).max(0.0).sqrt();
-            let heights = ends.map(|p| (p - on).dot(normal));
-            let depth = heights
-                .into_iter()
-                .fold(f64::INFINITY, |d, h| d.min(radius * level - h.abs()));
-            let size = ends
-                .into_iter()
-                .fold(on.length(), |far, p| far.max(p.length()))
-                + radius;
+            // the least and the greatest depth over a stretch of the axis
+            let depths = |ends: [Point3; 2]| {
+                let [p, q] = ends.map(|p| (p - on).dot(normal));
+                let nearest = if (p < 0.0) == (q < 0.0) {
+                    p.abs().min(q.abs())
+                } else {
+                    0.0
+                };
+                let farthest = p.abs().max(q.abs());
+                [farthest, nearest].map(|h| radius * level - h)
+            };
+            let largest = |ends: [Point3; 2]| {
+                ends.into_iter()
+                    .fold(on.length(), |far, p| far.max(p.length()))
+                    + radius
+            };
+            let one_place =
+                coincidence_reach_3d(k, flats.face(f)?.tolerance, rounds.face(w)?.tolerance, 0.0);
+            // Most pairs are far from it over the whole surface, and need no box.
+            let whole = along.map(|h| foot + h * axis);
+            let [least, greatest] = depths(whole);
+            if !(greatest > one_place && least <= zone_reach_3d(band, largest(whole))) {
+                continue;
+            }
+            let flat_box = face_box(k, flats, f, false)?;
+            let wall_box = face_box(k, rounds, w, false)?;
+            if flat_box.are_disjoint(&wall_box, band) {
+                continue;
+            }
+            let [flat_from, flat_to] = flat_box.span_along(foot, axis);
+            let [wall_from, wall_to] = wall_box.span_along(foot, axis);
+            let from = along[0].max(flat_from).max(wall_from);
+            let to = along[1].min(flat_to).min(wall_to);
+            if !(from < to) {
+                continue;
+            }
+            let ends = [from, to].map(|h| foot + h * axis);
+            let size = largest(ends);
             // Unit vectors, two dot products and the reach: under 32 roundings of `size`.
-            let depth = depth - (gamma(32) * size + UNDERFLOW_ROOT);
-            let one_place = coincidence_reach_3d(
-                k,
-                flats.face(f)?.tolerance,
-                rounds.face(wall)?.tolerance,
-                size,
-            );
+            let depth = depths(ends)[0] - (gamma(32) * size + UNDERFLOW_ROOT);
+            let one_place =
+                coincidence_reach_3d(k, flats.face(f)?.tolerance, rounds.face(w)?.tolerance, size);
             if !(depth > one_place && depth <= zone_reach_3d(band, size) && depth < smallest) {
                 continue;
             }
             // The strip between the two lines: half its width either side of the wall's line
             // farthest across the plane. It has to reach both faces.
             let across = (lean * axis - normal) * (radius / level);
-            let line = heights.map(|h| if h < 0.0 { -1.0 } else { 1.0 });
-            let [start, end] = ends;
-            let [side_start, side_end] = line;
-            let strip = Extent3d::from_points(start + side_start * across, end + side_end * across);
+            let [p, q] = ends.map(|p| {
+                let side = if (p - on).dot(normal) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                p + side * across
+            });
+            let strip = Extent3d::from_points(p, q);
             let half_width = (depth * (2.0 * radius - depth)).max(0.0).sqrt() + band;
-            let flat_box = face_box(k, flats, f, false)?;
-            let wall_box = face_box(k, rounds, wall, false)?;
-            if strip.are_disjoint(&flat_box, half_width)
-                || strip.are_disjoint(&wall_box, half_width)
-                || flat_box.are_disjoint(&wall_box, band)
+            if !strip.are_disjoint(&flat_box, half_width)
+                && !strip.are_disjoint(&wall_box, half_width)
             {
-                continue;
+                smallest = depth;
             }
-            smallest = depth;
         }
     }
     Ok(smallest)
-}
-
-/// How far `p` lies from a plane or a cylinder; `None` for another surface.
-fn off_surface(surface: &SurfaceKind, p: Point3) -> Option<f64> {
-    match surface {
-        SurfaceKind::Plane(plane) => {
-            let place = plane.position();
-            Some((p - place.origin()).dot(place.z_axis()).abs())
-        }
-        SurfaceKind::Cone(c) if c.is_cylinder_class() => {
-            let place = c.rev().position();
-            let axis = place.z_axis();
-            let from_axis = p - place.origin();
-            Some((from_axis.cross(axis).length() - c.base_radius()).abs())
-        }
-        _ => None,
-    }
 }
 
 /// The largest gap at which two flat faces of operands held to `zone` are joined as one: the
@@ -327,39 +392,73 @@ fn joined_reach(zone: f64, size: f64) -> f64 {
     zone_reach_3d(0.5 * zone, size)
 }
 
+/// The least and the greatest distance over `within`, a box of `b`'s face, between two supports
+/// that can be one surface: parallel planes, or two cylinders. `None` for any other pair. The
+/// plane intersection reads two parallel planes at one point of them, so either distance may be
+/// the one it finds; two cylinders are one only where they are along their whole length.
+fn apart(a: &Support, b: &Support, within: &Extent3d) -> Option<[f64; 2]> {
+    match (*a, *b) {
+        (
+            Support::Flat { on, normal },
+            Support::Flat {
+                on: other,
+                normal: other_normal,
+            },
+        ) => {
+            let sine = normal.cross(other_normal).length();
+            if !(sine < PARALLEL_SINE) {
+                return None;
+            }
+            let mid = within.mid();
+            let mid = mid - (mid - other).dot(other_normal) * other_normal;
+            let gap = (mid - on).dot(normal).abs();
+            let lean = 0.5 * sine * within.size().length();
+            Some([gap - lean, gap + lean])
+        }
+        (
+            Support::Wall {
+                on, axis, radius, ..
+            },
+            Support::Wall {
+                on: other,
+                axis: other_axis,
+                radius: other_radius,
+                ..
+            },
+        ) => {
+            let off_axis = within
+                .span_along(other, other_axis)
+                .into_iter()
+                .map(|h| (other + h * other_axis - on).cross(axis).length())
+                .fold(0.0, f64::max);
+            Some([(radius - other_radius).abs() + off_axis; 2])
+        }
+        _ => None,
+    }
+}
+
 /// Whether a flat or cylindrical face of `b` rests on one of the same kind of `a` with a gap
-/// joined at the zones the operands came with ([`joined_reach`]) and open at `finer`: every
-/// vertex of it lies on the other's surface within the first and one lies past the second.
+/// joined at the zones the operands came with ([`joined_reach`]) and open at `finer`.
 fn rests_past(k: &Kernel, a: &Brep, b: &Brep, finer: f64) -> Result<bool> {
     let zone = a.tolerance().max(b.tolerance());
-    for fa in a.faces().ids() {
-        k.check_cancelled("boolean::operand_tolerances::rests_past")?;
-        let Some(sa) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
-            continue;
-        };
-        for fb in b.faces().ids() {
-            let Some(sb) = b.face(fb)?.surface.as_ref().map(Surface::kind) else {
+    let boxed = |body: &Brep| -> Result<Vec<(Support, Extent3d)>> {
+        supports(k, body, OP_RESTS_PAST)?
+            .into_iter()
+            .map(|(f, support)| Ok((support, face_box(k, body, f, false)?)))
+            .collect()
+    };
+    let (of_a, of_b) = (boxed(a)?, boxed(b)?);
+    for (sa, box_a) in &of_a {
+        k.check_cancelled(OP_RESTS_PAST)?;
+        for (sb, box_b) in &of_b {
+            if box_a.are_disjoint(box_b, zone) {
+                continue;
+            }
+            let Some([least, greatest]) = apart(sa, sb, box_b) else {
                 continue;
             };
-            if core::mem::discriminant(sa) != core::mem::discriminant(sb) {
-                continue;
-            }
-            let vertices = face_vertices(b, fb, None, false, None)?;
-            let (mut joined, mut opens) = (!vertices.is_empty(), false);
-            for v in vertices {
-                let p = b.vertex(v)?.point;
-                let size = p.length();
-                let gap = off_surface(sa, p).unwrap_or(f64::INFINITY);
-                joined = gap <= joined_reach(zone, size);
-                opens |= gap > joined_reach(finer, size);
-                if !joined {
-                    break;
-                }
-            }
-            if joined
-                && opens
-                && !face_box(k, a, fa, false)?.are_disjoint(&face_box(k, b, fb, false)?, zone)
-            {
+            let size = box_b.min().length().max(box_b.max().length());
+            if least <= joined_reach(zone, size) && greatest > joined_reach(finer, size) {
                 return Ok(true);
             }
         }
@@ -368,15 +467,11 @@ fn rests_past(k: &Kernel, a: &Brep, b: &Brep, finer: f64) -> Result<bool> {
 }
 
 /// Works at a zone that keeps a cylinder sunk a hair into a flat face apart from it
-/// ([`distinct_sunk_cylinders`]), unless another pair of faces is in contact only at the zones
-/// the operands came with ([`rests_past`]).
+/// ([`distinct_sunk_cylinders`]), unless two flat faces, or two cylindrical ones, are in contact
+/// only at the zones the operands came with ([`rests_past`]).
 fn resolve_sunk_cylinders(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let depth = distinct_sunk_cylinders(k, a, b)?.min(distinct_sunk_cylinders(k, b, a)?);
-    if depth == f64::INFINITY {
-        return Ok(());
-    }
-    let zone = zone_tolerance(FEATURE_MARGIN * depth);
-    if rests_past(k, a, b, zone)? || rests_past(k, b, a, zone)? {
+    if depth == f64::INFINITY || rests_past(k, a, b, zone_tolerance(FEATURE_MARGIN * depth))? {
         return Ok(());
     }
     tighten_for_clearance(k, a, b, depth)
@@ -1120,15 +1215,17 @@ mod tests {
         let d = 1.5e-5;
         let (mut block, mut cylinder) = block_and_sunk_cylinder(&mut k, Point3::ZERO, d);
         matched_tolerances(&mut k, &mut block, &mut cylinder).unwrap();
-        assert!(block.tolerance() + cylinder.tolerance() <= FEATURE_MARGIN * d);
-        assert!(block.tolerance() > 0.0 && cylinder.tolerance() > 0.0);
+        for zone in [block.tolerance(), cylinder.tolerance()] {
+            assert!((zone - d / 8.0).abs() <= 1e-6 * d, "{zone}");
+        }
     }
 
-    /// A leaning axis is deepest in the plane at one end: over 20 along it a slope of 1e-7 takes
-    /// 2e-6 off the depth, so the lower end's 1.5e-5 is 1.3e-5 at the other. A slope of 1e-6
-    /// takes 2e-5, so the wall leaves the plane and no groove runs its whole length.
+    /// A leaning cylinder is as deep as at its shallower end on the flat face. The block spans
+    /// 5 to 15 along the 20 long axis, so a slope of 1e-7 leaves 1.5e-5 - 15e-7 there, and 3e-7
+    /// leaves 1.05e-5, though the free end past the block is at 0.9e-5, a contact. A slope of
+    /// 1e-6 takes the wall out of the plane at 15, and no groove runs along the face.
     #[test]
-    fn a_leaning_cylinder_is_as_deep_as_its_shallow_end() {
+    fn a_leaning_cylinder_is_as_deep_as_its_shallow_end_on_the_face() {
         use crate::geom::axis2_placement::Axis2Placement;
         use crate::primitive::api_primitives::{create_box, create_cylinder_on};
         let mut k = Kernel::default();
@@ -1142,8 +1239,10 @@ mod tests {
             let cylinder = create_cylinder_on(&mut k, &frame, 5.0, 20.0).unwrap();
             distinct_sunk_cylinders(&k, &block, &cylinder).unwrap()
         };
-        let shallow = leaning(1e-7);
-        assert!((shallow - 1.3e-5).abs() < 1e-10, "{shallow}");
+        for (slope, depth) in [(1e-7, 1.35e-5), (3e-7, 1.05e-5)] {
+            let found = leaning(slope);
+            assert!((found - depth).abs() < 1e-10, "{slope}: {found}");
+        }
         assert!(leaning(1e-6).is_infinite());
     }
 
@@ -1189,6 +1288,35 @@ mod tests {
             let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
             let bore = create_cylinder(&mut k, Point3::ZERO, 5.0 + gap, 10.0).unwrap();
             assert_eq!(rests_past(&k, &pin, &bore, zone).unwrap(), past, "{gap}");
+        }
+    }
+
+    /// Faces that only cross or pass each other do not rest on one another, however near a vertex
+    /// of the one lies to the other: the end disc of a cylinder, its one vertex 3e-6 over the top
+    /// of a block it stands square to, and the wall of a cylinder beside a parallel one 0.006 off
+    /// across their seams, whose seams are sqrt(25 + 0.006^2) - 5 = 3.6e-6 apart.
+    #[test]
+    fn a_vertex_near_a_face_does_not_rest_the_whole_face_on_it() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::{create_box, create_cylinder, create_cylinder_on};
+        let mut k = Kernel::default();
+        let zone = zone_tolerance(FEATURE_MARGIN * 1.5e-5);
+        let block = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 10.0).unwrap();
+        // the seam lies along the frame's x axis
+        let across = Point3::new(20.0, 15.0, 15.0 + 3e-6);
+        let frame = Axis2Placement::new(across, -Point3::Z, Point3::Y);
+        let lying = create_cylinder_on(&mut k, &frame, 5.0, 10.0).unwrap();
+        let near = lying.vertices().ids().any(|v| {
+            let height = lying.vertex(v).unwrap().point.z - 10.0;
+            (height - 3e-6).abs() < 1e-12
+        });
+        assert!(near, "the seam is the lowest line");
+        let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+        let beside = create_cylinder(&mut k, Point3::new(0.0, 0.006, 20.0), 5.0, 10.0).unwrap();
+        let passing = create_cylinder(&mut k, Point3::new(0.0, 0.006, 5.0), 5.0, 10.0).unwrap();
+        for (a, b) in [(&block, &lying), (&pin, &beside), (&pin, &passing)] {
+            assert!(!rests_past(&k, a, b, zone).unwrap());
+            assert!(!rests_past(&k, b, a, zone).unwrap());
         }
     }
 
