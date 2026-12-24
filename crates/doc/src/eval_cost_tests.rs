@@ -13204,6 +13204,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
                 measured_spacing: true,
+                measured_ends: true,
             },
             None,
         )
@@ -13301,6 +13302,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 sampled_sections: false,
                 rails_leaning: false,
                 measured_spacing: true,
+                measured_ends: true,
             },
             None,
         )
@@ -14602,6 +14604,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
                 measured_spacing: true,
+                measured_ends: true,
             },
             None,
         )
@@ -20449,6 +20452,86 @@ fn a_replaced_body_keeps_its_own_edge_table() {
     assert!(first.complete() && old.complete(), "a solidcore body's table reads everything");
 }
 
+/// #33132: when a body's curved-face crease query hits a deterministic conversion refusal,
+/// [`ModelBody::running_on`] caches the table so repeated hovers never rebuild the ops form from
+/// scratch; a transiently cancelled query (`kernel::Stop`) stays uncached and succeeds on retry.
+#[test]
+fn running_on_caches_deterministic_refusal_and_retries_cancellation() {
+    let ball = kernel::sphere(Vec3::ZERO, 12.0).unwrap();
+    let rod = kernel::cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 5.0, 40.0).unwrap();
+    let cut = kernel::boolean(&ball, &rod, kernel::BoolOp::Cut).unwrap().unwrap();
+
+    let mut rec = cut.try_record().unwrap().clone();
+    rec.edges[0].tolerance = 2.0;
+    let refused = ModelBody::new("Refused".into(), kernel::Body::from_record(rec).unwrap(), 0);
+    assert!(!refused.running_on_ready());
+    let first = refused.running_on();
+    assert!(first.complete(), "a deterministic conversion refusal produces a complete table");
+    assert!(refused.running_on_ready(), "the table is cached after the first call");
+    for _ in 0..4 {
+        assert!(Arc::ptr_eq(&first, &refused.running_on()), "subsequent calls reuse the cached table");
+    }
+
+    let valid = ModelBody::new("Valid".into(), cut, 0);
+    let stop = kernel::Stop::new();
+    stop.stop();
+    let cancelled = stop.within(|| valid.running_on());
+    assert!(!cancelled.complete(), "a cancelled crease query stays incomplete");
+    assert!(!valid.running_on_ready(), "a cancelled table is not cached");
+    let settled = valid.running_on();
+    assert!(settled.complete() && valid.running_on_ready(), "uncancelled retry succeeds and caches");
+    assert!(Arc::ptr_eq(&settled, &valid.running_on()));
+}
+
+/// #33132: proper rigid placements of one definition share its [`ModelBody::running_on`] table
+/// through `PlacedMesh`, so hovering across copies (or after moving an occurrence) computes
+/// `RunningOn::of` once for the definition instead of once per copy.
+#[test]
+fn placed_copies_share_one_running_on_table() {
+    let mut doc = Document::new("shared running_on");
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    doc.body_components.insert("Pin".into(), component);
+    let first_occ = doc.occurrences[0].id;
+    doc.occurrences[0].transform = rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y, 0.3);
+    doc.add_occurrence(component, 0, rigid(Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, Vec3::X, 0.6)).unwrap();
+    doc.add_occurrence(component, 0, rigid(Vec3::new(0.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 1.1)).unwrap();
+
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Pin".into(), slotted, 1));
+
+    let mut cache = PlacedBodies::default();
+    let world = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    assert!(!state.bodies[0].running_on_ready());
+    assert!(world.bodies.iter().all(|b| !b.running_on_ready()));
+
+    let table = world.bodies[0].running_on();
+    assert!(state.bodies[0].running_on_ready(), "warming one placement warms the definition");
+    assert!(Arc::ptr_eq(&table, &state.bodies[0].running_on()), "definition and placement share one table");
+    let edges = state.bodies[0].mesh().edges.len();
+    for (i, placed) in world.bodies.iter().enumerate() {
+        assert!(placed.running_on_ready(), "placement {i} shares the warmed table");
+        assert!(Arc::ptr_eq(&table, &placed.running_on()), "placement {i} reuses the definition table");
+        for e in 0..edges {
+            assert_eq!(placed.whole_edge(e), kernel::whole_edge(&placed.body, e), "placement {i} edge {e}");
+        }
+    }
+
+    // Moving an occurrence to a new rigid pose still shares the definition's table.
+    doc.occurrences.iter_mut().find(|o| o.id == first_occ).unwrap().transform = rigid(Vec3::new(30.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y, 0.9);
+    let moved = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    assert!(moved.bodies[0].running_on_ready(), "a newly posed rigid copy shares the definition table");
+    assert!(Arc::ptr_eq(&table, &moved.bodies[0].running_on()));
+
+    // A non-rigid reflection does not share the source's PlacedMesh table.
+    let mut reflect = crate::IDENTITY;
+    reflect[0][0] = -1.0;
+    let mirrored = ModelBody::new("Mirrored".into(), kernel::transform_matrix(&state.bodies[0].body, reflect).unwrap(), 1);
+    assert!(!Arc::ptr_eq(&table, &mirrored.running_on()));
+}
+
 /// A 20 mm flange at 90 degrees on the free edge of a sheet at `p`.
 fn sheet_flange(p: Vec3) -> FeatureKind {
     FeatureKind::SheetFlange {
@@ -21984,6 +22067,59 @@ fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
     let rebuilt = built(&doc);
     assert_eq!(rebuilt.result(id).unwrap().fingerprint, now);
     assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
+}
+
+/// #34820: a tapped hole's wall probe now finds a wall that is only part of a cylinder, so a saved
+/// tapped Hole and a saved Pattern of it (whose copies 0.69.0 could leave unthreaded, with a
+/// "not threaded" warning) carry a new salt. A design saved under the old fingerprints is
+/// evaluated again once and comes back without the warning; an untapped hole keeps its key.
+#[test]
+fn a_saved_tapped_hole_and_its_pattern_rebuild_once_for_the_wall_probe() {
+    let mut doc = tapped_plate();
+    let hole = doc.add_feature(m8_hole(tapped_spots()[0], true), None).unwrap();
+    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
+    let model = built(&doc);
+    let hole_before = model.results.len() - 2;
+    let hole_old = {
+        let vals = super::evaluation_values(&doc).0;
+        let before = &model.results[hole_before - 1];
+        super::chain_fingerprint_unsalted(
+            &doc,
+            &vals,
+            doc.feature(hole).unwrap(),
+            before.fingerprint,
+            false,
+            &ImportDigests::default(),
+            Some(&before.state),
+            &super::construction_indices(&doc),
+            &super::FeatureComponents::new(&doc),
+        )
+    };
+    let hole_now = model.result(hole).unwrap().fingerprint;
+    assert_eq!(hole_now, hole_old ^ super::exact_face_lookup_salt() ^ super::tapped_wall_probe_salt());
+    // A pattern that replays a hole carries the salt of #6307 already.
+    let pattern_old = mirror_fingerprint_before_salt(&doc, pattern, &model) ^ super::copy_hole_salt();
+    let pattern_now = model.result(pattern).unwrap().fingerprint;
+    assert_eq!(pattern_now, pattern_old ^ super::tapped_wall_probe_salt());
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    let features = saved.records["features"].as_array_mut().unwrap();
+    let n = features.len();
+    features[n - 2]["fingerprint"] = serde_json::json!(format!("{:016x}", hole_old ^ super::exact_face_lookup_salt()));
+    features[n - 1]["fingerprint"] = serde_json::json!(format!("{pattern_old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a tapped hole and its pattern saved under the old fingerprints are evaluated again");
+    let rebuilt = built(&doc);
+    assert_eq!(rebuilt.result(pattern).unwrap().fingerprint, pattern_now);
+    assert!(rebuilt.results.iter().all(|r| r.warning.is_none()), "{:?}", rebuilt.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+    assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
+
+    // An untapped hole and its pattern carry no new salt, only that of #6307.
+    let mut plain = tapped_plate();
+    let hole = plain.add_feature(m8_hole(tapped_spots()[0], false), None).unwrap();
+    let pattern = plain.add_feature(pattern_along_x(hole), None).unwrap();
+    let model = built(&plain);
+    assert_eq!(model.result(pattern).unwrap().fingerprint, mirror_fingerprint_before_salt(&plain, pattern, &model) ^ super::copy_hole_salt());
 }
 
 /// Both sides of an extrude, its From Object start and an object-limited revolve carry the salt. Distance-only,

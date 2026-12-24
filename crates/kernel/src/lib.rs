@@ -480,6 +480,8 @@ pub use surface_ops::{
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
+#[cfg(feature = "solidcore")]
+pub use surface_ops::stitch_as_surface;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
