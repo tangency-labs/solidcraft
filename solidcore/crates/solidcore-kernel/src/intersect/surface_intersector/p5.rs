@@ -1014,6 +1014,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         // while there are boundaryCurve/Surface xsect startPoints, use them to trace
         // out intersection curves (each pass pops one; none adds any)
         // (not upstream: one bound on the trace steps of all the start points, HANG-52)
+        self.base.put_starts_on_knot_lines(k)?;
         prioritize_grazing_cylinder_starts(k, &mut self.base)?;
         self.base.set_trace_budget(true);
         while let Some(&start) = self.base.start_points.last() {
@@ -1069,6 +1070,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
 
                 // create the curves from the points in m_vCurvePoints
                 self.base.flush_curve(k, &mut out)?;
+                self.base.drop_found_knot_line_starts(k, &out.curves_3d)?;
             }
 
             // when an intersection curve was not generated from this startPoint
