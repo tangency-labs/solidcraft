@@ -11,7 +11,7 @@ use solidcore::geom::certified::Verdict;
 use solidcore::kernel::{CancelToken, Kernel};
 use solidcore::math::det;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
-use solidcore::query::contact::{boundary_distance, meets, penetration};
+use solidcore::query::contact::{boundary_distance, meets, penetration, penetration_within};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::{Brep, Point3};
 
@@ -238,6 +238,30 @@ fn cube_penetration_stays_in_its_bracket_after_turning() {
             }
         }
     }
+}
+
+/// A search cut short still encloses the depth, and flush faces one plane parts need no search.
+#[test]
+fn a_depth_search_cut_short_keeps_a_certified_bracket() {
+    const TOL: f64 = 0.001;
+    let mut k = k();
+    let a = cube(&mut k, [0.0; 3], 10.0);
+    let flush = cube(&mut k, [0.0, 10.0, 0.0], 10.0);
+    let (lower, upper) = penetration_within(&mut k, &a, &flush, TOL, 0).unwrap();
+    assert!(lower == 0.0 && upper <= TOL, "[{lower}, {upper}]");
+    let sunk = cube(&mut k, [0.0, 8.0, 0.0], 10.0);
+    let mut last = f64::INFINITY;
+    for pieces in [0, 1, 16, 256, usize::MAX] {
+        let (lower, upper) = penetration_within(&mut k, &a, &sunk, TOL, pieces).unwrap();
+        assert!(lower <= 2.0 && 2.0 <= upper, "{pieces}: [{lower}, {upper}]");
+        // Two widths of the same bracket may differ by rounding.
+        assert!(
+            upper - lower <= last + 1e-12,
+            "{pieces}: [{lower}, {upper}] after {last}"
+        );
+        last = upper - lower;
+    }
+    assert!(last <= TOL / 8.0 + 1e-12, "{last}");
 }
 
 #[test]

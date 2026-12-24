@@ -1045,6 +1045,7 @@ pub fn penetration_at(
     _b: &Body,
     _b_frame: &[[f64; 4]; 4],
     _tol: f64,
+    _pieces: usize,
     _remaining: &mut usize,
 ) -> Result<Penetration> {
     refused("penetration")

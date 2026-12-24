@@ -27,6 +27,13 @@ const MAX_WORK: usize = 50_000_000;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
 /// meet, at each sample and bisection step.
 pub(super) const MAX_INTERSECTIONS: usize = 2048;
+/// Pieces of each boundary the first depth search of a pair touching where a sweep starts may take, and
+/// how many more for each face of the two, before the volume the bodies share is asked
+/// ([`ContactGeometry::resting_depths`]). Flush contact no single plane parts (a block on a plate with a
+/// wall) otherwise halves the touching face until the kernel's own cap of 65,536 pieces, and still
+/// leaves the depth open (#36789).
+const QUICK_PIECES: usize = 256;
+const QUICK_PIECES_PER_FACE: usize = 8;
 /// Most pairs of outline segments one joint drive compares; flat parts past it are intersected as the
 /// others are.
 const MAX_COMPARED: usize = 500_000_000;
@@ -295,10 +302,13 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn 
     if !thickness.is_finite() || thickness <= 1e-9 {
         return Err(setup.refused("body is too thin for a bounded contact sweep", "body is too thin for a bounded route check"));
     }
-    // Flat faces tessellate exactly; only planes known from how the face was
-    // made count (an unknown face is taken as curved).
+    // Flat faces tessellate exactly: those whose plane is known from how they were made, or, on a
+    // solid, whose surface is one (a face a join or a cut merged keeps no record of its making). An
+    // open shell can end in a round rim, which its mesh cuts short. Any other is taken as curved.
     let faces = body.body.face_count();
-    let flat = faces <= 1024 && (0..faces).all(|i| body.body.face_plane(i).is_some());
+    let solid = !body.body.is_surface();
+    let planar = |i: usize| body.body.face_plane(i).is_some() || (solid && body.body.planar_face(i).is_some());
+    let flat = faces <= 1024 && (0..faces).all(planar);
     let chord = if flat { 0.0 } else { tolerance };
     Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness, outlines: Outlines::default() })
 }
@@ -389,6 +399,14 @@ pub(super) struct ContactDepth {
     pub(super) lower: f64,
     pub(super) upper: f64,
     tolerance: f64,
+}
+
+impl ContactDepth {
+    /// Whether searching on would not narrow it: no deeper than the tolerance, or as narrow as the
+    /// kernel makes it, or no depth can be enclosed at all.
+    fn is_closed(&self) -> bool {
+        self.upper <= self.tolerance || (self.lower > self.tolerance && self.upper <= self.lower + self.tolerance * 0.125) || self.upper.is_infinite()
+    }
 }
 
 /// The member pairs found passing into each other, with their certified depth, and whether every
@@ -1234,23 +1252,42 @@ impl ContactGeometry {
         Ok((out, undecided.is_empty()))
     }
 
-    /// Enclose each pair's starting depth, in pair order, at the sweep's resolution.
+    /// Enclose each pair's depth, in pair order.
+    #[cfg(test)]
     pub(super) fn depths(&self, s: &Session, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<Vec<ContactDepth>> {
         let placed = self.place(s)?;
         (0..self.pairs.len()).map(|i| self.depth(i, &placed, work, budget, tolerance)).collect()
     }
 
-    /// Enclose the depths of pairs the sweep still needs. Skipped pairs cost nothing.
-    pub(super) fn depths_but(
+    /// Enclose the depths of the pairs a sweep started touching, at its resolution. Skipped pairs
+    /// cost nothing. A pair a quick search ([`QUICK_PIECES`]) leaves open is put to `settle` with the
+    /// bracket found, which may give the bounds to go by (`[lower, upper]`), from the volume the
+    /// bodies share among others; `None` searches in full.
+    pub(super) fn resting_depths(
         &self,
         s: &Session,
         work: &mut usize,
         budget: usize,
         tolerance: f64,
         skip: impl Fn(usize) -> bool,
+        settle: impl Fn(usize, ContactDepth) -> Option<[f64; 2]>,
     ) -> Result<Vec<Option<ContactDepth>>> {
         let placed = self.place(s)?;
-        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { self.depth(i, &placed, work, budget, Some(tolerance)).map(Some) }).collect()
+        let depth = |i: usize, work: &mut usize| -> Result<ContactDepth> {
+            let before = *work;
+            let faces = |b: usize| self.bodies.get(b).map_or(0, |b| b.body.face_count());
+            let faces = self.pair_bodies(i).map_or(0, |(a, b)| faces(a).saturating_add(faces(b)));
+            let pieces = QUICK_PIECES.saturating_add(faces.saturating_mul(QUICK_PIECES_PER_FACE));
+            let quick = self.depth_within(i, &placed, work, budget, Some(tolerance), pieces)?;
+            if quick.is_closed() {
+                return Ok(quick);
+            }
+            let Some([lower, upper]) = settle(i, quick) else { return self.depth(i, &placed, work, budget, Some(tolerance)) };
+            let depth = ContactDepth { lower, upper, tolerance };
+            self.remember(i, &placed, depth, work.saturating_sub(before));
+            Ok(depth)
+        };
+        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { depth(i, work).map(Some) }).collect()
     }
 
     /// Whether the bodies of pair `i` stand in `to` as they stood in `from` but for a turn of one
@@ -1339,6 +1376,8 @@ impl ContactGeometry {
             return Ok(0.0);
         }
         *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
+        #[cfg(test)]
+        counts::intersected();
         intersection_volume((&ba.body, fa), (&bb.body, fb))
             .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name))
     }
@@ -1347,6 +1386,21 @@ impl ContactGeometry {
     /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
     /// as it was then (a part held still while another moves): its work is counted all the same.
     fn depth(&self, i: usize, placed: &Placed<'_>, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
+        self.depth_within(i, placed, work, budget, tolerance, usize::MAX)
+    }
+
+    /// [`ContactGeometry::depth`] searching at most `pieces` pieces of each boundary. A bracket such a
+    /// search leaves open is not remembered here: a full one may close it. (What
+    /// [`ContactGeometry::resting_depths`] settles on is, open or not.)
+    fn depth_within(
+        &self,
+        i: usize,
+        placed: &Placed<'_>,
+        work: &mut usize,
+        budget: usize,
+        tolerance: Option<f64>,
+        pieces: usize,
+    ) -> Result<ContactDepth> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
         let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), placed.frames.get(*a), placed.frames.get(*b))
         else {
@@ -1367,10 +1421,12 @@ impl ContactGeometry {
         }
         let allowed = budget.saturating_sub(*work);
         let mut remaining = allowed;
-        let depth = solidcraft_kernel::penetration_at(&ba.body, fa, &bb.body, fb, tol, &mut remaining);
+        let depth = solidcraft_kernel::penetration_at(&ba.body, fa, &bb.body, fb, tol, pieces, &mut remaining);
         let cost = allowed.saturating_sub(remaining);
         #[cfg(test)]
         MEASURED.with(|c| c.set(c.get() + usize::from(cost > 0)));
+        #[cfg(test)]
+        counts::depth_work(cost);
         *work += cost;
         let depth = match depth? {
             Penetration::Bracket([lower, upper]) => ContactDepth { lower, upper, tolerance: tol },
@@ -1382,10 +1438,20 @@ impl ContactGeometry {
             }
             _ => return Err(limit("unsupported contact depth result")),
         };
-        if let Ok(mut m) = self.measured.try_borrow_mut() {
-            m.insert((*a, *b), (*fa, *fb, depth, cost));
+        if pieces == usize::MAX || depth.is_closed() {
+            self.remember(i, placed, depth, cost);
         }
         Ok(depth)
+    }
+
+    /// Keep the depth of pair `i` where `placed` puts its bodies, and what it cost.
+    fn remember(&self, i: usize, placed: &Placed<'_>, depth: ContactDepth, cost: usize) {
+        if let Some((a, b, _, _)) = self.pairs.get(i)
+            && let (Some(fa), Some(fb)) = (placed.frames.get(*a), placed.frames.get(*b))
+            && let Ok(mut m) = self.measured.try_borrow_mut()
+        {
+            m.insert((*a, *b), (*fa, *fb, depth, cost));
+        }
     }
 }
 
@@ -1854,11 +1920,33 @@ pub(crate) mod counts {
         static MIDDLES: Cell<usize> = const { Cell::new(0) };
         /// Positions drives checked between a clear position and one found passing in.
         static NARROWED: Cell<usize> = const { Cell::new(0) };
+        /// Work spent searching for the depth of pairs.
+        static DEPTH_WORK: Cell<usize> = const { Cell::new(0) };
+        /// Pairs of bodies intersected for the volume they share.
+        static INTERSECTED: Cell<usize> = const { Cell::new(0) };
         /// Stretches of drives judged by how far their pairs move, and the pairs whose travel was measured
         /// for them.
         static STRETCHES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         /// Gaps measured to tell whether pairs are at rest.
         static RESTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn intersected() {
+        INTERSECTED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Pairs of bodies intersected for the volume they share since the last call.
+    pub(crate) fn take_intersected() -> usize {
+        INTERSECTED.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn depth_work(n: usize) {
+        DEPTH_WORK.with(|c| c.set(c.get() + n));
+    }
+
+    /// Work spent searching for the depth of pairs since the last call.
+    pub(crate) fn take_depth_work() -> usize {
+        DEPTH_WORK.with(|c| c.replace(0))
     }
 
     pub(crate) fn stretch() {

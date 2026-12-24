@@ -14,7 +14,7 @@ use solidcraft_doc::Document;
 use solidcraft_doc::joints::{Joint, JointKind};
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place, set_aside_intended};
-use super::contact_sweep::{ContactGeometry, Gap, MAX_INTERSECTIONS, MemberKey, member_pair, out_of_intersections, ran_out};
+use super::contact_sweep::{ContactDepth, ContactGeometry, Gap, MAX_INTERSECTIONS, MemberKey, member_pair, out_of_intersections, ran_out};
 use super::{drive_with_contact, joint_id, value};
 use crate::cmd::joints::coupling_words;
 use crate::params::{bad, bool_, num};
@@ -467,29 +467,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     let touching_names: Vec<[String; 2]> = start.iter().map(|g| [g.a.1.clone(), g.b.1.clone()]).collect();
     let touching_parts: Vec<[PartPlace; 2]> = start.iter().map(|g| [place(&geometry, g.bodies.0), place(&geometry, g.bodies.1)]).collect();
     let resting = geometry.take_pairs(|x, y| touching.contains(&member_pair(x, y)));
-    let rest_depth = if resting.has_pairs() {
-        match within(resting.depths(&t, &mut work, budget, Some(touch)), &mut ran)? {
-            Some(d) => d,
-            None => return Ok(unchecked(from, ran, &geometry, t.doc.clone())),
-        }
-    } else {
-        Vec::new()
-    };
-    // A pair of bodies' own margin: flat faces against flat faces are exact.
-    let margin = |i: usize| touch.max(2.0 * resting.pair_chord(i));
-    // A pair of bodies one of which only turns about its own axis of revolution (a shaft in its
-    // bearing) stands as it started, so it is not measured: measuring two round parts sliding on
-    // each other at every sample used up the work cap within a few degrees. For each such pair,
-    // whether it was left out at every sample so far.
     let start_doc = t.doc.clone();
-    let left_out: std::cell::RefCell<BTreeMap<usize, bool>> = std::cell::RefCell::default();
-    let unchanged = |i: usize, doc: &Document| {
-        let turned = resting.turned_in_place(i, &start_doc, doc, touch);
-        let mut seen = left_out.borrow_mut();
-        let every = seen.entry(i).or_insert(turned);
-        *every &= turned;
-        turned
-    };
     // A pair touching at the start whose depth bracket does not decide (a face without a depth
     // enclosure, or a depth within the bracket's width of the margin) is decided by the exact shared
     // volume of its bodies, the intersection `overlaps` and `exact_onset` use, at most
@@ -498,10 +476,17 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // already inside the other is known before the first sample.
     let fallback_booleans = std::cell::Cell::new(MAX_INTERSECTIONS);
     let start_volume: std::cell::RefCell<BTreeMap<usize, f64>> = std::cell::RefCell::default();
-    let volume_at = |i: usize, doc: &Document| -> f64 {
+    // The volume last worked out for each pair, and where: settling a depth and deciding on it ask
+    // for the same one.
+    let last_volume: std::cell::RefCell<BTreeMap<usize, (Arc<Document>, f64)>> = std::cell::RefCell::default();
+    let volume_at = |i: usize, doc: &Arc<Document>| -> f64 {
+        if let Some(v) = last_volume.borrow().get(&i).filter(|(at, _)| Arc::ptr_eq(at, doc)).map(|(_, v)| *v) {
+            return v;
+        }
         let mut booleans = fallback_booleans.get();
         let volume = resting.pair_volume(i, doc, &mut booleans).ok().filter(|v| v.is_finite()).unwrap_or(f64::NAN);
         fallback_booleans.set(booleans);
+        last_volume.borrow_mut().insert(i, (doc.clone(), volume));
         volume
     };
     let at_start = |i: usize| -> f64 {
@@ -511,6 +496,56 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             start_volume.borrow_mut().insert(i, v);
             v
         })
+    };
+    // A pair a quick search leaves open (flush contact no single plane parts, #36789) is mostly left
+    // open by a full one too, for the shared volume to decide, so the volume is asked first. Sharing
+    // none, neither is inside the other: their depth, unless some was witnessed, is below a touch.
+    // Half the intersections are kept for the pairs only a volume decides.
+    let may_settle = |d: ContactDepth| d.lower <= touch && fallback_booleans.get() > MAX_INTERSECTIONS / 2;
+    let apart = [0.0, 0.5 * touch];
+    let rest_depth: Vec<ContactDepth> = if resting.has_pairs() {
+        match within(
+            resting.resting_depths(&t, &mut work, budget, touch, |_| false, |i, d| (may_settle(d) && at_start(i) == 0.0).then_some(apart)),
+            &mut ran,
+        )? {
+            Some(d) => d.into_iter().flatten().collect(),
+            None => return Ok(unchecked(from, ran, &geometry, t.doc.clone())),
+        }
+    } else {
+        Vec::new()
+    };
+    // A pair of bodies' own margin: flat faces against flat faces are exact.
+    let margin = |i: usize| touch.max(2.0 * resting.pair_chord(i));
+    // The bounds to go by for a pair a quick search left open in `doc`. One it proved deeper than at
+    // the start needs no more; flat bodies that shared no volume at the start and do now stay open,
+    // and `passed_in` stops them. The rest is searched in full: a curved pair may go in by its
+    // margin, and an intersection may fail.
+    let settle = |i: usize, d: ContactDepth, doc: &Arc<Document>| -> Option<[f64; 2]> {
+        let found = Some([d.lower, d.upper]);
+        if rest_depth.get(i).is_some_and(|start| d.lower > start.upper + margin(i)) {
+            return found;
+        }
+        if !may_settle(d) {
+            return None;
+        }
+        let start = at_start(i);
+        let now = if resting.pair_moved(i, &start_doc, doc) { volume_at(i, doc) } else { start };
+        if now == 0.0 {
+            return Some(apart);
+        }
+        if now > 0.0 && start == 0.0 && resting.pair_chord(i) <= 0.0 { found } else { None }
+    };
+    // A pair of bodies one of which only turns about its own axis of revolution (a shaft in its
+    // bearing) stands as it started, so it is not measured: measuring two round parts sliding on
+    // each other at every sample used up the work cap within a few degrees. For each such pair,
+    // whether it was left out at every sample so far.
+    let left_out: std::cell::RefCell<BTreeMap<usize, bool>> = std::cell::RefCell::default();
+    let unchanged = |i: usize, doc: &Document| {
+        let turned = resting.turned_in_place(i, &start_doc, doc, touch);
+        let mut seen = left_out.borrow_mut();
+        let every = seen.entry(i).or_insert(turned);
+        *every &= turned;
+        turned
     };
     // Inside the other at the start with no depth bound: its depth cannot be compared with the
     // start's, and a shared volume that grows as it slides is no deeper contact, so the volume
@@ -589,7 +624,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // shared no volume at the start once it shares any (as `overlaps`), one that shared some once it
     // shares a layer a touch deep across its size more (as `exact_onset`). A pair standing as it
     // started relative to the other has not; `None`: an intersection failed or the cap ran out.
-    let passed_in = |i: usize, doc: &Document| -> Option<bool> {
+    let passed_in = |i: usize, doc: &Arc<Document>| -> Option<bool> {
         if !resting.pair_moved(i, &start_doc, doc) || unbounded_inside(i) {
             return Some(false);
         }
@@ -609,7 +644,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         if !resting.has_pairs() {
             return Ok(None);
         }
-        let depths = resting.depths_but(t, work, budget, touch, |i| unchanged(i, &t.doc))?;
+        let depths = resting.resting_depths(t, work, budget, touch, |i| unchanged(i, &t.doc), |i, d| settle(i, d, &t.doc))?;
         // Pairs their brackets prove deeper first, then those the brackets leave open. An
         // intersection that failed stops the sweep ("intersections") only when no pair is found.
         let pairs = || depths.iter().zip(&rest_depth).enumerate().filter_map(|(i, (d, start))| d.map(|d| (i, d, start, margin(i))));
@@ -891,7 +926,11 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // or work cap that leaves a pair unchecked is reported: the sweep's end was not checked against
     // every pair.
     let checks_end = keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop))));
-    let depths = if checks_end { within(resting.depths_but(&t, &mut work, budget, touch, |i| unchanged(i, &t.doc)), &mut ran)? } else { None };
+    let depths = if checks_end {
+        within(resting.resting_depths(&t, &mut work, budget, touch, |i| unchanged(i, &t.doc), |i, d| settle(i, d, &t.doc)), &mut ran)?
+    } else {
+        None
+    };
     if let Some(depths) = depths {
         let end = (t.doc.clone(), reached(&t));
         let (placements, gap) = reached_steps(&early, &late, let_go, end);

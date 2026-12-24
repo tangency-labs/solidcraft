@@ -1309,9 +1309,9 @@ impl HeldBody for Loopback {
         Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
     }
 
-    fn penetration(&self, other: &dyn HeldBody, tol: f64, remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
+    fn penetration(&self, other: &dyn HeldBody, tol: f64, pieces: usize, remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
         let other = other.as_any().downcast_ref::<Loopback>()?;
-        Some(crate::distance::penetration(&self.body, &other.body, tol, remaining).map_err(|e| match e {
+        Some(crate::distance::penetration(&self.body, &other.body, tol, pieces, remaining).map_err(|e| match e {
             crate::KernelError::Stopped(message) => BackendError::Cancelled(message),
             e => BackendError::from(e),
         }))
@@ -2567,7 +2567,7 @@ mod tests {
         let a = LoopbackKernel::hold_made(crate::box_solid(Vec3::ZERO, size).unwrap());
         let b = LoopbackKernel::hold_made(crate::box_solid(offset, offset + size).unwrap());
         let mut remaining = usize::MAX;
-        let depth = a.penetration(&*b, 0.001, &mut remaining).unwrap().unwrap();
+        let depth = a.penetration(&*b, 0.001, usize::MAX, &mut remaining).unwrap().unwrap();
         let Penetration::Bracket([lower, upper]) = depth else { panic!("{depth:?}") };
         assert!(lower <= 2.0 && 2.0 <= upper && upper <= lower + 0.001 / 8.0, "{depth:?}");
     }

@@ -1081,6 +1081,23 @@ fn penetration_decided(lower: f64, upper: f64, tol: f64) -> bool {
 /// an operand that is not a closed manifold solid, cancellation or failure to prepare the faces
 /// are reported separately.
 pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64, f64)> {
+    penetration_within(k, a, b, tol, MAX_PAIRS)
+}
+
+/// [`penetration`] halving and testing at most `pieces` pieces of each body's boundary (at most
+/// [`MAX_PAIRS`]). The certificates that need no search are always tried, and the bracket of a
+/// search cut short holds as any other: for a caller with a cheaper test for a pair they leave open.
+///
+/// # Errors
+///
+/// Those of [`penetration`].
+pub fn penetration_within(
+    k: &mut Kernel,
+    a: &Brep,
+    b: &Brep,
+    tol: f64,
+    pieces: usize,
+) -> Result<(f64, f64)> {
     const OP: &str = "query::contact::penetration";
     if !(tol.is_finite() && tol > 0.0) {
         return Err(SolidError::invalid_input(
@@ -1224,6 +1241,7 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
         tol,
         ceiling,
         0.0,
+        pieces,
     )?;
     let b_depth = directed_penetration(
         k,
@@ -1236,6 +1254,7 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
         tol,
         ceiling,
         a_depth.0,
+        pieces,
     )?;
     Ok((b_depth.0, a_depth.1.max(b_depth.1)))
 }
@@ -1616,6 +1635,7 @@ fn directed_penetration(
     tol: f64,
     ceiling: f64,
     mut best: f64,
+    pieces: usize,
 ) -> Result<(f64, f64)> {
     // A witness beyond the caller's threshold must lie outside the classification band.
     let class_tol = brep_zone_tol_3d(k, target, SmallTopoType::NormalSize).min(tol * 0.25);
@@ -1643,7 +1663,8 @@ fn directed_penetration(
             });
         }
     }
-    let mut tested = 0;
+    // Every search here ends at `MAX_PAIRS`: a smaller allowance starts nearer it.
+    let mut tested = MAX_PAIRS.saturating_sub(pieces);
     while let Some(DepthPiece { face, piece, upper }) = heap.pop() {
         k.check_cancelled("query::contact::penetration")?;
         if penetration_decided(best, upper, tol) || tested >= MAX_PAIRS {

@@ -828,8 +828,17 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes
-/// separation from shallow overlap before moving either solid.
-pub fn penetration_at(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f64; 4]; 4], tol: f64, remaining: &mut usize) -> Result<Penetration> {
+/// separation from shallow overlap before moving either solid. At most `pieces` pieces of each
+/// boundary are searched (`usize::MAX`: the kernel's own cap); the bracket may then stay open.
+pub fn penetration_at(
+    a: &Body,
+    a_frame: &[[f64; 4]; 4],
+    b: &Body,
+    b_frame: &[[f64; 4]; 4],
+    tol: f64,
+    pieces: usize,
+    remaining: &mut usize,
+) -> Result<Penetration> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(KernelError::Invalid("contact tolerance must be finite and positive".into()));
     }
@@ -851,7 +860,7 @@ pub fn penetration_at(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f
     }
     let a = crate::transform_matrix(a, a_frame)?;
     let b = crate::transform_matrix(b, b_frame)?;
-    let depth = penetration(&a, &b, tol, remaining)?;
+    let depth = penetration(&a, &b, tol, pieces, remaining)?;
     // Boundary depth changes by at most the unrepresented translation.
     if let Penetration::Bracket([lo, hi]) = depth
         && rounding > 0.0
@@ -865,11 +874,11 @@ pub fn penetration_at(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f
 
 /// Deepest penetration of either boundary inside the other body, on the trimmed faces.
 /// The caller interprets the returned bracket at its tolerance. A mesh body returns an error.
-pub(crate) fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
+pub(crate) fn penetration(a: &Body, b: &Body, tol: f64, pieces: usize, remaining: &mut usize) -> Result<Penetration> {
     crate::guard("penetration", || {
         if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
             && ha.backend() == hb.backend()
-            && let Some(answer) = ha.penetration(hb, tol, remaining).transpose().map_err(|e| match e {
+            && let Some(answer) = ha.penetration(hb, tol, pieces, remaining).transpose().map_err(|e| match e {
                 BackendError::Cancelled(message) => KernelError::Stopped(message),
                 e => KernelError::from(e),
             })?
@@ -879,7 +888,7 @@ pub(crate) fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -
         let (Some(a), Some(b)) = (exact_body(a)?, exact_body(b)?) else {
             return Err(KernelError::Failed("penetration requires two B-rep bodies".into()));
         };
-        match a.0.penetration(&b.0, tol, remaining) {
+        match a.0.penetration_within(&b.0, tol, pieces, remaining) {
             Ok(Some((lower, upper))) => Ok(Penetration::Bracket([lower, upper])),
             Ok(None) => Ok(Penetration::Undecided),
             Err(solidcore_ops::Error::OutOfFuel { .. }) => Ok(Penetration::WorkLimit),

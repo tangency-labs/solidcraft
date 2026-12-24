@@ -540,7 +540,7 @@ fn collide_set(
             let tol = 1e-4 * ba.size().max(bb.size()).max(1.0);
             #[cfg(test)]
             let before = *depth_work_left;
-            let depth = solidcraft_kernel::penetration_at(ba, fa, bb, fb, tol, depth_work_left);
+            let depth = solidcraft_kernel::penetration_at(ba, fa, bb, fb, tol, usize::MAX, depth_work_left);
             if cancelled() {
                 return Err(crate::EngineError::Cancelled("contact.check".into()));
             }

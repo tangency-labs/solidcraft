@@ -904,9 +904,10 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Greatest depth that either body's boundary reaches inside the other body.
+    /// Search at most `pieces` pieces of each boundary (`usize::MAX`: as many as the kernel would).
     /// Charge the search against `remaining` and name exhaustion in the answer.
     /// The outer `None` leaves the budget to the router to read the records.
-    fn penetration(&self, _other: &dyn HeldBody, _tol: f64, _remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
+    fn penetration(&self, _other: &dyn HeldBody, _tol: f64, _pieces: usize, _remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
         None
     }
 

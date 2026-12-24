@@ -12,6 +12,7 @@ use solidcraft_geom::prelude::*;
 
 use super::{four_bar, meet, occ, part, pin, run};
 use crate::Session;
+use crate::cmd::motion::contact_sweep::counts;
 
 /// A part made of one box (`size` from `corner`) in a new component.
 fn block(s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]) {
@@ -163,6 +164,122 @@ fn find_limits_stops_a_slider_at_the_wall_it_touches() {
     let (min, _, min_by, _) = limits(&r);
     assert!(by_parts(&min_by, "Wall:1", "Slide:1"), "{r}");
     assert!((-SLIDE_STOP..=0.0).contains(&min), "{r}");
+}
+
+/// A 20 × 20 × 5 block on a slider along `axis`, its foot at height `z` on a 100 × 40 × 10 plate with a
+/// wall across its end at x = 90. Resting (`z` = 10) no plane parts the two: the wall stands beside the
+/// block. With `hole`, a hole through the plate under the block's way.
+fn block_on_a_walled_plate(z: f64, axis: [f64; 3], hole: bool) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Plate", [0.0, 0.0, 0.0], [100.0, 40.0, 10.0]);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 10, "corner": [90, 0, 10], "operation": "join"}));
+    if hole {
+        run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "diameter": 8}));
+    }
+    block(&mut s, "Block", [20.0, 10.0, z], [20.0, 20.0, 5.0]);
+    let at = json!({"occurrence": 0, "point": [30, 20, 10], "z": axis});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Plate", "b": "Block", "at": at, "name": "Rail"}));
+    s
+}
+
+/// The block's end is 50 mm from the wall. Each position took a depth search to the kernel's cap of
+/// 65,536 pieces, over a second, before the shared volume decided it (#36789): 43 s for Find Limits.
+#[test]
+fn a_block_resting_beside_a_wall_slides_to_it_without_searching_its_depth_in_full() {
+    let mut s = block_on_a_walled_plate(10.0, [1.0, 0.0, 0.0], false);
+    counts::take_depth_work();
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 60, "step": 10}));
+    let work = counts::take_depth_work();
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(by_parts(&r["stopped_by"], "Plate:1", "Block:1") && r["budget_ran_out"].is_null(), "{r}");
+    assert!((49.99..=50.001).contains(&num(&r["stopped_at"])), "{r}");
+    // The plate's faces are all flat, those the wall was joined to as well.
+    assert_eq!(num(&r["gap_tolerance_mm"]), 0.0, "{r}");
+    assert!(work < 65_536, "about 20 positions took {work}");
+
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 10}));
+    let work = counts::take_depth_work();
+    let (_, max, _, max_by) = limits(&r);
+    assert!(by_parts(&max_by, "Plate:1", "Block:1") && (49.99..=50.001).contains(&max), "{r}");
+    assert!(work < 2 * 65_536, "both ways took {work}");
+}
+
+/// The same beside a hole's curved wall, as far as the block stays clear of the wall.
+#[test]
+fn a_block_sliding_over_a_hole_beside_a_wall_is_not_searched_in_full() {
+    let mut s = block_on_a_walled_plate(10.0, [1.0, 0.0, 0.0], true);
+    counts::take_depth_work();
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 40, "step": 10}));
+    let work = counts::take_depth_work();
+    assert!(r["stopped_by"].is_null() && r["touching_at_start"].as_array().map(Vec::len) == Some(1), "{r}");
+    assert!(work < 65_536, "6 positions took {work}");
+}
+
+/// With a hole in the plate the pair is curved, and still stops at the wall: only the positions a
+/// little way into it, within what a mesh may be off, are searched in full.
+#[test]
+fn a_block_sliding_over_a_hole_beside_a_wall_stops_at_it() {
+    let mut s = block_on_a_walled_plate(10.0, [1.0, 0.0, 0.0], true);
+    counts::take_depth_work();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 10}));
+    let work = counts::take_depth_work();
+    let (_, max, _, max_by) = limits(&r);
+    assert!(by_parts(&max_by, "Plate:1", "Block:1") && (49.98..=50.001).contains(&max), "{r}");
+    assert!(work < 12 * 65_536, "{work}");
+}
+
+/// With the hole's wall deleted the plate is an open shell of flat faces, whose round rims its mesh cuts
+/// short: it is not exact, however flat its faces.
+#[test]
+fn an_open_shell_of_flat_faces_with_round_rims_keeps_the_meshes_allowance() {
+    let mut s = block_on_a_walled_plate(25.0, [1.0, 0.0, 0.0], true);
+    run(&mut s, "component.activate", json!({"component": "Plate"}));
+    run(&mut s, "face.delete", json!({"faces": [[49, 20, 5]], "heal": false}));
+    assert!(s.model.state().bodies_by_name().values().any(|b| b.body.is_surface()), "the plate is open");
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 10, "step": 10}));
+    assert!(r["stopped_by"].is_null() && num(&r["gap_tolerance_mm"]) > 0.05, "{r}");
+}
+
+/// A plate of 156 flat faces and no wall: the plane between the two answers at once, before any search, so
+/// no volume is worked out however many faces there are.
+#[test]
+fn a_block_sliding_over_a_plate_of_pockets_makes_no_intersection() {
+    let mut s = Session::default();
+    block(&mut s, "Plate", [0.0, 0.0, 0.0], [100.0, 40.0, 10.0]);
+    for i in 0..10 {
+        for j in 0..3 {
+            let corner = [3.0 + 10.0 * f64::from(i), 5.0 + 12.0 * f64::from(j), 5.0];
+            run(&mut s, "solid.box", json!({"length": 5, "width": 6, "height": 5, "corner": corner, "operation": "cut"}));
+        }
+    }
+    block(&mut s, "Block", [20.0, 10.0, 10.0], [20.0, 20.0, 5.0]);
+    let at = json!({"occurrence": 0, "point": [30, 20, 10], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Plate", "b": "Block", "at": at, "name": "Rail"}));
+    counts::take_intersected();
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 60, "step": 20}));
+    assert!(r["stopped_by"].is_null() && r["touching_at_start"].as_array().map(Vec::len) == Some(1), "{r}");
+    assert_eq!(counts::take_intersected(), 0, "{r}");
+}
+
+/// Resting on the plate, the block still stops at once going down into it.
+#[test]
+fn a_block_resting_beside_a_wall_does_not_sink_into_its_plate() {
+    let mut s = block_on_a_walled_plate(10.0, [0.0, 0.0, 1.0], false);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 5, "refine": 1e-5}));
+    let (min, _, min_by, _) = limits(&r);
+    assert!(by_parts(&min_by, "Plate:1", "Block:1") && (-0.001..=0.0).contains(&min), "{r}");
+}
+
+/// Sunk 2 mm into the plate at the start, that depth is still searched in full and reported; going
+/// deeper stops the block at once, and lifting it out does not.
+#[test]
+fn a_block_sunk_beside_a_wall_still_reports_its_depth() {
+    let mut s = block_on_a_walled_plate(8.0, [0.0, 0.0, 1.0], false);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 5, "refine": 0.5}));
+    let depth = num(&r["overlapping_at_start"][0]["depth_mm"]);
+    assert!((1.9..=2.0 + 1e-9).contains(&depth), "{r}");
+    let (min, _, min_by, max_by) = limits(&r);
+    assert!(by_parts(&min_by, "Plate:1", "Block:1") && (-0.5..=0.0).contains(&min) && max_by == "range", "{r}");
 }
 
 /// A limit stops the door well short of `to`: the samples are still as fine as the motion up to
