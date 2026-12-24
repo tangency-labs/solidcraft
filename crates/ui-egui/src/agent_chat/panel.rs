@@ -1498,7 +1498,10 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                                         view,
                                         ui,
                                         focused && input_enabled,
-                                        tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                        &crate::tool_modifiers::mac_key_names(
+                                            ui.ctx(),
+                                            tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                        ),
                                     )
                                 })
                                 .inner
@@ -3451,7 +3454,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
             ui.horizontal(|ui| {
                 if busy {
                     let b = ui_kit::button(ui, tr!("ui.agent_chat_send_now"), ui_kit::Button::Normal)
-                        .backing_on_hover_text(tr!("ui.agent_chat_send_now_tip"));
+                        .backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), tr!("ui.agent_chat_send_now_tip")));
                     solidcraft_ui_registry::publish_handle("agent_chat:send_now", b.rect.center());
                     send_now_clicked = can_send && b.clicked();
                 } else {
