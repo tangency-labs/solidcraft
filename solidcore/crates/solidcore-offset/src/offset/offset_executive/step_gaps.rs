@@ -2932,39 +2932,99 @@ enum Held {
     Two,
 }
 
-/// The share of a corner edge's length in parameter under which a span is a trace's first
-/// steps ([`without_short_spans`]), as for the trims dropped from a trace.
+/// The share of a corner edge's length in parameter under which its first and last spans are a
+/// trace's first steps ([`with_long_ends`]), as for the trims dropped from a trace.
 const SHORT_SPAN: f64 = 1e-3;
 
-/// `curve` refitted within `room` with no span under [`SHORT_SPAN`] of its interval; `None`
-/// where it holds none, or where it does not refit
-/// ([`refit_trace`](crate::intersect::trace_refit::refit_trace)).
+/// `curve`, a chain of cubics as an intersection is traced, with the spans within
+/// [`SHORT_SPAN`] of its interval from either end replaced by one cubic up to the next joint:
+/// the cubic through the chain's points at that stretch's ends and thirds. `None` where neither
+/// end holds a joint that near, the curve is no such chain, or the cubic leaves the chain by
+/// more than `room`, measured at the replaced joints and midway between them.
 ///
 /// # Errors
 ///
-/// Those of the knot query and of the refit.
-fn without_short_spans(kernel: &Kernel, curve: &Curve, room: f64) -> Result<Option<BSplineCurve>> {
-    use crate::intersect::trace_refit::{refit_trace, TraceMember};
-    let CurveKind::BSpline(dense) = curve.kind() else {
-        return Ok(None);
-    };
-    let floor = SHORT_SPAN * dense.natural_interval().length();
-    let (knots, _) = dense.knots(None)?;
-    let short = knots
-        .iter()
-        .zip(knots.iter().skip(1))
-        .any(|(a, b)| b - a < floor);
-    if !short {
+/// Those of the evaluations.
+fn with_long_ends(curve: &BSplineCurve, room: f64) -> Result<Option<BSplineCurve>> {
+    use crate::nurbs::math::CPoint;
+    if curve.is_rational()? || curve.degree()? != 3 {
         return Ok(None);
     }
-    let Some(fit) = refit_trace(kernel, &[TraceMember::Space(curve)], room, floor)? else {
+    let (at, times) = curve.knots(None)?;
+    let (polygon, _) = curve.control_polygon()?;
+    let (Some(&first), Some(&last)) = (at.first(), at.last()) else {
         return Ok(None);
     };
-    let within = fit.bounds.first().is_some_and(|&bound| bound <= room);
-    Ok(match fit.curves.first().map(Curve::kind) {
-        Some(CurveKind::BSpline(fit)) if within => Some(fit.clone()),
-        _ => None,
-    })
+    let inner = times.get(1..times.len().saturating_sub(1));
+    if inner.is_none_or(|inner| inner.iter().any(|&n| n != 3)) {
+        return Ok(None);
+    }
+    if polygon.len() + 2 != 3 * at.len() {
+        return Ok(None);
+    }
+    let floor = SHORT_SPAN * (last - first);
+    // the first joint past the short steps at the start, and the last one before those at the end
+    let from = at.iter().position(|&t| t - first >= floor).unwrap_or(0);
+    let to = at.iter().rposition(|&t| last - t >= floor).unwrap_or(0);
+    let ends_at = at.len().saturating_sub(1);
+    if from > to || (from <= 1 && to + 1 >= ends_at) {
+        return Ok(None);
+    }
+    // the inner control points of the cubic over the joints `i..=j`
+    let one_span = |i: usize, j: usize| -> Result<Option<[Point3; 2]>> {
+        let (Some(&t0), Some(&t1), Some(joints)) = (at.get(i), at.get(j), at.get(i..=j)) else {
+            return Ok(None);
+        };
+        let point = |s: f64| curve.evaluate_point(t0 + s * (t1 - t0));
+        let (p0, a, b, p3) = (
+            point(0.0)?,
+            point(1.0 / 3.0)?,
+            point(2.0 / 3.0)?,
+            point(1.0)?,
+        );
+        let q1 = (a * 18.0 - b * 9.0 - p0 * 5.0 + p3 * 2.0) / 6.0;
+        let q2 = (b * 18.0 - a * 9.0 - p3 * 5.0 + p0 * 2.0) / 6.0;
+        for (&x, &y) in joints.iter().zip(joints.iter().skip(1)) {
+            for t in [x, 0.5 * (x + y)] {
+                let s = (t - t0) / (t1 - t0);
+                let r = 1.0 - s;
+                let new = p0 * (r * r * r)
+                    + q1 * (3.0 * r * r * s)
+                    + q2 * (3.0 * r * s * s)
+                    + p3 * (s * s * s);
+                if new.distance(curve.evaluate_point(t)?) > room {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some([q1, q2]))
+    };
+    let (Some(head), Some(tail)) = (one_span(0, from)?, one_span(to, ends_at)?) else {
+        return Ok(None);
+    };
+    let (Some(kept), Some(&start), Some(&end)) = (
+        polygon.get(3 * from..=3 * to),
+        polygon.first(),
+        polygon.last(),
+    ) else {
+        return Ok(None);
+    };
+    let points = [start]
+        .into_iter()
+        .chain(head)
+        .chain(kept.iter().copied())
+        .chain(tail)
+        .chain([end])
+        .map(CPoint::from_point)
+        .collect();
+    let joints = at.get(from..=to).unwrap_or_default();
+    let knots = [first; 4]
+        .into_iter()
+        .chain(joints.iter().flat_map(|&t| [t; 3]))
+        .chain([last; 4])
+        .collect();
+    let nurb = crate::nurbs::crv_basic::Curve::new(points, 3, knots)?;
+    Ok(Some(BSplineCurve::from_nurb(nurb, 3, false)))
 }
 
 /// The parameter to split the joined `curve` at near `param`, the nearest point of `joint`
@@ -4244,7 +4304,7 @@ impl OffsetExecutive {
                 )?;
             }
         }
-        self.refit_corner_edges(kernel, original, b, tol, notifications)?;
+        self.lengthen_corner_edge_ends(kernel, original, b, tol, notifications)?;
         // (#31521) the arcs closed to a point
         arcs.retain(|(_, ends)| ends.iter().all(|v| plans.contains_key(v)));
         let arcs: BTreeSet<EdgeId> = arcs.into_iter().map(|(arc, _)| arc).collect();
@@ -4288,16 +4348,15 @@ impl OffsetExecutive {
         Ok(segments)
     }
 
-    /// (#37063) The edges at each corner of `corner_sections` whose curve holds a span under
-    /// [`SHORT_SPAN`] of its length, refitted without one, within a quarter of `tol`. They are
-    /// intersections as traced, whose first steps are tiny: the check reads the control points
-    /// there, and those of the trims dropped from them, as kinks. A curve that does not refit
-    /// stays.
+    /// (#37063) The edges at each corner of `corner_sections` with one cubic in place of the
+    /// tiny steps their curves start or end with ([`with_long_ends`]), within a quarter of
+    /// `tol`. The edges are intersections as traced, and the check reads the control points of
+    /// those steps, and of the trims dropped from them, as kinks.
     ///
     /// # Errors
     ///
-    /// Those of the topology queries, the refit and the edge's edit.
-    fn refit_corner_edges(
+    /// Those of the topology queries, the evaluations and the edge's edit.
+    fn lengthen_corner_edge_ends(
         &self,
         kernel: &mut Kernel,
         original: &Brep,
@@ -4328,9 +4387,12 @@ impl OffsetExecutive {
                 let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
                     continue;
                 };
-                if let Some(fit) = without_short_spans(kernel, &trimmed, 0.25 * tol)? {
-                    let ivl = fit.natural_interval();
-                    set_edge_curve(kernel, b, e, fit, notifications)?;
+                let CurveKind::BSpline(traced) = trimmed.kind() else {
+                    continue;
+                };
+                if let Some(curve) = with_long_ends(traced, 0.25 * tol)? {
+                    let ivl = curve.natural_interval();
+                    set_edge_curve(kernel, b, e, curve, notifications)?;
                     edge::set_interval(b, e, &ivl)?;
                 }
             }
