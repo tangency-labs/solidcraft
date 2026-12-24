@@ -6996,6 +6996,46 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
     }
 }
 
+/// The half-disc has area pi*r^2/2 and centroid radius g + 4*r/(3*pi).
+/// Pappus therefore gives 4*pi*r^3/3 + pi^2*r^2*g, independent of placement.
+#[test]
+fn revolve_half_disc_near_axis_is_translation_invariant() {
+    rig_fixes();
+    for origin in [[0.0; 3], [1000.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for gap in [0.00002, 0.00003, 0.0001] {
+            let [x, y, z] = origin;
+            let radius = 15.0;
+            let profile = vec![
+                Curve::Arc {
+                    center: [x + gap, y, z + radius],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [0.0, 0.0, -1.0],
+                    radius,
+                    start: 0.0,
+                    end: PI,
+                },
+                line([x + gap, y, z + 2.0 * radius], [x + gap, y, z]),
+            ];
+            let body = revolve(&profile, origin, Z, TAU, true)
+                .unwrap_or_else(|e| panic!("origin={origin:?}, gap={gap}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "origin={origin:?}, gap={gap}: {}",
+                report.text
+            );
+            assert!(body.is_manifold_solid().unwrap());
+            assert_eq!(body.solid_count().unwrap(), 1);
+            let expected = 4.0 * PI * radius.powi(3) / 3.0 + PI * PI * radius * radius * gap;
+            let volume = body.volume(1e-7).unwrap();
+            assert!(
+                rel(volume, expected) < 1e-9,
+                "origin={origin:?}, gap={gap}: volume={volume}, expected={expected}"
+            );
+        }
+    }
+}
+
 /// Moving all sections of a loft together by any rigid translation must produce the exact same
 /// solid (same volume and surface area), including mixed non-rational (square) and rational
 /// (circle) sections (#33625).
