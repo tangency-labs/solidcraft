@@ -367,8 +367,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 }
                 // Two faces whose offsets are measured apart at a corner (#37063). Only once no certified
                 // run follows: it draws the faces' extensions its own way, and can close a gap the fast
-                // run measured open (a thin wall of a rectangle-to-circle loft).
-                Some(f) if gap_left_open(&f).is_some() => gap_refusal(thickness, &f, first, |t| attempt(t).is_ok()),
+                // run measured open (a thin wall of a rectangle-to-circle loft). A live preview's fast
+                // run says so too: its certified pass comes later.
+                Some(f) if gap_left_open(&f).is_some() => {
+                    if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                        crate::rigor::worded_by_rigor();
+                    }
+                    gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
+                }
                 Some(f) if shell_may_be_thinner(&f) => {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
