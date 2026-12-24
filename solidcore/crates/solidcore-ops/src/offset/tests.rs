@@ -12214,12 +12214,8 @@ mod drafts {
         }
     }
 
-    /// An obround 18 between its round ends' axes, r 6, extruded from z = -4 to 4, and a rib
-    /// 3 thick (z from -1.5 to 1.5) joined to its flat y = -6 over the flat's whole length,
-    /// out to y = -30: the rib's ends x = -9 and x = 9 stand on the lines where the flat runs
-    /// into the rounds, and the flat is two faces, one on each side of the rib. The body moved
-    /// by `at`.
-    fn obround_with_a_rib_over_its_flat(at: [f64; 3]) -> crate::Body {
+    /// An obround 18 between its round ends' axes, r 6, extruded from z = -4 to 4.
+    fn obround() -> crate::Body {
         use crate::prism::extrude_planar_regions;
         use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         let v = |x: f64, y: f64| Vec2::new(x, y);
@@ -12245,9 +12241,16 @@ mod drafts {
             outer: Loop2 { segs },
             holes: vec![],
         };
-        let slab = extrude_planar_regions(&Plane::XY, &[region], -4.0, 4.0).unwrap();
+        extrude_planar_regions(&Plane::XY, &[region], -4.0, 4.0).unwrap()
+    }
+
+    /// [`obround`] with a rib 3 thick (z from -1.5 to 1.5) joined to its flat y = -6 over the
+    /// flat's whole length, out to y = -30: the rib's ends x = -9 and x = 9 stand on the lines
+    /// where the flat runs into the rounds, and the flat is two faces, one on each side of the
+    /// rib. The body moved by `at`.
+    fn obround_with_a_rib_over_its_flat(at: [f64; 3]) -> crate::Body {
         let rib = make_box([-9.0, -30.0, -1.5], [18.0, 25.0, 3.0]).unwrap();
-        let b = crate::boolean::boolean(slab, rib, crate::BooleanOp::Union)
+        let b = crate::boolean::boolean(obround(), rib, crate::BooleanOp::Union)
             .unwrap()
             .unwrap();
         b.transform(&crate::affine::translation(at).unwrap())
@@ -12347,6 +12350,38 @@ mod drafts {
         let figure = PI * (288.0 + 128.0 * t * t / 3.0) + 1728.0 + 1296.0
             - (s_of(r(-4.0)) - s_of(r(-1.5))) / t;
         assert!((figure - 3_926.534_477_772_3).abs() < 1e-8, "{figure}");
+    }
+
+    /// [`obround`] with a groove 3 wide and 3 deep cut into its flat where the rib of
+    /// [`obround_with_a_rib_over_its_flat`] stands, one half of the flat not picked: past the
+    /// groove's end the drafted round stands out beyond the kept half, and the groove's side,
+    /// which faces the other way there, cannot cover the step. The corner of the rib is not
+    /// this one's, so the draft is refused as before, and the body is left as it was.
+    #[test]
+    fn a_flat_split_by_a_groove_does_not_take_the_ribs_corner() {
+        all_fixes();
+        let tool = make_box([-9.0, -9.0, -1.5], [18.0, 6.0, 3.0]).unwrap();
+        let b = crate::boolean::boolean(obround(), tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let counts = b.counts().unwrap();
+        assert_eq!(counts, [12, 26, 16]);
+        let before = volume(&b);
+        let o = order(&b);
+        let picked = [
+            [15.0, 0.0, 0.0],
+            [-15.0, 0.0, 0.0],
+            [0.0, 6.0, 0.0],
+            [0.0, -6.0, 3.0],
+        ]
+        .map(|p| super::through(&b, &o, p));
+        let refused = draft(&b, &o, &picked, [0.0; 3], Z, Z, PI / 180.0).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("beside a tangent edge whose new faces now cross"),
+            "{refused:?}"
+        );
+        assert_eq!(b.counts().unwrap(), counts);
+        assert!(rel(volume(&b), before) < 1e-15);
     }
 
     /// solidcraft#33729 (found by SCX's truth catalogue, brett19): the block 20 x 20 x 10 with a
