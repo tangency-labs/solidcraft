@@ -5288,7 +5288,7 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
                     let on = |c: PointClass| c == PointClass::OnBoundary;
                     assert!(
                         on(t.classify_point(at).unwrap()) || on(b.classify_point(at).unwrap()),
-                        "{deg}° {call}: {at:?} is no operand's vertex"
+                        "{deg}° {call}: {at:?} is on no operand's boundary"
                     );
                 }
                 // the kernel's own refusals of this family (#35904) leave the tube as it was

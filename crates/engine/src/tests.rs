@@ -2484,6 +2484,7 @@ mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_copies_saved;
+mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;

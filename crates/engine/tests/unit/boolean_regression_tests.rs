@@ -8442,6 +8442,29 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
+/// #37969: two parallel cylinders of radius 450 and height 1390 that overlap by 1e-6 mm. Joined, one
+/// of them was lost without a word, as its only two vertices, its seam's, lie where the two touch. The
+/// common part is under 1e-6 * 0.06 * 1390 mm³, so the join holds twice pi * 450² * 1390 mm³, or it
+/// is refused and both stay.
+#[test]
+fn a_join_of_two_cylinders_that_barely_overlap_never_loses_one() {
+    let mut s = crate::session();
+    for (name, base) in [("A", [0.0, 0.0, 0.0]), ("B", [-736.0691666235471, -517.882399919245, 0.0])] {
+        s.execute(
+            "solid.cylinder",
+            &json!({"base": base, "axis": [0, 0, 1], "radius": 450.0, "height": 1390.0, "operation": "new", "body_name": name}),
+        )
+        .unwrap();
+    }
+    let joined = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    if let Err(e) = &joined {
+        assert!(e.to_string().contains("the union lost material"), "{e}");
+    }
+    let held: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    let want = 2.0 * std::f64::consts::PI * 450.0 * 450.0 * 1390.0;
+    assert!((held - want).abs() < 1e-6 * want, "{held} mm³ of {want}, joined: {}", joined.is_ok());
+}
+
 /// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
 /// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
 /// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
