@@ -43,8 +43,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
 use crate::topology::edgeuse::p1 as eu;
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::{p2 as face, p4 as face4};
-use crate::topology::{edge, vertex, Brep, BrepId, FaceId, RegionId, VertexId};
+use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId, RegionId, VertexId};
 
 const OP: &str = "offset::offset_executive::cavity::is_cavity_region";
 
@@ -412,13 +413,21 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// wall (a face of `body` not in `open`), or, where two walls meet at a concave edge or vertex,
 /// in the mitre the cavity's sharp corner leaves there beyond the arc a ball would roll. A
 /// point in such a mitre has its nearest point on each of the two walls on that edge or vertex,
-/// so the two nearest points are one. A point of `body` farther than `wall` from every wall,
-/// whose nearest points on two walls are never one, is therefore hollow in every correct
-/// shell. The points kept here pass both rules by a margin of [`CLEAR`] times the largest
+/// so the two nearest points are one, and between two planes it lies less than `wall` behind
+/// both. A point of `body` farther than `wall` from every wall, that is in no such mitre, is
+/// therefore hollow in every correct shell. The points kept here pass both rules by a margin of
+/// [`CLEAR`] times the largest
 /// tolerance at stake (`fit`, to which the offsets are made, and the tolerances of both bodies),
 /// and they count only where the classification puts them in material of `body` and in a void
 /// region of `cavity`, never on a boundary. A correct cavity has none, so it is never refused;
 /// the sampling only limits what is found.
+///
+/// The second rule is asked of two walls that meet along a concave edge ([`concave_pairs`]) and of
+/// no others (solidcraft#36213). A mitre is left only there, and a point in one has its nearest
+/// points on that edge's own two walls at one place, so that pair drops it whatever walls stand
+/// around. Two walls that go on smoothly or meet along a convex edge leave none, yet their nearest
+/// points fall together as well: a ball's zone a few hundredths wide lies between the two pieces of
+/// a round, and dropped every point of the body.
 ///
 /// The points: each wall (at most [`SAMPLED_WALLS`], spread evenly) gives its internal point and
 /// the points of a [`GRID`] by [`GRID`] grid over its UV box that classify inside it, each
@@ -460,7 +469,16 @@ pub(super) fn solid_where_hollow(
         Some(points) => points,
         None => stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?,
     };
-    let points = clear_of_walls(kernel, &mut body, &walls, points, wall + margin, margin)?;
+    let pairs = concave_pairs(kernel, &mut body, &walls)?;
+    let points = clear_of_walls(
+        kernel,
+        &mut body,
+        &walls,
+        &pairs,
+        points,
+        wall + margin,
+        margin,
+    )?;
     let mut in_body = BrepClassifier::of_brep(&body);
     let mut in_cavity = BrepClassifier::of_brep(cavity);
     let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
@@ -636,9 +654,104 @@ pub(super) fn points_along_rounds(
     Ok(points)
 }
 
-/// A wall's nearest point to a point, and how far behind the wall's plane that point lies, where
+/// Where along an edge [`concave_pairs`] reads its two walls, as parts of its interval.
+const ALONG: [f64; 5] = [0.05, 0.28, 0.5, 0.72, 0.95];
+
+/// The sine of the turn at an edge up to which [`concave_pairs`] takes two walls as going on
+/// smoothly, 0.1 degrees: the mitre there reaches less than 4e-7 of the wall past the arc.
+const SMOOTH: f64 = 1.745e-3;
+
+/// The pairs of `walls` that meet along an edge concave at one of its points [`ALONG`], or along
+/// one that cannot be read there: at a concave edge each wall runs, from the edge, to the outer
+/// side of the other.
+fn concave_pairs(
+    kernel: &Kernel,
+    body: &mut Brep,
+    walls: &[FaceId],
+) -> Result<Vec<(FaceId, FaceId)>> {
+    let mut pairs = Vec::new();
+    for e in bp1::edges(body, None)? {
+        kernel.check_cancelled(OP_SOLID)?;
+        // the edge's uses on the outer sides of the walls
+        let mut uses = Vec::new();
+        for u in edge::edgeuses(body, e, None, None)? {
+            let (Some(f), on) = (eu::face(body, u)?, eu::faceuse(body, u)?) else {
+                continue;
+            };
+            if walls.contains(&f) && on.is_some() && on == face::outer_faceuse(body, f)? {
+                uses.push((f, u));
+            }
+        }
+        for (i, &(f, u)) in uses.iter().enumerate() {
+            for &(g, w) in uses.iter().skip(i + 1) {
+                if f != g && !pairs.contains(&(f, g)) && !no_mitre(kernel, body, e, u, w)? {
+                    pairs.push((f, g));
+                    pairs.push((g, f));
+                }
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// Whether the walls of `u` and `w`, uses of edge `e` on their outer sides, go on smoothly or
+/// turn convexly at every point [`ALONG`] the edge. `false` where one cannot be read.
+fn no_mitre(
+    kernel: &Kernel,
+    body: &mut Brep,
+    e: EdgeId,
+    u: EdgeuseId,
+    w: EdgeuseId,
+) -> Result<bool> {
+    let span = edge::interval(body, e)?;
+    for part in ALONG {
+        let t = span.evaluate(part);
+        let options = BinormalOptions::default();
+        let (Some(a), Some(b)) = (
+            ignored(evaluate_binormal(kernel, body, u, t, false, &options))?,
+            ignored(evaluate_binormal(kernel, body, w, t, false, &options))?,
+        ) else {
+            return Ok(false);
+        };
+        let (over_b, over_a) = (a.binormal.dot(b.face_normal), b.binormal.dot(a.face_normal));
+        let flat_or_convex = over_a <= SMOOTH && over_b <= SMOOTH;
+        if !flat_or_convex {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `body` has a ball's zone between two pieces of a round: a face on a ball with one
+/// loop of two edges, as a dip in a variable round's radius leaves (solidcraft#36213).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(super) fn has_ball_zone(body: &Brep) -> Result<bool> {
+    for f in bp1::faces(body, None)? {
+        let on_ball = matches!(
+            body.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::BallPatch(_))
+        );
+        if !on_ball {
+            continue;
+        }
+        let Some(fu) = face::upward_faceuse(body, f)? else {
+            continue;
+        };
+        if let &[lu] = body.faceuse(fu)?.loopuses.as_slice() {
+            if eu::loopuse_edgeuses(body, lu)?.len() == 2 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A wall, its nearest point to a point, and how far behind the wall's plane that point lies, where
 /// the wall is a plane.
-type Foot = (Point3, Option<f64>);
+type Foot = (FaceId, Point3, Option<f64>);
 
 /// The normal of the planar face `f` of `body`, out of the body; `None` for another surface or
 /// where it has none.
@@ -654,9 +767,10 @@ fn plane_normal(kernel: &Kernel, body: &Brep, f: FaceId) -> Result<Option<Vec3>>
     Ok(ignored(face_normal_at_uv(kernel, body, f, uv, out))?.map(|n| n.value))
 }
 
-/// The `points` whose nearest point on every one of `walls` is at least `clear` away, and no
-/// two of whose nearest points lie within `margin` of each other in what can be a mitre: each
-/// wall's nearest point solved on the exact trimmed face. A point whose solve fails is dropped.
+/// The `points` whose nearest point on every one of `walls` is at least `clear` away, and whose
+/// nearest points on no two walls of `pairs` lie within `margin` of each other in what can be a
+/// mitre: each wall's nearest point solved on the exact trimmed face. A point whose solve fails is
+/// dropped.
 ///
 /// Two walls whose nearest point is one, on their common edge, leave a mitre beyond the arc about
 /// it. Between two planes the mitre ends on their offsets, so a point `clear` or more behind
@@ -666,6 +780,7 @@ fn clear_of_walls(
     kernel: &mut Kernel,
     body: &mut Brep,
     walls: &[FaceId],
+    pairs: &[(FaceId, FaceId)],
     points: Vec<Point3>,
     clear: f64,
     margin: f64,
@@ -687,14 +802,15 @@ fn clear_of_walls(
             };
             let foot = near.on_members;
             let depth = normal.map(|n| (foot - p).dot(n));
-            let apart = |&(other, other_depth): &Foot| {
-                other.distance(foot) > margin
+            let apart = |&(f, other, other_depth): &Foot| {
+                !pairs.contains(&(f, g))
+                    || other.distance(foot) > margin
                     || depth
                         .zip(other_depth)
                         .is_some_and(|(a, b)| a.max(b) >= clear)
             };
             if near.distance >= clear && feet.iter().all(apart) {
-                feet.push((foot, depth));
+                feet.push((g, foot, depth));
                 kept.push((p, feet));
             }
         }
