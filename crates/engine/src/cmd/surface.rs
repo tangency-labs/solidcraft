@@ -4326,6 +4326,29 @@ mod tests {
     /// only the four points picked on the rim, so a taller wall left them on no edge ("no edge at
     /// [5, 0, 3]"). It keeps the edges' names now and finds them where they are.
     #[test]
+    fn an_extension_follows_its_edge_through_a_parameter_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "z0", "expression": "0 mm"}));
+        for (name, offset) in [("S1", "z0"), ("S2", "z0+20"), ("S3", "z0+40")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [50, 8], [100, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}, {"sketch": "S3", "curves": ["s1"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[50, 8, 40]], "distance": "10 mm"}));
+        // At 40 mm the bottom edge lies where the top edge was picked.
+        for (z0, z) in [("20 mm", 20.0), ("40 mm", 40.0), ("0 mm", 0.0)] {
+            let r = run(&mut s, "parameters.change", json!({"name": "z0", "expression": z0}));
+            assert_eq!(r["errors"], json!([]), "z0 = {z0}: {r}");
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let bbox = &m["bodies"][0]["bbox"];
+            let (low, high) = (bbox["min"][2].as_f64().unwrap(), bbox["max"][2].as_f64().unwrap());
+            assert!((low - z).abs() < 1e-6 && (high - z - 50.0).abs() < 1e-6, "z0 = {z0}: {low} to {high}");
+        }
+    }
+
+    #[test]
     fn a_patch_on_picked_edges_follows_them_through_a_parameter_change() {
         let mut s = Session::default();
         run(&mut s, "parameters.add", json!({"name": "C", "expression": "3 mm"}));
