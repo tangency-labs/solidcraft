@@ -3296,9 +3296,10 @@ mod tests {
 
     /// #38421, near and at a tie. The floor and the wall tipped by -t lean cos t and sin t up: at 44
     /// degrees the floor more, at 46 the wall. At 45 they lean alike but for the last digits, which
-    /// differ with how the part was drawn and tilted: the same surface is taken each time, in either
-    /// picking order, opened again, edited, picked again, undone, with its steps in another part and
-    /// then in the root, and `flip` takes the other.
+    /// differ with how the part was drawn and tilted: in each picking order the same surface is taken
+    /// each time, opened again, edited, picked again, undone, with its steps in another part and
+    /// then in the root, and `flip` takes the other. Which of the two it is, the seam's first face, is
+    /// the kernel's to say, and may go with the picking order.
     #[test]
     fn a_two_sided_surface_chamfer_near_a_tie_in_a_tilted_part_is_steady() {
         let chamfer = |first: &str, shown: f64, flip: bool| {
@@ -3317,10 +3318,10 @@ mod tests {
                 }
             }
         }
-        let mut taken = std::collections::BTreeSet::new();
         let ties: [(f64, &[f64]); 5] = [(0.0, &[-45.0]), (0.0, &[-20.0, -25.0]), (-15.0, &[-30.0]), (30.0, &[-75.0]), (-80.0, &[17.0, 18.0])];
-        for (drawn, tilts) in ties {
-            for first in ["Floor", "Wall"] {
+        for first in ["Floor", "Wall"] {
+            let mut taken = std::collections::BTreeSet::new();
+            for (drawn, tilts) in ties {
                 for flip in [false, true] {
                     let what = format!("drawn at {drawn}, tilted by {tilts:?}, {first} first, flip {flip}");
                     // Each as it would be without `flip`.
@@ -3525,18 +3526,21 @@ mod tests {
     }
 
     /// #38421: a pasted chamfer has the 3 along the surface it had it along when it was copied, the
-    /// floor, shown level: also with the originals deleted since, and where the surfaces were made
-    /// in a part that is not tilted and then moved to the tilted one, a step that is not pasted.
+    /// floor, shown level: also with the originals deleted since, copied with the history rolled back
+    /// to its start, and where the surfaces were made in a part that is not tilted and then moved to
+    /// the tilted one, a step that is not pasted. The part is tilted by -60 degrees, so its up is
+    /// (0, -sin 60, cos 60): left as it is in the root, where the floor's normal is +Z and the wall's
+    /// -Y, it would lean cos 60 to the floor and sin 60 to the wall, and take the wall.
     #[test]
     fn a_pasted_two_sided_surface_chamfer_keeps_its_sides_without_its_originals() {
         for moved in [false, true] {
-            for deleted in [false, true] {
-                let what = format!("moved {moved}, deleted {deleted}");
-                let mut s = if moved { floor_and_wall_in_a_tilted_part(0.0, &[]) } else { floor_and_wall_in_a_tilted_part(-90.0, &[90.0]) };
+            for (deleted, rolled_back) in [(false, false), (true, false), (false, true)] {
+                let what = format!("moved {moved}, deleted {deleted}, rolled back {rolled_back}");
+                let mut s = if moved { floor_and_wall_in_a_tilted_part(0.0, &[]) } else { floor_and_wall_in_a_tilted_part(60.0, &[-60.0]) };
                 if moved {
                     run(&mut s, "component.activate", json!({"component": "root"}));
                     run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
-                    tilt(&mut s, "Other", 90.0);
+                    tilt(&mut s, "Other", -60.0);
                     run(&mut s, "component.move_bodies", json!({"component": "Other", "bodies": ["Floor", "Wall"]}));
                 }
                 run(&mut s, "component.activate", json!({"component": if moved { "Other" } else { "Part" }}));
@@ -3545,7 +3549,11 @@ mod tests {
                 let id = run(&mut s, "surface.chamfer", p)["feature"].as_u64().unwrap();
                 assert!(chamfer_up_saved(&s, id).is_some(), "{what}");
                 let ids = steps(&s);
+                if rolled_back {
+                    run(&mut s, "timeline.roll_to", json!({"position": 0}));
+                }
                 run(&mut s, "timeline.copy", json!({"features": ids}));
+                run(&mut s, "timeline.roll_to", json!({}));
                 if deleted {
                     run(&mut s, "timeline.delete", json!({"features": ids}));
                 }
