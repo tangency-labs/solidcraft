@@ -746,9 +746,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             // as it is. A lost link marks the dimensions on it lost; the others still read.
             let plane_status = status_words(s.doc.annotation_plane_status(&s.model, plane)).0;
             let now = plane_now(s, plane);
-            let sketch = &now.sketch;
             let scale = solidcraft_doc::display_units::unit_scale(&s.doc.units).0;
-            for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+            let saved = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
+            for (sketch, c) in saved.filter_map(|c| now.dimension(plane, &c.id)) {
                 let links = dimension_links(sketch, c);
                 let gone = now.is_lost(&c.id);
                 let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
@@ -795,9 +795,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// has. A lost link keeps its last geometry, so a lost dimension stays where it was.
 #[derive(Clone, Debug)]
 pub struct PlaneNow {
+    /// Without a dimension on an edge that is gone from a face projected whole: the face is found,
+    /// and its outline is read again without that edge. See [`PlaneNow::dimension`].
     pub sketch: solidcraft_sketch::Sketch,
-    /// The ids of the dimensions with a link that finds nothing now: its name does, or the placed
-    /// part it was picked on is gone.
+    /// The ids of the plane's dimensions with a link that finds nothing now (its name does, or the
+    /// placed part it was picked on is gone), and of those no longer in `sketch`.
     pub lost: Vec<String>,
 }
 
@@ -805,6 +807,16 @@ impl PlaneNow {
     /// Dimension `constraint` measures geometry the model no longer has.
     pub fn is_lost(&self, constraint: &str) -> bool {
         self.lost.iter().any(|c| c == constraint)
+    }
+
+    /// Dimension `constraint` of `plane` and the sketch it reads in: as found now, or as saved when
+    /// `sketch` no longer has it.
+    pub fn dimension<'a>(
+        &'a self,
+        plane: &'a AnnotationPlane,
+        constraint: &str,
+    ) -> Option<(&'a solidcraft_sketch::Sketch, &'a solidcraft_sketch::Constraint)> {
+        [&self.sketch, &plane.sketch].into_iter().find_map(|sketch| Some((sketch, sketch.constraints.iter().find(|c| c.id == constraint)?)))
     }
 }
 
@@ -831,12 +843,12 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     // picked on being deleted, is only marked, and keeps its last geometry.
     let marked = sketch.links.iter().filter(|l| l.lost).map(|l| l.id.as_str());
     let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).chain(marked).collect();
-    let lost = sketch
-        .constraints
-        .iter()
-        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())))
-        .map(|c| c.id.clone())
-        .collect();
+    let is_lost = |saved: &solidcraft_sketch::Constraint| match sketch.constraints.iter().find(|c| c.id == saved.id) {
+        Some(c) => dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())),
+        // What it measures went from an outline that is found again without it.
+        None => true,
+    };
+    let lost = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && is_lost(c)).map(|c| c.id.clone()).collect();
     PlaneNow { sketch, lost }
 }
 

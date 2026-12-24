@@ -1493,6 +1493,65 @@ fn a_diameter_on_a_frozen_link_gives_a_datum_axis_only_while_the_model_has_its_r
     }
 }
 
+/// #36558: a hole that goes from a face projected whole leaves the face, and its outline is read again
+/// without the hole. The diameter on it stays in the list with what it read, lost, and so is what is
+/// on that diameter; the other hole's still reads. A lost one can be deleted, as its fix says.
+#[test]
+fn a_diameter_on_a_face_projected_whole_stays_and_is_lost_when_its_hole_goes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    for (x, radius, name) in [(20, 6, "Left"), (60, 5, "Right")] {
+        let bore = json!({"radius": radius, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": name});
+        run(&mut s, "solid.cylinder", bore);
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"face": [40, 0, 25], "body": "Box"}]}));
+    let rim = |s: &Session, radius: f64| {
+        let round = |c: &&solidcraft_sketch::Curve| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { r, .. } if (r - radius).abs() < 1e-6);
+        s.doc.annotations.planes[0].sketch.curves.iter().find(round).unwrap().id.clone()
+    };
+    let mut frames = Vec::new();
+    for (curve, x, size) in [(rim(&s, 6.0), 20, "k1"), (rim(&s, 5.0), 60, "k2")] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [curve], "type": "diameter", "text_at": [x, 40]}));
+        let straight =
+            json!({"plane": plane, "controls": {"dimension": size}, "at": [x, 50], "characteristic": "straightness", "tolerance_mm": 0.05});
+        frames.push(run(&mut s, "annotation.frame.add", straight)["id"].clone());
+    }
+    let listed = |s: &mut Session| {
+        let listed = run(s, "annotation.list", json!({}));
+        let items = listed["items"].as_array().unwrap().iter();
+        items.map(|i| (i["id"].clone(), i["text"].as_str().unwrap().to_owned(), i["status"].as_str().unwrap().to_owned())).collect::<Vec<_>>()
+    };
+    let before = listed(&mut s);
+    let sizes: Vec<_> = before.iter().map(|(id, text, status)| (id.clone(), text.as_str(), status.as_str())).take(2).collect();
+    assert_eq!(sizes, [(json!("k1"), "Ø12", "ok"), (json!("k2"), "Ø10", "ok")]);
+    assert_eq!(
+        before.iter().skip(2).map(|(id, _, status)| (id.clone(), status.as_str())).collect::<Vec<_>>(),
+        [(frames[0].clone(), "ok"), (frames[1].clone(), "ok")]
+    );
+
+    run(&mut s, "timeline.delete", json!({"feature": "Left"}));
+    let with_left = |(id, text, _): &(Value, String, String)| {
+        let status = if *id == "k1" || *id == frames[0] { "lost" } else { "ok" };
+        (id.clone(), text.clone(), status.to_owned())
+    };
+    let after: Vec<_> = before.iter().map(with_left).collect();
+    assert_eq!(listed(&mut s), after, "the same four, two of them lost");
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let found: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap(), f["object"]["id"].clone())).collect();
+    assert_eq!(found, [("lost", json!("k1")), ("lost", frames[0].clone())], "{checked}");
+    // The hole back, both are found again.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(listed(&mut s), before);
+
+    run(&mut s, "timeline.delete", json!({"feature": "Left"}));
+    run(&mut s, "annotation.frame.delete", json!({"frame": frames[0]}));
+    assert_eq!(run(&mut s, "sketch.delete", json!({"sketch": plane, "entities": ["k1"]}))["deleted"], 1);
+    assert_eq!(listed(&mut s).into_iter().map(|(id, ..)| id).collect::<Vec<_>>(), [json!("k2"), frames[1].clone()]);
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    assert!(refused(&mut s, "sketch.delete", json!({"sketch": plane, "entities": ["k1"]})).contains("unknown sketch entity"));
+}
+
 /// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
 /// for a frame that fits and one that doesn't, and no finding.
 #[test]
