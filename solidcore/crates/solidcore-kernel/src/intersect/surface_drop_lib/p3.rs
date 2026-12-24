@@ -5944,14 +5944,16 @@ mod tests {
         assert!(dropped.max_drop_to_surf <= tol, "{dropped:?}");
     }
 
-    /// An edge that lies on the surface up to a corner and leaves it there keeps its near piece,
-    /// however far the rest goes: only the drop of a whole curve is spared (#31837). On the
+    /// An edge that lies on the surface up to a corner and leaves it there drops with a reach just
+    /// as without one, however far the rest goes: only the drop of a whole curve is spared
+    /// (#31837), and this one is dropped in pieces. The near piece is among them. On the
     /// cylinder of radius 10 about z the polyline runs up the generator at `(6, 8)` from z 5 to
     /// 15, then out to `(18, 24, 17)`, 30 from the axis, and up to z 25: 20 off the cylinder at
     /// its last corner, over the drop domain all the way.
     #[test]
     fn a_curve_partly_on_the_surface_keeps_its_near_piece_within_a_reach() {
         use crate::intersect::surface_drop_curve::beyond_reach;
+        use crate::intersect::surface_drop_lib::p1::DropAndTrim;
         use crate::surface::cone::Cone;
         let k = Kernel::default();
         let mut cylinder = Cone::new_cylinder_bounded(
@@ -5983,13 +5985,17 @@ mod tests {
         let dropped = cylinder
             .drop_and_trim_curve_within::<NoObject>(&k, None, &domain, &edge, &ivl, tol, reach)
             .unwrap();
-        assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
-        assert!(dropped.max_drop_to_surf <= tol, "{dropped:?}");
-        let near = dropped.uv_curves[0].natural_interval();
-        assert!(
-            near.min().abs() < 1e-9 && (near.max() - 1.0).abs() < 1e-9,
-            "{near:?}"
-        );
+        let plain = cylinder
+            .drop_and_trim_curve::<NoObject>(&k, &domain, &edge, &ivl, tol, true, true, None)
+            .unwrap();
+        assert_eq!(dropped.max_drop_to_surf, plain.max_drop_to_surf);
+        let pieces = |d: &DropAndTrim| -> Vec<(f64, f64)> {
+            let ivls = d.uv_curves.iter().map(Curve::natural_interval);
+            ivls.map(|i| (i.min(), i.max())).collect()
+        };
+        assert_eq!(pieces(&dropped), pieces(&plain));
+        let near = |&(from, to): &(f64, f64)| from.abs() < 1e-9 && (to - 1.0).abs() < 1e-9;
+        assert!(pieces(&dropped).iter().any(near), "{dropped:?}");
     }
 
     /// Guards the start's boundary state, which stays the walk's: a full re-drop of the start
