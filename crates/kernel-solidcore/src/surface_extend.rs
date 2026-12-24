@@ -2946,7 +2946,7 @@ fn law_up_to_tools(
         // The strip's sides start at the picked edges' ends; its far edge may end on any face, the
         // picked edge's own included (across a slot in one flat face).
         let tol = far_tolerance(body.size(), length);
-        let at_start = |p: Vec3| -> Result<bool> { Ok(starts.iter().flatten().any(|q| q.dist(p) <= tol)) };
+        let at_start = |_: &[usize], p: Vec3| -> Result<bool> { Ok(starts.iter().flatten().any(|q| q.dist(p) <= tol)) };
         if keeps_far_edge(&long, &(0..long.face_count()).collect(), &cut, tol, at_start)? {
             return Ok(None);
         }
@@ -3085,36 +3085,58 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
     }
 }
 
-/// [`keeps_far_edge`] of `long`, the faces `grown` of `body` continued. An edge that starts on one
-/// of those faces is the face's own or a side of its extension; another face of `body` says
-/// nothing, as the far edge may end on it (#38955).
+/// [`keeps_far_edge`] of `long`, the faces `grown` of `body` continued. An edge that starts on the
+/// face its own face was is that face's own or a side of its extension; any other face of `body`,
+/// one grown with it included, says nothing, as the far edge may end on it (#38955). An edge sewn
+/// over a gap keeps one face's curve, which may lie off the other face by more than `tol`: the ends
+/// of the face's own edges, as they are, are starts too.
 fn runs_past(body: &Body, long: &Body, grown: &[usize], cut: &Body, tol: f64) -> Result<bool> {
-    let on_grown = |p: Vec3| -> Result<bool> { Ok(body.faces_within(p, tol)?.iter().any(|(f, _)| grown.contains(f))) };
-    keeps_far_edge(long, &grown_in(long, grown)?, cut, tol, on_grown)
+    let r = body.record();
+    let origin = face_origins(long)?;
+    let mut corners: BTreeMap<usize, Vec<[Vec3; 2]>> = BTreeMap::new();
+    for &f in grown {
+        let own = edges_round(r, &BTreeSet::from([f]));
+        corners.insert(f, own.keys().map(|e| edge_ends(r, *e)).collect::<Result<_>>()?);
+    }
+    let at_start = |faces: &[usize], p: Vec3| -> Result<bool> {
+        let was: BTreeSet<usize> = faces.iter().filter_map(|f| origin.get(*f).copied()).collect();
+        if was.iter().filter_map(|f| corners.get(f)).flatten().flatten().any(|q| q.dist(p) <= tol) {
+            return Ok(true);
+        }
+        Ok(body.faces_within(p, tol)?.iter().any(|(f, _)| was.contains(f)))
+    };
+    keeps_far_edge(long, &grown_in(long, grown)?, cut, tol, at_start)
+}
+
+/// The edges round the faces `faces` of `r`, each with those of the faces it bounds.
+fn edges_round(r: &brep::Brep, faces: &BTreeSet<usize>) -> BTreeMap<usize, Vec<usize>> {
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &f in faces {
+        let Some(face) = r.faces.get(f) else { continue };
+        for l in &face.loops {
+            let brep::Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                out.entry(u.edge as usize).or_default().push(f);
+            }
+        }
+    }
+    out
 }
 
 /// Whether `cut`, the law strip or the extension `long` cut at a target, still holds part of its
 /// far edge (the target missed it there): a point of a far edge (an edge of `long`'s faces
-/// `faces` with neither end where the extension starts, as `at_start` tells) within `tol` of
-/// `cut`. `faces` are the faces that grew (a strip's every face, an extension's [`grown_in`]): a
-/// face that did not grow lies on the surface as it was, edges and all, so it holds no far edge.
-/// Only their edges are asked where they end, which may be a query over the surface's faces:
-/// asked of every edge of `long`, a sheet of many faces cost their square.
-fn keeps_far_edge(long: &Body, faces: &BTreeSet<usize>, cut: &Body, tol: f64, at_start: impl Fn(Vec3) -> Result<bool>) -> Result<bool> {
-    let r = long.record();
-    let edges: BTreeSet<usize> = faces
-        .iter()
-        .filter_map(|f| r.faces.get(*f))
-        .flat_map(|f| &f.loops)
-        .flat_map(|l| match l {
-            brep::Loop::Edges { edges } => edges.as_slice(),
-            brep::Loop::Vertex { .. } => &[],
-        })
-        .map(|u| u.edge as usize)
-        .collect();
-    for e in long.edges(tol)?.into_iter().filter(|e| edges.contains(&e.index)) {
+/// `faces` with neither end where the extension starts) within `tol` of `cut`. `at_start` tells
+/// whether an end of an edge is there, given those of `faces` the edge bounds. `faces` are the
+/// faces that grew (a strip's every face, an extension's [`grown_in`]): a face that did not grow
+/// lies on the surface as it was, edges and all, so it holds no far edge. Only their edges are
+/// asked where they end, which may be a query over the surface's faces: asked of every edge of
+/// `long`, a sheet of many faces cost their square.
+fn keeps_far_edge(long: &Body, faces: &BTreeSet<usize>, cut: &Body, tol: f64, at_start: impl Fn(&[usize], Vec3) -> Result<bool>) -> Result<bool> {
+    let edges = edges_round(long.record(), faces);
+    for e in long.edges(tol)? {
+        let Some(of) = edges.get(&e.index) else { continue };
         let (Some(a), Some(b)) = (e.points.first(), e.points.last()) else { continue };
-        if at_start(*a)? || at_start(*b)? {
+        if at_start(of, *a)? || at_start(of, *b)? {
             continue;
         }
         if e.points.iter().chain([&e.mid]).any(|p| cut.face_at(*p, 2.0 * tol).is_some()) {
@@ -4964,6 +4986,54 @@ mod tests {
         for opts in [with(ExtendMode::Natural, ExtendLimit::UpTo(&up_to), true), law(0.0, ExtendLimit::UpTo(&up_to))] {
             let out = extend_surface(&sheet, &[Vec3::new(10.0, 10.0, 0.0)], &opts).unwrap();
             assert!(rel(area(&out), want) < 1e-6, "{:?}: {} against {want}", opts.mode, area(&out));
+        }
+    }
+
+    /// Two faces grown at once, each past an edge of its own, up to one round wall (#38955): the lip as
+    /// in the test above, and a panel in the plane y = 0 whose edge at x = 23 is carried back to the
+    /// wall, which is at x = 22 there. The arc runs on 1 past the sheet at both sides. A strip tried 14
+    /// long has the lip's far corner at (24, 0, 0), on the panel, which grows too: the lip came out cut
+    /// off square there. The lip gains 240 and the segment as above, the panel 1 × 32.
+    ///
+    /// The panel is 32 × 32 from x = 23 to 55, 25 × 4 under it, and (60 + 25) / 2 × 4 on the floor.
+    #[test]
+    fn two_faces_grown_at_once_both_reach_a_round_wall() {
+        let side = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let outline = [[0.0, -20.0], [60.0, -20.0], [55.0, -16.0], [55.0, 20.0], [23.0, 20.0], [23.0, -12.0], [30.0, -12.0], [30.0, -16.0]];
+        let sheet = crate::stitch(&[&channel(), &flat_outline(&side, &outline)], 0.0).unwrap();
+        let was = 2200.0 + 1024.0 + 100.0 + 170.0;
+        assert!(rel(area(&sheet), was) < 1e-9, "{} against {was}", area(&sheet));
+        let r: f64 = (100.0 + 3.5 * 3.5) / 7.0;
+        let half = (11.0 / r).det_asin();
+        let arc = Seg2::Arc { center: Vec2::new(25.5 - r, 10.0), radius: r, start: -half, sweep: 2.0 * half };
+        let round = crate::extrude_sheet(&Plane::XY, &[vec![arc]], -13.0, 27.0).unwrap();
+        let up_to = SplitTool::Face { body: &round, face: 0 };
+        let at = [Vec3::new(10.0, 10.0, 0.0), Vec3::new(23.0, 0.0, 17.0)];
+        let out = extend_surface(&sheet, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&up_to), true)).unwrap();
+        let want = was + 240.0 + r * r * (10.0 / r).det_asin() - 10.0 * (r * r - 100.0).sqrt() + 32.0;
+        assert!(rel(area(&out), want) < 1e-6, "{} against {want}", area(&out));
+    }
+
+    /// A lip sewn over a gap of 1e-4 to a channel, y 0…2, reaches a wall 0.8 out: the edge they share
+    /// keeps the channel's curve, off the lip by more than the far edge is told by (1e-5 of the size,
+    /// 6.6, and the length together). It is still the lip's own edge, not a far edge the wall missed.
+    /// 2 (1 + 2 + 4 + 2 + 2 + 0.8) = 23.6.
+    #[test]
+    fn a_lip_sewn_over_a_gap_reaches_its_wall() {
+        let sheet = |z: f64, pts: &[[f64; 2]]| {
+            let chain: Vec<Seg2> = pts.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0][0], w[0][1]), b: Vec2::new(w[1][0], w[1][1]) }).collect();
+            crate::extrude_sheet(&Plane { origin: Vec3::new(0.0, 2.0, z), x: Vec3::X, y: Vec3::Z }, &[chain], 0.0, 2.0).unwrap()
+        };
+        let lip = sheet(1e-4, &[[0.0, 0.0], [1.0, 0.0]]);
+        let channel = sheet(0.0, &[[0.0, 0.0], [0.0, -2.0], [4.0, -2.0], [4.0, 0.0], [6.0, 0.0]]);
+        let sewn = crate::stitch(&[&lip, &channel], 3e-4).unwrap();
+        assert_eq!((sewn.face_count(), edges(&sewn)), (5, 16));
+        let line = Seg2::Line { a: Vec2::new(1.8, 0.0), b: Vec2::new(1.8, 2.0) };
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![line]], -0.5, 0.5).unwrap();
+        let up_to = SplitTool::Face { body: &wall, face: 0 };
+        for opts in [with(ExtendMode::Natural, ExtendLimit::UpTo(&up_to), true), law(0.0, ExtendLimit::UpTo(&up_to))] {
+            let out = extend_surface(&sewn, &[Vec3::new(1.0, 1.0, 1e-4)], &opts).unwrap();
+            assert!(rel(area(&out), 23.6) < 1e-6, "{:?}: {}", opts.mode, area(&out));
         }
     }
 
