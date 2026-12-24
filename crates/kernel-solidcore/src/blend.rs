@@ -1285,9 +1285,134 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 
 /// [`fillet_max`], with what the search found when nothing builds ([`FitSearch`]). `hint`: the
 /// largest radius the refusal of `radius` named ([`named_fit`]), tried first.
+///
+/// The largest radius that builds may be far wider than the faces beside the edges: its rounds touch
+/// neither, and cut across the body to leave a sliver of it (#38866: 20.36 on a 7 x 5 strip). Where
+/// the search ends on such rounds ([`cuts_across`]) the radius is the largest whose rounds stay on
+/// the faces on both sides of their edges, if one builds.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
-    attempts::run("app.fit.fillet_max", || largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn)))
+    let blend = |r: f64| fillet_turning(body, edges, r, turn);
+    attempts::run("app.fit.fillet_max", || {
+        let widest = largest_that_fits(radius, hint, blend)?;
+        let off = match &widest.found {
+            Some((r, rounded)) => cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
+            None => false,
+        };
+        if !off {
+            return Ok(widest);
+        }
+        let beside = largest_that_fits(radius, hint, |r| {
+            let rounded = blend(r)?;
+            match contact(body, edges, &rounded)? {
+                Some(Contact::BothSides) => Ok(rounded),
+                _ => Err(too_large("the round runs off the faces beside its edge")),
+            }
+        })?;
+        let tried = widest.tried + beside.tried;
+        let kept = if beside.found.is_some() { beside } else { widest };
+        Ok(FitSearch { tried, ..kept })
+    })
+}
+
+/// Whether `rounded`, the fillet of `edges` at the radius `r` that a search in steps of `step` ended
+/// on, only cuts across the body: none of its rounds touches a face ([`Contact::Off`]), nor would they
+/// a step smaller. Rounds that would are as wide as their faces, as near as the search comes to it
+/// (four that meet in a point over the middle of a square face), and leave a body to use.
+fn cuts_across(body: &Body, edges: &[Vec3], rounded: &Body, r: f64, step: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<bool> {
+    if contact(body, edges, rounded)? != Some(Contact::Off) {
+        return Ok(false);
+    }
+    // the search's own size, bit for bit
+    let under = ((r / step).round() - 1.0) * step;
+    if under <= 0.0 {
+        return Ok(false);
+    }
+    // built as the search builds its candidates
+    let smaller = solidcore_ops::with_estimated_sizes(|| crate::validation::validating(crate::Validation::EachStep, || blend(under)).0);
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
+    }
+    match smaller {
+        Ok(smaller) => Ok(contact(body, edges, &smaller)? == Some(Contact::Off)),
+        Err(_) => Ok(true),
+    }
+}
+
+/// Where the rounds of a fillet touch the body: where they run on smoothly into its faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Contact {
+    /// Nowhere: every contact line has left its face, and the rounds end on sharp edges alone.
+    Off,
+    /// Somewhere, though not every round on both sides of its edge.
+    Partly,
+    /// Every round on both sides of its edge.
+    BothSides,
+}
+
+/// Where the rounds of `edges` touch `body` in `rounded`, its fillet: read from the fillet's history
+/// (which faces are rounds, and which the body's own) and solidcore's exact test of a smooth edge
+/// ([`edges_within`]). A round that runs over the far edge of its face onto a face smooth with it
+/// touches that one, and one that meets the round of an edge it shares no vertex with touches it (two
+/// rounds as wide as half the face between them); the rounds of edges that run on into each other
+/// always join smoothly, which says nothing. An edge the test leaves undecided counts as smooth.
+/// `None` where it cannot be read.
+fn contact(body: &Body, edges: &[Vec3], rounded: &Body) -> Result<Option<Contact>> {
+    match read_contact(body, edges, rounded) {
+        Err(e) if cancelled() || matches!(e, KernelError::Stopped(_)) => Err(e),
+        read => Ok(read.ok().flatten()),
+    }
+}
+
+/// [`contact`]'s work.
+fn read_contact(body: &Body, edges: &[Vec3], rounded: &Body) -> Result<Option<Contact>> {
+    use crate::history::FaceOrigin;
+    let (was, now) = (Faces::of(body)?, Faces::of(rounded)?);
+    let Some(history) = rounded.history().filter(|h| h.faces.len() == now.rec.faces.len()) else { return Ok(None) };
+    let origins = |f: u32| history.faces.get(f as usize).map(|f| f.origins.as_slice()).unwrap_or_default();
+    // The edges a face of the result is the round of; none for a face of the body.
+    let rounds = |f: u32| -> BTreeSet<usize> {
+        let edge = |o: &FaceOrigin| if let FaceOrigin::Edge { operand: 0, edge } = o { Some(*edge) } else { None };
+        origins(f).iter().filter_map(edge).collect()
+    };
+    let ends = |e: usize| was.rec.edges.get(e).map(|x| x.vertices);
+    let apart = |e: usize, f: usize| matches!((ends(e), ends(f)), (Some(a), Some(b)) if e != f && !a.iter().any(|v| b.contains(v)));
+    let of: Vec<BTreeSet<usize>> = (0..now.rec.faces.len()).map(|f| u32::try_from(f).map(rounds).unwrap_or_default()).collect();
+    // Each edge of the result beside a round, with the round's edges and what it would touch there.
+    let mut beside: Vec<(usize, &BTreeSet<usize>, FaceOrigin)> = Vec::new();
+    for e in 0..now.rec.edges.len() {
+        let faces: Vec<u32> = now.faces_of(e).into_iter().collect();
+        let [a, b] = faces.as_slice() else { continue };
+        for (round, other) in [(*a, *b), (*b, *a)] {
+            let (Some(own), Some(others)) = (of.get(round as usize), of.get(other as usize)) else { continue };
+            let touches = !own.is_empty() && own.iter().all(|&e| others.iter().all(|&f| apart(e, f)));
+            // a face of several origins is one face
+            if let Some(face) = origins(other).iter().min().filter(|_| touches) {
+                beside.push((e, own, *face));
+            }
+        }
+    }
+    let asked: Vec<usize> = beside.iter().map(|(e, ..)| *e).collect::<BTreeSet<_>>().into_iter().collect();
+    let smooth: BTreeSet<usize> =
+        asked.iter().zip(edges_within(rounded, &asked, TANGENT)?).filter(|(_, s)| *s != Some(false)).map(|(e, _)| *e).collect();
+    let mut touched: std::collections::BTreeMap<usize, BTreeSet<FaceOrigin>> = std::collections::BTreeMap::new();
+    for (_, own, face) in beside.iter().filter(|(e, ..)| smooth.contains(e)) {
+        for &edge in *own {
+            touched.entry(edge).or_default().insert(*face);
+        }
+    }
+    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
+    // an edge a larger round took whole has no round to look at
+    let mut left = picked.iter().filter(|&&e| of.iter().any(|own| own.contains(&e))).peekable();
+    Ok(if left.peek().is_none() {
+        None
+    } else if touched.is_empty() {
+        Some(Contact::Off)
+    } else if left.all(|e| touched.get(e).is_some_and(|faces| faces.len() > 1)) {
+        Some(Contact::BothSides)
+    } else {
+        Some(Contact::Partly)
+    })
 }
 
 /// [`fillet_max`] for an equal-distance chamfer of these edges: the largest distance below

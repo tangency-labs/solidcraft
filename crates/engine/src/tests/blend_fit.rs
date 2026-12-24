@@ -1699,6 +1699,32 @@ fn a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduc
     stays_as_saved_until_its_size_changes("boss-foot-round-reduce-0.69.0.sc", "Foot round", 0.999, saved, now);
 }
 
+/// `narrow-strip-round-reduce-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): a
+/// strip 32 x 7 x 5, a long top edge asked for 40 with fit reduce (#38866). 0.70.0 took the largest
+/// radius that builds, 20.36, which cuts across the strip and leaves 0.0002 mm³ of it. A new one is
+/// reduced to 4.99, the largest that stays on both faces beside the edge, and takes its section
+/// (1 - pi/4) r^2 off along the 32. The saved round keeps its size until it is given another, and
+/// 20.36 asked for itself, with or without reduce, is still built.
+#[test]
+fn a_reduced_round_that_left_a_sliver_is_kept_as_saved_by_0_70_0() {
+    let strip = |round: serde_json::Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 32, "width": 7, "height": 5, "body_name": "Strip"}));
+        let out = run(&mut s, "solid.fillet", round);
+        (volume(&mut s), out)
+    };
+    let saved = 0.00023753184141362467;
+    let want = 1120.0 - 32.0 * (1.0 - PI / 4.0) * 4.99 * 4.99;
+    let (now, out) = strip(json!({"edges": [[8, 0, 5]], "radius": 40, "fit": "reduce"}));
+    assert_eq!(out["radius_applied"].as_f64(), Some(4.99), "{out}");
+    assert!((now - want).abs() < 1e-6, "made new: {now} vs {want}");
+    for fit in ["exact", "reduce"] {
+        let (asked, out) = strip(json!({"edges": [[8, 0, 5]], "radius": 20.36, "fit": fit}));
+        assert!((asked - saved).abs() < 1e-8, "asked for itself, {fit}: {asked}, {out}");
+    }
+    stays_as_saved_until_its_size_changes("narrow-strip-round-reduce-0.70.0.sc", "Top round", 20.36, saved, now);
+}
+
 /// `boss-foot-round-reduce-turned-0.70.0.sc`, saved by SolidCraft 0.70.0: the body of
 /// `boss-foot-round-reduce-0.69.0.sc` with the small boss at 45 degrees and the foot picked opposite
 /// it, asked for 1.5 and rounded 0.999. The foot is then one edge whose round meets itself behind
