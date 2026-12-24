@@ -120,11 +120,20 @@ stepping off near-tangent ones). When the region found is shared by every mated 
 the wrong void/solid side of the operation, `recheck_wrong_void_region` (`merge/p1.rs`) checks
 clear-angle mated edges and, if all mated edges are near-tangent, an unmated edge midpoint or an
 internal point of the face before switching to a shared region on the kept side — leaving genuine
-void-space partition faces in void. A union and an intersection leave that failure to
+void-space partition faces in void. That check is skipped while an intersection loop is open,
+unless the classification settled and no common edge that reads clearly speaks against a face's
+class: a box side a hair inside a bore's wall touches it in a line that ends inside the side, which
+counts as an open loop but parts nothing (#37598). A union and an intersection leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
 retry of `union_copies` still starts with the plain union.
+
+A copied face that uses an edge twice (such a line drawn inside it) puts its second use in the part
+of the sector the first use left free (`slit_sector`, `topology/brep/p6.rs`). Where a face of A
+leaves the edge within 10° of the first use, rounding can make the narrow part between them read as
+a whole turn; the second use then goes in the other part, or the solid leaks out through the slit
+(#37598).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
@@ -424,7 +433,15 @@ Two decisions it relies on are made once, before intersecting, for line edges. A
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line
 by more than rounding (a near miss), is an event there: the edge is split at the vertex's drop and
 the two are one proto vertex (`split_edges_at_vertices`, `topology_intersector/p2.rs`). A vertex on
-the line to rounding is its own drop and stays with upstream's vertex/edge classification. Two line edges whose ends then lie within
+the line to rounding is its own drop and stays with upstream's vertex/edge classification. A vertex
+exactly the tolerance off the edge, to the drop's rounding, splits it too where a face of the edge
+reaches the vertex. That last case cannot always be decided from the place alone: when the result is
+refused and an edge was split so, the operation runs once more splitting only at vertices strictly
+within the tolerance, and that result is taken if it stands (`session::settling_contacts`,
+`solidcore-ops`; `ContactReadings::strict`). So it does where the result stands but came apart: the
+wall a tolerance thin can end as a solid of its own, two faces that meet all round, which passes
+the check beside its block and not alone. The result without the split is then taken if it stands in
+one piece (`session::settling_splits`). Two line edges whose ends then lie within
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
@@ -552,6 +569,19 @@ inside the face, became a vertex short of the edge with the loop open beside it.
 **A curve beside an edge both operands have.** Where some curve of the intersection is an edge of each operand from end to end, the operands share that edge, and a face of one at it can cross a face of the other at it at a shallow angle (a half joined to its mirror image, the walls leaning 6° to 7° out of the mirror plane). The two faces' curve is then fixed only to about the tolerance over the sine of that angle across the edge, and weaves about it, farther off than the band (1.4e-4 against a body tolerance of 1e-5). Imprinted, its pieces left slivers of both walls around the edge and the join was refused ("wrong sector"). `drop_runs_beside_shared_edges` (same module) drops every piece of that curve with both its ends on the shared edge, on both operands, when one of them is inside both faces and all are proved within 100 body tolerances of both copies of the edge, and raises the copies' tolerances to the largest distance. The faces may be fitted ones: the shared edge says where the boundary is. `a_half_with_leaning_end_walls_joins_to_its_mirror_image` (`solidcore-ops/tests/boolean.rs`) is the case.
 
 **A tangent touch that reaches the curve's end.** Where a curve touches a boundary edge tangentially, the distance between the two grows with the square of the distance from the touch, so the curve lies within the band of the edge over a stretch much longer than the band, and the point the intersector reports is some point of that stretch (an intersection curve arriving at a face's spline outline tangent to it: reported 2.4e-9 from the edge, 2.6e-4 before the curve's end on it). When the curve also ends on the edge within that stretch, the classification had two points on the edge for one touch, and the piece between them, within the band whatever it is, was taken for a run along the edge: the edge was split at both, and the imprint left a face with no area between them (the cut for a round on a cone's flat: an invalid body at one radius, refused at another, right at a third where the intersector happened to report the end). Now a point solution at which the two curves are tangent (upstream's tangency angle, five times the angle tolerance) is moved to an end of the classified interval when the piece of the curve from it to that end is proved within the band of the edge (`piece_within_band`) and so is the piece of the same parameter length on its other side. A run along the edge starts where the curve comes into the band, so the piece before a point of it is outside the band once it is as long as the run; a touch has the band on both sides. Two curves of nearly one curvature (two arcs whose axes lie 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of which is a run: the stretch is a touch only when the curve is out of the band a twentieth of the classified interval before the solution, the size below which upstream takes a run for a tangent touch. Two curves that cross at a small angle meet at the solution itself: it is on the edge, where a point of a touch is off it by half its angle to the edge times its way to the touch, so a solution nearer the edge than an eighth of that product stays. An end at a vertex of the edge is that vertex's: only an end inside the edge, clear of both its vertices by the tolerance and the vertex's own tolerance together, takes the solution. A solution within the band's length of the end is that end already and stays (`snap_tangent_touch_to_end`, `intersect/curve_class/p3.rs`).
+
+**Which of two glued vertices stays.** Two definitions of one proto vertex can leave two vertices
+within tolerance in each operand, and `glue_coincident_brep_vertices` (`proto_topology/p3.rs`) glues
+them into one. The first definition's vertex stays, unless only the other's lies on a seam: the
+operand's own vertex at the end of a seam edge, or, where the imprint made both vertices, the one
+made for such a vertex of the other operand. Both definitions can have that vertex: a point on the
+rim's edge within the tolerance of its end splits nothing there and takes the vertex at the end. Then
+the one made nearer to it stays. With three definitions or more, the first one takes
+over the vertices that stay, and each still counts as what it was, the operand's own or made by the
+imprint (`own_final_vertices`). The two operands' vertices become one vertex of the
+result, so it ends on the seam whichever definition came first. A shell opened at the end of a loft
+needs this: the cavity's closed rim is a curve whose own ends lie beside the wall's seam by up to
+the rim's tolerance, and its vertex is on the seam.
 
 **One image for each vertex.** Where two faces of one operand that are not adjacent come within the
 tolerance of each other, as the two faces of a wedge do near its knife edge, the operand is thinner
