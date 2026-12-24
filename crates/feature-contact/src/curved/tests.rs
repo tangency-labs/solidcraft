@@ -398,7 +398,8 @@ fn gap_at_least_bounds_the_gap_also_in_the_touch_band() {
     let cube = read(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap());
     for g in [1.0, 1e-3, 1e-5, 1e-7, 0.0] {
         let at = shift(Vec3::new(10.0 + g, 2.0, -1.0));
-        let low = cube.gap_at_least(&IDENTITY, &cube, &at, TOUCH).unwrap();
+        let (low, through) = cube.gap_at_least(&IDENTITY, &cube, &at, TOUCH).unwrap();
+        assert!(through, "{g}");
         assert!(low <= g && low >= 0.0, "{g}: {low}");
         if g > TOUCH {
             assert!(low >= g - 2.0 * GAP_EPS, "{g}: {low}");
@@ -1000,6 +1001,24 @@ fn nearly_parallel_rod_through_a_ring() {
         bad.push(format!("{} inexact", t.inexact));
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Large parts made by the kernel are read though no more than 1e-4 mm may be strayed on them: a plate
+/// 8 m across with a filleted and a chamfered hole, and a drum 3 m across with its rims rounded.
+#[test]
+fn large_kernel_parts_are_read() {
+    let plate = box_solid(Vec3::new(-4000.0, -4000.0, -500.0), Vec3::new(4000.0, 4000.0, 0.0)).unwrap();
+    let hole = |x: f64| cylinder(Vec3::new(x, 0.0, -600.0), Vec3::Z, 400.0, 700.0).unwrap();
+    let plate = cut(&cut(&plate, &hole(-1500.0)), &hole(1500.0));
+    let plate = fillet(&plate, &[Vec3::new(-1100.0, 0.0, 0.0)], 100.0).unwrap();
+    let plate = solidcraft_kernel::chamfer(&plate, &[Vec3::new(1900.0, 0.0, 0.0)], 100.0).unwrap();
+    let drum = cylinder(Vec3::ZERO, Vec3::Z, 1500.0, 2000.0).unwrap();
+    let drum = fillet(&drum, &[Vec3::new(1500.0, 0.0, 0.0), Vec3::new(1500.0, 0.0, 2000.0)], 200.0).unwrap();
+    let (plate, drum) = (read(&plate), read(&drum));
+    for g in [5.0, 2e-3] {
+        let got = plate.contact(&IDENTITY, &drum, &shift(Vec3::new(0.0, 2000.0, g)), 1e-3);
+        assert!(matches!(got, CurvedContact::Clear { gap, .. } if (gap - g).abs() < 1e-8), "{g}: {got:?}");
+    }
 }
 
 /// Cones in the same window, measured and held to no wrong answer only: a rod (radius 3, length

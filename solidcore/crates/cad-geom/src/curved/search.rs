@@ -238,6 +238,10 @@ pub(crate) struct Pair<'a> {
 pub(crate) struct Found {
     pub lower: f64,
     pub exact: bool,
+    /// Whether the search was through: it had looked at everything that may come nearer than the
+    /// best pair found, or stopped at a pair within the touch band. When not (out of steps),
+    /// `lower` may be far below the distance.
+    pub finished: bool,
     pub seeds: Vec<(Spot, Spot)>,
 }
 
@@ -248,12 +252,25 @@ struct State {
     ub: f64,
     /// A lower bound for what could not be told exactly (a point within [`NEAR`] of a face's edges).
     floor: f64,
+    /// Something asked for was not there ([`State::lost`]).
+    lost: bool,
     seeds: Vec<(Spot, Spot)>,
     heap: BinaryHeap<Item>,
     jobs: Vec<Job>,
 }
 
 impl State {
+    fn new() -> Self {
+        Self {
+            ub: f64::INFINITY,
+            floor: f64::INFINITY,
+            lost: false,
+            seeds: Vec::new(),
+            heap: BinaryHeap::new(),
+            jobs: Vec::new(),
+        }
+    }
+
     fn offer(&mut self, d: f64, a: Spot, b: Spot) {
         if d < self.ub {
             self.ub = d;
@@ -276,6 +293,7 @@ impl State {
     /// Something asked for is not there: nothing is known of the distance any more.
     fn lost(&mut self) {
         self.floor = 0.0;
+        self.lost = true;
     }
 
     fn push(&mut self, lb: Option<f64>, work: Work) {
@@ -354,17 +372,16 @@ impl<'a> Pair<'a> {
     /// The least distance between the boundaries, bracketed; the search stops early once two real
     /// points within `touch` of each other are found.
     pub fn distance(&self, touch: f64) -> Found {
-        let mut st = State {
-            ub: f64::INFINITY,
-            floor: f64::INFINITY,
-            seeds: Vec::new(),
-            heap: BinaryHeap::new(),
-            jobs: Vec::new(),
-        };
+        self.distance_within(touch, MAX_STEPS)
+    }
+
+    /// [`Self::distance`] in at most `most` steps.
+    fn distance_within(&self, touch: f64, most: usize) -> Found {
+        let mut st = State::new();
         self.points(&mut st);
         self.open_pairs(&mut st);
         let mut steps = 0usize;
-        let mut exact = true;
+        let mut finished = true;
         let top = loop {
             if st.ub <= touch {
                 break st.heap.peek().map_or(f64::INFINITY, |i| i.lb);
@@ -376,17 +393,18 @@ impl<'a> Pair<'a> {
                 break item.lb;
             }
             steps += 1;
-            if steps > MAX_STEPS {
-                exact = false;
+            if steps > most {
+                finished = false;
                 break item.lb;
             }
             self.work(&mut st, item.work);
         };
         let lower = top.min(st.ub).min(st.floor).max(0.0);
-        exact &= st.ub - lower <= MARGIN;
+        finished &= !st.lost;
         Found {
             lower,
-            exact,
+            exact: finished && st.ub - lower <= MARGIN,
+            finished,
             seeds: st.seeds,
         }
     }
@@ -824,5 +842,42 @@ impl<'a> Pair<'a> {
             return None;
         }
         Some(lb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{TOUCH, cube};
+    use super::*;
+
+    /// Two cubes 0.25 apart. Given its steps the search is through, and exact; with none it ends with a
+    /// bound that says so, never above the distance. Within the touch band it stops at the first
+    /// pair that near, and that is through.
+    #[test]
+    fn a_search_out_of_steps_says_so() {
+        let cube = cube(5.0);
+        let at = |x: f64| Rigid3 {
+            shift: Vec3::new(x, 1.0, -2.0),
+            ..Rigid3::IDENTITY
+        };
+        let pair = |x: f64| Pair::new(&cube, &cube, &at(x));
+        let through = pair(10.25).distance(TOUCH);
+        assert!(through.finished && through.exact);
+        assert!((through.lower - 0.25).abs() <= GAP_EPS);
+        let cut_short = pair(10.25).distance_within(TOUCH, 0);
+        assert!(!cut_short.finished && !cut_short.exact);
+        assert!(cut_short.lower <= 0.25, "{}", cut_short.lower);
+        let touching = pair(10.0 + 0.5 * TOUCH).distance_within(TOUCH, 0);
+        assert!(touching.finished && touching.lower <= 0.5 * TOUCH + GAP_EPS);
+    }
+
+    /// Work on what is not there leaves nothing known of the distance, and the state says so.
+    #[test]
+    fn a_search_that_misses_a_feature_says_so() {
+        let cube = cube(5.0);
+        let pair = Pair::new(&cube, &cube, &Rigid3::IDENTITY);
+        let mut st = State::new();
+        pair.open(&mut st, Kind2::Faces, 0, 6, 0);
+        assert!(st.lost && st.floor <= 0.0);
     }
 }

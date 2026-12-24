@@ -49,12 +49,12 @@
 //! The gap is the one between the parts as read: each face's surface exactly as the kernel gives it
 //! (its plane, cylinder, cone, sphere or torus), bounded by its edges read as exact lines and
 //! circles. Reading takes an edge as lying on its faces and ending at its vertices where the
-//! kernel's points of it are within 1e-7 of the part's size of them, 1e-5 mm on
-//! a part of 100 mm; between those points it is not measured. Where the kernel's own edge (a traced
-//! curve, chiefly) is off the read one, the faces' edges are off by as much, and so may the gap be
-//! against the kernel's solids, beyond [`GAP_EPS`]. That deviation is not taken off the gap: it is a
-//! limit on what reading accepts, not a measure of it, and taking it off every gap would put parts
-//! 1e-5 mm apart inside a touch band of 2e-5.
+//! kernel's points of it are within 1e-7 of the part's size of them, 1e-5 mm on a part of 100 mm,
+//! and never more than 1e-4 mm; between those points it is not measured. Where the kernel's own edge
+//! (a traced curve, chiefly) is off the read one, the faces' edges are off by as much, and so may
+//! the gap be against the kernel's solids, beyond [`GAP_EPS`]. That deviation is not taken off the
+//! gap: it is a limit on what reading accepts, not a measure of it, and taking it off every gap
+//! would put parts 1e-5 mm apart inside a touch band of 2e-5.
 
 mod build;
 mod geom;
@@ -223,7 +223,8 @@ struct Vertex {
 pub enum CurvedContact {
     /// The boundaries are further apart than the touch band and neither part holds the other.
     /// `gap` is the least distance between the boundaries, at most [`GAP_EPS`] below the true
-    /// one when `exact`; when not (the search ran out of steps), only a lower bound of it.
+    /// one when `exact`; when not (the search ran out of steps, or a point could not be told on or
+    /// off a face), only a lower bound of it.
     Clear {
         /// The least distance between the boundaries (mm).
         gap: f64,
@@ -296,9 +297,12 @@ impl Curved {
     }
 
     /// A lower bound on the least distance between the two parts' boundaries where `at_self` and
-    /// `at_other` place them (`None` for a placement that is not a rigid motion), also where they are
-    /// within `touch` of each other (then it may be anything from 0 up). Whether one holds the other
-    /// is not asked: for parts known to be clear of each other, it is never more than their gap.
+    /// `at_other` place them, also where they are within `touch` of each other (then it may be
+    /// anything from 0 up). Whether one holds the other is not asked: for parts known to be clear of
+    /// each other, it is never more than their gap, and where they are further apart than `touch` it
+    /// is the gap [`Curved::contact`] gives. With it, whether the search was through: when not (out
+    /// of steps), the bound may be far below the gap. `None` for a placement that is not a rigid
+    /// motion.
     #[must_use]
     pub fn gap_at_least(
         &self,
@@ -306,13 +310,14 @@ impl Curved {
         other: &Curved,
         at_other: &[[f64; 4]; 4],
         touch: f64,
-    ) -> Option<f64> {
+    ) -> Option<(f64, bool)> {
         let (a, b) = (
             Rigid3::from_columns(at_self, TURN)?,
             Rigid3::from_columns(at_other, TURN)?,
         );
         let pair = search::Pair::new(self, other, &b.then(&a.inverse()));
-        Some((pair.distance(touch).lower - MARGIN).max(0.0))
+        let found = pair.distance(touch);
+        Some(((found.lower - MARGIN).max(0.0), found.finished))
     }
 
     /// How many faces and edges the part was read with.

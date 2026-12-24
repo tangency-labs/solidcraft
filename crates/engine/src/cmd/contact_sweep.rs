@@ -1165,7 +1165,7 @@ impl ContactGeometry {
             CurvedContact::Clear { gap, exact } => Some((gap, exact)),
             // Undecided where the solids found them clear (their faces within the touch band, or which
             // holds the other not told): the distance between the faces still bounds it.
-            CurvedContact::Undecided => Some((ca.gap_at_least(fa, cb, fb, touch)?, false)),
+            CurvedContact::Undecided => Some((ca.gap_at_least(fa, cb, fb, touch)?.0, false)),
             CurvedContact::Overlap { .. } => Some((0.0, false)),
         }
     }

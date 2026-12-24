@@ -18,8 +18,13 @@ use crate::vec_geom::Vec3Geom;
 /// Bodies with more faces or edges are not read.
 const MAX_FACES: usize = 512;
 const MAX_EDGES: usize = 2048;
-/// How far an edge may stray from its faces' surfaces, relative to the part's size.
+/// How far an edge may stray from its faces' surfaces and its vertices: a share of the part's size,
+/// and at most so much (mm). A gap between two parts as read can be more than their solids' by what
+/// both stray. The touch band it is held against is a millionth of the largest part's size and at
+/// most 1e-3 mm (`touch_band` in the engine's contact sweep), so the two together stay within a fifth
+/// of the band at every size; without the cap they would pass it from 5 m on.
 const READ_TOL: f64 = 1e-7;
+const MOST_READ_TOL: f64 = 1e-4;
 /// How near directions have to be to parallel to be read as such (the sine of the angle).
 const ALIGNED: f64 = 1e-9;
 /// Cells and edge pieces are made no wider than this share of the part's size.
@@ -33,7 +38,7 @@ pub(super) fn build(given: &Given<'_>) -> Option<Curved> {
         return None;
     }
     let scale = given.size.max(1.0);
-    let tol = READ_TOL * scale;
+    let tol = read_tol(scale);
     let leaf = LEAF_SHARE * scale;
     let mut edges = Vec::new();
     for e in given.edges {
@@ -67,12 +72,7 @@ pub(super) fn build(given: &Given<'_>) -> Option<Curved> {
                 }
             }
         };
-        let ends = curve
-            .point(0.0)
-            .dist(p0)
-            .max(curve.point(curve.end()).dist(p1));
-        // Not a number is refused too.
-        if !(ends <= tol && curve.end() > 0.0) {
+        if !joins(&curve, p0, p1, tol) {
             return None;
         }
         let pieces = pieces(&curve, leaf);
@@ -114,6 +114,18 @@ pub(super) fn build(given: &Given<'_>) -> Option<Curved> {
         radius,
         scale,
     })
+}
+
+/// How far a part of size `scale` may stray from what it is read as (mm).
+fn read_tol(scale: f64) -> f64 {
+    (READ_TOL * scale).min(MOST_READ_TOL)
+}
+
+/// Whether `curve` goes from `p0` to `p1` within `tol`. Each end is held to it on its own: a distance
+/// that is not a number is refused at either.
+fn joins(curve: &Curve, p0: Vec3, p1: Vec3, tol: f64) -> bool {
+    let end = curve.end();
+    end > 0.0 && curve.point(0.0).dist(p0) <= tol && curve.point(end).dist(p1) <= tol
 }
 
 /// The axis two surfaces turn about together, where there is one: a line through a sphere's
@@ -828,6 +840,29 @@ fn shells(nf: usize, edges: &[Edge]) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two parts' reading tolerances together stay within a fifth of the touch band, a millionth of the
+    /// larger's size and at most 1e-3 mm.
+    #[test]
+    fn reading_stays_inside_the_touch_band_at_every_size() {
+        for size in [1.0_f64, 100.0, 1e3, 5e3, 1e4, 1e6] {
+            let band = (1e-6 * size).min(1e-3);
+            assert!(2.0 * read_tol(size) <= 0.2 * band * (1.0 + 1e-12), "{size}");
+        }
+    }
+
+    /// An edge joins its vertices when both ends do; one end that is no number is enough to refuse it.
+    #[test]
+    fn an_edge_ends_at_both_its_vertices() {
+        let (a, d) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 1.0, 0.0));
+        let line = Curve::Line { a, d, len: 4.0 };
+        let b = a + d * 4.0;
+        let none = Vec3::new(f64::NAN, 2.0, 3.0);
+        assert!(joins(&line, a, b, 1e-6));
+        for (p0, p1) in [(a, none), (none, b), (none, none), (b, b), (a, a)] {
+            assert!(!joins(&line, p0, p1, 1e-6), "{p0:?} {p1:?}");
+        }
+    }
 
     /// At a corner whose two edges leave it along one line the same way, the face's angle is 0 or a
     /// whole turn by the edges' curvature; the turn between them is rounding either way, so the

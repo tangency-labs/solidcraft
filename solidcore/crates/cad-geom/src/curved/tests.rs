@@ -2,7 +2,7 @@
 //! placements against its solids, are in the application's `feature-contact` tests.
 use super::*;
 
-const TOUCH: f64 = 2e-5;
+pub(super) const TOUCH: f64 = 2e-5;
 type Mat = [[f64; 4]; 4];
 
 fn shift(x: f64, y: f64, z: f64) -> Mat {
@@ -37,12 +37,19 @@ fn ball(radius: f64) -> Curved {
 }
 
 /// The cube of half-size `h` about the origin.
-fn cube(h: f64) -> Curved {
+pub(super) fn cube(h: f64) -> Curved {
+    cube_with(h, 0.0).unwrap()
+}
+
+/// The same with its first corner, and the ends of the edges there, `off` out along z from where its
+/// faces meet; `None` where it is not read.
+fn cube_with(h: f64, off: f64) -> Option<Curved> {
     let corner = |i: usize| {
         let on = |bit: usize| if i & bit == 0 { -h } else { h };
         Vec3::new(on(1), on(2), on(4))
     };
-    let points: Vec<Vec3> = (0..8).map(corner).collect();
+    let mut points: Vec<Vec3> = (0..8).map(corner).collect();
+    points[0].z -= off;
     // Each face's corners, turning left seen from outside.
     let rounds = [
         ([0, 4, 6, 2], [-1.0, 0.0, 0.0]),
@@ -72,7 +79,7 @@ fn cube(h: f64) -> Curved {
         }
         faces.push(GivenFace {
             surface: Analytic::Plane {
-                origin: points[round[0]].into(),
+                origin: corner(round[0]).into(),
                 normal: *normal,
             },
             loops: vec![one],
@@ -87,7 +94,6 @@ fn cube(h: f64) -> Curved {
         outward: &|f, _| Some(Vec3::from(rounds[f].1)),
         on_face: &|_, _, _| None,
     })
-    .unwrap()
 }
 
 /// `a` where it is and `b` moved by (x, y, z): clear by exactly `gap`, both ways round.
@@ -158,4 +164,32 @@ fn a_placement_that_is_no_turn_is_undecided() {
     mirror[0][0] = -1.0;
     let got = one.contact(&shift(0.0, 0.0, 0.0), &one, &mirror, TOUCH);
     assert_eq!(got, CurvedContact::Undecided);
+}
+
+/// A cube 10 m across, whose touch band is 1e-3 mm: a corner 5e-4 mm off its faces is within 1e-7 of
+/// its size, but two parts read that loosely could be told apart by the band while they overlap. It
+/// is not read; one a tenth as far off is, and gaps between such parts are as near as between small
+/// ones.
+#[test]
+fn a_large_part_is_read_no_more_loosely_than_the_touch_band_allows() {
+    let h = 5000.0;
+    assert!(cube_with(h, 5e-4).is_none());
+    let large = cube_with(h, 5e-5).unwrap();
+    let one = ball(1.0);
+    for gap in [1.0, 2e-3] {
+        let got = large.contact(
+            &shift(0.0, 0.0, 0.0),
+            &one,
+            &shift(30.0, 20.0, h + 1.0 + gap),
+            1e-3,
+        );
+        let CurvedContact::Clear {
+            gap: found,
+            exact: true,
+        } = got
+        else {
+            panic!("{got:?}, true gap {gap}")
+        };
+        assert!((found - gap).abs() < 1e-8, "{found}, true {gap}");
+    }
 }
