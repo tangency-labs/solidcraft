@@ -25,7 +25,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`features` must list 1…1000 features"));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving features"));
+        return Err(bad(cmd, "finish timeline rollback before moving features: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if !s.pending_moves.is_empty() {
         return Err(bad(cmd, "finish the component move in progress first"));
@@ -80,7 +80,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     let dest_path = s.doc.first_path(dest);
     let before_errors: BTreeMap<u64, bool> = s.doc.features.iter().map(|f| (f.id, s.model.result(f.id).is_some_and(|r| r.error.is_some()))).collect();
 
-    // Points kept on a body (an extension's, #32918) move with that body, whichever feature
+    // Points kept on a body (an extension's, #32918; a surface fillet's, #37978) move with that body, whichever feature
     // moves: re-expressed in the new component where the body moves (its origin moves), left as
     // they are where it stays.
     let body_delta = |name: &str| -> Option<solidcraft_doc::Mat> {
@@ -88,7 +88,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let from = s.doc.feature(*origin)?.component;
         Some(mat_mul(&to_dest, &s.doc.component_transform(from)))
     };
-    let picks_on_bodies = |k: &FeatureKind| matches!(k, FeatureKind::SurfaceExtend { picks_on_bodies: true, .. });
+    let picks_on_bodies = |k: &FeatureKind| {
+        matches!(
+            k,
+            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceChamfer { picks_on_bodies: true, .. }
+        )
+    };
 
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
