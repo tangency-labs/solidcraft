@@ -1,0 +1,97 @@
+//! The measures that tell two bands of facets round one axis (cylinders or cones) from one sphere
+//! or torus through the three circles bounding them.
+
+use crate::analytic::Analytic;
+use crate::det;
+use crate::vector::dot;
+
+/// The furthest the middle of a side of `facets` is from `on`.
+#[must_use]
+pub fn middle_off(facets: impl IntoIterator<Item = [[f64; 3]; 3]>, on: &Analytic) -> f64 {
+    facets
+        .into_iter()
+        .flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)])
+        .map(|(p, q)| {
+            let middle = [
+                (p[0] + q[0]) * 0.5,
+                (p[1] + q[1]) * 0.5,
+                (p[2] + q[2]) * 0.5,
+            ];
+            on.signed_distance(middle).abs()
+        })
+        .fold(0.0, f64::max)
+}
+
+/// The two circles round the line through `origin` along the unit `axis` that every one of `points`
+/// is on within `tol`, each as its height along the axis and its radius. `None` when they are on
+/// more, or on one.
+#[must_use]
+pub fn two_circles(
+    points: impl IntoIterator<Item = [f64; 3]>,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> Option<[(f64, f64); 2]> {
+    let mut found: Vec<(f64, f64)> = Vec::new();
+    for p in points {
+        let v = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+        let h = dot(v, axis);
+        let out = [v[0] - axis[0] * h, v[1] - axis[1] * h, v[2] - axis[2] * h];
+        let r = dot(out, out).sqrt();
+        if !found
+            .iter()
+            .any(|&(a, b)| (a - h).abs() <= tol && (b - r).abs() <= tol)
+        {
+            if found.len() == 2 {
+                return None;
+            }
+            found.push((h, r));
+        }
+    }
+    found.try_into().ok()
+}
+
+/// Half the angle an arc of `radius` turns between two circles round one axis, each a height and a
+/// radius ([`two_circles`]): from the chord between them in the meridian half-plane.
+#[must_use]
+pub fn half_turn([(h0, r0), (h1, r1)]: [(f64, f64); 2], radius: f64) -> f64 {
+    let (up, out) = (h1 - h0, r1 - r0);
+    let chord = (up * up + out * out).sqrt();
+    det::asin((chord / (2.0 * radius)).min(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a cylinder of radius 5 about z, the chord from (3, 4) to (-3, 4) has its middle at
+    /// (0, 4), 1 inside; so has the slant side to (3, 4, 2), and the upright side is on it.
+    #[test]
+    fn the_middle_of_a_side_is_measured() {
+        let on = Analytic::Cylinder {
+            axis: [0.0, 0.0, 1.0],
+            point: [0.0; 3],
+            radius: 5.0,
+        };
+        let facet = [[3.0, 4.0, 0.0], [-3.0, 4.0, 0.0], [3.0, 4.0, 2.0]];
+        assert!((middle_off([facet], &on) - 1.0).abs() < 1e-12);
+    }
+
+    /// From (0, 0, 1) along z: heights 0 and 4, radii 2 and 5. The chord is 5, which on an arc of
+    /// radius 5 turns 2 asin(1/2), and on one of radius 1 is taken as the half circle.
+    #[test]
+    fn two_circles_and_the_turn_between_them() {
+        let (origin, axis) = ([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+        let low = [[2.0, 0.0, 1.0], [0.0, 2.0, 1.0]];
+        let high = [[5.0, 0.0, 5.0], [0.0, -5.0, 5.0]];
+        let both = low.into_iter().chain(high);
+        let circles = two_circles(both.clone(), origin, axis, 1e-9).unwrap();
+        assert_eq!(circles, [(0.0, 2.0), (4.0, 5.0)]);
+        assert!(two_circles(low, origin, axis, 1e-9).is_none());
+        let third = both.chain([[1.0, 0.0, 9.0]]);
+        assert!(two_circles(third, origin, axis, 1e-9).is_none());
+        let sixth = std::f64::consts::FRAC_PI_6;
+        assert!((half_turn(circles, 5.0) - sixth).abs() < 1e-12);
+        assert!((half_turn(circles, 1.0) - 3.0 * sixth).abs() < 1e-12);
+    }
+}

@@ -16,6 +16,7 @@ use super::par::par_map;
 use super::supergroup::{fit_on, holds, worst_distance};
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use cad_geom::bands::{self, half_turn, two_circles};
 use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -330,10 +331,7 @@ const UNEVEN: f64 = 1.25;
 
 /// The furthest the middle of a side of `tris` is from `s`.
 fn middle_off(tris: &[usize], mesh: &Mesh, s: &Surface) -> f64 {
-    tris.iter()
-        .flat_map(|&t| (0..3).map(move |k| scale(add(mesh.corner(t, k), mesh.corner(t, (k + 1) % 3)), 0.5)))
-        .map(|p| s.distance(p).abs())
-        .fold(0.0, f64::max)
+    bands::middle_off(tris.iter().map(|&t| [0, 1, 2].map(|k| mesh.corner(t, k))), &s.analytic())
 }
 
 /// `tris` in the parts that are joined other than across its sharpest edges.
@@ -357,24 +355,6 @@ fn parted_at_sharpest(tris: &[usize], mesh: &Mesh) -> Vec<Vec<usize>> {
         parts.push(part);
     }
     parts
-}
-
-/// The two circles round the axis through `origin` that every corner of `tris` is on, each as its height along the
-/// axis and its radius. None when they are on more, or on one.
-fn two_circles(tris: &[usize], mesh: &Mesh, origin: V3, axis: V3) -> Option<[(f64, f64); 2]> {
-    let mut found: Vec<(f64, f64)> = Vec::new();
-    for p in tris.iter().flat_map(|&t| (0..3).map(move |k| mesh.corner(t, k))) {
-        let v = sub(p, origin);
-        let h = dot(v, axis);
-        let r = norm(sub(v, scale(axis, h)));
-        if !found.iter().any(|&(a, b)| (a - h).abs() <= mesh.exact() && (b - r).abs() <= mesh.exact()) {
-            if found.len() == 2 {
-                return None;
-            }
-            found.push((h, r));
-        }
-    }
-    found.try_into().ok()
 }
 
 /// A band of facets between two circles round one axis, and the cylinder or cone it lies along.
@@ -409,9 +389,8 @@ fn uneven_bands(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<[Band; 2
     };
     // how far round the arc each row turns (half of it), from its chord
     let turn = |part: &[usize]| -> Option<f64> {
-        let [(h0, r0), (h1, r1)] = two_circles(part, mesh, origin, axis)?;
-        let chord = norm([h1 - h0, r1 - r0, 0.0]);
-        Some((chord / (2.0 * radius)).min(1.0).det_asin())
+        let corners = part.iter().flat_map(|&t| (0..3).map(move |k| mesh.corner(t, k)));
+        Some(half_turn(two_circles(corners, origin, axis, tol)?, radius))
     };
     let (turn_a, turn_b) = (turn(&a)?, turn(&b)?);
     (turn_a.max(turn_b) > UNEVEN * turn_a.min(turn_b)).then_some([(a, on_a), (b, on_b)])
