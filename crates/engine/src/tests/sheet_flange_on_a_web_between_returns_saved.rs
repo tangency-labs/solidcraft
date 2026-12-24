@@ -146,7 +146,8 @@ fn an_offset_face_0_70_0_put_on_a_taller_walls_end_moves_all_of_it() {
 
 /// #34134: a wall 40 high beside one 10 high has its end in two faces, 8 + c high beside the shorter
 /// wall and 30 - c above it, each 1 thick. An Offset Face moves the ones picked, also where only the
-/// lower one is, which goes by the whole end's name: made, edited, picked again, saved and opened.
+/// lower one is, which goes by the whole end's name: made, edited, picked again, saved and opened, and
+/// with the shorter wall changed to 5, which leaves the lower part's saved point beside the upper one.
 #[test]
 fn an_offset_face_moves_the_part_of_a_taller_walls_end_it_was_picked_on() {
     let c = 0.5_f64.sqrt();
@@ -166,7 +167,7 @@ fn an_offset_face_moves_the_part_of_a_taller_walls_end_it_was_picked_on() {
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "P"}));
-        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1]], "height": 10}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1]], "height": 10, "name": "Short"}));
         run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 1]], "height": 40}));
         run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": 1, "name": "Out"}));
         let check = |s: &mut Session, when: &str, by: f64| {
@@ -181,5 +182,18 @@ fn an_offset_face_moves_the_part_of_a_taller_walls_end_it_was_picked_on() {
         check(&mut s, "picked again", 0.5);
         let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         check(&mut opened, "opened", 0.5);
+        // The shorter wall h high: its flat is h - 2 high and the step starts at h + c.
+        let walls_at = |h: f64| walls + (h - 10.0) * (99.0 - c) - (h - 10.0) * (1.0 + c);
+        for (h, high_by) in [(5.0, [3.0 + c, 35.0 - c]), (20.0, [18.0 + c, 20.0 - c])] {
+            run(&mut opened, "timeline.edit", json!({"feature": "Short", "set": {"height": h.to_string()}}));
+            assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{what}, {h}: {:?}", opened.model.results);
+            let moved = match what {
+                "the lower" => high_by[0],
+                "the upper" => high_by[1],
+                _ => 38.0,
+            };
+            let (got, want) = (volume(&mut opened), walls_at(h) + 0.5 * moved);
+            assert!(rel(got, want) < 1e-9, "{what}, shorter wall {h}: {got} against {want}");
+        }
     }
 }

@@ -3156,10 +3156,14 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
 /// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
 /// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
 /// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
+/// The piece that goes by the face's own name, as nothing around it tells it apart (the part of a
+/// flange's end beside a shorter neighbour, #19758), is then named as that piece
+/// ([`crate::piece_names::own_name_piece`]), so that it doesn't stand for the whole face.
 pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
     let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let stems: std::collections::BTreeSet<String> = picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty()).collect();
     let mut whole: Vec<(String, Vec<String>)> = Vec::new();
+    let mut alone: Vec<String> = Vec::new();
     for stem in stems {
         let Some((bi, pieces)) = split_face_pieces(st, &stem) else { continue };
         let Some(b) = st.bodies.get(bi) else { continue };
@@ -3168,30 +3172,17 @@ pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
         if pieces.iter().all(|piece| picked.contains(piece.as_str())) {
             whole.push((stem, pieces));
         } else if picked.contains(stem.as_str()) {
-            // One piece goes by the face's own name and is picked without the others: the list
-            // names pieces ([`names_some_pieces`]), so no name in it may stand for a whole face.
-            return;
+            alone.push(stem);
         }
     }
     for name in names.iter_mut() {
         if let Some((stem, _)) = whole.iter().find(|(_, pieces)| pieces.contains(name)) {
             name.clone_from(stem);
+        } else if alone.contains(name) {
+            let (core, instances) = crate::history_names::instance_suffix(name);
+            *name = format!("{}{instances}", crate::piece_names::own_name_piece(core));
         }
     }
-}
-
-/// Whether an Offset Faces list with the stored names `names` ([`name_whole_split_faces`]) picks a
-/// piece of a split face that goes by the face's own name, without the other pieces: nothing
-/// around that piece tells it apart, as the part of a flange's end beside a shorter neighbour
-/// (#19758). The list then means the pieces it names ([`crate::Feature::piece_face_names`]).
-pub fn names_some_pieces(st: &ModelState, kind: &crate::FeatureKind, names: &[String]) -> bool {
-    if !matches!(kind, crate::FeatureKind::OffsetFace { .. }) {
-        return false;
-    }
-    let mut on_named = ModelState::default();
-    on_named.bodies.extend(kind.face_body().and_then(|body| st.body(body)).cloned());
-    let st = if on_named.bodies.is_empty() { st } else { &on_named };
-    names.iter().any(|name| split_face_pieces(st, name).is_some_and(|(_, pieces)| names.iter().filter(|n| *n == name).count() < pieces.len()))
 }
 
 /// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept

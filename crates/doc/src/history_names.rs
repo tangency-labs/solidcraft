@@ -1177,6 +1177,10 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     if at != here {
         return None;
     }
+    // The piece that goes by the face's own name, or that face whole again since.
+    if crate::piece_names::own_name_piece_of(name) == Some(current) {
+        return Some(Match::Piece);
+    }
     // The named face (or piece) was split further: this is one of its pieces.
     if descends(current, name) {
         return Some(Match::Piece);
