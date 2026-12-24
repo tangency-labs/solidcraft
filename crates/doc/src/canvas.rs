@@ -345,7 +345,8 @@ impl crate::Document {
             let owner = self.model_body_component(body);
             let path = if owner == author { author_path.clone() } else { self.first_path(owner) };
             for (face, _) in crate::naming::face_names(body).iter().enumerate().filter(|(_, n)| **n == name) {
-                let Ok(anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                let Ok(mut anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                Self::hold_to_bend(&mut anchor, state, body, face);
                 let at = anchor.source_to_author(self, author, body).ok().and_then(|m| crate::mat_inverse(&m)).map(|m| crate::apply_point(&m, on.at));
                 let holds = at.is_some_and(|at| body.body.point_lies_on_face(face, at, 1e-6).ok().flatten().is_some());
                 found.push((anchor, holds));

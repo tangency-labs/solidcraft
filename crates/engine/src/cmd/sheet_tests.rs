@@ -3279,6 +3279,123 @@ fn a_sketch_made_on_the_unfolded_sheet_lands_on_the_flange_after_refolding() {
     assert!(!contains(&s, [30.0, 1.25, 12.0]) && contains(&s, [30.0, 1.25, 14.5]));
 }
 
+/// A 100 x 60 plate, its length the parameter `length`, with a flange 20 mm down from its x = 100
+/// edge (issue #39066). The flange's outer face is the plane x = 100.
+fn plate_with_end_flange(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": "length = 100"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"sketch": "P", "body_name": "U"}));
+    run(s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 20}));
+}
+
+/// A 4 mm hole from a sketch `K` on the end flange's outer face, its middle at y = 30, z = -10.
+fn hole_in_end_flange(s: &mut Session) {
+    let plane = json!({"face": [100, 30, -10]});
+    run(s, "sketch.create", json!({"plane": plane, "name": "K"}));
+    let at = sketch_plane(s, "K").to_local(cad_values::Vec3::new(100.0, 30.0, -10.0));
+    run(s, "sketch.circle.center", json!({"center": [at.x, at.y], "diameter": 4}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "K", "distance": 12, "direction": "symmetric", "operation": "cut", "name": "H"}));
+}
+
+fn sketch_plane(s: &Session, name: &str) -> cad_values::Plane {
+    let id = s.doc.find_feature(name).map_or(0, |f| f.id);
+    s.model.state().sketch(id).map(|k| k.plane).unwrap_or_else(|| panic!("no sketch {name}"))
+}
+
+fn set_length(s: &mut Session, length: f64) {
+    run(s, "parameters.change", json!({"name": "length", "expression": length.to_string()}));
+}
+
+/// The end flange stands at x = `length` with a 4 mm hole through it at y = 30, z = -10, and metal
+/// just past the hole's edge on every side.
+fn assert_hole_in_end_flange(s: &Session, length: f64) {
+    let x = length - 1.25;
+    assert!(!contains(s, [x, 30.0, -10.0]), "length {length}: no hole; sketch at {:?}", sketch_plane(s, "K"));
+    for (y, z) in [(32.5, -10.0), (27.5, -10.0), (30.0, -7.5), (30.0, -12.5)] {
+        assert!(contains(s, [x, y, z]), "length {length}: the hole reaches y {y}, z {z}");
+    }
+}
+
+/// The issue's steps (#39066): a sketch on a flange at the end that moves keeps its place on the
+/// flange as the plate gets longer and shorter, and so does its hole. The hole takes
+/// π · 2² · 2.5 = 10π mm³ at every length.
+#[test]
+fn a_sketch_on_a_flange_keeps_its_place_when_the_sheet_gets_longer() {
+    let mut plain = Session::default();
+    plate_with_end_flange(&mut plain);
+    let mut s = Session::default();
+    plate_with_end_flange(&mut s);
+    hole_in_end_flange(&mut s);
+    let drawn = sketch_plane(&s, "K");
+    for length in [100.0, 120.0, 250.0, 60.0, 100.0] {
+        set_length(&mut plain, length);
+        set_length(&mut s, length);
+        assert_hole_in_end_flange(&s, length);
+        assert!((volume(&mut plain) - volume(&mut s) - 10.0 * PI).abs() < 1e-3, "length {length}: {}", volume(&mut plain) - volume(&mut s));
+        let want = drawn.origin + cad_values::Vec3::new(length - 100.0, 0.0, 0.0);
+        assert!(sketch_plane(&s, "K").origin.dist(want) < 1e-6, "length {length}: {:?}, not {want:?}", sketch_plane(&s, "K"));
+    }
+}
+
+/// A design saved before #39066 has nothing of the bend in its sketch: it opens with the sketch
+/// and the hole where they were saved, unchanged by opening, and the first edit keeps them on the
+/// flange. Undo brings the design back as it was opened, and the next edit keeps them again.
+#[test]
+fn a_flange_sketch_of_an_older_design_keeps_its_place_from_its_next_edit_on() {
+    let mut s = Session::default();
+    plate_with_end_flange(&mut s);
+    hole_in_end_flange(&mut s);
+    let drawn = sketch_plane(&s, "K");
+    let mut older: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sketch = older["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "K").unwrap();
+    assert!(sketch["plane"]["anchor"].as_object_mut().unwrap().remove("held").is_some(), "{}", sketch["plane"]);
+    let doc = solidcraft_doc::Document::from_json(&older.to_string()).unwrap();
+    let held = |s: &Session| {
+        let Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) = s.doc.find_feature("K").map(|f| &f.kind) else { panic!("no sketch K") };
+        solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap().held.is_some()
+    };
+    let mut opened = Session::new(doc);
+    assert!(!held(&opened), "opening changes nothing in the design");
+    assert!(sketch_plane(&opened, "K").origin.dist(drawn.origin) < 1e-9);
+    assert_hole_in_end_flange(&opened, 100.0);
+    set_length(&mut opened, 120.0);
+    assert!(held(&opened));
+    assert_hole_in_end_flange(&opened, 120.0);
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(!held(&opened), "undo brings back the design as it was opened");
+    assert_hole_in_end_flange(&opened, 100.0);
+    set_length(&mut opened, 80.0);
+    assert_hole_in_end_flange(&opened, 80.0);
+}
+
+/// A sketch on a flange that stands on another flange keeps its place when the plate or the flange
+/// between them grows: the second flange runs on from the first one's lower edge.
+#[test]
+fn a_sketch_on_a_flange_of_a_flange_keeps_its_place_when_the_sheet_grows() {
+    let mut s = Session::default();
+    plate_with_end_flange(&mut s);
+    // The flange's far edge on its outer face, and the second flange standing out from it.
+    let reach_of = |s: &Session| s.model.state().bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap().bounds();
+    let low = reach_of(&s).min.z;
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, low]], "height": 30}));
+    let bounds = reach_of(&s);
+    // A point in the middle of the second flange's lower face.
+    let reach = if bounds.max.x > 110.0 { bounds.max.x - 10.0 } else { bounds.max.x - 20.0 };
+    let face = cad_values::Vec3::new(reach, 30.0, bounds.min.z);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [face.x, face.y, face.z]}, "name": "K"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drawn = sketch_plane(&s, "K");
+    for length in [130.0, 90.0] {
+        set_length(&mut s, length);
+        let want = drawn.origin + cad_values::Vec3::new(length - 100.0, 0.0, 0.0);
+        let now = sketch_plane(&s, "K");
+        assert!(now.origin.dist(want) < 1e-6 && now.x.dist(drawn.x) < 1e-9, "length {length}: {now:?}, not {want:?}");
+    }
+}
+
 #[test]
 fn a_sketch_on_a_sheet_face_reports_a_lost_attachment_instead_of_moving_to_another_face() {
     let mut s = Session::default();

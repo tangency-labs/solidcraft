@@ -352,7 +352,10 @@ fn capture_impl(
     let at = apply_point(&author_inverse, point);
     let name = solidcraft_doc::naming::face_names(body).get(index).cloned();
     let anchor = match doc.capture_face_anchor(body, index, &plane, &path, s.active_component, &author_path) {
-        Ok(anchor) => Some(Box::new(anchor)),
+        Ok(mut anchor) => {
+            solidcraft_doc::Document::hold_to_bend(&mut anchor, &state, body, index);
+            Some(Box::new(anchor))
+        }
         Err(solidcraft_doc::DocError::Invalid(message))
             if internal
                 && matches!(
