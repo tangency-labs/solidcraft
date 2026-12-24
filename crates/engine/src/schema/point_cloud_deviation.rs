@@ -7,15 +7,20 @@ use serde_json::Value;
 
 use super::types::IdOrName;
 
-/// Measure how far each point of a point cloud lies from a body, on the body's exact faces as
-/// they are trimmed (their edges and vertices included), never on a mesh. The cloud and the body
-/// are measured where they are placed now; nothing in the design changes. Distances are sampled
-/// at the points only: they say nothing about parts of the body that no point lies near.
+/// Measure a point cloud or the vertices of a mesh body against the exact trimmed faces of
+/// a CAD body, including their edges and vertices. Both inputs keep their current placements.
+/// Distances say nothing about parts of the body that no sample lies near.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = one_source)]
 pub struct PointCloudDeviationParams {
-    /// The point cloud, by id or name.
-    pub cloud: IdOrName,
+    /// The point cloud, by id or name. Give exactly one of `cloud` and `mesh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "IdOrName")]
+    pub cloud: Option<IdOrName>,
+    /// The placed mesh body, by name. Measure its shared vertices in mesh index order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub mesh: Option<String>,
     /// The body to measure against, by name. A mesh body is refused: its triangles are not
     /// exact faces.
     pub body: String,
@@ -29,7 +34,7 @@ pub struct PointCloudDeviationParams {
     #[serde(default, deserialize_with = "tolerance")]
     #[schemars(schema_with = "tolerance_schema")]
     pub tolerance: Option<f64>,
-    /// The most points measured: 1 to 2000000 (default 100000). A cloud with more points is
+    /// The most points measured: 1 to 2000000 (default 100000). A larger scan is
     /// sampled at every n-th point, with n the smallest whole number that keeps the count within
     /// this limit, starting at the first point.
     #[serde(default, deserialize_with = "max_samples")]
@@ -45,10 +50,15 @@ pub struct PointCloudDeviationParams {
     #[serde(default, deserialize_with = "worst")]
     #[schemars(schema_with = "worst_schema")]
     pub worst: Option<f64>,
-    /// `true` adds `distances`: one entry per measured point, in the order the points were
-    /// measured. Default: false.
+    /// `true` adds `distances`: one entry per sampled point in order, null for a failure. Default: false.
     #[serde(default)]
     pub per_point: Option<bool>,
+}
+
+/// The handler also enforces this for callers that skip parameter checks.
+fn one_source(schema: &mut Schema) {
+    schema.insert("anyOf".into(), serde_json::json!([{"required": ["cloud"]}, {"required": ["mesh"]}]));
+    schema.insert("not".into(), serde_json::json!({"required": ["cloud", "mesh"]}));
 }
 
 /// A number in `lo..=hi` with the handler's message, `null` none, for each ranged key.
@@ -95,7 +105,7 @@ fn faces_schema(_: &mut SchemaGenerator) -> Schema {
 /// One measured point.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct DeviationPoint {
-    /// The point's index in the cloud.
+    /// The point index in the cloud or vertex index in the placed mesh body.
     pub index: usize,
     /// The point in the design (mm).
     pub point: [f64; 3],
@@ -109,19 +119,40 @@ pub struct DeviationPoint {
 /// A point that could not be measured.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct DeviationFailure {
-    /// The point's index in the cloud.
+    /// The point index in the cloud or vertex index in the placed mesh body.
     pub index: usize,
     /// Why the point has no distance.
     pub reason: String,
+}
+
+/// Source-specific fields. Cloud calls retain their original reply, including the precision
+/// bound for the cloud's 32-bit coordinates. A mesh has no such bound.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DeviationSource {
+    Cloud {
+        /// The cloud, by id.
+        #[schemars(with = "u64")]
+        cloud: solidcraft_doc::ids::ObjectId,
+        /// How many points the cloud has.
+        cloud_points: usize,
+        /// How far a point may lie from its file value due to 32-bit storage (mm).
+        point_precision_mm: f64,
+    },
+    Mesh {
+        /// The placed mesh body, by name.
+        mesh: String,
+        /// How many shared vertices the mesh has before sampling.
+        mesh_vertices: usize,
+    },
 }
 
 /// What `pointcloud.deviation` returns. The statistics cover the measured points only, each
 /// point counted once (not weighted by area). Each is `null` when no point was measured, never 0.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudDeviationResult {
-    /// The cloud, by id.
-    #[schemars(with = "u64")]
-    pub cloud: solidcraft_doc::ids::ObjectId,
+    #[serde(flatten)]
+    pub source: DeviationSource,
     /// The body, by name.
     pub body: String,
     /// The faces measured against, or `null` for every face.
@@ -132,8 +163,6 @@ pub struct PointCloudDeviationResult {
     pub sign_convention: Option<String>,
     /// The tolerance used (mm).
     pub tolerance_mm: f64,
-    /// How many points the cloud has.
-    pub cloud_points: usize,
     /// Every n-th point was taken: 1 when every point was.
     pub sample_step: usize,
     /// How many points were taken to measure.
@@ -149,7 +178,7 @@ pub struct PointCloudDeviationResult {
     /// The root mean square of the distances (mm).
     pub rms_mm: Option<f64>,
     /// The largest distance without its sign among the measured points (mm). It is a sampled
-    /// maximum: a point not in the cloud, or not sampled, may lie farther.
+    /// maximum: a point missing from the scan or skipped by sampling may lie farther.
     pub max_abs_mm: Option<f64>,
     /// How many measured points lie within `tolerance_mm` of the body.
     pub within_tolerance: usize,
@@ -171,9 +200,6 @@ pub struct PointCloudDeviationResult {
     /// The body's own tolerance (mm): the kernel solves each distance on the exact geometry,
     /// and a point within this distance of a face counts as on it.
     pub body_tolerance_mm: f64,
-    /// How exactly the cloud stores its points (mm): its coordinates are 32-bit floats, so a
-    /// point may lie this far from the value in its file.
-    pub point_precision_mm: f64,
     /// What makes the result less certain or less complete.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
