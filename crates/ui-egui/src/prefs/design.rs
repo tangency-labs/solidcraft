@@ -3,6 +3,25 @@ use super::*;
 use solidcraft_engine::doc::{display_units, expr};
 use solidcraft_ui_kit::BackingTooltipExt as _;
 
+fn arrow_setting(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
+    let wheel = app.preferences.wheel_steps_values();
+    let response = setting::step_values(app, ui);
+    if response.changed() {
+        // Keep the inherited wheel choice when the buttons change for the first time.
+        app.preferences.step_values_wheel = Some(wheel);
+    }
+    response
+}
+
+fn wheel_setting(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
+    let mut wheel = app.preferences.wheel_steps_values();
+    let response = ui_kit::checkbox(ui, tr!(app, "prefs.step_wheel"), &mut wheel);
+    if response.changed() {
+        app.preferences.step_values_wheel = Some(wheel);
+    }
+    response
+}
+
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let label_width = [
@@ -111,11 +130,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             for (setting, help, target, legacy) in [
                 (
-                    setting::step_values as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
-                    "ui.step_values_tip",
+                    arrow_setting as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
+                    "prefs.step_arrows_tip",
                     "step_values",
                     "Step values with the arrow keys and the wheel",
                 ),
+                (wheel_setting, "prefs.step_wheel_tip", "step_values_wheel", "Change values with the mouse wheel"),
                 (
                     setting::value_boxes_in_view,
                     "prefs.value_boxes_in_view_tip",

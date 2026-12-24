@@ -5423,6 +5423,12 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     serde_json::from_value(cur).map(migrate).map(limit_disabled_plugins).map(limit_toolbar_tabs).unwrap_or_default()
 }
 
+impl Prefs {
+    pub(crate) fn wheel_steps_values(&self) -> bool {
+        self.step_values_wheel.unwrap_or(self.step_values)
+    }
+}
+
 /// Validate a proposed preference state without applying it or performing writes.
 fn prepare_preferences(
     app: &SolveApp,
@@ -5443,6 +5449,10 @@ fn prepare_preferences(
     // it can't read and cuts a long list, which is right for a file, but a request is refused instead.
     let mut asked_places = None;
     if let (Some(o), Some(src)) = (cur.as_object_mut(), p.as_object()) {
+        // Legacy requests set both inputs. An explicit wheel choice in the same request wins.
+        if src.contains_key("step_values") && !src.contains_key("step_values_wheel") && !app.policy.locks("step_values_wheel") {
+            o.insert("step_values_wheel".into(), serde_json::Value::Null);
+        }
         for (k, v) in src {
             if RETIRED_PREFERENCES.contains(&k.as_str()) {
                 continue;
@@ -8997,6 +9007,7 @@ mod tests {
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
+            ("step_values_wheel", json!(true), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
             ("offer_stand_up", json!(false), PAGE_DESIGN),
@@ -18119,7 +18130,9 @@ mod settings_search_tests {
             h.app.home.open = false;
             h.call("ui.prefs", serde_json::json!({"language":language,"open":"General"}));
             for (query, id, page, handle) in [
-                ("Step values with the arrow keys and the wheel", "ui.step_values", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Step values with the arrow keys and the wheel", "prefs.step_arrows", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Spinbox", "prefs.step_arrows", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Mouse wheel", "prefs.step_wheel", crate::prefs::PAGE_DESIGN, "prefs:step_values_wheel"),
                 ("For files from unknown programs", "prefs.stand_up_unknown", crate::prefs::PAGE_DESIGN, "prefs:stand_up_unknown"),
                 ("Hide origin by default", "prefs.origin_display", crate::prefs::PAGE_DESIGN, "prefs:hide_origin:automatic"),
                 ("Snap to face and edge centres", "Snap to face and edge centres", crate::prefs::PAGE_TOOLS, "prefs:hole_snaps"),

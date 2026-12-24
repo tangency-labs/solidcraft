@@ -152,9 +152,10 @@ macro_rules! design_preferences {
             /// occurrence names (the default). Off omits the trailing `:n` suffix so downstream
             /// CAE/EM tools see clean base names (#31153).
             step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
-            /// Up/Down and the wheel over a focused value field step its plain number (`value_step`,
-            /// #2320). Off by default: the keys move the text cursor and the wheel scrolls, as before.
-            step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");
+            /// Up/Down keys and buttons on plain numbers.
+            step_values: bool = false, PAGE_DESIGN => check_id("prefs.step_arrows");
+            /// Old settings have no separate wheel choice and follow step_values.
+            step_values_wheel: Option<bool> = None, PAGE_DESIGN;
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since

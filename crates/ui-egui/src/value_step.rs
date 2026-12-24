@@ -6,8 +6,7 @@
 //! Up/Down move its text cursor as before. Every expression field gets this through
 //! `params_dialog::complete`, after its completions: while the completion list is open it keeps
 //! the arrows (`expression_complete::begin_frame` takes them before the field sees them).
-//! It is a preference (Preferences › Design, `step_values`), off by default: off, the fields
-//! behave as before.
+//! Design preferences control keys and buttons together, and wheel input separately.
 
 use egui::{Event, Key, Modifiers, MouseWheelUnit};
 
@@ -16,11 +15,18 @@ fn enabled_id() -> egui::Id {
 }
 
 /// Turn stepping on or off for this frame, from the preference (the app calls this every frame).
-pub(crate) fn set_enabled(ctx: &egui::Context, on: bool) {
-    ctx.data_mut(|d| d.insert_temp(enabled_id(), on));
+pub(crate) fn set_enabled(ctx: &egui::Context, arrows: bool, wheel: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(enabled_id(), arrows);
+        d.insert_temp(enabled_id().with("wheel"), wheel);
+    });
 }
 
-/// Whether value fields step this frame.
+pub(crate) fn wheel_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(enabled_id().with("wheel"))).unwrap_or(false)
+}
+
+/// Whether arrow buttons and keys step this frame.
 pub(crate) fn enabled(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(enabled_id())).unwrap_or(false)
 }
@@ -57,7 +63,7 @@ fn note_wheel_target(ctx: &egui::Context, rect: egui::Rect) {
 /// (so canvas navigation does not steal wheel input over steppable fields, while labels and
 /// non-literal expressions still allow navigation).
 pub(crate) fn covers_wheel_target(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    if !enabled(ctx) {
+    if !wheel_enabled(ctx) {
         return false;
     }
     let frame = ctx.cumulative_frame_nr();
@@ -86,22 +92,22 @@ fn consume_tenths(ui: &egui::Ui, wheel_key: egui::Id, allow_keys: bool, allow_wh
 }
 
 /// Step the number in `text` for this frame's Up/Down presses (while focused) and wheel input
-/// (while hovered, focused or unfocused) when `step_values` is on. Returns whether the text
+/// (while hovered, focused or unfocused) when enabled separately. Returns whether the text
 /// changed; when focused, the whole new text is selected, so typing replaces it, as after a pick.
 pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let wheel_key = resp.id.with("value_step_wheel");
-    let hovered = ui.is_enabled() && resp.hovered();
-    if !hovered {
+    let wheel = ui.is_enabled() && wheel_enabled(ui.ctx());
+    let allow_wheel = wheel && resp.hovered();
+    if !allow_wheel {
         ui.data_mut(|d| d.remove::<f32>(wheel_key));
     }
     let on = ui.is_enabled() && enabled(ui.ctx());
     let focused = resp.has_focus();
     let plain_number = plain(text).is_some();
-    if on && plain_number {
+    if wheel && plain_number {
         note_wheel_target(ui.ctx(), resp.rect);
     }
     let allow_keys = on && focused;
-    let allow_wheel = on && hovered;
     if (!allow_keys && !allow_wheel) || !plain_number {
         return false;
     }
@@ -177,18 +183,18 @@ pub(crate) fn column_width() -> f32 {
 }
 
 /// This frame's step count (one per press/notch, ten with Shift, a tenth with Alt) for a
-/// drag-or-type number field (`DragValue`) when `step_values` is on, covering focused arrow/wheel
+/// drag-or-type number field (`DragValue`) with separate settings for focused arrow
 /// stepping and hovered wheel stepping. Handled arrow events are consumed so `DragValue` does not
 /// also apply its own drag speed, and the wheel is claimed so nothing under the field moves.
 pub(crate) fn numeric_delta(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
     let wheel_key = id.with("value_step_wheel");
-    if !ui.is_enabled() || !hovered {
+    let allow_wheel = hovered && ui.is_enabled() && wheel_enabled(ui.ctx());
+    if !allow_wheel {
         ui.data_mut(|d| d.remove::<f32>(wheel_key));
     }
     let on = ui.is_enabled() && enabled(ui.ctx());
     let focused = ui.memory(|m| m.has_focus(id));
     let allow_keys = on && focused;
-    let allow_wheel = on && hovered;
     if !allow_keys && !allow_wheel {
         return 0.0;
     }

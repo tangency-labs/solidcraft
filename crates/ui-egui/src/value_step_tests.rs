@@ -71,6 +71,7 @@ fn anything_but_a_plain_number_is_left_as_typed() {
 /// than the window, with value stepping on (`Field::new`) or off as by default (`Field::off`).
 struct Field {
     on: bool,
+    wheel_on: bool,
     widget_enabled: bool,
     ctx: egui::Context,
     app: SolveApp,
@@ -101,8 +102,18 @@ impl Field {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         crate::params_dialog::publish(&mut app, &ctx);
         let id = egui::Id::unique("value_step_test_field");
-        let mut f =
-            Self { on, widget_enabled: true, ctx, app, text: text.into(), id, changed: false, rect: egui::Rect::NOTHING, scroll: egui::Id::NULL };
+        let mut f = Self {
+            on,
+            wheel_on: on,
+            widget_enabled: true,
+            ctx,
+            app,
+            text: text.into(),
+            id,
+            changed: false,
+            rect: egui::Rect::NOTHING,
+            scroll: egui::Id::NULL,
+        };
         if focus {
             f.ctx.memory_mut(|m| m.request_focus(id));
         }
@@ -116,7 +127,7 @@ impl Field {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() },
             |ui| {
                 crate::expression_complete::begin_frame(ui.ctx());
-                set_enabled(ui.ctx(), self.on);
+                set_enabled(ui.ctx(), self.on, self.wheel_on);
                 crate::params_dialog::publish(&mut self.app, ui.ctx());
                 self.scroll = egui::ScrollArea::vertical()
                     .max_height(200.0)
@@ -157,6 +168,54 @@ impl Field {
 
     fn scrolled(&self) -> f32 {
         egui::scroll_area::State::load(&self.ctx, self.scroll).map_or(0.0, |s| s.clamped_offset().y)
+    }
+}
+
+#[test]
+fn keys_and_wheel_step_independently() {
+    for arrows in [false, true] {
+        for wheel in [false, true] {
+            let mut field = Field::with_options("20 mm", arrows, true);
+            field.wheel_on = wheel;
+            field.key(Key::ArrowUp, Modifiers::SHIFT);
+            field.key(Key::ArrowDown, Modifiers::ALT);
+            assert_eq!(field.text, if arrows { "29.9 mm" } else { "20 mm" });
+            let over = field.rect.center();
+            field.wheel(over, MouseWheelUnit::Line, -1.0);
+            for _ in 0..30 {
+                field.frame(vec![Event::PointerMoved(over)]);
+            }
+            let expected = match (arrows, wheel) {
+                (true, true) => "28.9 mm",
+                (true, false) => "29.9 mm",
+                (false, true) => "19 mm",
+                (false, false) => "20 mm",
+            };
+            assert_eq!(field.text, expected);
+            assert_eq!(field.scrolled() > 0.0, !wheel);
+
+            let mut formula = Field::with_options("width / 2", arrows, true);
+            formula.wheel_on = wheel;
+            formula.key(Key::ArrowUp, Modifiers::NONE);
+            formula.wheel(formula.rect.center(), MouseWheelUnit::Line, 1.0);
+            assert_eq!(formula.text, "width / 2");
+        }
+    }
+}
+
+#[test]
+fn old_settings_and_control_requests_still_set_both_inputs() {
+    let mut h = Harness::new();
+    for on in [true, false] {
+        let old: crate::prefs::Prefs = serde_json::from_value(json!({"step_values":on})).unwrap();
+        assert_eq!(old.wheel_steps_values(), on);
+        crate::prefs::set(&mut h.app, &json!({"step_values":on,"step_values_wheel":!on})).unwrap();
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let loaded: crate::prefs::Prefs = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.step_values, on);
+        assert_eq!(loaded.wheel_steps_values(), !on);
+        crate::prefs::set(&mut h.app, &json!({"step_values":on})).unwrap();
+        assert_eq!(h.app.preferences.wheel_steps_values(), on);
     }
 }
 
@@ -320,8 +379,9 @@ fn flange_height_and_bend_radius_step_with_arrows_and_wheel() {
 /// rule") shows none, and with stepping off no field does. OK makes the stepped flange.
 #[test]
 fn value_field_arrows_step_the_number_on_a_click() {
-    for on in [false, true] {
+    for (on, wheel) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut h = edge_flange(on);
+        h.app.preferences.step_values_wheel = Some(wheel);
         h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
         h.frames_after_preview(2);
         let up = json!({"handle": "dialog:Bend Radius up"});
@@ -514,6 +574,11 @@ fn the_preference_is_on_the_design_page() {
     h.step(&json!({"click": {"handle": "prefs:step_values"}})).unwrap();
     h.frames(2);
     assert!(h.app.preferences.step_values, "the Design page's checkbox turns it on");
+    assert!(!h.app.preferences.wheel_steps_values());
+    h.step(&json!({"click": {"handle": "prefs:step_values_wheel"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.wheel_steps_values());
+    assert!(h.app.preferences.step_values);
 }
 
 #[test]
@@ -598,7 +663,7 @@ fn length_field_steps_by_field_speed_hovered_and_focused() {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
             |ui| {
                 crate::params_dialog::publish(&mut app, ui.ctx());
-                set_enabled(ui.ctx(), true);
+                set_enabled(ui.ctx(), true, true);
                 let resp = crate::ui_kit::length_field(ui, length, "mm", 2);
                 out_rect = resp.rect;
                 out_id = resp.id;
@@ -661,7 +726,7 @@ fn scalar_and_fraction_fields_step_by_field_speed() {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
             |ui| {
                 crate::params_dialog::publish(&mut app, ui.ctx());
-                set_enabled(ui.ctx(), true);
+                set_enabled(ui.ctx(), true, true);
                 scalar_rect = crate::ui_kit::scalar_field(ui, ior, 1.0..=3.0).rect;
                 frac_rect = crate::ui_kit::fraction_field(ui, frac).rect;
             },
@@ -703,7 +768,7 @@ fn integer_number_field_stepping_is_independent_of_frame_batching() {
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
                 |ui| {
                     crate::params_dialog::publish(&mut app, ui.ctx());
-                    set_enabled(ui.ctx(), true);
+                    set_enabled(ui.ctx(), true, true);
                     rect = crate::ui_kit::number_field(ui, seed, 0..=100, 2.5, "").rect;
                 },
             );
@@ -750,7 +815,7 @@ fn canvas_value_box_label_and_expression_do_not_block_camera_wheel() {
             |ui| {
                 crate::expression_complete::begin_frame(ui.ctx());
                 crate::params_dialog::publish(&mut app, ui.ctx());
-                set_enabled(ui.ctx(), true);
+                set_enabled(ui.ctx(), true, true);
                 ui.horizontal(|ui| {
                     label_rect = ui.label("Distance").rect;
                     let r1 = ui.add(egui::TextEdit::singleline(&mut literal).id(egui::Id::unique("wheel_target_lit")));
