@@ -4358,11 +4358,9 @@ impl OffsetExecutive {
             Ok(sols.first().is_some_and(|s| s.solution_value <= tol))
         };
 
-        // how far `pt` is out of the surface along its outward normal
+        // how far `pt` is off the surface along its normal
         let depth = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<Option<f64>> {
-            let (Some(ext), Some(dom), Some(&sign)) =
-                (exts.get(idx), doms.get(idx), outward_signs.get(idx))
-            else {
+            let (Some(ext), Some(dom)) = (exts.get(idx), doms.get(idx)) else {
                 return Ok(None);
             };
             let sols = global_point_solve_starts(
@@ -4385,10 +4383,13 @@ impl OffsetExecutive {
                 crate::nurbs::knots::Side::Left,
                 crate::nurbs::knots::Side::Left,
             )?;
-            Ok((n * sign).unitize().ok().map(|n| n.dot(pt - foot)))
+            Ok(n.unitize().ok().map(|n| n.dot(pt - foot)))
         };
         let inside_surf = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<bool> {
-            Ok(depth(kernel, idx, pt)?.is_some_and(|out| out < -tol))
+            let Some(&sign) = outward_signs.get(idx) else {
+                return Ok(false);
+            };
+            Ok(depth(kernel, idx, pt)?.is_some_and(|off| sign * off < -tol))
         };
 
         let triple_point =
@@ -4492,6 +4493,12 @@ impl OffsetExecutive {
         // to tell the two ends of the split apart, or to see either inside the other smooth
         // face. A smooth edge moves with the flat face as it stands, though, and stays on
         // both of its faces: each end is where that moved edge meets `c`.
+        // 1 where the normal of an original face's surface, which its offset keeps, points out
+        // of the body, and -1 where it points into it
+        let outward = |f: FaceId| -> Result<f64> {
+            let out = face2::outer_faceuse(original, f)? == face2::upward_faceuse(original, f)?;
+            Ok(if out { 1.0 } else { -1.0 })
+        };
         for (a, c) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
             for (a, c) in [(a, c), (c, a)] {
                 let (Some(&fa), Some(&fc), Some(&sheet)) =
@@ -4514,7 +4521,12 @@ impl OffsetExecutive {
                 let shift = normal * (origin - p0).dot(normal);
                 let corner = p0 + shift;
                 let along = Axis2Placement::new(shift, Vec3::X, Vec3::Y);
-                if depth(kernel, c, corner)?.is_none_or(|out| out <= tol) {
+                // only where the flat face moves into the body and `c` cuts its corner off
+                if outward(fa)? * shift.dot(normal) >= 0.0 {
+                    continue;
+                }
+                let side = outward(fc)?;
+                if depth(kernel, c, corner)?.is_none_or(|off| side * off <= tol) {
                     continue;
                 }
                 let mut ends: Vec<(FaceId, Point3)> = Vec::new();
