@@ -273,3 +273,100 @@ fn faces_move_apart_where_a_hollow_touches_a_round_pocket() {
         );
     }
 }
+
+/// Every face of `block` less `cuts` moved by `distance`, but those at `stay`.
+fn all_moved(
+    block: Block,
+    cuts: &[Block],
+    stay: &[[f64; 3]],
+    distance: f64,
+) -> Result<Body, Error> {
+    let b = read_back(&cut(block, cuts));
+    let order = b.to_record().unwrap().1;
+    let stay: Vec<usize> = stay
+        .iter()
+        .map(|&p| b.face_at(&order, p, 1e-3).unwrap().unwrap())
+        .collect();
+    let moved: Vec<usize> = (0..order.faces.len())
+        .filter(|f| !stay.contains(f))
+        .collect();
+    offset_faces(&b, &order, &moved, distance)?;
+    Ok(b)
+}
+
+/// A pocket touches a hollow at a corner and that hollow touches a second one: a floor or a
+/// side of the second, 3 x 3, moved by 0.2 into it takes 1.8 off its 27.
+#[test]
+fn a_side_of_a_hollow_on_a_hollow_moves() {
+    let block = ([0.0; 3], [30.0, 30.0, 20.0]);
+    let cuts = [
+        ([10.0, 10.0, 10.0], [18.0, 18.0, 22.0]),
+        ([18.0, 18.0, 7.0], [21.0, 21.0, 10.0]),
+        ([21.0, 21.0, 10.0], [24.0, 24.0, 13.0]),
+    ];
+    let want = 30.0 * 30.0 * 20.0 - 8.0 * 8.0 * 10.0 - 27.0 - (27.0 - 1.8);
+    for at in [[22.5, 22.5, 10.0], [21.0, 22.5, 11.5]] {
+        let b = read_back(&cut(block, &cuts));
+        let order = b.to_record().unwrap().1;
+        let side = b.face_at(&order, at, 1e-3).unwrap().unwrap();
+        offset_faces(&b, &order, &[side], 0.2).unwrap();
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6, "{at:?}: {got} against {want}");
+    }
+}
+
+/// Moved in by 1.13 with the bottom kept, a small hollow near the block's corner grows out
+/// through two sides while another touches the pocket. By hand, from the block's 24.74 x 29.74
+/// x 18.87: the pocket is 5.26 x 21.26 x 8.87 of it, the hollow at the pocket 4.48 x 3.12 x 4.14
+/// (from y = 1.13, where the block ends) and shares 2.26 x 2.26 x 2.26 with the pocket, and the
+/// small one 2.8 x 2.5 x 3.06 (from 0.27 up, cut at 1.13 by the block's sides).
+#[test]
+fn a_hollow_that_grows_through_the_block_stays_open() {
+    let block = ([0.0; 3], [27.0, 32.0, 20.0]);
+    let cuts = [
+        ([19.0, 4.0, 11.0], [22.0, 23.0, 22.0]),
+        ([16.78, 2.0, 9.12], [19.0, 4.0, 11.0]),
+        ([1.7, 1.6, 1.4], [2.8, 2.5, 2.2]),
+    ];
+    let got = all_moved(block, &cuts, &[[13.0, 16.0, 0.0]], -1.13)
+        .unwrap()
+        .volume(1e-10)
+        .unwrap();
+    assert!((got - 12793.421).abs() < 1e-3, "{got}");
+}
+
+/// Moved out by 0.5, a hollow exactly 1 wide closes to nothing: no flat slit is left, and the
+/// hollow beside it keeps the 0.01 it has left. By hand: 23.5 x 25.5 x 15 less a pocket of 6 x
+/// 12 x 4 and less 0.82 x 1 x 0.01; 27 x 22.5 x 20 less a pocket of 5 x 4 x 3.5, with
+/// 11 faces for the block and its pocket and 6 for the hollow left.
+#[test]
+fn a_hollow_as_wide_as_twice_the_move_closes() {
+    let first: (Block, &[Block], &[[f64; 3]], f64, usize) = (
+        ([0.0; 3], [23.0, 25.0, 14.0]),
+        &[
+            ([8.0, 9.0, 10.0], [15.0, 22.0, 16.0]),
+            ([15.0, 8.0, 9.0], [17.83, 9.0, 10.0]),
+            ([15.0, 22.0, 8.99], [16.82, 24.0, 10.0]),
+        ],
+        &[[0.0, 12.0, 5.0], [11.0, 0.0, 5.0]],
+        23.5 * 25.5 * 15.0 - 6.0 * 12.0 * 4.0 - 0.82 * 0.01,
+        17,
+    );
+    let second: (Block, &[Block], &[[f64; 3]], f64, usize) = (
+        ([0.0; 3], [26.0, 22.0, 20.0]),
+        &[
+            ([17.0, 5.0, 16.0], [23.0, 10.0, 22.0]),
+            ([23.0, 4.0, 14.0], [25.0, 5.0, 16.0]),
+        ],
+        &[[5.0, 5.0, 20.0], [5.0, 5.0, 0.0], [5.0, 22.0, 5.0]],
+        27.0 * 22.5 * 20.0 - 5.0 * 4.0 * 3.5,
+        11,
+    );
+    for (block, cuts, stay, want, faces) in [first, second] {
+        let b = all_moved(block, cuts, stay, 0.5).unwrap();
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6, "{got} against {want}");
+        assert_eq!(b.to_record().unwrap().1.faces.len(), faces);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    }
+}

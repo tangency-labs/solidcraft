@@ -923,12 +923,26 @@ pub fn offset_faces_with(
         }
         // (solidcraft#38844) a closed hollow that touches another cut where the faces move: the
         // two corners part, so the hollow moves as a solid of its own
+        // (where that fails or is refused, `b` is as it was, and the general move has its turn)
         match offset_faces_by_shell(k, b, &picked, distance) {
             Ok(None) => {}
             Ok(Some(made)) => {
-                return match contract {
+                let placed = match contract {
                     Contract::Proved => replace_keeping(k, b, made, expect, kept),
                     Contract::Closed => replace_closed(k, b, made, expect),
+                };
+                match placed {
+                    Ok(Ok(())) => return Ok(Ok(())),
+                    Ok(Err(e)) => {
+                        if let Some(stop) = ring_failed(e) {
+                            return Ok(Err(stop));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(stop) = ring_failed(status(e, &in_order(order))) {
+                            return Ok(Err(stop));
+                        }
+                    }
                 }
             }
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
