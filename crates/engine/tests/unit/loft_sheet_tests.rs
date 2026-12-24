@@ -104,37 +104,94 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
     }
 }
 
-/// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
-/// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
-/// z = 1016). Because 0.69.0 measured rational section chord-length parameters in homogeneous space,
-/// shifting the sections to z = 1000 shrank the loft to 378.038785 mm³. Opened now, the rebuild
-/// says `Loft came out differently` and keeps the saved body; Undo shows the rebuilt loft, whose
-/// volume matches the same loft built at z = 0.
+/// `loft-walls-cross-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI: #30969's loft
+/// through three rounded rectangles at x = 70, 120 and 200 (top 97.6, 182.6 and 357.6 mm, corner
+/// radii 43, 67 and 67), whose top wall passes through itself between the first two sections. That
+/// release built it, 4,631,961.9 mm³. Opened now, the user is told the loft came out differently,
+/// the saved body is shown and kept, and Undo shows the rebuilt loft refused because its walls cross.
 #[test]
-fn a_shifted_loft_saved_by_0_69_0_says_it_came_out_differently() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shifted-sections-0.69.0.sc");
+fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-walls-cross-0.67.1.sc");
     let mut opened = crate::session();
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
-    let vol = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Loft"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
-    let saved = vol(&mut opened);
-    assert!((saved - 378.03878487781975).abs() < 1e-5, "shown as 0.69.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Loft came out differently") && said.contains("Undo"), "{said}");
-    let kept = vol(&mut opened);
-    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept} vs {saved}");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross"));
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.iter().map(|name| run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let as_saved = |volumes: &[f64]| matches!(volumes, [only] if (only - 4_631_961.9).abs() < 0.1);
+    // Opening forgives: the saved body is shown and kept, as a base feature. The Loft itself says
+    // why it is no longer built.
+    let shown = volumes(&mut opened);
+    assert!(as_saved(&shown), "the saved body is shown: {shown:?}");
+    assert!(refused(&opened), "the loft says its walls cross");
+    // Undo shows the rebuild instead, where the refused loft leaves no body.
     run(&mut opened, "edit.undo", json!({}));
-    let rebuilt = vol(&mut opened);
+    assert!(refused(&opened), "the rebuilt loft is refused");
+    let rebuilt = volumes(&mut opened);
+    assert!(rebuilt.is_empty(), "the refused loft leaves no body: {rebuilt:?}");
+    // Redo keeps the saved body again.
+    run(&mut opened, "edit.redo", json!({}));
+    let kept = volumes(&mut opened);
+    assert!(as_saved(&kept), "the saved body is kept after redo: {kept:?}");
+}
 
-    // Build the exact same loft at z = 0 and verify the rebuilt volume matches it.
+/// `loft-groove-floor-turns-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: #36702's
+/// plate 60 x 30 with a V-groove 15 deep, its flat floor 10, 0.5 and 0.5 mm wide at x = 0, 30 and
+/// 60. The smooth curve through those widths goes below zero between the last two sections, so
+/// the groove's sides cross there. That release built it, 101,625.02 mm³. Opened now, the saved
+/// body is shown and kept and the user is told why it is no longer built.
+#[test]
+fn a_loft_whose_flat_floor_turns_round_saved_by_0_70_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-groove-floor-turns-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let names: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let volumes: Vec<f64> = names
+        .iter()
+        .map(|name| run(&mut opened, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap())
+        .collect();
+    assert!(matches!(volumes.as_slice(), [only] if (only - 101_625.02).abs() < 0.1), "the saved body is shown: {volumes:?}");
+}
+
+/// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
+/// z = 1016). 0.69.0 spaced its sections by homogeneous control points, so lying at z = 1000 shrank
+/// the loft to 378.038785 mm³. A saved design keeps its shape: opened now it rebuilds to that,
+/// without a word. The same loft made new beside it has the volume it has at z = 0.
+#[test]
+fn a_shifted_loft_saved_by_0_69_0_keeps_its_shape_and_a_new_one_does_not_shrink() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shifted-sections-0.69.0.sc");
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let vol = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    let saved = 378.03878487781975;
+    let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    for s in [&mut opened, &mut rebuilt] {
+        let kept = vol(s, "Loft");
+        assert!((kept - saved).abs() < 1e-9 * saved, "as 0.69.0 made it: {kept} vs {saved}");
+    }
+    let sections = json!([{"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}]);
+    run(&mut opened, "solid.loft", json!({"sections": sections, "body_name": "New"}));
+    let shifted = vol(&mut opened, "New");
+
     let mut origin = crate::session();
     square(&mut origin, "S1", 2.0, 0.0);
     run(&mut origin, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}));
     run(&mut origin, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
     run(&mut origin, "sketch.finish", json!({}));
     square(&mut origin, "S3", 6.0, 16.0);
-    run(&mut origin, "solid.loft", json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}], "body_name": "Loft"}));
-    let at_origin = vol(&mut origin);
-    assert!((rebuilt - at_origin).abs() < 1e-5 * at_origin, "rebuilt {rebuilt} should match origin loft {at_origin}");
-    assert!((rebuilt - saved).abs() > 10.0, "rebuilt {rebuilt} should differ substantially from 0.69.0 saved {saved}");
+    run(&mut origin, "solid.loft", json!({"sections": sections, "body_name": "Loft"}));
+    let at_origin = vol(&mut origin, "Loft");
+    assert!((shifted - at_origin).abs() < 1e-5 * at_origin, "new at z = 1000 {shifted}, at z = 0 {at_origin}");
+    assert!((shifted - saved).abs() > 10.0, "0.69.0's was {saved}, a new one is {shifted}");
 }
