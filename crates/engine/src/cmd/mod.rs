@@ -279,7 +279,7 @@ pub use joints::reach_preview;
 #[doc(hidden)]
 pub use motion::drives_solved;
 pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
-pub use parts::part_length_label;
+pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;
@@ -361,6 +361,7 @@ pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
+pub(crate) mod cap_names;
 mod metadata;
 pub mod mode;
 mod model_select;
@@ -379,6 +380,7 @@ mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
 pub(crate) mod piece_names;
+pub use piece_names::{KEPT_AS_ONE, STEPS_TO_CHECK};
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
@@ -445,6 +447,7 @@ pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
 pub(crate) use sheet::flange_type;
 pub(crate) use sheet::flat_hardware;
+pub(crate) use sheet::flat_perforation;
 pub(crate) use sheet::flat_reply;
 #[cfg(test)]
 pub(crate) use sheet::flats_worked_out;
