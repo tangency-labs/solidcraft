@@ -994,11 +994,11 @@ pub enum LoopCrossing {
     LeaveNoWay,
     /// They meet at a vertex of a loop.
     MeetAtLoopVertex,
+    /// A round tangent to the face runs on past the edge another face's move brings in: what
+    /// is left of it there would thin to nothing along its rail.
+    RoundPastEdge,
     /// They run along one another.
     RunAlong,
-    /// A round on the face runs on past an edge another face's move brings in under it: only
-    /// that face, carried on over the round, would close the body there.
-    RunsUnderRound,
     /// The face shares an edge with another face.
     SharesEdge,
     /// A stretch of a loop is neither inside nor outside another loop.
@@ -1692,7 +1692,7 @@ impl core::fmt::Display for LoopCrossing {
             LoopCrossing::LeaveNoWay => "the loops leave a crossing no way",
             LoopCrossing::MeetAtLoopVertex => "they meet at a loop vertex",
             LoopCrossing::RunAlong => "they run along one another",
-            LoopCrossing::RunsUnderRound => {
+            LoopCrossing::RoundPastEdge => {
                 "a round beside the moved face would run on past its edge; remove the round, move \
                  the face, then add the round again"
             }
