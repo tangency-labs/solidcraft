@@ -5426,6 +5426,42 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {}
             }
+            // (not upstream) a convex round that ends partly under a face and partly past that
+            // face's side, on one in the same plane (a slab on part of a block's top): the round
+            // stops at that plane. The executives end a round on one face
+            if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                match crate::attempts::run_opt("ops.blend.square_ends", || {
+                    blend_running_out(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        options.contract,
+                        options.judge,
+                        RunOutPlan::SquareEnds,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
+                }
+            }
             // (not upstream) two chamfers on the long edges of a narrow flat strip, wider than it:
             // they meet in a crease along it, where what that takes off is known
             // (tangency-labs/solidcraft#36478). Only here, so that chamfers that build keep their
@@ -9986,7 +10022,7 @@ fn blend_running_out(
     use solidcore::blend::run_out::{
         plan, plan_chamfer_cut, plan_past_narrow_ends, plan_past_narrow_side,
         plan_past_overlapping_strips, plan_past_swallowed_chain, plan_past_swallowed_strip,
-        plan_past_swallowed_strips, RunOutKind,
+        plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -10026,6 +10062,10 @@ fn blend_running_out(
                 plan_past_swallowed_strips(k, b, &picked, kind, each)?
             }
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
+            RunOutPlan::SquareEnds => match kind {
+                RunOutKind::Round => plan_to_square_ends(k, b, &picked, each)?,
+                RunOutKind::Chamfer => None,
+            },
             RunOutPlan::ChamferCut => match kind {
                 RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each)?,
                 RunOutKind::Round => None,
@@ -10501,6 +10541,10 @@ enum RunOutPlan {
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
+    /// After the executives refused: convex rounds that stop at the planes square to their edges'
+    /// ends, where the faces there cover only part of a round's end
+    /// ([`solidcore::blend::run_out::plan_to_square_ends`]).
+    SquareEnds,
     /// After the executives refused: convex rounds wider than a face beside them whose far
     /// edge is concave, keeping that edge or rolled past it
     /// ([`solidcore::blend::run_out::plan_past_narrow_side`]).
