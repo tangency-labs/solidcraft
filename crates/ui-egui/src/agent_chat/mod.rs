@@ -4510,6 +4510,20 @@ fn pump_tools_for(
             gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(gate::describe(&req.method, &req.params)),
             v => v,
         };
+        // Stopped, but the call it was on still has to go back (#39579): undoing its steps runs
+        // without a question, and nothing else of it changes the design. Only for an endpoint's
+        // model, whose loop is ours and asks for nothing more after Stop.
+        let endpoint = matches!(chat.running_kind, Some(agents::Kind::Api | agents::Kind::Anthropic));
+        let verdict = match verdict {
+            gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if endpoint && (chat.stopped || chat.steering) => {
+                if !gate::goes_back(&req.method, &req.params) {
+                    refuse(req, format!("{} the user stopped the message", solidcraft_control::NOT_RUN));
+                    continue;
+                }
+                gate::Verdict::Run { change: false }
+            }
+            v => v,
+        };
         match verdict {
             gate::Verdict::Run { change } => {
                 if change {

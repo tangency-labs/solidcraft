@@ -564,6 +564,12 @@ fn without_limits(params: &Value) -> Value {
     p
 }
 
+/// Whether the request only takes the design back to a checkpoint: how a stopped script or batch
+/// undoes its steps.
+pub fn goes_back(method: &str, params: &Value) -> bool {
+    method == "engine.execute" && command_of(params).and_then(resolve) == Some("edit.restore_checkpoint")
+}
+
 /// Keys of a request (not of a command's params) that limit the folders it may use.
 const REQUEST_LIMITS: &[&str] = &["allow_paths", "design_folders", "allow_open_design"];
 

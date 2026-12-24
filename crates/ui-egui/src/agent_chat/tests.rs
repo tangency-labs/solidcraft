@@ -548,6 +548,48 @@ fn files_ask_an_endpoint_but_not_an_agent_program() {
     }
 }
 
+/// #39579: after Stop (or Send now) the script an endpoint's model was running still undoes its
+/// steps, without a question in any mode, and none of its later steps changes the design or asks.
+/// An agent program is judged as before.
+#[test]
+fn a_stopped_script_goes_back_and_changes_nothing_more() {
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        for steering in [false, true] {
+            let (mut app, tx) = app_in_a_turn();
+            app.agent_chat.running_kind = Some(agents::Kind::Api);
+            app.preferences.ai_permissions = agents::Mode::All;
+            let before = app.session.doc.clone();
+            let checkpoint = ask(&tx, "engine.execute", json!({"command": "edit.checkpoint", "params": {}}));
+            let step = ask(&tx, "engine.execute", boxed(0.0));
+            frame(&mut app);
+            let checkpoint = checkpoint.try_recv().unwrap()["result"]["checkpoint"].clone();
+            assert!(checkpoint.is_u64(), "{checkpoint}");
+            assert_eq!(step.try_recv().unwrap()["ok"], true);
+            assert_eq!(app.session.doc.features.len(), before.features.len() + 1);
+
+            app.preferences.ai_permissions = mode;
+            cancel(&mut app);
+            app.agent_chat.steering = steering;
+            app.agent_chat.stopped = !steering;
+            let next = ask(&tx, "engine.execute", boxed(20.0));
+            let back = ask(&tx, "engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}}));
+            frame(&mut app);
+            let next = next.try_recv().unwrap();
+            assert!(next["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{mode:?}: {next}");
+            assert_eq!(back.try_recv().unwrap()["ok"], true, "{mode:?}");
+            assert_eq!(app.agent_chat.waiting(), 0, "{mode:?}: nothing asks after Stop");
+            assert_eq!(app.session.doc.features.len(), before.features.len(), "{mode:?}: the step is undone");
+        }
+    }
+    let (mut app, tx) = app_in_a_turn();
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    app.preferences.ai_permissions = agents::Mode::Ask;
+    cancel(&mut app);
+    let _back = ask(&tx, "engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 1}}));
+    frame(&mut app);
+    assert_eq!(app.agent_chat.waiting(), 1, "an agent program's own request still asks");
+}
+
 /// Everything the agent changed in one message undoes as one step, and the conversation offers
 /// that undo while nothing else has happened since.
 #[test]
