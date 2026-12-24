@@ -17,7 +17,7 @@ use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::revolve_plane::bernstein_roots;
 use crate::kernel::{Dip, Kernel};
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::crv_basic::Curve as NlCurve;
 
 /// Points at which the height is read between two crossings.
@@ -38,19 +38,7 @@ pub(crate) struct Crossing {
 /// (weights that are not positive, or a height that is no number).
 fn meetings(nurb: &NlCurve, interval: &Extent1d, origin: Point3, normal: Vec3) -> Option<Vec<f64>> {
     let (p, cpts, knots) = (nurb.degree(), nurb.cpts(), nurb.knots());
-    let rational = nurb.is_rational();
-    let mut heights = Vec::new();
-    for q in cpts {
-        let w = if rational { q.w } else { 1.0 };
-        // the height times the weight: the numerator, whose zeros are the height's
-        let height = normal.x * (q.x - w * origin.x)
-            + normal.y * (q.y - w * origin.y)
-            + normal.z * (q.z - w * origin.z);
-        if !(w > 0.0 && height.is_finite()) {
-            return None;
-        }
-        heights.push(height);
-    }
+    let heights = heights(nurb, origin, normal)?;
     let mut at = Vec::new();
     for s in p..cpts.len() {
         let (lo, hi) = (*knots.get(s)?, *knots.get(s + 1)?);
@@ -77,6 +65,96 @@ fn meetings(nurb: &NlCurve, interval: &Extent1d, origin: Point3, normal: Vec3) -
     at.sort_by(f64::total_cmp);
     at.dedup();
     Some(at)
+}
+
+/// The heights of the control points of `nurb` over the plane through `origin` with unit normal
+/// `normal`, each times its weight. `None` for weights that are not positive or a height that is
+/// no number.
+fn heights(nurb: &NlCurve, origin: Point3, normal: Vec3) -> Option<Vec<f64>> {
+    let rational = nurb.is_rational();
+    let mut heights = Vec::new();
+    for q in nurb.cpts() {
+        let w = if rational { q.w } else { 1.0 };
+        // the height times the weight: the numerator, whose zeros are the height's
+        let height = normal.x * (q.x - w * origin.x)
+            + normal.y * (q.y - w * origin.y)
+            + normal.z * (q.z - w * origin.z);
+        if !(w > 0.0 && height.is_finite()) {
+            return None;
+        }
+        heights.push(height);
+    }
+    Some(heights)
+}
+
+/// The stretches of `range`, a parameter range over which the profile `nurb` was found to
+/// coincide with the plane through `origin` with unit normal `normal`, that lie on the plane, and
+/// the ends of `range` on the plane that are on none of them (not upstream, #37415). A stretch
+/// lies on the plane where all the control points of its span do, to rounding. `None` where the
+/// whole range stays within `tolerance` of the plane, and where the profile cannot be read.
+///
+/// The solve for a profile and a plane can give the half span beside a flush end for a range,
+/// though the profile leaves the plane there by hundredths.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+pub(crate) fn on_plane_within(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    range: (f64, f64),
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Option<OnPlane>> {
+    let (a, b) = (range.0.min(range.1), range.0.max(range.1));
+    let (Ok(normal), true) = (normal.unitize(), a < b) else {
+        return Ok(None);
+    };
+    let height =
+        |t: f64| -> Result<f64> { Ok(normal.dot(curve.evaluate_point(k, t)? - origin).abs()) };
+    let mut leaves = false;
+    for i in 1..SAMPLES {
+        leaves |= height(a + (b - a) * f64::from(i) / f64::from(SAMPLES))? > tolerance;
+    }
+    let (true, Some(heights)) = (leaves, heights(nurb, origin, normal)) else {
+        return Ok(None);
+    };
+    let mut on = OnPlane::default();
+    let p = nurb.degree();
+    for s in p..heights.len() {
+        let (Some(&lo), Some(&hi)) = (nurb.knots().get(s), nurb.knots().get(s + 1)) else {
+            break;
+        };
+        let (lo, hi) = (lo.max(a), hi.min(b));
+        let flat = s
+            .checked_sub(p)
+            .and_then(|first| heights.get(first..=s))
+            .is_some_and(|own| own.iter().all(|h| h.abs() <= EFF_ZERO));
+        if !(lo < hi && flat) {
+            continue;
+        }
+        match on.stretches.last_mut() {
+            Some(last) if last.1 == lo => last.1 = hi,
+            _ => on.stretches.push((lo, hi)),
+        }
+    }
+    for end in [a, b] {
+        let within = on.stretches.iter().any(|&(lo, hi)| lo <= end && end <= hi);
+        if !within && height(end)? <= tolerance {
+            on.ends.push(end);
+        }
+    }
+    Ok(Some(on))
+}
+
+/// What of a parameter range lies on a plane ([`on_plane_within`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OnPlane {
+    /// The stretches that do, in order.
+    pub stretches: Vec<(f64, f64)>,
+    /// The range's ends on the plane that belong to no stretch.
+    pub ends: Vec<f64>,
 }
 
 /// The Bernstein coefficients over `[lo, hi]` of the polynomial piece of a B-spline with the

@@ -120,7 +120,7 @@ use crate::surface::surface::p2::{
     base_global_surface_intersect_in, SurfaceIntersection, TsectCurveType, CONE_TYPE,
 };
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::plane_crossings::{crossings_left_out, Crossing};
+use crate::surface::surface::plane_crossings::{crossings_left_out, on_plane_within, Crossing};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
@@ -632,6 +632,51 @@ impl SurfOfExtrusion {
             other_uv_domain,
             approx_tol_3d,
         )
+    }
+
+    /// Cuts each of `ranges`, over which `gen` was found to coincide with `plane`, down to the
+    /// stretches of it that lie on the plane, and gives the places where the rest touches it (not
+    /// upstream, [`on_plane_within`]). As they are where the operation takes no crossings that
+    /// were left out ([`crate::kernel::AddedCrossings`]): the lines this leads to are such
+    /// crossings, and noted as they are.
+    ///
+    /// # Errors
+    ///
+    /// Those of the generator's evaluation.
+    fn ranges_on_plane(
+        &self,
+        k: &Kernel,
+        gen: &Curve,
+        plane: &Plane,
+        tol: f64,
+        ranges: &mut Vec<(f64, f64)>,
+    ) -> Result<Vec<f64>> {
+        let readings = k.contact_readings();
+        let nurb = match gen.kind() {
+            CurveKind::BSpline(b) if readings.adds_crossings() => b.gw_nurb(),
+            _ => None,
+        };
+        let Some(nurb) = nurb else {
+            return Ok(Vec::new());
+        };
+        let position = plane.position();
+        let at = (position.origin(), position.z_axis());
+        let (mut kept, mut contacts, mut cut) = (Vec::new(), Vec::new(), false);
+        for &range in ranges.iter() {
+            match on_plane_within(k, gen, nurb, range, at, tol)? {
+                None => kept.push(range),
+                Some(on) => {
+                    kept.extend(on.stretches);
+                    contacts.extend(on.ends);
+                    cut = true;
+                }
+            }
+        }
+        if cut {
+            readings.crossings().note();
+            *ranges = kept;
+        }
+        Ok(contacts)
     }
 
     /// The parameters at which `gen`, this extrusion's generator, goes through `plane`, a plane
@@ -1166,7 +1211,7 @@ impl SurfOfExtrusion {
             // whose answer depends on its tolerance): the coincident patch's boundary,
             // when certified in the plane (else the general intersection as upstream).
             let first_param = |p: &[f64]| p.first().copied().unwrap_or(f64::NAN);
-            let ranges: Vec<(f64, f64)> = sols
+            let mut ranges: Vec<(f64, f64)> = sols
                 .iter()
                 .filter(|s| s.solution_type == SolutionType::RangeOfValues)
                 .map(|s| {
@@ -1176,6 +1221,10 @@ impl SurfOfExtrusion {
                     )
                 })
                 .collect();
+            // Not upstream (#37415): a range the profile leaves is cut down to what lies on the
+            // plane. It proves no patch, and the general intersection it was left to lost the
+            // crossings the analysis had found.
+            let contacts = self.ranges_on_plane(k, gen, plane, tol, &mut ranges)?;
             // the point solutions outside the ranges (all of them without a range)
             let in_range = |t: f64| {
                 ranges
@@ -1193,6 +1242,7 @@ impl SurfOfExtrusion {
             let points: Vec<f64> = sols
                 .iter()
                 .map(|s| first_param(&s.start.parameters))
+                .chain(contacts.iter().copied())
                 .collect();
             let mut patch = None;
             if !ranges.is_empty() {
@@ -1245,8 +1295,8 @@ impl SurfOfExtrusion {
                 &sols,
                 &ranges,
             )?;
-            if !left_out.is_empty() {
-                sols.extend(left_out.into_iter().map(|t| (t, 0.0)));
+            if !(left_out.is_empty() && contacts.is_empty()) {
+                sols.extend(contacts.into_iter().chain(left_out).map(|t| (t, 0.0)));
                 sols.sort_by(|a, b| a.0.total_cmp(&b.0));
             }
 
