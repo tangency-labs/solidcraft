@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<DesignNotesWritten>)
-        .params("text: what was decided and why (may be empty with a request), request?: what was asked, features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry"),
+        .params("text: what was decided and why (may be empty with a request), request?: what was asked, features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry; with a request it stays an entry of its own"),
     CommandSpec::new("design_notes.clear", "Delete Saved Notes", crate::checked!("design_notes.clear", clear))
         .icon("delete")
         .contract(&CLEAR)

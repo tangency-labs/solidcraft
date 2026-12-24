@@ -190,17 +190,13 @@ impl DesignNotes {
     /// Keep a turn's entry. The entries the agent wrote during the turn (`written`, by id) hold its
     /// reasons: they become one entry with what the turn changed, so a turn leaves one entry, not
     /// two. Reasons that together are longer than one text may be stay entries of their own, with
-    /// the agent's name, from the first that does not fit: none is cut. Without any reason, `note` is
-    /// added when it lists a change.
+    /// the agent's name, from the first that does not fit: none is cut. So does one with a request of
+    /// its own, which the turn's would replace. `note` is added when it lists a change or holds a
+    /// reason: never an empty one.
     pub fn finish_turn(&mut self, written: &std::collections::HashSet<u64>, note: DesignNote) {
         let (reasons, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(|e| written.contains(&e.id));
         self.entries = kept;
-        if reasons.is_empty() {
-            if let Some(note) = note.within_caps() {
-                self.push(note);
-            }
-            return;
-        }
+        let (own, reasons): (Vec<_>, Vec<_>) = reasons.into_iter().partition(|e| !e.request.is_empty());
         let mut note = note;
         let mut length = 0usize;
         let joined = reasons
@@ -212,7 +208,7 @@ impl DesignNotes {
             })
             .count();
         let (joined, apart) = reasons.split_at(joined);
-        self.entries.extend(apart.iter().map(|r| DesignNote { agent: note.agent.clone(), ..r.clone() }));
+        self.entries.extend(own.iter().chain(apart).map(|r| DesignNote { agent: note.agent.clone(), ..r.clone() }));
         self.entries.sort_by_key(|e| e.id);
         let texts: Vec<&str> = joined.iter().map(|r| r.text.as_str()).filter(|t| !t.is_empty()).collect();
         note.text = texts.join("\n");
@@ -221,7 +217,9 @@ impl DesignNotes {
                 note.about.push(*id);
             }
         }
-        self.push(note);
+        if note.has_changes() || !note.text.is_empty() || !note.about.is_empty() {
+            self.push(note);
+        }
     }
 
     /// Number the entries 1, 2, 3… oldest first.
@@ -494,6 +492,35 @@ mod tests {
         assert_eq!(notes.entries.len(), 3);
         notes.finish_turn(&Default::default(), DesignNote::default());
         assert_eq!(notes.entries.len(), 3, "no reason and no change, no entry");
+    }
+
+    /// An entry the agent wrote with a request of its own keeps it, with the agent's name, whether or
+    /// not the turn has an entry of its own; an empty entry is never left.
+    #[test]
+    fn a_reason_with_a_request_of_its_own_stays_an_entry() {
+        let own = DesignNote { at: 3, request: "Remember oak".into(), ..DesignNote::default() };
+        // Save notes off: the turn's entry has no request and no changes.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(own.clone());
+        notes.finish_turn(&[id].into_iter().collect(), DesignNote { at: 7, agent: "Agent".into(), ..DesignNote::default() });
+        assert_eq!(notes.entries, [DesignNote { id, agent: "Agent".into(), ..own.clone() }], "kept, and no empty entry after it");
+
+        // On: the turn's own entry has the message as its request.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(own.clone());
+        let reason = notes.push(DesignNote { text: "3 mm is stiff enough.".into(), ..DesignNote::default() });
+        let turn = DesignNote { at: 7, agent: "Agent".into(), request: "stiffer".into(), added: vec![4], ..DesignNote::default() };
+        notes.finish_turn(&[id, reason].into_iter().collect(), turn);
+        assert_eq!(notes.entries.len(), 2, "{notes:?}");
+        assert_eq!(notes.entries[0], DesignNote { id, agent: "Agent".into(), ..own });
+        assert_eq!((notes.entries[1].request.as_str(), notes.entries[1].text.as_str()), ("stiffer", "3 mm is stiff enough."));
+        assert_eq!(notes.entries[1].added, [4]);
+
+        // A reason emptied again leaves nothing.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(DesignNote::default());
+        notes.finish_turn(&[id].into_iter().collect(), DesignNote { agent: "Agent".into(), request: "why".into(), ..DesignNote::default() });
+        assert!(notes.entries.is_empty(), "{notes:?}");
     }
 
     /// Reasons too long for one text are not cut: those that do not fit stay entries of their own.
