@@ -35,8 +35,8 @@ const PLACEHOLDERS: usize = 6;
 
 /// A List entry's width in a wide panel's row: enough for most names, several in view at once.
 const LIST_ENTRY_WIDTH: f32 = 180.0;
-/// The least room for the search field beside the folder: with less, it has its own row. At the
-/// default width it always does, however short the folder's name.
+/// The least room for the search field beside the folder: with less, it has its own row, as it
+/// normally does at the panel's default width.
 const SEARCH_WIDTH: f32 = 160.0;
 /// How long the cards slide when the columns change (s).
 const SLIDE: f64 = 0.22;
