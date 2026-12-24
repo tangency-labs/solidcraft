@@ -29,8 +29,11 @@
 
 use core::cell::Cell;
 
+use crate::curve::curve::p6::DropPointCaches;
+use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Point3;
 use crate::intersect::surface_intersector::p1::{
@@ -39,7 +42,7 @@ use crate::intersect::surface_intersector::p1::{
 };
 use crate::intersect::surface_intersector::p2::drop_crv_deriv;
 use crate::kernel::Kernel;
-use crate::math::{det, max2, min2, PI};
+use crate::math::{det, min2, PI};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 
@@ -242,74 +245,21 @@ impl Side<'_, '_> {
         Ok(a.map(|r| self.value + r))
     }
 
-    /// Where on `path` from `0` outward the surfaces cross: the root between `path(0)`, which has
-    /// to lie on the sliver's own side `sign` of the other surface, and a point beyond it.
-    /// `reach` is about where it lies, and `growth` how much farther each try for the point
-    /// beyond goes.
+    /// Where on `path` from `0` outward the surfaces cross, as [`first_root`] finds it.
     fn root(
         &self,
         k: &Kernel,
         path: impl Fn(f64) -> (f64, f64),
         sign: f64,
-        mut reach: f64,
+        reach: f64,
         growth: f64,
     ) -> Result<Option<f64>> {
         let height = |r: f64| {
             let (w, a) = path(r);
             self.height(k, w, a)
         };
-        let (mut inside, mut h_in) = match height(0.0)? {
-            Some(h) if h * sign > 0.0 => (0.0, h),
-            _ => return Ok(None),
-        };
-        let mut outside = None;
-        for _ in 0..40 {
-            match height(reach)? {
-                Some(h) if h * sign > 0.0 => (inside, h_in) = (reach, h),
-                Some(h) => {
-                    outside = Some((reach, h));
-                    break;
-                }
-                None => return Ok(None),
-            }
-            reach *= growth;
-        }
-        let Some((mut out, mut h_out)) = outside else {
-            return Ok(None);
-        };
         let narrow = 1e-15 * self.value.abs().max(1.0);
-        // regula falsi, the end that stays weighed half (Illinois)
-        let mut stayed = 0;
-        for _ in 0..80 {
-            if h_out == 0.0 || (out - inside).abs() <= narrow {
-                break;
-            }
-            let mut mid = inside + (out - inside) * (h_in / (h_in - h_out));
-            let between = (mid - inside) * (mid - out) < 0.0;
-            if !between {
-                mid = 0.5 * (inside + out);
-            }
-            let Some(h) = height(mid)? else {
-                return Ok(None);
-            };
-            if h * sign > 0.0 {
-                (inside, h_in) = (mid, h);
-                if stayed == 1 {
-                    h_out *= 0.5;
-                }
-                stayed = 1;
-            } else {
-                if h == 0.0 {
-                    return Ok(Some(mid));
-                }
-                (out, h_out) = (mid, h);
-                if stayed == -1 {
-                    h_in *= 0.5;
-                }
-                stayed = -1;
-            }
-        }
-        Ok(Some(0.5 * (inside + out)))
+        first_root(height, sign, reach, growth, narrow)
     }
 
     /// The arc's end along the side from the point found towards `limit`: a tip, where the side
@@ -471,6 +421,10 @@ impl Side<'_, '_> {
                         return Ok(None);
                     };
                     let (w, a) = ray(s);
+                    // past the end of the side, all points would be held at that end
+                    if w < lo || w > hi {
+                        return Ok(None);
+                    }
                     return Ok(self.point_at(k, w, a, false)?.map(|p| (t, p)));
                 }
             }
@@ -515,19 +469,24 @@ impl Side<'_, '_> {
             };
             points.push(p);
         }
-        if !self.tips_turn_wide_enough(k, &points)? {
-            return Ok(None);
+        for (tip, ends) in [(tip0, [0, 1, 3]), (tip1, [SPANS, SPANS - 1, SPANS - 3])] {
+            let ends = ends.map(|i| points.get(i as usize).map(|(_, p)| p));
+            if tip && !self.tip_turns_wide_enough(k, ends)? {
+                return Ok(None);
+            }
         }
 
         // every tangent along the arc: the normals' cross product points one way all along a
-        // crossing, and at the middle the chord tells which
-        let chord = match (points.first(), points.last()) {
-            (Some((_, first)), Some((_, last))) => last.crv_pos() - first.crv_pos(),
-            _ => return Ok(None),
+        // crossing, and in the middle the points beside it tell which
+        let half_way = points.len() / 2;
+        let (Some((_, before)), Some((_, middle)), Some((_, after))) = (
+            points.get(half_way.saturating_sub(1)),
+            points.get(half_way),
+            points.get(half_way + 1),
+        ) else {
+            return Ok(None);
         };
-        let back = points
-            .get(points.len() / 2)
-            .is_some_and(|(_, p)| p.curve_pv[1].dot(chord) < 0.0);
+        let back = middle.curve_pv[1].dot(after.crv_pos() - before.crv_pos()) < 0.0;
         for (_, p) in &mut points {
             set_direction(p, back)?;
         }
@@ -562,25 +521,150 @@ impl Side<'_, '_> {
         Ok(Some(done.into_iter().map(|(_, p)| p).collect()))
     }
 
-    /// Whether the loop turns at its tips in at least [`TIP_TOLERANCES`] tolerances. An arc of
-    /// length `L`, at the most `b` off the side, whose square distance from it goes as the sine
-    /// along it (a ring and a ball) turns in `pi b^2 / 2 L` at its tips; as an ellipse, in
-    /// `2 b^2 / L`.
-    fn tips_turn_wide_enough(&self, k: &Kernel, points: &[ArcPoint]) -> Result<bool> {
-        let (mut wide, mut length) = (0.0, 0.0);
-        let mut last: Option<Point3> = None;
-        for (_, p) in points {
-            let uv = p.uv_pos(self.on);
-            let w = if self.along_u { uv.x } else { uv.y };
-            let side = self.position(k, w, self.value)?;
-            wide = max2(wide, side.distance(p.crv_pos()));
-            if let Some(last) = last {
-                length += last.distance(p.crv_pos());
-            }
-            last = Some(p.crv_pos());
-        }
-        Ok(1.5 * wide * wide > length * TIP_TOLERANCES * self.si.this_approx_tol_3d)
+    /// Whether the loop turns at a tip in at least [`TIP_TOLERANCES`] tolerances: `ends` are the tip
+    /// and two points near it. There the loop is a parabola about a line parallel to the side, at
+    /// `x` along the side `b` across it with `b^2 - 2 c b = 2 r x`: `c` is how far off the side that
+    /// line lies, and `r` the radius it turns in. Both arcs beside a side find the same `r`, however
+    /// the loop lies on it and wherever another side cuts the arcs, so both are kept or neither.
+    fn tip_turns_wide_enough(&self, k: &Kernel, ends: [Option<&TsectPnt>; 3]) -> Result<bool> {
+        let [Some(tip), Some(p1), Some(p2)] = ends else {
+            return Ok(false);
+        };
+        let (w_tip, _) = self.place(tip);
+        let off = |p: &TsectPnt| -> Result<(f64, f64)> {
+            let (w, across) = self.across_at(k, p)?;
+            let x = self.position(k, w, self.value)?.distance(tip.crv_pos());
+            let outward = (w - w_tip) * (self.point.0 - w_tip) < 0.0;
+            Ok((if outward { -x } else { x }, across))
+        };
+        let ((x1, b1), (x2, b2)) = (off(p1)?, off(p2)?);
+        let radius = 0.5 * b1 * b2 * (b1 - b2) / (x1 * b2 - x2 * b1);
+        Ok(radius >= TIP_TOLERANCES * self.si.this_approx_tol_3d)
     }
+
+    /// The parameters of `p` on this surface along the side and across from it.
+    fn place(&self, p: &TsectPnt) -> (f64, f64) {
+        let uv = p.uv_pos(self.on);
+        if self.along_u {
+            (uv.x, uv.y)
+        } else {
+            (uv.y, uv.x)
+        }
+    }
+
+    /// Where along the side `p` is, and how far off the side.
+    fn across_at(&self, k: &Kernel, p: &TsectPnt) -> Result<(f64, f64)> {
+        let (w, _) = self.place(p);
+        let side = self.position(k, w, self.value)?;
+        Ok((w, side.distance(p.crv_pos())))
+    }
+
+    /// Whether one of `curves` is this `arc`, traced from a domain side: it passes the arc's widest
+    /// point by less than half as far as the side does. Such a trace keeps within the tolerance of
+    /// both surfaces, which where they cross this flat can be hundreds of tolerances aside of the
+    /// arc, so a test within a few tolerances does not know it.
+    pub(super) fn is_among(
+        &self,
+        k: &Kernel,
+        arc: &[TsectPnt],
+        curves: &[Curve],
+        caches: &mut DropPointCaches,
+    ) -> Result<bool> {
+        let mut widest: Option<(Point3, f64)> = None;
+        for p in arc {
+            let (_, across) = self.across_at(k, p)?;
+            if widest.is_none_or(|(_, most)| across > most) {
+                widest = Some((p.crv_pos(), across));
+            }
+        }
+        let Some((at, across)) = widest else {
+            return Ok(false);
+        };
+        for (i, curve) in curves.iter().enumerate() {
+            let drop = curve.drop_point_in(
+                k,
+                &curve.natural_interval(),
+                at,
+                None,
+                0.5 * across,
+                None,
+                SolverOperation::Intersect,
+                caches,
+                i,
+            )?;
+            if drop.success && drop.distance < 0.5 * across {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The root of `height` from `0` outward, between `0`, where it has to have the sign `sign`, and a
+/// point where it does not. `reach` is about where the root lies, and `growth` how much farther each
+/// try for the point beyond goes; a bracket as `narrow` as that is the root. `None` where `height`
+/// has no value or no point beyond is found.
+fn first_root(
+    height: impl Fn(f64) -> Result<Option<f64>>,
+    sign: f64,
+    mut reach: f64,
+    growth: f64,
+    narrow: f64,
+) -> Result<Option<f64>> {
+    let (mut inside, mut h_in) = match height(0.0)? {
+        Some(h) if h * sign > 0.0 => (0.0, h),
+        _ => return Ok(None),
+    };
+    let mut outside = None;
+    for _ in 0..40 {
+        match height(reach)? {
+            Some(h) if h * sign > 0.0 => (inside, h_in) = (reach, h),
+            Some(h) => {
+                outside = Some((reach, h));
+                break;
+            }
+            None => return Ok(None),
+        }
+        reach *= growth;
+    }
+    let Some((mut out, mut h_out)) = outside else {
+        return Ok(None);
+    };
+    // regula falsi, the end that stays weighed half (Illinois)
+    let mut stayed = 0;
+    for _ in 0..80 {
+        if h_out == 0.0 {
+            return Ok(Some(out));
+        }
+        if (out - inside).abs() <= narrow {
+            break;
+        }
+        let mut mid = inside + (out - inside) * (h_in / (h_in - h_out));
+        let between = (mid - inside) * (mid - out) < 0.0;
+        if !between {
+            mid = 0.5 * (inside + out);
+        }
+        let Some(h) = height(mid)? else {
+            return Ok(None);
+        };
+        if h * sign > 0.0 {
+            (inside, h_in) = (mid, h);
+            if stayed == 1 {
+                h_out *= 0.5;
+            }
+            stayed = 1;
+        } else {
+            if h == 0.0 {
+                return Ok(Some(mid));
+            }
+            (out, h_out) = (mid, h);
+            if stayed == -1 {
+                h_in *= 0.5;
+            }
+            stayed = -1;
+        }
+    }
+    Ok(Some(0.5 * (inside + out)))
 }
 
 /// `uv` moved onto the side of `dom` it is at.
@@ -612,4 +696,25 @@ pub(super) fn take_as_trace(si: &mut SurfaceIntersector<'_>, points: Vec<TsectPn
     let ids: Vec<TsectId> = points.into_iter().map(|p| si.alloc_point(p)).collect();
     si.curve_points = ids;
     si.curve_is_closed = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The try outward that lands on the root itself, or a step between that does, is the root.
+    #[test]
+    fn a_root_landed_on_is_the_root() {
+        for (reach, growth) in [(1.0, 2.0), (0.5, 2.0), (3.0, 2.0), (-1.0, 2.0), (0.7, 1.2)] {
+            let root = if reach < 0.0 { -1.0 } else { 1.0 };
+            let height = |x: f64| Ok(Some(0.01 * (1.0 - x * root)));
+            let found = first_root(height, 1.0, reach, growth, 1e-15)
+                .unwrap()
+                .unwrap();
+            assert!(
+                (found - root).abs() < 1e-14,
+                "{found} for {root} from {reach}"
+            );
+        }
+    }
 }

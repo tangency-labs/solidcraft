@@ -855,10 +855,13 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                         &mut drop_caches,
                     )?;
                     if known {
-                        Ok(None)
-                    } else {
-                        side.arc(k)
+                        return Ok(None);
                     }
+                    let Some(arc) = side.arc(k)? else {
+                        return Ok(None);
+                    };
+                    let known = side.is_among(k, &arc, &out.curves_3d, &mut drop_caches)?;
+                    Ok((!known).then_some(arc))
                 };
                 let arc = match proved_arc() {
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
