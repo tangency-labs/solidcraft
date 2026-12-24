@@ -197,6 +197,7 @@ impl ExecutiveAccess<Handle> for Access {
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
             across_cliff_join: false,
+            crosses_gap: false,
         })
     }
     fn solver_end_sections_fit(&mut self, _: &mut Kernel, _: Handle) -> Result<bool> {
@@ -795,6 +796,8 @@ fn state() -> FilletExecutive<Handle> {
             global_merge: false,
             trimming: false,
             classification: false,
+            keep_in_fills: false,
+            run_on_past_gaps: false,
         },
         error: ErrorInfo::default(),
         intersector: TopologyIntersector::new(None, None, 1e-5, 0.5),
@@ -819,7 +822,9 @@ fn state() -> FilletExecutive<Handle> {
         concave_overflow_trim: true,
         keep_edges: true,
         split_ends_at_notches: false,
+        tolerance_factor: 1.0,
         took_concave_overflow_trim: false,
+        crossed_gap: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
         overflow_end_pairs: Vec::new(),
@@ -833,6 +838,8 @@ fn state() -> FilletExecutive<Handle> {
         rollover_adjusting: false,
         rail_retry: None,
         held_end: None,
+        polygons_at_their_limit: false,
+        polygons_near_their_limit: false,
     }
 }
 

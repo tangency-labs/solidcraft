@@ -10,8 +10,9 @@ macro_rules! graphics_preferences {
         $next! { $($rest),* ; $($fields)*
             /// Allow simpler display meshes during navigation. The settled view keeps its selected detail.
             adaptive_mesh_detail: bool = true, PAGE_GRAPHICS => check_tr("prefs.graphics_page.adaptive_mesh_detail");
-            /// Soft contact shading in the GPU viewport; optional and applied immediately.
-            ambient_occlusion: bool = false, PAGE_GRAPHICS;
+            /// Soft contact shading in the GPU viewport, on by default and applied immediately. While
+            /// the view or the pointer moves it is left out where frames are slow (`viewport::shades_contacts`).
+            ambient_occlusion: bool = true, PAGE_GRAPHICS;
             /// A preview that removes material shows the removed shape as a red see-through ghost. Off:
             /// the ghost is fully transparent and only its outline is drawn (`preview::Colors::cut_tint`).
             /// A Combine's preview always shows its ghosts.
@@ -111,6 +112,8 @@ macro_rules! graphics_preferences {
             /// Supersample only while the view holds still (full speed while orbiting).
             supersampling_adaptive: bool = true, PAGE_GRAPHICS => check_id_help("prefs.graphics_page.supersampling_adaptive", "prefs.graphics_page.supersampling_adaptive_tip");
             viewport_analysis_status: bool = true, PAGE_GRAPHICS;
+            /// The look `viewport_material_finish` gives: the clean studio, or the classic one from before it.
+            viewport_look: ViewportLook = ViewportLook::Studio, PAGE_GRAPHICS;
             /// Opaque bodies are lit by a soft studio in the viewport: metal and glossy appearances (PBR)
             /// reflect it, other bodies get a satin finish. Off: shaded flat in their colour, as before.
             viewport_material_finish: bool = true, PAGE_GRAPHICS => check_id("prefs.viewport_material_finish");
