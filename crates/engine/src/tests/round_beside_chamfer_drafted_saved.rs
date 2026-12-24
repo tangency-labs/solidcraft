@@ -2,7 +2,7 @@ use super::*;
 
 /// Opens a saved design of one body with 26 faces and `want` mm³, rechecks it and rebuilds it: the body stays
 /// as it was saved, and nothing is said about it.
-fn rebuilds_the_same(file: &str, want: f64) {
+fn rebuilds_the_same(file: &str, want: f64) -> Session {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
@@ -20,6 +20,7 @@ fn rebuilds_the_same(file: &str, want: f64) {
     run(&mut s, "timeline.compute_all", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt");
+    s
 }
 
 /// `round-beside-chamfer-drafted-0.69.0.sc`, saved by the SolidCraft 0.69.0 release CLI, is #38700's plate
@@ -38,8 +39,18 @@ fn a_round_beside_a_chamfer_on_a_drafted_plate_saved_by_0_69_0_rebuilds_the_same
 /// `A`, whose round 0.71.0 builds. It has to stay that round: made the way #38700's is made, its edges move by
 /// up to 5e-4 mm, and the design then opens with the note that `A` came out differently.
 ///
-/// The volume is 0.71.0's own.
+/// A shell of 0.995, open at the top, has to build on it too, as it does in 0.71.0; on the moved edges it is
+/// refused. Its room has walls 0.995 from the plate's, 37.658 x 26.3606 (half sizes) at the bottom and drafted
+/// 1.721 degrees, corners of 3.083 - 0.995, and the chamfer's offset cuts 0.715 + (sqrt(2) - 1) 0.995 off its
+/// top rim both ways: 22_101 mm³, within 0.5 % for the cut's and the small round's own offsets.
+///
+/// The plate's volume is 0.71.0's own.
 #[test]
 fn a_round_beside_a_chamfer_on_a_drafted_plate_saved_by_0_71_0_rebuilds_the_same() {
-    rebuilds_the_same("round-beside-chamfer-drafted-0.71.0.sc", 27_609.195_646_199);
+    let plate = 27_609.195_646_199;
+    let mut s = rebuilds_the_same("round-beside-chamfer-drafted-0.71.0.sc", plate);
+    run(&mut s, "solid.shell", json!({"faces": [[0.0, 0.0, 6.937]], "thickness": 0.995}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let left = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(plate - left, 22_101.0) < 0.005, "{m}");
 }

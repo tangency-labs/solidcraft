@@ -40625,8 +40625,12 @@ fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
         let (_, order) = body.to_record().unwrap();
         let lid = body.face_at(&order, [0.0, 0.0, height], 1e-6);
         let lid = lid.unwrap().expect("the top face");
-        solidcore_ops::offset::shell(&body, &order, &[lid], -wall)
-            .unwrap_or_else(|e| panic!("{what}, shelled: {e:?}"));
+        // as the app does: a refused shell is tried with its curves' ends drawn otherwise
+        solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&body, &order, &[lid], -wall),
+            Result::is_ok,
+        )
+        .unwrap_or_else(|e| panic!("{what}, shelled: {e:?}"));
         assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{what}");
         // the room at half its height: its half sizes, its corners' radius
         let mid = (height + wall) / 2.0;
