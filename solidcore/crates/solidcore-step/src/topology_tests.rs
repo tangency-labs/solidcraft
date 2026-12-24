@@ -5967,27 +5967,36 @@ fn a_turned_half_circle_with_openings_beside_its_axis_is_the_ball_less_its_caps(
 }
 
 /// A half circle turned about a line 0.0001 beside its ends is no ball: half a turn on, its middle
-/// is 0.0002 off one. It is told from a ball wherever along the line the axis was written.
+/// is 0.0002 off one. It is told from a ball wherever along the line the axis was written. Written
+/// so far off that its numbers can't show it to pass through the ends, it is no ball either: at
+/// 3e10 a coordinate is good to 4e-6, and the slanted axis is 9.6e-7 beside them, which its
+/// distance worked out in those numbers does not say.
 #[test]
 fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_written() {
-    let circle = Curve::Circle { position: Placement { origin: [0.0; 3], axis: [0.0, 1.0, 0.0], ref_direction: [1.0, 0.0, 0.0] }, radius: 6.5 };
-    let half = Curve::Trimmed {
-        basis: std::sync::Arc::new(circle),
-        trim_1: vec![crate::geom::Trim::Parameter(0.0)],
-        trim_2: vec![crate::geom::Trim::Parameter(PI)],
-        sense: true,
-        preference: crate::geom::TrimPreference::Parameter,
-    };
-    let is_ball = |along: f64, beside: f64| {
-        let axis = crate::geom::Axis1 { origin: [along, 0.0, beside], direction: [1.0, 0.0, 0.0] };
-        let turned = crate::geom::Surface::Revolution { profile: std::sync::Arc::new(half.clone()), axis };
+    // The half circle of 6.5 about the origin from `x` round to its opposite, turned about the line
+    // along `x` through `origin`.
+    let turned_is_ball = |x: V, origin: V| {
+        let circle = Curve::Circle { position: Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: x }, radius: 6.5 };
+        let half = Curve::Trimmed {
+            basis: std::sync::Arc::new(circle),
+            trim_1: vec![crate::geom::Trim::Parameter(0.0)],
+            trim_2: vec![crate::geom::Trim::Parameter(PI)],
+            sense: true,
+            preference: crate::geom::TrimPreference::Parameter,
+        };
+        let axis = crate::geom::Axis1 { origin, direction: x };
+        let turned = crate::geom::Surface::Revolution { profile: std::sync::Arc::new(half), axis };
         swept::turned_ball(&turned, &swept::Extent::default(), 1e-7).is_some()
     };
-    for along in [0.0, -40.0, 1e6, 3e10] {
+    let is_ball = |along: f64, beside: f64| turned_is_ball([1.0, 0.0, 0.0], [along, 0.0, beside]);
+    for along in [0.0, -40.0, 1e6] {
         assert!(is_ball(along, 0.0), "about its ends, written at {along}");
         assert!(!is_ball(along, 1e-4), "0.0001 beside them, written at {along}");
         assert!(!is_ball(along, 8e-8), "off a ball by 1.6e-7, past the tolerance, written at {along}");
     }
+    assert!(turned_is_ball([0.6, 0.8, 0.0], [6.0, 8.0, 0.0]), "about its ends, slanted");
+    assert!(!turned_is_ball([0.6, 0.8, 0.0], [18_000_000_000.0, 24_000_000_000.000_004, 0.0]), "beside them, slanted and far off");
+    assert!(!is_ball(3e10, 0.0), "too far off to tell");
 }
 
 #[test]

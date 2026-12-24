@@ -979,13 +979,15 @@ pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurfa
     let centre = v3(position.origin);
     let ends = [v3(basis.point(lo)?), v3(basis.point(hi)?)];
     // On the axis to a billionth of the ball, and to the rounding of coordinates as large as the
-    // ones subtracted: where along the axis its point was written does not matter otherwise. Never
-    // more than half of `tol`: half a turn on, the profile is off the ball by twice as much as its
-    // ends are off the axis. Numbers too coarse to show that leave the revolution as it is.
+    // ones subtracted: where along the axis its point was written does not matter otherwise. With
+    // that rounding, which the distance measured can be short by, never more than half of `tol`:
+    // half a turn on, the profile is off the ball by twice as much as its ends are off the axis.
+    // Numbers too coarse to show that leave the revolution as it is.
     let rounding = 16.0 * f64::EPSILON * (o.len() + centre.len() + radius);
     let on_axis = |p: Vec3| {
         let d = p - o;
-        (d - k * d.dot(k)).len() <= (1e-9 * radius + rounding).min(0.5 * tol)
+        let off = (d - k * d.dot(k)).len();
+        off <= 1e-9 * radius + rounding && off + rounding <= 0.5 * tol
     };
     if !(on_axis(centre) && ends.iter().all(|p| on_axis(*p))) {
         return None;
