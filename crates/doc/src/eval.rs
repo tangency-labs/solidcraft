@@ -6347,6 +6347,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         plate_face_history,
+        keeps_split_lines,
         closed_surface_models,
         kind,
     } = a;
@@ -6386,6 +6387,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
+        && *keeps_split_lines == b.keeps_split_lines
         && *closed_surface_models == b.closed_surface_models
         && file == file_b
         && components == components_b
@@ -20030,6 +20032,8 @@ fn blend_body(
     saved: Option<&mut SavedForBody>,
     warning: &mut Option<String>,
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
+    // Held here as well as around the whole feature: a body may be blended on a worker thread.
+    let _lines_scope = kernel::split_lines_scope(f.keeps_split_lines);
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
     if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
@@ -20078,6 +20082,8 @@ fn blend_raw(
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         _ => None,
     };
+    // And whether a round keeps a split line that ends on it (#37950), for the same reason.
+    let _lines_scope = kernel::split_lines_scope(f.keeps_split_lines);
     #[cfg(test)]
     if mb.name.starts_with(KEEP_EDGES_FAIL_BODY) && matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. }) {
         return Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()));
@@ -36145,10 +36151,11 @@ fn eval_feature(
         FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
         _ => None,
     };
-    // A Surface Fillet joins the coplanar faces of a sheet that its round runs across: the edge
-    // between them is a seam of the sheet, not a line drawn on it, which every other round keeps
-    // (#37950).
-    let _seam_scope = matches!(&f.kind, FeatureKind::SurfaceFillet { .. }).then(kernel::split_lines_out_scope);
+    // Whether the rounds keep a line that splits a flat face and ends on them (#37950): a Fillet
+    // made since then does ([`Feature::keeps_split_lines`]). An older one, and every other
+    // feature's rounds, join the two faces as before: to a Surface Fillet the edge between
+    // coplanar faces of a sheet is a seam, not a line drawn on it.
+    let _lines_scope = kernel::split_lines_scope(f.keeps_split_lines);
     // How a Chamfer's equal chamfers close a corner where every edge is chamfered (#14244); every
     // other feature's chamfers, and a Chamfer saved without the choice, are mitred.
     let _corner_scope = match &f.kind {

@@ -2717,16 +2717,20 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
 /// whose top is split across at y = 15, with a fillet of 1 along the whole edge x = 40, z = 20.
 /// 0.69.0 joined the two halves of the top, 39 x 30, and saved 7 faces.
 ///
-/// It opens as saved, the note says that B came out differently, and Undo shows the 8 faces with
-/// the halves of the top, 39 x 15 each. The volume is the same both times: the round takes
-/// (1 - pi/4) off a section along the 30.
+/// The saved fillet goes on joining them: nothing is said as the design opens, and it has 7 faces
+/// too after the fillet is edited. So the top keeps the name `F1:+z` that a later feature of such
+/// a design was saved with. A Shell of 2 open at the top and a Press Pull of the top by 3 then
+/// take it whole, as in 0.70.0. A fillet of radius `r` takes `r^2 (1 - pi/4)` off a section along
+/// the 30, the shell leaves out 36 x 26 x 18, and the top of 39 x 30 goes up by 3.
+///
+/// A fillet made now on the same edge keeps the line: 8 faces.
 #[test]
-fn a_split_line_a_fillet_ends_on_saved_by_0_69_0_comes_back_when_the_design_is_rebuilt() {
+fn a_fillet_saved_by_0_69_0_goes_on_joining_the_halves_of_a_split_face() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-ends-split-line-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let want = 24000.0 - 30.0 * (1.0 - PI / 4.0);
-    let top = |s: &mut Session, faces: usize, halves: &[f64], when: &str| {
+    let block = |r: f64| 24000.0 - 30.0 * r * r * (1.0 - PI / 4.0);
+    let top = |s: &mut Session, want: f64, faces: usize, halves: &[f64], when: &str| {
         let got = volume(s);
         assert!((got - want).abs() < 1e-6, "{when}: {got} vs {want}");
         let listed = run(s, "model.faces", json!({"body": "B"}));
@@ -2736,12 +2740,26 @@ fn a_split_line_a_fillet_ends_on_saved_by_0_69_0_comes_back_when_the_design_is_r
         let found = |a: f64| areas.iter().filter(|b| (**b - a).abs() < 1e-6).count();
         assert!(halves.iter().all(|a| found(*a) == halves.len()), "{when}: {areas:?}");
     };
-    top(&mut s, 7, &[1170.0], "shown as saved");
+    top(&mut s, block(1.0), 7, &[1170.0], "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
-    top(&mut s, 7, &[1170.0], "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
-    top(&mut s, 8, &[585.0, 585.0], "rebuilt");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": "2 mm"}}));
+    top(&mut s, block(2.0), 7, &[38.0 * 30.0], "edited");
+    run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": "1 mm"}}));
+    top(&mut s, block(1.0), 7, &[1170.0], "rebuilt");
+    let later = [
+        ("solid.shell", json!({"faces": [[20, 3, 20]], "thickness": 2}), block(1.0) - 36.0 * 26.0 * 18.0),
+        ("solid.press_pull", json!({"face": [20, 3, 20], "distance": 3}), block(1.0) + 3.0 * 1170.0),
+    ];
+    for (command, params, want) in later {
+        run(&mut s, command, params);
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "{command}: {got} vs {want}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "timeline.delete", json!({"feature": "Fillet1"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 3, 20]], "radius": 1}));
+    top(&mut s, block(1.0), 8, &[585.0, 585.0], "a new fillet");
 }
 
 /// #37950: where a fillet covers a split line whole, the line goes with the face it was on. The top

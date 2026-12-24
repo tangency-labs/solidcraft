@@ -4031,7 +4031,7 @@ fn or_with_split_lines_out<T>(build: impl Fn() -> Result<T>) -> Result<T> {
         return build();
     }
     let made = {
-        let _scope = SplitLinesScope::of(SplitLines::Stay { kept: false });
+        let _scope = split_lines_stay();
         let made = build();
         match split_lines() {
             SplitLines::Stay { kept: true } => made,
@@ -4216,6 +4216,12 @@ impl Drop for SplitLinesScope {
 /// whom the pieces are one face with a seam in it, as those of a sheet made of coplanar faces.
 pub fn split_lines_out() -> SplitLinesScope {
     SplitLinesScope::of(SplitLines::Out)
+}
+
+/// The opposite of [`split_lines_out`], and what holds with neither: within a scope of that one,
+/// such a line stays again where it can.
+pub fn split_lines_stay() -> SplitLinesScope {
+    SplitLinesScope::of(SplitLines::Stay { kept: false })
 }
 
 /// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that

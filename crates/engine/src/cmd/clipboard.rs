@@ -421,6 +421,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.piece_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Fillet keeps or joins split faces as its original does (#37950).
+            nf.keeps_split_lines = f.keeps_split_lines;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // A copied Frame Member names its faces as its original does (by line), so a face
