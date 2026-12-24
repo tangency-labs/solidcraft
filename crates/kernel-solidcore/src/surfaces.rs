@@ -3311,6 +3311,139 @@ pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
     }
 }
 
+/// How far (mm) a control point of a 3D sketch loop may lie off its plane for the loop to be
+/// flat: the tolerance a sketch's planar 3D loops are found to (`profiles_3d`).
+const FLAT_LOOP: f64 = 1e-5;
+
+/// How far apart (mm) the ends of two curves of a 3D sketch loop may be and still meet: two ends
+/// each within the 1e-5 a sketch's planar 3D loops merge ends to of the point they meet at.
+const LOOP_JOINT: f64 = 2e-5;
+
+/// The flat region a closed 3D sketch loop `outer` and the loops `holes` inside it bound
+/// (#32026): their plane (the outer loop's own, [`cad_geom::space_section::section_frame`]), the
+/// region there with its outline counter-clockwise and its holes clockwise, each segment the
+/// loop's exact curve in that plane (`cad_geom::space_section::section_in_frame`), joints no
+/// wider than 2e-5 mm closed; which segments run on from the one before as one curve, outline
+/// then holes, round each loop's seam too ([`drawn_runs`]); and for each
+/// loop the path piece (drawn curve) each of its segments comes from.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a loop that is not closed, has a gap between two curves wider
+/// than 2e-5 mm, encloses no area (a hole too, and once its joints are closed too), does not
+/// evaluate, has a curve shorter than 1e-6 mm (once its joints are closed too), or lies off the
+/// outline's plane by more than 1e-5 mm;
+/// [`KernelError::Failed`] ("not supported yet") for a rational curve of degree 3 or more;
+/// [`KernelError::TooLarge`] past 4096 pieces.
+pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -> Result<(Plane, Region2, Vec<bool>, Vec<Vec<usize>>)> {
+    use cad_geom::space_section::{FrameRefusal, close_joints, farthest_off, has_rational, section_frame, section_in_frame, short_segment};
+    let loops = std::iter::once(outer).chain(holes).map(crate::point_path::path_segs_by_piece).collect::<Result<Vec<_>>>()?;
+    // The points reader starts each piece it reads as points (a polyline) where the piece before
+    // it ends, however far apart they are: such a joint is taken only within LOOP_JOINT, as the
+    // joints between curves read exactly are (`close_joints` below).
+    for (l, path) in loops.iter().zip(std::iter::once(outer).chain(holes)) {
+        for (k, piece) in path.pieces.iter().enumerate().skip(1) {
+            if crate::point_path::piece_spans(piece)?.is_some() {
+                continue;
+            }
+            let before = l.iter().rev().find(|(_, c)| *c < k).map(|(s, _)| s.end());
+            let first = crate::point_path::piece_points(piece).first().copied();
+            if let (Some(end), Some(first)) = (before, first)
+                && !(end.dist(first) <= LOOP_JOINT)
+            {
+                return Err(invalid("a 3D sketch loop of a loft section has a gap: its curves must run end to end"));
+            }
+        }
+    }
+    let spans_of = |l: &[(crate::PathSeg, usize)]| -> Vec<crate::PathSeg> { l.iter().map(|(s, _)| *s).collect() };
+    for l in &loops {
+        if l.len() > MAX_SPACE_SECTION_PIECES {
+            return Err(too_many_pieces(l.len()));
+        }
+        let closed = l.first().zip(l.last()).is_some_and(|(a, b)| a.0.start().dist(b.0.end()) <= LOOP_JOINT);
+        if !closed {
+            return Err(invalid("a 3D sketch loop of a loft section is not closed"));
+        }
+    }
+    // A rational curve of degree 3 or more is refused by its kind first: its area and how far
+    // it lies off a plane have no bound here.
+    if loops.iter().any(|l| has_rational(&spans_of(l))) {
+        return Err(KernelError::Failed("not supported yet: a rational curve of degree 3 or more in a 3D sketch loop of a loft section".into()));
+    }
+    let first = spans_of(loops.first().map_or(&[][..], Vec::as_slice));
+    let plane = section_frame(&first).ok_or_else(|| invalid("a 3D sketch loop of a loft section encloses no area"))?;
+    let mut lps = Vec::with_capacity(loops.len());
+    let mut joins = Vec::new();
+    let mut pieces = Vec::with_capacity(loops.len());
+    for (k, (l, path)) in loops.iter().zip(std::iter::once(outer).chain(holes)).enumerate() {
+        let spans = spans_of(l);
+        // A hole encloses an area of its own, as the outline does (two lines there and back do
+        // not).
+        if k > 0 && section_frame(&spans).is_none() {
+            return Err(invalid("a hole of a 3D sketch loop of a loft section encloses no area"));
+        }
+        let off = farthest_off(&spans, &plane, FLAT_LOOP).ok_or_else(|| invalid("a 3D sketch loop of a loft section does not evaluate"))?;
+        if off > FLAT_LOOP {
+            return Err(invalid(format!(
+                "a 3D sketch loop of a loft section is not flat: it lies up to {off:.2e} mm off its plane, and a solid loft takes flat ones"
+            )));
+        }
+        let f = section_in_frame(&spans, &plane).map_err(|e| match e {
+            FrameRefusal::Rational => {
+                KernelError::Failed("not supported yet: a rational curve of degree 3 or more in a 3D sketch loop of a loft section".into())
+            }
+            FrameRefusal::Square(i) => {
+                invalid(format!("curve {} of a 3D sketch loop of a loft section is shorter than 1e-6 mm", l.get(i).map_or(i, |(_, c)| *c) + 1))
+            }
+            FrameRefusal::NoArea | FrameRefusal::NotFinite => invalid("a 3D sketch loop of a loft section does not evaluate"),
+        })?;
+        let mut segs = f.segs;
+        if !close_joints(&mut segs, LOOP_JOINT) {
+            return Err(invalid("a 3D sketch loop of a loft section has a gap: its curves must run end to end"));
+        }
+        // Closing the joints can flatten a thin loop onto a line: it must enclose an area still.
+        // (Judged in the plane's own coordinates, where the segments are exact.)
+        let closed: Vec<crate::PathSeg> = segs.iter().map(|s| crate::PathSeg::of_sketch(&Plane::XY, s)).collect();
+        if section_frame(&closed).is_none() {
+            let which = if k == 0 { "a 3D sketch loop" } else { "a hole of a 3D sketch loop" };
+            return Err(invalid(format!("{which} of a loft section encloses no area once its joints are closed")));
+        }
+        // A joint closed by moving a short curve's end can leave it no length.
+        if let Some(i) = short_segment(&segs) {
+            let curve = f.of.get(i).and_then(|g| l.get(*g)).map_or(i, |(_, c)| *c);
+            return Err(invalid(format!("curve {} of a 3D sketch loop of a loft section is shorter than 1e-6 mm", curve + 1)));
+        }
+        let mut of: Vec<usize> =
+            f.of.iter()
+                .map(|g| l.get(*g).map(|(_, c)| *c))
+                .collect::<Option<_>>()
+                .ok_or_else(|| invalid("a 3D sketch loop of a loft section lost a curve"))?;
+        let mut lp = solidcore_record::Loop2 { segs };
+        // The outline counter-clockwise, the holes clockwise, as a sketch profile's.
+        if (lp.signed_area() > 0.0) != (k == 0) {
+            lp = lp.reversed();
+            of.reverse();
+        }
+        crate::checks::chains(std::slice::from_ref(&lp.segs), "loft")?;
+        joins.extend(drawn_runs(&of, path));
+        lps.push(lp);
+        pieces.push(of);
+    }
+    let mut lps = lps.into_iter();
+    let outer = lps.next().ok_or_else(|| invalid("a loft section has no curves"))?;
+    Ok((plane, Region2 { outer, holes: lps.collect() }, joins, pieces))
+}
+
+/// For each segment of a closed loop through `path`, `of` giving the path piece (drawn curve)
+/// each comes from: whether it runs on from the segment before it (the last, before the first)
+/// as one curve. It does when both are parts of one drawn curve that is not a polyline: a
+/// spline's spans, an arc's pieces. A polyline's corners stay corners, as a planar section's
+/// lines do. A lone segment runs on from nothing.
+fn drawn_runs(of: &[usize], path: &crate::PointPath) -> Vec<bool> {
+    let n = of.len();
+    let curve = |k: usize| path.pieces.get(k).is_some_and(|p| !matches!(p, crate::PointPiece::Polyline(_)));
+    (0..n).map(|i| n > 1 && of.get(i).is_some_and(|c| of.get((i + n - 1) % n) == Some(c) && curve(*c))).collect()
+}
+
 /// The places `ats` of a closed loop of `n` segments, distinct and each next to the one before,
 /// in the loop's order, round its seam when they run across it: `[5, 0, 1]` of six; and whether
 /// they are the whole loop (then where a piece across them sets off is the piece's to say, not
