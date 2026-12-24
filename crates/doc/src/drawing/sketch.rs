@@ -61,6 +61,14 @@ pub struct SheetSketch {
     pub format: bool,
 }
 
+impl SheetSketch {
+    /// The design parameters its dimensions and point coordinates name. A sketch that was let into
+    /// a drawing keeps the limits [`parameter_names`] checks.
+    pub(crate) fn parameters(&self) -> BTreeSet<String> {
+        parameter_names(&self.sketch).unwrap_or_default()
+    }
+}
+
 fn invalid(message: impl Into<String>) -> DocError {
     DocError::Invalid(format!("sheet sketch: {}", message.into()))
 }

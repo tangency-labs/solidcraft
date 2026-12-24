@@ -2686,6 +2686,34 @@ mod tests {
         assert_eq!(redesign::other_uses(&users), vec!["Cable".to_string()]);
     }
 
+    /// #39397: a drawing whose sheet sketch reads a parameter is in its Used by list and opens
+    /// from there, and the parameter is not listed as unused.
+    #[test]
+    fn used_by_lists_and_opens_a_drawing_whose_sheet_sketch_reads_the_parameter() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"line_w","expression":"40 mm"})).unwrap();
+        let made = h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+        h.app.run("drawing.sketch.create", json!({"owner":made["sheets"][0]["id"]})).unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[60,150],[140,150]],"infer":false})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":[line["curves"][0]],"value":"2 * line_w"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+        let mut d = h.app.params.take().unwrap();
+        let all = redesign::listed(&mut h.app, &mut d);
+        let row = all.iter().find(|r| r.name == "line_w").unwrap();
+        assert_eq!(row.readers, ["Drawing:Plate"]);
+        assert!(!redesign::unused(row));
+        h.app.params = Some(d);
+        assert!(!crate::drawing_workspace::active(&h.app));
+        h.step(&json!({"click":{"handle":"param:users:line_w"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"param:reader:line_w:Drawing:Plate"}})).unwrap();
+        h.frames(2);
+        assert!(crate::drawing_workspace::active(&h.app));
+        assert_eq!(h.app.session.open_drawing, h.app.session.doc.drawings.first().map(|d| d.id));
+    }
+
     #[test]
     fn params_redesign_narrow_key_section_scrolls_to_its_last_control_above_the_footer() {
         let mut h = redesign_model();

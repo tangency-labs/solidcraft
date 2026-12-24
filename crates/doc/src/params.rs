@@ -910,10 +910,10 @@ impl Document {
             // too, named as `parameters.graph` names it (#12293).
             let rules = self.rule_reads();
             let reads: Vec<(String, BTreeSet<String>)> =
-                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
-            for (feature, names) in &reads {
+                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).chain(self.drawing_reads()).collect();
+            for (reader, names) in &reads {
                 for n in names {
-                    users.entry(n.clone()).or_default().push(feature.clone());
+                    users.entry(n.clone()).or_default().push(reader.clone());
                 }
             }
             // The sketches whose texts' words read each name, in timeline order, found in one pass
@@ -2006,6 +2006,15 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A sketch on a drawing's sheet or view, by a dimension or a point's coordinate (#39397).
+    SheetSketch {
+        #[serde(with = "crate::ids")]
+        drawing: u64,
+        drawing_name: String,
+        #[serde(with = "crate::ids")]
+        sketch: u64,
+        name: String,
+    },
 }
 
 impl ParamUser {
@@ -2026,6 +2035,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::SheetSketch { drawing_name, name, .. } => format!("sketch {name} in drawing {drawing_name}"),
         }
     }
 }
@@ -2541,6 +2551,11 @@ impl Document {
                 }
             });
         }
+        for d in &self.drawings {
+            for s in d.sketches.iter().filter(|s| s.parameters().contains(name)) {
+                out.push(ParamUser::SheetSketch { drawing: d.id, drawing_name: d.name.clone(), sketch: s.id, name: s.name.clone() });
+            }
+        }
         out
     }
 
@@ -2974,7 +2989,8 @@ impl Document {
     }
 
     /// Dependency edges: (user, parameter used). Users are parameter names, or
-    /// `Feature:<name>` for a feature whose inputs or dimensions use the parameter.
+    /// `Feature:<name>` for a feature whose inputs or dimensions use the parameter, and
+    /// `Drawing:<name>` for a drawing with a sketch that does.
     pub fn param_graph(&self) -> Vec<(String, String)> {
         let mut out = expr::param_edges(&self.param_defs());
         let rules = self.rule_reads();
@@ -2986,7 +3002,15 @@ impl Document {
             names.extend(Self::feature_reads(f, &rules));
             out.extend(names.into_iter().map(|n| (format!("Feature:{}", f.name), n)));
         }
+        for (drawing, names) in self.drawing_reads() {
+            out.extend(names.into_iter().map(|n| (drawing.clone(), n)));
+        }
         out
+    }
+
+    /// Each drawing as `Drawing:<name>`, with the parameters its sketches name (#39397).
+    fn drawing_reads(&self) -> impl Iterator<Item = (String, BTreeSet<String>)> + '_ {
+        self.drawings.iter().map(|d| (format!("Drawing:{}", d.name), d.sketches.iter().flat_map(|s| s.parameters()).collect()))
     }
 
     /// The parameters a feature reads through expressions it holds itself, not through a named

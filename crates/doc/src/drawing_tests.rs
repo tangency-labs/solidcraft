@@ -2406,8 +2406,8 @@ fn sheet_fill_source_refresh_uses_prospective_source_and_preserves_latest_region
 fn sheet_fill_source_failure_is_an_error_while_storage_keeps_the_retention_snapshot() {
     let (mut doc, id, _) = w38d_record_fixture(false);
     // A valid source exists before it disappears. set_param correctly refuses
-    // unknown expressions; removing a parameter used only by a read-only
-    // Drawing is the actual source-loss transition this consumer must handle.
+    // unknown expressions and remove_param one a sheet sketch uses (#39397), but a file
+    // may still come without it: the source loss this consumer must handle.
     doc.set_param("missing_source_value", "Width", Some("mm"), None).unwrap();
     let mut record = (**doc.drawing(id).unwrap()).clone();
     let constraint = Arc::make_mut(&mut record.sketches[0]).sketch.constraints.iter_mut().find(|c| c.param.as_deref() == Some("Width")).unwrap();
@@ -2419,7 +2419,8 @@ fn sheet_fill_source_failure_is_an_error_while_storage_keeps_the_retention_snaps
     let current = drawing.resolve_sheet_fill(&doc, 70).unwrap();
     assert!(matches!(current.status, FillRegionStatus::Current));
     assert_eq!(current.region, retained);
-    doc.remove_param("missing_source_value").unwrap();
+    assert!(doc.remove_param("missing_source_value").unwrap_err().to_string().contains("in drawing"));
+    doc.params.retain(|p| p.name != "missing_source_value");
     assert!(doc.param("missing_source_value").is_none());
     assert!(drawing.resolve_sheet_fill(&doc, 70).unwrap_err().to_string().contains("missing_source_value"));
     let mut candidate = (*drawing).clone();

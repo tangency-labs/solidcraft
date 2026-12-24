@@ -607,6 +607,12 @@ fn reader_feature(app: &SolveApp, reader: &str) -> Option<u64> {
         .map(|f| f.id)
 }
 
+/// The drawing a `Drawing:<name>` reader names: one of its sheet sketches reads the parameter (#39397).
+fn reader_drawing(app: &SolveApp, reader: &str) -> Option<u64> {
+    let name = reader.strip_prefix("Drawing:")?;
+    app.session.doc.drawings.iter().find(|d| d.name == name).map(|d| d.id)
+}
+
 fn show_feature(app: &mut SolveApp, name: &str) {
     if let Some(id) = app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id) {
         select_features(app, &[id]);
@@ -625,7 +631,7 @@ pub(super) fn other_uses(users: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for user in users.get("users").and_then(Value::as_array).into_iter().flatten() {
         let name = match user.get("type").and_then(Value::as_str) {
-            Some("parameter" | "feature" | "dimension") | None => continue,
+            Some("parameter" | "feature" | "dimension" | "sheet_sketch") | None => continue,
             Some("configuration") => user.get("column"),
             Some(_) => user.get("name"),
         };
@@ -639,7 +645,7 @@ pub(super) fn other_uses(users: &Value) -> Vec<String> {
 }
 
 /// The Used by cell and its list. Choosing a reader selects its feature or sketch, so it lights in
-/// the viewport and the Browser; a reader that is a user parameter filters the window to it
+/// the viewport and the Browser; a drawing opens; a reader that is a user parameter filters the window to it
 /// instead, to follow a chain of parameters; Select All selects every reader's feature at once;
 /// uses the list cannot select are named under Other uses (#20879).
 pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row) -> egui::Response {
@@ -659,7 +665,7 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     let title = tr!("parameters.redesign.used_title", name = &r.name, count = &r.readers.len().to_string());
     let mut items = vec![ui_kit::Item::heading(&title)];
     for (index, reader) in r.readers.iter().enumerate() {
-        let label = reader.strip_prefix("Feature:").unwrap_or(reader);
+        let label = reader.strip_prefix("Feature:").or_else(|| reader.strip_prefix("Drawing:")).unwrap_or(reader);
         let detail =
             users.get("users").and_then(Value::as_array).into_iter().flatten().find(|user| user.get("name").and_then(Value::as_str) == Some(label));
         let detail = detail.and_then(|user| user.get("input").or_else(|| user.get("constraint"))).and_then(Value::as_str).unwrap_or_default();
@@ -700,6 +706,11 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         {
             if let Some(id) = reader_feature(app, reader) {
                 select_features(app, &[id]);
+            } else if let Some(id) = reader_drawing(app, reader) {
+                match crate::drawing_workspace::enter(app, true) {
+                    Ok(()) => crate::drawing_workspace::open_drawing(app, id),
+                    Err(error) => app.set_status(error, true),
+                }
             } else if app.session.doc.param(reader).is_some() {
                 d.filter = reader.clone();
                 d.reset_scroll = true;
