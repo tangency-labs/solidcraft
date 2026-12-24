@@ -2188,6 +2188,14 @@ fn export_animation_names_the_joints_that_move_nothing() {
     let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
     assert_eq!(r["unmoved"][0]["name"], "Rail", "{r}");
     assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+    // A joint a later configuration unsuppresses moves in those frames: it is not listed.
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": false}));
+    run(&mut s, "config.column", json!({"joint": "Rail"}));
+    run(&mut s, "config.row", json!({"name": "Off", "values": {"suppress_joint:Rail": true}}));
+    run(&mut s, "config.row", json!({"name": "On", "values": {"suppress_joint:Rail": false}}));
+    run(&mut s, "motion.study", json!({"study": "Push", "configs": [{"step": 0, "config": "Off"}, {"step": 2, "config": "On"}]}));
+    let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+    assert!(r.get("unmoved").is_none(), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

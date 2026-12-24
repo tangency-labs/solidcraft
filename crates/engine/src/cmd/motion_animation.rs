@@ -671,8 +671,13 @@ fn advance_frame(
             let want = plan(t, k, n)?;
             let (r, sol) = drive_with_contact(t, &want, given)?;
             // As `motion.play` names them: their frames stand still, and the reply says why.
+            // A study's configurations can unsuppress one later: it is listed only while every
+            // frame so far has it standing still.
             if k == 0 {
                 *unmoved = unmoved_joints(t, &sol, given);
+            } else if !unmoved.is_empty() {
+                let now = unmoved_joints(t, &sol, given);
+                unmoved.retain(|u| now.iter().any(|n| n.joint == u.joint));
             }
             // A Cable body is laid by where its anchors stand, which moving its mesh does not do
             // (#35588): each frame builds the model again, as the motion checks do.
