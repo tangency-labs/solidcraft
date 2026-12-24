@@ -4409,7 +4409,7 @@ fn exact_corner_offset(
 /// bounds). `window` limits a cone's residual to the net's parameters in that box
 /// ([`net_to_surface_bound_within`]: a trim's UV box, [`nurbs_uv_box`]); the whole net where
 /// `None`.
-fn bisection_residual(
+pub(super) fn bisection_residual(
     k: &Kernel,
     surface: &Surface,
     net: &NetSurface,

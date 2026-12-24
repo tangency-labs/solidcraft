@@ -418,6 +418,7 @@ fn interval_bound(
     let lifted = Piece {
         h: [nx, ny, nz, den],
         err: e_n.max(e_d),
+        unweighted: None,
         lower: 0.0,
         depth: 0,
         uv: [t0, t1, 0.0, 1.0],

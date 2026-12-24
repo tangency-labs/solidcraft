@@ -616,6 +616,76 @@ fn curves_apart(
     Ok(Some(true))
 }
 
+/// Not upstream (#34749 review): whether the near trim of an edge, `curve` with its end at its start
+/// (`at_start`) or at its other end moved to the vertex, keeps clear of the rest of the same edge.
+/// The end pole weighs only on the first knot span from there, the head, and the rest is the edge as
+/// it was. So only the head can come to meet the rest, and it does not where both of these hold:
+///
+/// - the legs of the control polygon, read from the moved end, go forward along the head's own chord
+///   at least as far as the head reaches. A curve of positive weights crosses a plane no more often
+///   than its polygon does, so over that stretch it only goes forward, and meets itself nowhere;
+/// - what follows that stretch is proved apart from the head by more than `gap` with boxes
+///   ([`curves_apart`]).
+///
+/// `false` also where a proof fails, and for an edge that ends where it starts: the trim is then not
+/// made, and the gap is bridged as any other.
+///
+/// Pinned by `a_trimmed_end_that_meets_its_own_edge_is_not_clear`.
+///
+/// # Errors
+///
+/// Those of reading the curve and of [`curves_apart`].
+fn trimmed_end_clears_its_edge(
+    kernel: &Kernel,
+    curve: &BSplineCurve,
+    at_start: bool,
+    gap: f64,
+) -> Result<bool> {
+    let (mut poles, weights) = curve.control_polygon()?;
+    if weights.iter().any(|w| w.is_nan() || *w <= 0.0) {
+        return Ok(false);
+    }
+    let (values, counts) = curve.knots(None)?;
+    let mut knots: Vec<f64> = (values.iter().zip(&counts))
+        .flat_map(|(&t, &n)| std::iter::repeat_n(t, n))
+        .collect();
+    let ivl = curve.natural_interval();
+    let (from, to) = if at_start {
+        (ivl.min(), ivl.max())
+    } else {
+        poles.reverse();
+        knots.reverse();
+        (ivl.max(), ivl.min())
+    };
+    let degree = curve.degree()?;
+    let head_ends = (knots.iter().skip(degree).copied()).find(|t| (t - from).abs() > 0.0);
+    let (Some(head_ends), Some((first, last))) = (head_ends, poles.first().zip(poles.get(degree)))
+    else {
+        return Ok(false);
+    };
+    let along = *last - *first;
+    let forward = (poles.iter().zip(poles.iter().skip(1)))
+        .take_while(|(p, q)| {
+            let leg = **q - **p;
+            leg.dot(along) > EFF_ZERO * leg.length() * along.length()
+        })
+        .count();
+    if forward < degree {
+        return Ok(false);
+    }
+    if forward + 1 == poles.len() {
+        return Ok(true);
+    }
+    // the poles up to `forward` alone hold the curve as far as the knot after them
+    let Some(&rest) = knots.get(forward + 1) else {
+        return Ok(false);
+    };
+    let span = |a: f64, b: f64| Extent1d::from_min_max(a.min(b), a.max(b));
+    let whole = Curve::from(curve.clone());
+    let (head, rest) = (span(from, head_ends), span(rest, to));
+    Ok(curves_apart(kernel, &whole, &head, &whole, &rest, gap, &[])? == Some(true))
+}
+
 /// Not upstream (#34749 review): whether edge `e`, on `curve` over `ivl`, may take the tolerance
 /// `r` with nothing it does not bound coming to lie within it. Each end whose vertex the raise
 /// grows keeps a clear ball of that size ([`ball_is_clear`]): an edge or vertex of a face round it
@@ -1984,6 +2054,7 @@ impl OffsetExecutive {
                         }
                     }
                     let clear = on_every_face
+                        && trimmed_end_clears_its_edge(kernel, &curve, at_curve_start, value)?
                         && raise_is_clear(
                             kernel,
                             b,
@@ -6932,6 +7003,53 @@ mod tests {
         ));
         assert!(tube_is_clear(&kernel, &b, e, &stored, &ivl, 1.0).unwrap());
         assert!(!tube_is_clear(&kernel, &b, e, &bent, &ivl, 1.0).unwrap());
+    }
+
+    /// (#34749 review) An edge whose trimmed end comes to meet the edge itself is not clear. A
+    /// quadratic runs from the origin along x to 12, turns up and comes back over its own first
+    /// span (x from 0 to 3). Ending 2 mm above that span it is clear at a tolerance of 0.01 mm and
+    /// not at one of 2.5 mm; ending 3 mm below it, it crosses the span, and is not clear at any. The
+    /// same holds read from its other end. A curve that only goes forward is clear, and a first span
+    /// that turns back on itself is not.
+    #[test]
+    fn a_trimmed_end_that_meets_its_own_edge_is_not_clear() {
+        let kernel = Kernel::default();
+        let knots = [
+            0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.0, 8.0,
+        ];
+        let hook = |end: f64| {
+            [
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [6.0, 0.0, 0.0],
+                [8.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [12.0, 3.0, 0.0],
+                [8.0, 6.0, 0.0],
+                [1.0, 3.0, 0.0],
+                [1.0, end, 0.0],
+            ]
+        };
+        let clear = |points: &[[f64; 3]], knots: &[f64], gap: f64| {
+            let mut back = points.to_vec();
+            back.reverse();
+            let from = |points: &[[f64; 3]], at_start: bool| {
+                let curve = spline(points, 2, knots);
+                trimmed_end_clears_its_edge(&kernel, &curve, at_start, gap).unwrap()
+            };
+            let (there, read_back) = (from(points, true), from(&back, false));
+            assert_eq!(there, read_back, "the same edge read from its other end");
+            there
+        };
+        assert!(clear(&hook(2.0), &knots, 0.01));
+        assert!(!clear(&hook(2.0), &knots, 2.5));
+        assert!(!clear(&hook(-3.0), &knots, 0.01));
+        let one_span = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let onward = [[0.0, 0.0, 0.0], [5.0, 4.0, 0.0], [10.0, 0.0, 0.0]];
+        assert!(clear(&onward, &one_span, 0.01));
+        let turning_back = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.5, 0.0]];
+        assert!(!clear(&turning_back, &one_span, 0.01));
     }
 
     /// (#34749 review) An edge clears a ball only by a proof: the quadratic arc through
