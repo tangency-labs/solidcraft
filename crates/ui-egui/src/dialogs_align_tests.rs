@@ -285,7 +285,11 @@ fn cumulative_snap_uses_browser_frames_and_flips_only_compatible_matches() {
     align_click(&mut h, "action:undo_match");
     assert_ne!(matrix(&h)[0], indexed[0]);
     align_click(&mut h, "action:undo_match");
-    assert_eq!(matrix(&h), axis);
+    // Match 1 was flipped and flipped back. Each flip turns the part half way round from where it
+    // is, and in floating point the sine of a whole turn is off 0 by 2.4e-16.
+    let numbers = |m: serde_json::Value| serde_json::from_value::<Vec<f64>>(m).unwrap();
+    let (now, was) = (numbers(matrix(&h)), numbers(axis));
+    assert!(now.len() == was.len() && now.iter().zip(&was).all(|(a, b)| (a - b).abs() < 1e-9), "{now:?}, not {was:?}");
 }
 
 #[test]
@@ -467,7 +471,13 @@ fn a_kept_axis_lets_the_part_slide_and_turn_along_it() {
     align_click(&mut h, "ok");
     h.settle();
     assert_eq!(h.app.session.undo.len(), steps + 1);
-    assert_box(bounds_of(&h, "Peg"), [41., 16., 4.], [49., 24., 10.]);
+    // The peg's mesh need not have a corner where the cylinder reaches farthest along X and Y, so
+    // its box can fall short there by a facet's sag, as much on one side as on the other: its
+    // middle is on the axis. The flat ends are exact.
+    let [min, max] = bounds_of(&h, "Peg");
+    let (cx, cy) = ((min.x + max.x) / 2., (min.y + max.y) / 2.);
+    assert!((cx - 45.).abs() < 1e-6 && (cy - 20.).abs() < 1e-6, "{min:?} {max:?}");
+    assert!((min.z - 4.).abs() < 1e-6 && (max.z - 10.).abs() < 1e-6, "{min:?} {max:?}");
 }
 
 /// Turned on about U, the angles about all three axes change, and one can come back to where it
