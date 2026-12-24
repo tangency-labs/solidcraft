@@ -1240,7 +1240,7 @@ impl crate::blend::blend_corner::chamfer::ChamferSolvers for SweptSessionSolvers
             SolverObject::ConstantRadius(s) if !FilletSolverOps::offset_radii_can_change(&**s)? => {
                 Some(ChamferSizeKind::Offsets)
             }
-            SolverObject::ConstantDistance(s) if s.solver.station_setbacks().is_none() => {
+            SolverObject::ConstantDistance(s) if s.solver.station_size().is_none() => {
                 Some(ChamferSizeKind::Chord(s.distance()))
             }
             _ => None,
@@ -1923,7 +1923,7 @@ impl SplitCorners for SessionSplitCorners<'_> {
 /// station, set to its station at the corner's vertex `vertex`, its wedge there. An edge has two
 /// corners and one solver, whose offsets are otherwise those of the corner or the station it was
 /// last set to: a corner read then depends on the order the edges were given in (solidcraft#39098).
-/// A chamfer of one offset, and a wedge at which the setbacks have no offsets, are left as they are.
+/// A chamfer of one offset, and a wedge at which its size has no offsets, are left as they are.
 ///
 /// # Errors
 /// Those of the topology queries, a cancellation, and those of the offsets.
@@ -1943,7 +1943,7 @@ fn set_stations_at_corner(
         let Some(solver) = solvers.get_mut(id.0 as usize).and_then(Option::as_mut) else {
             continue;
         };
-        let Some(setbacks) = solver.base().station_setbacks() else {
+        let Some(size) = solver.base().station_size() else {
             continue;
         };
         let Some(edge) = crate::topology::edgeuse::p1::edge(target, edgeuse)? else {
@@ -1966,16 +1966,12 @@ fn set_stations_at_corner(
             Err(_) => continue,
         };
         let p = -crate::math::det::cos(wedge);
-        let Ok(([r0, r1], _)) =
-            crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                setbacks, p,
-            )
-        else {
+        let Ok(scale) = size.scale(p) else {
             continue;
         };
         let base = solver.base_mut();
-        base.station_ratio = r1 / r0;
-        crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(base, r0)?;
+        base.station_weights = scale.weights;
+        crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(base, scale.radius)?;
     }
     Ok(())
 }
@@ -4708,6 +4704,11 @@ impl<'target> FilletSession<'target> {
             let lambda = fit.size / d;
             let [s1, _] = chamfer.scaled(lambda).setbacks();
             return (d == d2 && lambda.is_finite() && lambda > 0.0).then_some(s1);
+        }
+        // a distance and an angle held at every station: its ball's radius follows the wedge, so
+        // it sizes nothing, as for two setbacks that differ
+        if fit.kind == FitKind::Radius && chamfer.station_size().is_some() {
+            return None;
         }
         let lambda = match fit.kind {
             // an equal chamfer's one offset: both offsets are r_1, to the conversion's rounding
