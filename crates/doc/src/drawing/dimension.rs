@@ -1309,7 +1309,7 @@ impl Document {
             Reference::Edge(edge) => (&edge.name, edge.origin_feature, &edge.path),
             Reference::Point(_) => return Vec::new(),
         };
-        let mut lookup = Lookup::new(self, model);
+        let lookup = Lookup::new(self, model);
         let Ok((body, _)) = lookup.body(reference.body(), origin_feature, path) else { return Vec::new() };
         let Some(b) = lookup.state.bodies.get(body) else { return Vec::new() };
         let edge = matches!(reference, Reference::Edge(_));

@@ -910,7 +910,7 @@ fn outline_edge(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Li
 /// The occurrences the part `link` was picked on is placed through: empty for a link that reads its
 /// source where the plane's component has it.
 pub(super) fn link_path(link: &solidcraft_sketch::Link) -> &[u64] {
-    link.placement.as_ref().map_or(&[][..], |placement| placement.source.as_slice())
+    link.placement.as_ref().map_or(&[], |placement| placement.source.as_slice())
 }
 
 /// The face, edge or corner `link` projects, by persistent name, when it names one.
