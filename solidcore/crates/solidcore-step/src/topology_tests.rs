@@ -3307,6 +3307,191 @@ fn a_quarter_elbow_gets_a_seam_round_the_axis() {
     assert!((t1 - t0 - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{t0} {t1}");
 }
 
+/// A quarter elbow (ring radius 10, tube radius 6, from u = π/2 to π) with a branch of radius 3
+/// entering it at the outside of the bend, along −x about the line y = 10, z = 0, to a flat end at
+/// x = −20. The end circles' vertices are at the tube angles `start` and `end`.
+fn branched_elbow(start: f64, end: f64) -> p21::Exchange {
+    use std::f64::consts::TAU;
+    let mut w = W::default();
+    let ring = |w: &mut W, c: V, n: V, x: V, at: V| {
+        let v = w.vertex(at);
+        let k = w.circle(c, n, x, 6.0);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let (s, c) = (det::sin(start), det::cos(start));
+    let a = ring(&mut w, [-10.0, 0.0, 0.0], [0.0, -1.0, 0.0], [-c, 0.0, s], [-10.0 - 6.0 * c, 0.0, 6.0 * s]);
+    let (s, c) = (det::sin(end), det::cos(end));
+    let e = ring(&mut w, [0.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, c, s], [0.0, 10.0 + 6.0 * c, 6.0 * s]);
+    // Where the branch meets the torus: y = 10 + 3 cos t, z = 3 sin t, and on the torus's outer
+    // half x = −√((10 + √(36 − z²))² − y²). Written as cubic Hermite pieces, each off the curve
+    // by less than a millionth of a millimetre.
+    let at = |t: f64| {
+        let (y, z) = (10.0 + 3.0 * det::cos(t), 3.0 * det::sin(t));
+        let across = (36.0 - z * z).sqrt();
+        let x = -((10.0 + across) * (10.0 + across) - y * y).sqrt();
+        let (dy, dz) = (-z, y - 10.0);
+        let dx = ((10.0 + across) * (-z * dz / across) - y * dy) / x;
+        ([x, y, z], [dx, dy, dz])
+    };
+    const PIECES: u32 = 96;
+    let h = TAU / f64::from(PIECES);
+    let mut poles = vec![at(0.0).0];
+    let mut knots = Vec::new();
+    for i in 0..PIECES {
+        let (p, dp) = at(f64::from(i) * h);
+        let (q, dq) = at(f64::from((i + 1) % PIECES) * h);
+        poles.push([0, 1, 2].map(|k| p[k] + h / 3.0 * dp[k]));
+        poles.push([0, 1, 2].map(|k| q[k] - h / 3.0 * dq[k]));
+        knots.push(real(f64::from(i) * h));
+    }
+    poles.push(at(0.0).0);
+    knots.push(real(TAU));
+    let v = w.vertex(at(0.0).0);
+    let poles: Vec<u64> = poles.into_iter().map(|p| w.pt(p)).collect();
+    let mults: Vec<&str> = (0..=PIECES).map(|i| if i == 0 || i == PIECES { "4" } else { "2" }).collect();
+    let spline = w.add(format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.T.,.F.,({}),({}),.UNSPECIFIED.)",
+        list(&poles),
+        mults.join(","),
+        knots.join(",")
+    ));
+    let branch = w.add(format!("EDGE_CURVE('',#{v},#{v},#{spline},.T.)"));
+    let v = w.vertex([-20.0, 10.0, 3.0]);
+    let k = w.circle([-20.0, 10.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 3.0);
+    let cap = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+    let bound = |w: &mut W, edge: u64, way: bool| {
+        let o = w.oe(edge, way);
+        w.bound(&[o], false, true)
+    };
+    let ax = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{ax},10.,6.)"));
+    let bounds = [bound(&mut w, a, false), bound(&mut w, branch, true), bound(&mut w, e, false)];
+    let tube = w.face(&bounds, torus, true);
+    let p0 = w.plane([-10.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let b0 = bound(&mut w, a, true);
+    let d0 = w.face(&[b0], p0, true);
+    let p1 = w.plane([0.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let b1 = bound(&mut w, e, true);
+    let d1 = w.face(&[b1], p1, true);
+    let ax = w.axis([-20.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{ax},3.)"));
+    let bounds = [bound(&mut w, branch, false), bound(&mut w, cap, false)];
+    let pipe = w.face(&bounds, cylinder, true);
+    let p2 = w.plane([-20.0, 10.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let b2 = bound(&mut w, cap, true);
+    let d2 = w.face(&[b2], p2, true);
+    let shell = closed_shell(&mut w, &[tube, d0, d1, pipe, d2]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('pipe',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// A torus face's seam round its axis stays off the holes in it, wherever its end circles start:
+/// the branch's hole takes the tube angles within π/6 of the outside of the bend (3 = 6 sin π/6).
+///
+/// The volume is the quarter torus, (π/2)·10·π·6² = 180π², and the branch outside it: over the
+/// branch's section, y = 10 + a and z = b with a² + b² ≤ 9, the length from x = −20 to the torus,
+/// 20 − √((10 + √(36 − b²))² − (10 + a)²). Summed below at midpoints with a = 3 sin α, which
+/// keeps the integrand smooth to the disk's rim.
+#[test]
+fn a_torus_seam_stays_off_a_branch_at_the_outside_of_the_bend() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    const STEPS: u32 = 400;
+    let mut outside = 0.0;
+    for i in 0..STEPS {
+        let alpha = -FRAC_PI_2 + (f64::from(i) + 0.5) * PI / f64::from(STEPS);
+        let (a, half) = (3.0 * det::sin(alpha), 3.0 * det::cos(alpha));
+        let mut column = 0.0;
+        for j in 0..STEPS {
+            let b = -half + (f64::from(j) + 0.5) * 2.0 * half / f64::from(STEPS);
+            let across = 10.0 + (36.0 - b * b).sqrt();
+            column += 20.0 - (across * across - (10.0 + a) * (10.0 + a)).sqrt();
+        }
+        // da = half dα, db = 2 half / STEPS.
+        outside += column * (2.0 * half / f64::from(STEPS)) * half * (PI / f64::from(STEPS));
+    }
+    let volume = 180.0 * PI * PI + outside;
+    // Degrees round the tube, 0 the outside of the bend: the circles start there (the first
+    // two inside the hole's angles), a quarter turn off, inside the bend, and one of each.
+    for (start, end) in [(0.0, 0.0), (20.0, -25.0), (90.0, 90.0), (180.0, 180.0), (0.0, 90.0), (0.0, 180.0)] {
+        let ex = branched_elbow(f64::to_radians(start), f64::to_radians(end));
+        let r = read_solids(&ex);
+        assert!(r.failures.is_empty(), "{start} {end}: {:?}", r.failures);
+        let s = r.solids.into_iter().next().unwrap();
+        assert!(!s.sheet && s.brep.faces.len() == 5, "{start} {end}: {:?}", s.notes);
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        let (measured, check) = volume_and_check(&s);
+        assert!(check.is_valid(), "{start} {end}: {check}");
+        assert!((measured - volume).abs() < 1e-3, "{start} {end}: {measured} vs {volume}");
+    }
+}
+
+/// A torus band (ring radius 10, tube radius 6) between the tube circle at u = 90° and a rim
+/// that runs round the tube at u = 170°, save from v = 0 to 90°, where it steps back to 150°
+/// along the circles about the axis at those two tube angles. The vertices at (170°, 0) and
+/// (90°, 0) line up, but a seam between them runs along the step: it starts at u = 150° instead.
+///
+/// The area is r ∫∫ (R + r cos v) du dv: the whole band, 6 · (4π/9) · 20π, less the step's
+/// 6 · (π/9) · ∫₀^(π/2) (10 + 6 cos v) dv = 6 · (π/9) · (5π + 6), which is 50π² − 4π.
+#[test]
+fn a_torus_seam_does_not_run_along_a_step_in_its_rim() {
+    use std::f64::consts::PI;
+    let at = |u: f64, v: f64| {
+        let (u, v) = (u.to_radians(), v.to_radians());
+        let across = 10.0 + 6.0 * det::cos(v);
+        [across * det::cos(u), across * det::sin(u), 6.0 * det::sin(v)]
+    };
+    let mut w = W::default();
+    // The circle round the tube at longitude `u`, and the circle about the axis at tube angle
+    // `v`, each growing with its own angle.
+    let tube = |w: &mut W, u: f64, a: u64, b: u64| {
+        let (s, c) = (det::sin(u.to_radians()), det::cos(u.to_radians()));
+        let k = w.circle([10.0 * c, 10.0 * s, 0.0], [s, -c, 0.0], [c, s, 0.0], 6.0);
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"))
+    };
+    let ring = |w: &mut W, v: f64, a: u64, b: u64| {
+        let v = v.to_radians();
+        let k = w.circle([0.0, 0.0, 6.0 * det::sin(v)], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0 + 6.0 * det::cos(v));
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"))
+    };
+    let [p, q, m, n, o, f, g] =
+        [(170.0, 0.0), (150.0, 0.0), (150.0, 45.0), (150.0, 90.0), (170.0, 90.0), (90.0, 0.0), (90.0, 45.0)].map(|(u, v)| w.vertex(at(u, v)));
+    let step_low = ring(&mut w, 0.0, q, p);
+    let low = tube(&mut w, 150.0, q, m);
+    let high = tube(&mut w, 150.0, m, n);
+    let step_high = ring(&mut w, 90.0, n, o);
+    let rest = tube(&mut w, 170.0, o, p);
+    let first = tube(&mut w, 90.0, f, g);
+    let second = tube(&mut w, 90.0, g, f);
+    let rim: Vec<u64> = [(step_low, false), (low, true), (high, true), (step_high, true), (rest, true)].map(|(e, way)| w.oe(e, way)).to_vec();
+    let other: Vec<u64> = [second, first].map(|e| w.oe(e, false)).to_vec();
+    // The second circle's use starts at f, at v = 0.
+    let bounds = [w.bound(&rim, true, true), w.bound(&other, false, true)];
+    let ax = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{ax},10.,6.)"));
+    let face = w.face(&bounds, torus, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('step',(#{open}))"));
+    let s = one_solid(&w.file_with_uncertainty(&[model], 1e-5));
+    // The seam: the one edge turning more than 30° about the axis, from u = 150° to 90°.
+    let turns: Vec<f64> = s
+        .brep
+        .edges
+        .iter()
+        .map(|e| {
+            let [a, b] = e.vertices.map(|v| s.brep.vertices[v as usize].point);
+            (det::atan2(a[1], a[0]) - det::atan2(b[1], b[0])).abs().to_degrees()
+        })
+        .filter(|turn| *turn > 30.0)
+        .collect();
+    let [turn] = turns.as_slice() else { panic!("{turns:?}") };
+    assert!((turn - 60.0).abs() < 1e-6, "{turn}");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let area = body.mass_properties(1e-9).unwrap().area;
+    let exact = 50.0 * PI * PI - 4.0 * PI;
+    assert!((area - exact).abs() < 1e-6 * exact, "{area} vs {exact}");
+}
+
 /// A tube of radius 1.8 swept down the z axis from z = 15, round a corner of radius 2.5 at the
 /// origin, and on along `leg` in the xy plane, written as a sweep writes it: a cylinder, the bend
 /// on a torus, a cylinder and two end disks, each round face with one seam. The seams line up
@@ -4382,6 +4567,48 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     assert_eq!(counts(&s.brep)[..3], [2, 2, 11]);
     assert_eq!(s.brep.regions[0], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
+}
+
+/// Five faces of a cube remain a valid open sheet when its sixth face cannot be read.
+/// The note keeps the shell's id for a listed face that cannot be resolved, and names the face a
+/// readable wrapper stands for.
+#[test]
+fn recovery_keeps_faces_when_excluded_face_provenance_is_unreadable() {
+    struct NoTrims;
+    impl Trims for NoTrims {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    for case in 0..4 {
+        let mut w = W::default();
+        let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+        let original = faces[0];
+        let excluded = match case {
+            0 => 999_999, // No entity with this id.
+            1 => w.add("ORIENTED_FACE('',*,$,.T.)"),
+            2 => w.add("ORIENTED_FACE('',*,#999999,.T.)"),
+            _ => w.add(format!("ORIENTED_FACE('',*,#{original},.T.)")),
+        };
+        faces[0] = excluded;
+        let shell = closed_shell(&mut w, &faces);
+        let item = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        let ex = w.file(&[item]);
+        if case < 3 {
+            let reads = read_faces_with(&ex, item, units::Context::default(), &NoTrims).unwrap();
+            assert!(reads.iter().any(|f| f.face == excluded && f.record.is_err()));
+        }
+        let skip = [excluded].into_iter().collect();
+        let s = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &skip).unwrap();
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        assert!(s.sheet);
+        assert_eq!(s.brep.faces.len(), 5);
+        assert_eq!(s.face_origin.iter().copied().collect::<HashSet<_>>(), faces[1..].iter().copied().collect());
+        let source = if case < 3 { excluded } else { original };
+        let reason = if case < 3 { "could not resolve listed face: " } else { "excluded while recovering the remaining faces" };
+        let diagnostic = format!("face #{source} not imported: {reason}");
+        assert!(s.notes.iter().any(|n| n.starts_with(&diagnostic)), "case {case}: {:?}", s.notes);
+    }
 }
 
 /// A solid with a void of no volume: a square at z = 5 written as two triangles on each side,
@@ -11476,6 +11703,129 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
     }
 }
 
+/// A closed quadratic rational profile retained by the revolution form must retain its knot
+/// domain too, even when a boundary projection unwraps it one period below that domain.
+#[test]
+fn a_revolution_form_keeps_its_spline_profiles_knot_domain() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let profile = BCurve::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        homogeneous: vec![
+            [4., 0., 0., 1.],
+            [4. * w, 0., w, w],
+            [3., 0., 1., 1.],
+            [2. * w, 0., w, w],
+            [2., 0., 0., 1.],
+            [2. * w, 0., -w, w],
+            [3., 0., -1., 1.],
+            [4. * w, 0., -w, w],
+            [4., 0., 0., 1.],
+        ],
+    };
+    for forward in [false, true] {
+        let surface = BSurface::PlacedRevolution {
+            profile: Box::new(profile.clone()),
+            origin: [0.; 3],
+            axis: [0., 0., 1.],
+            matrix: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            forward,
+        };
+        let extent = if forward { [[-4., 0.], [0., PI]] } else { [[0., PI], [-4., 0.]] };
+        let (form, domain) = crate::kernel::form::surface_within(&surface, extent, 1e-6).unwrap();
+        let natural = solidcore_ops::label::surface_natural(&form);
+        let axis = usize::from(!forward);
+        assert_eq!(domain[axis], [0., 4.]);
+        assert_eq!(natural[axis], Natural::Range(0., 4.));
+    }
+}
+
+/// Four patches of a torus, all using one closed quadratic rational surface. Each boundary
+/// has four cubic rational edges; reversing one face and its bound preserves the solid.
+#[test]
+fn closed_rational_spline_faces_with_cubic_boundaries_close() {
+    let mut w = W::default();
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let circle = [(1., 0., 1.), (1., 1., q), (0., 1., 1.), (-1., 1., q), (-1., 0., 1.), (-1., -1., q), (0., -1., 1.), (1., -1., q), (1., 0., 1.)];
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (x, y, a) in circle {
+        let mut row = Vec::new();
+        let mut ws = Vec::new();
+        for (c, z, b) in circle {
+            row.push(w.pt([(3. + c) * x, (3. + c) * y, z]));
+            ws.push(real(a * b));
+        }
+        rows.push(format!("({})", list(&row)));
+        weights.push(format!("({})", ws.join(",")));
+    }
+    let surface = w.add(format!("(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.T.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,2,2,3),(0.,1.,2.,3.,4.),(0.,1.,2.,3.,4.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())", rows.join(","), weights.join(",")));
+    let mut vertices = [[0; 2]; 2];
+    for (i, row) in vertices.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = w.vertex([if i == 0 { 1. } else { -1. } * if j == 0 { 4. } else { 2. }, 0., 0.]);
+        }
+    }
+    let mut ue = [[0; 2]; 2];
+    let mut ve = [[0; 2]; 2];
+    for direction in 0..2 {
+        for fixed in 0..2 {
+            for half in 0..2 {
+                // Elevate each rational quadratic quarter in homogeneous coordinates:
+                // Q0=P0, Q1=(P0+2P1)/3, Q2=(2P1+P2)/3, Q3=P2.
+                let mut hs = Vec::new();
+                for quarter in 0..2 {
+                    let at = 4 * half + 2 * quarter;
+                    let mut h = Vec::new();
+                    for &(c, s, weight) in &circle[at..=at + 2] {
+                        let p = if direction == 0 {
+                            let r = if fixed == 0 { 4. } else { 2. };
+                            [r * c, r * s, 0.]
+                        } else {
+                            let sign = if fixed == 0 { 1. } else { -1. };
+                            [sign * (3. + c), 0., s]
+                        };
+                        h.push([p[0] * weight, p[1] * weight, p[2] * weight, weight]);
+                    }
+                    if quarter == 0 {
+                        hs.push(h[0]);
+                    }
+                    hs.push(std::array::from_fn(|k| (h[0][k] + 2. * h[1][k]) / 3.));
+                    hs.push(std::array::from_fn(|k| (2. * h[1][k] + h[2][k]) / 3.));
+                    hs.push(h[2]);
+                }
+                let pts: Vec<_> = hs.iter().map(|h| w.pt([h[0] / h[3], h[1] / h[3], h[2] / h[3]])).collect();
+                let ws: Vec<_> = hs.iter().map(|h| real(h[3])).collect();
+                let curve = w.add(format!("(BOUNDED_CURVE()B_SPLINE_CURVE(3,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((4,3,4),(0.,1.,2.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))", list(&pts), ws.join(",")));
+                let (a, b) = if direction == 0 {
+                    (vertices[half][fixed], vertices[1 - half][fixed])
+                } else {
+                    (vertices[fixed][half], vertices[fixed][1 - half])
+                };
+                let edge = w.add(format!("EDGE_CURVE('',#{a},#{b},#{curve},.T.)"));
+                if direction == 0 {
+                    ue[half][fixed] = edge;
+                } else {
+                    ve[fixed][half] = edge;
+                }
+            }
+        }
+    }
+    let mut faces = Vec::new();
+    for i in 0..2 {
+        for j in 0..2 {
+            let es = [w.oe(ue[i][j], true), w.oe(ve[1 - i][j], true), w.oe(ue[i][1 - j], false), w.oe(ve[i][j], false)];
+            let same = i != 0 || j != 0;
+            let bound = w.bound(&es, true, same);
+            faces.push(w.face(&[bound], surface, same));
+        }
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let imported = one_solid(&w.file(&[solid]));
+    assert!(!imported.sheet, "{:?}", imported.notes);
+    assert_eq!(imported.brep.faces.len(), 4);
+}
+
 /// A small cylinder written to STEP and read back passes the kernel's check wherever it stands
 /// (#35560): at the origin upright and tilted, and moved 1,000, 5,000 and 10,000 from it along
 /// axes given by small integers. Read back far out, its cylinder's polar circle is rebuilt from
@@ -11625,4 +11975,65 @@ fn a_cavity_touching_a_face_along_a_line_in_pieces_keeps_the_face() {
         assert_eq!(count, 11, "cuts {cuts:?}");
         assert!((volume - 3880.0).abs() < 1e-6, "cuts {cuts:?}: {volume}");
     }
+}
+
+/// #35994: a cylinder of radius 15 and height 40 with a hole of radius 4 right across it, as
+/// Open CASCADE writes it: both rims of the hole are splines on both cylinders, whose pcurves
+/// the kernel makes ([`KernelTrims`]). Its sheets were healed first and their trims proved, which
+/// took most of the read, and the rims came in with 150 times the gap they have. The work is the
+/// kernel's own count of its checks for a stop, the same on every machine. The volume is the
+/// cylinder's less the two cylinders' common part, ∫ 4 √(r² − y²) √(R² − y²) dy across the hole.
+#[test]
+fn a_cross_hole_s_spline_rims_are_read_without_healing_its_faces() {
+    let (big, small, height) = (15.0_f64, 4.0_f64, 40.0_f64);
+    let n = 2000;
+    let slice = |k: i32| {
+        let at = (f64::from(k) + 0.5) * PI / f64::from(n) - FRAC_PI_2;
+        let (s, c) = (det::sin(at), det::cos(at));
+        4.0 * small * small * c * c * (big * big - small * small * s * s).sqrt()
+    };
+    let common = (0..n).map(slice).sum::<f64>() * PI / f64::from(n);
+    let ex = p21::parse(include_str!("../tests/fixtures/cylinder-cross-hole-occ.step")).unwrap();
+    let work = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    let s = solidcore_ops::cancel::within(&work, || one_solid(&ex));
+    let (volume, report) = volume_and_check(&s);
+    let whole = PI * big * big * height - common;
+    assert!((volume - whole).abs() < 1e-6 * whole, "{volume} vs {whole}");
+    assert!(report.is_valid(), "{report}");
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let polls = work.polls().unwrap();
+    // 1.98e-5 mm and 150,003 checks as it was; 2.0e-7 mm and 50,891 now.
+    assert!(widest < 1e-6, "{widest}");
+    assert!(polls < 100_000, "{polls}");
+}
+
+/// #35994: a torus with a hole through it at an angle, from a file with no pcurves. On the hole's
+/// cylinder the sheet taken as it is gives a rim whose pcurve lies on the edge but runs 0.11 mm
+/// ahead of it in one short span, and the edge came in 0.22 mm wide to cover that. The healed
+/// sheet's pcurve is the nearer one ([`solidcore_ops::pcurve::KernelTrims`]) and the edge stays as tight as it was. The
+/// solid is the one written.
+#[test]
+fn a_pcurve_that_runs_ahead_of_its_edge_is_made_from_the_healed_sheet() {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    let torus = solidcore_ops::make_torus([0.0; 3], 682.680_231_867_409_4, 217.732_557_792_603_2).unwrap();
+    let corner = [65.933_653_554_030_03, 65.924_257_239_163_3, -2_932.680_231_867_409_5];
+    let hole = solidcore_ops::make_cylinder(corner, 134.030_618_066_052_77, 5_865.360_463_734_819).unwrap();
+    let axis = [-0.781_879_557_807_259, 0.623_429_512_521_764_7, 0.0];
+    hole.transform(&solidcore_ops::affine::rotation([0.0; 3], axis, 0.865_331_081_779_57).unwrap()).unwrap();
+    let cut = boolean(torus, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let written_volume = cut.mass_properties(1e-6).unwrap().volume;
+    let (record, _) = cut.to_record().unwrap();
+    let mut w = Writer::new();
+    crate::write::topology::brep(&mut GeomWriter::new(&mut w), &record, "drilled torus").unwrap();
+    let text = w.file("drilled torus", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF");
+    assert!(!text.contains("PCURVE("), "the file has pcurves of its own");
+    let read = read_solids_with(&p21::parse(&text).unwrap(), &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    let [s] = read.solids.as_slice() else { panic!("{} solids", read.solids.len()) };
+    let (volume, report) = volume_and_check(s);
+    assert!((volume - written_volume).abs() < 1e-6 * written_volume, "{volume} vs {written_volume}");
+    assert!(report.is_valid(), "{report}");
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    // 0.001 mm with the healed sheet, 0.22 mm with the sheet as it is.
+    assert!(widest < 2e-3, "{widest}");
 }
