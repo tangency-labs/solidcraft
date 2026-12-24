@@ -1219,7 +1219,9 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// it was: a sheet that hooks back across its own flat Tangent run-off. The extended
 /// face is split along the picked edges as they were ([`extension_pieces`]); each piece of the
 /// extension is tested against `body`'s face off the picked edges, along which it continues the
-/// face ([`crosses_the_face`]). A plane's continuation, and an analytic surface's natural one,
+/// face ([`crosses_the_face`]), whether or not another piece could be; where the extended face
+/// can't be split there, it is read whole ([`crosses_on_grid`]), which may find a crossing but
+/// proves none absent. A plane's continuation, and an analytic surface's natural one,
 /// stay on the surface, which never passes through itself: neither is split, nor is any
 /// continuation found on the face's analytic surface (a cylinder's Tangent one along its
 /// rulings): those need no check and say nothing. Where the test cannot be made (a split
@@ -1251,13 +1253,36 @@ fn runs_back_through_nothing(
         return Ok(None);
     }
     let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
+    let was_halted = |e: &KernelError| was_stopped(e) || matches!(e, KernelError::Stopped(_));
+    let ends = |e: &KernelError| halts(e) || was_halted(e);
     let crosses = || -> Result<bool> {
-        for piece in extension_pieces(body, out, &edges)? {
-            if crosses_the_face(&piece, body)? {
-                return Ok(true);
+        let pieces = match extension_pieces(body, out, &edges) {
+            Ok(pieces) => pieces,
+            Err(e) if ends(&e) => return Err(e),
+            // No piece to test: the whole extended face is read against the face as it was. Its
+            // part on that face lies along it, which is no crossing.
+            Err(e) => {
+                return match crosses_on_grid(out, body) {
+                    Ok(true) => Ok(true),
+                    Err(stop) if was_halted(&stop) => Err(stop),
+                    _ => Err(e),
+                };
+            }
+        };
+        // A piece that could not be tested proves nothing of the others: each is, and a crossing
+        // in any of them is one.
+        let mut undecided = None;
+        for piece in pieces {
+            match crosses_the_face(&piece, body) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                // Past an undecided piece the result stands with the note unless a crossing is
+                // found, so only a stop ends the work there.
+                Err(e) if was_halted(&e) || (undecided.is_none() && ends(&e)) => return Err(e),
+                Err(e) => undecided = undecided.or(Some(e)),
             }
         }
-        Ok(false)
+        undecided.map_or(Ok(false), Err)
     };
     crossing_verdict(crosses(), halts)
 }
@@ -1375,9 +1400,7 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     let face = solidcore_ops::FaceIn { body: ops, order, face: 0 };
     let other = solidcore_ops::FaceIn { body: piece_ops, order: piece_order, face: 0 };
     let ops_failed = |e| crate::body::ops_failure("reading where the extension meets the face", e);
-    // Clear of the edges by a share of the face's least extent (a tall narrow face's width, not
-    // its height), at least a hundred times the tolerance the points lie on it within.
-    let clear = (ops.face_box_least_side(order, 0).map_err(ops_failed)? * 1e-3).max(100.0 * tol);
+    let clear = clear_of_edges(ops, order, tol)?;
     let all_edges: Vec<usize> = (0..body.edge_count()).collect();
     let mut crossings = Vec::new();
     for p in points {
@@ -1421,14 +1444,38 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     split_refused.map_or(Ok(false), Err)
 }
 
+/// How far a crossing lies from the edges of the one face of `ops` to count: a share of the
+/// face's least extent (a tall narrow face's width, not its height), at least a hundred times
+/// `tol`, the tolerance the points lie on it within.
+fn clear_of_edges(ops: &solidcore_ops::Body, order: &solidcore_ops::Order, tol: f64) -> Result<f64> {
+    let least = ops.face_box_least_side(order, 0).map_err(|e| crate::body::ops_failure("reading where the extension meets the face", e))?;
+    Ok((least * 1e-3).max(100.0 * tol))
+}
+
+/// Whether one-face `sheet`, `body`'s face continued and still holding it, crosses that face on
+/// the grid read alone ([`sampled_meetings`]): for an extended face that can't be split along
+/// the edges it grew from. Where the sheet lies on the face, their normals are parallel, so that
+/// part is no crossing. `false` proves nothing.
+fn crosses_on_grid(sheet: &Body, body: &Body) -> Result<bool> {
+    let tol = on_tolerance(sheet, body);
+    let mesh = || KernelError::Invalid("a mesh body has no faces to cross".into());
+    let (was, extended) = (body.ops_body_result("a crossing", mesh)?, sheet.ops_body_result("a crossing", mesh)?);
+    let ((ops, order), (sheet_ops, sheet_order)) = (&*was, &*extended);
+    let face = solidcore_ops::FaceIn { body: ops, order, face: 0 };
+    let other = solidcore_ops::FaceIn { body: sheet_ops, order: sheet_order, face: 0 };
+    let clear = clear_of_edges(ops, order, tol)?;
+    let edges: Vec<usize> = (0..body.edge_count()).collect();
+    Ok(!sampled_meetings(sheet, other, face, &edges, clear, tol)?.is_empty())
+}
+
 /// Grid lines across [`sampled_meetings`]' piece each way.
 const MEETING_GRID: usize = 17;
 
 /// Where one-face `piece` (its face `other`) crosses face `face`, read on the piece's own
 /// surface with no imprint and no split, for where SMLib refuses both: solidcore's grid read
-/// ([`solidcore_ops::Body::crossings_on_grid`], on a [`MEETING_GRID`] grid of the piece's
-/// parameter box), clear of the face's body's edges `edges` by `clear`, normals apart by more
-/// than 1° ([`CROSSING_COS`]). The piece's normal there comes from its own parameters, not from
+/// ([`solidcore_ops::Body::crossings_on_grid`], on a [`MEETING_GRID`] grid of the box of the
+/// piece's trims, then of its record's own box), clear of the face's body's edges `edges` by
+/// `clear`, normals apart by more than 1° ([`CROSSING_COS`]). The piece's normal there comes from its own parameters, not from
 /// a point dropped onto its surface, which a piece of a surface that curls back through the face
 /// carries twice ([`solidcore_ops::Body::edge_crosses_face_at_middle`]).
 fn sampled_meetings(
@@ -1440,8 +1487,33 @@ fn sampled_meetings(
     tolerance: f64,
 ) -> Result<Vec<[f64; 3]>> {
     let Some(f) = piece.record().faces.first() else { return Ok(Vec::new()) };
-    solidcore_ops::Body::crossings_on_grid(other, f.parameters(), f.domain, face, edges, clear, tolerance, CROSSING_COS, MEETING_GRID)
-        .map_err(|e| crate::body::ops_failure("reading where the extension meets the face", e))
+    let read = |domain| {
+        solidcore_ops::Body::crossings_on_grid(other, f.parameters(), domain, face, edges, clear, tolerance, CROSSING_COS, MEETING_GRID)
+            .map_err(|e| crate::body::ops_failure("reading where the extension meets the face", e))
+    };
+    // A piece split off keeps the whole surface it was cut from, and its record's box is that
+    // surface's: only the grid's lines past the old edge fall on the piece, as few as two or
+    // three, and a crossing between the edge and the first of them went unread (#35351's hook,
+    // 16 and 25 mm Natural). The box of the piece's trims puts every line on it. The record's box
+    // is read too: its lines lie elsewhere, and one can fall short of a crossing near the edge
+    // that every line across a long piece is past.
+    let trims = trims_box(f);
+    let found = read(trims)?;
+    if found.is_empty() && trims != f.domain { read(f.domain) } else { Ok(found) }
+}
+
+/// The part of face `f`'s parameter box its trims take: the box of its loops' trim curves within
+/// `f.domain`. The whole of `f.domain` where the loops don't give one inside it (a loop that is a
+/// lone vertex, trims a turn away on a closed surface).
+fn trims_box(f: &brep::Face) -> [[f64; 2]; 2] {
+    if f.loops.iter().any(|l| !matches!(l, brep::Loop::Edges { .. })) {
+        return f.domain;
+    }
+    let Some([u, v]) = crate::surfaces::uv_box(&f.loops) else { return f.domain };
+    let [du, dv] = f.domain;
+    let within = |[a, z]: [f64; 2], [low, high]: [f64; 2]| [a.max(low), z.min(high)];
+    let (u, v) = (within(u, du), within(v, dv));
+    if u[0] < u[1] && v[0] < v[1] { [u, v] } else { f.domain }
 }
 
 /// The first face of `b` whose loops use record edge `e`.
@@ -3683,6 +3755,48 @@ mod tests {
             let m = measure(&both).unwrap();
             assert!((m.area - want).abs() < want * 1e-6, "{d}: {} vs {want}", m.area);
             assert!((m.bbox.min.x + d).abs() < 1e-6 && (m.bbox.max.x - 20.0 - d).abs() < 1e-6, "{d}: {:?}", m.bbox);
+        }
+    }
+
+    /// The same hook where its crossing was passed with only the "not checked" note (#35351).
+    ///
+    /// Natural continues the cubic, x = 45t − 78t² + 37t³ and y = 36t² − 30t³, past t = 1. It is at
+    /// one point at t and s where, with p = t + s and q = ts, 45 − 78p + 37(p² − q) = 0 and
+    /// 36p − 30(p² − q) = 0: p = 45/33.6 and q = p² − 1.2p, so t ≈ 0.1579 and s ≈ 1.1814, 5.5 mm of
+    /// arc past the edge. The grid's lines lay over the whole spline, t = 0 to 1.358 at 16 mm, and
+    /// none fell between the edge and the crossing clear of the edge. Tangent's crossing, 5.62 mm
+    /// below the edge, was missed so at 60 mm; at 100 and 150 mm only that grid has a line short
+    /// of it, so these stay refused.
+    ///
+    /// Curvature at 24 to 26 mm turns back up over the edge's height, so the sweep that splits the
+    /// extension off cuts it in two, and the piece read first, undecided, ended the check before
+    /// the other. From 28 mm on that split is refused itself, and nothing was read. In both the
+    /// extension passes the span at t ≈ 0.15 (its own spline evaluated apart from the kernel),
+    /// as Natural's does.
+    #[test]
+    fn a_hooked_sheet_run_back_through_itself_is_refused_at_the_distances_it_was_only_noted() {
+        let v = Vec2::new;
+        let hook = vec![Seg2::Cubic { p0: v(0.0, 0.0), p1: v(15.0, 0.0), p2: v(4.0, 12.0), p3: v(4.0, 6.0) }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[hook], 0.0, 20.0).unwrap();
+        let end = Vec3::new(4.0, 6.0, 10.0);
+        let extended = |mode, d: f64| extend_surface_noted(&sheet, &[end], &with(mode, ExtendLimit::Distance(d), true));
+        for (mode, distances) in [
+            (ExtendMode::Natural, [15.5, 16.0, 25.0, 26.0, 40.0]),
+            (ExtendMode::Tangent, [25.0, 40.0, 60.0, 100.0, 150.0]),
+            (ExtendMode::Curvature, [24.0, 25.0, 26.0, 30.0, 40.0]),
+        ] {
+            for d in distances {
+                match extended(mode, d) {
+                    Ok((_, notes)) => panic!("{mode:?} {d}: built, {notes:?}"),
+                    Err(e) => assert!(e.to_string().contains("run back through the face it extends"), "{mode:?} {d}: {e}"),
+                }
+            }
+        }
+        // Short of the crossing each builds, checked, with nothing said.
+        for (mode, d) in [(ExtendMode::Natural, 5.0), (ExtendMode::Tangent, 5.0), (ExtendMode::Curvature, 8.0)] {
+            let (short, notes) = extended(mode, d).unwrap();
+            assert_eq!(short.face_count(), 1, "{mode:?} {d}");
+            assert!(notes.is_empty(), "{mode:?} {d}: {notes:?}");
         }
     }
 

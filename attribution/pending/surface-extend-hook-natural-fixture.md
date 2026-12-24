@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/surface-extend-hook-natural-16-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a hooked spline sheet extended 16 mm in Natural mode, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |
