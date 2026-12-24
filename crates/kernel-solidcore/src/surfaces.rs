@@ -116,7 +116,7 @@ pub(crate) struct Canonical {
 impl Canonical {
     /// The record as a body, its unproved faces marked.
     fn body(&self) -> Result<Body> {
-        Ok(Body::from_record(self.brep.clone())?.with_unchecked_faces(self.unchecked.clone()))
+        Body::from_smlib_record_unchecked(self.brep.clone(), self.unchecked.clone())
     }
 }
 
@@ -893,8 +893,8 @@ pub fn as_surface(body: &Body) -> Result<Body> {
     }
     let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
     let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
-    let (result, same) = record_body(&out)?;
-    with_history(result.with_unchecked_faces(body.unchecked_faces()), same, h, &record::counts(&[body]))
+    let result = Body::from_smlib_record_unchecked(out, body.unchecked_faces())?;
+    with_history(result, true, h, &record::counts(&[body]))
 }
 
 /// [`as_surface`] undone: the same faces, edges, vertices, shells and regions in the same order,
@@ -922,8 +922,8 @@ pub fn fill_closed_shells(body: &Body) -> Result<Body> {
     }
     let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
     let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
-    let (result, same) = record_body(&out)?;
-    with_history(result.with_unchecked_faces(body.unchecked_faces()), same, h, &record::counts(&[body]))
+    let result = Body::from_smlib_record_unchecked(out, body.unchecked_faces())?;
+    with_history(result, true, h, &record::counts(&[body]))
 }
 
 /// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
@@ -7126,6 +7126,17 @@ mod tests {
                 assert_eq!(h.faces.len(), checked.face_count());
                 assert_eq!(h.edges.len(), checked.edge_count());
                 assert!(h.faces.iter().all(|f| !f.origins.is_empty()));
+            }
+            crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
+        }
+
+        // Two of its faces built fast: the repair keeps the mark on the same two (#38550).
+        let marked = bad.with_unchecked_faces(vec![0, 3]);
+        match crate::tolerance_heal::repair_bad_gaps_exempt(&marked, 0.2, None, &[5, 6, 59, 82]).unwrap() {
+            crate::tolerance_heal::GapRepairOutcome::Healed(repaired, _, face_source) => {
+                let sources: Vec<usize> = repaired.unchecked_faces().iter().map(|&f| face_source[f]).collect();
+                assert_eq!(sources.len(), 2, "{sources:?}");
+                assert!(sources.contains(&0) && sources.contains(&3), "{sources:?}");
             }
             crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
         }
