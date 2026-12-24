@@ -12981,7 +12981,9 @@ fn a_solid_sewn_from_its_faces_is_the_same_import_however_it_is_read() {
     let kinds: Vec<IssueKind> = read.report.issues.iter().map(|i| i.kind).collect();
     assert_eq!(kinds, [IssueKind::ImportedAsSurfaces, IssueKind::NeedsRepair], "{:?}", read.warnings);
     let detail = &read.report.issues[1].detail;
-    assert!(detail.starts_with("solid 'Two prisms': needs repair before it can be modelled: SMLib's check fails it: 1 failed test"), "{detail}");
+    assert!(detail.starts_with("solid 'Two prisms': needs repair before it can be modelled: SMLib's check fails it: "), "{detail}");
+    // the corner written 0.005 mm off its edges: their ends do not meet there
+    assert!(detail.contains("Gap between edge endPoints exceeds tolerance"), "{detail}");
     let want = import_fingerprint(&read);
     for mode in [crate::Validation::EachFeature, crate::Validation::EachStep, crate::Validation::Off] {
         let (again, left) = crate::validating(mode, || step_import(text));
