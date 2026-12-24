@@ -49,9 +49,10 @@ permissions:
   contents: read
 
 concurrency:
-  # A label other than full-ci starts a run that does nothing, in a group of its own.
+  # A label other than full-ci, or full-ci added by anyone but the two accounts below, starts a run
+  # that does nothing, in a group of its own.
   # A re-run (attempt 2 or later, often of an older commit) gets a group of its own, so it never cancels the live run for the PR's current head.
-  group: fillet-rig-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-ignored-{0}', github.run_id) || '' }}
+  group: fillet-rig-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && !(github.event.label.name == 'full-ci' && contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login)) && format('-ignored-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -61,7 +62,7 @@ jobs:
   fillets:
     name: Fillet rig
     # Not on a draft, and not on a pull request without approved-for-ci, as in ci.yml.
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action == 'labeled' && github.event.label.name == 'full-ci' && contains(github.event.pull_request.labels.*.name, 'approved-for-ci'))
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action == 'labeled' && github.event.label.name == 'full-ci' && contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login) && contains(github.event.pull_request.labels.*.name, 'approved-for-ci'))
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 60
     env:
