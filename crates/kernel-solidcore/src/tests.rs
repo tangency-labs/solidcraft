@@ -5202,7 +5202,7 @@ fn a_boolean_looks_for_crease_turns_only_where_its_faces_can_touch() {
 
 /// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
 /// each as `upright` and `level` give them, joined.
-fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
     let outline = Loop2 {
         segs: vec![
             Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
