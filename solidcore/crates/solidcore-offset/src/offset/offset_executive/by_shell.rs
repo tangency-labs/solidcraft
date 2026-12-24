@@ -14,12 +14,19 @@
 //! [`shell_by_shell`]): the executive's inset of every face at once kept the region between the
 //! outer shell's inset and the cavity's, and the cavity's own walls were not in the result, so
 //! the cavity came back full of material.
+//!
+//! A hollow that touches the outside at a point is a cavity too (solidcraft#38713), also in a
+//! body read from a record, which lists its walls with the outside's
+//! ([`touching_cavities_apart`]).
 
 use crate::boolean::api_brep::boolean;
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
 use crate::topology::brep::p1::{faces, regions};
-use crate::topology::brep::p3::{brep_copy, delete_face, with_kernel_callbacks, DeleteFaceOptions};
+use crate::topology::brep::p3::{
+    brep_copy, brep_copy_with_source_map, delete_face, with_kernel_callbacks, DeleteFaceOptions,
+};
+use crate::topology::brep::touching_cavities::touching_cavities_apart;
 use crate::topology::face::p2::face_side_regions;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{Brep, FaceId, RegionId};
@@ -28,7 +35,6 @@ use crate::Result;
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::error::EntityRef;
 use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
-use crate::topology::brep::p3::brep_copy_mapped;
 
 /// The bounded regions of `b` that are empty space.
 fn void_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -128,6 +134,8 @@ fn without_faces(
 ///
 /// Those of the copies, the face deletion, the offsets and the difference.
 pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Result<Option<Brep>> {
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
     let count = cavities(b)?.len();
     if count == 0 {
         return Ok(None);
@@ -178,6 +186,8 @@ pub fn shell_by_shell(
     if wall <= 0.0 || !options.create_offset_solid {
         return Ok(None);
     }
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
     let voids = cavities(b)?;
     if voids.is_empty() {
         return Ok(None);
@@ -189,7 +199,7 @@ pub fn shell_by_shell(
     }
     // the solid inside the outer shell, every cavity wall deleted, and its faces that are open
     let (outer, open_in_outer) = {
-        let (mut c, map) = brep_copy_mapped(k, b)?;
+        let (mut c, map) = brep_copy_with_source_map(k, b)?;
         c.set_editing_enabled(true);
         let copied_voids = void_regions(&c)?;
         let mut gone = Vec::new();
