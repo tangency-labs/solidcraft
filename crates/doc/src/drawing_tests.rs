@@ -2852,6 +2852,32 @@ fn view_sketch(d: &Drawing) -> solidcraft_sketch::Sketch {
     d.sheet_sketch(VIEW_SKETCH).unwrap().sketch.clone()
 }
 
+/// Any number of sketches read with one [`ViewLinks`] are what each read by itself is, a lost link too, and their body's
+/// edge names are worked out once for all of them.
+#[test]
+fn many_sketches_are_read_with_one_table_of_edge_names() {
+    let (mut doc, mut model, id, view) = view_edge_design();
+    let (d, link) = with_view_edge(&doc, &model, id, Vec3::new(80.0, 0.0, 15.0), &[]);
+    let (other, _) = with_view_edge(&doc, &model, id, Vec3::new(0.0, 0.0, 15.0), &[]);
+    let mut gone = view_sketch(&d);
+    let solidcraft_sketch::LinkSource::ViewEdge { name, .. } = &mut gone.links[0].source else { panic!("{:?}", gone.links[0].source) };
+    *name = "no such edge".into();
+    doc.set_param("Len", "90", Some("mm"), None).unwrap();
+    model.evaluate(&doc);
+    let mut links = ViewLinks::new(&doc, &model);
+    assert_eq!(links.named_bodies(), 0, "nothing is worked out before it is asked for");
+    for sketch in [view_sketch(&d), view_sketch(&other), gone, view_sketch(&d)] {
+        let (mut alone, mut together) = (sketch.clone(), sketch);
+        let states = doc.refresh_view_links(&model, &d, view, &mut alone).unwrap();
+        assert_eq!(links.refresh(&d, view, &mut together).unwrap(), states);
+        assert_eq!(together, alone);
+        assert_eq!(links.named_bodies(), 1);
+    }
+    let mut moved = view_sketch(&d);
+    links.refresh(&d, view, &mut moved).unwrap();
+    assert_eq!(linked_line(&moved, &link)[0], Vec2::new(90.0, 0.0));
+}
+
 /// A view edge is the model edge where the view draws it, in the view's own plane coordinates: it
 /// follows a parameter. When its edge isn't found it keeps the line it last showed, marked lost
 /// with the reason, and the sketch still solves; found again, it is no longer lost.

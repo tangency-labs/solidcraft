@@ -110,7 +110,7 @@ pub use fill::{
     ResolvedSketchFill, SheetFillProfile, SheetFillProfiles, SketchFill,
 };
 pub use newer::NewerDrawing;
-pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SolvedSheetSketch, ViewLinkState};
+pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SolvedSheetSketch, ViewLinkState, ViewLinks};
 
 use balloon::Balloon;
 use by_id::ById;

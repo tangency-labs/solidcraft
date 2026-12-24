@@ -2365,6 +2365,12 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
     }
 
+    /// How many bodies' edge names it has worked out.
+    #[cfg(test)]
+    pub(super) fn named_bodies(&self) -> usize {
+        self.named.len()
+    }
+
     fn resolve(&mut self, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
         let (status, found) = match self.measure(d, view) {
             // A text that shows the measured number follows the model, as a plain dimension does:

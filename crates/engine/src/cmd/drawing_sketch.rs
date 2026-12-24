@@ -13,7 +13,7 @@ use serde_json::Value;
 use solidcraft_doc::Document;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::view::{View, ViewKind};
-use solidcraft_doc::drawing::{Drawing, Owner, SheetSketch, ViewLinkState};
+use solidcraft_doc::drawing::{Drawing, Owner, SheetSketch, ViewLinkState, ViewLinks};
 use solidcraft_doc::ids;
 use solidcraft_sketch::Sketch;
 use std::collections::BTreeSet;
@@ -271,6 +271,8 @@ impl ViewSketchNote {
 pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> (Vec<Arc<Drawing>>, Vec<ViewSketchNote>) {
     let (mut changed, mut notes) = (Vec::new(), Vec::new());
     let mut sessions = ViewSessions::kept(s);
+    // Views that draw the design itself are read with one table of its edges' names, however many there are.
+    let mut own: Option<ViewLinks<'_>> = None;
     for d in &s.doc.drawings {
         // Without a model change, a drawing as it was, and a sketch whose record and view are, read the same.
         let old = before.drawing(d.id).filter(|_| !model);
@@ -291,7 +293,12 @@ pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> 
                 Ok(from) => {
                     #[cfg(test)]
                     s.drawing_scenes.links_followed.fetch_add(moved.links.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    let Ok(states) = from.doc.refresh_view_links(&from.model, d, view, &mut moved) else { continue };
+                    let read = if std::ptr::eq(from, s) {
+                        own.get_or_insert_with(|| ViewLinks::new(&s.doc, &s.model)).refresh(d, view, &mut moved)
+                    } else {
+                        from.doc.refresh_view_links(&from.model, d, view, &mut moved)
+                    };
+                    let Ok(states) = read else { continue };
                     // Only links that moved or were lost cost a solve.
                     if moved == record.sketch {
                         continue;

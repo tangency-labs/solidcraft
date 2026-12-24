@@ -377,19 +377,30 @@ pub struct ViewLinkState {
     pub warning: Option<String>,
 }
 
-impl crate::Document {
-    /// Each link of `sketch`, a sketch of view `view` of `drawing` (one of this design's drawings),
-    /// followed to its model edge as `model` (this design's) has it now: its curves moved to where
-    /// the view sees the edge, in the view plane's coordinates. A link whose edge is gone, hidden,
-    /// split or seen end on is marked lost and keeps its last curves: the sketch never fails
-    /// for it. While the timeline is rolled back `model` isn't the finished design: every link stays
-    /// as it is, and one whose edge isn't in the model reads suppressed. Edge names are worked out
-    /// once per body for the call. `Err` only for a view the drawing doesn't have.
-    pub fn refresh_view_links(&self, model: &crate::Model, drawing: &Drawing, view: u64, sketch: &mut Sketch) -> Result<Vec<ViewLinkState>> {
+/// Reads the links of a drawing's view sketches on one design as one model has it: the edge names of each body are
+/// worked out once, for however many sketches are read with it ([`crate::Document::refresh_view_links`]).
+pub struct ViewLinks<'a> {
+    lookup: Lookup<'a>,
+    rolled_back: bool,
+}
+
+impl<'a> ViewLinks<'a> {
+    pub fn new(design: &'a crate::Document, model: &'a crate::Model) -> ViewLinks<'a> {
+        ViewLinks { lookup: Lookup::new(design, model), rolled_back: design.rolled_back() }
+    }
+
+    /// How many bodies' edge names it has worked out.
+    #[cfg(test)]
+    pub(super) fn named_bodies(&self) -> usize {
+        self.lookup.named_bodies()
+    }
+
+    /// [`crate::Document::refresh_view_links`] of one sketch.
+    pub fn refresh(&mut self, drawing: &Drawing, view: u64, sketch: &mut Sketch) -> Result<Vec<ViewLinkState>> {
         let basis = drawing.resolve_view(view)?.basis;
-        let mut lookup = Lookup::new(self, model);
+        let lookup = &mut self.lookup;
         let links = sketch.links.clone();
-        let rolled_back = self.rolled_back();
+        let rolled_back = self.rolled_back;
         Ok(links
             .iter()
             .map(|link| {
@@ -410,6 +421,19 @@ impl crate::Document {
                 ViewLinkState { link: link.id.clone(), status, warning }
             })
             .collect())
+    }
+}
+
+impl crate::Document {
+    /// Each link of `sketch`, a sketch of view `view` of `drawing` (one of this design's drawings),
+    /// followed to its model edge as `model` (this design's) has it now: its curves moved to where
+    /// the view sees the edge, in the view plane's coordinates. A link whose edge is gone, hidden,
+    /// split or seen end on is marked lost and keeps its last curves: the sketch never fails
+    /// for it. While the timeline is rolled back `model` isn't the finished design: every link stays
+    /// as it is, and one whose edge isn't in the model reads suppressed. Edge names are worked out
+    /// once per body for the call. `Err` only for a view the drawing doesn't have.
+    pub fn refresh_view_links(&self, model: &crate::Model, drawing: &Drawing, view: u64, sketch: &mut Sketch) -> Result<Vec<ViewLinkState>> {
+        ViewLinks::new(self, model).refresh(drawing, view, sketch)
     }
 
     /// The curves a link to `edge` makes in a sketch of view `view` of `drawing`, read as
