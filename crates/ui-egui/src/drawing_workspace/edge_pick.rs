@@ -2,6 +2,8 @@
 //! Center Mark, Center Line): what is under the pointer ([`pick`]), shaded before the click and looked up once
 //! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
 //! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
+use std::collections::{BTreeMap, BTreeSet};
+
 use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
@@ -22,6 +24,23 @@ use crate::{SolveApp, drawing_sheet_page::OnScreen};
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
 /// (and the Dimension tool's preview, or a dragged dimension, laid out again).
 pub(crate) const RELAYOUT_PX: f64 = 1.0;
+
+/// Cached round-edge indices per `(view, body, path)` for one `(revision, drawn_serial)` of the
+/// sheet, so hovering in Center Mark or Center Line over a view of a non-active configuration
+/// evaluates that configuration at most once per body instead of once per pointer move.
+#[derive(Default)]
+pub(super) struct CentreCache {
+    revision: u64,
+    drawn: u64,
+    by_body: BTreeMap<(u64, String, Vec<u64>), BTreeSet<usize>>,
+}
+
+impl CentreCache {
+    /// Drops all cached round-edge sets when leaving the drawing workspace or changing tools.
+    pub(super) fn clear(&mut self) {
+        self.by_body.clear();
+    }
+}
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
 /// it is shaded before the click, as a sketch shades the curve under the pointer.
@@ -175,7 +194,7 @@ impl Picked {
             }
             CornerPick::Point(p) => Some(json!({"point": [p.x, p.y, p.z], "path": self.path})),
             CornerPick::Centre(EdgePick::Index { body, index }) => Some(json!({"centre": {"body": body, "index": index}, "path": self.path})),
-            CornerPick::Centre(EdgePick::Point(_)) | CornerPick::Intersection { .. } | CornerPick::Midpoint(_) => None,
+            CornerPick::Centre(EdgePick::Point(_)) | CornerPick::Intersection { .. } | CornerPick::Midpoint(_) | CornerPick::Extreme { .. } => None,
         }
     }
 
@@ -192,9 +211,51 @@ impl Picked {
     /// Whether the engine finds this edge's centre in the model that drew `view`: it is a circle
     /// or an arc in the model. A curve round only as the view sees it, such as where two fillets
     /// meet (#25975), has a radius the engine measures but no centre to measure from.
+    ///
+    /// Results are cached per `(revision, drawn_serial, view, body, path)` in
+    /// [`DrawingWorkspace::centre_cache`] so hovering across a view of a non-active configuration
+    /// evaluates that configuration at most once per body.
     pub(super) fn has_centre(&self, app: &SolveApp, view: u64) -> bool {
         let (Of::Edge(index) | Of::Outline(index)) = self.of else { return false };
-        solidcraft_engine::cmd::drawing_picked_edge_is_round(&app.session, view, &self.body, index, &self.path)
+        let revision = app.session.revision;
+        let drawn = drawing_scene::drawn_serial(&app.session);
+        let key = (view, self.body.clone(), self.path.clone());
+        if let Ok(cache) = app.drawing_workspace.centre_cache.try_borrow()
+            && cache.revision == revision
+            && cache.drawn == drawn
+            && let Some(edges) = cache.by_body.get(&key)
+        {
+            return edges.contains(&index);
+        }
+        let edges: BTreeSet<usize> =
+            solidcraft_engine::cmd::drawing_picked_body_round_edges(&app.session, view, &self.body, &self.path).into_iter().collect();
+        let has = edges.contains(&index);
+        if let Ok(mut cache) = app.drawing_workspace.centre_cache.try_borrow_mut() {
+            if cache.revision != revision || cache.drawn != drawn {
+                cache.revision = revision;
+                cache.drawn = drawn;
+                cache.by_body.clear();
+            }
+            cache.by_body.insert(key, edges);
+        }
+        has
+    }
+
+    /// The outermost point of this pick's circle or arc along `axis`, a direction on `view`'s own
+    /// axes (the farthest that way with `high`), as `drawing.dimension.add` takes a corner of a
+    /// dimension measured along `axis`: named by the edge and the side, so another corner or arc
+    /// at that point doesn't take its place. `None` when the edge doesn't reach it.
+    pub(super) fn extreme(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool) -> Option<Value> {
+        solidcraft_engine::cmd::drawing_picked_extreme(&app.session, view, &self.body, self.index(), &self.path, axis, high)?;
+        let side = if high { "high" } else { "low" };
+        Some(json!({"extreme": {"body": self.body, "index": self.index()}, "side": side, "path": self.path}))
+    }
+
+    /// The flat face beside this pick's edge that is square to `axis`, a direction on `view`'s own
+    /// axes, as `drawing.dimension.add` takes a face.
+    pub(super) fn face_across(&self, app: &SolveApp, view: u64, axis: Vec2) -> Option<Value> {
+        let face = solidcraft_engine::cmd::drawing_picked_face_across(&app.session, view, &self.body, self.index(), &self.path, axis)?;
+        Some(json!({"body": self.body, "index": face, "path": self.path}))
     }
 
     /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
@@ -251,7 +312,8 @@ impl Picked {
     /// One end of a straight edge as a corner on the session that drew `view`: named by the edges
     /// of this body that meet there so a corner shared with another touching body is unambiguous
     /// (#25108), falling back to the start point if no unique edge set names an end, or to the
-    /// circle's centre when the edge is a round edge seen edge-on (#25581).
+    /// circle's centre when the edge is a round edge seen edge-on (#25581). In detail view `view`,
+    /// an end its region shows (#37054).
     pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
         let (Of::Edge(index) | Of::Outline(index)) = self.of else { return None };
         let pick = solidcraft_engine::cmd::drawing_picked_edge_end(&app.session, view, &self.body, index, &self.path)?;

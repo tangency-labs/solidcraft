@@ -66,6 +66,7 @@ pub struct State {
     export_last: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     edge_hover: Option<edge_pick::Hover>,
+    centre_cache: std::cell::RefCell<edge_pick::CentreCache>,
     dimension_edit: Option<panels::DimensionEdit>,
     /// Only applies while the Dimension tool is in hand.
     prefer_hidden_dimension: bool,
@@ -155,6 +156,9 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.prefer_hidden_dimension = false;
         app.drawing_workspace.edge_hover = None;
+        if let Ok(mut cache) = app.drawing_workspace.centre_cache.try_borrow_mut() {
+            cache.clear();
+        }
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
         app.drawing_workspace.balloon = None;
@@ -263,6 +267,11 @@ pub(crate) fn left_for_new(app: &SolveApp) -> Option<&solidcraft_engine::doc::dr
 /// reverse. Drawing's own is kept only while its objects are still there.
 pub(crate) fn swap_selection(app: &mut SolveApp) {
     select_receiver(app, active(app));
+}
+
+/// Whether the selection is the sheet's, not the model's.
+pub(crate) fn selection_is_drawings(app: &SolveApp) -> bool {
+    app.drawing_workspace.selection_is_drawings
 }
 
 pub(crate) fn select_receiver(app: &mut SolveApp, drawings: bool) {
