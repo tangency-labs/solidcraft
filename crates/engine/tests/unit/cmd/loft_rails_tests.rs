@@ -940,10 +940,16 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
 fn lofts_saved_by_0_69_0_with_a_section_between_a_rail_s_samples_keep_their_shape() {
     for (file, saved) in [("on", 508108.09968745), ("off", 508507.250296995)] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-rail-section-{file}-its-arc-0.69.0.sc"));
+        let (_, kept) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the body 0.69.0 made");
+        let volumes: Vec<f64> = kept.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+        assert!(volumes.iter().any(|v| (v - saved).abs() < 1e-8 * saved), "{file}, the saved body: {volumes:?}");
         let mut s = crate::session();
-        run(&mut s, "doc.open", json!({"path": path}));
+        // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        let reply = run(&mut s, "doc.open", json!({"path": path}));
+        assert!(s.rechecking(), "{file}: the saved body is compared with a rebuild: {reply}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(!said.contains("differently"), "{file}: {said}");
+        assert!(!s.rechecking() && !said.contains("differently"), "{file}: {said}");
         let rebuilt = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         for (what, s) in [("opened", &s), ("rebuilt", &rebuilt)] {
             let made = measure(s, "B").volume;
