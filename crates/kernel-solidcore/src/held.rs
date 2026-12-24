@@ -527,7 +527,7 @@ mod tests {
                 let p: [f64; 3] = std::array::from_fn(|i| origin[i] + t * direction[i]);
                 let inside = (0..3).filter(|&i| i != axis).all(|i| p[i] >= self.lo[i] - 1e-9 && p[i] <= self.hi[i] + 1e-9);
                 if t >= 0.0 && inside {
-                    hits.push(solidcraft_kernel_api::FaceHit { face: f, point: p, distance: t * len });
+                    hits.push(solidcraft_kernel_api::FaceHit { face: f, point: p, distance: t * len, enters: None });
                 }
             }
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));

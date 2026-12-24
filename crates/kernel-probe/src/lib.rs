@@ -372,7 +372,7 @@ impl HeldBody for ProbeBox {
             let on = (0..3).filter(|&i| i != k).all(|i| p[i] >= self.min[i] - TOLERANCE && p[i] <= self.max[i] + TOLERANCE);
             let len = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
             if on {
-                hits.push(FaceHit { face: face_id(f) as usize, point: p, distance: t * len });
+                hits.push(FaceHit { face: face_id(f) as usize, point: p, distance: t * len, enters: None });
             }
         }
         hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));

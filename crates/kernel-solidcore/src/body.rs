@@ -1092,7 +1092,10 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
         // (under the job's stop token: a direct ops call has none of its own)
         let hits =
             crate::watch::under_stop(|| queries.face_hits_by_ray(&form.1, origin, direction)).map_err(|e| ops_failure("faces along a ray", e))?;
-        Ok(hits.into_iter().map(|h| solidcraft_kernel_api::FaceHit { face: h.face, point: h.point, distance: h.distance }).collect())
+        Ok(hits
+            .into_iter()
+            .map(|h| solidcraft_kernel_api::FaceHit { face: h.face, point: h.point, distance: h.distance, enters: h.enters })
+            .collect())
     }
 
     fn classify_point(&mut self, p: Vec3) -> Result<PointClass> {

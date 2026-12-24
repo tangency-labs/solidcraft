@@ -1316,6 +1316,76 @@ fn rib_with_a_depth_and_web() {
     assert!(e.is_err_and(|e| e.to_string().contains("do not face a body")));
 }
 
+/// The volume of a tray: a box 80 x 50 x 25, its upright edges rounded `corner` and its bottom ones
+/// `foot`, shelled to `wall` with the top open. A rounded block's section `s` in from its sides is
+/// `(80 - 2s)(50 - 2s) - (4 - pi)(corner - s)^2`, and `s = foot (1 - cos u)` at `foot (1 - sin u)`
+/// above the bottom, summed over `u`; the hollow is a block of the same kind.
+fn tray_volume(corner: f64, foot: f64, wall: f64) -> f64 {
+    use std::f64::consts::PI;
+    let block = |length: f64, width: f64, height: f64, corner: f64, foot: f64| {
+        let section = |s: f64| (length - 2.0 * s) * (width - 2.0 * s) - (4.0 - PI) * (corner - s) * (corner - s);
+        let n = 20_000;
+        let step = 0.5 * PI / f64::from(n);
+        let round: f64 = (0..n)
+            .map(|i| {
+                let u = (f64::from(i) + 0.5) * step;
+                section(foot * (1.0 - u.det_cos())) * foot * u.det_cos() * step
+            })
+            .sum();
+        section(0.0) * (height - foot) + round
+    };
+    block(80.0, 50.0, 25.0, corner, foot) - block(80.0 - 2.0 * wall, 50.0 - 2.0 * wall, 25.0 - wall, corner - wall, foot - wall)
+}
+
+/// Two crossing lines in a rounded tray, each grown in the sketch plane to the wall it meets.
+///
+/// Along y = 25 and x = 40, the middle of the tray, both walls are equally near: each line grows to
+/// its left as drawn, not to the side the last digit of a distance names. Line 1, from x 13.252 to
+/// 56.643, fills y 25 to 48.363, line 2, from y 14.074 to 41.029, fills x 1.637 to 40, and they
+/// share x 13.252 to 40 by y 25 to 41.029: 19953.562. Along y = 24 and x = 39 the nearer walls are
+/// below and to the left: 20255.965.
+///
+/// Run on to the walls (`extend`), each line fills its half of the hollow up to the rounded corners,
+/// three quarters together, less three corners: 24670.4326. The run where a line enters the wall
+/// jumps from the far side to that wall; its step stood 0.00001 beside the wall's face, and the
+/// join was refused.
+#[test]
+fn webs_in_a_rounded_tray_grow_to_the_nearer_wall_and_join_it() {
+    use std::f64::consts::PI;
+    let web = |[corner, foot, wall]: [f64; 3], z: f64, lines: [[[f64; 2]; 2]; 2], thickness: f64, extend: bool| {
+        crate::kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 50, "height": 25, "body_name": "Tray"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 12.5], [80, 0, 12.5], [0, 50, 12.5], [80, 50, 12.5]], "radius": corner}));
+            run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 0]], "radius": foot}));
+            run(&mut s, "solid.shell", json!({"faces": [[40, 25, 25]], "thickness": wall}));
+            let (got, want) = (volume(&mut s), tray_volume(corner, foot, wall));
+            assert!(rel(got, want) < 1e-7, "the tray: {got} against {want}");
+            let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "W"}));
+            for (line, id) in lines.iter().zip(["l1", "l2"]) {
+                run(&mut s, "sketch.line", json!({"points": line, "ids": [id]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.web", json!({"sketch": "W", "curves": ["l1", "l2"], "thickness": thickness, "extend": extend}));
+            volume(&mut s) - got
+        })
+    };
+    let (tray, wall, thickness) = ([7.179, 4.05, 1.637], 1.637, 2.941);
+    let (x0, x1, y0, y1) = (13.252, 56.643, 14.074, 41.029);
+    for (x, y, shared) in [(40.0, 25.0, (40.0 - x0) * (y1 - 25.0)), (39.0, 24.0, (39.0 - x0) * (24.0 - y0))] {
+        // the nearer wall is at `wall` below or to the left, and as far above from the middle
+        let want = thickness * ((x1 - x0) * (y - wall) + (y1 - y0) * (x - wall) - shared);
+        let got = web(tray, 16.736, [[[x0, y], [x1, y]], [[x, y0], [x, y1]]], thickness, false);
+        assert!((got - want).abs() < 1e-3, "at {x}, {y}: {got} against {want}");
+    }
+    let (tray, wall, thickness) = ([8.332, 3.019, 2.469], 2.469, 0.86);
+    let inner = 8.332 - wall;
+    let want = thickness * (0.75 * (80.0 - 2.0 * wall) * (50.0 - 2.0 * wall) - 3.0 * (1.0 - PI / 4.0) * inner * inner);
+    let got = web(tray, 18.734, [[[10.543, 25.0], [68.585, 25.0]], [[40.0, 9.904], [40.0, 37.046]]], thickness, true);
+    assert!((got - want).abs() < 1e-3, "run on to the walls: {got} against {want}");
+}
+
 /// A rib along a fit spline through five points, drawn 5-9 above a 40 x 20 x 10 box on the
 /// vertical plane through its middle: its side along the spline is one face, named after it,
 /// where the sampled outline made one per sample; with a depth the box does not cut short the

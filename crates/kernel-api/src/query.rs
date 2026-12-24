@@ -110,6 +110,9 @@ pub struct FaceHit {
     pub point: [f64; 3],
     /// The distance from the ray's origin to the point, along the ray.
     pub distance: f64,
+    /// Whether the ray goes into the material there (`true`) or out of it: told only for a clear
+    /// crossing inside the face. `None` where the kernel doesn't tell it.
+    pub enters: Option<bool>,
 }
 
 /// One body asked many questions in a row, where each may depend on the last answer: where rays

@@ -539,6 +539,7 @@ impl<B: std::borrow::Borrow<Body>> BodyQueries<B> {
                     face,
                     point: array(hit.point),
                     distance: hit.distance,
+                    enters: hit.enters,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -739,6 +740,9 @@ pub struct FaceHit {
     pub point: [f64; 3],
     /// The distance from the ray's origin to the point, along the ray.
     pub distance: f64,
+    /// Whether the ray goes into the material there (`true`) or out of it
+    /// ([`solidcore::query::brep::FaceHit::enters`]); `None` where it is not told.
+    pub enters: Option<bool>,
 }
 
 /// The first face a ray meets ([`Body::face_hit_by_ray`]).

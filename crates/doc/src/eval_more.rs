@@ -669,6 +669,14 @@ struct RibBodyProbe<'a> {
     inside: std::cell::OnceCell<solidcraft_geom::InsideIndex<'a>>,
 }
 
+/// Where a ray meets one of the probed bodies, and whether it goes into the material there, where
+/// the body tells it.
+struct RibCut {
+    probe: usize,
+    at: f64,
+    enters: Option<bool>,
+}
+
 impl<'a> RibBodyProbe<'a> {
     fn new(body: &'a Body, mesh: &'a Mesh) -> Self {
         Self {
@@ -703,11 +711,18 @@ impl<'a> RibBodyProbe<'a> {
         Ok(self.inside.get_or_init(|| self.mesh.inside_index()).contains(q))
     }
 
-    fn cuts(&self, o: Vec3, dir: Vec3, limit: f64, tol: f64, cuts: &mut Vec<f64>) -> Result<()> {
+    /// Whether `q` is in the material as the body's own classification says, a point that can't be
+    /// placed counting as outside.
+    fn holds(&self, q: Vec3) -> bool {
+        matches!(self.exact.borrow_mut().classify_point(q), Ok(class) if class != kernel::PointClass::Outside)
+    }
+
+    /// The ray's crossings of this body, the `probe`th.
+    fn cuts(&self, probe: usize, o: Vec3, dir: Vec3, limit: f64, tol: f64, cuts: &mut Vec<RibCut>) -> Result<()> {
         if !self.fallback.get() {
             match self.exact.borrow_mut().face_hits_by_ray([o.x, o.y, o.z], [dir.x, dir.y, dir.z]) {
                 Ok(hits) => {
-                    cuts.extend(hits.into_iter().map(|hit| hit.distance));
+                    cuts.extend(hits.into_iter().map(|hit| RibCut { probe, at: hit.distance, enters: hit.enters }));
                     return Ok(());
                 }
                 Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
@@ -715,8 +730,54 @@ impl<'a> RibBodyProbe<'a> {
             }
         }
         let index = self.index.get_or_init(|| solidcraft_geom::MeshIndex::new(self.mesh));
-        cuts.extend(index.crossing_distances(self.mesh, o, dir, limit, tol, 4096usize.saturating_sub(cuts.len())));
+        let found = index.crossing_distances(self.mesh, o, dir, limit, tol, 4096usize.saturating_sub(cuts.len()));
+        cuts.extend(found.into_iter().map(|at| RibCut { probe, at, enters: None }));
         Ok(())
+    }
+}
+
+/// Where the material of the bodies begins and ends along the ray from `o` along `dir`
+/// ([`ray_entry`]). A classifier can be the first exact query that fails: this ray's cuts are then
+/// collected again after that body switches to its mesh, so its cuts and inside test agree. Each
+/// retry switches at least one body; there are at most bodies + 1 passes.
+fn rib_entry(probes: &[RibBodyProbe<'_>], o: Vec3, dir: Vec3, limit: f64, tol: f64) -> Result<Option<(f64, f64)>> {
+    let switched = || probes.iter().filter(|probe| probe.fallback.get()).count();
+    loop {
+        let before = switched();
+        let mut cuts = Vec::new();
+        for (i, probe) in probes.iter().enumerate() {
+            probe.cuts(i, o, dir, limit, tol, &mut cuts)?;
+        }
+        let inside = |s: f64| -> Result<bool> {
+            for (i, probe) in probes.iter().enumerate() {
+                let within = match told_inside(&cuts, i, s) {
+                    Some(within) => within,
+                    None => probe.contains(o + dir * s)?,
+                };
+                if within {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let entry = ray_entry(cuts.iter().map(|cut| cut.at).collect(), tol, inside)?;
+        if switched() == before {
+            return Ok(entry);
+        }
+    }
+}
+
+/// Whether the ray is in the `probe`th body at `s`, between its crossings, where they tell it: the
+/// one before `s` and the one after have to agree. A ray that has met nothing yet is outside where
+/// it goes in next; one that would start in the material is left to the body's own classification.
+fn told_inside(cuts: &[RibCut], probe: usize, s: f64) -> Option<bool> {
+    let own = || cuts.iter().filter(|cut| cut.probe == probe);
+    let before = own().filter(|cut| cut.at <= s).max_by(|a, b| a.at.total_cmp(&b.at));
+    let after = own().filter(|cut| cut.at > s).min_by(|a, b| a.at.total_cmp(&b.at));
+    match (before.map(|cut| cut.enters), after.map(|cut| cut.enters)) {
+        (Some(Some(true)), Some(Some(false))) => Some(true),
+        (None | Some(Some(false)), Some(Some(true))) | (Some(Some(false)), None) => Some(false),
+        _ => None,
     }
 }
 
@@ -796,7 +857,7 @@ fn rib_tool(
     let bounds = probes.iter().map(RibBodyProbe::bounds).collect::<Result<Vec<_>>>()?;
     let reach = bounds.iter().fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     if extend {
-        extend_rib_ends(st, ss, &mut pts, t, reach);
+        extend_rib_ends(&probes, ss, &mut pts, t, reach);
     }
     let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) else { return Err(DocError::Invalid("empty rib curve".into())) };
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
@@ -815,26 +876,14 @@ fn rib_tool(
     // `off` moves the ray along the sketch normal, to one of the wall's faces or between them.
     let entry = |q: Vec2, d: Vec2, limit: f64, off: f64| -> Result<Option<(f64, f64)>> {
         let (o, dir) = (ss.plane.to_world(q) + normal * off, ss.plane.dir_to_world(d));
-        // A classifier can be the first exact query that fails. Recollect this ray's
-        // cuts after that body switches to mesh, so its cuts and inside test agree.
-        // Each retry switches at least one body; there are at most bodies + 1 passes.
-        loop {
-            let before = probes.iter().filter(|probe| probe.fallback.get()).count();
-            let mut cuts = Vec::new();
-            for probe in &probes {
-                probe.cuts(o, dir, limit, tol, &mut cuts)?;
-            }
-            let entry = ray_entry(cuts, tol, |s| inside(q + d * s, off))?;
-            if probes.iter().filter(|probe| probe.fallback.get()).count() == before {
-                return Ok(entry.filter(|(h, _)| *h <= limit));
-            }
-        }
+        Ok(rib_entry(&probes, o, dir, limit, tol)?.filter(|(h, _)| *h <= limit))
     };
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     let samples = ((len / (t.min(len) * 0.25).max(len / 400.0)).ceil() as usize).clamp(2, 400);
     let along: Vec<Vec2> = (0..=samples).map(|k| point_on_polyline(&pts, len * k as f64 / samples as f64)).collect();
     // Toward the material: the side of the curve whose points reach a body across the plane
-    // (the nearer body when both sides do), unless flipped.
+    // (the nearer body when both sides do, the curve's left when they are equally near: a curve
+    // drawn down the middle of a tray must not go by the last digit), unless flipped.
     let mut n = chord.perp();
     let probe = |side: Vec2| -> Result<(usize, f64)> {
         let (mut reached, mut nearest) = (0usize, f64::INFINITY);
@@ -847,7 +896,7 @@ fn rib_tool(
         Ok((reached, nearest))
     };
     let (ahead, behind) = (probe(n)?, probe(n * -1.0)?);
-    if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1) {
+    if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1 - tol) {
         n = n * -1.0;
     }
     if flip {
@@ -957,7 +1006,23 @@ fn rib_tool(
                 // One point of the curve for both sides of the jump: a step straight across, not two
                 // curve points a hair apart, which a thin rib's outline could not close (#16874's tray).
                 if (h_hi - h_lo).abs() > 0.5 * (h - h0).abs() {
-                    let at = q0.lerp(*q, 0.5 * (lo + hi));
+                    let mut at = q0.lerp(*q, 0.5 * (lo + hi));
+                    // The jump is found to a hair, so a step there would stand a hair beside the
+                    // body's face that makes it, too near for the join to tell the two apart. It
+                    // goes a little into the material instead, on the side of the shorter run, where
+                    // that is solid across the whole thickness for as far as the longer run goes.
+                    let (short, long, end) = if h_lo < h_hi { (h_lo, h_hi, q0) } else { (h_hi, h_lo, *q) };
+                    let room = at.dist(end);
+                    if room > tol {
+                        let into = at.lerp(end, (t * 0.05 / room).min(0.5));
+                        let mut solid = true;
+                        for k in [-0.5, -0.25, 0.0, 0.25, 0.5] {
+                            solid = solid && entry(into, n, limit, k * t)?.is_some_and(|(h, out)| h <= short && out >= long);
+                        }
+                        if solid {
+                            at = into;
+                        }
+                    }
                     wall.push((at, h_lo));
                     wall.push((at, h_hi));
                 }
@@ -1192,12 +1257,12 @@ fn exact_rib_outline(
 /// the material too, so a curved face is reached across the whole thickness (#13019). Decided on
 /// the bodies' exact faces. An end already on or in the material, or facing none within `reach`,
 /// stays where it is.
-fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64) {
+fn extend_rib_ends(probes: &[RibBodyProbe<'_>], ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64) {
     let normal = ss.plane.normal();
     // A point the kernel cannot place counts as outside: the end then stays or runs on no further.
     let solid = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
-        st.bodies.iter().any(|b| matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside))
+        probes.iter().any(|probe| probe.holds(w))
     };
     let step = (reach / 200.0).max(1e-3);
     for at_start in [true, false] {
@@ -1269,7 +1334,6 @@ fn rib_tool_normal(
     let bounds = probes.iter().map(RibBodyProbe::bounds).collect::<Result<Vec<_>>>()?;
     let reach = bounds.iter().fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     let tol = 1e-7 * (1.0 + reach);
-    let inside = |q: Vec3| rib_inside(&probes, q);
     // Where the body begins from each point of the curves, along `sign` × the sketch normal:
     // the ray's crossings of the bodies' surfaces, each span between two tested at its middle,
     // so no thin wall is stepped over (#16874).
@@ -1279,17 +1343,7 @@ fn rib_tool_normal(
         let dir = normal * sign;
         let mut out = Vec::new();
         for q in &along {
-            let entry = loop {
-                let before = probes.iter().filter(|probe| probe.fallback.get()).count();
-                let mut cuts = Vec::new();
-                for probe in &probes {
-                    probe.cuts(*q, dir, limit, tol, &mut cuts)?;
-                }
-                let entry = ray_entry(cuts, tol, |s| inside(*q + dir * s))?;
-                if probes.iter().filter(|probe| probe.fallback.get()).count() == before {
-                    break entry;
-                }
-            };
+            let entry = rib_entry(&probes, *q, dir, limit, tol)?;
             if let Some((h, out_d)) = entry.filter(|(h, _)| *h <= limit) {
                 out.push((*q, h, out_d));
             }
@@ -4922,14 +4976,36 @@ mod tests {
         // take the same indexed mesh path as an imported mesh selected up front.
         probe.fallback.set(false);
         let mut cuts = Vec::new();
-        probe.cuts(Vec3::new(0.1, 0.1, -1.0), Vec3::Z, 3.0, 1e-7, &mut cuts).unwrap();
+        probe.cuts(0, Vec3::new(0.1, 0.1, -1.0), Vec3::Z, 3.0, 1e-7, &mut cuts).unwrap();
         assert!(probe.fallback.get());
         assert_eq!(cuts.len(), 2);
-        assert!((cuts[0] - 1.0).abs() < 1e-9);
-        assert!((cuts[1] - 1.8).abs() < 1e-9);
+        assert!((cuts[0].at - 1.0).abs() < 1e-9);
+        assert!((cuts[1].at - 1.8).abs() < 1e-9);
         assert!(probe.contains(Vec3::new(0.1, 0.1, 0.1)).unwrap());
         let stopped = ray_entry(vec![1.0, 2.0], 1e-7, |_| Err(kernel::KernelError::Stopped("cancelled".into()).into()));
         assert!(matches!(stopped, Err(DocError::Kernel(kernel::KernelError::Stopped(_)))));
+    }
+
+    /// Between two crossings a ray is inside where it went in and goes out next. Crossings that
+    /// contradict each other, or don't tell, leave it to the body, as does a ray that would start
+    /// in the material; and another body's crossings say nothing of this one.
+    #[test]
+    fn rib_cuts_tell_the_inside_only_where_they_agree() {
+        let cuts = |told: &[(f64, Option<bool>)]| -> Vec<RibCut> { told.iter().map(|&(at, enters)| RibCut { probe: 0, at, enters }).collect() };
+        let through = cuts(&[(1.0, Some(true)), (2.0, Some(false)), (4.0, Some(true)), (5.0, Some(false))]);
+        for (s, want) in [(0.5, false), (1.5, true), (3.0, false), (4.5, true), (6.0, false)] {
+            assert_eq!(told_inside(&through, 0, s), Some(want), "{s}");
+            assert_eq!(told_inside(&through, 1, s), None, "another body, {s}");
+        }
+        for (told, s) in [
+            (cuts(&[(1.0, Some(true)), (2.0, Some(true))]), 1.5),
+            (cuts(&[(1.0, None), (2.0, Some(false))]), 1.5),
+            (cuts(&[(1.0, Some(true))]), 1.5),
+            (cuts(&[(1.0, Some(false))]), 0.5),
+            (Vec::new(), 0.5),
+        ] {
+            assert_eq!(told_inside(&told, 0, s), None);
+        }
     }
 
     /// A flipped base's sketch region mirrors in the sketch's x axis exactly: its arc stays an arc

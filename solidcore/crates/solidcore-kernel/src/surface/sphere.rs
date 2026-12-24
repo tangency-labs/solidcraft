@@ -662,6 +662,31 @@ impl Sphere {
         self.radius
     }
 
+    /// Not upstream: where the line through `origin` along unit `direction` crosses this sphere,
+    /// in closed form, as distances along it, nearest first, on the whole sphere whatever its
+    /// domain: `Some(vec![])` when the line passes farther than `reach` from it, `Some([s, t])`
+    /// when it crosses it at two clearly apart points. `None` (decide by a solve) for a line that
+    /// passes within `reach` of tangency, and anything not finite. As
+    /// [`Cone::line_crossings`](crate::surface::cone::Cone::line_crossings) for a cylinder.
+    #[must_use]
+    pub fn line_crossings(&self, origin: Point3, direction: Vec3, reach: f64) -> Option<Vec<f64>> {
+        let r = self.radius.abs();
+        let centre = self.base.position().origin() - origin;
+        let at = centre.dot(direction);
+        let nearest = (centre - direction * at).length();
+        if !(nearest.is_finite() && r.is_finite() && at.is_finite()) {
+            return None;
+        }
+        if nearest > r + reach {
+            return Some(Vec::new());
+        }
+        if nearest > r - reach {
+            return None;
+        }
+        let half = det::sqrt(r * r - nearest * nearest);
+        Some(vec![at - half, at + half])
+    }
+
     /// Whether the generator runs from the +90 pole to the -90 pole (`GetInsideOut`).
     #[must_use]
     pub const fn inside_out(&self) -> bool {
