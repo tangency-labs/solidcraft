@@ -26,3 +26,61 @@ fn a_shell_0_69_0_left_solid_under_its_opening_says_so_when_opened() {
     let got = volume(&mut s);
     assert!((got - 3978.076).abs() < 1e-6, "rebuilt: {got}");
 }
+
+/// Runs `commands` and then shells body `A` by `wall`, open at the point `open`: the volume the
+/// shell takes out, or `None` where it is refused.
+fn hollow(commands: &[(&str, Value)], open: [f64; 3], wall: f64) -> Option<f64> {
+    let mut s = Session::default();
+    for (name, params) in commands {
+        run(&mut s, name, params.clone());
+    }
+    let whole = volume(&mut s);
+    s.execute("solid.shell", &json!({"body":"A","faces":[open],"thickness":wall})).ok()?;
+    Some(whole - volume(&mut s))
+}
+
+/// The first part's merge does not close a pocket of its hollow, 7.66 of 3167.592 mm3, and it was
+/// left solid without a word: the shell is whole or refused. The volume is that of the block's
+/// inset less each cut grown by the wall.
+///
+/// The second is right with 742.270 mm3, and stays so. The point picks the top of the narrow
+/// strip left of its notches, where two walls meet, so no opening shows and the rest of the top
+/// keeps its wall. The tip of the second notch lies inside the third, so it leaves no corner in the
+/// wall.
+#[test]
+fn a_shell_that_loses_a_pocket_of_its_hollow_is_refused() {
+    let holes = [
+        ("solid.box", json!({"corner":[0,0,0],"length":23.39,"width":18.37,"height":19.32,"operation":"new","body_name":"A"})),
+        ("solid.box", json!({"corner":[15.86,-20,-20],"length":6.49,"width":58.37,"height":25.21,"operation":"cut","targets":["A"]})),
+        ("solid.cylinder", json!({"base":[7.75,-20,9.79],"axis":"Y","radius":1.81,"height":31.96,"operation":"cut","targets":["A"]})),
+        ("solid.cylinder", json!({"base":[10.06,-20,4.32],"axis":"Y","radius":1.73,"height":58.37,"operation":"cut","targets":["A"]})),
+    ];
+    let outlines = [
+        json!([[0, 0], [10.912955242754698, -0.5332317424243966], [11.596630901495605, 17.78482432512981], [-0.726145554566405, 16.932697763722526]]),
+        json!([[4.692999135817516, 13.066054956322668], [-8.402930155343137, 98.46779168339935], [-20.161105999398696, 95.81406676281637]]),
+        json!([[2.7624142913505034, 9.958165105176048], [-16.376126719456277, -74.2954772373225], [-4.464031081966652, -76.13909668209836]]),
+        json!([[5.460144824718563, 10.639286097163575], [-76.70307671457394, 37.36315232727967], [-74.65830455984913, -21.702545455988485]]),
+    ];
+    let mut notches = Vec::new();
+    for (i, points) in outlines.into_iter().enumerate() {
+        let (z, name) = (if i == 0 { 0.0 } else { 5.104 }, format!("S{i}"));
+        notches.push(("sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":name})));
+        notches.push(("sketch.line", json!({"points":points,"closed":true})));
+        notches.push((
+            "solid.extrude",
+            if i == 0 {
+                json!({"sketch":name,"distance":12.76,"operation":"new","body_name":"A"})
+            } else {
+                json!({"sketch":name,"distance":38.28,"operation":"cut","targets":["A"]})
+            },
+        ));
+    }
+    for (commands, open, wall, right) in [
+        (&holes[..], [20.191866416856527, 12.932747584628798, 19.32], 2.04, 3167.592),
+        (&notches[..], [0.8670277918759961, 7.8400631471074895, 12.76], 1.44, 742.270),
+    ] {
+        if let Some(got) = hollow(commands, open, wall) {
+            assert!((got - right).abs() < 2e-3, "hollow {got}, right {right}");
+        }
+    }
+}
