@@ -34,6 +34,8 @@
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
 //!   #2506, not upstream).
+//! - `DoStitching`'s edge gluing glues the pairs the caller asks for first
+//!   ([`Stitch::join_first`], #38412, not upstream): none by default.
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -53,6 +55,7 @@
 //!   units still do.
 
 use super::p1::{sort_by_param, AdvancedStitch, DefaultStitchCallback, SplitReason, Stitch};
+use super::parted::{face_pair, parameter_at};
 use crate::curve::curve::Curve;
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure};
@@ -152,7 +155,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// directions, and gluing its two edges closes or collapses that face rather than
 /// joining two faces across the line. Where any face there meets it twice, the radial
 /// order says nothing about the pairing, and the gluing is upstream's.
-struct RadialGlue {
+pub(super) struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
     /// The first edge's tangent there.
@@ -165,6 +168,18 @@ struct RadialGlue {
 }
 
 impl RadialGlue {
+    /// The seam of edge `e`, seen at its curve parameter `t`, for [`Self::coincident`].
+    pub(super) fn at(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tolerance: f64) -> Result<Self> {
+        let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
+        let point = curve_of(b, e)?.evaluate_point(k, t)?;
+        Ok(Self {
+            point,
+            axis: tangent(&pv)?,
+            tolerance,
+            fast: true,
+        })
+    }
+
     /// Whether gluing `first` to `second` (each with its curve parameter at
     /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
     /// between their faces on each side round the curve. Edges in `others` that are not
@@ -226,7 +241,7 @@ impl RadialGlue {
     /// and, unless both are lines between the same vertices, stays within it over the
     /// whole edge (five samples, then the precise distance unless [`Self::fast`]). A
     /// curve that only touches `e`'s at the point is not on it.
-    fn coincident(
+    pub(super) fn coincident(
         &self,
         k: &mut Kernel,
         b: &Brep,
@@ -1104,17 +1119,27 @@ impl Stitch<'_> {
             }
 
             // next: glue edges; because vertices have been glued, all edge pairs to be
-            // glued are connected to common vertices at both their ends.
-            for v in bp1::vertices(b, None)? {
-                self.glue_edges_at_vertex(
-                    k,
-                    b,
-                    v,
-                    candidate_edges.is_some(),
-                    &mut cand_edges,
-                    &mut modified_faces,
-                    out,
-                )?;
+            // glued are connected to common vertices at both their ends. (not upstream,
+            // #38412) The pairs asked for first go first, at every vertex, so that no
+            // other pair takes one of their edges.
+            let rounds: &[bool] = if self.join_first.is_empty() {
+                &[false]
+            } else {
+                &[true, false]
+            };
+            for &asked_only in rounds {
+                for v in bp1::vertices(b, None)? {
+                    self.glue_edges_at_vertex(
+                        k,
+                        b,
+                        v,
+                        asked_only,
+                        candidate_edges.is_some(),
+                        &mut cand_edges,
+                        &mut modified_faces,
+                        out,
+                    )?;
+                }
             }
         }
 
@@ -1195,13 +1220,16 @@ impl Stitch<'_> {
 
     /// `DoStitching`'s edge gluing at one vertex: while a glue succeeded, rescans the
     /// vertex's edges for pairs sharing the other vertex too, within
-    /// `max(stitch tol, summed edge tolerances)`.
-    #[allow(clippy::too_many_lines)] // one upstream loop
+    /// `max(stitch tol, summed edge tolerances)`. With `asked_only` (not upstream) only
+    /// the pairs of [`Stitch::join_first`], whatever other edge lies between them round
+    /// the curve: the caller asked for them.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream loop
     fn glue_edges_at_vertex(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         v: VertexId,
+        asked_only: bool,
         restricted: bool,
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
@@ -1255,6 +1283,10 @@ impl Stitch<'_> {
                     // skip edges that don't share common vertices on both ends
                     if edge::other_vertex(b, e, Some(v))? != edge::other_vertex(b, test_e, Some(v))?
                     {
+                        continue;
+                    }
+
+                    if asked_only && !self.asks_for(k, b, e, test_e)? {
                         continue;
                     }
 
@@ -1377,7 +1409,7 @@ impl Stitch<'_> {
 
                     // (not upstream) skip a pair that another lamina edge on the same
                     // curve lies between on both sides round it
-                    if edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
+                    if !asked_only && edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
                         let mut others = Vec::new();
                         for o in v_edges.iter().flatten().copied() {
                             if o != e
@@ -1523,6 +1555,25 @@ impl Stitch<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether [`Stitch::join_first`] asks for the edges `e` and `other` to be glued: each
+    /// bounds one face, the two are a pair of the list, and `e` runs through its point.
+    fn asks_for(&self, k: &mut Kernel, b: &Brep, e: EdgeId, other: EdgeId) -> Result<bool> {
+        let (on_e, on_other) = (edge::faces(b, e, None)?, edge::faces(b, other, None)?);
+        let (&[x], &[y]) = (on_e.as_slice(), on_other.as_slice()) else {
+            return Ok(false);
+        };
+        let pair = face_pair(x, y);
+        for join in &self.join_first {
+            let [a, c] = join.faces;
+            if face_pair(a, c) == pair
+                && parameter_at(k, b, e, join.at, self.stitch_tol_3d())?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `StitchVertexPairs` (one-list overload): glues (or, with

@@ -25,6 +25,12 @@ pub(crate) fn stitch(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch)
 }
 
+/// [`stitch`] for sheets a user sees each side of ([`solidcore_ops::stitch::stitch_sheets`]): two
+/// that run on into each other across a seam a third ends on face the same way where they can.
+pub(crate) fn stitch_sheets(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets)
+}
+
 /// Sew within the explicitly requested pairing distance.
 pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)

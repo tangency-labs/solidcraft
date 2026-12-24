@@ -6,7 +6,7 @@
 //! Faces taken out or away: [`copy_faces`], [`unstitch`], [`remove_faces`], [`reverse_faces`].
 //! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
 //! [`extend_surface`], [`extend_surface_growing_target`], [`blend_between`].
-//! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
+//! Bodies joined or reshaped: [`stitch`], [`stitch_sheets`], [`morph_surface`].
 
 use std::sync::Arc;
 
@@ -202,6 +202,19 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
         return made;
     }
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
+}
+
+/// [`stitch`] for sheets a user sees each side of ([`adapter::surfaces::stitch_sheets`]).
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    if let Some(made) = held_as(bodies, "stitch", || Ok(()), |k, held| k.stitch(held, tol), |made| adopt::made_of(made, bodies)) {
+        return made;
+    }
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets(bodies, tol))
 }
 
 /// Sew for the explicit Sew command at its requested gap limit.

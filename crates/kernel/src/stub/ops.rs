@@ -672,6 +672,14 @@ pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
+/// Sheets sewn along edges that coincide within `tol`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_sheets(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
 /// Sew for the explicit Sew command.
 ///
 /// # Errors

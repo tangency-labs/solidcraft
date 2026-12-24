@@ -42,7 +42,7 @@ use solidcraft_kernel::midsurface::{
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch_sheets,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -5003,7 +5003,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         _ if !sew => Ok(patches),
         many => {
             let refs: Vec<&Body> = many.iter().collect();
-            Ok(vec![stitch(&refs, 0.0).map_err(|e| bad(format!("sewing the sheets: {e}")))?])
+            Ok(vec![stitch_sheets(&refs, 0.0).map_err(|e| bad(format!("sewing the sheets: {e}")))?])
         }
     }
 }
