@@ -878,7 +878,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         let doc = &app.session.doc;
         let unit = crate::length_input::unit(doc).to_owned();
         state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
-        state.panel.symbol_standard = if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
+        state.panel.symbol_standard = if let Some(standard) = &app.session.doc.weld_standard {
+            standard.clone()
+        } else if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
             app.preferences.weld_symbol_standard.clone()
         } else {
             "iso2553_2019_a".into()
@@ -1798,7 +1800,14 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
         // a count stays a count; the lengths in the panel's unit (item 18)
         *field = if key == "n" { value.to_string() } else { format!("{}", (value / p.unit.1 * 1e6).round() / 1e6) };
     }
-    p.size_by_leg = s.size_by_leg;
+    // where only the leg or only the throat is saved, the weld is built by that one whatever the
+    // flag says (`fillet_size`): the other's box holds what the panel opens with, not a size of
+    // this weld (#37345)
+    p.size_by_leg = match (s.size.contains_key("z"), s.size.contains_key("a")) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => s.size_by_leg,
+    };
     // a leg of its own opens a fillet sized by its legs; a row width opens a surfacing layer as
     // separate rows
     p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
@@ -2268,6 +2277,11 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
                 }
+                "clash" => {
+                    let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.clash_part", part = part);
+                    Some(WeldNotice { kind: NoticeKind::Clash, message: "ui.weld.notice.clash_part", text: Some(text), action: None })
+                }
                 code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
                     let (value, passes) = (format!("{:.1}", value("value")?), format!("{:.1}", value("passes")?));
@@ -2295,6 +2309,24 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let (throat, size) = (format!("{:.1}", value("throat")?), format!("{:.1}", value("size")?));
                     let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
+                }
+                "stack_differs" => {
+                    let word = |name: &str| told.words.iter().find(|(n, _)| *n == name).map(|(_, w)| w.as_str());
+                    let (sheets, first) = (word("sheets")?, word("first")?);
+                    let number = |name: &str| value(name).map(|v| format!("{v:.0}"));
+                    let (spot, count) = (number("spot")?, number("count")?);
+                    let (first_spot, first_count) = (number("first_spot")?, number("first_count")?);
+                    let text = tr!(
+                        app,
+                        "ui.weld.notice.stack_differs",
+                        spot = &spot,
+                        sheets = sheets,
+                        count = &count,
+                        first_spot = &first_spot,
+                        first = first,
+                        first_count = &first_count
+                    );
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.stack_differs", text: Some(text), action: None })
                 }
                 "angle_outside_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
