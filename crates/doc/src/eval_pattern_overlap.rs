@@ -271,9 +271,6 @@ impl Overlaps {
             1 => named.push("1 more pair".into()),
             n => named.push(format!("{n} more pairs")),
         }
-        Some(format!(
-            "instances {} overlap (1 is the original): they are closer together than the spacing along the path. Skip one of each pair or space them wider",
-            named.join(", ")
-        ))
+        Some(format!("instances {} overlap (1 is the original) where the path bends. Skip one of each pair or space them wider", named.join(", ")))
     }
 }
