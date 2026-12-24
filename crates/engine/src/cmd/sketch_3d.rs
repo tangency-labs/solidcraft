@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BLEND_CURVE3D_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
         .params(concat!(
-            "a, b: an end of each of two 3D curves of the sketch, as the curve's id and `.start` or `.end` (`w1.end`, `w2.start`): curves drawn in it (3D Line, 3D Arc, 3D Spline, 3D Control Point Spline) or model edges included with sketch.include_3d. Joins the two ends with one curve tangent (G1) to both where it meets them: it runs on from `a` and into `b`, each inner control point a third of the distance between the ends along that end's tangent. Kept as a 3D control point spline of four control points, joined to the ends with a Coincident each; it does not follow a later change of the curves' directions (needs 3D Sketch on)",
+            "a, b: an end of each of two 3D curves of the sketch, as the curve's id and `.start` or `.end` (`w1.end`, `w2.start`): curves drawn in it (3D Line, 3D Arc, 3D Spline, 3D Control Point Spline) or model edges included with sketch.include_3d. Joins the two ends with one curve that runs on from `a` and into `b`. continuity: g1 (default), g2, g3 or g4: at g1 tangent to both, each inner control point a third of the distance between the ends along that end's tangent (a cubic); above it one Bézier of degree 5, 7 or 9 whose curvature (g2), curvature rate and torsion (g3) and next derivative (g4) along its length match each curve's at its end, an arc's 1/R towards its centre included. Kept as a 3D control point spline joined to the ends with a Coincident each. With continuity given (g1 too) it is made again from the curves whenever they move or turn, while its ends stay on theirs, and its inner control points are theirs to set; a constraint on an inner point or on the blend as a curve takes it over for good. Without continuity it keeps the shape it was made with (needs 3D Sketch on)",
             created_doc!()
         )),
     CommandSpec::new("sketch.point3d", "3D Point", crate::checked!("sketch.point3d", point3d))
@@ -348,8 +348,9 @@ fn owner_frame(s: &Session, id: u64, cmd: &str) -> Result<solidcraft_doc::Mat> {
 }
 
 /// `sketch.create3d`: a new sketch with 3D Sketch on, with no plane to choose. A sketch always
-/// has a plane, so this one rests on the XY origin plane of the active component: a click in
-/// empty space lands there, and nothing new is saved in the design.
+/// has a plane, so this one rests on the XY origin plane of the active component, and its view
+/// says that nobody chose that plane: a click in empty space lands on the frame plane facing the
+/// view.
 fn create3d(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.create3d";
     s.requested_sketch_view(p, cmd)?;
@@ -364,6 +365,7 @@ fn create3d(s: &mut Session, p: &Value) -> Result<Value> {
     let made = super::sketch::sketch_on_plane(s, &Value::Object(keys), solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, None)?;
     sketch_store::update(s, made.sketch, |_, _, sk| {
         sk.view.three_d = true;
+        sk.view.no_plane_chosen = true;
         Ok(())
     })?;
     reply(cmd, Create3dResult { sketching_view: made.sketching_view, sketch: made.sketch, name: made.name, param_warnings: Vec::new() })
@@ -461,7 +463,9 @@ fn arc3d(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `sketch.blend_curve3d` (#7831): one curve from end `a` of a 3D curve to end `b` of another,
-/// tangent to both ([`solidcraft_sketch::Sketch::blend_wire_ends`] has the construction). Its
+/// tangent to both, or with `continuity` up to G4 (#34066)
+/// ([`solidcraft_sketch::Sketch::blend_wire_ends_to`] has the construction), which follows the
+/// curves as they move ([`solidcraft_sketch::Sketch::follow_blends`]). Its
 /// ends are joined to the ends it was made on: to drawn curves as any drawn curve is, and to a
 /// model edge included in the sketch with a Coincident to that edge's end, so the blend stays on
 /// both when the sketch is solved.
@@ -470,6 +474,10 @@ fn blend_curve3d(s: &mut Session, p: &Value) -> Result<Value> {
     let target = sketch_store::target(s, p, cmd)?;
     let end = |key: &str| p.get(key).and_then(CurveEnd::read).ok_or_else(|| bad(cmd, format!("`{key}` {CURVE_END_MUST}")));
     let (a, b) = (end("a")?, end("b")?);
+    let order = super::sketch_create::blend_order(p, cmd)?;
+    // With a continuity named, the blend follows its curves; without one it is main's G1 cubic,
+    // which keeps its shape.
+    let follows = p.get("continuity").is_some_and(|v| v.as_str().map_or(!v.is_null(), |c| !c.trim().is_empty()));
     let ((id, joints), info) = edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         for end in [&a, &b] {
@@ -478,7 +486,8 @@ fn blend_curve3d(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let which = |end: &CurveEnd| if end.at_end { WireEnd::End } else { WireEnd::Start };
-        let id = sk.blend_wire_ends((a.curve.as_str(), which(&a)), (b.curve.as_str(), which(&b)))?;
+        let ends = ((a.curve.as_str(), which(&a)), (b.curve.as_str(), which(&b)));
+        let id = if follows { sk.blend_wire_ends_to(ends.0, ends.1, order)? } else { sk.blend_wire_ends(ends.0, ends.1)? };
         let mut joints = join_in(sk, doc, target, std::slice::from_ref(&id))?;
         for (end, own) in [(&a, "start"), (&b, "end")] {
             if !sk.wires.iter().any(|w| w.id == end.curve && w.link.is_some()) {
@@ -544,6 +553,9 @@ fn move3d(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|w| !w.fit.is_empty() && w.link.is_none())
             .ok_or_else(|| bad(cmd, format!("`{wire}` is not an editable drawn 3D curve")))?;
         let from = drawn.fit.get(index).copied().ok_or_else(|| bad(cmd, format!("`{wire}` has no drawn point {index}")))?;
+        if index > 0 && index + 1 < drawn.fit.len() && sk.is_following_blend(&wire) {
+            return Err(bad(cmd, format!("`{wire}` is a blend that follows its curves: its inner control points move with them")));
+        }
         let to = match (to, by) {
             (Some(t), _) => {
                 if drawn.space == WireSpace::Component {
@@ -719,6 +731,26 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
     reply(cmd, Move3dResult { moved: n, curves, wire, index: Some(k), sketch: info, param_warnings: Vec::new() })
 }
 
+/// Route midpoint to the spatial solver when either operand is 3D.
+pub(super) fn midpoint_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
+    if s.sheet_sketching() {
+        return Ok(None);
+    }
+    let a = p.get("point").or_else(|| p.get("a")).and_then(Value::as_str);
+    let b = p.get("line").or_else(|| p.get("b")).and_then(Value::as_str);
+    let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+    let id = sketch_store::target(s, p, cmd)?;
+    let sk = sketch_store::read(&s.doc, id)?;
+    if ![a, b].iter().any(|r| is_3d(sk, r)) {
+        return Ok(None);
+    }
+    let (point, line) = if sk.point_operand(a).is_some() && sk.is_line_operand(b) { (a, b) } else { (b, a) };
+    let point = sk.point_operand(point).ok_or_else(|| bad(cmd, "midpoint needs a point and a straight line"))?;
+    let kind = WireConstraintKind::Midpoint { p: point, line: line.to_string() };
+    let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
+    Ok(Some(json!({"constraint": ids.first(), "sketch": info})))
+}
+
 /// `sketch.constraint.coincident` on 3D refs, including model edges and projected vertices.
 /// `None` when neither operand is 3D, for the planar command.
 pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
@@ -773,7 +805,7 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
 
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
-fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
+pub(super) fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
     sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once(['.', '@']).is_some_and(|(id, _)| sk.wire_index(id).is_some())
 }
 
@@ -1037,6 +1069,10 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         virtual_corners,
         moved_to_virtual_corner: moved,
         offset_released: Vec::new(),
+        // A 3D fillet refuses a radius that needs a whole line.
+        used_up_lines: Vec::new(),
+        released: Vec::new(),
+        warning: None,
         sketch: info,
         created: None,
         param_warnings: Vec::new(),
@@ -1067,12 +1103,16 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
     };
-    // A model edge picked with the drawn curve, `{edge: [x,y,z], body?}`, is included first
-    // (#27810), at its true height, as 3D Coincident takes it. Equal takes drawn curves only.
+    // A model edge or another sketch's curve picked with the drawn curve (`{edge: [x,y,z], body?}`
+    // or `{sketch, curve}`) is included first (#27810, #29799), at its true 3D position, as 3D
+    // Coincident takes it. Equal takes drawn curves only.
     let takes_fixed_edge =
         matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear" | "sketch.constraint.tangent");
     let included;
-    let p = if plane.is_none() && takes_fixed_edge && p.get(plane_key).is_some_and(|v| v.get("edge").is_some()) {
+    let p = if plane.is_none()
+        && takes_fixed_edge
+        && p.get(plane_key).is_some_and(|v| v.get("edge").is_some() || (v.get("sketch").is_some() && v.get("curve").is_some()))
+    {
         included = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
         &included
     } else {
@@ -1164,7 +1204,7 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         _ => {
             return Err(bad(
                 cmd,
-                "this takes two lines, at least one a drawn 3D line (the other may be an included straight model edge or a 2D line)",
+                "this takes two lines, at least one a drawn 3D line (the other may be an included straight model edge, another sketch's line, or a 2D line)",
             ));
         }
     };
@@ -1314,6 +1354,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     let driven = p.get("driven").and_then(Value::as_bool).unwrap_or(false);
     let driven_name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let value = crate::params::expr(p, "value");
+    if let Some(e) = &value {
+        super::features::typed(e.as_str()).map_err(|why| bad(cmd, format!("value: {why}")))?;
+    }
     let defines = match value.as_ref().and_then(|v| solidcraft_doc::expr::definition(v.as_str())) {
         Some((name, rhs)) => {
             if rhs.is_empty() {
@@ -1544,6 +1587,10 @@ pub(super) fn toggle_driven_3d(
             }
             None => doc.new_model_param(&e, &unit)?,
         });
+        // Driving now, it takes over a blend whose inner control point it names, as a driving
+        // dimension added there does; a refused toggle puts the design back as it was.
+        let kind = slot.kind.clone();
+        sk.release_blends_held_by(&kind);
         Ok(None)
     })?;
     if !driven && c.driven && sketch_store::read(&s.doc, id)?.clone().solve_wires(None).dof >= freed {
@@ -1694,6 +1741,9 @@ fn edit_drawn(
                 .filter(|w| !w.fit.is_empty() && w.link.is_none())
                 .ok_or_else(|| bad(cmd, format!("`{wire}` is not an editable drawn 3D curve")))?;
             let which: Vec<usize> = match index {
+                Some(i) if *i > 0 && *i < drawn.fit.len().saturating_sub(1) && sk.is_following_blend(wire) => {
+                    return Err(bad(cmd, format!("`{wire}` is a blend that follows its curves: its inner control points move with them")));
+                }
                 Some(i) if *i < drawn.fit.len() => vec![*i],
                 Some(i) => return Err(bad(cmd, format!("`{wire}` has no drawn point {i}"))),
                 None => (0..drawn.fit.len()).collect(),
@@ -1716,18 +1766,19 @@ fn edit_drawn(
 
 /// Apply simultaneous fit/control point moves with the same constraints as sketch Move/Copy.
 /// The caller resolves coordinates, and keeps any carried exact records in sync with their points.
+///
+/// The selection moves as one rigid piece: a translation stays a translation and a turn keeps
+/// every length, and where the 3D constraints allow only part of the motion (a line held
+/// perpendicular to another loses the turn that would tilt it) it moves as far as they allow.
+/// A translation of a selection with a fixed point is refused by name, since no part of a
+/// translation can leave that point where it is.
 pub(super) fn move_drawn_points_checked(sk: &mut solidcraft_sketch::Sketch, cmd: &str, moves: &[(String, usize, Vec3)]) -> Result<usize> {
-    if let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i })) {
+    if sk.drawn_move_is_translation(moves)
+        && let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i }))
+    {
         return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
     }
-    let held_before = sk.wire_constraints_holding();
-    sk.move_drawn_points(moves)?;
-    if !held_before.is_empty() {
-        let held_after = sk.wire_constraints_holding();
-        if held_before.iter().any(|id| !held_after.contains(id)) {
-            return Err(bad(cmd, "the sketch's 3D constraints cannot hold the moved points there"));
-        }
-    }
+    sk.move_drawn_points_towards(moves)?;
     Ok(moves.len())
 }
 
