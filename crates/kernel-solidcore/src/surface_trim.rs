@@ -1385,7 +1385,8 @@ mod tests {
             vec![Seg2::Line { a: Vec2::new(3.0, -5.0), b: Vec2::new(3.0, 15.0) }],
             vec![Seg2::Line { a: Vec2::new(7.0, -5.0), b: Vec2::new(7.0, 15.0) }],
         ];
-        let tool = SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None };
+        let tool =
+            SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None, one_curve: Vec::new() };
         let mid = trim(&sq, &tool, Vec3::new(5.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&mid), 40.0) < 1e-9, "{}", area(&mid));
         let outer = trim_keep(&sq, &tool, TrimKeep::Regions(&[Vec3::new(1.0, 5.0, 0.0), Vec3::new(9.0, 5.0, 0.0)])).unwrap();
@@ -1400,10 +1401,10 @@ mod tests {
         let sq = rect(&Plane::XY, 0.0, 0.0, 20.0, 20.0);
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
         let curves = vec![vec![Seg2::Line { a: Vec2::new(5.0, -5.0), b: Vec2::new(5.0, 25.0) }]];
-        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)) };
+        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)), one_curve: Vec::new() };
         let t = trim(&sq, &tool, Vec3::new(1.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&t), 300.0) < 1e-9, "{}", area(&t));
-        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X) };
+        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X), one_curve: Vec::new() };
         assert!(trim(&sq, &flat, Vec3::new(1.0, 5.0, 0.0)).is_err());
     }
 
@@ -1423,7 +1424,7 @@ mod tests {
             Seg2::Arc { center: Vec2::new(0.0, 12.0), radius: a, start: PI, sweep: PI },
         ];
         let front = Plane { y: Vec3::Z, ..Plane::XZ };
-        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None };
+        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None, one_curve: Vec::new() };
         // The round ends: x = a·sin φ, the disc's height 2a·cos φ, dx = a·cos φ dφ (Simpson).
         let n = 4000;
         let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();
