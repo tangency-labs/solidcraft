@@ -1459,22 +1459,27 @@ mod smlib {
     }
 
     /// #37063: a cube rounded on every edge, whose corner patches run to a point where they meet
-    /// the rounds unevenly. Moved in by 0.4 mm, patch 18 and the round beside it part by 3.2e-3 mm,
-    /// ten times what the kernel joins there. The fast run says so at once, naming both, and leaves
-    /// nothing for a certified run: main refused it after both and two thinner walls each.
+    /// the rounds unevenly. Moved in, patch 18 and the round beside it part by 3.2e-3 mm at a wall of
+    /// 0.4 mm, ten times what the kernel joins there: the patch's inset is cut off along its section
+    /// with the round's. At 1.05 mm one crossing curve stopped 5e-5 mm short of where the insets
+    /// cross, and its whole length was moved off them.
+    ///
+    /// The volume follows from the areas: a wall `w` inside a closed convex face has the volume
+    /// `w (A + B) / 2 - 2 pi w^3 / 3`, `A` and `B` the outer and the inner area (Steiner's formulas
+    /// for parallel surfaces). The patches meet the rounds a little off tangent, so the insets are
+    /// cut there instead of turning, which moves it by under a ten thousandth.
     #[test]
-    fn a_cube_whose_corner_patch_parts_from_its_round_is_refused_naming_both() {
-        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+    fn a_cube_whose_corner_patches_run_to_a_point_is_hollowed() {
         let text = include_str!("../../../solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step");
         let cube = crate::step_import(text).unwrap().bodies.remove(0).body;
-        let retry = CertifiedRetry::follows(true);
-        let e = with_rigor(Rigor::Fast, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
-        assert!(!retry.worded_by_rigor(), "{e}");
-        drop(retry);
-        assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 6 no longer meet at their corner")), "{e}");
-        assert!(!e.to_string().contains("builds"), "{e}");
-        let shared = cube.edge_faces_and_points().into_iter().any(|(faces, _)| faces.contains(&18) && faces.contains(&6));
-        assert!(shared, "the two faces share an edge");
+        for wall in [0.05, 0.4, 1.05, 1.5] {
+            let made = offset_backend::shell(&cube, &[], wall).unwrap_or_else(|e| panic!("{wall}: {e}"));
+            assert!(made.validity().is_empty(), "{wall}: {:?}", made.validity());
+            assert_eq!(made.shell_count(), 2, "{wall}: an outside and a cavity");
+            let m = crate::measure(&made).unwrap();
+            let steiner = wall * m.area / 2.0 - 2.0 * std::f64::consts::PI * wall * wall * wall / 3.0;
+            assert!((m.volume - steiner).abs() < 1e-4 * steiner, "{wall}: {} for {steiner}", m.volume);
+        }
     }
 
     /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
