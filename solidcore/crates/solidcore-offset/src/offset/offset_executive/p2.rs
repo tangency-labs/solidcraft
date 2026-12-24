@@ -5663,7 +5663,7 @@ pub struct SimpleShell {
 /// that hollow either way is refused.
 ///
 /// (not upstream) An inward shell refused after a short wall was taken out of its inset
-/// (`short_wall`, solidcraft#37233) is made again with those walls left to the merge, as it was
+/// (`short_wall`, solidcraft#37233; `curved_strip`, solidcraft#38322) is made again with those walls left to the merge, as it was
 /// before them: beside another wall that closes up too, the two walls next to the short one are
 /// not those that meet. That shell is kept only where it lost no hollow and its wall is nowhere
 /// thinner than asked

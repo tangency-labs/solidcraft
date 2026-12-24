@@ -19,6 +19,9 @@
 //! Both rails must be convex, and N1 and N2 must turn towards each other round P (P's normal
 //! between theirs), as for a plane strip.
 //!
+//! Of a chain of chamfers one can have closed while the next has not, and that inset does not
+//! close up. The shell is then made again with these chamfers left in (`Kernel::short_walls`).
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::error::{ignored, Result};

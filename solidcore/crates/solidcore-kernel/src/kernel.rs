@@ -560,7 +560,9 @@ impl InsetCrossings {
 /// Not upstream (tangency-labs/solidcraft#37233): whether an inset leaves alone the short walls
 /// that close up between a corner of the void and one of the material, and whether it met any
 /// that it did not. Only a shell asks for it: one that was refused after such a wall was taken
-/// out is made again with those walls left to the merge.
+/// out is made again with those walls left to the merge. A chamfer beside curved faces whose inset
+/// closes up (tangency-labs/solidcraft#38322) is one of them: the next one along its edge can
+/// still be there.
 #[derive(Debug, Default)]
 pub struct ShortWalls {
     left_alone: Cell<bool>,
