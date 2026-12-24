@@ -604,7 +604,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     };
     // The contact met, and for a pair touching where the sweep starts, which of `resting`'s pairs.
     let contact = |t: &Session, work: &mut usize, geometry: &ContactGeometry| -> Result<Option<(Gap, Option<usize>)>> {
-        if let Some(g) = geometry.gaps(t, touch, work, budget)?.into_iter().next() {
+        if let Some(g) = geometry.contact_gap(t, touch, work, budget)? {
             return Ok(Some((g, None)));
         }
         if !resting.has_pairs() {
@@ -630,8 +630,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             return Err(out_of_intersections());
         }
         let Some((i, (a, b))) = deeper.and_then(|i| resting.members(i).map(|m| (i, m))) else { return Ok(None) };
-        // Where: the nearest points of those bodies (passing into each other, at no gap).
-        let at = resting.only(i).gaps(t, touch, work, budget)?.into_iter().next().map_or((Vec3::ZERO, Vec3::ZERO), |g| g.at);
+        // The penetration has already proved contact. Look for its position
+        // with the remaining work and retain the stop when that work runs out.
+        let at = match resting.only(i).gaps(t, touch, work, budget) {
+            Ok(gaps) => gaps.into_iter().next().map_or((Vec3::ZERO, Vec3::ZERO), |g| g.at),
+            Err(error) if ran_out(&error).is_some() => (Vec3::ZERO, Vec3::ZERO),
+            Err(error) => return Err(error),
+        };
         Ok(Some((Gap { a, b, mm: 0.0, error: 0.0, at, bodies: resting.pair_bodies(i).unwrap_or_default() }, Some(i))))
     };
     let out_of_time = || deadline.is_some_and(|d| web_time::Instant::now() >= d);

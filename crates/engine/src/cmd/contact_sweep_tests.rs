@@ -1363,6 +1363,18 @@ fn gaps_on_driven_boxes_respect_the_cutoff_and_work_limit() {
 }
 
 #[test]
+fn a_proved_contact_survives_an_undecided_later_pair() {
+    let (s, geometry) = rig();
+    let cutoff = 100.0;
+    let mut budget = 0;
+    assert_eq!(geometry.only(0).gaps(&s, cutoff, &mut budget, usize::MAX).unwrap().len(), 1);
+    assert!(budget > 0);
+    let error = geometry.gaps(&s, cutoff, &mut 0, budget).err().unwrap();
+    assert_eq!(super::ran_out(&error), Some("work"));
+    assert!(geometry.contact_gap(&s, cutoff, &mut 0, budget).unwrap().is_some());
+}
+
+#[test]
 fn gaps_and_depth_use_only_solids_after_contact_setup() {
     let s = slider();
     let mut geometry = ContactGeometry::new(&s).unwrap();

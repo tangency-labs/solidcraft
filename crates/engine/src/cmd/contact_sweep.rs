@@ -1352,17 +1352,23 @@ impl ContactGeometry {
     /// The gap between the nearest bodies of each pair of set members in `s`, up to
     /// `cutoff`, nearest first. The exact solid query charges its polls to `budget`.
     pub(super) fn gaps(&self, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
-        self.gaps_at_precision(s, cutoff, self.gap_precision(), work, budget)
+        self.gaps_at_precision(s, cutoff, self.gap_precision(), false, work, budget)
+    }
+
+    /// Find a contact for a stop. A single proved contact is sufficient.
+    pub(super) fn contact_gap(&self, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Option<Gap>> {
+        Ok(self.gaps_at_precision(s, cutoff, self.gap_precision(), true, work, budget)?.into_iter().next())
     }
 
     /// Report clearances with a target width of 10 µm per metre of body size.
     pub(super) fn reported_gaps(&self, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
-        self.gaps_at_precision(s, f64::INFINITY, self.scale() * 1e-5, work, budget)
+        self.gaps_at_precision(s, f64::INFINITY, self.scale() * 1e-5, false, work, budget)
     }
 
-    fn gaps_at_precision(&self, s: &Session, cutoff: f64, precision: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
+    fn gaps_at_precision(&self, s: &Session, cutoff: f64, precision: f64, any_contact: bool, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
         let frames = self.frames(s)?;
         let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
+        let mut undecided = false;
         for (a, b, oa, ob) in &self.pairs {
             let key = member_pair(&oa.0, &ob.0);
             let closest = nearest.get(&key);
@@ -1387,8 +1393,17 @@ impl ContactGeometry {
                     }
                 }
                 BodyGap::Apart => {}
+                _ if any_contact => {
+                    undecided = true;
+                    if !nearest.is_empty() {
+                        break;
+                    }
+                }
                 _ => return Err(limit(OUT_OF_GAP_WORK)),
             }
+        }
+        if undecided && nearest.is_empty() {
+            return Err(limit(OUT_OF_GAP_WORK));
         }
         let mut out: Vec<Gap> = nearest.into_values().collect();
         out.sort_by(|x, y| x.mm.total_cmp(&y.mm));
