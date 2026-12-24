@@ -1845,6 +1845,11 @@ impl<O: SolutionObject> SolutionArray<O> {
     /// at or past the size first grows the array to `index + count`
     /// (zero-filled).
     pub fn insert_at(&mut self, index: usize, solution: &Solution<O>, count: usize) {
+        if count == 1 && index < self.data.len() {
+            // one record: the tail moves once
+            self.data.insert(index, *solution);
+            return;
+        }
         if index >= self.data.len() {
             // adding after the end of the array
             self.set_size(index.saturating_add(count));

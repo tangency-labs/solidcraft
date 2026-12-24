@@ -827,6 +827,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
 
         // (not upstream) a new solve: restart the work bound of solve_branch
         s.branches_visited = 0;
+        s.highest_values.clear();
 
         // locals
         let start_branch: Branch = [tree1.top_node(), tree2.top_node(), None];
@@ -925,6 +926,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
             solutions,
             solve_depth,
             branches_visited,
+            highest_values,
         } = s;
         self.base = GlobalSolver {
             fixes,
@@ -945,6 +947,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
             solutions,
             solve_depth,
             branches_visited,
+            highest_values,
         };
     }
 }

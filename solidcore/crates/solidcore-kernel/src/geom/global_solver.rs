@@ -527,6 +527,9 @@ pub struct GlobalSolver<'t, O> {
     /// reset by [`GlobalSolve::solve_it`] and the topology solver's `SolveTrees`):
     /// bounded by [`MAX_SOLVE_BRANCHES`].
     pub branches_visited: u64,
+    /// (not upstream) for each of the solutions the highest value up to it, for
+    /// [`GlobalSolver::values_before`]; another number of them than solutions says nothing.
+    pub(crate) highest_values: Vec<f64>,
 }
 
 // The transient observer is deliberately omitted, including in ordinary None flows.
@@ -693,6 +696,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
             solutions: SolutionArray::new(),
             solve_depth: 0,
             branches_visited: 0,
+            highest_values: Vec::new(),
         }
     }
 
@@ -1809,6 +1813,56 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     }
 }
 
+/// The fewest solutions [`GlobalSolver::values_before`] searches: a shorter list, whose ranges
+/// are still combined after each solution, is read whole.
+const LONG_LIST: usize = 128;
+
+impl<O: SolutionObject> GlobalSolver<'_, O> {
+    /// (not upstream) how many of the first solutions all have a value below `value` by more
+    /// than two solutions of one contact may differ ([`GlobalSolver::identical_solutions_in`]).
+    /// None of them is `value`'s solution, nor comes after it in ascending order of values.
+    /// 0 for a short list.
+    fn values_before(&mut self, value: f64) -> usize {
+        let count = self.solutions.len();
+        if count < LONG_LIST || !value.is_finite() {
+            return 0;
+        }
+        if self.highest_values.len() != count {
+            self.highest_values.clear();
+            self.rate_values_from(0);
+        }
+        self.highest_values
+            .partition_point(|&highest| EFF_ZERO_SQRT < value - highest)
+    }
+
+    /// Notes that the solution at `index` was set or added in a list of `before` solutions.
+    fn note_value(&mut self, index: usize, before: usize) {
+        if self.highest_values.len() == before && before >= LONG_LIST {
+            self.rate_values_from(index);
+        }
+    }
+
+    /// Fills [`GlobalSolver::highest_values`] from `index` on. A value that is no number is
+    /// above every other.
+    fn rate_values_from(&mut self, index: usize) {
+        self.highest_values.truncate(index);
+        let mut highest = self
+            .highest_values
+            .last()
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY);
+        for s in self.solutions.as_slice().iter().skip(index) {
+            let value = s.start.solution_value;
+            if value.is_nan() {
+                highest = f64::INFINITY;
+            } else if value > highest {
+                highest = value;
+            }
+            self.highest_values.push(highest);
+        }
+    }
+}
+
 impl<O: SolutionObject> Default for GlobalSolver<'_, O> {
     fn default() -> Self {
         Self::new()
@@ -2254,6 +2308,7 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
 
         // store the output array, execute the solver tree/tree iteration
         std::mem::swap(&mut s.solutions, solutions);
+        s.highest_values.clear();
         s.branches_visited = 0;
         let result = self.solve_branch(&start_branch);
         std::mem::swap(&mut self.solver_mut().solutions, solutions);
@@ -2351,9 +2406,15 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         let mut found_place = false;
         let mut insertion_index = self.solver().solutions.len();
 
-        // for every current solution
+        // for every current solution (not upstream: past those whose value is too far below
+        // this one's for them to be the same or to come after it)
         let num_sols = self.solver().solutions.len();
-        for ii in 0..num_sols {
+        let first = if sort_key == SortKey::ByValueWithParameter && !op.is_plain_maximize() {
+            self.solver_mut().values_before(sol_value)
+        } else {
+            0
+        };
+        for ii in first..num_sols {
             // read in place: a copy per stored solution per insertion cost a memcpy each
             let test = self.solver().solutions.at(ii)?;
 
@@ -2376,7 +2437,9 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
                 if kept.contact != Contact::Crossing {
                     kept.unique = None;
                 }
-                self.solver_mut().solutions.set_at(ii, &kept)?;
+                let s = self.solver_mut();
+                s.solutions.set_at(ii, &kept)?;
+                s.note_value(ii, num_sols);
                 return Ok(());
             }
 
@@ -2505,9 +2568,11 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         if found_place {
             // Insert it
             s.solutions.insert_at(insertion_index, solution, 1);
+            s.note_value(insertion_index, num_sols);
         } else {
             // Just add it to the end
             s.solutions.add(solution);
+            s.note_value(num_sols, num_sols);
         }
 
         // Once done go back and combine sequential solutions
@@ -2987,6 +3052,61 @@ mod tests {
                 &mut sols,
             )
             .unwrap();
+    }
+
+    /// A long list is searched by value: it holds the solutions a comparison with every
+    /// solution leaves, in the same places, duplicates and near values included.
+    #[test]
+    fn a_long_list_is_the_list_every_solution_was_compared_for() {
+        let mut solver: GlobalSolver<'_, Obj> = GlobalSolver::new();
+        solver.set_solver_operation(SolverOperation::Find);
+        let mut whole: Vec<Solution<Obj>> = Vec::new();
+        for i in 0..900_u32 {
+            let near = f64::from(i % 3) * 0.4 * EFF_ZERO_SQRT;
+            // (the last 200 come again, with a value a little off)
+            let i = i % 700;
+            let s = single(
+                f64::from(i * 397 % 160) * 1e-3 + near,
+                f64::from(i * 31 % 47) * 0.02,
+            );
+            solver
+                .add_sorted_solution(&s, SortKey::ByValueWithParameter, true)
+                .unwrap();
+            if whole.len() < 100 {
+                // (ranges are still combined: taken as made)
+                whole = solver.solutions.as_slice().to_vec();
+                continue;
+            }
+            let value = |s: &Solution<Obj>| s.start.solution_value;
+            let param = |s: &Solution<Obj>| s.start.parameters[0];
+            let mut place = whole.len();
+            let mut same = None;
+            for (at, test) in whole.iter().enumerate() {
+                let (pair, kept) = solver.identical_solutions(&s, test).unwrap();
+                if pair == SolutionPairType::Identical {
+                    same = Some((at, kept));
+                    break;
+                }
+                let after = if is_zero(value(test) - value(&s)) {
+                    param(test) > param(&s)
+                } else {
+                    value(test) > value(&s)
+                };
+                if after {
+                    place = at;
+                    break;
+                }
+            }
+            match same {
+                Some((at, Some(PreferredSolution::First))) => whole[at] = s,
+                Some(_) => {}
+                None => whole.insert(place, s),
+            }
+        }
+        assert!(whole.len() > 2 * LONG_LIST && whole.len() < 900);
+        assert_eq!(solver.highest_values.len(), whole.len());
+        let ends = |s: &[Solution<Obj>]| s.iter().map(|s| s.start).collect::<Vec<_>>();
+        assert_eq!(ends(solver.solutions.as_slice()), ends(&whole));
     }
 
     #[test]
