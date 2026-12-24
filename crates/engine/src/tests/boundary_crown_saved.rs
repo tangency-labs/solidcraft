@@ -107,3 +107,24 @@ fn a_flat_narrow_loop_saved_by_0_70_0_opens_with_no_message() {
     assert!((rebuilt - shown).abs() < 1e-6 * shown, "{shown} saved, {rebuilt} rebuilt");
     assert_eq!(s.doc.features.len(), 2, "the sketch and the surface");
 }
+
+/// A dome (crown 0.01) stitched into the hole of a flat 55 x 70 plate, over a 30 x 40 rectangle or
+/// (`-loose`) the narrow loop above with its tolerance of 0.678 mm. The saved model is this build's
+/// shape with the plate's face first; rebuilt, the dome's comes first. The plate holds the dome's
+/// edges, so it was taken for the flat side the dome had been, though the dome lies over its hole.
+/// The shape is the same, so nothing is said and nothing is added to the timeline.
+#[test]
+fn a_dome_in_a_plate_with_its_faces_in_another_order_opens_with_no_message() {
+    for name in ["boundary-crown-in-plate-faces-reordered.sc", "boundary-crown-in-plate-faces-reordered-loose.sc"] {
+        let mut s = opened(name);
+        let first = |s: &mut Session| run(s, "inspect.face_kernel_info", json!({"body": "B", "face": 0}))["kind"].as_str().unwrap().to_owned();
+        assert_eq!(first(&mut s), "plane", "{name}: shown as saved");
+        let shown = area(&mut s);
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{name}: {said:?}");
+        assert_eq!(first(&mut s), "spline", "{name}: rebuilt, in another order");
+        let rebuilt = area(&mut s);
+        assert!((rebuilt - shown).abs() < 1e-6 * shown, "{name}: {shown} saved, {rebuilt} rebuilt");
+        assert_eq!(s.doc.features.len(), 5, "{name}");
+    }
+}

@@ -379,13 +379,17 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
 /// its edges' points (a quarter, half and three quarters along each), put on its surface and
 /// kept when they lie on the face itself; its edges' points when none does.
 fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
-    let rim: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
-    let inside: Vec<[f64; 3]> = on_surface(body, face, edges_of, true)
+    let inside = inside_points(body, face, edges_of, tol);
+    if inside.is_empty() { edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect() } else { inside }
+}
+
+/// [`face_points`], none when none of the points spread over the face lies on it.
+fn inside_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
+    on_surface(body, face, edges_of, true)
         .into_iter()
         .filter_map(|p| body.point_lies_on_face(face, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol).ok().flatten())
         .map(|p| [p.x, p.y, p.z])
-        .collect();
-    if inside.is_empty() { rim } else { inside }
+        .collect()
 }
 
 /// Points spread over face `face`'s surface, exactly: the centre of its edges' points and points
@@ -577,16 +581,19 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     // A face held another way can still bulge between the points looked at (#36318: a narrow bump
     // in a wall): a flat one is measured by itself, whatever its share of the volume.
     let (on_a, on_b) = on.as_ref()?;
-    if bulged(on_a, on_b, tol) {
+    let (_, edges_b) = targets.as_ref()?;
+    if bulged(on_a, (on_b, edges_b.as_slice()), tol) {
         return Some(FOLLOWS_ITS_CURVE.to_string());
     }
     None
 }
 
-/// Whether a spline face of `b` runs along one of `a`'s flat faces, all round its edges, and leaves
-/// its plane by more than `tol` in between ([`FlatSide::left_by`]). A face whose net is not read
-/// cannot tell.
-fn bulged(a: &Target, b: &Target, tol: f64) -> bool {
+/// Whether a spline face of `b` (its faces' edges `edges_b`) was one of `a`'s flat faces and leaves
+/// its plane by more than `tol` between the points looked at ([`FlatSide::left_by`]). The flat face
+/// it was holds its edges and every point spread over it: a plate round a dome, or under it, holds
+/// the edges only. A bump counts wherever it goes, past the flat face's outline too. A face whose
+/// net is not read, or with none of those points on it, cannot tell.
+fn bulged(a: &Target, (b, edges_b): (&Target, &[Vec<usize>]), tol: f64) -> bool {
     let plane = |f: usize| match solidcraft_kernel::face_surface_kind(a.body, f) {
         solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
             Some(FlatSide { normal: normal.vec().into(), point: point.into() })
@@ -594,11 +601,19 @@ fn bulged(a: &Target, b: &Target, tol: f64) -> bool {
         _ => None,
     };
     let near = tol + BASE_TOL;
+    // (a loose tolerance would take a low dome's points for the plate's)
+    let close = tol.min(SNUG);
     (0..b.members).filter(|f| !analytic(b.body, *f)).any(|f| {
         let Some(marks) = b.samples.get(f).filter(|marks| !marks.is_empty()) else { return false };
-        // The flat face it was: every edge point of the spline is on it.
-        let mut beside = marks.last().map(|mark| a.near(*mark)).unwrap_or_default().into_iter().chain([f]);
-        let Some(was) = beside.find_map(|m| plane(m).filter(|was| was.holds(marks, near))) else { return false };
+        // The flat faces every edge point of the spline is on the plane of, and of them the one it was.
+        let beside = marks.last().map(|mark| a.near(*mark)).unwrap_or_default().into_iter().chain([f]);
+        let flat: Vec<(usize, FlatSide)> = beside.filter_map(|m| Some((m, plane(m).filter(|was| was.holds(marks, near))?))).collect();
+        if flat.is_empty() {
+            return false;
+        }
+        let inside = inside_points(b.body, f, edges_b, close);
+        let covers = |m: usize| !inside.is_empty() && inside.iter().all(|p| a.query.face_contains(m, (*p).into(), close + BASE_TOL));
+        let Some((_, was)) = flat.into_iter().find(|(m, _)| covers(*m)) else { return false };
         let Ok(net) = solidcraft_kernel::nets::face_net(b.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
         let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
         // (only what lies inside the face's loops is the face)
@@ -2151,36 +2166,71 @@ mod tests {
         assert!(solves <= 2 * probes, "{solves} solves for {probes} points");
     }
 
-    /// A Boundary Surface through four lines with an inward corner, its curves listed from `first`,
-    /// raised by `crown`. Listed from the first line its edges state a tolerance of 0.678 mm.
-    fn narrow_crown(first: usize, crown: f64) -> Session {
+    /// A Boundary Surface through four lines with an inward corner, raised by `crown`, whose edges
+    /// state a tolerance of 0.678 mm, stitched to a flat plate that runs on under it: the plate's
+    /// face first, or the dome's.
+    fn dome_on_plate(crown: f64, plate_first: bool) -> Session {
         let mut s = Session::default();
-        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
-        let corners = [[0.0, 0.0], [29.18519, 50.48365], [12.39874, 31.77571], [0.30116, 20.51877]];
-        for k in 0..4 {
-            s.execute("sketch.line", &json!({"points": [corners[k], corners[(k + 1) % 4]]})).unwrap();
-        }
-        s.execute("sketch.finish", &json!({})).unwrap();
-        let curves: Vec<String> = (0..4).map(|k| format!("l{}", (first + k) % 4 + 1)).collect();
-        s.execute("surface.boundary", &json!({"sketch": "S", "curves": curves, "crown": crown, "body_name": "B"})).unwrap();
+        let mut sketch = |name: &str, corners: [[f64; 2]; 4]| {
+            s.execute("sketch.create", &json!({"plane": "XY", "name": name})).unwrap();
+            for k in 0..4 {
+                s.execute("sketch.line", &json!({"points": [corners[k], corners[(k + 1) % 4]]})).unwrap();
+            }
+            s.execute("sketch.finish", &json!({})).unwrap();
+        };
+        sketch("S", [[0.0, 0.0], [29.18519, 50.48365], [12.39874, 31.77571], [0.30116, 20.51877]]);
+        sketch("O", [[-10.0, -10.0], [45.0, -10.0], [45.0, 60.0], [-10.0, 60.0]]);
+        s.execute("surface.patch", &json!({"sketch": "O", "body_name": "Plate"})).unwrap();
+        s.execute("surface.boundary", &json!({"sketch": "S", "curves": ["l1", "l2", "l3", "l4"], "crown": crown, "body_name": "Dome"})).unwrap();
+        let bodies = if plate_first { ["Plate", "Dome"] } else { ["Dome", "Plate"] };
+        s.execute("surface.stitch", &json!({"bodies": bodies})).unwrap();
         s
     }
 
     /// A loose tolerance hides no change of a face whose edges lie where they were (#38810), and
     /// makes none up. A dome is `crown` times the loop's size high, so a crown of 0.022 for 0.02
     /// raises its middle by a tenth, about 0.12 mm: far less than the 0.678 mm the edges state, and
-    /// with too little area to tell. The loop listed from another of its lines is the same dome, its
-    /// edges in another order.
+    /// with too little area to tell. With the two faces in another order the shape is the same, and
+    /// the finer comparison is asked: each face has the other's surface in its place. The plate
+    /// under the dome holds the dome's edges, but was never the dome's face.
     #[test]
     fn a_loose_tolerance_hides_no_changed_face_and_makes_none_up() {
-        let (was, turned, higher) = (narrow_crown(0, 0.02), narrow_crown(1, 0.02), narrow_crown(0, 0.022));
-        let states = [&was, &turned, &higher].map(|s| s.model.state());
-        let [was, turned, higher] = [0, 1, 2].map(|k| states[k].body("B").unwrap());
+        let states = [(0.02, true), (0.02, false), (0.022, true)].map(|(crown, plate_first)| dome_on_plate(crown, plate_first).model.state());
+        let [was, turned, higher] = states.each_ref().map(|state| {
+            assert_eq!(state.bodies.len(), 1);
+            &state.bodies[0]
+        });
         assert!(super::body_tolerance(&was.body) > 0.1, "a loose tolerance: {}", super::body_tolerance(&was.body));
-        assert_eq!(difference(was, Some(turned)), None, "the same dome");
-        assert_eq!(difference(turned, Some(was)), None, "the same dome");
+        for (x, y) in [(was, turned), (turned, was), (was, higher)] {
+            assert!(super::edges_meet(&x.body, &y.body), "the finer comparison is asked");
+        }
+        assert_eq!(difference(was, Some(turned)), None, "the same shape");
+        assert_eq!(difference(turned, Some(was)), None, "the same shape");
         let why = difference(was, Some(higher)).expect("a higher dome");
         assert!(why.starts_with("its face through"), "{why}");
+    }
+
+    /// A block 8 x 4 x 10 whose top side is a straight line, or a control point spline along it whose
+    /// point 198 of 201 is raised 0.3 and pulled 0.3 past the side's end: the bump runs on over the
+    /// flat side's outline, and the flat side is still what it was.
+    #[test]
+    fn a_bump_past_the_flat_sides_outline_is_still_found() {
+        let block = |command: &str, top: serde_json::Value| {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+            for points in [[[8, 0], [8, -4]], [[8, -4], [0, -4]], [[0, -4], [0, 0]]] {
+                s.execute("sketch.line", &json!({"points": points})).unwrap();
+            }
+            s.execute(command, &json!({"points": top})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": "S", "distance": 10, "body_name": "Block"})).unwrap();
+            s.model.state()
+        };
+        let mut points: Vec<[f64; 2]> = (0..=200).map(|i| [0.04 * f64::from(i), 0.0]).collect();
+        points[198] = [8.3, 0.3];
+        let (flat, bumped) = (block("sketch.line", json!([[0, 0], [8, 0]])), block("sketch.spline.control_point", json!(points)));
+        let why = difference(flat.body("Block").unwrap(), bumped.body("Block")).expect("a bump");
+        assert!(why.starts_with(super::FOLLOWS_ITS_CURVE), "{why}");
     }
 
     /// Manual timing up to about 2000 reordered faces (44 x 44 holes): `cargo test --profile ci -p solidcraft-engine
