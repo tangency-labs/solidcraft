@@ -2640,7 +2640,7 @@ impl Dialog {
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
-                || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
@@ -5979,6 +5979,14 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         _ => None,
     };
     let mut paths = occurrence_paths(s, sels(d, 0));
+    let matching = crate::dialogs_align::frames::enabled(d);
+    if matching
+        && paths.is_empty()
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && !path.is_empty()
+    {
+        paths.push(path);
+    }
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
         // In Assemble mode the placement a drag on it moves, under the Drag choice: on
@@ -5989,6 +5997,12 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
             crate::occurrence_drag::placement_of(app, &body)
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
+    }
+    if matching
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && paths.iter().any(|m| path.starts_with(m))
+    {
+        return Err(tr!("ui.align_faces_same_part").into());
     }
     if let Some(target) = body_of(2)
         && paths.iter().any(|path| crate::occurrence_drag::moving_bodies(app, path, &[]).binary_search(&target).is_ok())
@@ -11575,6 +11589,10 @@ fn exact_regions(d: &Dialog, cmds: &mut [(String, Value)]) {
 /// The commands the live preview runs: OK's, with a joint's motion while it animates, and a
 /// component Move/Copy moves by its placement drawn as its bodies moved.
 pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(d) && d.awaiting_pick {
+        // Uncover the original part while its From direction (or a new target under the moved part) is being picked.
+        return Ok(Vec::new());
+    }
     if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some()) {
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
@@ -13485,6 +13503,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
         for (k, v) in &d.extra {
+            // The ordinary Align snap choices stay in the form while both sides are frames.
+            if matches!(k.as_str(), "from_snap" | "to_snap") && crate::dialogs_align::frames::enabled(d) {
+                continue;
+            }
             if cmd == "solid.pattern.rectangular" && !pattern_extra_applies(d, k) {
                 continue;
             }
