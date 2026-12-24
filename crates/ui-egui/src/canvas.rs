@@ -4720,16 +4720,20 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
 
 /// Plane at Angle from one sketch line (#17274): the plane it turns from and the axis it turns
 /// about, read as the saved plane reads them (`PlaneRef::from_one_line`): at 0 degrees the plane
-/// goes through the line square to the line's sketch, and it turns about the line, pointing as
-/// a model edge does.
-fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
+/// goes through the line square to the line's sketch, and it turns about the line, the way an
+/// edited plane keeps on it (#38476), else pointing as a model edge does.
+pub(crate) fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
     use solidcraft_engine::doc::construct::{GeoRef, model_axis_in, sketch_line_plane};
     let pick = d.inputs.get(1)?.items.first()?;
     let Sel::SketchCurve { id, sketch } = pick else { return None };
     let sketch = sketch.or_else(|| crate::dialogs::picks_sketch(app, std::slice::from_ref(pick), None))?;
     let st = crate::open_meshing::session_world(&app.session);
     let line = GeoRef::SketchCurve { sketch, curve: id.clone() };
-    let axis = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let (origin, dir) = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let axis = match crate::dialogs::axis_of(app, pick) {
+        Some((_, drawn)) => (origin, crate::dialogs::turning_dir(app, d, pick, drawn)),
+        None => (origin, dir),
+    };
     let square = solidcraft_engine::doc::PlaneRef::Perpendicular { plane: Box::new(sketch_line_plane(&st, &line).ok()?), line: Box::new(line) };
     let base = app.session.doc.resolve_plane_in(&Default::default(), &square, 0, 0, Some(&st)).ok()?;
     Some((base, axis))
