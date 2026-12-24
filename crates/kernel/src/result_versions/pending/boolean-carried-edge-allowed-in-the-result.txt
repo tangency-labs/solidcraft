@@ -1,0 +1,1 @@
+boolean: a Boolean whose result has an edge wider than its tolerance allows, up to twice the width a part brought, raises that tolerance to allow it, so a part whose edges lie off their faces is cut, joined and intersected where that was refused (#38224)

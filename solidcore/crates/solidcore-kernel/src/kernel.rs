@@ -333,12 +333,6 @@ pub struct Caches {
     /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
     /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
     pub(crate) refit_loose_trims: Cell<bool>,
-    /// Not upstream (tangency-labs/solidcraft#38224): the edge tolerance the check refuses in
-    /// the result of the boolean that runs ([`Kernel::with_result_edge_limit`]), infinite
-    /// elsewhere. A UV trim built now does not raise an edge to it where the tolerance the edge
-    /// has is proved to cover the trim (`topology::edgeuse::p3::trim_raise_distance`). A
-    /// [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
-    pub(crate) result_edge_limit: Cell<f64>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -394,7 +388,6 @@ impl Default for Caches {
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
-            result_edge_limit: Cell::new(f64::INFINITY),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -414,7 +407,6 @@ impl Caches {
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
-            result_edge_limit: Cell::new(self.result_edge_limit.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -2936,7 +2928,6 @@ impl Kernel {
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
-                result_edge_limit: Cell::new(k.caches.result_edge_limit.get()),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -3167,20 +3158,6 @@ impl Kernel {
         let held = self.caches.refit_loose_trims.replace(true);
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
-        out
-    }
-
-    /// Runs `f` as a boolean runs whose result refuses an edge tolerance of `limit` or more
-    /// ([`Caches::result_edge_limit`]), then restores the previous limit, whether `f` returns a
-    /// value or an error (tangency-labs/solidcraft#38224).
-    pub(crate) fn with_result_edge_limit<T>(
-        &mut self,
-        limit: f64,
-        f: impl FnOnce(&mut Kernel) -> T,
-    ) -> T {
-        let held = self.caches.result_edge_limit.replace(limit);
-        let out = f(self);
-        self.caches.result_edge_limit.set(held);
         out
     }
 

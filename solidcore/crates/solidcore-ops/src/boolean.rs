@@ -94,9 +94,7 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// ([`shrink_folded_faces`]): a sweep round a bend tighter than its profile folds through
 /// itself on the side towards the bend, and a cut that keeps only the wall's other side (its
 /// fold outside the body it cuts, inside a hole or in open space) then keeps a surface that
-/// does not fold. Faces whose surfaces pass are left alone. Then the result's tolerance is raised
-/// to allow the edges an operand brought ([`CarriedTolerance::cover_edges`]), so that their
-/// vertices can grow as wide as they need, and the tolerance update runs
+/// does not fold. Faces whose surfaces pass are left alone. Then the tolerance update
 /// ([`update_tolerances_after_boolean`]): a vertex a grazing cut left wider than the check
 /// allows is centred on its edges' ends, then marginal edge/vertex, vertex/face and edge/face
 /// gaps are covered by growing tolerances. Only a vertex wider than the check allows moves;
@@ -104,10 +102,10 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 /// Last, a tolerance `carried` in by an operand is made one the result's own allows
-/// ([`CarriedTolerance::cover`]).
+/// ([`CarriedTolerance::cover`]). A result that is no operand of a further union then gets
+/// [`CarriedTolerance::allow_edges`].
 fn after_boolean(k: &mut Kernel, r: &mut Brep, carried: CarriedTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
-    carried.cover_edges(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     carried.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
@@ -473,6 +471,7 @@ fn union_pair(
     let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
+    carried.allow_edges(k, &mut r)?;
     let done = finished(k, r, expect, contract)?;
     Ok(held.refute(k, done))
 }
@@ -490,6 +489,7 @@ fn union_pair_constrained(
     let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
+    carried.allow_edges(k, &mut r)?;
     let done = finished(k, r, expect, contract)?;
     Ok(held.refute(k, done))
 }
@@ -617,6 +617,7 @@ fn finish_or_refute_empty(
         Err(e) => return Err(e),
     };
     after_boolean(k, &mut r, carried)?;
+    carried.allow_edges(k, &mut r)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
             Some(at) => Done::Refused(Error::ToolMissed { at }),
@@ -945,7 +946,8 @@ fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
 }
 
 /// [`union_all`] under `contract`. Each pairwise result gets [`after_boolean`]'s update as
-/// it is made, so a later level unions repaired operands.
+/// it is made, so a later level unions repaired operands; the last gets
+/// [`CarriedTolerance::allow_edges`] where a pair took a boolean.
 ///
 /// # Errors
 /// As [`union_all`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] too for a result of
@@ -968,6 +970,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
             }
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
+        let carried = CarriedTolerance::of(&breps)?;
         let booleans = AtomicBool::new(false);
         let done = match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
@@ -975,6 +978,9 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
             })
         })? {
             Some(mut r) => {
+                if booleans.load(Ordering::Relaxed) {
+                    carried.allow_edges(k, &mut r)?;
+                }
                 // a pairwise boolean can build geometry the check refuses (#26689), which the
                 // topology tests of `Contract::Closed` let through
                 if contract == Contract::Closed
@@ -1781,11 +1787,15 @@ mod tests {
 
     /// A 20 mm cube whose edges bow 0.0363, 0.02 or 0.006 mm off a face, each just covered by
     /// its own tolerance, stands with one corner 12 x 11 x 10 mm deep in a 20 mm box: box less
-    /// cube 8000 - 1320 = 6680, both 1320, either 8000 + 8000 - 1320 = 14680. The boolean built a
-    /// trim on each edge and raised it to twice its gap, past what the box's 2e-5 (and at 0.0363
-    /// the cube's 1e-4) allows, and the check refused the result
-    /// (tangency-labs/solidcraft#38224). No edge comes out wider than it went in. (With the cube
-    /// first, its own tolerance allows the raise of the two smaller bows, which stays.)
+    /// cube 8000 - 1320 = 6680, both 1320, either 8000 + 8000 - 1320 = 14680. A trim built on an
+    /// edge raises it to twice its gap, past what the box's 2e-5 (and at 0.0363 the cube's 1e-4)
+    /// allows, and the check refused the result (tangency-labs/solidcraft#38224). The result's
+    /// tolerance now allows that edge.
+    ///
+    /// No edge comes out wider than twice what it went in with: its width going in is a
+    /// thousandth over its gap (`2.002 bow` in a record, which holds twice the kernel's
+    /// tolerance), and a trim raises it to twice the gap, `4 bow` in a record, once; the next
+    /// trim finds that wide enough.
     ///
     /// Bound on the volume: a bow moves a face's outline by `bow` at most, so the areas of the
     /// faces across one axis by `bow` times the length of the edges round them, and the volume by
@@ -1793,7 +1803,7 @@ mod tests {
     /// its own, 240 long, and as much again for the crossing; the result is 30 long at most:
     /// `480 x 30 = 14400` bows. For the shared corner, `4 x (12 + 11 + 10) x 12 = 1584` bows.
     #[test]
-    fn an_edge_that_covers_its_gap_is_no_wider_after_a_boolean() {
+    fn an_edge_that_covers_its_gap_is_allowed_twice_its_width_after_a_boolean() {
         use BooleanOp::{Intersect, Subtract, Union};
         all_fixes();
         let block = || make_box([0.0; 3], [20.0; 3]).unwrap();
@@ -1833,11 +1843,19 @@ mod tests {
             let v = r.volume(1e-6).unwrap();
             let (record, _) = r.to_record().unwrap();
             let widest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
-            if check.failures > 0 || (v - volume).abs() > within * bow || widest > 2.003 * bow {
+            if check.failures > 0 || (v - volume).abs() > within * bow || widest > 2.0 * 2.002 * bow
+            {
                 wrong.push(format!("{what}: {v}, widest edge {widest}, {check}"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // a union of a list, whose pairs' results are one another's operands
+        let part = cube_with_bowed_edges([8.0, 9.0, 10.0], 0.0363);
+        let all = union_all(vec![block(), part]).unwrap();
+        let check = all.check(CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "{check}");
+        let v = all.volume(1e-6).unwrap();
+        assert!((v - 14680.0).abs() < 14400.0 * 0.0363, "{v}");
     }
 
     /// The vertices of a record as points, sorted, with their tolerances.

@@ -1303,11 +1303,7 @@ fn run_merge_boolean_with_driver(
     // (not upstream, tangency-labs/solidcraft#26422) the trims the boolean rebuilds on loose
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
-    // (not upstream, tangency-labs/solidcraft#38224) the result has the first operand's
-    // tolerance: an edge that covers its trims is not raised past what that allows
-    // (`Caches::result_edge_limit`)
-    let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * first_zone;
-    let attempt = |k: &mut Kernel| {
+    scope.kernel.with_loose_trim_refit(|k| {
         // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
         // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
         // runs once more with a curve meeting such a vertex only within half its tolerance of
@@ -1336,10 +1332,7 @@ fn run_merge_boolean_with_driver(
             Err(again) if !stopped(&again) => Err(error),
             built_or_stopped => built_or_stopped,
         }
-    };
-    scope
-        .kernel
-        .with_result_edge_limit(limit, |k| k.with_loose_trim_refit(attempt))
+    })
 }
 
 /// Copies of the operands and of the driver for a second try with
