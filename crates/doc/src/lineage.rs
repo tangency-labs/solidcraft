@@ -230,6 +230,32 @@ impl Lineage {
             .collect()
     }
 
+    /// The names (without piece qualifiers) of the faces of the bodies `names` of the model `before`
+    /// the feature that the body this is the lineage of holds, in whole or in part. Read from the
+    /// history alone, through every stage: a pattern has one for each copy.
+    fn faces_held(&self, names: &std::collections::BTreeSet<String>, before: &crate::ModelState) -> std::collections::BTreeSet<String> {
+        let mut found = std::collections::BTreeSet::new();
+        let mut open: Vec<(&Lineage, usize)> = (0..self.history.faces.len()).map(|face| (self, face)).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some((lineage, face)) = open.pop() {
+            if !seen.insert((std::ptr::from_ref(lineage), face)) {
+                continue;
+            }
+            for origin in lineage.history.faces.get(face).map(|f| f.origins.as_slice()).unwrap_or_default() {
+                let FaceOrigin::Face { operand, face } = *origin else { continue };
+                match lineage.operands.get(operand).map(Arc::as_ref) {
+                    Some(Operand::Stage(stage)) => open.push((&stage.lineage, face)),
+                    Some(Operand::Body(name)) if names.contains(name) => {
+                        let named = before.body(name).map(crate::naming::face_names);
+                        found.extend(named.and_then(|n| n.get(face).map(|n| crate::naming::strip_piece(n).to_string())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
     /// `tool`, a body the feature built whose faces have no role, with its faces and its edges: a
     /// cut by it reports where its edges went, and a lineage without them could not take that in,
     /// leaving the whole result to be named from geometry (a modelled Thread, #18460).
@@ -1663,12 +1689,18 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// A cut made since #29302 (`Feature::name_kept_by`) that first splits one body puts its largest
 /// piece first, then the piece its record names, so the name stays on the main part; one that
 /// first splits several bodies, or one of several bodies one feature made, keeps the face order.
+///
+/// A join that keeps pieces of one body apart (`Touching::Separate`) follows the same rule among
+/// the pieces that hold faces of the body (#37253): the largest keeps the name, then the piece its
+/// record names by one of those faces. The bodies it merges that were kept apart before
+/// ([`kept_apart`]) are that one body: their faces are all its faces, and they count once.
 /// Returns what the session stores in a record still empty: the body's feature and the key of the piece that kept the name, nothing for the
 /// face order (`Some([])`), or `None` when the cut split no body it can say either of.
 /// `origin` is the feature that made them, for naming their faces.
 pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>) -> Option<Vec<(u64, String)>> {
     let mut kept_by = Vec::new();
-    let record = origin.feature.name_kept_by.as_deref().filter(|_| crate::names_pieces_by_size(&origin.feature));
+    let record = origin.feature.name_kept_by.as_deref().filter(|_| crate::records_kept_piece(&origin.feature));
+    let cuts = crate::names_pieces_by_size(&origin.feature);
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
@@ -1682,8 +1714,12 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             None => families.push((key, vec![i])),
         }
     }
+    let mut families: Vec<Vec<usize>> = families.into_iter().map(|(_, members)| members).collect();
+    if record.is_some() {
+        gather_separated(bodies, origin.feature.id, &mut families);
+    }
     let mut prepared: Vec<Prepared> = Vec::new();
-    for (_, members) in families.into_iter().filter(|(_, m)| m.len() > 1) {
+    for members in families.into_iter().filter(|m| m.len() > 1) {
         let feature = members.first().and_then(|i| bodies.get(*i)).map(|b| b.feature);
         // A cut's pieces past the first belong to the cut itself (#10123), so its family spans
         // two features: the piece that kept the body's name comes from the body's own feature
@@ -1700,8 +1736,31 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
         keys.sort();
-        let source = source_body(bodies, &members, &origin.before).map(|b| b.feature);
-        prepared.push(Prepared { members, had, keys, source });
+        let was = source_body(bodies, &members, &origin.before);
+        let source = was.map(|b| b.feature);
+        let joined =
+            members.iter().filter_map(|i| bodies.get(*i)).any(|b| b.separated_from.as_ref().is_some_and(|(_, join)| *join == origin.feature.id));
+        // Only for a feature with a record: the face order above stays as older designs have it.
+        let whole = was.filter(|_| joined && record.is_some());
+        let apart = whole.map(|source| kept_apart(source, &origin.before)).unwrap_or_default();
+        let had = match (whole, had) {
+            (Some(source), Some(_)) => Some(
+                origin
+                    .before
+                    .bodies
+                    .iter()
+                    .filter(|b| b.feature == source.feature && apart.contains(&b.name))
+                    .flat_map(|b| crate::naming::face_names(b).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect::<Vec<_>>())
+                    .collect(),
+            ),
+            (_, had) => had,
+        };
+        let own: Vec<std::collections::BTreeSet<String>> = match had.as_ref().filter(|_| whole.is_some()) {
+            Some(had) => keys.iter().filter_map(|(_, i)| bodies.get(*i)).map(|b| faces_of_body(b, had, &apart, origin)).collect(),
+            None => Vec::new(),
+        };
+        let held = (0..keys.len()).filter(|at| !joined || own.get(*at).is_some_and(|faces| !faces.is_empty())).collect();
+        prepared.push(Prepared { members, had, keys, source, own, held, apart, joined, cuts });
     }
     // Which piece of each family takes the body's name: the largest when the cut first splits one
     // body, then the one the record names.
@@ -1712,10 +1771,11 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             [f] => match prepared.get(*f) {
                 // A body of a feature that made others too: a later split of one of those would
                 // carry the same keys, so the record could not tell them apart.
-                Some(p) if origin.before.bodies.iter().filter(|b| Some(b.feature) == p.source).count() > 1 => true,
+                Some(p) if p.bodies_of_source(&origin.before) > 1 => true,
                 Some(p) => {
                     if let Some(slot) = chosen.get_mut(*f) {
-                        *slot = largest_piece(bodies, &p.keys, &origin.feature.name);
+                        let of_body: Vec<(PieceKey, usize)> = p.held.iter().filter_map(|at| p.keys.get(*at).cloned()).collect();
+                        *slot = largest_piece(bodies, &of_body, &origin.feature.name).and_then(|k| p.held.get(k).copied());
                     }
                     false
                 }
@@ -1723,20 +1783,24 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             },
             several => several.len() > 1,
         },
-        Some([entry]) => {
-            if let Some((f, at)) = recorded_piece(bodies, &prepared, entry, origin)
-                && let Some(slot) = chosen.get_mut(f)
-            {
-                *slot = Some(at);
+        // One entry for each body split: several only in a design an older build saved.
+        Some(entries) => {
+            for entry in entries {
+                if let Some((f, at)) = recorded_piece(bodies, &prepared, entry, origin)
+                    && let Some(slot) = chosen.get_mut(f)
+                {
+                    *slot = Some(at);
+                }
             }
             false
         }
-        _ => false,
+        None => false,
     };
-    for (Prepared { members, mut keys, source, .. }, at) in prepared.into_iter().zip(chosen) {
-        if let Some(ahead) = at.and_then(|at| keys.get_mut(..=at)) {
+    for (Prepared { members, mut keys, source, own, joined, .. }, at) in prepared.into_iter().zip(chosen) {
+        if let Some((at, ahead)) = at.and_then(|at| keys.get_mut(..=at).map(|ahead| (at, ahead))) {
             ahead.rotate_right(1);
-            kept_by.extend(source.zip(keys.first().and_then(|((_, made, _), _)| made.clone())));
+            let key = if joined { own_face(&own, at) } else { keys.first().and_then(|((_, made, _), _)| made.clone()) };
+            kept_by.extend(source.zip(key));
         }
         // A name moves with the feature it belongs to: in a cut's family the first name is the
         // cut body's own feature's and the rest are the cut's, and `body.rename` stores a name in
@@ -1773,6 +1837,25 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
     if face_order { Some(Vec::new()) } else { (!kept_by.is_empty()).then_some(kept_by) }
 }
 
+/// Puts each body that `feature` split off because it only touched the rest
+/// (`ModelBody::separated_from`) into the family of the body it was split off (#37253). A pattern
+/// joins copy by copy: one copy's join splits the piece off, and a later copy that doesn't meet
+/// the piece makes the rest again, so the two no longer come from one stage of the record.
+fn gather_separated(bodies: &[crate::ModelBody], feature: u64, families: &mut Vec<Vec<usize>>) {
+    for (i, b) in bodies.iter().enumerate() {
+        let Some((parent, _)) = b.separated_from.as_ref().filter(|(_, join)| *join == feature) else { continue };
+        let Some(rest) = bodies.iter().position(|b| b.name == *parent).filter(|rest| *rest != i) else { continue };
+        let (mut family, others): (Vec<Vec<usize>>, Vec<Vec<usize>>) =
+            std::mem::take(families).into_iter().partition(|members| members.contains(&i) || members.contains(&rest));
+        family.push(vec![rest, i]);
+        let mut members = family.concat();
+        members.sort_unstable();
+        members.dedup();
+        *families = others;
+        families.push(members);
+    }
+}
+
 /// How much smaller than the largest piece a piece may be and still count as it ([`largest_piece`]):
 /// equal pieces' volumes differ in their last digits, and the first in face order should keep the name.
 const SAME_SIZE: f64 = 1e-6;
@@ -1789,19 +1872,144 @@ fn largest_piece(bodies: &[crate::ModelBody], keys: &[(PieceKey, usize)], what: 
 
 /// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in
 /// `bodies`, the faces the body had before the feature (`None`: not known), the pieces' keys in
-/// face order, and the feature that made the body (`None`: not known).
+/// face order, the feature that made the body (`None`: not known), the pieces that can keep its
+/// name, and what split it.
 struct Prepared {
     members: Vec<usize>,
     had: Option<std::collections::BTreeSet<String>>,
     keys: Vec<(PieceKey, usize)>,
     source: Option<u64>,
+    /// For a join with a record, what [`faces_of_body`] gives each piece, as `keys` lists them;
+    /// else empty.
+    own: Vec<std::collections::BTreeSet<String>>,
+    /// The places in `keys` of the pieces that hold faces of the body, for a join; else all.
+    held: Vec<usize>,
+    /// The names of the bodies before the feature that are one body kept apart ([`kept_apart`]),
+    /// for a join with a record; else none.
+    apart: std::collections::BTreeSet<String>,
+    /// The feature kept these pieces apart as bodies that only touch.
+    joined: bool,
+    /// The feature is a cut or a hole.
+    cuts: bool,
 }
 
 impl Prepared {
-    /// Whether every piece holds faces of the body and faces the feature cut on it, so that one
-    /// of them can be told to keep the body's name.
+    /// Whether one of the pieces can be told to keep the body's name: for a cut, every piece
+    /// holds faces of the body and faces the cut made on it; for a join that keeps pieces apart,
+    /// two or more hold faces of the body.
     fn eligible(&self) -> bool {
-        self.source.is_some() && self.keys.iter().all(|((outside, made, _), _)| !outside && made.is_some())
+        self.source.is_some()
+            && if self.joined {
+                self.had.is_some() && self.held.len() > 1
+            } else {
+                self.cuts && self.keys.iter().all(|((outside, made, _), _)| !outside && made.is_some())
+            }
+    }
+
+    /// How many bodies the body's feature had in `before`, those kept apart counted as one.
+    fn bodies_of_source(&self, before: &crate::ModelState) -> usize {
+        let others = before.bodies.iter().filter(|b| Some(b.feature) == self.source && !self.apart.contains(&b.name)).count();
+        others + usize::from(!self.apart.is_empty())
+    }
+}
+
+/// The names of the bodies of `before` that are one body with `source`, kept apart because they
+/// only touch: those separated from it, those it was separated from, and theirs in turn
+/// (`ModelBody::separated_from`).
+fn kept_apart(source: &crate::ModelBody, before: &crate::ModelState) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::from([source.name.clone()]);
+    loop {
+        let found = names.len();
+        for b in before.bodies.iter().filter(|b| b.feature == source.feature) {
+            let Some((parent, _)) = &b.separated_from else { continue };
+            if names.contains(parent) {
+                names.insert(b.name.clone());
+            }
+            if names.contains(&b.name) {
+                names.insert(parent.clone());
+            }
+        }
+        if names.len() == found {
+            return names;
+        }
+    }
+}
+
+/// The names (without piece qualifiers) of the faces piece `b` holds of the body it was split from,
+/// as they were before the feature: `apart` names that body and those kept apart from it, `had`
+/// their faces. The names `b`'s faces have now do not tell: once the body a pattern copies is gone,
+/// they come from the display mesh, and with some counts all of them are named as a copy's
+/// (`F1:bottom@F7.7`). They are read only for a piece without a history.
+fn faces_of_body(
+    b: &crate::ModelBody,
+    had: &std::collections::BTreeSet<String>,
+    apart: &std::collections::BTreeSet<String>,
+    origin: &Arc<crate::naming::NamingOrigin>,
+) -> std::collections::BTreeSet<String> {
+    match b.lineage() {
+        Some(lineage) => lineage.faces_held(apart, &origin.before),
+        None => named_faces(b, origin).iter().map(|n| crate::naming::strip_piece(n)).filter(|n| had.contains(*n)).map(str::to_string).collect(),
+    }
+}
+
+/// What a join records of the piece at place `at` of `own`: the least face name the body had that
+/// only this piece holds.
+fn own_face(own: &[std::collections::BTreeSet<String>], at: usize) -> Option<String> {
+    let others = |face: &String| own.iter().enumerate().any(|(k, faces)| k != at && faces.contains(face));
+    own.get(at)?.iter().find(|face| !others(face)).cloned()
+}
+
+/// A body that a join of a feature split into pieces it keeps apart.
+#[derive(Clone, Debug)]
+pub struct SplitBody {
+    /// The feature that made the body.
+    pub source: u64,
+    /// The pieces' names in their order, the body's own first, each with what
+    /// [`crate::Feature::name_kept_by`] records to have it keep the body's name: the least face
+    /// name the body had that only this piece holds, if there is one.
+    pub pieces: Vec<(String, Option<String>)>,
+}
+
+impl crate::ModelState {
+    /// The bodies the joins of `feature` split into pieces, in this state, the one just after it.
+    /// Empty where the state was not evaluated here (a saved model keeps no history).
+    pub fn bodies_split_by_join(&self, feature: u64) -> Vec<SplitBody> {
+        let mut stages: Vec<(*const Operand, Vec<usize>)> = Vec::new();
+        for (i, b) in self.bodies.iter().enumerate() {
+            if b.names.origin.as_ref().is_none_or(|o| o.feature.id != feature) {
+                continue;
+            }
+            let Some(lineage) = b.names.lineage() else { continue };
+            let [whole] = lineage.operands.as_slice() else { continue };
+            if !matches!(whole.as_ref(), Operand::Stage(_)) {
+                continue;
+            }
+            match stages.iter_mut().find(|(k, _)| *k == Arc::as_ptr(whole)) {
+                Some((_, members)) => members.push(i),
+                None => stages.push((Arc::as_ptr(whole), vec![i])),
+            }
+        }
+        let mut families: Vec<Vec<usize>> = stages.into_iter().map(|(_, members)| members).collect();
+        gather_separated(&self.bodies, feature, &mut families);
+        let mut out = Vec::new();
+        for members in families {
+            let members: Vec<&crate::ModelBody> = members.iter().filter_map(|i| self.bodies.get(*i)).collect();
+            let Some(origin) = members.iter().find_map(|b| b.names.origin.as_ref().filter(|o| o.feature.id == feature)) else { continue };
+            if members.len() < 2 || !members.iter().any(|b| b.separated_from.as_ref().is_some_and(|(_, join)| *join == feature)) {
+                continue;
+            }
+            let family = || members.iter();
+            let was = family().find_map(|b| b.split_from.as_deref().and_then(|n| origin.before.body(n)));
+            let Some(was) = was.or_else(|| family().find_map(|b| origin.before.body(&b.name))) else { continue };
+            let apart = kept_apart(was, &origin.before);
+            let own: Vec<_> =
+                members.iter().map(|b| b.names.lineage().map(|lineage| lineage.faces_held(&apart, &origin.before)).unwrap_or_default()).collect();
+            out.push(SplitBody {
+                source: was.feature,
+                pieces: members.iter().enumerate().map(|(at, b)| (b.name.clone(), own_face(&own, at))).collect(),
+            });
+        }
+        out
     }
 }
 
@@ -1817,10 +2025,23 @@ fn recorded_piece(
     origin: &Arc<crate::naming::NamingOrigin>,
 ) -> Option<(usize, usize)> {
     let of_body = || families.iter().enumerate().filter(|(_, p)| p.source == Some(*id) && p.eligible());
-    let held: Vec<(usize, usize)> =
-        of_body().filter_map(|(f, p)| p.keys.iter().position(|((_, made, _), _)| made.as_ref() == Some(key)).map(|at| (f, at))).collect();
+    let held: Vec<(usize, usize)> = of_body()
+        .filter_map(|(f, p)| {
+            let at = if p.joined {
+                // A face name the body had, held by one piece only.
+                let mut with = p.own.iter().enumerate().filter(|(_, faces)| faces.contains(key)).map(|(at, _)| at);
+                match (with.next(), with.next()) {
+                    (Some(at), None) => Some(at),
+                    _ => None,
+                }
+            } else {
+                p.keys.iter().position(|((_, made, _), _)| made.as_ref() == Some(key))
+            };
+            at.map(|at| (f, at))
+        })
+        .collect();
     let found = match held.is_empty() {
-        true => of_body().filter_map(|(f, p)| stem_piece(bodies, p, key, origin).map(|at| (f, at))).collect(),
+        true => of_body().filter(|(_, p)| !p.joined).filter_map(|(f, p)| stem_piece(bodies, p, key, origin).map(|at| (f, at))).collect(),
         false => held,
     };
     match found.as_slice() {

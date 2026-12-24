@@ -1,6 +1,6 @@
 //! How far a point lies from a triangle mesh: a box hierarchy over the triangles and the closest
-//! point of a triangle. The hierarchy is display only: a level's error says how coarse it is
-//! drawn, and [`MeshDistance`] serves previews; neither decides anything a model depends on.
+//! point of a triangle. A display level's error says how coarse it is drawn. [`MeshDistance`]
+//! serves previews and native mesh bodies whose triangles are their geometry.
 //!
 //! [`closest_on_triangle`] is plain maths on three points, and any application may call it.
 
@@ -195,8 +195,7 @@ impl Bvh {
     }
 }
 
-/// How far points lie from a triangle mesh, for previews (a dragged part's welds turning red
-/// when they no longer meet the parts they join): never a model decision.
+/// How far points lie from a triangle mesh, for previews or bodies defined by their own facets.
 #[derive(Clone, Debug, Default)]
 pub struct MeshDistance {
     positions: Vec<Vec3>,

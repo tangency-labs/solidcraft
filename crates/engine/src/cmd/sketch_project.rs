@@ -164,7 +164,7 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
 /// within Fillet's reach and grouped as Fillet groups them. A point on edges of two bodies is
 /// refused, naming them, as Fillet refuses it, so the sketch never silently follows the first
 /// body (#20504). No body with an edge there: none, and the design decides as before.
-fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
+pub(super) fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
     let mut near: Vec<(f64, &str)> = Vec::new();
     for b in &st.bodies {
         if let Some(d) = edge_distance(b, at) {
