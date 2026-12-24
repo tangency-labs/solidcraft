@@ -424,7 +424,15 @@ Two decisions it relies on are made once, before intersecting, for line edges. A
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line
 by more than rounding (a near miss), is an event there: the edge is split at the vertex's drop and
 the two are one proto vertex (`split_edges_at_vertices`, `topology_intersector/p2.rs`). A vertex on
-the line to rounding is its own drop and stays with upstream's vertex/edge classification. Two line edges whose ends then lie within
+the line to rounding is its own drop and stays with upstream's vertex/edge classification. A vertex
+exactly the tolerance off the edge, to the drop's rounding, splits it too where a face of the edge
+reaches the vertex. That last case cannot always be decided from the place alone: when the result is
+refused and an edge was split so, the operation runs once more splitting only at vertices strictly
+within the tolerance, and that result is taken if it stands (`session::settling_contacts`,
+`solidcore-ops`; `ContactReadings::strict`). So it does where the result stands but came apart: the
+wall a tolerance thin can end as a solid of its own, two faces that meet all round, which passes
+the check beside its block and not alone. The result without the split is then taken if it stands in
+one piece (`session::settling_splits`). Two line edges whose ends then lie within
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;

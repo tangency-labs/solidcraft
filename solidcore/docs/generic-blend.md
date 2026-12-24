@@ -1178,6 +1178,12 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
+Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
+opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
+is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past
+the boss's far side is still refused. Test: `blend_room.rs`
+`a_round_reaching_over_a_boss_across_the_front_edge_builds`.
+
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
 The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
@@ -1207,6 +1213,9 @@ A pocket past its walls is still refused (`blend.rs`). Convex overflow still mov
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
 straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
 `tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
+Where the ball also rolls past the boss's wall onto the round of its top, and so comes back over the
+ledge, it rests on the ledge and the wall's side rolls alone. Test: `tangent_rollover.rs`
+`a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
 fillets, per the owner (2026-12-10, #2541, #30466). It is a per-fillet choice, the blend's
@@ -1234,6 +1243,14 @@ its section past the narrow side, kept at the far circle or rolled past it and t
 floor, turned a whole turn about the axis and cut from the part (`blend::rim_run_out`). Every
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
+
+A convex round along a straight edge between planes can end on a plane that no single face covers:
+under a slab that stands on part of a block's top, the slab's underside covers one part of the end
+and the block's top the other, in the same plane and facing the other way. Where the executives,
+which end a round on one face, refuse it, the round takes off the part's material within its section
+between the planes at its edge's ends (`blend::run_out::plan_to_square_ends`). Every face at the
+ends is square to the edge, and nothing else of the part meets the round's band. Test:
+`blend_room.rs` `a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its

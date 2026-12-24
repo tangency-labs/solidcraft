@@ -544,6 +544,22 @@ impl Body {
         refused("a mesh of the body")
     }
 
+    /// An authored vertex on a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_point(&self, _face: usize, _tol: f64) -> Result<Option<Vec3>> {
+        refused("a mesh facet point")
+    }
+
+    /// Distance to a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_distance(&self, _face: usize, _at: Vec3, _tol: f64) -> Result<f64> {
+        refused("a mesh facet distance")
+    }
+
     /// [`Body::mesh`] at `t`, given a plan made of this body at `t`.
     ///
     /// # Errors
@@ -3008,6 +3024,8 @@ mod tests {
         assert_eq!(body.into_ready_for_tests().face_count(), 6);
         assert_eq!(body.keeping_plans().face_count(), 6);
         assert!(body.mesh_plan(&MeshTolerance::chord(0.1)).is_err());
+        assert!(body.mesh_facet_point(0, 0.1).is_err());
+        assert!(body.mesh_facet_distance(0, Vec3::ZERO, 0.1).is_err());
         assert!(crate::step_export(&[&body], "test").is_err());
         let tool = crate::SplitTool::Plane(Plane::XY);
         assert!(crate::split_faces(&body, &[0], &tool).is_err());

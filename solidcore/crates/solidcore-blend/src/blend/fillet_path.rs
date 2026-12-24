@@ -50,6 +50,7 @@ impl<'a> RadiusPath<'a> {
                 index: 0,
                 reversed: b.distance(start) < a.distance(start),
                 interval: [0.0, 1.0],
+                short_proof: false,
             }]
         } else if let Some(spans) = FilletLaw::chain_spans(k, body, edges, start)? {
             spans

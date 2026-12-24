@@ -12,6 +12,7 @@ use std::f64::consts::PI;
 use solidcore::math::det;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::history::{Change, FaceOrigin};
+use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
@@ -20,7 +21,7 @@ use solidcore_ops::trim::{
     Region, MAX_PICKS,
 };
 use solidcore_ops::{make_box, make_cylinder, Body, CheckLevel, Error, Order};
-use solidcore_record::brep::Brep as Record;
+use solidcore_record::brep::{Brep as Record, Surface};
 
 const DOWN: [f64; 3] = [0.0, 0.0, -1.0];
 const TOL: f64 = 1e-6;
@@ -937,6 +938,82 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
         let kept = trim_by_dropped_curves(&b, &across, &[p], TOL).unwrap();
         assert_eq!(kept.counts().unwrap()[0], 3, "{p:?}");
         assert!(rel(area(&kept), 200.0) < 1e-9, "{p:?}: {}", area(&kept));
+    }
+}
+
+/// A cylinder wall of radius `R` = 200 over 0 to 240 degrees, `H` = 230.5898 high, cut by the
+/// plane z = `Z0` - `NX` x - `NY` y, falls into three pieces: the wall under the plane, and above
+/// it a piece at each end. The one at the 240 degree end is a corner about 21 high and 55 wide,
+/// between two of the lines a point inside a face was looked for on, spread over the whole wall
+/// (solidcraft#36950). Every piece has a point inside it, on the wall and on its own side of the
+/// plane, and the areas are the closed forms: with `A` = |(NX, NY)|, `p` its angle and
+/// z(t) = Z0 - R A cos(t - p), the integral of R |H - z(t)| over the angles where z(t) < H.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_small_corner_a_slanted_plane_cuts_off_a_cylinder_wall_has_a_point_inside() {
+    const R: f64 = 200.0;
+    const H: f64 = 230.5898;
+    const Z0: f64 = 180.758_542_011_212_2;
+    const NX: f64 = 0.421_272_279_379_319_55;
+    const NY: f64 = -0.077_530_521_528_935_14;
+    let end = 240.0_f64.to_radians();
+    let arc = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: R,
+        start: 0.0,
+        end,
+    };
+    let up = [0.0, 0.0, 1.0];
+    let wall = extrude(&[arc], up, H, 0.0, DraftCorner::Round, false).unwrap();
+    // two unit directions of the plane, square to each other
+    let len = det::hypot(NX, NY);
+    let (cx, cy) = (NX / len, NY / len);
+    let slope = det::hypot(1.0, len);
+    let plane = Tool {
+        surface: Surface::Plane {
+            origin: [0.0, 0.0, Z0],
+            u_axis: [cx / slope, cy / slope, -len / slope],
+            v_axis: [-cy, cx, 0.0],
+        },
+        domain: [[-1000.0, 1000.0], [-1000.0, 1000.0]],
+    };
+    let (cut, _) = split_faces(&wall, &wall.own_order(), &[0], &[plane])
+        .unwrap()
+        .unwrap();
+    let order = cut.own_order();
+    let points = cut.face_internal_points(&order).unwrap();
+    assert_eq!(points.len(), 3, "the plane leaves three pieces");
+
+    let above = |p: [f64; 3]| p[2] - (Z0 - NX * p[0] - NY * p[1]);
+    let mut areas = [0.0; 3];
+    for (f, &p) in points.iter().enumerate() {
+        assert!((det::hypot(p[0], p[1]) - R).abs() < 1e-6, "{p:?}");
+        assert!(above(p).abs() > 1e-3, "{p:?} is on the cut");
+        assert!(cut.point_on_face(&order, f, p, 1e-9).unwrap().is_some());
+        let piece = if above(p) < 0.0 {
+            0
+        } else if p[1] > 0.0 {
+            1
+        } else {
+            2
+        };
+        assert_eq!(areas[piece], 0.0, "two points in one piece");
+        areas[piece] = cut.face_area(&order, f, 1e-8).unwrap();
+    }
+
+    // the plane meets the top edge at p + s and p + 2 pi - s
+    let phase = det::atan2(NY, NX);
+    let s = det::acos((Z0 - H) / (R * len));
+    let over = |a: f64, b: f64| {
+        R * ((H - Z0) * (b - a) + R * len * (det::sin(b - phase) - det::sin(a - phase)))
+    };
+    let first = over(0.0, phase + s);
+    let corner = over(phase + 2.0 * PI - s, end);
+    let below = R * end * H - first - corner;
+    for (got, want) in areas.into_iter().zip([below, first, corner]) {
+        assert!(rel(got, want) < 1e-7, "area {got}, by hand {want}");
     }
 }
 

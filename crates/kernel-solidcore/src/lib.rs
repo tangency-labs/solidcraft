@@ -976,26 +976,16 @@ pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, wrapper_w
 pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
-/// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-/// solidcore-ops' (the status a generic kernel failure stands for, `generic_status`, and the one
-/// a `BlendFailed` stands for) that a refusal carries; `None` where it names none.
+/// its words, and what a caller acts on: whether the operation failed without a size or input to
+/// change ([`solidcraft_smlib::Error::is_failed_operation`]), and why an offset was refused.
 pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
-    use solidcore_ops::Error as Ops;
     use solidcraft_smlib::Error as SmError;
-    let status = match error {
-        SmError::Status(s) => Some(*s),
-        SmError::Refused(ops) | SmError::RefusedWithDiagnostic { refusal: ops, .. } => match ops {
-            Ops::BlendFailed { status, .. } => Some(*status),
-            ops => ops.generic_status(),
-        },
-        _ => None,
-    };
     let offset = match error {
         SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
         _ => None,
     };
     // The face is the adapter's to name, in the record's numbering ([`crate::offset_backend`]).
-    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset, face: None }
+    solidcraft_kernel_api::CallError { words: error.to_string(), operation_failed: error.is_failed_operation(), offset, face: None }
 }
 
 /// The interface's cause of solidcore's refusal to move faces, for those it names.
