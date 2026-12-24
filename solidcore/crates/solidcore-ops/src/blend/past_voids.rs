@@ -13,7 +13,9 @@
 //! reach. Such a blend of a part with a void is built as above first, and kept where it opened a
 //! void ([`blend_opening_voids`]); else it is built as for any part.
 
+use solidcore::blend::void_reach::out_of_reach;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::topology::EdgeId;
 use solidcore::EntityRef;
 use solidcore_record::brep as rec;
 
@@ -21,7 +23,7 @@ use super::{
     blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
 };
 use crate::body::attribute_copies;
-use crate::session::with_body;
+use crate::session::{measure_body, with_body};
 use crate::{Body, BooleanOp, Error, Result};
 
 /// The attribute id of the faces the blend on the filled part made, carried through the cuts
@@ -319,6 +321,10 @@ pub(super) fn blend_past_voids(
 /// blend of the filled part is not built. [`with_voids_kept`] does not hold it off: a tapered
 /// round is built as a variable one, at the full radius where its faces have the room.
 ///
+/// `size` is the most the blend may measure, as [`out_of_reach`] takes it: where all voids lie out
+/// of its reach, the filled part is not built at all. `None` for a blend whose size does not say
+/// how far it goes along the faces: a chamfer by an angle.
+///
 /// # Errors
 /// As [`blend_past_voids`].
 pub(super) fn blend_opening_voids(
@@ -326,20 +332,37 @@ pub(super) fn blend_opening_voids(
     order: Option<&crate::Order>,
     edges: &[usize],
     options: BlendOptions,
+    size: Option<f64>,
     blend: impl Fn(&Body, &[usize]) -> Result<Vec<usize>>,
 ) -> Result<Option<Vec<usize>>> {
     if THROUGH_VOIDS.with(std::cell::Cell::get) {
         return Ok(None);
     }
+    let note = crate::session::note();
     // a body that cannot be read as a record has no void to open: the blend goes on as before
     match body.to_record() {
-        Ok((record, _)) if !void_solids(&record).is_empty() => {}
+        Ok((record, order_in_part)) => {
+            let voids = void_solids(&record);
+            if voids.is_empty() {
+                return Ok(None);
+            }
+            if let Some(size) = size {
+                match voids_out_of_reach(body, order, edges, size, &order_in_part, &voids) {
+                    Ok(true) => return Ok(None),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    // near, or not told: what the blend opens says
+                    Ok(false) | Err(_) => {}
+                }
+            }
+        }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e)
         }
-        _ => return Ok(None),
+        Err(_) => return Ok(None),
     }
-    let note = crate::session::note();
+    crate::session::note_back(note);
     // the filled part has no void, so its blend does not come back here
     let made = past_voids(body, order, edges, options, Keep::Opened, |filled, at| {
         with_voids_kept(|| blend(filled, at))
@@ -351,6 +374,48 @@ pub(super) fn blend_opening_voids(
             crate::session::note_back(note);
             Ok(None)
         }
+    }
+}
+
+/// Whether every one of `voids`, read from `body` in the record order `order_in_part`, lies out of
+/// reach of a blend of the edges at `edges` (through `order`) that measures at most `size`
+/// ([`out_of_reach`]).
+///
+/// # Errors
+/// Those of the boxes and of [`out_of_reach`].
+fn voids_out_of_reach(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    size: f64,
+    order_in_part: &crate::Order,
+    voids: &[VoidSolid],
+) -> Result<bool> {
+    let boxes = body.face_boxes(order_in_part)?;
+    let walls: Vec<[[f64; 3]; 2]> = voids
+        .iter()
+        .flat_map(|v| &v.faces)
+        .map(|&f| boxes.get(f).copied().ok_or(Error::Argument))
+        .collect::<Result<_>>()?;
+    let picked = |list: &[EdgeId]| -> Option<Vec<EdgeId>> {
+        edges.iter().map(|&i| list.get(i).copied()).collect()
+    };
+    match order {
+        Some(order) => {
+            let (copy, mapped) = body.copy_with_order(order)?;
+            with_body("voids_out_of_reach", &copy, |k, b| {
+                match picked(&mapped.edges) {
+                    Some(at) => out_of_reach(k, b, &at, size, &walls),
+                    None => Ok(false),
+                }
+            })
+        }
+        None => measure_body("voids_out_of_reach", body, |k, b| {
+            match picked(b.edge_list()) {
+                Some(at) => out_of_reach(k, b, &at, size, &walls),
+                None => Ok(false),
+            }
+        }),
     }
 }
 
@@ -538,7 +603,7 @@ pub fn with_blends_through_voids<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::super::edge_point;
-    use super::{blend_past_voids, void_solids, void_tool};
+    use super::{blend_past_voids, void_solids, void_tool, voids_out_of_reach};
     use crate::blend::{Blend, BlendOptions};
     use crate::cancel::{self, CancelToken};
     use crate::fuel::{self, Fuel};
@@ -554,6 +619,19 @@ mod tests {
         crate::boolean::boolean(b, ball, BooleanOp::Subtract)
             .unwrap()
             .unwrap()
+    }
+
+    /// The hollow ball of radius 2 is boxed from 3 to 7, 3 and 3 from each edge of the box around
+    /// it: 4.243. A blend of size 0.2 is taken to reach `8 · 0.2 / sin(45°)` = 2.263, one of 0.5
+    /// 5.657.
+    #[test]
+    fn a_void_is_out_of_reach_of_a_small_blend_only() {
+        let b = voided();
+        let (record, order) = b.to_record().unwrap();
+        let voids = void_solids(&record);
+        let far = |size| voids_out_of_reach(&b, None, &[0], size, &order, &voids).unwrap();
+        assert!(far(0.2));
+        assert!(!far(0.5));
     }
 
     /// tangency-labs/solidcraft#34856 review: the void's solid read back is the ball (its

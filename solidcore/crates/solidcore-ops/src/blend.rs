@@ -3895,12 +3895,14 @@ fn blend_impl_tried(
             judge: None,
             ..options
         };
-        let opened = past_voids::blend_opening_voids(body, order, edges, options, |filled, at| {
-            blend_impl_tried(
-                filled, None, kind, at, sizes, edge_turns, setbacks, corners, inner,
-            )
-            .map(|b| b.made)
-        })?;
+        let size = sizes.iter().copied().reduce(f64::max);
+        let opened =
+            past_voids::blend_opening_voids(body, order, edges, options, size, |filled, at| {
+                blend_impl_tried(
+                    filled, None, kind, at, sizes, edge_turns, setbacks, corners, inner,
+                )
+                .map(|b| b.made)
+            })?;
         if let Some(made) = opened {
             return Ok(Blended {
                 dropped: vec![false; edges.len()],
@@ -11557,10 +11559,15 @@ fn chamfer_sides_impl(
             contract,
             ..BlendOptions::default()
         };
-        let opened = past_voids::blend_opening_voids(body, order, edges, options, |filled, at| {
-            chamfer_sides_impl(filled, None, at, along, distance, second, contract, in_turn)
-                .map(|()| Vec::new())
-        })?;
+        let size = match second {
+            ChamferSecond::Distance(second) => Some(distance.max(second)),
+            ChamferSecond::Angle(_) => None,
+        };
+        let opened =
+            past_voids::blend_opening_voids(body, order, edges, options, size, |filled, at| {
+                chamfer_sides_impl(filled, None, at, along, distance, second, contract, in_turn)
+                    .map(|()| Vec::new())
+            })?;
         if opened.is_some() {
             return Ok(());
         }
@@ -12262,10 +12269,12 @@ fn fillet_variable_chain_once(
         contract,
         ..BlendOptions::default()
     };
-    let opened = past_voids::blend_opening_voids(body, None, edges, options, |filled, at| {
-        fillet_variable_chain_once(filled, at, start, degree, knots, radii, section)
-            .map(|()| Vec::new())
-    })?;
+    let size = radii.iter().copied().reduce(f64::max);
+    let opened =
+        past_voids::blend_opening_voids(body, None, edges, options, size, |filled, at| {
+            fillet_variable_chain_once(filled, at, start, degree, knots, radii, section)
+                .map(|()| Vec::new())
+        })?;
     if opened.is_some() {
         return Ok(());
     }
@@ -12415,8 +12424,9 @@ fn fillet_variable_once(
             contract,
             ..BlendOptions::default()
         };
+        let size = radii.iter().copied().reduce(f64::max);
         let opened =
-            past_voids::blend_opening_voids(body, order, &[edge], options, |filled, at| {
+            past_voids::blend_opening_voids(body, order, &[edge], options, size, |filled, at| {
                 let &[edge] = at else {
                     return Err(Error::Argument);
                 };

@@ -2559,6 +2559,30 @@ fn every_blend_reaching_a_cavity_opens_it() {
     }
 }
 
+/// A two-distance fillet saved before a chamfer of two sizes opened cavities, converted to that
+/// chamfer: it opens the cavity as a new one does, 14706.2857 as in the test above and not the
+/// 14976 - 280 = 14696 of one cut straight through. The same where the fillet is converted while it
+/// is short of the cavity, 2 x 1.5, and then made 7 x 4.
+#[test]
+fn an_older_fillet_converted_to_a_chamfer_opens_the_cavity() {
+    let want = 14976.0 - 280.0 + 16.0 * (3.0_f64 / 14.0) * (3.0 / 14.0) * 14.0;
+    for (first, second, later) in [(7.0, 4.0, false), (2.0, 1.5, true)] {
+        let mut s = Session::default();
+        block_with_a_cavity(&mut s);
+        let fillet = json!({"edges": [[40, 10, 20]], "type": "two_distance", "distance": first, "distance2": second, "name": "Blend"});
+        run(&mut s, "solid.fillet", fillet);
+        let id = s.doc.find_feature("Blend").unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().opens_cavities = false;
+        run(&mut s, "solid.convert_blend", json!({"feature": "Blend", "target": "chamfer"}));
+        if later {
+            run(&mut s, "timeline.edit", json!({"feature": "Blend", "set": {"distance": "7 mm", "distance2": "4 mm"}}));
+        }
+        assert_eq!(feature_error(&s, "Blend"), None, "{first} x {second}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "{first} x {second}: {got} vs {want}");
+    }
+}
+
 /// A cavity 8 x 16 x 8 lying 3 in from the x = 40 face and 1 below the top of the 40 x 20 x 20
 /// block, so the two legs of a chamfer do not reach it alike. The first distance, 7, runs along the
 /// top face and the second, 4, down the side; `flip` swaps them. A chamfer of legs p (in x) and q
