@@ -4460,19 +4460,14 @@ fn one_valid_solid_of_volume(r: &Body, counts: [usize; 3], want: f64, rel: f64) 
     );
 }
 
-/// #37600: a torus (major 10, minor 2.5) and a cylinder (radius 4, z from -1 to 10) whose wall is
-/// 1e-7 to 4e-6 past the outer equator where the torus's two seams meet. The two surfaces cross
-/// in a saddle there, so the branches of the intersection pass that point by about 2e-3 and none
-/// runs through it. A join kept the cylinder alone and an intersection the whole torus.
+/// The volume a torus (major 10, minor 2.5) about the z axis shares with an upright cylinder
+/// (radius 4, z from -1 to 10) whose wall is `past` past its outer equator.
 ///
 /// By hand: at the distance r = 10 + 2.5 sin t from its axis the torus reaches h = 2.5 cos t
 /// above and below z = 0, and the cylinder holds the angle 2 acos((r² + d² - 4²) / 2dr) of that
 /// circle, from z = -1 (or -h) to h; the integrand has a kink where h = 1.
-#[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
-    // the fixes the application runs with: this workspace's tests have none unless named
-    all_fixes();
+fn torus_shares_with_a_cylinder(past: f64) -> f64 {
     // the integral of f over [a, b] (Simpson)
     let integral = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
         let n = 2000;
@@ -4490,41 +4485,92 @@ fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
             * step
             / 3.0
     };
-    for past in [1e-7, 1e-6, 4e-6] {
-        let d = 8.5 + past;
-        let held = |t: f64| {
-            let (sin, cos) = det::sin_cos(t);
-            let (r, h) = (10.0 + 2.5 * sin, 2.5 * cos);
-            let c = ((r * r + d * d - 16.0) / (2.0 * d * r)).clamp(-1.0, 1.0);
-            2.0 * det::acos(c) * r * (h + h.min(1.0)) * h
-        };
-        let kink = det::acos(0.4);
-        let shared = integral(-PI / 2.0, -kink, &held)
-            + integral(-kink, kink, &held)
-            + integral(kink, PI / 2.0, &held);
-        let (torus, cylinder) = (TAU * PI * 10.0 * 2.5 * 2.5, PI * 16.0 * 11.0);
-        // the cylinder's own seam turned away from the contact, to either side and opposite
-        for turn in [0.6131, -0.6131, PI] {
-            for (op, want) in [
-                (BooleanOp::Union, torus + cylinder - shared),
-                (BooleanOp::Subtract, torus - shared),
-                (BooleanOp::Intersect, shared),
-            ] {
-                let a = solidcore_ops::make_torus([0.0; 3], 10.0, 2.5).unwrap();
-                let base = [d, 0.0, -1.0];
-                let b = solidcore_ops::make_cylinder(base, 4.0, 11.0).unwrap();
-                b.transform(&solidcore_ops::affine::rotation(base, [0.0, 0.0, 1.0], turn).unwrap())
-                    .unwrap();
-                let out = boolean(a, b, op).unwrap().unwrap();
-                let report = out.check(CheckLevel::All).unwrap();
-                assert!(report.is_valid(), "{past} {turn} {op:?}: {}", report.text);
-                let v = out.volume(1e-11).unwrap();
-                assert!(
-                    (v - want).abs() <= 1e-6 * want,
-                    "{past} {turn} {op:?}: volume {v}, by integration {want}"
-                );
+    let d = 8.5 + past;
+    let held = |t: f64| {
+        let (sin, cos) = det::sin_cos(t);
+        let (r, h) = (10.0 + 2.5 * sin, 2.5 * cos);
+        let c = ((r * r + d * d - 16.0) / (2.0 * d * r)).clamp(-1.0, 1.0);
+        2.0 * det::acos(c) * r * (h + h.min(1.0)) * h
+    };
+    let kink = det::acos(0.4);
+    integral(-PI / 2.0, -kink, &held)
+        + integral(-kink, kink, &held)
+        + integral(kink, PI / 2.0, &held)
+}
+
+/// Joins, cuts and intersects the torus and the cylinder of [`torus_shares_with_a_cylinder`],
+/// the cylinder turned by `turn` about its own axis and then by `place` round the torus's, and
+/// compares the volumes with that integral.
+fn torus_and_cylinder_have_their_volumes(past: f64, turn: f64, place: f64) {
+    let shared = torus_shares_with_a_cylinder(past);
+    let (torus, cylinder) = (TAU * PI * 10.0 * 2.5 * 2.5, PI * 16.0 * 11.0);
+    for (op, want) in [
+        (BooleanOp::Union, torus + cylinder - shared),
+        (BooleanOp::Subtract, torus - shared),
+        (BooleanOp::Intersect, shared),
+    ] {
+        let a = solidcore_ops::make_torus([0.0; 3], 10.0, 2.5).unwrap();
+        let base = [8.5 + past, 0.0, -1.0];
+        let b = solidcore_ops::make_cylinder(base, 4.0, 11.0).unwrap();
+        for (about, angle) in [(base, turn), ([0.0; 3], place)] {
+            if angle != 0.0 {
+                b.transform(
+                    &solidcore_ops::affine::rotation(about, [0.0, 0.0, 1.0], angle).unwrap(),
+                )
+                .unwrap();
             }
         }
+        let made = boolean(a, b, op);
+        assert!(
+            matches!(made, Ok(Some(_))),
+            "{past} {turn} {place} {op:?}: {:?}",
+            made.map(|b| b.is_some())
+        );
+        let out = made.unwrap().unwrap();
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "{past} {turn} {place} {op:?}: {}",
+            report.text
+        );
+        let v = out.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-6 * want,
+            "{past} {turn} {place} {op:?}: volume {v}, by integration {want}"
+        );
+    }
+}
+
+/// #37600: a torus and a cylinder whose wall is 1e-7 to 4e-6 past the outer equator where the
+/// torus's two seams meet. The two surfaces cross in a saddle there, so the branches of the
+/// intersection pass that point by about 2e-3 and none runs through it. A join kept the cylinder
+/// alone and an intersection the whole torus.
+#[test]
+fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
+    // the fixes the application runs with: this workspace's tests have none unless named
+    all_fixes();
+    for past in [1e-7, 1e-6, 4e-6] {
+        // the cylinder's own seam turned away from the contact, to either side and opposite
+        for turn in [0.6131, -0.6131, PI] {
+            torus_and_cylinder_have_their_volumes(past, turn, 0.0);
+        }
+    }
+}
+
+/// #37600: the same a quarter and a half turn round the torus, away from the equator's own seam,
+/// where the crossings were always found. Looking for them again there lost the join and the cut,
+/// and gave the torus less the cylinder, 1126.5, for the intersection's 107.2.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own angles
+fn a_cylinder_a_hair_past_a_torus_away_from_its_seam_keeps_the_torus() {
+    all_fixes();
+    for (past, turn, place) in [
+        (1.362_339_38e-7, 120.92_f64, 90.0_f64),
+        (3e-8, 90.0, 90.0),
+        (1e-7, 300.0, 90.0),
+        (1.362_339_38e-7, 300.0, 180.0),
+    ] {
+        torus_and_cylinder_have_their_volumes(past, turn.to_radians(), place.to_radians());
     }
 }
 

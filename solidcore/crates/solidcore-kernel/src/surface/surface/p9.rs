@@ -25,7 +25,8 @@
 //! fork does (WR-663, tangency-labs/smlib 21dcf69), and a leaf outside the domain or
 //! interval of interest has no answers; unported errors are propagated even where
 //! upstream ignores a status. A leaf whose solve ends at a point the filter refuses still
-//! looks for its crossings beside that point (#37600, `keep_crossings_beside`).
+//! looks for its crossings beside that point where it is a closed curve's own seam (#37600,
+//! `keep_crossings_beside`).
 
 use std::borrow::Cow;
 
@@ -794,7 +795,7 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
     }
 
     /// Not upstream (#37600): keeps the leaf's crossings beside `refused`, a point the
-    /// filter did not keep.
+    /// filter did not keep, where that point is the seam of a closed curve.
     ///
     /// Where a smooth curve dips past the surface by less than the tolerance, it crosses
     /// the surface once on each side of the deepest point. With that point at a leaf's end
@@ -807,6 +808,11 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
     /// ([`Surface::saddle_crossing_seeds`], none where the curve bends away from the
     /// surface), and is kept only where the gap closes to rounding, as [`filter_solution`]
     /// measures it: the refused point again, or another near miss, is not one.
+    ///
+    /// Only the curve's own seam is asked about: it is an end of the curve, which no solve
+    /// passes. At any other leaf end the curve goes on, the crossings there are found as they
+    /// always were, and asking again gave a torus and a cylinder that touch a quarter or a half
+    /// turn from the torus's seam a wrong intersection.
     ///
     /// # Errors
     ///
@@ -826,6 +832,14 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
             return Ok(());
         };
         let tol = self.base.tolerance_3d;
+        let whole = curve.natural_interval();
+        if !curve.is_closed(k, &whole, tol)? {
+            return Ok(());
+        }
+        let seam = curve.evaluate_point(k, whole.min())?;
+        if curve.evaluate_point(k, refused.parameter)?.distance(seam) > tol {
+            return Ok(());
+        }
         let seeds = surface.saddle_crossing_seeds(
             k,
             domain,
