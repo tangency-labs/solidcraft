@@ -45,7 +45,9 @@ use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
-use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
+use crate::body::{
+    finish_under, finish_under_or_keep, level2, Body, Contract, Expect, Outward, Proof,
+};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
 use crate::{Error, Order, Result};
@@ -243,16 +245,18 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         sized_tolerances(k, &mut ca, &mut cb)?;
         let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
         let mut done = matched_pair(k, ca, cb, op, expect, contract);
-        // (#37439) The planes' gap tightened both bodies and that boolean is refused: once more
-        // without it. Only a body proved sound stands in for the refusal.
-        if let (Some(without), true, true) = (without_planes, expect.solid(), refused(&done)) {
-            let again = without
-                .matched(k)
-                .and_then(|(ca, cb)| matched_pair(k, ca, cb, op, expect, Contract::Proved));
-            match again {
-                Ok(Done::Body(..)) => done = again,
-                Err(stop) if stop.is_cancelled() => return Err(stop),
-                _ => {}
+        // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
+        // is not sound: once more without it. Only a body proved sound is taken.
+        if let Some(without) = without_planes {
+            if expect.solid() && refused_or_unsound(k, &mut done)? {
+                let again = without
+                    .matched(k)
+                    .and_then(|(ca, cb)| matched_pair(k, ca, cb, op, expect, Contract::Proved));
+                match again {
+                    Ok(Done::Body(..)) => done = again,
+                    Err(stop) if stop.is_cancelled() => return Err(stop),
+                    _ => {}
+                }
             }
         }
         if let Err(e) = &done {
@@ -280,14 +284,18 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     result(d, Ok(None))
 }
 
-/// Whether the kernel ran `done` to its end and refused the shape: not where it was stopped, or
-/// could not certify what it found.
-fn refused(done: &KernelResult<Done>) -> bool {
-    match done {
+/// Whether the kernel ran `done` to its end and refused the shape, or gave a body its own check
+/// fails: not where it was stopped, or could not certify what it found.
+///
+/// # Errors
+/// The kernel's from the check of the body, a cancellation among them.
+fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelResult<bool> {
+    Ok(match done {
+        Ok(Done::Body(b, _)) => level2(k, b)?.is_some_and(|check| !check.is_valid()),
         Ok(Done::Refused(_)) => true,
-        Ok(_) => false,
+        Ok(Done::Empty) => false,
         Err(e) => !e.is_unported_or_cancelled() && !e.root_cause().is_not_certified(),
-    }
+    })
 }
 
 /// `a` op `b` of operands whose tolerances are matched, with [`boolean_with`]'s checks of the
