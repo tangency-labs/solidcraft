@@ -1162,6 +1162,15 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// [`Body::left_unchecked`] for a result valid by construction ([`crate::validation::Unchecked::proved`]):
+    /// the feature's end makes its SMLib form beside the evaluation, as its check would have,
+    /// and checks it only where SMLib's import refuses its record.
+    pub(crate) fn left_proved(self, what: &str) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, &[]);
+        unchecked.proved = true;
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
     /// Leave the subtract's check for the feature, preserving its target identity.
     pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
         let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
@@ -5732,33 +5741,6 @@ impl Body {
         Ok(c.map(members_closest))
     }
 
-    /// A box for each edge that encloses its exact curve (the kernel's edge box, never a display
-    /// mesh), `None` for an edge with none ([`solidcore_ops::Body::edge_boxes`]). The body does
-    /// not change, so the boxes serve every [`Body::nearest_edge_by_boxes`] on it.
-    ///
-    /// # Errors
-    /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
-    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
-        let form = self.exact_form("edge boxes")?;
-        let (body, order) = &*form;
-        body.edge_boxes(order).map_err(|e| ops_failure("edge boxes", e))
-    }
-
-    /// The edge nearest `p` and its distance, as the least of the exact single-edge distances
-    /// ([`Body::closest_to_point`] on one edge), the lowest index at a tie, found by trying the
-    /// edges nearest their box first and stopping at the first whose box is farther than the best
-    /// distance so far ([`solidcore_ops::Body::nearest_edge`]). `boxes` are this body's
-    /// [`Body::edge_boxes`]. `solves` is raised by one for each exact edge distance solved.
-    ///
-    /// # Errors
-    /// [`KernelError::Invalid`] for boxes that are not one per edge or a point that is not
-    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
-    pub fn nearest_edge_by_boxes(&self, boxes: &[EdgeBox], p: [f64; 3], solves: &mut usize) -> Result<Option<(usize, f64)>> {
-        let form = self.exact_form("nearest edge")?;
-        let (body, order) = &*form;
-        body.nearest_edge(order, boxes, p, solves).map_err(|e| ops_failure("nearest edge", e))
-    }
-
     /// [`Body::closest_to_point`] of each of `points` against faces `faces`, in order, in one
     /// kernel call ([`solidcore_ops::Body::closest_to_points`]): the faces' shape and the solve's
     /// search structures are made once for all the points, where a call a point makes them again
@@ -5886,8 +5868,26 @@ impl Body {
         if let Some(p) = points.iter().find(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())) {
             return Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")));
         }
-        if self.mesh.is_some() || points.len() < 2 {
+        if points.len() < 2 {
             return points.iter().map(|&p| self.classify_point(p)).collect();
+        }
+        if let Some(mesh) = &self.mesh {
+            // These are the imported body's own facets. Prepare them once for the whole batch.
+            let mesh = mesh.to_mesh();
+            let boundary = cad_geom::simplify::MeshDistance::new(&mesh);
+            let tolerance = self.record.tolerance;
+            return Ok(points
+                .iter()
+                .map(|&p| {
+                    if boundary.measure(p) <= tolerance {
+                        PointClass::OnBoundary
+                    } else if mesh.contains(p) {
+                        PointClass::Inside
+                    } else {
+                        PointClass::Outside
+                    }
+                })
+                .collect());
         }
         let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
         // Its kernel's classes of them all, before its record is made.
@@ -6537,10 +6537,6 @@ fn edge_chord(e: &brep::Edge, chord: f64) -> f64 {
     chord.min((b.diagonal() * 1e-3).max(1e-9))
 }
 
-/// A box enclosing an edge's exact curve, least corner then greatest; `None` where the kernel
-/// gives none ([`Body::edge_boxes`]).
-pub use solidcore_ops::EdgeBox;
-
 /// The curve an edge runs on, over the edge ([`Body::edge_curve`]): its parameter range from
 /// the edge's start vertex to its end vertex, and the curve's points and tangents in it. The
 /// parameter is the holding kernel's own; compare points, not parameters, across bodies.
@@ -6990,6 +6986,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
         S::Unproved { face } => Straight::Unproved { face },
         S::Undecided => Straight::Undecided,
     }
+}
+
+/// Whether a run supported just inside a curve leaves the part at its tip.
+///
+/// # Errors
+/// A point classification failed on one of the solids.
+pub fn leaves_support_edge<'a>(solids: impl IntoIterator<Item = &'a Body>, probes: cad_geom::plane_geom::EdgeRunProbes) -> Result<bool> {
+    solidcore_ops::measure::leaves_support_edge(solids, probes, |body, point| {
+        body.classify_point(point).map(|class| match class {
+            PointClass::Inside => solidcore_ops::PointClass::Inside,
+            PointClass::Outside => solidcore_ops::PointClass::Outside,
+            PointClass::OnBoundary => solidcore_ops::PointClass::OnBoundary,
+        })
+    })
 }
 
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
