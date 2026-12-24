@@ -72,7 +72,7 @@ use solidcore::blend::round_into_wall::{
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, EdgeId, VertexId};
-use solidcore::{EntityRef, Vec3};
+use solidcore::{Brep, EntityRef, Kernel, Vec3};
 
 use super::{
     blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
@@ -173,7 +173,7 @@ fn a3(v: Vec3) -> [f64; 3] {
 }
 
 /// A planned piece as the sweep's curve.
-fn curve(piece: &WallPiece) -> Curve {
+pub(super) fn curve(piece: &WallPiece) -> Curve {
     match piece {
         WallPiece::Line { a, b } => Curve::Line {
             start: a3(*a),
@@ -206,7 +206,7 @@ fn curve(piece: &WallPiece) -> Curve {
 }
 
 /// `profile` swept `distance` along `up`, capped.
-fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
+pub(super) fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
     crate::sweep::extrude(
         profile,
         a3(up),
@@ -359,28 +359,9 @@ fn find_again(
         )?))
     })??;
     with_body("blend_into_walls", on, |k, b| {
-        let native = b.edge_list().to_vec();
-        let mut at = Vec::new();
-        let mut found = Vec::new();
-        for m in &set.mids {
-            let through = solidcore::blend::past_opening::edges_through(
-                k,
-                b,
-                Vec3::new(m[0], m[1], m[2]),
-                tolerance,
-            )?;
-            if through.is_empty() {
-                return Ok(Ok::<_, Error>(None));
-            }
-            for e in through {
-                if let Some(i) = native.iter().position(|&n| n == e) {
-                    if !at.contains(&i) {
-                        at.push(i);
-                        found.push(e);
-                    }
-                }
-            }
-        }
+        let Some((at, found)) = edges_at(k, b, &set.mids, tolerance)? else {
+            return Ok(Ok::<_, Error>(None));
+        };
         // (an open run of square walls) an edge found that runs on past the picked edges'
         // ends, but not within the columns, is joined to an edge not picked where the walls
         // between them were taken away (the next window's), whose blend would stay
@@ -401,6 +382,68 @@ fn find_again(
     })?
 }
 
+/// The edges of `b` through the points `mids` (within `tolerance`), by index in its edge list
+/// and themselves. `None` where no edge runs through one of the points.
+fn edges_at(
+    k: &Kernel,
+    b: &mut Brep,
+    mids: &[[f64; 3]],
+    tolerance: f64,
+) -> solidcore::Result<Option<(Vec<usize>, Vec<EdgeId>)>> {
+    let native = b.edge_list().to_vec();
+    let mut at = Vec::new();
+    let mut found = Vec::new();
+    for m in mids {
+        let through = solidcore::blend::past_opening::edges_through(
+            k,
+            b,
+            Vec3::new(m[0], m[1], m[2]),
+            tolerance,
+        )?;
+        if through.is_empty() {
+            return Ok(None);
+        }
+        for e in through {
+            if let Some(i) = native.iter().position(|&n| n == e) {
+                if !at.contains(&i) {
+                    at.push(i);
+                    found.push(e);
+                }
+            }
+        }
+    }
+    Ok(Some((at, found)))
+}
+
+/// The blend `kind` of `size` on the edges of `without` through the points `mids` (within
+/// `tolerance`), its faces marked for [`take_marked`]; `in_turn` as [`blend_impl_in`] takes
+/// it (`InTurn::No` lets the blend use its own ways past a refusal). `false` where an edge is
+/// not found or the blend is refused.
+pub(super) fn blended_marked(
+    without: &Body,
+    mids: &[[f64; 3]],
+    tolerance: f64,
+    kind: Blend,
+    size: f64,
+    options: BlendOptions,
+    in_turn: InTurn,
+    split: SplitEnds,
+) -> Result<bool> {
+    let found = with_body("blend_into_walls", without, |k, b| {
+        Ok(Ok::<_, Error>(edges_at(k, b, mids, tolerance)?))
+    })??;
+    let Some((at, _)) = found else {
+        return Ok(false);
+    };
+    // the caller's judge is asked of the body it keeps, the walls given back ([`take_marked`])
+    let inner = BlendOptions {
+        judge: None,
+        ..options
+    };
+    let made = blend_and_mark(without, &at, 0, kind, size, inner, in_turn, split)?;
+    Ok(matches!(made, Through::Made))
+}
+
 /// The blend of `steps` on the edges of `on` at `at`, in place, as [`blend_through`] says.
 fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Result<Through> {
     let Steps {
@@ -410,6 +453,21 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         split,
         ..
     } = steps;
+    blend_and_mark(on, at, blend, kind, size, options, InTurn::Yes, split)
+}
+
+/// The blend `kind` of `size` on the edges of `on` at `at`, in place, the faces it made marked
+/// as blend `blend`'s ([`IntoWallMade`]).
+fn blend_and_mark(
+    on: &Body,
+    at: &[usize],
+    blend: usize,
+    kind: Blend,
+    size: f64,
+    options: BlendOptions,
+    in_turn: InTurn,
+    split: SplitEnds,
+) -> Result<Through> {
     let sizes = vec![size; at.len()];
     let blended = match blend_impl_in(
         on,
@@ -421,7 +479,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         &[],
         Corners::Filled,
         options,
-        InTurn::Yes,
+        in_turn,
         split,
     ) {
         Ok(made) => made.made,
@@ -1226,7 +1284,18 @@ fn build(
             Through::Refused => return Ok(None),
         }
     }
-    let made = with_body("blend_into_walls", &out, |k, b| {
+    let made = take_marked(&out, expect, options)?;
+    Ok(made.map(|made| Built::Made(Box::new(out), made)))
+}
+
+/// The faces of `out` marked as a blend's ([`IntoWallMade`]), by index in its face list, their
+/// marks taken off; `None` where none is left. The result's contract is checked first.
+pub(super) fn take_marked(
+    out: &Body,
+    expect: Expect,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    with_body("blend_into_walls", out, |k, b| {
         #[cfg(test)]
         if let Some(test) = FAIL_CHECK.with(std::cell::Cell::get) {
             return Ok(Err(Error::NotSolidBecause(test)));
@@ -1253,8 +1322,7 @@ fn build(
             return Ok(Ok(None));
         }
         Ok(Ok(Some(made)))
-    })??;
-    Ok(made.map(|made| Built::Made(Box::new(out), made)))
+    })?
 }
 
 #[cfg(test)]
