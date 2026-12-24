@@ -10,6 +10,48 @@ fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
     (0..=n).map(|i| weight(i) * f(a + step * f64::from(i))).sum::<f64>() * step / 3.0
 }
 
+/// What the torus about the origin (major 10, minor 2.5) shares with a cylinder of radius 4 from
+/// z = -1 to 10 whose axis is `apart` from the torus's. At the distance r = 10 + 2.5 sin t from its
+/// axis the torus reaches h = 2.5 cos t above and below z = 0, and the cylinder holds the angle
+/// 2 acos((r² + d² - 4²) / 2dr) of that circle, from z = -1 (or -h) to h. The integrand has a kink
+/// where h = 1.
+fn shared_with_a_cylinder(apart: f64) -> f64 {
+    let held = |t: f64| {
+        let (r, h) = (10.0 + 2.5 * t.det_sin(), 2.5 * t.det_cos());
+        let past = (r * r + apart * apart - 16.0) / (2.0 * apart * r);
+        2.0 * past.clamp(-1.0, 1.0).det_acos() * r * (h + h.min(1.0)) * h
+    };
+    let kink = 0.4_f64.det_acos();
+    integral(-FRAC_PI_2, -kink, held) + integral(-kink, kink, held) + integral(kink, FRAC_PI_2, held)
+}
+
+/// #37600: the cylinder's wall a hair past the torus's outer equator, a quarter or half a turn round
+/// the torus from where its seams meet. The crossings beside the contact were always found there,
+/// and looking for them again lost the join and the cut, and gave the torus less the cylinder,
+/// 1126.5 mm³, for the 107.2 they share.
+#[test]
+fn a_cylinder_a_hair_past_a_torus_away_from_its_seam_keeps_the_torus() {
+    let (torus, cylinder) = (TAU * PI * 10.0 * 6.25, PI * 16.0 * 11.0);
+    // past the equator, turned about the cylinder's own axis, then round the torus
+    for (past, turn, place) in [(1.362_339_38e-7, 120.92, 90.0), (3e-8, 90.0, 90.0), (1e-7, 300.0, 90.0), (1.362_339_38e-7, 300.0, 180.0)] {
+        let base = [8.5 + past, 0.0, -1.0];
+        let shared = shared_with_a_cylinder(base[0]);
+        for (operation, want) in [("join", torus + cylinder - shared), ("cut", torus - shared), ("intersect", shared)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.torus", json!({"center": [0, 0, 0], "major": 10, "minor": 2.5, "operation": "new", "body_name": "A"}));
+            run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": 4, "height": 11, "operation": "new", "body_name": "B"}));
+            for (angle, origin) in [(turn, base), (place, [0.0; 3])] {
+                run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [0, 0, 1], "angle": angle, "origin": origin}));
+            }
+            run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": operation}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1, "{past} {turn} {place} {operation}");
+            let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+            assert!((volume - want).abs() < 1e-6 * want, "{past} {turn} {place} {operation}: {volume}, by integration {want}");
+        }
+    }
+}
+
 /// `torus-seam-passed-by-turned-cylinder-0.69.0.sc`, saved by SolidCraft 0.69.0: #37600's torus
 /// (major 10, minor 2.5) joined with a cylinder (radius 4, z from -1 to 10) whose axis is 8.500002
 /// from the torus's, so that its wall is 2e-6 past the outer equator where both of the torus's
