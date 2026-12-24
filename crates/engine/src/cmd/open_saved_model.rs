@@ -37,6 +37,7 @@
 //! a joint origin, a colour, the print face or a configured face names is not the same there.
 
 use cad_geom::det::DetMath;
+use cad_geom::facing::normals_agree;
 use cad_geom::narrow_bump::{Along, FlatSide};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::display_quality::DisplayQuality;
@@ -110,7 +111,8 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 /// The volume, area and centre must agree first, which costs little and ends most comparisons.
 /// Then every face of the body with more faces must lie on one face of the other (the points of
 /// its edges and points inside it, on that face's surface and inside its loops), and the faces
-/// lying on each face must have its whole area together. So the one boundary lies in the other
+/// lying on each face must have its whole area together, and the edges between the faces on two
+/// faces the length of the edges between those two ([`edge_lengths`]). So the one boundary lies in the other
 /// and leaves none of it over, and they bound the same volume. A face no point inside can be
 /// found for, or that no face of the other holds, leaves the bodies different. The error says
 /// what told them apart.
@@ -137,6 +139,7 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
     }
     let (fine, coarse) = if b.face_count() > a.face_count() { (b, a) } else { (a, b) };
     let edges = face_edges(fine);
+    let fine_query = solidcraft_kernel::query::Query::of(fine);
     let rims = Target::edges(coarse);
     let boxes = coarse.face_boxes().filter(|boxes| boxes.len() == coarse.face_count());
     let reach = tol + BASE_TOL;
@@ -159,9 +162,12 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
         rims.near(*p).into_iter().filter(at_p).flat_map(|e| rims.query.edge_faces(e)).collect()
     };
     let mut covered = vec![0.0_f64; coarse.face_count()];
+    let mut lies_on = Vec::with_capacity(fine.face_count());
     for i in 0..fine.face_count() {
         // The inside points first: they are on one face only, where a rim point is on two.
-        let mut points = inside_points(fine, i, &edges, tol);
+        // Asked of one query kept for the body: `point_lies_on_face` copies the whole body each time.
+        let on_it = |p: &[f64; 3]| fine_query.face_contains(i, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol);
+        let mut points: Vec<[f64; 3]> = on_surface(fine, i, &edges, true).into_iter().filter(on_it).collect();
         if points.is_empty() {
             // the points spread over a thin or bent face (an L, say) can all miss it
             let Ok(p) = fine.point_inside_face(i) else {
@@ -172,19 +178,63 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
         let inside = points.len();
         points.extend(edges.get(i).into_iter().flatten().flat_map(|e| edge_points(fine, *e)));
         let known: Vec<Vec<usize>> = points.iter().map(beside).collect();
-        let Some(on) = (0..coarse.face_count()).find(|m| points.iter().zip(&known).all(|(p, on)| on.contains(m) || holds(*m, p))) else {
+        // A side of a notch thinner than the tolerance is within it of both faces at a corner: it
+        // counts as the one it was cut along, which faces as it does (within 8 degrees, at a point
+        // inside it). A normal the kernel does not give tells nothing.
+        let faces_as = |m: usize| {
+            points.first().is_none_or(|p| {
+                let p = solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+                let normal = |q: &solidcraft_kernel::query::Query, f: usize| q.face_uv(f, p, reach).and_then(|uv| q.face_normal(f, uv));
+                normal(&fine_query, i).zip(normal(&rims.query, m)).is_none_or(|(a, b)| normals_agree(a, b, 0.99))
+            })
+        };
+        let holds_all = |m: &usize| points.iter().zip(&known).all(|(p, on)| on.contains(m) || holds(*m, p)) && faces_as(*m);
+        let Some(on) = (0..coarse.face_count()).find(holds_all) else {
             return Err(format!("no one face holds face {i}: {} points, {inside} of them inside it", points.len()));
         };
         let (Ok(Some(area)), Some(sum)) = (fine.face_area(i), covered.get_mut(on)) else {
             return Err(format!("face {i} has no area"));
         };
         *sum += area;
+        lies_on.push(on);
+    }
+    let (of_fine, of_coarse) = (edge_lengths(fine, &fine_query, |f| lies_on.get(f).copied()), edge_lengths(coarse, &rims.query, Some));
+    let (Some(of_fine), Some(of_coarse)) = (of_fine, of_coarse) else { return Err("an edge can't be measured".to_owned()) };
+    for pair in of_fine.keys().chain(of_coarse.keys()) {
+        let [x, y] = [&of_fine, &of_coarse].map(|of| of.get(pair).copied().unwrap_or(0.0));
+        if (x - y).abs() > 0.01 * x.max(y) + 10.0 * reach {
+            return Err(format!("the edges between faces {pair:?} are {x} mm long and {y} mm"));
+        }
     }
     let whole = |m: usize, sum: f64| matches!(coarse.face_area(m), Ok(Some(area)) if (area - sum).abs() <= 1e-5 * area.abs());
     match covered.iter().enumerate().find(|(m, sum)| !whole(*m, **sum)) {
         Some((m, sum)) => Err(format!("the faces on face {m} have an area of {sum}, the face {:?}", coarse.face_area(m).ok().flatten())),
         None => Ok(()),
     }
+}
+
+/// How long the edges of `body` between each two of its faces are together (mm), with `on` naming
+/// the face each face counts as; an edge between faces that count as one only divides it and is left
+/// out. A notch or a chamfer thinner than the tolerance lies on the faces it was cut from and leaves
+/// their areas as they were, but it has two or three edges where they had one. `None` when an edge
+/// cannot be measured.
+fn edge_lengths(
+    body: &solidcraft_kernel::Body,
+    query: &solidcraft_kernel::query::Query,
+    on: impl Fn(usize) -> Option<usize>,
+) -> Option<BTreeMap<[usize; 2], f64>> {
+    let topology = body.topology();
+    let mut lengths = BTreeMap::new();
+    for e in 0..body.edge_count() {
+        let Some([f, g]) = topology.edge_face_pair(e) else { continue };
+        let (f, g) = (on(usize::try_from(f).ok()?)?, on(usize::try_from(g).ok()?)?);
+        if f != g {
+            let points = query.edge_points(e, 1e-2)?;
+            let length: f64 = points.iter().zip(points.iter().skip(1)).map(|((_, p), (_, q))| dist([p.x, p.y, p.z], [q.x, q.y, q.z])).sum();
+            *lengths.entry([f.min(g), f.max(g)]).or_insert(0.0) += length;
+        }
+    }
+    Some(lengths)
 }
 
 /// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
@@ -1673,6 +1723,9 @@ struct Rebuilt {
     /// What came out differently in the sheets' press-in hardware, when no body is kept as saved
     /// ([`hardware_differing`]; [`keep_saved_model`] says it otherwise).
     hardware: Vec<String>,
+    /// The later steps to check of a join whose pieces the saved model doesn't say the names of
+    /// ([`super::piece_names`]).
+    to_check: Vec<String>,
     kept: Option<KeptDesign>,
 }
 
@@ -1741,6 +1794,12 @@ impl Recheck {
             let kept = against.as_ref().and_then(|saved| saved.up_to_first_changed(&design)).filter(|kept| !evaluates_an_import_again(&design, kept));
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
+            let mut opened = opened;
+            // The pieces a join split a body into, named as the saved design has them.
+            let to_check = match &against {
+                Some(saved) => solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, Some(saved))),
+                None => Vec::new(),
+            };
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
             let design = opened.doc;
             let model = opened.model;
@@ -1773,7 +1832,7 @@ impl Recheck {
                     KeptDesign { doc: (*on.doc).clone(), model: on.model, said, first, now_built, as_saved }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
-                Rebuilt { model, realigned, differs, refused, hardware, kept }
+                Rebuilt { model, realigned, differs, refused, hardware, to_check, kept }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             let state = rebuilt.as_ref().map(|r| r.kept.as_ref().map_or(&r.model, |kept| &kept.model).state());
@@ -1891,6 +1950,7 @@ impl Session {
     /// they were (the rebuild is of the design as it is now).
     fn take_realigned(&mut self, realigned: Arc<Document>) {
         let clean = !self.document_differs();
+        self.take_piece_names(&realigned);
         // The undo and redo steps taken before now hold the imports as they were read: each one
         // that still holds an import exactly so takes it realigned, so taking the step never
         // brings the old body numbering back (nor makes a design with nothing unsaved unsaved).
@@ -1936,6 +1996,24 @@ impl Session {
         }
     }
 
+    /// Take the names of the pieces joins split bodies into, stored in `from`, this design as the
+    /// rebuild beside the window has it ([`super::piece_names`]), into the design and its undo and
+    /// redo steps, so no step brings the other names back.
+    fn take_piece_names(&mut self, from: &Document) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            let mut doc = (*step.doc).clone();
+            if super::piece_names::take(&mut doc, from) {
+                step.doc = Arc::new(doc);
+                step.evaluated = None;
+            }
+        }
+        let mut doc = (*self.doc).clone();
+        if super::piece_names::take(&mut doc, from) {
+            self.set_doc(doc);
+            self.commit_design_token();
+        }
+    }
+
     /// Take the rebuild of a design that opened as another build's saved model, once it has
     /// ended (with `wait`, waiting for it): the design's model becomes this build's, and what
     /// came out differently is said, per body and the feature that made it. Against the saved
@@ -1955,7 +2033,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: rebuilt, realigned, differs, refused, hardware, kept } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: rebuilt, realigned, differs, refused, hardware, to_check, kept } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -1966,6 +2044,9 @@ impl Session {
         // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
         if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
+            if let Some(realigned) = &realigned {
+                self.take_piece_names(realigned);
+            }
             // Edited meanwhile: what was worked out is of the design before the edit, and is not
             // taken. It is rebuilt again as it is now; of the bodies that came out differently,
             // those the edit leaves as they were are still kept as saved ([`keep_edited`]).
@@ -1977,7 +2058,8 @@ impl Session {
             });
             if early.is_some() {
                 self.recheck = Recheck::start_after(self.doc.clone(), None, early, self.model.state(), self.validation());
-                return if wait { self.settle_recheck(true) } else { Vec::new() };
+                let later = if wait { self.settle_recheck(true) } else { Vec::new() };
+                return to_check.into_iter().chain(later).collect();
             }
             // With no saved model to keep one from, what came out differently is said.
             let mut told = recheck.told.clone();
@@ -1987,7 +2069,8 @@ impl Session {
                 }
             }
             self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
-            return if wait { self.settle_recheck(true) } else { Vec::new() };
+            let later = if wait { self.settle_recheck(true) } else { Vec::new() };
+            return to_check.into_iter().chain(later).collect();
         }
         log::info!("the design rebuilt beside the window is taken ({} bodies)", rebuilt.state().bodies.len());
         if let Some(realigned) = realigned {
@@ -2024,7 +2107,7 @@ impl Session {
             if let Some(as_saved) = as_saved {
                 push_as_saved(self, as_saved);
             }
-            return said;
+            return said.into_iter().chain(to_check).collect();
         }
         // The rebuild's results become the model's (on the design as it is now: every result is
         // reused).
@@ -2048,6 +2131,7 @@ impl Session {
             })
             .chain(told)
             .chain(hardware)
+            .chain(to_check)
             .collect()
     }
 

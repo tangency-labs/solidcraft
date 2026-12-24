@@ -1347,7 +1347,15 @@ fn build_to(
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
         // A copied cut chooses anew which piece keeps a body's name (#29302): the original's
         // record names its bodies' features and faces after the original.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|_| Vec::new());
+        // The copy of a join's record (#37253) names the copies of its features, so its pieces are
+        // named as the original's.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
+            true => Vec::new(),
+            false => {
+                let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
+                record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
+            }
+        });
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.

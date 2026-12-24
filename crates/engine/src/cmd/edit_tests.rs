@@ -306,6 +306,63 @@ fn history_steps_are_commands_moving_the_marker_one_feature() {
     assert!(strict.doc.marker.is_none(), "the refused call changed nothing");
 }
 
+/// #33710: a marker command that moves nothing adds no undo step, so what Undo took back can still
+/// be redone. It used to end the redo history even when the marker stayed where it was.
+#[test]
+fn a_marker_move_that_changes_nothing_keeps_redo() {
+    let marker_commands = [
+        ("timeline.roll_to", json!({})),
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.rollback", json!({})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.step_back", json!({})),
+        ("timeline.roll_to_start", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ];
+    for (cmd, params) in marker_commands {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        // An empty history has one marker place, the end, so every one of these stays put.
+        let (undo, redo) = (s.undo.len(), s.redo.len());
+        run(&mut s, cmd, params.clone());
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{cmd} {params}: a marker that stays adds no step and keeps Redo");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: both undone boxes come back");
+    }
+
+    // One undo of two: the marker is at the end, so the commands that name the end stay put too.
+    for (cmd, params) in [
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ] {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, cmd, params.clone());
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: the undone box comes back");
+    }
+
+    // A move that does move the marker is still an undoable step of its own.
+    let mut s = Session::default();
+    for _ in 0..2 {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    }
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(s.doc.marker, Some(1));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.marker.is_none(), "undo puts the marker back at the end");
+}
+
 /// #7077: Repeat Last Command is a command (its key can change, command search finds it), but
 /// only the app has a tool to start, so a script's call is refused and changes nothing.
 #[test]
