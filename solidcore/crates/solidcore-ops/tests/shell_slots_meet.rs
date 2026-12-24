@@ -470,7 +470,7 @@ fn open_faces_that_meet_leave_no_thin_wall_at_the_edge_they_share() {
             vec![bottom, [2.0, 0.0, 2.0], [0.0, 2.0, 2.0]],
         ),
     ] {
-        let (mut body, hollow) = three_slots(&slots, past);
+        let (body, hollow) = three_slots(&slots, past);
         let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
         let order = body.to_record().unwrap().1;
         let faces: Vec<usize> = open
@@ -481,7 +481,7 @@ fn open_faces_that_meet_leave_no_thin_wall_at_the_edge_they_share() {
                     .expect("a face there")
             })
             .collect();
-        let got = shell(&mut body, &order, &faces, -2.0).map(|()| body.volume(1e-10).unwrap());
+        let got = shell(&body, &order, &faces, -2.0).map(|()| body.volume(1e-10).unwrap());
         if !got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want) {
             failed.push(format!("{name}: {got:?}, not {want}"));
         }
