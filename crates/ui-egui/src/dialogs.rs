@@ -8265,12 +8265,9 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         app.applying = None;
         if let Some(state) = app.editing_state.take() {
             // Undo can save the editor's temporary rollback in Redo (deletion saves it in
-            // Undo). Those exact snapshots belong to the complete design, with its old marker.
-            for snapshot in app.session.undo.iter_mut().chain(&mut app.session.redo) {
-                if std::sync::Arc::ptr_eq(&snapshot.doc, &state.source.doc) {
-                    snapshot.doc = state.original.doc.clone();
-                }
-            }
+            // Undo), and a parameter changed meanwhile has a step of its own (#38464). Those
+            // snapshots belong to the complete design, with its old marker.
+            app.session.discard_editor(&state.source, &state.original);
         }
         app.preview.reset();
         app.op_check.abandon();

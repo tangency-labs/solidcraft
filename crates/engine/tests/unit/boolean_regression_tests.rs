@@ -7730,6 +7730,45 @@ fn half_disc_cut_beside_split_5e6() {
     check_half_disc_cut_beside_split(5e-6);
 }
 
+/// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
+/// from the origin. The pipes touch where the curve they cross in runs into that circle. Rounding put the
+/// curve's end up to 1.3e-3 mm beside where the curve arrived, a kink the check refused (the first two
+/// pairs), or the curve stopped 6e-5 mm before the circle and the loop stayed open (the last). The volumes
+/// are from the pipes' own, `π² r² c / 2` (bend) and `π r² h`, and what they share: at each height `z` the
+/// part of the bend's disc `ρ <= c + w` beyond `x = c - w`, `w² = r² - z²`, integrated over `z`.
+#[test]
+fn two_pipes_parting_from_one_circle_far_from_the_origin_are_combined() {
+    let pi = std::f64::consts::PI;
+    for (c, r, height, shift, shared) in [
+        (4.166, 2.701, 8.56, [-1884.8511, -1347.7167, -62.4102], 103.653602146),
+        (4.645, 2.612, 9.162, [3174.7588, 1254.9954, -3542.6472], 99.461555850),
+        (7.921, 4.488, 17.023, [-893.3901, -985.9278, 608.6991], 502.935570952),
+    ] {
+        let (bend, pipe) = (pi * pi * r * r * c / 2.0, pi * r * r * height);
+        for (operation, volume) in [("join", bend + pipe - shared), ("cut", bend - shared), ("intersect", shared)] {
+            let mut s = crate::session();
+            let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+            run("sketch.create", json!({"plane": "XZ", "name": "sT"}));
+            run("sketch.circle.center", json!({"center": [c, 0], "radius": r}));
+            run("sketch.finish", json!({}));
+            run("solid.revolve", json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}));
+            run(
+                "solid.cylinder",
+                json!({
+                    "base": [c, 0, 0], "radius": r, "height": height, "axis": [0, 1, 0],
+                    "operation": "new", "body_name": "A"
+                }),
+            );
+            run("solid.move", json!({"bodies": ["T", "A"], "translate": shift}));
+            run("solid.combine", json!({"operation": operation, "target": "T", "tools": ["A"]}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+            assert!((measured - volume).abs() < 2e-5 * volume, "{operation} {c}: {measured} is not {volume}");
+        }
+    }
+}
+
 /// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
 /// silent fallback to all bodies when the referenced feature is suppressed, and survives save/reload.
 #[test]
@@ -8005,6 +8044,42 @@ fn a_cylinder_grazing_a_triangular_prisms_planar_face_cuts() {
         solidcraft_kernel::check_kept(body).unwrap_or_else(|e| panic!("diameter {diameter}: {e}"));
         let got = volume(&s, "Prism");
         assert!((got - want).abs() < 1e-6, "diameter {diameter}: {got} vs {want}");
+    }
+}
+
+/// #38403: a cone whose point goes 4.5e-5 mm (2.3e-5 mm in the second case) into a block, through a
+/// face tilted by about a millionth of a radian. The join was refused because the check for lost
+/// material looked from the cone's point along that face, missed where the line comes through it, and
+/// took the point for outside. The volumes are block + cone - overlap, the overlap being the cone's
+/// tip above the face, under 2e-13 mm³.
+#[test]
+fn a_cone_whose_point_just_enters_a_tilted_face_is_joined() {
+    for (height, left, right, cone_first, volume) in [
+        (14.665482585573576, 14.665369715296984, 14.665504786973218, true, 959456.1014113384),
+        (9.732218249947076, 9.732135489092775, 9.732255139820714, false, 957389.5419224185),
+    ] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+        let cone = json!({
+            "base": [0, 0, 62], "radius": 20, "top_radius": 0, "height": height, "axis": "Y",
+            "operation": "new", "body_name": "C"
+        });
+        if cone_first {
+            run("solid.cone", cone.clone());
+        }
+        run("sketch.create", json!({"plane": "XY", "name": "S"}));
+        let (top_left, top_right) = ([-62.0, right + 62.0], [62.0, right + 62.0]);
+        run("sketch.line", json!({"points": [[-62, left], [62, right], top_right, top_left, [-62, left]]}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": "S", "distance": 124, "operation": "new", "body_name": "B"}));
+        if !cone_first {
+            run("solid.cone", cone);
+        }
+        run("solid.combine", json!({"operation": "join", "target": "C", "tools": ["B"]}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-3, "{measured} is not {volume}");
     }
 }
 
@@ -8365,6 +8440,29 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
+}
+
+/// #37969: two parallel cylinders of radius 450 and height 1390 that overlap by 1e-6 mm. Joined, one
+/// of them was lost without a word, as its only two vertices, its seam's, lie where the two touch. The
+/// common part is under 1e-6 * 0.06 * 1390 mm³, so the join holds twice pi * 450² * 1390 mm³, or it
+/// is refused and both stay.
+#[test]
+fn a_join_of_two_cylinders_that_barely_overlap_never_loses_one() {
+    let mut s = crate::session();
+    for (name, base) in [("A", [0.0, 0.0, 0.0]), ("B", [-736.0691666235471, -517.882399919245, 0.0])] {
+        s.execute(
+            "solid.cylinder",
+            &json!({"base": base, "axis": [0, 0, 1], "radius": 450.0, "height": 1390.0, "operation": "new", "body_name": name}),
+        )
+        .unwrap();
+    }
+    let joined = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    if let Err(e) = &joined {
+        assert!(e.to_string().contains("the union lost material"), "{e}");
+    }
+    let held: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    let want = 2.0 * std::f64::consts::PI * 450.0 * 450.0 * 1390.0;
+    assert!((held - want).abs() < 1e-6 * want, "{held} mm³ of {want}, joined: {}", joined.is_ok());
 }
 
 /// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
