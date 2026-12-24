@@ -24,6 +24,70 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+/// #31189: a valve key's plate has four arms whose walls run into fillets cut into facets, its
+/// corners rounded to binary32 as a converted mesh's are, and half of one arm is raised by an
+/// extrusion joined to it. A circular pattern puts three copies on the other arms, whose corners
+/// lie up to 5.3e-6 off the plate's. An arm's straight side then crosses the first facet of the
+/// fillet beside it, 90°/`facets`/2 off it, up to 3.6e-5 from the corner the two share, and that
+/// crossing was made a second corner: refused ("a merged vertex needs tolerance …", "another
+/// entity is already related", "not a closed solid", by the number of facets).
+///
+/// The plate lies below z = 0 and the raised halves above it, disjoint, so the volume is the
+/// plate's polygon area × 8 plus four times the raised polygon's × 12. The corners taken for one
+/// lie within the 2e-5 two tolerances reach, along at most 4 × 27 mm of outline 12 high: under
+/// 0.026 mm³ of 8800, 3e-6 of it.
+#[test]
+fn circular_pattern_of_a_raised_half_arm_on_a_faceted_plate() {
+    fn area(points: &[[f64; 2]]) -> f64 {
+        points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>().abs() / 2.0
+    }
+    let round = |v: f64| v as f32 as f64;
+    let center = [113.0, 17.3];
+    for facets in [3, 5, 6, 8] {
+        // One side of the arm along +x: a fillet of radius 3 off the hub (radius 14), the
+        // straight wall 4 off the axis, and a flare at the tip.
+        let start = (14.0f64 * 14.0 - 7.0 * 7.0).sqrt();
+        let mut side: Vec<[f64; 2]> = (0..=facets)
+            .map(|i| {
+                let angle = PI + PI / 2.0 * i as f64 / facets as f64;
+                [start + 3.0 + 3.0 * angle.det_cos(), 7.0 + 3.0 * angle.det_sin()]
+            })
+            .collect();
+        side.extend([[23.0, 4.0], [24.5, 7.0]]);
+        let arm: Vec<_> = side.iter().map(|p| [p[0], -p[1]]).chain(side.iter().rev().copied()).collect();
+        let plate: Vec<[f64; 2]> = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+            .iter()
+            .flat_map(|[c, s]| arm.iter().map(move |p| [round(center[0] + p[0] * c - p[1] * s), round(center[1] + p[0] * s + p[1] * c)]))
+            .collect();
+        let upper = &plate[side.len()..arm.len()];
+        let cut = round(center[1] + 2.5);
+        let mut raised = vec![[upper[0][0], cut]];
+        raised.extend_from_slice(upper);
+        raised.push([upper[upper.len() - 1][0], cut]);
+        let expected = area(&plate) * 8.0 + 4.0 * area(&raised) * 12.0;
+
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane":"XY","name":"Key"})),
+            ("sketch.line", json!({"points":plate,"closed":true,"infer":false,"connect":false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch":"Key","distance":-8,"body_name":"Plate"})),
+            ("sketch.create", json!({"plane":"XY","name":"HalfArm"})),
+            ("sketch.line", json!({"points":raised,"closed":true,"infer":false,"connect":false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch":"HalfArm","distance":12,"operation":"join","targets":["Plate"],"name":"Raised"})),
+            ("solid.pattern.circular", json!({"features":["Raised"],"axis":{"origin":[center[0],center[1],0],"dir":[0,0,1]},"count":4,"angle":360})),
+        ] {
+            run(&mut s, command, params);
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{facets} facets: {errors:?}");
+        assert_eq!(s.model.state().bodies.len(), 1, "{facets} facets: all four halves join the plate");
+        let v = volume(&mut s);
+        assert!(rel(v, expected) < 3e-6, "{facets} facets: volume {v} against {expected}");
+    }
+}
+
 /// A body mirrored as a new body is made of what the body is: the copy takes its physical
 /// material and appearance. Before, the copy came out with neither.
 #[test]
@@ -3288,6 +3352,68 @@ fn path_pattern_straight_spacing_refuses_copies_past_an_open_path_end() {
     assert!(message.contains("past the end of the path"), "{message}");
 }
 
+/// What a Pattern on Path says when it is refused on the half circle of radius 20 (62.832 mm long, 2.473695 in), in a
+/// design of `units`. The design's unit is set after the geometry is built in millimetres.
+fn path_refusal(units: &str, extra: Value) -> String {
+    let mut s = ball_on_half_circle(0.0);
+    s.doc_mut().units = units.into();
+    let mut p = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3, "spacing": "5 mm * pi"});
+    if let (Some(p), Value::Object(extra)) = (p.as_object_mut(), extra) {
+        p.extend(extra);
+    }
+    match s.execute("solid.pattern.path", &p) {
+        Ok(_) => s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default(),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A Pattern on Path's refusals name the path's length in the design's unit: a millimetre design reads 62.832 mm, an
+/// inch design the same length in inches and no millimetres.
+#[test]
+fn a_path_patterns_refusals_name_the_paths_length_in_the_designs_unit() {
+    let cases = [
+        (json!({"start": "100 mm"}), "the start point must lie on the path (0…", ")"),
+        (json!({"start": "15 mm * pi"}), "the instances run past the end of the path (", " long)"),
+        (json!({"start": "5 mm * pi", "spacing": "-5 mm * pi"}), "the instances run past the start of the path (", " long)"),
+        (
+            json!({"count": 7, "spacing": "10 mm", "start": "2.5 mm", "spacing_measured": "straight"}),
+            "the instances run past the end of the path (",
+            " long)",
+        ),
+    ];
+    for (extra, before, after) in cases {
+        let (mm, inch) = (path_refusal("mm", extra.clone()), path_refusal("in", extra.clone()));
+        assert!(mm.contains(&format!("{before}62.832 mm{after}")), "{extra}: {mm}");
+        assert!(inch.contains(&format!("{before}2.473695 in{after}")) && !inch.contains("mm"), "{extra}: {inch}");
+    }
+}
+
+/// A spacing longer than its extent is refused with both lengths in the design's unit, when the pattern is made and
+/// when a parameter change makes a saved one too long.
+#[test]
+fn a_rectangular_spacing_past_its_extent_names_both_in_the_designs_unit() {
+    let refusals = |units: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        s.doc_mut().units = units.into();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+        let mut p = json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "distance1": "spacing_extent", "spacing1": "90 mm", "extent1": "80 mm"});
+        let made = s.execute("solid.pattern.rectangular", &p).expect_err("the spacing is past the extent").to_string();
+        p["spacing1"] = json!("gap");
+        run(&mut s, "solid.pattern.rectangular", p);
+        run(&mut s, "parameters.change", json!({"name": "gap", "expression": "90 mm"}));
+        (made, s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default())
+    };
+    let (made, rebuilt) = refusals("mm");
+    for text in [made, rebuilt] {
+        assert!(text.contains("the pattern's spacing (90 mm) is longer than its extent (80 mm)"), "{text}");
+    }
+    let (made, rebuilt) = refusals("in");
+    for text in [made, rebuilt] {
+        assert!(text.contains("the pattern's spacing (3.54330709 in) is longer than its extent (3.1496063 in)"), "{text}");
+    }
+}
+
 /// Straight spacing on a 3D sketch's path. The path runs 10 mm along X and then up Z (a 3D sketch
 /// on XY, so the path's plane is XZ, not the sketch's); a ball 5 mm above its start, two copies
 /// 12 mm apart in a straight line: the copy starts at (10, 0, √44) on the second leg. Being the
@@ -4029,6 +4155,82 @@ fn new_body_rib_pattern_reconstructs_the_seed_and_names_its_copies() {
     assert_eq!(body_names(&s), ["Base", "Divider", "Wall 7", "Wall 9"]);
     for name in ["Divider", "Wall 7", "Wall 9"] {
         assert!(rel(body_volume(&mut s, name), 30.0 * 2.0 * 12.0) < 1e-8);
+    }
+}
+
+/// #37901: a separate rib joined to its plate by a Combine is patterned with that Combine, and a
+/// copy can be skipped. The plate is 40 x 50 x 3 = 6000 mm³. The rib fills the gap from the plate's
+/// top (z = 3) to its sketch (z = 15): 30 x 2 x 12 = 720 mm³. Copies stand at y = 15, 25 and 35.
+/// Without the copy at y = 15 the plate has three walls: 6000 + 3 x 720 = 8160 mm³. The Combine
+/// copies the rib as it found it, so each rib copy also stays as a body of its own, and Keep Tools
+/// keeps the first rib too. Skipping the rib's member alone leaves out only that rib copy's own
+/// body: the Combine's copies still join all four walls, 6000 + 4 x 720 = 8880 mm³.
+#[test]
+fn a_separate_rib_and_its_combine_are_patterned_with_a_copy_skipped() {
+    let wall = 30.0 * 2.0 * 12.0;
+    let member = json!([[2, "Rib", 0]]);
+    let cases: [(&str, Value, f64, usize); 5] = [
+        ("no skip", json!({}), 4.0, 3),
+        ("skip", json!({"skip": [2]}), 3.0, 2),
+        ("skip the last", json!({"skip": [4]}), 3.0, 2),
+        ("skip two", json!({"skip": [2, 3]}), 2.0, 1),
+        ("skip_members", json!({"skip_members": member}), 4.0, 2),
+    ];
+    for keep_tools in [false, true] {
+        for (what, skips, walls, copies) in &cases {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":40,"width":50,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+            run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":[[5,5],[35,5]],"ids":["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.rib",
+                json!({"sketch":"R","curves":["a"],"direction":"normal","thickness":2,
+                "operation":"new","name":"Rib","body_name":"Divider"}),
+            );
+            run(&mut s, "solid.combine", json!({"target":"Base","tools":["Divider"],"operation":"join","keep_tools":keep_tools,"name":"K"}));
+            let mut params = json!({"features":["Rib","K"],"dir1":[0,1,0],"count1":4,"spacing1":10});
+            for (key, value) in skips.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            let r = run(&mut s, "solid.pattern.rectangular", params);
+            let what = format!("{what}, keep_tools {keep_tools}");
+            assert!(r["error"].is_null(), "{what}: {r}");
+            let base = body_volume(&mut s, "Base");
+            assert!(rel(base, 6000.0 + *walls * wall) < 1e-8, "{what}: {base}");
+            let apart = *copies + usize::from(keep_tools);
+            assert_eq!(body_names(&s).len(), 1 + apart, "{what}: {:?}", body_names(&s));
+            let total = 6000.0 + (*walls + apart as f64) * wall;
+            assert!(rel(volume(&mut s), total) < 1e-8, "{what}: {} against {total}", volume(&mut s));
+        }
+    }
+}
+
+/// A Combine's members are counted by the tool bodies it takes, not by the tool features it names:
+/// one extrude of two squares is two tools, so three copies of the Combine are 3 x 2 = 6 members
+/// that cannot be picked, whether or not the Combine keeps the tools.
+#[test]
+fn a_patterned_combine_counts_every_body_of_its_tool_feature() {
+    for keep_tools in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":50,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":3,"name":"P"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[7,7]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[15,5],"p1":[17,7]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"P","distance":4,"operation":"new","name":"Posts"}));
+        assert_eq!(body_names(&s).len(), 3, "{:?}", body_names(&s));
+        run(&mut s, "solid.combine", json!({"target":"Base","tool_features":["Posts"],"operation":"join","keep_tools":keep_tools,"name":"K"}));
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"features":["Posts"],"dir1":[0,1,0],"count1":4,"spacing1":10}));
+        assert!(r["error"].is_null(), "{r}");
+        let combine = s.doc.features.iter().find(|feature| feature.name == "K").map(|feature| solidcraft_doc::FeatureId(feature.id));
+        let Some((id, solidcraft_doc::FeatureKind::Pattern { pattern, .. })) = s.doc.features.last().map(|f| (f.id, &f.kind)) else {
+            panic!("a pattern");
+        };
+        let state = s.model.state_before(id);
+        let catalogue = solidcraft_doc::pattern_member_catalogue(&s.doc, &state, 0, pattern, combine.as_slice(), &[], &[]);
+        assert_eq!(catalogue.map(|c| c.unavailable_members).ok(), Some(6), "keep_tools {keep_tools}");
     }
 }
 
