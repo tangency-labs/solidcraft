@@ -15,8 +15,10 @@ mod common;
 
 use common::{all_fixes, built, edge_at};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
+use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
+use solidcore::Brep;
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, revolve, Curve, DraftCorner};
 use solidcore_ops::{
@@ -2408,14 +2410,271 @@ fn a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_cylinder() {
     }
 }
 
-/// The same corner's arc and its ceiling's line with the rim: the sharp edge is then the
-/// upright, on the cylinder, and the corner is refused as before, the body left as it was.
+/// What the arc (radius 28, concave, size `c`) and the ceiling's line with the rim (convex,
+/// size `s`) add together at one corner of #35737's part, less what the arc's chamfer adds
+/// alone; `x0` is where the line's other end is. In the plan (x, y) the corner's face is the
+/// upright line through (28, 0) and P = (sqrt((28 - c)^2 - s^2), s), where the rails cross on
+/// the ceiling, so x = 28 - m y with m = (28 - P.x) / s. Between it and the rim:
+/// - the line's prism, of the height s - y, runs from x0 to that face: the integral of
+///   (s - y) (28 - m y - x0) over y from 0 to s, taken off;
+/// - the arc's wedge, of the height r - (28 - c), is not there: the integral of
+///   (r - (28 - c)) r t(r) over r from 28 - c to 28 (Simpson's rule), t the angle at which the
+///   face meets the radius r, atan(m) - acos(28 / (r sqrt(1 + m^2))).
+fn arc_and_ceiling_corner(c: f64, s: f64, x0: f64) -> f64 {
+    let px = ((28.0 - c) * (28.0 - c) - s * s).sqrt();
+    let m = (28.0 - px) / s;
+    let prism = (28.0 - x0) * s * s / 2.0 - m * s * s * s / 6.0;
+    let wedge = |r: f64| {
+        let t = det::atan2(m, 1.0) - det::acos((28.0 / (r * (1.0 + m * m).sqrt())).min(1.0));
+        (r - (28.0 - c)) * r * t
+    };
+    -prism - simpson(wedge, 28.0 - c, 28.0)
+}
+
+/// Simpson's rule over 2000 steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    let h = (b - a) / 2000.0;
+    let inner: f64 = (1..2000)
+        .map(|i| f64::from(2 + 2 * (i % 2)) * f(a + h * f64::from(i)))
+        .sum();
+    (f(a) + inner + f(b)) * h / 3.0
+}
+
+/// Chamfers the arc `c` and the line `s` of `b` in one blend, in both orders: the body checks,
+/// has two more faces and `corners` corner faces, and its volume changes by `want`.
+fn chamfer_arc_and_line(
+    b: &Body,
+    arc: [f64; 3],
+    line: [f64; 3],
+    c: f64,
+    s: f64,
+    corners: usize,
+    want: f64,
+) {
+    let (faces, before) = (b.counts().unwrap()[0], b.volume(1e-10).unwrap());
+    for (picks, sizes) in [([arc, line], [c, s]), ([line, arc], [s, c])] {
+        let b = b.copy().unwrap();
+        let e = picks.map(|p| edge_at(&b, p));
+        let r = blend(&b, Blend::Chamfer, &e, &sizes, &[], Corners::Filled);
+        assert!(r.is_ok(), "arc {c} line {s}: {r:?}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "arc {c} line {s}"
+        );
+        assert_eq!(
+            b.counts().unwrap()[0],
+            faces + 2 + corners,
+            "arc {c} line {s}"
+        );
+        let dv = b.volume(1e-10).unwrap() - before;
+        assert!(
+            (dv - want).abs() <= 1e-8,
+            "arc {c} line {s}: {dv} vs {want}"
+        );
+    }
+}
+
+/// #35737's third pair: the same corner's arc and its ceiling's line with the rim. The edge
+/// left sharp is then the upright, a line of the cylinder; the corner was refused
+/// (`NotFound`) because one of that edge's faces is no plane.
 #[test]
-fn a_mixed_chamfer_corner_whose_sharp_edge_lies_on_a_cylinder_is_still_refused() {
+fn a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_plane() {
     all_fixes();
-    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_ARC, HOLLOW_CEILING_LINE]);
-    assert!(r.is_err() && valid, "{r:?}");
-    assert_eq!((dv, counts), (0.0, [9, 18, 12]));
+    let b = hollow_quarter_cylinder();
+    for (c, s) in [(0.2, 0.2), (0.5, 0.5), (1.0, 1.0), (1.5, 0.5), (0.5, 1.5)] {
+        // the arc's chamfer alone, `ARC_ADDS` at c = 0.5
+        let arc = simpson(
+            |r| (r - (28.0 - c)) * r * det::acos(2.0 / r),
+            28.0 - c,
+            28.0,
+        );
+        let want = arc + arc_and_ceiling_corner(c, s, 2.0);
+        chamfer_arc_and_line(&b, HOLLOW_ARC, HOLLOW_CEILING_LINE, c, s, 1, want);
+    }
+}
+
+/// What the half cylinder's arc and line add together, where they meet at both their ends.
+fn arc_and_line_of_the_half(c: f64, s: f64) -> f64 {
+    let arc = simpson(|r| (r - (28.0 - c)) * r, 28.0 - c, 28.0) * std::f64::consts::PI;
+    arc + 2.0 * arc_and_ceiling_corner(c, s, 0.0)
+}
+
+/// #35737's part revolved through 180 degrees.
+fn hollow_half_cylinder(k: &mut Kernel) -> solidcore::Result<Brep> {
+    let outer = create_cylinder(k, Point3::new(0.0, 0.0, -27.5), 30.0, 27.5)?;
+    let cavity = create_cylinder(k, Point3::new(0.0, 0.0, -25.5), 28.0, 23.5)?;
+    let hollow = boolean_difference(k, outer, cavity)?;
+    let front = create_box(k, Point3::new(-40.0, -40.0, -40.0), 80.0, 40.0, 80.0)?;
+    boolean_difference(k, hollow, front)
+}
+
+/// The same edges of the half cylinder, where they meet at both their ends.
+#[test]
+fn an_arc_and_the_line_between_its_ends_are_chamfered_together() {
+    all_fixes();
+    let half = built(hollow_half_cylinder);
+    let part = std::f64::consts::FRAC_PI_2 * (30.0 * 30.0 * 27.5 - 28.0 * 28.0 * 23.5);
+    assert!((half.volume(1e-10).unwrap() - part).abs() <= 1e-8);
+    for (c, s) in [(0.2, 0.2), (0.5, 0.5), (1.0, 1.0), (1.5, 0.5), (0.5, 1.5)] {
+        let want = arc_and_line_of_the_half(c, s);
+        chamfer_arc_and_line(&half, [0.0, 28.0, -2.0], [0.0, 0.0, -2.0], c, s, 2, want);
+    }
+}
+
+/// The half cylinder's complement, a cylinder of radius 28 with one half of its top cut lower:
+/// there the arc is convex, the line concave and the sharp edges run on into the cylinder, and
+/// what the half cylinder gains the stepped one loses.
+#[test]
+fn a_convex_arc_and_a_concave_line_are_chamfered_together_on_a_stepped_cylinder() {
+    all_fixes();
+    let stepped = stepped_cylinder();
+    for (c, s) in [(0.2, 0.2), (0.5, 0.5), (1.0, 1.0), (1.5, 0.5), (0.5, 1.5)] {
+        let want = -arc_and_line_of_the_half(c, s);
+        chamfer_arc_and_line(&stepped, [-28.0, 0.0, 0.0], [0.0, 0.0, 0.0], c, s, 2, want);
+    }
+}
+
+/// The cylinder of radius 28 from z = -20 to 10, cut down to z = 0 where x is negative.
+fn stepped_cylinder() -> Body {
+    built(|k| {
+        let cyl = create_cylinder(k, Point3::new(0.0, 0.0, -20.0), 28.0, 30.0)?;
+        let cut = create_box(k, Point3::new(-40.0, -40.0, 0.0), 40.0, 80.0, 20.0)?;
+        boolean_difference(k, cyl, cut)
+    })
+}
+
+/// The stepped cylinder's concave line and its upright, a convex line of the cylinder: the
+/// edge left sharp is then the arc, which no plane through the corner's points holds, and
+/// the corner is refused as before, the body left as it was.
+#[test]
+fn a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_still_refused() {
+    all_fixes();
+    let b = stepped_cylinder();
+    let (counts, before) = (b.counts().unwrap(), b.volume(1e-10).unwrap());
+    let e = [[0.0, 0.0, 0.0], [0.0, 28.0, 5.0]].map(|p| edge_at(&b, p));
+    let r = blend(&b, Blend::Chamfer, &e, &[0.5], &[], Corners::Filled);
+    assert!(r.is_err(), "{r:?}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(
+        (b.counts().unwrap(), b.volume(1e-10).unwrap()),
+        (counts, before)
+    );
+}
+
+/// What the chamfers `c` of a pocket's floor add, where the pocket (radius 10, its axis 24 from
+/// the disc's, here along x) runs out through the wall of a disc (radius 30 about the origin):
+/// the concave one with the pocket's wall adds, the convex one with the disc's takes. In the
+/// plan (x, y) the two circles cross at V, the rails (each circle's radius less `c`) at X, and
+/// each corner's face is the upright line through V and X. Each chamfer's wedge, of the height
+/// `c - u` at the radius less `u`, runs from the x axis to that line, once on either side of the
+/// axis: twice the integral of `(c - u)` times the radius times the angle over u from 0 to `c`.
+fn pocket_floor_adds(c: f64) -> f64 {
+    let cross = |disc: f64, pocket: f64| {
+        let x = (disc * disc - pocket * pocket + 24.0 * 24.0) / 48.0;
+        [x, (disc * disc - x * x).sqrt()]
+    };
+    let (v, x) = (cross(30.0, 10.0), cross(30.0 - c, 10.0 - c));
+    let d = [x[0] - v[0], x[1] - v[1]];
+    // where the line V + t d meets the circle of radius `r` about (cx, 0), seen from its centre
+    let meet = |cx: f64, r: f64| {
+        let w = [v[0] - cx, v[1]];
+        let b = w[0] * d[0] + w[1] * d[1];
+        let q = w[0] * w[0] + w[1] * w[1] - r * r;
+        let root = (b * b - (d[0] * d[0] + d[1] * d[1]) * q).sqrt();
+        let t = -q / (b + b.signum() * root);
+        [w[0] + t * d[0], w[1] + t * d[1]]
+    };
+    let wedges = |u: f64| {
+        let (p, q) = (meet(24.0, 10.0 - u), meet(0.0, 30.0 - u));
+        let adds = (10.0 - u) * det::atan2(p[1], -p[0]);
+        let takes = (30.0 - u) * det::atan2(q[1], q[0]);
+        (c - u) * (adds - takes)
+    };
+    2.0 * simpson(wedges, 0.0, c)
+}
+
+/// The edges left sharp are lines between two cylinders, no plane among their faces: a pocket's
+/// floor chamfered with the pocket's wall and with the disc's, which meet at both ends. The
+/// pocket's axis is at (19.2, 14.4), 24 from the disc's, so that neither cylinder's seam
+/// (at +x of its axis) ends on one of the two arcs.
+#[test]
+fn a_concave_and_a_convex_arc_are_chamfered_together_where_two_cylinders_meet() {
+    all_fixes();
+    let b = built(|k| {
+        let disc = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0)?;
+        let pocket = create_cylinder(k, Point3::new(19.2, 14.4, 10.0), 10.0, 20.0)?;
+        boolean_difference(k, disc, pocket)
+    });
+    for c in [0.2, 0.5, 1.0] {
+        let want = pocket_floor_adds(c);
+        chamfer_arc_and_line(&b, [11.2, 8.4, 10.0], [24.0, 18.0, 10.0], c, c, 2, want);
+    }
+}
+
+/// `b` with the line through `at` replaced by the quadratic spline with the control points at 0,
+/// 0.3 and 1 of it, as a file may bring it: the same points run at an uneven speed, which
+/// `Curve::is_line` takes for no line.
+fn with_an_uneven_line(k: &mut Kernel, mut b: Brep, at: [f64; 3]) -> solidcore::Result<Brep> {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::Vec3;
+    use solidcore::nurbs::{b_spline_curve::BSplineCurve, math::CPoint};
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::topology::{brep::p3::edit_brep, edge, vertex};
+    edit_brep(k, &mut b, |k, b, scope| {
+        let at = Vec3::new(at[0], at[1], at[2]);
+        let on = |e| edge_closest_point(k, b, e, at).unwrap();
+        let mut edges = b.edge_list().iter().copied();
+        let e = edges.find(|&e| on(e).closest.distance < 1e-9).unwrap();
+        let (s, t) = edge::start_end_vertices(b, e)?;
+        let (p, q) = (vertex::point(b, s.unwrap())?, vertex::point(b, t.unwrap())?);
+        let net = [p, p + (q - p) * 0.3, q].map(CPoint::from_point);
+        let spline = BSplineCurve::from_data(3, 2, 5, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let c = Curve::from(spline?);
+        assert!(c.is_line(k, 10, 1e-6)?.is_none());
+        let interval = c.natural_interval();
+        let options = edge::SetCurveOptions::default();
+        edge::set_curve(b, e, Some(c), options, scope.env, [None, None])?;
+        edge::set_interval(b, e, &interval)
+    })?;
+    Ok(b)
+}
+
+/// The corner's face does not hang on how the sharp edge's curve is written. Between two planes:
+/// the 40 x 40 x 20 block less the notch `x > 20, y < 20, z > 10`, where the concave chamfer adds
+/// what the convex one takes, both 20 long.
+#[test]
+fn a_sharp_edge_of_uneven_speed_between_two_planes_gets_the_corner_s_face() {
+    all_fixes();
+    let b = built(|k| {
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 20.0)?;
+        let cut = create_box(k, Point3::new(20.0, -5.0, 10.0), 30.0, 25.0, 20.0)?;
+        let b = boolean_difference(k, block, cut)?;
+        with_an_uneven_line(k, b, [20.0, 0.0, 15.0])
+    });
+    assert_eq!(b.counts().unwrap()[0], 9);
+    assert!((b.volume(1e-10).unwrap() - 28000.0).abs() <= 1e-9);
+    chamfer_arc_and_line(&b, [20.0, 10.0, 10.0], [30.0, 0.0, 10.0], 0.2, 0.2, 1, 0.0);
+}
+
+/// The same on a cylinder: the half cylinder with one of its two uprights written as such a
+/// spline, the other a line.
+#[test]
+fn a_sharp_edge_of_uneven_speed_on_a_cylinder_gets_the_corner_s_face() {
+    all_fixes();
+    let half = built(|k| {
+        let b = hollow_half_cylinder(k)?;
+        with_an_uneven_line(k, b, [28.0, 0.0, -13.75])
+    });
+    let want = arc_and_line_of_the_half(0.5, 0.5);
+    chamfer_arc_and_line(
+        &half,
+        [0.0, 28.0, -2.0],
+        [0.0, 0.0, -2.0],
+        0.5,
+        0.5,
+        2,
+        want,
+    );
 }
 
 /// Part of tangency-labs/solidcraft#33620: picking an existing round's end arc explicitly (either
@@ -2540,4 +2799,386 @@ fn issue_33620_explicit_end_arc_builds_corner_ball_while_upright_alone_keeps_mit
     let rep = bx_shell.check(CheckLevel::All).unwrap();
     assert!(rep.is_valid(), "mitre + shell invalid:\n{}", rep.text);
     assert_eq!(bx_shell.solid_count().unwrap(), 1);
+}
+
+/// SolidCraft #36730: a bar along x, 16 wide, whose top is one spline surface, flat from its side
+/// at y = -8 to y = 0.79 (the spline's first three control points lie on z = 8) and bent up from
+/// there; its end leans `lean` off square, and the end's top edge has a round of 2.
+fn bar_with_a_leaning_rounded_end(lean: f64) -> Body {
+    use solidcore_ops::BooleanOp;
+    let at = |y: f64, z: f64| [-20.0, y, z];
+    let line = |start, end| Curve::Line { start, end };
+    let top = Curve::Nurbs {
+        degree: 2,
+        points: [(-8.0, 8.0), (-3.686, 8.0), (5.271, 8.0), (8.0, 11.0)]
+            .iter()
+            .map(|&(y, z)| [-20.0, y, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        top,
+        line(at(8.0, 11.0), at(8.0, 0.0)),
+        line(at(8.0, 0.0), at(-8.0, 0.0)),
+        line(at(-8.0, 0.0), at(-8.0, 8.0)),
+    ];
+    let bar = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        40.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let x = |y: f64| y * det::sin(lean) / det::cos(lean);
+    let foot = |x: f64, y: f64| [x, y, -5.0];
+    let ends = [
+        foot(x(-30.0), -30.0),
+        foot(60.0, -30.0),
+        foot(60.0, 30.0),
+        foot(x(30.0), 30.0),
+    ];
+    let sides: Vec<Curve> = (0..4).map(|i| line(ends[i], ends[(i + 1) % 4])).collect();
+    let past = extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        40.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let b = solidcore_ops::boolean::boolean(bar, past, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e = edge_at(&b, [x(-3.644875), -3.644875, 8.0]);
+    blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The top edge along the bar's side runs on into the round's end arc and the end's upright edge,
+/// all three one chamfer. Its faces meet square, the upright's at 90 degrees less the lean, so
+/// each needs an offset of its own: the chamfer took the upright's along the whole chain, and was
+/// 0.444 deep along the top for the 0.4 asked at 3 degrees. The size asked holds on both: across
+/// the top edge it takes the triangle d^2 / 2, across the upright d^2 / 2 sin(wedge), by the mm.
+#[test]
+fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = 0.4;
+    for lean in [-3.0_f64, -0.5, 0.0, 0.5, 1.0, 3.0].map(f64::to_radians) {
+        let before = bar_with_a_leaning_rounded_end(lean);
+        for by_sides in [true, false] {
+            let after = before.copy().unwrap();
+            let picked = edge_at(&after, [-10.0, -8.0, 8.0]);
+            let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+            assert_eq!(chain.members.len(), 3, "{lean}: the chain");
+            if by_sides {
+                let second = ChamferSecond::Distance(d);
+                chamfer_sides_facing(&after, &chain.members, d, second, [0.0, 0.0, 1.0]).unwrap();
+            } else {
+                blend(
+                    &after,
+                    Blend::Chamfer,
+                    &chain.members,
+                    &[d; 3],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+            }
+            assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{lean}");
+            let taken = |corner: [f64; 3], size: [f64; 3]| {
+                let within = |b: &Body| {
+                    let slab = make_box(corner, size).unwrap();
+                    let part = solidcore_ops::boolean::boolean(
+                        b.copy().unwrap(),
+                        slab,
+                        BooleanOp::Intersect,
+                    );
+                    part.unwrap().unwrap().volume(1e-12).unwrap()
+                };
+                within(&before) - within(&after)
+            };
+            let what = format!("lean {lean}, by sides {by_sides}");
+            let top = taken([-15.0, -9.0, 6.0], [10.0, 3.0, 3.0]);
+            let want = d * d / 2.0 * 10.0;
+            assert!((top - want).abs() < 1e-6, "{what}: top {top} vs {want}");
+            let upright = taken([-6.0, -9.0, 1.0], [12.0, 3.0, 4.0]);
+            let want = d * d / 2.0 * det::cos(lean) * 4.0;
+            assert!(
+                (upright - want).abs() < 1e-6,
+                "{what}: upright {upright} vs {want}"
+            );
+        }
+    }
+}
+
+/// The chamfer of [`a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face`],
+/// then a small round `r` along its upper edge and on round the end's arc. The rail on the bar's
+/// top turns by a fraction of a degree where the edge runs on into the arc, so the two rounds'
+/// shared section is the end of neither: it was refused, "both need adjusting". The round is
+/// tangent to the top and to the chamfer, which meet at 135 degrees: along the top it takes
+/// `r^2 (tan(pi / 8) - pi / 8)` by the mm.
+#[test]
+fn a_small_round_after_the_chamfer_into_a_leaning_end_builds() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = 0.4;
+    for lean in [-3.0_f64, 0.0, 0.5, 1.0, 3.0].map(f64::to_radians) {
+        let before = bar_with_a_leaning_rounded_end(lean);
+        let top = edge_at(&before, [-10.0, -8.0, 8.0]);
+        let chain = solidcore_ops::tangent_chain(&before, None, &[top], &[], 0.17).unwrap();
+        let second = ChamferSecond::Distance(d);
+        chamfer_sides_facing(&before, &chain.members, d, second, [0.0, 0.0, 1.0]).unwrap();
+        for r in [0.05, 0.1, 0.2] {
+            let what = format!("lean {lean}, round {r}");
+            let after = before.copy().unwrap();
+            let rim = edge_at(&after, [-10.0, d - 8.0, 8.0]);
+            let chain = solidcore_ops::tangent_chain(&after, None, &[rim], &[], 0.17).unwrap();
+            let radii = vec![r; chain.members.len()];
+            blend(
+                &after,
+                Blend::Round,
+                &chain.members,
+                &radii,
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let within = |b: &Body, corner: [f64; 3], size: [f64; 3]| {
+                let slab = make_box(corner, size).unwrap();
+                let part =
+                    solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, BooleanOp::Intersect);
+                part.unwrap().unwrap().volume(1e-12).unwrap()
+            };
+            let taken = |corner, size| within(&before, corner, size) - within(&after, corner, size);
+            let along = taken([-15.0, -9.0, 7.0], [10.0, 3.0, 2.0]);
+            let eighth = std::f64::consts::FRAC_PI_8;
+            let by_mm = r * r * (det::sin(eighth) / det::cos(eighth) - eighth);
+            assert!(
+                (along - 10.0 * by_mm).abs() < 1e-7,
+                "{what}: {along} along the top"
+            );
+            // round the end: about as much by the mm, over the rail's straight part from x = -4,
+            // the arc's quarter turn of radius 2 and 1 of the upright (which meets the chamfer
+            // at up to 1.5 degrees more or less, some 5 percent)
+            let end = taken([-4.0, -9.0, 5.0], [5.0, 3.0, 4.0]);
+            let straight = 2.0 - (8.0 - d) * det::sin(lean) / det::cos(lean);
+            let want = by_mm * (straight + std::f64::consts::PI + 1.0);
+            assert!(
+                (end - want).abs() < 0.08 * want,
+                "{what}: {end} round the end, not about {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #38112's stepped block: 40 x 30 x 10, its back half (`y > 15`) 15 higher, 21000.
+fn stepped_block() -> Body {
+    built(|k| {
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0)?;
+        let step = create_box(k, Point3::new(0.0, 15.0, 10.0), 40.0, 15.0, 15.0)?;
+        boolean_union(k, block, step)
+    })
+}
+
+/// What `groups` of chamfers, one distance each, leave of [`stepped_block`], checked: its volume
+/// and its faces, edges and vertices.
+fn stepped_block_chamfered(groups: &[(&[[f64; 3]], f64)]) -> (f64, [usize; 3]) {
+    let b = stepped_block();
+    for &(points, d) in groups {
+        let picked: Vec<_> = points.iter().map(|&p| edge_at(&b, p)).collect();
+        blend(&b, Blend::Chamfer, &picked, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{points:?} at {d}: {e:?}"));
+    }
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{groups:?}");
+    (b.volume(1e-12).unwrap(), b.counts().unwrap())
+}
+
+/// SolidCraft #38112: at (40, 15, 10) the step's foot (concave, along x) meets the step's upright
+/// edge and the front's top edge (both convex, 15 long). One convex edge chamfered c first, the
+/// other two edges d in a second call, which each end on the first flat's plane.
+///
+/// The first takes `15 c^2 / 2`. With the upright first its flat is `x - y = 25 - c`. The fill
+/// (section `d^2 / 2`, its centroid at `y = 15 - d / 3`) runs from x = 0 to that plane, `40 - c -
+/// d / 3` at its centroid; the front chamfer (centroid at `x = 40 - d / 3`) runs from y = 0 to
+/// it, `15 + c - d / 3`. That leaves `21000 - 15 c^2 / 2 + d^2 (25 - 2 c) / 2`, with a notch on
+/// the floor beside the fill's end. The three flats `z = y + d - 5`, `x + z = 50 - d` and
+/// `x - y = 25 - c` meet `c / 2` above the floor and `d - c / 2` before the wall, and the notch is
+/// the tetrahedron below that point: its face on the floor has the legs c and c, so it is
+/// `(c^2 / 2) (c / 2) / 3 = c^3 / 12`. Closed, the corner is the mitre the three chamfers make in
+/// one call (at c = d = 2, 21012 + 2 / 3), with 11 faces, 27 edges and 18 vertices. The block is
+/// its own mirror image in the plane that swaps y - 15 and z - 10, up to its far sides, so with
+/// the front edge first it is the same.
+#[test]
+fn a_stepped_block_s_foot_chamfer_runs_on_past_an_earlier_chamfer_to_the_mitre() {
+    all_fixes();
+    let (foot, upright, front) = ([20.0, 15.0, 10.0], [40.0, 15.0, 17.5], [40.0, 7.5, 10.0]);
+    let c = 2.0_f64;
+    for d in [2.0_f64, 1.5, 1.1] {
+        let want = 21000.0 - 7.5 * c * c + d * d * (25.0 - 2.0 * c) / 2.0 + c * c * c / 12.0;
+        for (first, second) in [
+            (upright, [foot, front]),
+            (upright, [front, foot]),
+            (front, [foot, upright]),
+        ] {
+            let (v, counts) = stepped_block_chamfered(&[(&[first][..], c), (&second[..], d)]);
+            assert!(
+                (v - want).abs() <= 1e-9 * want,
+                "{first:?} then {second:?} at {d}: {v} vs {want}"
+            );
+            assert_eq!(counts, [11, 27, 18], "{first:?} then {second:?} at {d}");
+        }
+    }
+    let (v, counts) = stepped_block_chamfered(&[(&[upright, foot, front][..], c)]);
+    let want = 21012.0 + 2.0 / 3.0;
+    assert!(
+        (v - want).abs() <= 1e-9 * want,
+        "in one call: {v} vs {want}"
+    );
+    assert_eq!(counts, [11, 27, 18], "in one call");
+}
+
+/// [`a_stepped_block_s_foot_chamfer_runs_on_past_an_earlier_chamfer_to_the_mitre`] at both ends
+/// of the foot: the first flats take `15 c^2`, the fill is `40 - 2 c - 2 d / 3` long at its
+/// centroid, and each end has a front chamfer and a tetrahedron, so
+/// `21000 - 15 c^2 + d^2 (40 - 2 c - 2 d / 3) / 2 - d^2 (15 + c - d / 3) + c^3 / 6`, two faces,
+/// six edges and four vertices more.
+#[test]
+fn a_stepped_block_s_foot_chamfer_runs_on_past_an_earlier_chamfer_at_both_ends() {
+    all_fixes();
+    let (c, d) = (2.0_f64, 1.5_f64);
+    let uprights = [[40.0, 15.0, 17.5], [0.0, 15.0, 17.5]];
+    let rest = [[20.0, 15.0, 10.0], [40.0, 7.5, 10.0], [0.0, 7.5, 10.0]];
+    let want = 21000.0 - 15.0 * c * c + d * d * (40.0 - 2.0 * c - 2.0 * d / 3.0) / 2.0
+        - d * d * (15.0 + c - d / 3.0)
+        + c * c * c / 6.0;
+    let (v, counts) = stepped_block_chamfered(&[(&uprights[..], c), (&rest[..], d)]);
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+    assert_eq!(counts, [13, 33, 22]);
+}
+
+/// The same corner with the first flat too wide for the later chamfers, `c >= 2 d`: the three
+/// flats meet on the wall's plane or behind it, not on the fill's flat, so there is no mitre and
+/// both chamfers end on the first flat's plane: the volume of
+/// [`a_stepped_block_s_foot_chamfer_runs_on_past_an_earlier_chamfer_to_the_mitre`] without its
+/// tetrahedron.
+#[test]
+fn a_stepped_block_s_foot_chamfer_ends_on_a_wider_earlier_chamfer() {
+    all_fixes();
+    let c = 2.0_f64;
+    for d in [1.0_f64, 0.5] {
+        let want = 21000.0 - 7.5 * c * c + d * d * (25.0 - 2.0 * c) / 2.0;
+        let (v, counts) = stepped_block_chamfered(&[
+            (&[[40.0, 15.0, 17.5]][..], c),
+            (&[[20.0, 15.0, 10.0], [40.0, 7.5, 10.0]][..], d),
+        ]);
+        assert!((v - want).abs() <= 1e-9 * want, "at {d}: {v} vs {want}");
+        assert_eq!(counts, [11, 27, 18], "at {d}");
+    }
+}
+
+/// Every face that lies on a chamfer made now is in `Blended::made`, the fill's too. On
+/// [`stepped_block`] the foot's flat faces along (0, -1, 1), the front's along (1, 0, 1) and the
+/// upright's along (1, -1, 0), and no other face does. The fill's tetrahedron has one face on each
+/// new flat, sharing an edge with it, so each stays one face.
+#[test]
+fn a_stepped_block_s_chamfers_past_an_earlier_chamfer_are_all_reported_as_made() {
+    all_fixes();
+    let foot = ([20.0, 15.0, 10.0], [0.0, -1.0, 1.0]);
+    let upright = ([40.0, 15.0, 17.5], [1.0, -1.0, 0.0]);
+    let front = ([40.0, 7.5, 10.0], [1.0, 0.0, 1.0]);
+    for (first, second) in [(upright, [foot, front]), (front, [foot, upright])] {
+        for d in [2.0_f64, 1.5] {
+            let b = stepped_block();
+            let chamfered = |edges: &[usize], d: f64| {
+                blend(&b, Blend::Chamfer, edges, &[d], &[], Corners::Filled).unwrap()
+            };
+            chamfered(&[edge_at(&b, first.0)], 2.0);
+            let picked = second.map(|(p, _)| edge_at(&b, p));
+            let made = chamfered(&picked, d).made;
+            let order = b.own_order();
+            for (p, along) in second {
+                let on: Vec<usize> = (0..order.faces.len())
+                    .filter(|&f| {
+                        let n = b.face_plane_normal(&order, f).unwrap().unwrap().value;
+                        let dot = n[0] * along[0] + n[1] * along[1] + n[2] * along[2];
+                        // the cosine to `along`, whose square length is 2
+                        dot > 0.0 && (dot * dot / 2.0 - 1.0).abs() < 1e-9
+                    })
+                    .collect();
+                assert_eq!(on.len(), 1, "{p:?} at {d}: {on:?}");
+                assert!(
+                    on.iter().all(|f| made.contains(f)),
+                    "{p:?}: {on:?} {made:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A stop anywhere in the second call of
+/// [`a_stepped_block_s_foot_chamfer_runs_on_past_an_earlier_chamfer_to_the_mitre`] leaves the block
+/// as it came in, with the first chamfer only.
+///
+/// The fill is joined on last, by fourteen kernel calls, each polled at least as it starts and as
+/// it ends, so the last ten polls of a call that closes the corner fall after the chamfers
+/// themselves are made. How many polls that call makes is not the same each time: what one run
+/// worked out saves the next ones some. So the last poll is taken from the run itself: one that
+/// ends before its stop closes the corner and says how many polls it made, and the next is
+/// stopped at the last of those.
+#[test]
+fn a_stop_while_a_stepped_block_s_corner_is_filled_leaves_the_block_unchanged() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    all_fixes();
+    let run = |token: &CancelToken| {
+        let b = stepped_block();
+        let upright = edge_at(&b, [40.0, 15.0, 17.5]);
+        blend(&b, Blend::Chamfer, &[upright], &[2.0], &[], Corners::Filled).unwrap();
+        let picked = [[20.0, 15.0, 10.0], [40.0, 7.5, 10.0]].map(|p| edge_at(&b, p));
+        let before = (b.volume(1e-12).unwrap().to_bits(), b.counts().unwrap());
+        let made = cancel::within(token, || {
+            blend(&b, Blend::Chamfer, &picked, &[2.0], &[], Corners::Filled)
+        });
+        let after = (b.volume(1e-12).unwrap().to_bits(), b.counts().unwrap());
+        (made.map(|_| ()), before, after)
+    };
+    let want = 21012.0 + 2.0 / 3.0;
+    // stopped at poll `at`, the block unchanged: `None`; ended before it, the corner closed: the
+    // polls made
+    let ended_before = |at: u64| {
+        let token = CancelToken::after_polls(at);
+        let (made, before, after) = run(&token);
+        match made {
+            Err(Error::Cancelled) => {
+                assert_eq!(after, before, "stopped at poll {at}: changed");
+                None
+            }
+            Ok(()) => {
+                let polls = token.polls().unwrap();
+                assert!(polls < at, "the stop at poll {at} of {polls} was lost");
+                let v = f64::from_bits(after.0);
+                assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+                assert_eq!(after.1, [11, 27, 18], "{polls} polls");
+                Some(polls)
+            }
+            Err(e) => panic!("stopped at poll {at}: {e:?}"),
+        }
+    };
+    let mut at = u64::MAX;
+    let mut stops = 0;
+    while stops < 10 {
+        // each turn's `at` is below the one before
+        (at, stops) = match ended_before(at) {
+            Some(polls) => (polls, 0),
+            None => (at - 1, stops + 1),
+        };
+    }
+    // and over the whole call, the chamfers included
+    for i in 0..30 {
+        ended_before(1 + at * i / 30);
+    }
 }

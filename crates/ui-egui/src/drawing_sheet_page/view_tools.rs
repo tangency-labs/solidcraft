@@ -630,8 +630,16 @@ impl Canvas<'_> {
                 crate::viewport::select(app, Some(pick(self.drawing.id, view)), false, false);
             }
             state.drag = Some(Drag { view, from, pointer, revision: app.session.revision });
+        } else if self.response.clicked()
+            && let Some(mark) = self.auto_mark_clicked(app)
+        {
+            // An automatic centre mark or line inside its view is picked on its own (#34859).
+            super::auto_marks::pick(app, mark);
         } else if self.response.clicked() {
             // The model's click: replace, or add and toggle with Shift and Ctrl; nothing clears.
+            if !add {
+                super::auto_marks::clear(app);
+            }
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             let only = sole_selected_balloon(app, self.drawing);
             let hit = hover
@@ -725,6 +733,20 @@ impl Canvas<'_> {
             state.live.clear();
         }
         app.drawing_workspace.page.view_tools = state;
+    }
+
+    /// The automatic centre mark or line a click lands on: one under the pointer inside its view,
+    /// with no balloon tip or object placed on the view over it.
+    fn auto_mark_clicked(&self, app: &SolveApp) -> Option<drawing_scene::AutoMarkState> {
+        let point = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point))?;
+        if balloon_tip_at(self.balloons, sole_selected_balloon(app, self.drawing), point, self.at).is_some() {
+            return None;
+        }
+        let paper = self.at.paper(point);
+        if drawing_scene::hit(self.objects, paper, HOVER_BAND / self.at.scale).is_some_and(|hit| hit.kind != ObjectKind::View) {
+            return None;
+        }
+        super::auto_marks::at(app, paper, self.at)
     }
 
     /// The selection as the shared drag moves it: each selected thing of the drawing, each moving its

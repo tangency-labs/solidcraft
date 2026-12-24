@@ -17,6 +17,15 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
     swept(b, motion, solidcore_ops::swept_volume::swept_volume).and_then(|s| held(&s))
 }
 
+/// [`swept_volume`] where the kernel joins it directly (`solidcore_ops`' `swept_volume_direct`):
+/// refused where only a slower way round would join it.
+///
+/// # Errors
+/// As [`swept_volume`].
+pub fn swept_volume_direct(b: &Body, motion: &SolidMotion) -> Result<Body> {
+    swept(b, motion, solidcore_ops::swept_volume::swept_volume_direct).and_then(|s| held(&s))
+}
+
 /// The parts of [`swept_volume`], apart (`solidcore_ops`' `swept_parts`): `b` where it starts and
 /// what each of its leading faces sweeps, whether or not they join into one solid.
 ///
@@ -88,12 +97,26 @@ mod tests {
         assert!((volume - 812.0).abs() < 1e-6, "{volume}");
     }
 
-    /// A whole turn is refused by name, the reason kept.
+    /// A box from 5 to 6 off the axis and 1 wide, turned more than a whole turn: the ring of radii
+    /// 5 and `√37`, 1 high. One 6 by 1 by 1 with an edge on the axis covers each radius up to `√37`
+    /// over one arc, longer by the turn: `6 + 37 t / 2` for a turn of `t`, and the disc of that
+    /// radius for a whole one. Turned about a line that meets it at a corner alone it is refused by
+    /// name, the reason kept.
     #[test]
-    fn a_whole_turn_is_refused_by_name() {
+    fn a_whole_turn_and_a_corner_on_the_axis() {
         let v = solidcore_record::Vec3::new;
+        let turn = |angle: f64| SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), angle };
         let b = crate::box_solid(v(5.0, 0.0, 0.0), v(6.0, 1.0, 1.0)).unwrap();
-        let r = crate::swept_volume(&b, &SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: 7.0 });
-        assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("whole")), "{r:?}");
+        let volume = crate::measure(&crate::swept_volume(&b, &turn(7.0)).unwrap()).unwrap().volume;
+        let ring = 12.0 * std::f64::consts::PI;
+        assert!((volume - ring).abs() < 1e-6 * ring, "{volume}, closed form {ring}");
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(6.0, 1.0, 1.0)).unwrap();
+        for (angle, closed) in [(1.0, 24.5), (7.0, 37.0 * std::f64::consts::PI)] {
+            let volume = crate::measure(&crate::swept_volume(&b, &turn(angle)).unwrap()).unwrap().volume;
+            assert!((volume - closed).abs() < 1e-6 * closed, "{angle}: {volume}, closed form {closed}");
+        }
+        let across = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(1.0, -1.0, 0.0), angle: 1.0 };
+        let r = crate::swept_volume(&b, &across);
+        assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("corner on the axis")), "{r:?}");
     }
 }
