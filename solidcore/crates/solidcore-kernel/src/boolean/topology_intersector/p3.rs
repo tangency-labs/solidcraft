@@ -77,7 +77,7 @@
 //!   ten times the tolerance off it, which allows for two loose copies of one surface. Two
 //!   analytic surfaces of different kinds are never one surface (`of_two_kinds`): a thin strip
 //!   of a bore beside a flat side had its edge copied onto the side 3.6e-4 off it, and the
-//!   wrong faces were kept. Such a copy is noted, and by [`ContactReading::Close`] it is not
+//!   wrong faces were kept. Such a copy is noted, and by [`ContactReading::Close`](crate::kernel::ContactReading::Close) it is not
 //!   made. Upstream's copy stays the first answer: other booleans build only with it.
 //! - **Recursion.** None: `MergeCoincidentSurfaces` calls `MergeCurveOnSurfaces`,
 //!   which calls `MergeCurveClasses`; none calls back.
@@ -96,7 +96,7 @@ use crate::intersect::curve_class::p6::{merge_into_object_mut, MergeIntervalBrep
 use crate::intersect::point_class::{
     ClassObject, ClassObjectKind, PointClassType, PointClassification,
 };
-use crate::kernel::{ContactReading, Kernel};
+use crate::kernel::Kernel;
 use crate::math::{max2, BIG_DOUBLE};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -2164,7 +2164,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // (not upstream, tangency-labs/solidcraft#38099) nor onto a face of another kind
                 // beyond the tolerance by `ContactReading::Close`
                 if dropped.max_drop_to_surf > tol && of_two_kinds(brep, b_surface, o_surface) {
-                    if k.contact_readings().reading() == ContactReading::Close {
+                    if k.contact_readings().copies_close() {
                         continue;
                     }
                     k.contact_readings().note_copied_off();

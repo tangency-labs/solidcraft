@@ -1075,7 +1075,14 @@ impl SurfaceIntersector<'_> {
         // curvature falls below `SmBSplineCurve::Test #13/#14` even though a single smooth span
         // across the knee stays within `this_approx_tol_3d` of both surfaces.
         let (pnts, sharp_deviation, sharp_angle, sharp_dropped) =
-            self.collapse_sharp_spans(k, pnts)?;
+            if k.contact_readings().separates_crossings() {
+                self.collapse_sharp_spans(k, pnts)?
+            } else {
+                (pnts, 0.0, 0.0, 0)
+            };
+        if sharp_dropped > 0 {
+            k.contact_readings().note_separated();
+        }
         let dropped = dropped + pole_dropped + sharp_dropped;
         let Some(first) = pnts.first() else {
             return Ok(());

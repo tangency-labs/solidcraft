@@ -243,6 +243,9 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// some contact was in doubt, the operation runs again with every such contact read the other
 /// way; and where an edge was copied onto a face of another kind farther off it than the
 /// tolerance, without such copies ([`ContactReading::Close`], tangency-labs/solidcraft#38099).
+/// Where a face stops just short of touching another, it runs again without what tells the two
+/// crossing curves beside the nearest point apart ([`ContactReading::Merged`],
+/// [`ContactReading::Joined`], tangency-labs/solidcraft#34578).
 /// A coil's wall that only touches a cylinder is first given the exact helix they meet along
 /// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
 /// the operation runs again as if that had not been given, and what it answers then is settled as
@@ -253,7 +256,7 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let mut readings = ContactReadings::by(ContactReading::Exact);
+    let mut readings = ContactReadings::by(ContactReading::Exact).tried_again();
     let mut first = reading_contacts(readings.clone(), &mut attempt);
     if readings.gave_exact() {
         if stands(&first) {
@@ -261,10 +264,13 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
         }
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());
-        readings = ContactReadings::default();
+        readings = ContactReadings::default().tried_again();
         first = reading_contacts(readings.clone(), &mut attempt);
     }
-    let others = readings.others().map(ContactReadings::by).collect();
+    let others = readings
+        .others()
+        .map(|other| ContactReadings::by(other).tried_again())
+        .collect();
     settling(first, others, attempt, stands)
 }
 

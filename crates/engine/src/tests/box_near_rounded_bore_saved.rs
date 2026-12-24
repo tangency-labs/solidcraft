@@ -57,3 +57,72 @@ fn a_box_beginning_beside_a_rounded_bore_s_nearest_point_is_cut_out() {
     let (got, want) = (measured(&mut s).0, 3267.738916780);
     assert!(rel(got, want) < 1e-6, "{got} against {want}");
 }
+
+/// `box-near-rounded-bore-0.70.0.sc`, saved by the 0.70.0 release CLI: a tube (radius
+/// 9.662633304877374, bore 5, height 20) with both rims of the bore rounded by 1, less a box over
+/// its whole height whose side stops 5.3e-8 short of the bore. The round's edge crosses the side
+/// at two points 1.5e-3 apart, of which the solve gave one, and 0.70.0 took out only the smaller
+/// of the two pieces, without an error (tangency-labs/solidcraft#38099).
+///
+/// The volume, as for the design above: the tube, 4281.506574043, less the box's part of it,
+/// 52.891527147.
+///
+/// Opened, the saved body is shown, the rebuild says it came out differently and keeps it, and
+/// after Undo the body has both pieces taken out.
+#[test]
+fn a_cut_beside_a_rounded_bore_saved_by_0_70_0_takes_out_both_pieces() {
+    let (saved, right) = (4276.873228477, 4228.615046896);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/box-near-rounded-bore-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let shown = measured(&mut opened).0;
+    assert!(rel(shown, saved) < 1e-9, "shown as 0.70.0 saved it: {shown}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    let kept = measured(&mut opened).0;
+    assert!(rel(kept, saved) < 1e-9, "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = measured(&mut opened).0;
+    assert!(rel(now, right) < 1e-9, "{now} against {right}: {said}");
+}
+
+/// tangency-labs/solidcraft#38099: a box that begins a few hundredths beside the bore's nearest
+/// point, with its side just short of it, is cut out of the tube. The first four had built, and
+/// are refused where the two crossing curves beside that point are told apart (#34746): they are
+/// done again without it. The last two were refused before, and build with it once no edge of the
+/// bore is copied onto the side.
+///
+/// The volumes are worked out as for the designs above.
+#[test]
+fn a_box_corner_beside_a_rounded_bore_s_nearest_point_still_cuts() {
+    // the tube's radius, bore, rounds and height; the box's corner and size; the volume
+    let cuts = [
+        ([7.0, 3.0, 1.5, 10.0], [-0.016676793280963685, -1.0, 4.0], [11.0, 3.9999999978663086, 8.0], 1134.936945636),
+        ([7.0, 3.0, 0.3, 10.0], [-0.018982686553620558, -1.0, 4.0], [11.0, 3.999999929756554, 8.0], 1152.180902370),
+        ([9.0, 5.0, 0.3, 10.0], [-0.02289844210496014, 1.0, -1.0], [13.0, 3.9999999913706685, 5.0], 1682.525526629),
+        ([16.0, 12.0, 0.3, 10.0], [-0.03092346124401098, 8.0, -1.0], [20.0, 3.9999999910852684, 5.0], 3416.534570565),
+        (
+            [20.145385816758377, 12.0, 1.0, 27.5],
+            [-0.09408310561540682, 4.716254513772087, 14.010773320605004],
+            [22.609328552005416, 7.283745344241899, 14.489226679394996],
+            21586.586111870,
+        ),
+        (
+            [10.163504763491826, 5.0, 1.5, 20.0],
+            [-6.987114904752595, 2.813150235928767, -1.0],
+            [7.013074875494621, 2.186849734011914, 13.280123775148013],
+            4779.295646654,
+        ),
+    ];
+    for ([outer, bore, round, height], corner, [length, width, tall], want) in cuts {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": outer, "height": height, "body_name": "A"}));
+        let hole = json!({"base": [0, 0, -5], "axis": [0, 0, 1], "radius": bore, "height": height + 10.0, "operation": "cut", "targets": ["A"]});
+        run(&mut s, "solid.cylinder", hole);
+        run(&mut s, "solid.fillet", json!({"edges": [[-bore, 0, height], [-bore, 0, 0]], "radius": round}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": tall, "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+        let got = measured(&mut s).0;
+        assert!((got - want).abs() < 1e-5, "bore {bore}, box from {corner:?}: {got} against {want}");
+    }
+}
