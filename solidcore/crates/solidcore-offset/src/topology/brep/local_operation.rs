@@ -86,6 +86,9 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
 use crate::offset::offset_executive::p2::OffsetNotifications;
+use crate::offset::offset_executive::reach::{
+    edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
+};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::{self, AnalyticSupport};
 use crate::surface::plane::Plane;
@@ -1907,6 +1910,7 @@ pub(crate) fn local_operation_for_thread(
     // before, and its result or refusal is the one given.
     let blunt_end = Cell::new(false);
     let before = surfaces.clone();
+    let last = surfaces.clone();
     let first = attempted(
         k,
         b,
@@ -1964,6 +1968,24 @@ pub(crate) fn local_operation_for_thread(
             Ok(None) | Err(_) => {}
         }
     }
+    // (not upstream, tangency-labs/solidcraft#38089) a torus's wall that an earlier move carried on
+    // round its tube is held as a net, whose reach on a part turn is not always certified: refused
+    // every other way, it is read as the torus it is.
+    if reach_uncertified(&refused) {
+        match attempted(
+            k,
+            b,
+            faces,
+            last,
+            notifications,
+            Attempt::NetsReadAsTori,
+            rounded_seam_joined,
+        ) {
+            Ok(Some(swallowed)) => return Ok(swallowed),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     Err(refused)
 }
 
@@ -1983,6 +2005,11 @@ enum Attempt<'a> {
     /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
     /// tolerance ([`seams_kept`]).
     TrimsOffTheirSeam,
+    /// As given, the reach of a face held as a net that is a torus read off that torus
+    /// ([`OffsetExecutive::read_tori`]); not tried where the move makes another net longer
+    /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
+    /// on their tori ([`moved_edge_points`]).
+    NetsReadAsTori,
 }
 
 /// What one run of a local operation came to.
@@ -2113,7 +2140,8 @@ fn away_from_axis(
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
-/// the executive if no seam was turned.
+/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried or its
+/// result not kept.
 #[allow(clippy::too_many_arguments)]
 fn local_operation_on(
     k: &mut Kernel,
@@ -2369,8 +2397,28 @@ fn local_operation_on(
     if drop_swallowed {
         executive.set_drop_swallowed();
     }
+    // (another wall may still run on straight, which the refusals before kept out)
+    let mut meets = Vec::new();
+    if attempt == Attempt::NetsReadAsTori {
+        let moves: Vec<(FaceId, &Surface)> = all_faces
+            .iter()
+            .copied()
+            .zip(&new_list)
+            .filter(|(face, _)| moved.contains(face))
+            .collect();
+        if lengthens_a_net(k, b, &moves)? {
+            return Ok(None);
+        }
+        let Some(points) = moved_edge_points(k, b, &moves)? else {
+            return Ok(None);
+        };
+        meets = points;
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
+    if attempt == Attempt::NetsReadAsTori {
+        executive.read_tori();
+    }
     executive.set_eliminated_bands(&bands);
     if matches!(attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();
@@ -2465,11 +2513,15 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
-    Ok(Some(if swallowed && !drop_swallowed {
-        Run::SkinsNested
-    } else {
-        Run::Built { swallowed }
-    }))
+    // (a run that is made again without the swallowed skins is judged then)
+    if swallowed && !drop_swallowed {
+        return Ok(Some(Run::SkinsNested));
+    }
+    // (a leaning wall's lip cut off, or a wall that left its torus, is no result)
+    if !edges_pass(k, b, &meets)? {
+        return Ok(None);
+    }
+    Ok(Some(Run::Built { swallowed }))
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it
@@ -4861,6 +4913,14 @@ impl FaceMotion {
     pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
         (self.translate, self.origin, self.unit, self.angle)
     }
+
+    /// How far the motion has gone at the fraction `t` of it: the translation's length (mm) and
+    /// the size of the turn (radians, not signed), each times `t`. For a refusal that says how
+    /// much of a move builds (DM-1.1 of tangency-labs/solidcraft#16449).
+    #[must_use]
+    pub fn reach(&self, t: f64) -> (f64, f64) {
+        (self.translate.length() * t, self.angle.abs() * t)
+    }
 }
 
 /// The selected face's support under `motion`. Returns `None` for an invariant
@@ -5706,6 +5766,21 @@ mod tests {
     use crate::geom::object::ObjectRef;
     use crate::kernel::UpstreamFixes;
     use crate::topology::topology::Topology;
+
+    /// DM-1.1 (tangency-labs/solidcraft#16449): a move of (0, 3, -4), length 5, turned by
+    /// -0.5 rad, has gone 3.75 mm and turned 0.375 rad (the size, not signed) at 0.75 of it.
+    #[test]
+    fn a_motion_s_reach_is_its_length_and_turn_times_the_fraction() {
+        let m = FaceMotion::new(
+            Vec3::new(0.0, 3.0, -4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            -0.5,
+        )
+        .unwrap();
+        assert_eq!(m.reach(0.75), (3.75, 0.375));
+        assert_eq!(m.reach(1.0), (5.0, 0.5));
+    }
 
     /// The removed volume is the cylinder less the frustum, independently of how
     /// the sheets are stitched. At the hinge the circular edge closes without a cap.
