@@ -2049,6 +2049,87 @@ fn click_paper(h: &mut Harness, x: f32, y: f32) {
     h.frames(2);
 }
 
+/// The views of the active sheet still to be drawn.
+fn waiting_views(h: &mut Harness) -> Vec<u64> {
+    let sheet = active_sheet(&h.app).unwrap();
+    let views: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|view| view.id).collect();
+    let stale = solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap().stale;
+    stale.into_iter().filter(|id| views.contains(id)).collect()
+}
+
+/// A tool's click takes the line of a view already drawn, and leaves the views still to be drawn to
+/// the worker: it draws none of them on the window's thread (#32755). A click on a view still to be
+/// drawn picks nothing and says why.
+#[test]
+fn a_tool_click_takes_a_drawn_view_without_drawing_the_rest() {
+    let (mut h, _) = plate_sheet();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let right = drawing.views.iter().find(|view| matches!(view.kind, solidcraft_engine::doc::drawing::view::ViewKind::Projected { .. })).unwrap().id;
+    let at = drawing.view_centre(right).unwrap();
+    h.app.run("drawing.view.edit", json!({"view": solidcraft_engine::doc::ids::encode(right), "set": {"rotation": 90}})).unwrap();
+    crate::drawing_jobs::hold(&mut h.app);
+    h.frames(2);
+    assert_eq!(waiting_views(&mut h), [right]);
+    // A balloon numbers components, and a centre mark or line takes holes: on the drawn view's
+    // straight edge each says so, which it can only after picking it.
+    for (tool, answer) in [
+        ("drawing.balloon", tr!("ui.drawing_balloon_tool.not_component")),
+        ("drawing.centre_mark", tr!("ui.drawing_centre_mark_tool.not_round")),
+        ("drawing.centre_line", tr!("ui.drawing_centre_line_tool.not_round")),
+    ] {
+        assert!(crate::drawing_workspace::start(&mut h.app, tool), "{tool}");
+        h.frames(4);
+        click_paper(&mut h, 125.0, 175.0);
+        assert_eq!(status(&h), Some(answer), "{tool}");
+        assert_eq!(waiting_views(&mut h), [right], "{tool}");
+        click_paper(&mut h, at.x as f32, at.y as f32 - 5.0);
+        assert_eq!(status(&h), Some(tr!("ui.drawing_tool_view_waiting")), "{tool}");
+        assert_eq!(waiting_views(&mut h), [right], "{tool}");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+    }
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    h.app.status = None;
+    click_paper(&mut h, at.x as f32, at.y as f32 - 5.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_tool_view_waiting")));
+    assert!(crate::drawing_workspace::dimension::picked_shapes(&h.app).is_empty());
+    click_paper(&mut h, 125.0, 175.0);
+    assert_eq!(crate::drawing_workspace::dimension::picked_shapes(&h.app).len(), 1, "the drawn view's edge is picked");
+    assert_eq!(waiting_views(&mut h), [right]);
+    crate::drawing_jobs::release(&mut h.app);
+    settle(&mut h);
+    assert!(waiting_views(&mut h).is_empty());
+}
+
+/// After the model changes, a view not yet drawn again still shows its old lines: a click there
+/// takes none of them, so no dimension is made of an edge that has since changed. Once the view is
+/// drawn, the same click measures the model as it is (#32755).
+#[test]
+fn a_click_on_a_view_out_of_date_makes_no_dimension_of_its_old_lines() {
+    let (mut h, _) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    let longer = json!({"length": 50, "width": 80, "height": 20, "corner": [100, 0, 0], "operation": "join", "targets": ["Plate"]});
+    h.app.run("solid.box", longer).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    crate::drawing_jobs::hold(&mut h.app);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    assert_eq!(waiting_views(&mut h).len(), 2);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 125.0, 175.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_tool_view_waiting")));
+    assert!(crate::drawing_workspace::dimension::picked_shapes(&h.app).is_empty());
+    click_paper(&mut h, 125.0, 160.0);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len());
+    assert_eq!(waiting_views(&mut h).len(), 2, "the clicks drew nothing");
+    crate::drawing_jobs::release(&mut h.app);
+    settle(&mut h);
+    click_paper(&mut h, 125.0, 175.0);
+    click_paper(&mut h, 140.0, 160.0);
+    assert_eq!(added_dimension(&mut h, &before)["value"], 150.0);
+}
+
 /// The dimension the tool added last, as inspect reads it.
 fn added_dimension(h: &mut Harness, before: &[u64]) -> Value {
     let drawing = h.app.session.drawing("drawing.inspect").unwrap();
