@@ -1,1 +1,0 @@
-offset: a point's distance to a skew pseudo box is to its nearest face, so a pruning test that read a wrong distance can keep or drop another piece (#33909)
