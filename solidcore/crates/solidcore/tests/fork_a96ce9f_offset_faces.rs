@@ -991,6 +991,68 @@ fn a_cones_top_moved_past_a_flat_closes_over_a_pin_it_passes() {
     }
 }
 
+/// The same (#38156) with a tube of radius 3 and bore 2, 20 high, on the top. Moved by 16 the top
+/// goes round it, whole: 4 mm of it stand out, and the bore stays open down to the old top at 50.
+/// With a hole across it, a slot in it or a step on it below the new top, the piece would fill the
+/// bore, so the move is refused, naming the reach of the flat (6.666, as below). So is a pin with a
+/// step on the way, whose thinner end would stand in a gap.
+#[test]
+fn a_cones_top_moved_past_a_flat_never_fills_the_bore_of_a_tube_on_it() {
+    let radius = |z: f64| 25.0 - 0.3 * z;
+    let tip = 17.0 / 0.3;
+    let bare = swept_area(0.0, tip, |z| disc_behind(radius(z), 8.0))
+        + swept_area(tip, 66.0, |z| PI * radius(z) * radius(z));
+    let round = |k: &mut Kernel, r: f64, z: f64, high: f64| {
+        create_cylinder(k, Point3::new(0.0, -2.0, z), r, high).unwrap()
+    };
+    for kind in ["plain", "cross hole", "slot", "step", "stepped pin"] {
+        let mut k = Kernel::default();
+        let mut tube = match kind {
+            "step" | "stepped pin" => {
+                let (wide, thin) = (
+                    round(&mut k, 3.0, 45.0, 10.0),
+                    round(&mut k, 2.5, 50.0, 20.0),
+                );
+                boolean_union(&mut k, wide, thin).unwrap()
+            }
+            _ => round(&mut k, 3.0, 45.0, 25.0),
+        };
+        if kind != "stepped pin" {
+            let bore = round(&mut k, 2.0, 50.0, 30.0);
+            tube = boolean_difference(&mut k, tube, bore).unwrap();
+        }
+        // a square hole through both walls, or a slot down from the tube's end through one
+        let cut = match kind {
+            "cross hole" => Some([-0.5, -10.0, 57.0, 1.0, 20.0, 2.0]),
+            "slot" => Some([-0.5, -2.0, 57.0, 1.0, 20.0, 20.0]),
+            _ => None,
+        };
+        if let Some([x, y, z, dx, dy, dz]) = cut {
+            let tool = create_box(&mut k, Point3::new(x, y, z), dx, dy, dz).unwrap();
+            tube = boolean_difference(&mut k, tube, tool).unwrap();
+        }
+        let cone = cut_cone(&mut k, &[[-40.0, 8.0, -5.0, 80.0, 80.0, 80.0]]);
+        let mut b = boolean_union(&mut k, cone, tube).unwrap();
+        if kind == "plain" {
+            let (got, _) = plane_moved(&mut k, &mut b, 50.0, 16.0);
+            let want = bare + PI * (9.0 * 4.0 - 4.0 * 20.0);
+            assert!(near(got, want, 1e-8), "{got}, want {want}");
+            continue;
+        }
+        let f = top_at(&b, 50.0);
+        let mut ex = OffsetFacesExecutive::new();
+        assert!(
+            ex.offset_faces(&mut k, &mut b, &[f], 16.0).is_err(),
+            "{kind}"
+        );
+        assert!(
+            ex.reason().contains("after 6.666 mm"),
+            "{kind}: {}",
+            ex.reason()
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#38156, inward: a block of 80 x 80 from z = -20 to 50 with a pocket
 /// of radius 10 at z = 0 to 25 at z = 50, flat at y = 8, its floor sunk by 10. The radius at z
 /// is 10 + 0.3 z, so the floor leaves the flat at z = -2 / 0.3.
