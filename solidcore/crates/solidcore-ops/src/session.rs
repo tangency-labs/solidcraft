@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    NodeEnds, RunsBeside, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -254,8 +254,12 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
 /// crossings were added, which a caller may act on.
 ///
-/// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
-/// to be `true` for stopped work, which is then passed on and not tried again.
+/// A single curve that leaves a spline edge and returns to it a few thousandths beside it is drawn
+/// first ([`RunsBeside`], tangency-labs/solidcraft#37415). Where no answer then stands, all of the
+/// above is done as if it were the edge.
+///
+/// `stands` is asked of an answer only where a contact was in doubt, a crossing was added or such a
+/// curve was drawn. It is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     settling_contacts_held(attempt, stands, |_, _| None)
 }
@@ -305,7 +309,31 @@ fn settled<T>(
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
 ) -> (T, Option<bool>) {
-    let by = |reading| ContactReadings::by(reading).with_crossings(crossings);
+    let beside = RunsBeside::drawn();
+    let (first, stood) = settled_beside(&beside, crossings, attempt, stands);
+    if !beside.any() {
+        return (first, stood);
+    }
+    if stood.unwrap_or_else(|| stands(&first)) {
+        return (first, Some(true));
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    settled_beside(&RunsBeside::default(), crossings, attempt, stands)
+}
+
+/// [`settled`] with a curve that runs beside an edge drawn as `beside` says.
+fn settled_beside<T>(
+    beside: &RunsBeside,
+    crossings: &AddedCrossings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, Option<bool>) {
+    let by = |reading| {
+        ContactReadings::by(reading)
+            .with_crossings(crossings)
+            .with_beside(beside)
+    };
     let mut readings = by(ContactReading::Exact);
     let mut first = reading_contacts(readings.clone(), &mut *attempt);
     if readings.gave_exact() {

@@ -20183,6 +20183,25 @@ fn assert_on(body: &Body, at: [f64; 3], what: &str) {
     );
 }
 
+/// `boolean` as the app runs it: done again where a contact was in doubt and the answer does not
+/// stand ([`session::settling_contacts`]).
+fn settled_boolean(
+    target: &Body,
+    tool: &Body,
+    op: BooleanOp,
+) -> solidcore_ops::Result<Option<Body>> {
+    session::settling_contacts(
+        || boolean(target.copy()?, tool.copy()?, op),
+        |r| match r {
+            Ok(Some(b)) => b
+                .check(CheckLevel::All)
+                .is_ok_and(|report| report.is_valid()),
+            Ok(None) => true,
+            Err(_) => false,
+        },
+    )
+}
+
 /// A plate whose side leaves the tool's flat side flush, dips (or bulges) by a few µm and
 /// crosses it at p = 5 is cut, joined and overlapped along the whole of that dip. The side
 /// y = a xᵐ (x − p) has the integral F(x) = a (xᵐ⁺² / (m + 2) − p xᵐ⁺¹ / (m + 1)); from 0 to p
@@ -20231,7 +20250,7 @@ fn a_shallow_dip_or_bulge_that_starts_flush_is_on_its_own_side() {
             let plate = plate_with_a_flush_side(a, m, Some(p));
             assert!((volume(&plate) - plate_volume).abs() < 1e-7, "{name}");
             let tool = make_box([-1.0, -2.0, -1.0], [11.0, 2.0, 5.0]).unwrap();
-            let b = boolean(plate, tool, op)
+            let b = settled_boolean(&plate, &tool, op)
                 .unwrap_or_else(|e| panic!("{name}, {op:?}: {e:?}"))
                 .unwrap();
             let report = b.check(CheckLevel::All).unwrap();

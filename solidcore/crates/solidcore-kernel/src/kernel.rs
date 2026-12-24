@@ -177,6 +177,45 @@ pub struct ContactReadings {
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
     crossings: AddedCrossings,
+    beside: RunsBeside,
+}
+
+/// The curves that leave a spline edge of one body and come back to it a few thousandths beside
+/// it, where a flat or another exact face of the other body cuts the edge's faces (not upstream,
+/// tangency-labs/solidcraft#37415). Where the edge was fitted to a tolerance they are the fit's
+/// error, and the edge is taken for all of them (`boolean::topology_intersector::edge_along_face`).
+/// Where it was drawn that way they bound a shallow dip that belongs in the result. Which it is
+/// cannot be told from the edge. So an operation that is done again when its result is refused
+/// draws them first where only one leaves the edge and returns. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct RunsBeside {
+    drawn: bool,
+    given: Arc<AtomicBool>,
+}
+
+impl RunsBeside {
+    /// A single such curve is drawn where it runs.
+    #[must_use]
+    pub fn drawn() -> Self {
+        Self {
+            drawn: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether some such curve was drawn.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.given.load(Ordering::Relaxed)
+    }
+
+    /// Whether a single such curve is drawn; notes that one was.
+    pub(crate) fn draw(&self) -> bool {
+        if self.drawn {
+            self.given.store(true, Ordering::Relaxed);
+        }
+        self.drawn
+    }
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -279,6 +318,20 @@ impl ContactReadings {
     #[must_use]
     pub const fn crossings(&self) -> &AddedCrossings {
         &self.crossings
+    }
+
+    /// These readings, drawing a curve beside an edge as `beside` says and noting it there.
+    #[must_use]
+    pub fn with_beside(self, beside: &RunsBeside) -> Self {
+        Self {
+            beside: beside.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with a curve that runs beside an edge.
+    pub(crate) const fn beside(&self) -> &RunsBeside {
+        &self.beside
     }
 
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
