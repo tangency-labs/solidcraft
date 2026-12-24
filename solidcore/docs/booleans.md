@@ -175,6 +175,18 @@ class. That is sound because a connected set of faces that meets no common edge 
 boundary. A face set that touches no common edge at all (a face of A far from B, or a body wholly
 inside the other) is classified once, by one point.
 
+A face must be one piece for that. Where a thin face (a ledge between two sides a hair off level)
+is narrower than the tolerance at B's boundary, both its long edges meet that boundary in one common
+vertex: no common edge crosses it there, and its loop passes the vertex twice, with a lobe on each
+side of B's boundary. As one face it carried the class of the lobe inside B to the faces beside B, and
+a cut right across a part lost half of it. `part_pinched_faces` (`merge/p4.rs`) therefore
+splits such a face into its two lobes before the classes are read (`split_pinched_faces`,
+`topology/brep/vertex_fans.rs`): only where both pieces of the loop bound material (the certified signs of
+their UV areas) and no path of faces joins the two lobes without crossing a marked edge, so a face
+pinched away from B's boundary stays whole. A lobe that is a sliver between two edges within
+their tolerance is collapsed after the merge, as any such face is
+(`collapse_proved_coincident_two_edge_faces`).
+
 ### 4.2 At a common edge: radial sectors
 
 `classify_edge_faces` (`merge/p4.rs`) walks each common edge and its mate in both directions. For a
