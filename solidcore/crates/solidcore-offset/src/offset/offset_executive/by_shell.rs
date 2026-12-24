@@ -18,6 +18,10 @@
 //! A hollow that touches the outside at a point is a cavity too (solidcraft#38713), also in a
 //! body read from a record, which lists its walls with the outside's
 //! ([`touching_cavities_apart`]).
+//!
+//! Faces moved by a distance where such a hollow touches the outside are moved shell by shell too
+//! (solidcraft#38844, [`offset_faces_by_shell`]): the corner of the hollow and the corner it
+//! touches go two ways, and the move of the whole body keeps the one vertex they share.
 
 use crate::boolean::api_brep::boolean;
 use crate::geom::a_object::BooleanOperation;
@@ -29,11 +33,13 @@ use crate::topology::brep::p3::{
 use crate::topology::brep::touching_cavities::touching_cavities_apart;
 use crate::topology::face::p2::face_side_regions;
 use crate::topology::topology_traverser::Marks;
-use crate::topology::{Brep, FaceId, RegionId};
+use crate::topology::vertex;
+use crate::topology::{Brep, FaceId, RegionId, VertexId};
 use crate::Result;
 
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::error::EntityRef;
+use crate::offset::offset_faces::OffsetFacesExecutive;
 use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
 
 /// The bounded regions of `b` that are empty space.
@@ -248,4 +254,128 @@ pub fn shell_by_shell(
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
     Ok(Some((made, walls)))
+}
+
+/// The faces `picked` of the solid `b` moved by `distance` along their outward normals, each
+/// cavity that touches another shell where a picked face ends moved as a solid of its own, by
+/// minus the distance, and taken out of the rest ([module](self)). `b` is only read. `None` for
+/// a body that moves whole: one without such a cavity, one a part of which does not move by
+/// itself, and one whose parts then touch along an edge (a hollow's side moved along the pocket's
+/// corner), which their difference joins into an edge of four faces.
+///
+/// # Errors
+///
+/// Those of the search for the cavities; a cancellation of the moves and the
+/// difference.
+pub fn offset_faces_by_shell(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    distance: f64,
+) -> Result<Option<Brep>> {
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
+    let mut apart = Vec::new();
+    for v in cavities(b)? {
+        if touches_where_moved(b, v, picked)? {
+            apart.push(v);
+        }
+    }
+    if apart.is_empty() {
+        return Ok(None);
+    }
+    match moved_apart(k, b, &apart, picked, distance) {
+        Ok(made) => Ok(crate::topology::brep::p2::is_manifold_solid(&made)?.then_some(made)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `b` with `picked` moved by `distance`, the cavities `apart` each moved on its own.
+fn moved_apart(
+    k: &mut Kernel,
+    b: &Brep,
+    apart: &[RegionId],
+    picked: &[FaceId],
+    distance: f64,
+) -> Result<Brep> {
+    let mut made = moved_part(k, b, picked, distance, |c, f| Ok(!borders(c, f, apart)?))?;
+    for &v in apart {
+        let cavity = moved_part(k, b, picked, -distance, |c, f| borders(c, f, &[v]))?;
+        made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
+    }
+    Ok(made)
+}
+
+/// Whether a wall of the cavity `v` and a face of another shell share a vertex where a face of
+/// `picked` ends.
+fn touches_where_moved(b: &Brep, v: RegionId, picked: &[FaceId]) -> Result<bool> {
+    let mut seen: Vec<VertexId> = Vec::new();
+    for f in faces(b, None)? {
+        if !borders(b, f, &[v])? {
+            continue;
+        }
+        for corner in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+            if seen.contains(&corner) {
+                continue;
+            }
+            seen.push(corner);
+            let there = vertex::faces(b, corner)?;
+            let mut shared = false;
+            for &g in &there {
+                shared |= !borders(b, g, &[v])?;
+            }
+            if shared && there.iter().any(|g| picked.contains(g)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The solid that the faces of `b` which `keep` names bound, in a copy, with those of `picked`
+/// among them moved by `distance`. Cavities whose walls are all kept stay cavities.
+fn moved_part(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    distance: f64,
+    keep: impl Fn(&Brep, FaceId) -> Result<bool>,
+) -> Result<Brep> {
+    let mut kept = Vec::new();
+    for f in faces(b, None)? {
+        if keep(b, f)? {
+            kept.push(f);
+        }
+    }
+    let (mut c, map) = brep_copy_with_source_map(k, b)?;
+    c.set_editing_enabled(true);
+    let mut gone = Vec::new();
+    let mut moved = Vec::new();
+    for f in faces(&c, None)? {
+        match map.get_at(Some(EntityRef::Face(f)))? {
+            Some(EntityRef::Face(from)) if kept.contains(&from) => {
+                if picked.contains(&from) {
+                    moved.push(f);
+                }
+            }
+            _ => gone.push(f),
+        }
+    }
+    // a cavity all of whose walls stay is one still
+    let mut hollow = void_regions(&c)?;
+    for &f in &gone {
+        let sides = face_side_regions(&c, f)?;
+        hollow.retain(|r| !sides.contains(&Some(*r)));
+    }
+    delete_faces(k, &mut c, &gone)?;
+    all_material(&mut c)?;
+    for r in hollow {
+        c.region_mut(r)?.set_is_void(1);
+    }
+    c.refresh_cached_topology();
+    if !moved.is_empty() {
+        OffsetFacesExecutive::new().offset_faces(k, &mut c, &moved, distance)?;
+    }
+    Ok(c)
 }

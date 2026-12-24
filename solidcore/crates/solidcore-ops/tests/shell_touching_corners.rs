@@ -9,7 +9,9 @@
 
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::offset::offset_solid;
-use solidcore_ops::{make_box, shell, Body, BooleanOp, CheckLevel, Error};
+use solidcore_ops::{
+    make_box, make_cylinder, offset_faces, shell, Body, BooleanOp, CheckLevel, Error,
+};
 
 /// A box: its lowest and its highest corner.
 type Block = ([f64; 3], [f64; 3]);
@@ -134,5 +136,90 @@ fn a_hollow_that_touches_a_pocket_offsets_with_its_solid() {
                 "{distance}, read back {read}: {got} against {want}"
             );
         }
+    }
+}
+
+/// Every face but the bottom moved out and in by 0.6 along its normal, as Shell in direction both
+/// moves them (solidcraft#38844): the block grown (or shrunk) on five sides, less each cut
+/// shrunk (or grown). The pocket runs out of the front and the top, so it does there still.
+#[test]
+fn faces_move_apart_where_a_hollow_touches_a_pocket() {
+    for distance in [0.4, -0.4, -0.6] {
+        for read in [false, true] {
+            let b = cut(BLOCK, &CUTS);
+            let b = if read { read_back(&b) } else { b };
+            let order = b.to_record().unwrap().1;
+            let bottom = b
+                .face_at(&order, [16.0, 13.0, 0.0], 1e-3)
+                .unwrap()
+                .expect("the bottom");
+            let moved: Vec<usize> = (0..order.faces.len()).filter(|f| *f != bottom).collect();
+            offset_faces(&b, &order, &moved, distance).unwrap();
+            let want = moved_out(distance);
+            let got = b.volume(1e-10).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{distance}, read back {read}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// [`BLOCK`] less [`CUTS`] with every face but the bottom moved out by `d`, by hand: the hollow
+/// is 3 x 4 x 1 and the pocket 4 x 4 x 4 inside the block. Moved in, the two share a cube of
+/// twice the move.
+fn moved_out(d: f64) -> f64 {
+    let block = (33.0 + 2.0 * d) * (27.0 + 2.0 * d) * (9.0 + d);
+    let hollow = (3.0 - 2.0 * d) * (4.0 - 2.0 * d) * (1.0 - 2.0 * d);
+    let pocket = (4.0 - 2.0 * d) * 4.0 * 4.0;
+    let side = f64::max(0.0, -2.0 * d);
+    block - hollow - pocket + side * side * side
+}
+
+/// One side of the hollow moved out by 0.7, along the pocket's corner: the two then touch along
+/// an edge 0.7 long, and the move is the hollow's volume taken off.
+#[test]
+fn a_hollow_side_moves_along_the_pocket_it_touches() {
+    for read in [false, true] {
+        let b = cut(BLOCK, &CUTS);
+        let b = if read { read_back(&b) } else { b };
+        let order = b.to_record().unwrap().1;
+        let top = b.face_at(&order, [5.5, 6.0, 5.0], 1e-3).unwrap().unwrap();
+        offset_faces(&b, &order, &[top], -0.7).unwrap();
+        let want = 33.0 * 27.0 * 9.0 - 3.0 * 4.0 * 1.7 - 4.0 * 4.0 * 4.0;
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6, "{read}: {got} against {want}");
+    }
+}
+
+/// The part of solidcraft#38844: a 40 x 34 x 16 block with a round pocket of radius 3 from the
+/// top down to 9.45, and a closed hollow of 5.32 x 4.15 x 2.58 whose corner lies on the pocket's
+/// rim. Every face but the bottom moved out by 0.6: 41.2 x 35.2 x 16.6, less a hollow of
+/// 4.12 x 2.95 x 1.38 and a pocket of radius 2.4 and height 6.55. Moved in: 38.8 x 32.8 x 15.4,
+/// less 6.52 x 5.35 x 3.78 and radius 3.6 by 6.55, which share 1.2 in height over the
+/// 2.940145012 the hollow's rectangle has in common with the pocket's disc.
+#[test]
+fn faces_move_apart_where_a_hollow_touches_a_round_pocket() {
+    let common = 2.940145012;
+    let pi = std::f64::consts::PI;
+    let out = 41.2 * 35.2 * 16.6 - 4.12 * 2.95 * 1.38 - pi * 2.4 * 2.4 * 6.55;
+    let into = 38.8 * 32.8 * 15.4 - 6.52 * 5.35 * 3.78 - pi * 3.6 * 3.6 * 6.55 + 1.2 * common;
+    for (distance, want) in [(0.6, out), (-0.6, into)] {
+        let mut b = make_box([0.0; 3], [40.0, 34.0, 16.0]).unwrap();
+        let pocket = make_cylinder([22.68, 11.21, 9.45], 3.0, 16.0).unwrap();
+        let hollow = make_box([14.36, 11.21, 6.87], [5.32, 4.15, 2.58]).unwrap();
+        for tool in [pocket, hollow] {
+            b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let order = b.to_record().unwrap().1;
+        let bottom = b.face_at(&order, [38.0, 32.0, 0.0], 1e-3).unwrap().unwrap();
+        let moved: Vec<usize> = (0..order.faces.len()).filter(|f| *f != bottom).collect();
+        offset_faces(&b, &order, &moved, distance).unwrap();
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-5,
+            "{distance}: {got} against {want}"
+        );
     }
 }

@@ -33,7 +33,9 @@ use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
-use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
+use solidcore::offset::offset_executive::by_shell::{
+    offset_by_shell, offset_faces_by_shell, shell_by_shell,
+};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
@@ -896,6 +898,18 @@ pub fn offset_faces_with(
                     Contract::Closed => replace_closed(k, b, made, expect),
                 };
             }
+        }
+        // (solidcraft#38844) a closed hollow that touches another cut where the faces move: the
+        // two corners part, so the hollow moves as a solid of its own
+        match offset_faces_by_shell(k, b, &picked, distance) {
+            Ok(None) => {}
+            Ok(Some(made)) => {
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                }
+            }
+            Err(e) => return Ok(Err(status(e, &in_order(order)))),
         }
         let ring = match picked.as_slice() {
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
