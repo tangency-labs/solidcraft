@@ -1698,11 +1698,12 @@ pub fn iso_fill(
                     }
                     report
                 };
+                let made = finished(quilt, report)?;
                 // (a net that doubles back stitches to a body that is refused: another weight's may not)
-                if weigh != Weigh::Sum && quilt.patches.iter().any(doubles_back) {
+                if weigh != Weigh::Sum && made.patches.iter().any(|p| p.surface.doubles_back()) {
                     return invalid("the fill's control points double back");
                 }
-                return finished(quilt, report);
+                return Ok(made);
             }
             if !refine || heavier > 1.0 {
                 only_folds.set(folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol));
@@ -1838,7 +1839,7 @@ fn finished(quilt: Quilt, achieved: Achieved) -> SplineResult<IsoFill> {
         }
         // The loop's order round the patch.
         sides.sort_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)));
-        patches.push(IsoPatch { surface: patch.surface()?, sides: sides.into_iter().map(|(_, s)| s).collect() });
+        patches.push(IsoPatch { surface: patch.surface()?.with_a_gentle_net()?, sides: sides.into_iter().map(|(_, s)| s).collect() });
     }
     let spokes = quilt.spokes.iter().map(|seam| boundary_row(&quilt, seam.a)).collect::<SplineResult<_>>()?;
     let inner = quilt.inner.iter().map(|&(p, i, j)| quilt.patches.get(p).map(|x| x.at(i, j)).unwrap_or(Vec3::ZERO)).collect();
@@ -2505,12 +2506,6 @@ fn folds(patch: &Patch) -> bool {
         }
     }
     false
-}
-
-/// Whether a patch's control net doubles back on itself, which a stitched body is refused for.
-fn doubles_back(patch: &Patch) -> bool {
-    let net: Vec<[f64; 3]> = patch.net.iter().map(|p| [p.x, p.y, p.z]).collect();
-    solidcore_nurbs::form_fill::net_doubles_back(&net, patch.spaces[0].count())
 }
 
 /// The fill with its middle filled out by `crown` times the loop's `size` along the normals (to

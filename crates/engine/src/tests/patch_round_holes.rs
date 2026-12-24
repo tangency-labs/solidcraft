@@ -124,8 +124,8 @@ fn a_wrinkled_fill_saved_by_0_70_0_opens_as_saved_and_is_smooth_when_rebuilt() {
 
 /// Two slots in a sheet 1 m wide, where smoothing by the usual spans alone goes wrong: at the first
 /// rounding still decides that fill, which has 3.7 times the area; at the second its control points
-/// double back, and stitching it in is refused. Both fills are as large as the piece cut out, to a
-/// thousandth, and stitch into the sheet.
+/// double back unless it is stored on finer ones, and stitching it in is refused. Both fills are
+/// as large as the piece cut out, to a thousandth, and stitch into the sheet.
 #[test]
 fn slots_in_a_large_curved_sheet_are_filled_and_stitch_into_it() {
     // (the sheet's rise at its ends, the slot's half circles' centres, its half width)

@@ -569,6 +569,9 @@ pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoin
     Ok(subdivide(&left, a / b).1)
 }
 
+/// Most times [`NurbsSurface::with_a_gentle_net`] halves the spans.
+const GENTLER_ROUNDS: usize = 3;
+
 /// A rational tensor-product B-spline (NURBS) surface. Control point `(i, j)` (i along u, j
 /// along v) is `ctrl[j·count_u + i]`; the domain is `[knots_u[p], knots_u[n]] × …`.
 #[derive(Clone, Debug, PartialEq)]
@@ -777,6 +780,35 @@ impl NurbsSurface {
         NurbsSurface::from_homogeneous(self.degree, knots, ctrl)
     }
 
+    /// Whether the control net doubles back on itself ([`crate::form_fill::net_doubles_back`]).
+    pub fn doubles_back(&self) -> bool {
+        let net: Vec<[f64; 3]> = self.ctrl.iter().filter_map(|h| h.project()).map(|p| [p.x, p.y, p.z]).collect();
+        net.len() == self.ctrl.len() && crate::form_fill::net_doubles_back(&net, self.count[0])
+    }
+
+    /// The same surface on a net that doesn't double back, where halving its spans (exact knot
+    /// insertion, at most [`GENTLER_ROUNDS`] times) gives one: a steep smooth bump on few control
+    /// points turns the net at its top by nearly half a turn, and less on the finer nets, which
+    /// lie closer to the surface. A net that doubles back for a fold of the surface keeps doing
+    /// so, and the surface is then returned as it is.
+    pub fn with_a_gentle_net(self) -> SplineResult<NurbsSurface> {
+        let mut finer = self.clone();
+        for _ in 0..GENTLER_ROUNDS {
+            if !finer.doubles_back() {
+                return Ok(finer);
+            }
+            for dir in [Dir::S, Dir::T] {
+                let knots = &finer.knots[dir.pick(0, 1)];
+                let [low, high] = finer.domain()[dir.pick(0, 1)];
+                let middles: Vec<f64> = knots.windows(2).filter(|w| w[0] < w[1] && w[0] >= low && w[1] <= high).map(|w| 0.5 * (w[0] + w[1])).collect();
+                for x in middles {
+                    finer = finer.insert_knot(dir, x)?;
+                }
+            }
+        }
+        Ok(if finer.doubles_back() { self } else { finer })
+    }
+
     /// Restrict a tensor rectangle to a unit chart. Its corners are ordered
     /// origin, U end, opposite, V end, allowing axis swaps and reversals.
     /// Knot insertion in homogeneous coordinates preserves the rational skin.
@@ -897,6 +929,35 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use cad_geom::vec_geom::Vec3Geom as _;
+
+    /// A cubic net of 5 by 5 points a unit apart, its middle one raised by 60: the lines through
+    /// it turn there by `180 - 2 atan(1 / 60)` = 178.1 degrees, though the surface is a height
+    /// over the plane and never folds. The finer net is the same surface. A flat net is kept.
+    #[test]
+    fn a_steep_bump_gets_a_net_that_does_not_double_back() {
+        let bump = |height: f64| {
+            let points: Vec<Vec3> = (0..25)
+                .map(|i| {
+                    let (x, y) = (f64::from(i % 5), f64::from(i / 5));
+                    if i == 12 { Vec3::new(x, y, height) } else { Vec3::new(x, y, 0.0) }
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+            NurbsSurface::new([3, 3], [knots.clone(), knots], &points, &[1.0; 25]).unwrap()
+        };
+        let steep = bump(60.0);
+        assert!(steep.doubles_back());
+        let fine = steep.clone().with_a_gentle_net().unwrap();
+        assert!(!fine.doubles_back() && fine.count()[0] > 5);
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let (u, v) = (f64::from(i) / 20.0, f64::from(j) / 20.0);
+                assert!(steep.eval(u, v).unwrap().dist(fine.eval(u, v).unwrap()) < 1e-12);
+            }
+        }
+        let flat = bump(0.0);
+        assert_eq!(flat.clone().with_a_gentle_net().unwrap(), flat);
+    }
 
     /// A small deterministic generator for test data.
     pub(crate) struct Lcg(pub(crate) u64);
