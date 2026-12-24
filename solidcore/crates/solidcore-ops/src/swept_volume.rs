@@ -181,6 +181,22 @@ fn swept_at_once(body: &Body, motion: &Motion) -> Result<Body> {
     }
 }
 
+/// The centre and radius of `body` and how the axis of the turn `motion` passes through it, where
+/// it is a ball and the axis does ([`kernel::ball_through_axis`]).
+fn ball_on_axis(
+    body: &Body,
+    motion: &Motion,
+) -> Result<Option<([f64; 3], f64, kernel::BallOnAxis)>> {
+    if !matches!(motion, Motion::Turn { .. }) {
+        return Ok(None);
+    }
+    let (record, _) = body.to_record()?;
+    Ok(ball_of(&record).and_then(|(centre, radius)| {
+        let on = kernel::ball_through_axis(centre, radius, record.tolerance, motion)?;
+        Some((centre, radius, on))
+    }))
+}
+
 /// The swept volume of a ball turned about an axis that passes through it, put together as
 /// [`kernel::ball_through_axis`] shows it to be; `None` for any other body or motion.
 fn ball_about_axis(body: &Body, motion: &Motion) -> Result<Option<Body>> {
@@ -188,22 +204,19 @@ fn ball_about_axis(body: &Body, motion: &Motion) -> Result<Option<Body>> {
     let Motion::Turn { point, axis, angle } = *motion else {
         return Ok(None);
     };
-    let (record, _) = body.to_record()?;
-    let Some((centre, radius)) = ball_of(&record) else {
+    let Some((centre, radius, on)) = ball_on_axis(body, motion)? else {
         return Ok(None);
     };
-    let (ahead, behind, out, [top, bottom], [from, to]) =
-        match kernel::ball_through_axis(centre, radius, record.tolerance, motion) {
-            None => return Ok(None),
-            Some(kernel::BallOnAxis::Centred) => return body.copy().map(Some),
-            Some(kernel::BallOnAxis::Beside {
-                ahead,
-                behind,
-                out,
-                poles,
-                arc,
-            }) => (ahead, behind, out, poles, arc),
-        };
+    let (ahead, behind, out, [top, bottom], [from, to]) = match on {
+        kernel::BallOnAxis::Centred => return body.copy().map(Some),
+        kernel::BallOnAxis::Beside {
+            ahead,
+            behind,
+            out,
+            poles,
+            arc,
+        } => (ahead, behind, out, poles, arc),
+    };
     let section = [
         Curve::Line {
             start: top,
@@ -440,24 +453,23 @@ fn named(e: Error) -> Error {
 }
 
 /// The swept volume of `body` under a motion whose parts did not join, by the other ways round to
-/// the same solid: what a ball sweeps about an axis through it ([`ball_about_axis`]), which no
-/// other way here builds, then the halves a slide's body is cut into ([`in_halves`]), then the
-/// motion taken back from where it ends ([`Motion::back`]), whole and in halves, and for a turn or
-/// a screw then in two halves of the motion ([`in_two`]). A tool sweeps the same points either way,
-/// and going back it is the faces behind that are swept: a torus with its seam on the one side has
-/// none on the other, and a wall that leaves a turned box's side at so small an angle that the
-/// union loses the sliver between them is not one of the walls the way back unites. Last, a slide
-/// as it is with one prism for the faces side by side on one surface ([`fronts_together`]).
+/// the same solid: the halves a slide's body is cut into ([`in_halves`]), then the motion taken
+/// back from where it ends ([`Motion::back`]), whole and in halves, and for a turn or a screw then
+/// in two halves of the motion ([`in_two`]). A tool sweeps the same points either way, and going
+/// back it is the faces behind that are swept: a torus with its seam on the one side has none on
+/// the other, and a wall that leaves a turned box's side at so small an angle that the union loses
+/// the sliver between them is not one of the walls the way back unites. Last, a slide as it is
+/// with one prism for the faces side by side on one surface ([`fronts_together`]).
 ///
 /// `cut` is `body` cut at its characteristics.
 ///
 /// # Errors
-/// Those of the last way tried.
+/// Those of the last way tried. [`Error::Unsupported`] ([`NOT_JOINED`]) at once for a ball turned
+/// about an axis through it: each way costs several unions, and [`ball_about_axis`], which comes
+/// next, needs none of them.
 fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
-    match ball_about_axis(body, motion) {
-        Ok(Some(swept)) => return Ok(swept),
-        Err(stop) if stops(&stop) => return Err(stop),
-        Ok(None) | Err(_) => {}
+    if ball_on_axis(body, motion)?.is_some() {
+        return Err(Error::Unsupported(NOT_JOINED));
     }
     match in_halves(body, cut, motion) {
         Err(e) if !stops(&e) => {}
