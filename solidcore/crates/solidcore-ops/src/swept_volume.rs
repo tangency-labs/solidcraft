@@ -439,17 +439,24 @@ fn named(e: Error) -> Error {
 }
 
 /// The swept volume of `body` under a motion whose parts did not join, by the other ways round to
-/// the same solid: the halves a slide's body is cut into ([`in_halves`]), then the motion taken
-/// back from where it ends ([`Motion::back`]), whole and in halves, and for a turn or a screw then
-/// in two halves of the motion ([`in_two`]). A tool sweeps the same points either way, and going back it is the faces behind that are swept: a torus with its seam on the
-/// one side has none on the other, and a wall that leaves a turned box's side at so small an angle
-/// that the union loses the sliver between them is not one of the walls the way back unites.
+/// the same solid: what a ball sweeps about an axis through it ([`ball_about_axis`]), which no
+/// other way here builds, then the halves a slide's body is cut into ([`in_halves`]), then the
+/// motion taken back from where it ends ([`Motion::back`]), whole and in halves, and for a turn or
+/// a screw then in two halves of the motion ([`in_two`]). A tool sweeps the same points either way,
+/// and going back it is the faces behind that are swept: a torus with its seam on the one side has
+/// none on the other, and a wall that leaves a turned box's side at so small an angle that the
+/// union loses the sliver between them is not one of the walls the way back unites.
 ///
 /// `cut` is `body` cut at its characteristics.
 ///
 /// # Errors
 /// Those of the last way tried.
 fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
+    match ball_about_axis(body, motion) {
+        Ok(Some(swept)) => return Ok(swept),
+        Err(stop) if stops(&stop) => return Err(stop),
+        Ok(None) | Err(_) => {}
+    }
     match in_halves(body, cut, motion) {
         Err(e) if !stops(&e) => {}
         swept => return swept,
