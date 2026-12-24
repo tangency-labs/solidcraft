@@ -425,8 +425,8 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// stepped `wall` and two margins into `body` along the face's normal. Every wall's nearest
 /// point to each is solved on the exact trimmed face (`closest_to_points`), and a point within
 /// `wall` and a margin of a wall, or whose nearest points on two walls lie within a margin of
-/// each other, is dropped. The queries run on a copy of `body`, so the trims they make lazily
-/// stay off the input.
+/// each other in what can be a mitre, is dropped. The queries run on a copy of `body`, so the
+/// trims they make lazily stay off the input.
 ///
 /// `tried`, where the caller knows the places to look at, takes the place of the points of the
 /// walls; they pass the same rules.
@@ -636,9 +636,32 @@ pub(super) fn points_along_rounds(
     Ok(points)
 }
 
+/// A wall's nearest point to a point, and how far behind the wall's plane that point lies, where
+/// the wall is a plane.
+type Foot = (Point3, Option<f64>);
+
+/// The normal of the planar face `f` of `body`, out of the body; `None` for another surface or
+/// where it has none.
+fn plane_normal(kernel: &Kernel, body: &Brep, f: FaceId) -> Result<Option<Vec3>> {
+    let planar = matches!(
+        body.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    );
+    let Some(out) = face::outer_faceuse(body, f)?.filter(|_| planar) else {
+        return Ok(None);
+    };
+    let uv = body.face(f)?.uv_domain.mid();
+    Ok(ignored(face_normal_at_uv(kernel, body, f, uv, out))?.map(|n| n.value))
+}
+
 /// The `points` whose nearest point on every one of `walls` is at least `clear` away, and no
-/// two of whose nearest points lie within `margin` of each other: each wall's nearest point
-/// solved on the exact trimmed face. A point whose solve fails is dropped.
+/// two of whose nearest points lie within `margin` of each other in what can be a mitre: each
+/// wall's nearest point solved on the exact trimmed face. A point whose solve fails is dropped.
+///
+/// Two walls whose nearest point is one, on their common edge, leave a mitre beyond the arc about
+/// it. Between two planes the mitre ends on their offsets, so a point `clear` or more behind
+/// either plane is past it and is kept: over a slot, most of the hollow has its nearest point on
+/// an edge of the slot.
 fn clear_of_walls(
     kernel: &mut Kernel,
     body: &mut Brep,
@@ -648,10 +671,10 @@ fn clear_of_walls(
     margin: f64,
 ) -> Result<Vec<Point3>> {
     let id = BrepId::from_index(0);
-    let mut tried: Vec<(Point3, Vec<Point3>)> =
-        points.into_iter().map(|p| (p, Vec::new())).collect();
+    let mut tried: Vec<(Point3, Vec<Foot>)> = points.into_iter().map(|p| (p, Vec::new())).collect();
     for &g in walls {
         kernel.check_cancelled(OP_SOLID)?;
+        let normal = plane_normal(kernel, body, g)?;
         let live: Vec<Point3> = tried.iter().map(|(p, _)| *p).collect();
         if live.is_empty() {
             break;
@@ -662,8 +685,16 @@ fn clear_of_walls(
             let Some(near) = ignored(one)? else {
                 continue;
             };
-            if near.distance >= clear && feet.iter().all(|f| f.distance(near.on_members) > margin) {
-                feet.push(near.on_members);
+            let foot = near.on_members;
+            let depth = normal.map(|n| (foot - p).dot(n));
+            let apart = |&(other, other_depth): &Foot| {
+                other.distance(foot) > margin
+                    || depth
+                        .zip(other_depth)
+                        .is_some_and(|(a, b)| a.max(b) >= clear)
+            };
+            if near.distance >= clear && feet.iter().all(apart) {
+                feet.push((foot, depth));
                 kept.push((p, feet));
             }
         }
