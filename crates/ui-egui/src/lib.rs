@@ -2871,6 +2871,13 @@ impl SolveApp {
                         self.set_status(w.to_string(), false);
                     }
                 }
+                // What a paste left out (a body transfer) or left attached outside the copy: the
+                // features are pasted, so nothing else would say it.
+                "timeline.paste" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(n.to_string(), false);
+                    }
+                }
                 "mesh.reduce" => {
                     if let (Some(original), Some(target), Some(achieved)) = (
                         v.get("original_triangles").and_then(Value::as_u64),
