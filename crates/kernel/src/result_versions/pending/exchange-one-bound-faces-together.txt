@@ -1,0 +1,1 @@
+exchange: a body with many faces that wind round an open surface with one bound has them all left out in one read, so a CADIR body (Creo, FreeCAD, Rhino, OpenUSD) with more of them than reads comes in as its other faces, where it was refused
