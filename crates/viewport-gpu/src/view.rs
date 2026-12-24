@@ -66,7 +66,8 @@ pub const INSTANCE_SIZE: usize = 64;
 /// Copies of a part placed many times share their palette entries, so each copy's own motion is
 /// named here.
 pub const INSTANCE_MOTION_AT: usize = 60;
-/// Model edges drawn this wide (pixels), as a body's edges in its block are.
+/// Model edges drawn this wide (pixels), as a body's edges in its block are. The shader knows a
+/// model edge by this exact width (`MODEL_EDGE`) and draws it lighter where the studio lights the faces.
 pub const EDGE_WIDTH: f32 = 1.3;
 /// Hidden model edges drawn this wide (pixels).
 pub const HIDDEN_EDGE_WIDTH: f32 = 1.0;
@@ -9708,6 +9709,62 @@ mod glass_tests {
         assert_eq!(pixel(&render(&mut renderer, 7, &[far_opaque, near_thin], false), 32), first);
     }
 
+    /// A raised line lying on a sloping face shows its whole width however finely the frame is
+    /// supersampled. The faces' own push back shrinks with the frame's pixels, so a plain line
+    /// loses part of its width there (a Form's patch lines broke into dashes).
+    #[test]
+    fn a_raised_line_on_a_sloping_face_stays_whole_when_supersampled() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        #[derive(Clone, Copy, Debug)]
+        enum Line {
+            None,
+            Plain,
+            Raised,
+            OnTop,
+        }
+        let mut key = 0;
+        let mut drawn = |tilt: f32, ssaa: f32, line: Line| -> i64 {
+            let slope = tilt.to_radians().tan();
+            let normal = [0.0, -tilt.to_radians().sin(), tilt.to_radians().cos()];
+            let mut scene = GpuScene::default();
+            let (white, black) = (scene.color([255; 4]), scene.color([0, 0, 0, 255]));
+            for [x, y] in [[-5.0_f32, -5.0_f32], [5.0, -5.0], [5.0, 5.0], [-5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]] {
+                scene.tri([x, y, y * slope], normal, white);
+            }
+            let ends = [[-4.0, 0.4, 0.4 * slope], [4.0, 0.7, 0.7 * slope]];
+            match line {
+                Line::None => {}
+                Line::Plain => scene.line(ends[0], ends[1], black, 1.4, false),
+                Line::Raised => scene.lifted_line(ends[0], ends[1], black, 1.4, [[0.0; 3]; 2]),
+                Line::OnTop => scene.line(ends[0], ends[1], black, 1.4, true),
+            }
+            key += 1;
+            let mut frame = test_frame(scene, ssaa);
+            frame.key = key;
+            render_frame(&mut renderer, &device, &queue, &frame, true).as_chunks::<4>().0.iter().map(|p| i64::from(p[0])).sum()
+        };
+        for tilt in [0.0, 45.0, 70.0, 80.0] {
+            for ssaa in [1.0, 2.0] {
+                let bare = drawn(tilt, ssaa, Line::None);
+                let whole = bare - drawn(tilt, ssaa, Line::OnTop);
+                assert!(whole > 1000, "tilt {tilt}, {ssaa}x: the line itself ({whole})");
+                let raised = bare - drawn(tilt, ssaa, Line::Raised);
+                assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
+                if tilt > 60.0 && ssaa > 1.0 {
+                    let plain = bare - drawn(tilt, ssaa, Line::Plain);
+                    assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
+                }
+            }
+        }
+    }
+
     /// A frame of opaque triangles at the fixed view.
     fn test_scene() -> GpuScene {
         test_scene_with_color([255, 0, 0, 255])
@@ -10743,6 +10800,23 @@ mod glass_tests {
         frame.product = true;
         let preview = middle(&render_frame(&mut r, &device, &queue, &frame, true));
         assert!(preview[2] > preview[0] + 60, "the preview shows its own blue square: {preview:?}");
+    }
+
+    /// A device lost before or during the startup check ends it with `DeviceLost` instead of
+    /// waiting on the lost device, which panics inside wgpu (#35617).
+    #[test]
+    fn startup_msaa_check_on_a_lost_device_returns_an_error() {
+        let (_adapter, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(d) => d,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the startup check needs a GPU: {e}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth: Some(depth), ..window }, window, None);
+        let lost = crate::DeviceLost::default();
+        lost.mark("test: device lost");
+        assert!(matches!(renderer.check_msaa_watching(&device, &queue, &lost), Err(crate::GpuError::DeviceLost)));
     }
 
     /// The startup check that picks the viewport's anti-aliasing: it passes where the device
