@@ -19489,14 +19489,17 @@ pub(crate) fn blend_edges_on(
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
         // numbers is that edge: the numbers moved, not the edge (#22230). So is a pick on an edge
         // named by its faces' numbers, past the naming depth limit, that runs the way the picked
-        // edge ran: builds have numbered a body's faces otherwise (#26833). An unchanged box does
-        // not show the body unmoved where an earlier feature places it whole.
+        // edge ran: builds have numbered a body's faces otherwise (#26833). So is a pick on the edge
+        // of a face saved by a number no face has now, where the rest of the reference agrees
+        // (#38673). An unchanged box does not show the body unmoved where an earlier feature places
+        // it whole.
         let unmoved = moved_since == Some(false) && !placed;
         let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
         let at_pick = |name: &str, found: Option<usize>| {
             let m = mb.mesh();
             crate::name_lookup::retied_edge(mb, &m, name, found, p)
                 .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
+                .or_else(|| crate::name_lookup::renumbered_feature_edge(mb, &m, name, found, p, dir))
         };
         let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, n, p).ok()) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of

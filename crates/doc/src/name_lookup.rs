@@ -406,6 +406,56 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
             .is_some_and(|(_, along)| cad_geom::affine::directions_parallel(along.into(), dir.into(), cad_geom::affine::PARALLEL_ANGLE))
 }
 
+/// The edge a blend's stored edge name `name` meant when it gives a face by its number among the
+/// faces a feature made (`F11:face:40|F2:top`), no face has that number now, and the name finds no
+/// edge at all (`found` is `None`). Builds up to 0.63.0 numbered the faces of some pattern copies
+/// that history names now (`F11:blend(…)`, #38673). The number was the face's place in the order of
+/// the build that saved it and says nothing about today's order, so only the pick `near` tells which
+/// edge it was, and the rest of the reference has to agree: the pick lies on one edge alone, clear of
+/// its ends (see [`edge_through`]); that edge's face on the numbered side is one the same feature
+/// made or copied, and the other answers exactly to the other saved name; and the edge runs along
+/// `dir`, or is curved when `dir` is zero, as a curved edge's is saved. As for
+/// [`renumbered_positional_edge`], the caller checks that the body has not moved.
+pub(crate) fn renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usize>, near: Vec3, dir: Vec3) -> Option<usize> {
+    use crate::persistent_name::{FaceName, FeatureId};
+    if b.body.is_mesh() || !near.is_finite() || found.is_some() {
+        return None;
+    }
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let [x, y] = parts.as_slice() else { return None };
+    let numbered: Vec<&str> = [*x, *y].into_iter().filter(|part| numbered_face_feature(part).is_some()).collect();
+    if numbered.is_empty() || x == y {
+        return None;
+    }
+    let faces = naming::names(b);
+    let answers = |f: usize, saved: &str| crate::history_names::matches(&faces, f, saved).is_some_and(exactly);
+    // A number a face still has names that face.
+    if (0..faces.faces.len()).any(|f| numbered.iter().any(|part| answers(f, part))) {
+        return None;
+    }
+    let j = edge_through(b, m, near)?;
+    let topology = b.body.topology();
+    let [p, q] = topology.edge_face_pair(j)?;
+    let is = |f: u32, saved: &str| match numbered_face_feature(saved) {
+        Some(fid) => faces.faces.get(f as usize).and_then(|own| FaceName::parse(own).ok()?.feature()) == Some(FeatureId(fid)),
+        None => answers(f as usize, saved),
+    };
+    if !((is(p, x) && is(q, y)) || (is(p, y) && is(q, x))) {
+        return None;
+    }
+    let straight = solidcraft_kernel::datum::edge_line(&b.body, j).is_ok();
+    if straight == (dir.len() < 0.5) || !runs_along(b, j, dir) {
+        return None;
+    }
+    // One edge alone: another within reach, or one that could not be measured, leaves a doubt.
+    let reach = pick_reach(b);
+    let near_too = |i: usize| match solidcraft_kernel::edge_distance(&b.body, i, near) {
+        Ok(d) => d.is_some_and(|d| d <= reach),
+        Err(_) => true,
+    };
+    (0..topology.edge_count()).all(|i| i == j || !near_too(i)).then_some(j)
+}
+
 /// Find a saved edge in its body when it may be named with numbered pieces: a Sketch Project edge, or
 /// the edge of a fillet or chamfer (#16535). Older designs can name the edge between
 /// numbered pieces of faces that now evaluate whole (`F4:side:l6#2|F4:side:l7#2`, now
