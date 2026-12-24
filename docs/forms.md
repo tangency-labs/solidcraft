@@ -702,12 +702,15 @@ sculpted cage.
 outline of a fuselage do between its formers. A rail is one open run of sketch
 curves or CAD edges that touches every section: it passes each section's plane
 within 0.01 mm of the section's outline. Curves are read as chords that lie
-within 0.00025 mm of them, which the 0.01 mm takes in. It may be drawn from
-the first section to the last or the other way, and may run on beyond both.
-Form Loft follows up to 8 rails. Where a rail touches a section is its place around that
-section; between two sections its place moves evenly from the one to the
-other, the shorter way round. The sections stay as they are, and so do closed
-ends. With rails every two sections have a ring of the cage between them:
+within 0.00025 mm of them, which the 0.01 mm takes in. A rail that touches a
+section within that 0.01 mm of a sharp corner is on the corner. It may be
+drawn from the first section to the last or the other way, and may run on
+beyond both.
+Form Loft follows up to 8 rails. Where a rail touches a section is its place
+around that section; between two sections its place starts out moving evenly
+from the one to the other, the shorter way round. The sections stay as they
+are, and so do closed ends. With rails every two sections have a ring of the
+cage between them:
 **Along** then gives each stretch between two sections two segments at the
 least, and the rest by how far apart the sections lie, as without rails. Eight
 sections at 0, 50, 150, 300, 450, 550, 620 and 650 mm with 16 segments along
@@ -716,10 +719,27 @@ them, so adding the first rail to a loft moves its rings.
 Each ring of the cage between two sections is moved: across the loft, in
 the plane that turns by even angles from the one section's plane to the
 other's, the rail passes in one point, and the ring is moved so that the
-surface passes through that point. Between two neighbouring rails that open no
-more than a third of a turn at the ring's middle, the ring is carried as one
-flat figure: its middle stays, and its points at the two rails go with the
-rails. Rails at the top, the bottom and both sides of a round fuselage so
+surface passes through that point. Which point of the ring comes to lie there
+is not asked. The rail's place on the ring is looked for along the ring, from
+where the rail was drawn: the place where the rail's point lies straight off
+the ring. At a sharp corner of the ring the search goes on round the corner
+where the point lies on along the next side, and the corner is the place only
+where the point lies beyond it seen along both sides that meet there. From its
+place the ring moves straight out to the rail, and a corner onto it. A rail
+that passes a little beside the middle of a side so moves the side out and
+does not take the side's middle along with it. A rail that is drawn along a
+sharp corner of the sections, on the corner of both sections beside the ring,
+keeps that corner on it wherever its point lies. A point that lies in front
+of both sides that meet at a corner is reached by the side on which the
+rail's place lies as drawn; a rail that crosses from the one side to the
+other and has its place on the corner there is reached by the side after the
+corner. Each time a ring is moved, the least of all the moves that would
+bring it through its rails as they were just read are taken; that holds for
+the one move and not for the sum of them. Between two
+neighbouring rails that open no more than a third of a turn at the ring's
+middle, the ring is carried as one flat figure: its middle stays, and its
+points at the two rails go with the rails.
+Rails at the top, the bottom and both sides of a round fuselage so
 stretch each quarter of a circle into the quarter of an ellipse through its
 two rails: four rails that each lie 2 mm outside a circle of radius 10 mm
 give the circle of radius 12 mm, and rails 2 mm outside it at one side and
@@ -733,11 +753,23 @@ them. A corner beside a rail moves with the ring and stays sharp. A rail that
 lies on the loft as it is moves no ring, and a loft without rails is the
 loft it was.
 At every ring between the sections the surface passes through each rail.
-Between two rings it follows the curve through the rail's points on the rings
-and not the rail itself, so a bent rail is followed as closely as the segments
-along the loft allow, least closely beside the sections. Measured on two
-circles of radius 10, 30 apart, with an arc for a rail that bulges 2 at
-mid-height: with 4 segments along the loft the surface lies 0.049 off the arc
+With four segments around a square section the ring is its four corners and
+runs straight between them, so four rails at the middles of the sides each
+ask for a side: rails that lie 2, 1, 0 and 3 mm outside the sides of a square
+of 20 mm give the rectangle from (-13, -12) to (11, 10) mm, with a side
+through each rail. Rails that all lie 0.2 mm beside those middles, the same
+way round, move the corners of that rectangle by 0.05 mm. A ring is moved and
+read again until it passes every rail within 0.0000001 mm. A move that brings
+it no nearer to its rails is taken back and ends that, and so do 64 moves. The
+loft is refused if the ring then stays further than 0.01 mm from a rail, the
+distance by which a rail touches a section, with the distance in the message.
+The surface meets a rail at the rings of the cage only. Between two rings it
+follows the curve through the rail's points on the rings and not the rail
+itself, so a bent rail is followed as closely as the segments along the loft
+allow, least closely beside the sections: a higher **Along** brings the
+surface closer to its rails. Measured on two circles of radius 10, 30 apart,
+with an arc for a rail that bulges 2 at mid-height:
+with 4 segments along the loft the surface lies 0.049 off the arc
 at the middle of the segment beside a section and 0.010 at the middle of the
 next; with 16 segments 0.0034 and 0.0009, and less than 0.0003 further in.
 A single rail that touches a section between two of its points moves the
@@ -790,10 +822,19 @@ that passes it further than 0.01 mm from the section's outline, with that
 distance in the message. It refuses a rail that does not touch the sections
 one after another in the order of the loft, a rail that runs back along the
 loft between two sections, so that it passes the plane of a ring more than
-once or not at all, and two rails that lie less than one segment apart around
-the loft at any ring: take more segments around the sections, or one rail
-there. With rails it refuses fewer segments along the loft than two for each
-stretch between two sections, 14 for eight sections, and names that number.
+once or not at all, a rail of which a stretch lies in the plane of a ring, so
+that it runs across the loft there and passes the ring at no one point, and
+two rails that lie less than one segment apart around the loft: where they
+touch a section, at their places as drawn between two sections, or where
+their points lie straight off a ring between two sections as it is lofted
+without rails. Two rails that pass beyond one corner of such a ring, seen
+along both sides that meet in it, both have the corner for their place and are
+refused so. Take more segments around the
+sections, or one rail there. It refuses rails
+that no ring was found to pass through together within 0.01 mm, with the
+distance in the message. With rails it refuses fewer
+segments along the loft than two for each stretch between two sections, 14
+for eight sections, and names that number.
 The rings that rails have moved are checked as the loft's own are, so a rail that
 pulls the loft back along itself, or neighbouring points of a ring past one
 another, is refused with those words and a pointer to the rails. Whether a

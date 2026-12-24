@@ -11,10 +11,26 @@
 //! sections is moved ([`follow`]). For each rail, the ring's curve has a point at the rail's
 //! place, and through that point lies a plane across the loft: its normal turns from the one
 //! section's normal to the other's by even angles, as far as the ring lies between them.
-//! Where the rail passes that plane is where the ring's curve is to pass, and the way from the
-//! one point to the other, which lies in the plane, is the rail's move of the ring. A rail
-//! that passes the plane more than once between the two sections, or not at all, runs back
-//! along the loft.
+//! Where the rail passes that plane is where the ring's curve is to pass. A rail that passes
+//! the plane more than once between the two sections, or not at all, runs back along the
+//! loft, and one of which a stretch lies in the plane passes it at no one point: both are
+//! refused.
+//!
+//! A rail asks that the ring's curve pass through that point of it, and not which point of
+//! the curve does. So the rail's place on the ring is first found anew: the place where the
+//! rail's point lies square off the curve, looked for from the place it has, the way the
+//! rail's point lies along the curve ([`Shaped::seated`]). At a sharp station, where the
+//! curve turns a corner, the search goes on round the corner where the rail's point lies on
+//! along the span beyond it; the corner is the rail's place only where the point lies beyond
+//! it as both spans that meet there run. Square off the ring, the rail
+//! asks the curve's point at its place to move across the ring as far as the rail lies off,
+//! and leaves it free to move along the ring; at a sharp station it asks the corner to move
+//! onto it. A rail a little beside the middle of the side of a square so asks for the side
+//! through its point, as one on the middle does, and not for the point of the side that lay
+//! at its place. A rail on a sharp corner of both sections, or within [`RAIL_REACH`] of one
+//! ([`nearest`]), has the corner's station for its place on every ring between them and
+//! keeps the corner. Two rails whose places so found on a ring, as it is lofted without
+//! them, lie less than a segment apart are refused, as two that touch a section so close.
 //!
 //! Around the ring every station takes a share of each rail's move ([`portions`]). Between two
 //! neighbouring rails that open no more than a third of a turn at the ring's middle, the
@@ -32,11 +48,25 @@
 //! opposite share the ring between them.
 //!
 //! A station is seldom at a rail's place, and the ring's curve between two stations takes a
-//! little of the stations further off: so the moves that are shared out are solved, a small
-//! system with one unknown for each rail, so that the ring's curve passes exactly through
-//! every rail. Where one flat map carries the whole ring, the solved moves are the rails' own.
-//! The controls of the ring move by the controls of the stations' moves, which a ring's
-//! controls take from its stations in straight sums.
+//! little of the stations further off: so the moves that are shared out are solved for
+//! ([`least`]). Of all the moves of the rails that give every rail what it asks of the ring
+//! as it is read, those with the least sum of squares are taken: a small system with one
+//! unknown for each thing asked, which has one answer however the rails lie. That holds for
+//! each pass below, and not for the sum of the passes. A square whose four stations are its
+//! corners runs straight from corner to corner, and four rails on the middles of its sides
+//! ask for a side each: rails that lie 2, 1, 0 and 3 outside the sides of a square of 20 are
+//! given the rectangle from (-13, -12) to (11, 10). Where one flat map carries the whole ring
+//! and the rails ask along their own moves, the solved moves are the rails' own. The controls
+//! of the ring move by the controls of the stations' moves, which a ring's controls take from
+//! its stations in straight sums.
+//!
+//! The moved curve runs other ways than the one that the rails were read against, and a
+//! rail's point that lay square off the ring may lie a little along it now. So the ring is
+//! read and moved again, each pass from where the last left it ([`Shaped::settle`]), until
+//! its curve passes every rail within [`JOIN_TOLERANCE`]. A pass that does not find the
+//! curve nearer to its rails than the pass before takes the last move back and is the last,
+//! and no ring is moved more than [`MAX_PASSES`] times. The loft is refused if the curve then
+//! passes a rail further off than [`RAIL_REACH`], by which a rail touches a section.
 //!
 //! Along the loft the rings are solved as without rails, so the surface passes through each
 //! rail at every ring. Between two rings it follows the cubic curve through those points and
@@ -59,12 +89,19 @@ pub const MAX_RAILS: usize = 8;
 pub const RAIL_REACH: f64 = 0.01;
 /// How often a rail crosses the plane of one section at the most.
 pub const MAX_RAIL_CROSSINGS: usize = 8;
-/// The least pivot of the system that shares out the rails' moves: rails a segment apart or
-/// more leave pivots well above it.
-const PIVOT: f64 = 1e-6;
+/// The share of their own weight by which the rows of the system that shares out the rails'
+/// moves give way, a millionth of a millionth: rows that follow from one another stay
+/// solvable by it, each as far as the others let it, and rows that do not are solved to
+/// within that share.
+const GIVE: f64 = 1e-12;
 /// How far apart around a ring two rails lie at the least, in segments, less what rounding
 /// takes.
 const APART: f64 = 1.0 - 1e-9;
+/// How many times a ring is read against its rails and moved at the most. A ring that comes
+/// nearer to its rails pass by pass is not stopped for coming nearer slowly, as beyond the
+/// tip of a narrow section, where a pass may leave more than half of what it found; this
+/// only ends a ring that would come nearer for ever by less and less.
+const MAX_PASSES: usize = 64;
 /// The cosine of the widest angle that two neighbouring rails open at the ring's middle for
 /// the ring between them to be carried as one figure: a third of a turn. Wider, a station
 /// half-way between them would take more than each rail's whole move.
@@ -127,8 +164,7 @@ impl Rail {
                     Miss::Off(by) => LoftRefused::RailMisses {
                         rail: number,
                         section,
-                        // Rounded up, and no further than the number holds.
-                        thousandths: (by * 1000.0).ceil().min(f64::from(u32::MAX)) as u32,
+                        thousandths: thousandths(by),
                     },
                 })?;
             touches.push((along, place.rem_euclid(around as f64)));
@@ -182,24 +218,46 @@ impl Rail {
     }
 
     /// Where the rail passes the plane through `on` with the normal `normal`, between where it
-    /// touches section `gap` and the next: `None` unless it passes it once, from behind.
-    fn crossing(&self, gap: usize, on: Vec3, normal: Vec3) -> Option<Vec3> {
-        let walk = self.walks.get(gap)?;
+    /// touches section `gap` and the next: refused unless it passes it once, from behind, and
+    /// at one point. One point of the rail that lies in the plane, where the rail bends, is
+    /// such a point; a stretch of it that lies there, both its ends within [`JOIN_TOLERANCE`]
+    /// of the plane and further than that apart along the plane, is none.
+    fn crossing(&self, gap: usize, on: Vec3, normal: Vec3) -> Result<Vec3, Astray> {
+        let walk = self.walks.get(gap).ok_or(Astray::Back)?;
         let heights = walk.iter().map(|point| (*point, (*point - on).dot(normal)));
         let heights: Vec<(Vec3, f64)> = heights.collect();
+        let level = |height: &f64| height.abs() <= JOIN_TOLERANCE;
         let mut found = None;
         for ((from, low), (to, high)) in heights.iter().zip(heights.iter().skip(1)) {
+            // How far the stretch runs along the plane: all of it but its rise.
+            let flat = (*to - *from) - normal * (high - low);
+            if level(low) && level(high) && flat.len() > JOIN_TOLERANCE {
+                return Err(Astray::Level);
+            }
             match (*low <= 0.0, *high <= 0.0) {
                 (true, false) if found.is_none() => {
                     found = Some(*from + (*to - *from) * (low / (low - high)));
                 }
                 // A second time forward, or back through the plane.
-                (true, false) | (false, true) => return None,
+                (true, false) | (false, true) => return Err(Astray::Back),
                 _ => {}
             }
         }
-        found
+        found.ok_or(Astray::Back)
     }
+}
+
+/// Why a rail passes the plane of a ring at no one point.
+enum Astray {
+    /// It passes the plane more than once, or not at all.
+    Back,
+    /// A stretch of it lies in the plane.
+    Level,
+}
+
+/// `by` in thousandths, rounded up, and no further than the number holds.
+fn thousandths(by: f64) -> u32 {
+    (by * 1000.0).ceil().min(f64::from(u32::MAX)) as u32
 }
 
 /// Each of `touches` but the first.
@@ -281,8 +339,16 @@ fn touch(
 
 /// How far `at` lies from the section `outline`, and the place of its nearest point: in
 /// segments around the section from its start. Each stretch of the outline has its share of
-/// `parts` segments, of equal arc lengths.
+/// `parts` segments, of equal arc lengths. On a section with sharp corners, a nearest point
+/// within [`RAIL_REACH`] of an end of its stretch is that end: a rail that touches the section
+/// within its reach of a sharp corner is on the corner and has the corner's station for its
+/// place, as a rail drawn along a sharp edge and read as chords does.
 fn nearest(outline: &Outline, parts: &[usize], at: Vec3) -> Option<(f64, f64)> {
+    let reach = if outline.corners() > 0 {
+        RAIL_REACH
+    } else {
+        0.0
+    };
     let mut best: Option<(f64, f64)> = None;
     let mut first = 0;
     for (span, &count) in outline.spans.iter().zip(parts) {
@@ -298,8 +364,15 @@ fn nearest(outline: &Outline, parts: &[usize], at: Vec3) -> Option<(f64, f64)> {
             };
             let off = at.dist(*a + way * share);
             if whole > 0.0 && best.is_none_or(|(least, _)| off < least) {
-                let within = (walked + long * share) / whole;
-                best = Some((off, first as f64 + count as f64 * within));
+                let reached = walked + long * share;
+                let through = if reached <= reach {
+                    0.0
+                } else if whole - reached <= reach {
+                    1.0
+                } else {
+                    reached / whole
+                };
+                best = Some((off, first as f64 + count as f64 * through));
             }
             walked += long;
         }
@@ -308,15 +381,15 @@ fn nearest(outline: &Outline, parts: &[usize], at: Vec3) -> Option<(f64, f64)> {
     best
 }
 
-/// The point of a ring's curve at `place`, in segments from its first station: the curve of
-/// the ring's `controls`, a uniform cubic B-spline that has a corner at each `sharp` station.
-/// Beside a corner a span takes the mirror image of its neighbour for the control beyond, as
-/// the curve along a sharp edge of a subdivision surface does.
-fn ring_point(controls: &[Vec3], sharp: &[bool], place: f64) -> Option<Vec3> {
+/// The four controls that weigh on the span of a ring's curve from station `index` to the
+/// next: the curve of the ring's `controls`, a uniform cubic B-spline that has a corner at
+/// each `sharp` station. Beside a corner a span takes the mirror image of its neighbour for
+/// the control beyond, as the curve along a sharp edge of a subdivision surface does.
+fn piece(controls: &[Vec3], sharp: &[bool], index: usize) -> Option<[Vec3; 4]> {
     let count = controls.len();
-    let place = place.rem_euclid(count as f64);
-    let index = (place.floor() as usize).min(count.checked_sub(1)?);
-    let u = (place - index as f64).clamp(0.0, 1.0);
+    if count == 0 {
+        return None;
+    }
     let at = |index: usize| controls.get(index % count).copied();
     let corner = |index: usize| sharp.get(index % count) == Some(&true);
     let (b, c) = (at(index)?, at(index + 1)?);
@@ -330,12 +403,39 @@ fn ring_point(controls: &[Vec3], sharp: &[bool], place: f64) -> Option<Vec3> {
     } else {
         at(index + 2)?
     };
+    Some([a, b, c, d])
+}
+
+/// The point of the span of the controls `[a, b, c, d]` the share `u` of the way from its
+/// first station to its second.
+fn point_of([a, b, c, d]: [Vec3; 4], u: f64) -> Vec3 {
     let v = 1.0 - u;
     let weighed = a * (v * v * v)
         + b * (3.0 * u * u * u - 6.0 * u * u + 4.0)
         + c * (-3.0 * u * u * u + 3.0 * u * u + 3.0 * u + 1.0)
         + d * (u * u * u);
-    Some(weighed / 6.0)
+    weighed / 6.0
+}
+
+/// The way that span runs there, as long as it runs for one segment around: how its point
+/// moves as the share does.
+fn way_of([a, b, c, d]: [Vec3; 4], u: f64) -> Vec3 {
+    let v = 1.0 - u;
+    let weighed = a * (-v * v)
+        + b * (3.0 * u * u - 4.0 * u)
+        + c * (-3.0 * u * u + 2.0 * u + 1.0)
+        + d * (u * u);
+    weighed * 0.5
+}
+
+/// The point of a ring's curve at `place`, in segments from its first station: a place at a
+/// station is at the start of the span that runs on from it ([`piece`]).
+fn ring_point(controls: &[Vec3], sharp: &[bool], place: f64) -> Option<Vec3> {
+    let count = controls.len();
+    let place = place.rem_euclid(count as f64);
+    let index = (place.floor() as usize).min(count.checked_sub(1)?);
+    let u = (place - index as f64).clamp(0.0, 1.0);
+    Some(point_of(piece(controls, sharp, index)?, u))
 }
 
 /// The unit normal that lies the `share` of the angle from `from` to `to`, both of length 1:
@@ -376,20 +476,33 @@ fn close(places: &[f64], around: f64) -> Option<(usize, usize)> {
         .next()
 }
 
-/// Solves the system whose rows are the weights of the unknowns and the right-hand side, by
-/// elimination with the largest pivot of each column. Refused with the unknown whose pivot is
-/// below [`PIVOT`].
-fn solve(mut rows: Vec<(Vec<f64>, Vec3)>) -> Result<Vec<Vec3>, usize> {
+/// One thing a rail asks of a ring: that the point of the ring's curve at the rail's place
+/// move by `by` along the unit way `along`. How that point moves across `along` is not asked.
+pub(super) struct Asked {
+    /// The rail.
+    pub(super) rail: usize,
+    /// The way along which it asks, of length 1.
+    pub(super) along: Vec3,
+    /// How far along that way.
+    pub(super) by: f64,
+}
+
+/// Solves `rows`, each the weights of the unknowns and the right-hand side and as many as the
+/// unknowns, by elimination with the largest pivot of each column. An unknown that no row
+/// weighs at all, which only rows without any weights leave, is passed over.
+fn eliminated(mut rows: Vec<(Vec<f64>, f64)>) -> Vec<f64> {
     for column in 0..rows.len() {
-        let weight = |row: &(Vec<f64>, Vec3)| row.0.get(column).map_or(0.0, |weight| weight.abs());
+        let weight = |row: &(Vec<f64>, f64)| row.0.get(column).map_or(0.0, |weight| weight.abs());
         let rest = rows.iter().enumerate().skip(column);
         let largest = rest.max_by(|a, b| weight(a.1).total_cmp(&weight(b.1)));
         let largest = largest.map_or(column, |(at, _)| at);
         rows.swap(column, largest);
-        let (row, right) = rows.get(column).cloned().ok_or(column)?;
+        let Some((row, right)) = rows.get(column).cloned() else {
+            continue;
+        };
         let pivot = row.get(column).copied().unwrap_or(0.0);
-        if pivot.abs().partial_cmp(&PIVOT) != Some(Ordering::Greater) {
-            return Err(column);
+        if pivot == 0.0 {
+            continue;
         }
         let row: Vec<f64> = row.iter().map(|weight| weight / pivot).collect();
         let right = right / pivot;
@@ -406,21 +519,56 @@ fn solve(mut rows: Vec<(Vec<f64>, Vec3)>) -> Result<Vec<Vec3>, usize> {
             *beside -= right * factor;
         }
     }
-    Ok(rows.into_iter().map(|(_, right)| right).collect())
+    rows.into_iter().map(|(_, right)| right).collect()
+}
+
+/// The least moves of the rails that give every one of `asked` what it asks: `taken` has, for
+/// each rail's place, how much of each rail's move the ring's curve takes there. The move of
+/// the curve's point at a rail's place is the sum of the rails' moves, each as much as is taken
+/// of it there, and of all the moves of the rails whose sums go as far along each asked way as
+/// is asked, those with the least sum of squares are found. They are sums of the asked ways,
+/// each weighed by what the curve takes at its place: how much of each way is the unknown, one
+/// for each of `asked`, and their rows give way by [`GIVE`].
+pub(super) fn least(asked: &[Asked], taken: &[Vec<f64>]) -> Vec<Vec3> {
+    let weights = |asked: &Asked| taken.get(asked.rail).map_or(&[][..], Vec::as_slice);
+    // What one way, as far as it is taken, moves a place's point along another way.
+    let both = |one: &Asked, other: &Asked| -> f64 {
+        let shared = weights(one).iter().zip(weights(other));
+        let shared: f64 = shared.map(|(a, b)| a * b).sum();
+        shared * one.along.dot(other.along)
+    };
+    let own: f64 = asked.iter().map(|asked| both(asked, asked)).sum();
+    let give = GIVE * own / asked.len().max(1) as f64;
+    let rows = asked.iter().enumerate().map(|(row, one)| {
+        let weigh = |(column, other): (usize, &Asked)| {
+            both(one, other) + if row == column { give } else { 0.0 }
+        };
+        (asked.iter().enumerate().map(weigh).collect(), one.by)
+    });
+    let pulls = eliminated(rows.collect());
+    let rails = taken.first().map_or(0, Vec::len);
+    let moved = |rail: usize| {
+        let parts = asked.iter().zip(&pulls).map(|(asked, pull)| {
+            let weight = weights(asked).get(rail).copied().unwrap_or(0.0);
+            asked.along * (pull * weight)
+        });
+        parts.fold(Vec3::ZERO, |sum, part| sum + part)
+    };
+    (0..rails).map(moved).collect()
 }
 
 /// A ring between two sections as the rails find it.
-struct Found<'a> {
+pub(super) struct Found<'a> {
     /// The rails' places, in segments from the first station.
-    places: &'a [f64],
+    pub(super) places: &'a [f64],
     /// The points of the ring's curve at those places.
-    on: &'a [Vec3],
+    pub(super) on: &'a [Vec3],
     /// The points the ring's curve passes through, one for each segment.
-    stations: &'a [Vec3],
+    pub(super) stations: &'a [Vec3],
     /// The unit normal of the plane across the loft at the ring.
-    normal: Vec3,
+    pub(super) normal: Vec3,
     /// The stations at sharp corners.
-    sharp: &'a [bool],
+    pub(super) sharp: &'a [bool],
 }
 
 /// The flat figure between two neighbouring rails, seen from the ring's middle.
@@ -468,18 +616,30 @@ impl Carried {
 /// Elsewhere a rail's move is full at its place and eases out to nothing at the next rail's
 /// place on that side, or half-way round the ring. The ring's middle is taken as a section's
 /// is ([`middle`]).
-fn portions(ring: &Found) -> Vec<Vec<f64>> {
+pub(super) fn portions(ring: &Found) -> Vec<Vec<f64>> {
     let count = ring.stations.len();
     let around = count as f64;
     let half = 0.5 * around;
     let (centre, _) = middle(ring.stations);
     let mut portions = vec![vec![0.0; count]; ring.places.len()];
-    // The rails in their order around the ring, each with the next: one rail is its own
-    // neighbour, once round.
+    // The rails in their order around the ring.
     let mut order: Vec<(usize, f64)> = ring.places.iter().copied().enumerate().collect();
     order.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-    let after = order.iter().cycle().skip(1);
-    for (&(first, from), &(second, to)) in order.iter().zip(after) {
+    let Some(last) = order.len().checked_sub(1) else {
+        return portions;
+    };
+    for (station, point) in ring.stations.iter().enumerate() {
+        // The last rail at or before the station and the next rail on: one rail is its own
+        // neighbour, once round. The rails before the station are counted, so that every
+        // station lies between one pair of rails and no other, however a place a rounding
+        // beside it comes out.
+        let before = |(_, place): &&(usize, f64)| *place <= station as f64;
+        let behind = order.iter().filter(before).count();
+        let first = order.get((behind + last) % order.len());
+        let second = order.get(behind % order.len());
+        let Some((&(first, from), &(second, to))) = first.zip(second) else {
+            continue;
+        };
         let alone = first == second;
         let gap = if alone {
             around
@@ -489,66 +649,373 @@ fn portions(ring: &Found) -> Vec<Vec<f64>> {
         let carried = Carried::between(ring, centre, first, second);
         let carried = carried.filter(|_| !alone && gap < half);
         let span = gap.min(half);
-        for (station, point) in ring.stations.iter().enumerate() {
-            // The stations from the first rail's place on, short of the second's.
-            let ahead = (station as f64 - from).rem_euclid(around);
-            if ahead >= gap {
-                continue;
-            }
-            let (of_first, of_second) = match &carried {
-                Some(carried) => carried.shares(*point - centre),
-                None => (eased_out(ahead / span), eased_out((gap - ahead) / span)),
-            };
-            for (rail, share) in [(first, of_first), (second, of_second)] {
-                if let Some(slot) = portions.get_mut(rail).and_then(|row| row.get_mut(station)) {
-                    *slot += share;
-                }
+        // How far on from the first rail's place the station lies: no further than the second.
+        let ahead = (station as f64 - from).rem_euclid(around).min(gap);
+        let (of_first, of_second) = match &carried {
+            Some(carried) => carried.shares(*point - centre),
+            None => (eased_out(ahead / span), eased_out((gap - ahead) / span)),
+        };
+        for (rail, share) in [(first, of_first), (second, of_second)] {
+            if let Some(slot) = portions.get_mut(rail).and_then(|row| row.get_mut(station)) {
+                *slot += share;
             }
         }
     }
     portions
 }
 
-/// How far each station of `ring` moves for its curve to move by `moves` at the rails' places
-/// ([`portions`]). Refused with the two rails whose shares the system cannot tell apart.
-fn spread(ring: &Found, moves: &[Vec3]) -> Result<Vec<Vec3>, (usize, usize)> {
+/// How far each station of `ring` moves for its curve to give every one of `asked` what it
+/// asks at the rails' places: each station takes its share ([`portions`]) of the least moves
+/// of the rails that do ([`least`]).
+fn spread(ring: &Found, asked: &[Asked]) -> Vec<Vec3> {
     let shares = portions(ring);
     // What the ring's curve takes at each rail's place of each rail's share.
-    let mut rows: Vec<(Vec<f64>, Vec3)> = moves.iter().map(|by| (Vec::new(), *by)).collect();
+    let mut taken = vec![Vec::new(); ring.places.len()];
     for share in &shares {
         let field: Vec<Vec3> = share.iter().map(|&part| Vec3::X * part).collect();
         let controls = controls_through(&field, ring.sharp, true);
-        for ((weights, _), &place) in rows.iter_mut().zip(ring.places) {
-            let taken = ring_point(&controls, ring.sharp, place);
-            weights.push(taken.map_or(0.0, |taken| taken.x));
+        for (weights, &place) in taken.iter_mut().zip(ring.places) {
+            let at = ring_point(&controls, ring.sharp, place);
+            weights.push(at.map_or(0.0, |at| at.x));
         }
     }
-    let full = solve(rows).map_err(|rail| {
-        // The rail whose share is lost, with the one that lies nearest to it around the ring.
-        let around = ring.stations.len() as f64;
-        let own = ring.places.get(rail).copied().unwrap_or(0.0);
-        let off = |place: f64| {
-            let way = (place - own).rem_euclid(around);
-            way.min(around - way)
-        };
-        let others = ring.places.iter().copied().enumerate();
-        let others = others.filter(|(other, _)| *other != rail);
-        let beside = others.min_by(|a, b| off(a.1).total_cmp(&off(b.1)));
-        let beside = beside.map_or(rail, |(other, _)| other);
-        (rail.min(beside), rail.max(beside))
-    })?;
     let mut moved = vec![Vec3::ZERO; ring.stations.len()];
-    for (share, full) in shares.iter().zip(full) {
+    for (share, full) in shares.iter().zip(least(asked, &taken)) {
         for (station, &part) in moved.iter_mut().zip(share) {
             *station += full * part;
         }
     }
-    Ok(moved)
+    moved
+}
+
+/// Where a rail meets a ring.
+struct Met {
+    /// The point of the ring's curve at the rail's place.
+    at: Vec3,
+    /// From there to where the rail passes the plane across the loft through it.
+    by: Vec3,
+    /// The way the ring's curve runs there within the plane across the loft, as long as it
+    /// runs for one segment around. `None` at a sharp station that the rail has for its place,
+    /// where the curve runs one way up to the corner and another on from it, and where the
+    /// curve does not run within that plane at all.
+    run: Option<Vec3>,
+}
+
+impl Met {
+    /// How far on around the ring the rail's point lies, in segments, were the curve to run on
+    /// as it runs here: more than nothing ahead of the place, less behind it, and nothing
+    /// where the rail's point lies square off the curve.
+    fn ahead(&self) -> Option<f64> {
+        self.run.map(|run| run.dot(self.by) / run.dot(run))
+    }
+}
+
+/// What reading a ring against its rails comes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Reading {
+    /// The ring passes every rail within [`JOIN_TOLERANCE`].
+    Through,
+    /// The ring is moved and read again.
+    Again,
+    /// The ring is read no more and passes every rail within [`RAIL_REACH`]: as it is, or as
+    /// it was before its last move where `back`.
+    Near {
+        /// Whether the last move is taken back.
+        back: bool,
+    },
+    /// The ring is read no more and lies further than [`RAIL_REACH`] from a rail.
+    Unmet {
+        /// The first of the rails that the ring lies furthest from.
+        rail: usize,
+        /// By how much, in thousandths, rounded up.
+        thousandths: u32,
+    },
+}
+
+/// What the reading number `count` of a ring comes to, counted from 1: it found the ring
+/// `found.1` from rail `found.0`, the first of the rails it lies furthest from, and the reading
+/// before it found `before` so. A ring within [`JOIN_TOLERANCE`] of every rail is through. One
+/// that the last move did not bring nearer is read no more and has that move taken back: it is
+/// judged as it lay before. One that came nearer is moved again, but for the reading after
+/// [`MAX_PASSES`], which judges it as it lies.
+pub(super) fn reading(count: usize, found: (usize, f64), before: Option<(usize, f64)>) -> Reading {
+    if found.1 <= JOIN_TOLERANCE {
+        return Reading::Through;
+    }
+    let nearer = before.is_none_or(|(_, least)| found.1 < least);
+    if nearer && count <= MAX_PASSES {
+        return Reading::Again;
+    }
+    let (rail, off) = before.filter(|_| !nearer).unwrap_or(found);
+    if off <= RAIL_REACH {
+        Reading::Near { back: !nearer }
+    } else {
+        Reading::Unmet {
+            rail,
+            thousandths: thousandths(off),
+        }
+    }
+}
+
+/// A ring between two sections as its rails shape it.
+struct Shaped<'a> {
+    /// The rails as they are read.
+    rails: &'a [Rail],
+    /// The section before the ring.
+    gap: usize,
+    /// The unit normal of the plane across the loft at the ring.
+    normal: Vec3,
+    /// The stations at sharp corners.
+    sharp: &'a [bool],
+}
+
+impl Shaped<'_> {
+    /// Where rail `number` meets the ring of `controls` the share `u` of the way along the
+    /// span of its curve from station `index` to the next ([`piece`]): refused where the rail
+    /// passes the plane across the loft through the ring's point there at no one point.
+    fn met(
+        &self,
+        controls: &[Vec3],
+        number: usize,
+        index: f64,
+        u: f64,
+    ) -> Result<Met, LoftRefused> {
+        let turns_back = LoftRefused::RailTurnsBack {
+            rail: number,
+            section: self.gap,
+        };
+        let rail = self.rails.get(number).ok_or(turns_back)?;
+        let index = index.rem_euclid(self.sharp.len() as f64) as usize;
+        let span = piece(controls, self.sharp, index).ok_or(turns_back)?;
+        let at = point_of(span, u);
+        let passes = rail.crossing(self.gap, at, self.normal);
+        let passes = passes.map_err(|astray| match astray {
+            Astray::Back => turns_back,
+            Astray::Level => LoftRefused::RailAlongRing {
+                rail: number,
+                section: self.gap,
+            },
+        })?;
+        let way = way_of(span, u);
+        let flat = way - self.normal * way.dot(self.normal);
+        Ok(Met {
+            at,
+            by: passes - at,
+            run: (flat.dot(flat) > 0.0).then_some(flat),
+        })
+    }
+
+    /// Finds the place of rail `number` on the ring of `controls` where the rail's point lies
+    /// square off the ring's curve, from `place`, and tells where the rail meets the ring
+    /// there.
+    ///
+    /// The search goes the way the rail's point lies along the curve ([`Met::ahead`]), first
+    /// as far as the curve would have to run on as it does and then twice as far each time,
+    /// span by span, until the rail's point lies the other way. Between the last two places
+    /// lies one where it lies neither way, and halving the stretch between them until no
+    /// number lies between finds it: so a curve that bends away under the rail does not carry
+    /// the place past it. Once round the ring without such a place, the place stays where it
+    /// was.
+    ///
+    /// At a sharp station the curve turns a corner, and runs one way up to it and another on
+    /// from it. The corner is the rail's place where the rail's point lies beyond it both as
+    /// the span before it runs up to it and as the span after it runs back to it: there no
+    /// point of either span is one that the rail lies square off. Where the point lies beyond
+    /// the corner as the one span runs and on along the other, the search goes on round the
+    /// corner along the other. A place that starts on a sharp station is looked at so from
+    /// both spans, the one after it first, but for a rail that is `held` there, which stays:
+    /// one that has that station for its place on both sections of the gap, a rail drawn on
+    /// the corner, or that the pass before found the corner for.
+    fn seated(
+        &self,
+        controls: &[Vec3],
+        number: usize,
+        place: &mut f64,
+        held: bool,
+    ) -> Result<Met, LoftRefused> {
+        let around = self.sharp.len() as f64;
+        let corner =
+            |station: f64| self.sharp.get(station.rem_euclid(around) as usize) == Some(&true);
+        let start = place.rem_euclid(around);
+        let (mut index, mut near) = (start.floor(), start - start.floor());
+        let mut here = self.met(controls, number, index, near)?;
+        if near == 0.0 && corner(index) {
+            if held {
+                return Ok(Met { run: None, ..here });
+            }
+            if !here.ahead().is_some_and(|ahead| ahead > 0.0) {
+                // Not on along the span after the corner: back along the one before it, or
+                // beyond the corner as both run.
+                let before = self.met(controls, number, index - 1.0, 1.0)?;
+                if !before.ahead().is_some_and(|ahead| ahead < 0.0) {
+                    return Ok(Met { run: None, ..here });
+                }
+                (index, near, here) = (index - 1.0, 1.0, before);
+            }
+        }
+        let Some(ahead) = here.ahead().filter(|ahead| *ahead != 0.0) else {
+            return Ok(here);
+        };
+        let forward = ahead > 0.0;
+        let (end, step) = if forward { (1.0, 1.0) } else { (0.0, -1.0) };
+        // Whether the rail's point lies on the way the search goes.
+        let on = |met: &Met| {
+            let ahead = met.ahead().filter(|ahead| *ahead != 0.0);
+            ahead.is_some_and(|ahead| (ahead > 0.0) == forward)
+        };
+        if !forward && near == 0.0 {
+            // Back from a station: along the span that ends on it.
+            (index, near) = (index - 1.0, 1.0);
+        }
+        let (mut reach, mut left) = (ahead.abs(), around);
+        loop {
+            let to = (near + step * reach).clamp(0.0, 1.0);
+            if to == near {
+                // No number lies between the place and where the rail's point is square off.
+                return Ok(here);
+            }
+            let probe = self.met(controls, number, index, to)?;
+            if !on(&probe) {
+                let (mut low, mut high, mut found) = (near, to, probe);
+                loop {
+                    let half = 0.5 * (low + high);
+                    if half == low || half == high {
+                        break;
+                    }
+                    let probe = self.met(controls, number, index, half)?;
+                    if on(&probe) {
+                        low = half;
+                    } else {
+                        (high, found) = (half, probe);
+                    }
+                }
+                *place = (index + high).rem_euclid(around);
+                return Ok(found);
+            }
+            left -= (to - near).abs();
+            if to == end {
+                // The span that the ring's curve goes on with, from its end at this station.
+                let (next, from) = (index + step, 1.0 - end);
+                if corner(index + end) && !on(&self.met(controls, number, next, from)?) {
+                    *place = (index + end).rem_euclid(around);
+                    return Ok(Met { run: None, ..probe });
+                }
+                if left <= 0.0 {
+                    return Ok(here);
+                }
+                (index, near) = (next, from);
+            } else {
+                near = to;
+            }
+            reach *= 2.0;
+        }
+    }
+
+    /// Moves the ring of `controls`, whose curve passes through `points`, until its curve
+    /// passes through every rail; `places` are the rails' places to start from. In each pass
+    /// every rail's place is found anew where the rail lies square off the ring
+    /// ([`Self::seated`]). There the rail asks the curve's point to move the way across the
+    /// ring as far as the rail lies off, and leaves it free along the ring; at a sharp station
+    /// it asks the corner to move onto it. The stations take their shares of the least moves
+    /// that give every rail that ([`spread`]). The moved curve runs other ways than the one the
+    /// rails were read against, so it is read again, pass after pass, until it passes every
+    /// rail within [`JOIN_TOLERANCE`].
+    ///
+    /// Two rails whose places on the ring as it is lofted, found so in the first pass, lie
+    /// less than a segment apart are refused: one stretch of the curve cannot be told to pass
+    /// both. A pass that does not find the curve nearer to the rail it lies furthest from than
+    /// the pass before takes the last move back and is the last, and so is the pass after
+    /// [`MAX_PASSES`] ([`reading`]). The ring is refused if it then lies further than
+    /// [`RAIL_REACH`] from a rail: with the first of the rails it is furthest from, and how
+    /// far.
+    fn settle(
+        &self,
+        mut places: Vec<f64>,
+        controls: &mut [Vec3],
+        points: &mut [Vec3],
+    ) -> Result<(), LoftRefused> {
+        let around = self.sharp.len() as f64;
+        // The ring before its last move, and the rail it lay furthest from then and how far.
+        let mut kept: Option<(Vec<Vec3>, Vec<Vec3>)> = None;
+        let mut lay: Option<(usize, f64)> = None;
+        let mut passes = 0;
+        // The rails that stay where their place is a sharp station: those drawn on a corner
+        // of both sections, and then those that the last pass found a corner for.
+        let drawn = |rail: &Rail| rail.places.get(self.gap) == rail.places.get(self.gap + 1);
+        let mut held: Vec<bool> = self.rails.iter().map(drawn).collect();
+        loop {
+            passes += 1;
+            let mut met = Vec::new();
+            for ((number, place), held) in places.iter_mut().enumerate().zip(&mut held) {
+                let found = self.seated(controls, number, place, *held)?;
+                *held = found.run.is_none();
+                met.push(found);
+            }
+            if passes == 1
+                && let Some((first, second)) = close(&places, around)
+            {
+                return Err(LoftRefused::RailsClose(first, second));
+            }
+            let off = met.iter().map(|met| met.by.len()).enumerate().rev();
+            let Some(found) = off.max_by(|a, b| a.1.total_cmp(&b.1)) else {
+                return Ok(());
+            };
+            match reading(passes, found, lay) {
+                Reading::Again => {}
+                Reading::Through | Reading::Near { back: false } => return Ok(()),
+                Reading::Near { back: true } => {
+                    if let Some((before, through)) = kept {
+                        controls.copy_from_slice(&before);
+                        points.copy_from_slice(&through);
+                    }
+                    return Ok(());
+                }
+                Reading::Unmet { rail, thousandths } => {
+                    return Err(LoftRefused::RailsUnmet {
+                        rail,
+                        section: self.gap,
+                        thousandths,
+                    });
+                }
+            }
+            kept = Some((controls.to_vec(), points.to_vec()));
+            lay = Some(found);
+            let mut asked = Vec::new();
+            for (rail, met) in met.iter().enumerate() {
+                // Square to the unit normal, the cross product is as long as the run.
+                let ways = match met.run {
+                    Some(run) => vec![self.normal.cross(run) / run.len()],
+                    None => vec![Vec3::X, Vec3::Y, Vec3::Z],
+                };
+                for along in ways {
+                    let by = along.dot(met.by);
+                    asked.push(Asked { rail, along, by });
+                }
+            }
+            let on: Vec<Vec3> = met.iter().map(|met| met.at).collect();
+            let ring = Found {
+                places: &places,
+                on: &on,
+                stations: points,
+                normal: self.normal,
+                sharp: self.sharp,
+            };
+            let moved = spread(&ring, &asked);
+            let controls_moved = controls_through(&moved, self.sharp, true);
+            for (point, moved) in points.iter_mut().zip(&moved) {
+                *point += *moved;
+            }
+            for (control, moved) in controls.iter_mut().zip(controls_moved) {
+                *control += moved;
+            }
+        }
+    }
 }
 
 /// Moves the rings between the sections so that the curve of each passes through every one of
-/// `rails`: `through` are the rings' controls and `stations` the points their curves pass
-/// through, ring by ring from the first section to the last. The rings on the sections stay.
+/// `rails` ([`Shaped::settle`]): `through` are the rings' controls and `stations` the points
+/// their curves pass through, ring by ring from the first section to the last. The rings on
+/// the sections stay.
 pub(super) fn follow(
     rails: &[Vec<Path>],
     rings: &Rings,
@@ -590,33 +1057,13 @@ pub(super) fn follow(
             };
             let normal = turned(from.normal, to.normal, share);
             let normal = normal.ok_or(LoftRefused::RailsTurn(gap))?;
-            let (mut on, mut moves) = (Vec::new(), Vec::new());
-            for (number, (rail, &place)) in read.iter().zip(&places).enumerate() {
-                let turns_back = LoftRefused::RailTurnsBack {
-                    rail: number,
-                    section: gap,
-                };
-                let at = ring_point(controls, rings.sharp, place).ok_or(turns_back)?;
-                let passes = rail.crossing(gap, at, normal).ok_or(turns_back)?;
-                on.push(at);
-                moves.push(passes - at);
-            }
-            let found = Found {
-                places: &places,
-                on: &on,
-                stations: points,
+            let shaped = Shaped {
+                rails: &read,
+                gap,
                 normal,
                 sharp: rings.sharp,
             };
-            let moved = spread(&found, &moves)
-                .map_err(|(first, second)| LoftRefused::RailsClose(first, second))?;
-            let controls_moved = controls_through(&moved, rings.sharp, true);
-            for (point, moved) in points.iter_mut().zip(&moved) {
-                *point += *moved;
-            }
-            for (control, moved) in controls.iter_mut().zip(controls_moved) {
-                *control += moved;
-            }
+            shaped.settle(places, controls, points)?;
         }
     }
     // The last section's ring.

@@ -1183,9 +1183,10 @@ rails up to a third of a turn apart the ring is carried as one figure about its 
 at the top, the bottom and the sides of a round fuselage give elliptic sections between them.
 One rail's pull, and that of rails further apart, is full at the rail and eases out to nothing at
 the next rail on that side, or half-way round the loft.
-The surface passes through a rail at the rings of the cage and runs smoothly between them, so
-more segments along the loft follow a bent rail more closely. A loft with rails takes at least
-two segments along the loft between each two sections.
+The surface meets a rail at the rings of the cage only and runs in a smooth curve from one ring
+to the next, not along the rail itself, so more segments along the loft (**Along**) follow a bent
+rail more closely. A loft with rails takes at least two segments along the loft between each two
+sections.
 
 - **In SolidCraft:** the `rails` of `form.loft` and of the `loft` generator in a Form's saved
   `pipe` record; the **Rail 1**, **Rail 2**, … rows of the Form Loft panel with **Add rail** and

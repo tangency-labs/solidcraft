@@ -151,10 +151,28 @@ impl LoftSettings {
                 section + 1,
                 section + 2
             )),
+            LoftRefused::RailAlongRing { rail, section } => bad(&format!(
+                "rail {} runs across the loft between sections {} and {}, along a ring of the cage: a rail passes each ring at one point. \
+                 Draw the rail so that it keeps going from one section towards the next there",
+                rail + 1,
+                section + 1,
+                section + 2
+            )),
             LoftRefused::RailsClose(first, second) => bad(&format!(
-                "rails {} and {} lie less than one segment apart around the loft: use more segments around the sections, or one rail there",
+                "rails {} and {} lie less than one segment apart around the loft, on a section or where they pass between two: \
+                 use more segments around the sections, or one rail there",
                 first + 1,
                 second + 1
+            )),
+            LoftRefused::RailsUnmet { rail, section, thousandths } => bad(&format!(
+                "the rails cannot all be followed between sections {} and {}: \
+                 the loft would pass rail {} at {}.{:03} mm from it, and it follows its rails within {RAIL_REACH} mm. \
+                 Draw that rail closer to the loft there or, where other rails lie near it, further from them",
+                section + 1,
+                section + 2,
+                rail + 1,
+                thousandths / 1000,
+                thousandths % 1000
             )),
             LoftRefused::Settings => {
                 bad("Form Loft takes 3 to 256 segments around the sections, 1 to 64 along the loft and a corner angle of 1 to 180 degrees")
@@ -501,6 +519,39 @@ mod tests {
         let words = "rails need at least two segments along the loft between each two sections: use at least 2 segments along the loft";
         assert!(refused.contains(words), "{refused}");
         assert!(one.build_along(&sections, &[]).is_ok());
+        // Four segments around are the corners, and the ring between the sections runs straight
+        // from corner to corner. Rails up the middles of the four sides each ask for a side:
+        // straight, they ask for the loft as it is. With the one at y = -15 alone 2.01 outside
+        // its side at height 15, that side comes out to y = -17.01 and the others stay. Along a
+        // sharp column the surface is 4 of the control and 1 of each of the two beside it
+        // along the column, over 6.
+        let corners = LoftSettings { segments: 4, ..settings.clone() };
+        let side = |x: f64, y: f64, out: f64| rail(&[[x, y, 0.0], [x, y - out, 15.0], [x, y, 30.0]]);
+        let sides = [side(0.0, -15.0, 0.0), side(20.0, 0.0, 0.0), side(0.0, 15.0, 0.0), side(-20.0, 0.0, 0.0)];
+        let four: Vec<Section> = sides.iter().map(section).collect();
+        assert!(corners.build_along(&sections, &four).is_ok());
+        let pulled = side(0.0, -15.0, 2.01);
+        let four = [section(&pulled), section(&sides[1]), section(&sides[2]), section(&sides[3])];
+        let cage = corners.build_along(&sections, &four).unwrap();
+        let corner = |station: usize| (cage.points[station] + cage.points[4 + station] * 4.0 + cage.points[8 + station]) * (1.0 / 6.0);
+        for (station, x, y) in [(0, -20.0, -17.01), (1, 20.0, -17.01), (2, 20.0, 15.0), (3, -20.0, 15.0)] {
+            let off = corner(station) - Vec3::new(x, y, 15.0);
+            assert!(off.x.abs().max(off.y.abs()).max(off.z.abs()) < 1e-9, "corner {station}: {:?}", corner(station));
+        }
+        // Two rails that both lie beyond the corner at (-20, -15) half-way up, one from the
+        // side at y = -15 at (-22, -17) and one from the side at x = -20 at (-23, -18): on
+        // the sections they touch two sides, but between them both have the corner for their
+        // place, and one corner cannot go to both.
+        let below = rail(&[[-10.0, -15.0, 0.0], [-22.0, -17.0, 15.0], [-10.0, -15.0, 30.0]]);
+        let beside = rail(&[[-20.0, -7.5, 0.0], [-23.0, -18.0, 15.0], [-20.0, -7.5, 30.0]]);
+        let refused = message(settings.build_along(&sections, &[section(&below), section(&beside)]));
+        let words = "rails 1 and 2 lie less than one segment apart around the loft, on a section or where they pass between two: \
+                     use more segments around the sections, or one rail there";
+        assert!(refused.contains(words), "{refused}");
+        // A rail that runs 1 along x in the plane of the ring at height 15.
+        let level = rail(&[[0.0, -15.0, 0.0], [0.0, -17.0, 15.0], [1.0, -17.0, 15.0], [0.0, -15.0, 30.0]]);
+        let refused = message(settings.build_along(&sections, &[section(&level)]));
+        assert!(refused.contains("rail 1 runs across the loft between sections 1 and 2, along a ring of the cage"), "{refused}");
         // A rail that crosses the loft to 25 beyond its far side half-way up pulls the middle of
         // the near side 55 along y. The corner beside it takes 0.84375 of that, 46.4, and the
         // middle of the next side a half, 27.5: the corner, which lay 15 before that middle,
@@ -520,6 +571,9 @@ mod tests {
         let message = |refused| settings.refusal(refused).to_string();
         let layers = "rails need at least two segments along the loft between each two sections: use at least 14 segments along the loft";
         let turn = "between sections 2 and 3 the loft turns right round and faces back the way it came, and rails cannot be followed";
+        let unmet = "the rails cannot all be followed between sections 2 and 3: \
+                     the loft would pass rail 3 at 0.023 mm from it, and it follows its rails within 0.01 mm. \
+                     Draw that rail closer to the loft there or, where other rails lie near it, further from them";
         for (refused, words) in [
             (LoftRefused::Rails(9), "Form Loft follows at most 8 rails, and 9 were given"),
             (LoftRefused::RailLayers(14), layers),
@@ -532,7 +586,10 @@ mod tests {
             (LoftRefused::RailMisses { rail: 0, section: 0, thousandths: 11 }, "rail 1 passes section 1 at 0.011 mm from its outline"),
             (LoftRefused::RailOrder { rail: 0, section: 2 }, "rail 1 does not touch section 3 after section 2"),
             (LoftRefused::RailTurnsBack { rail: 1, section: 0 }, "rail 2 runs back along the loft between sections 1 and 2"),
+            (LoftRefused::RailAlongRing { rail: 1, section: 0 }, "rail 2 runs across the loft between sections 1 and 2, along a ring of the cage"),
             (LoftRefused::RailsClose(0, 2), "rails 1 and 3 lie less than one segment apart around the loft"),
+            (LoftRefused::RailsUnmet { rail: 2, section: 1, thousandths: 23 }, unmet),
+            (LoftRefused::RailsUnmet { rail: 0, section: 0, thousandths: 1_500 }, "the loft would pass rail 1 at 1.500 mm from it"),
         ] {
             assert!(message(refused).contains(words), "{refused:?}: {}", message(refused));
         }

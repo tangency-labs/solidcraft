@@ -162,9 +162,33 @@ pub enum LoftRefused {
         /// The section before the ring.
         section: usize,
     },
-    /// These two rails lie less than one segment apart around the loft at some ring: the
-    /// lower number first.
+    /// Between this section and the next a stretch of a rail lies in the plane of a ring: it
+    /// runs across the loft there and passes the ring at no one point.
+    RailAlongRing {
+        /// The rail.
+        rail: usize,
+        /// The section before the ring.
+        section: usize,
+    },
+    /// These two rails lie less than one segment apart around the loft, the lower number
+    /// first: where they touch a section, at a ring between two sections as far between
+    /// their places on the two as the ring lies, or where their points lie square off such a
+    /// ring as it is lofted without rails. Two rails that lie beyond one corner of such a
+    /// ring both have that corner for their place, and are such.
     RailsClose(usize, usize),
+    /// Between this section and the next no ring was found that passes through all the
+    /// rails: moved pass after pass, a ring stopped coming nearer to its rails, or was moved
+    /// as often as a ring is at the most, and still lies further than
+    /// [`rails::RAIL_REACH`] from a rail.
+    RailsUnmet {
+        /// The first of the rails that the ring lies furthest from.
+        rail: usize,
+        /// The section before the ring.
+        section: usize,
+        /// By how much, in thousandths of the unit of the points, rounded up: `u32::MAX` for
+        /// more than that counts.
+        thousandths: u32,
+    },
 }
 
 /// A section as it is read: running anticlockwise about its normal, which points along the
@@ -181,7 +205,7 @@ pub(super) struct Outline {
 
 impl Outline {
     /// How many sharp corners it has.
-    fn corners(&self) -> usize {
+    pub(super) fn corners(&self) -> usize {
         if self.smooth { 0 } else { self.spans.len() }
     }
 

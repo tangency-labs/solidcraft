@@ -225,7 +225,9 @@ pub struct Revolve {
 /// first, and corners pair with corners; a section without corners starts where it lies nearest
 /// to the one before it. Rails shape the loft between the sections: each is an open curve that
 /// touches every section within 0.01 mm, and each ring of the cage between two sections is
-/// moved so that the surface passes through the rail there. The sections stay as they are.
+/// moved so that the surface passes through the rail there. Between two rings the surface runs
+/// in a smooth curve and not along the rail itself, so more segments along the loft bring it
+/// closer to its rails. The sections stay as they are.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Loft {
