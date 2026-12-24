@@ -1895,7 +1895,9 @@ fn a_corner_round_ending_just_past_w_builds_at_every_size() {
             }
             let after = b.volume(1e-9).unwrap();
             let expected = before + 5.0 * r4 * r4 * (1.0 - PI / 4.0);
-            if (after - expected).abs() >= 1e-6 {
+            // (a NaN volume is not close)
+            let close = (after - expected).abs() < 1e-6;
+            if !close {
                 wrong.push(format!(
                     "{past} past W, corpus {corpus}: volume {after}, expected {expected}"
                 ));
