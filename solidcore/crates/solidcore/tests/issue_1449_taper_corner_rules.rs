@@ -879,3 +879,80 @@ fn a_slot_closing_at_its_mouth_leaves_a_hole() {
         assert_rel(v, want / t, 1e-9);
     }
 }
+
+/// #38852: the same slot with straight sides, 4 wide, its lips rounded 2, drafted out 20 degrees.
+/// It closes along its whole depth at d = 2, and from there on the two lips, circles of radius
+/// 2 + d side by side, leave a groove that ends where they cross.
+///
+/// The lips' centres are 8 apart and stay at the depth 2 below the block's own top, so the groove
+/// is the part between the top line, r = 2 + d above the centres, and the two circles: the
+/// rectangle 8 by r less two quarter discs while r is at most 4, and from there on cut at the
+/// height sqrt(r^2 - 16) the circles cross at.
+#[test]
+fn a_slot_that_closes_between_round_lips_leaves_their_groove() {
+    let mut k = kernel();
+    let q = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let points = [
+        p(0.0, 0.0),
+        p(30.0, 0.0),
+        p(30.0, 20.0),
+        p(19.0, 20.0),
+        p(17.0, 18.0),
+        p(17.0, 8.0),
+        p(13.0, 8.0),
+        p(13.0, 18.0),
+        p(11.0, 20.0),
+        p(0.0, 20.0),
+    ];
+    let arcs = [(3, p(19.0 - q, 18.0 + q)), (7, p(11.0 + q, 18.0 + q))];
+    let curves = outline(&k, &points, &arcs);
+    let t = det::tan(20.0_f64.to_radians());
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let block = |d: f64| (30.0 + 2.0 * d) * (20.0 + 2.0 * d);
+    let open = |d: f64| {
+        let r = 2.0 + d;
+        block(d) - (8.0 * r - 2.0 * quarter * r * r) - (4.0 - 2.0 * d) * (10.0 - d)
+    };
+    // the area over x from -4 to 4 between the circle about the nearer centre and the top line
+    let groove = |d: f64| {
+        let r = 2.0 + d;
+        let under = 0.5 * (4.0 * (r * r - 16.0).max(0.0).sqrt() + r * r * det::asin(4.0 / r));
+        2.0 * (4.0 * r - under)
+    };
+    let top = 10.0 * t;
+    let want =
+        (simpson(open, 0.0, 2.0, 1) + simpson(|d| block(d) - groove(d), 2.0, top, 20000)) / t;
+    let (_, v) = built(&mut k, &curves, -20.0, OffsetCornerType::CurveExtension);
+    assert_rel(v, want, 1e-6);
+}
+
+/// #38852: a block with a slot in its top and one in its bottom, a web 4 thick between their
+/// floors, every inside corner rounded 1, drafted in 20 degrees over 10. The web closes along its
+/// whole length at d = 2, with no wall used up there: refused in the middle of it at 2 / tan 20,
+/// where it was built running through itself.
+#[test]
+fn a_web_closing_between_two_slots_is_refused_where_it_closes() {
+    let mut k = kernel();
+    let corners = [
+        (p(0.0, 0.0), 0.0),
+        (p(10.0, 0.0), 0.0),
+        (p(10.0, 10.0), 1.0),
+        (p(20.0, 10.0), 1.0),
+        (p(20.0, 0.0), 0.0),
+        (p(30.0, 0.0), 0.0),
+        (p(30.0, 24.0), 0.0),
+        (p(20.0, 24.0), 0.0),
+        (p(20.0, 14.0), 1.0),
+        (p(10.0, 14.0), 1.0),
+        (p(10.0, 24.0), 0.0),
+        (p(0.0, 24.0), 0.0),
+    ];
+    let curves = rounded_outline(&k, &corners);
+    let result = taper(&mut k, &curves, 20.0, OffsetCornerType::LinearExtension);
+    let TaperExtrude::Refused(refusal) = result else {
+        panic!("built: {result:?}");
+    };
+    assert_eq!(refusal.reason, TaperCornerRefusal::WallCloses);
+    let at = Vec3::new(15.0, 12.0, 2.0 / det::tan(20.0_f64.to_radians()));
+    assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
+}

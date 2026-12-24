@@ -1699,25 +1699,25 @@ impl Sections<'_> {
         live.push(true);
         prev.push(wa);
         next.push(at(next, s)?);
-        let kind = self.kind(wa, s, point, n)?;
+        let (kind, toward) = self.kind(wa, s, point, n)?;
         self.pieces.push(Piece {
             a: at(&self.wall_of, wa)?,
             b: wall,
             kind,
             seam,
             none: false,
-            toward: round.map(|t| -t),
+            toward: round.map(|t| -t).or(toward),
         });
         let q1 = self.pieces.len() - 1;
         // the first part, on to the corner's wall after
-        let kind = self.kind(s, wb, point, n)?;
+        let (kind, toward) = self.kind(s, wb, point, n)?;
         self.pieces.push(Piece {
             a: wall,
             b: at(&self.wall_of, wb)?,
             kind,
             seam,
             none: false,
-            toward: round,
+            toward: round.or(toward),
         });
         let q2 = self.pieces.len() - 1;
         let set = |v: &mut Vec<usize>, i: usize, x: usize| -> Result<()> {
@@ -1736,15 +1736,18 @@ impl Sections<'_> {
         Ok(())
     }
 
-    /// How stretch `y` goes on from stretch `x` at the point `q` of both: a corner or smoothly.
-    fn kind(&self, x: usize, y: usize, q: Point3, n: Vec3) -> Result<PieceKind> {
-        let turn =
-            n.ccw_angle_between(tangent_at(self.wall(x)?, q)?, tangent_at(self.wall(y)?, q)?)?;
-        Ok(if turn.abs() > EFF_ZERO_SQRT {
-            PieceKind::Crossing
-        } else {
-            PieceKind::Ruling
-        })
+    /// How stretch `y` goes on from stretch `x` at the point `q` of both: a corner or smoothly, and
+    /// [`Piece::toward`]: two walls side by side there, one of them an arc, touch and from there up
+    /// cross on both sides of `q`, and the corner is the one along `y`.
+    fn kind(&self, x: usize, y: usize, q: Point3, n: Vec3) -> Result<(PieceKind, Option<Vec3>)> {
+        let (a, b) = (self.wall(x)?, self.wall(y)?);
+        let (ta, tb) = (tangent_at(a, q)?, tangent_at(b, q)?);
+        let turn = n.ccw_angle_between(ta, tb)?;
+        if !(turn.abs() > EFF_ZERO_SQRT) {
+            return Ok((PieceKind::Ruling, None));
+        }
+        let touch = (a.arc || b.arc) && PI - turn.abs() <= EFF_ZERO_SQRT;
+        Ok((PieceKind::Crossing, touch.then_some(tb)))
     }
 
     /// (not in the fork, solidcraft#38852) The corners stretches `c` and `d` start from meet at
@@ -1764,7 +1767,7 @@ impl Sections<'_> {
             self.end(at(&self.ins, w)?, f, point)?;
         }
         for (a, b) in [(before_c, d), (before_d, c)] {
-            let kind = self.kind(a, b, point, n)?;
+            let (kind, toward) = self.kind(a, b, point, n)?;
             self.pieces.push(Piece {
                 a: at(&self.wall_of, a)?,
                 b: at(&self.wall_of, b)?,
@@ -1775,7 +1778,7 @@ impl Sections<'_> {
                     ..Seam::default()
                 },
                 none: false,
-                toward: None,
+                toward,
             });
             let q = self.pieces.len() - 1;
             for (list, i, x) in [
@@ -1788,28 +1791,6 @@ impl Sections<'_> {
             }
         }
         Ok(())
-    }
-
-    /// (not in the fork, solidcraft#38852) Whether `split` brings two lines face to face: they
-    /// touch all along there, and close nothing off at one point.
-    fn face_to_face(&self, prev: &[usize], split: &Split) -> Result<bool> {
-        if split.round.is_some() {
-            return Ok(false);
-        }
-        let (c, s) = (split.corner, split.hit);
-        let before = at(prev, c)?;
-        let pairs = if split.meets {
-            [(before, s), (at(prev, s)?, c)]
-        } else {
-            [(before, s), (s, c)]
-        };
-        for (a, b) in pairs {
-            let (a, b) = (self.wall(a)?, self.wall(b)?);
-            if !a.arc && !b.arc && a.dir.dot(b.dir) < -1.0 + EFF_ZERO_SQRT {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// (not in the fork, solidcraft#38852) A point where the far end's section runs through
@@ -2204,6 +2185,80 @@ fn round_event(
                     round: Some(tangent_at(round, point)?),
                     meets: false,
                 });
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// (not in the fork, solidcraft#38852) The lowest fraction of the height in `[from, below]` at
+/// which two lines of one loop come face to face, over more than `tol` of their lengths, and the
+/// middle of what they share there. The section closes along all of it at once: a web between two
+/// slots, or a slot between two legs.
+fn facing_event(
+    sections: &Sections<'_>,
+    live: &[bool],
+    next: &[usize],
+    moves: f64,
+    from: f64,
+    below: f64,
+    tol: f64,
+) -> Result<Option<(f64, Point3)>> {
+    let n = sections.n;
+    let mut best: Option<(f64, Point3)> = None;
+    for a in 0..sections.wall_of.len() {
+        if !at(live, a)? {
+            continue;
+        }
+        let wa = sections.wall(a)?;
+        if wa.arc {
+            continue;
+        }
+        let mut in_loop = None;
+        for b in a + 1..sections.wall_of.len() {
+            if !at(live, b)? {
+                continue;
+            }
+            let wb = sections.wall(b)?;
+            if wb.arc || !(wa.dir.dot(wb.dir) < 0.0 && wa.dir.cross(wb.dir).length() <= EFF_ZERO) {
+                continue;
+            }
+            // the distance left between them, on the side they move to, is affine in the height
+            let side = moves * n.cross(wa.dir);
+            let left = |f: f64| (section(wb, f).0 - section(wa, f).0).dot(side);
+            let (g0, g1) = (left(from), left(below));
+            let f = if g0.abs() <= tol && from > 0.0 {
+                from
+            } else if g0 > 0.0 && g1 <= 0.0 {
+                from + (below - from) * (g0 / (g0 - g1))
+            } else {
+                continue;
+            };
+            if best.is_some_and(|(least, _)| f >= least) {
+                continue;
+            }
+            if in_loop.is_none() {
+                in_loop = Some(loop_of(live, next, a)?);
+            }
+            if !in_loop.as_ref().map_or(Ok(false), |l| at(l, b))? {
+                continue;
+            }
+            // what they share of their common line there
+            let p = section(wa, f).0;
+            let mut ends = Vec::new();
+            for w in [a, b] {
+                for piece in [at(&sections.ins, w)?, at(&sections.outs, w)?] {
+                    if let Some(q) = sections.at(piece, f)? {
+                        ends.push((q - p).dot(wa.dir));
+                    }
+                }
+            }
+            let &[a0, a1, b1, b0] = ends.as_slice() else {
+                continue;
+            };
+            let (lo, hi) = (max2(a0, b0), min2(a1, b1));
+            if hi - lo > tol {
+                best = Some((f, p + 0.5 * (lo + hi) * wa.dir));
             }
         }
     }
@@ -2608,26 +2663,29 @@ fn walls_closing_at_apexes(
         // (not in the fork, solidcraft#33619) a reflex corner reaching another stretch of its
         // section below that: the section splits there, into two loops
         let below = min2(f_event, top);
+        let within = |lower: f64, upper: f64| (upper - lower) * input.height.abs() <= tol;
         let split = split_event(&sections, &live, &prev, &next, moves, f_cur, below, tol)?;
-        let mut facing = None;
-        if let Some(split) = split {
-            if sections.face_to_face(&prev, &split)? {
-                facing = Some(split);
-            }
-        }
-        if let Some(split) = facing {
+        let facing = facing_event(&sections, &live, &next, moves, f_cur, min2(below, 1.0), tol)?;
+        let facing = facing.filter(|(f, _)| split.is_none_or(|s| within(s.f, *f) || *f < s.f));
+        if let Some((f, q)) = facing {
             // two walls come face to face. Where a wall between them closes there, that event
             // tells what is left (a slot's end); with none, the section would pinch along them
-            if !((f_event - split.f) * input.height.abs() <= tol) {
-                return Ok(refuse(
-                    TaperCornerRefusal::WallCloses,
-                    split.point + split.f * h,
-                ));
+            if !within(f, f_event) {
+                return Ok(refuse(TaperCornerRefusal::WallCloses, q + f * h));
             }
         } else if let Some(split) = split {
-            sections.split(&mut live, &mut prev, &mut next, &split, n)?;
-            f_cur = split.f;
-            continue;
+            // (corners that all meet at one point where the whole section closes, a star's: no
+            // split, but that closure)
+            let in_loop = loop_of(&live, &next, split.corner)?;
+            if sections.closed_at(&in_loop, f_cur, split.f, split.point, tol)? == Closure::Open {
+                sections.split(&mut live, &mut prev, &mut next, &split, n)?;
+                f_cur = split.f;
+                continue;
+            }
+            if !within(f_event, split.f) {
+                f_event = split.f;
+                w_event = split.corner;
+            }
         }
         // a round runs out first, also where another wall closes within the tolerance of its
         // apex: that wall's event follows from there
@@ -2775,22 +2833,18 @@ fn walls_closing_at_apexes(
                 apex = end;
                 continue;
             }
-            let turn = n.ccw_angle_between(ta, tb)?;
+            let (kind, toward) = sections.kind(wa, wb, apex, n)?;
             sections.pieces.push(Piece {
                 a: at(&sections.wall_of, wa)?,
                 b: at(&sections.wall_of, wb)?,
-                kind: if turn.abs() > EFF_ZERO_SQRT {
-                    PieceKind::Crossing
-                } else {
-                    PieceKind::Ruling
-                },
+                kind,
                 seam: Seam {
                     p: apex + f * h,
                     f0: f,
                     ..Seam::default()
                 },
                 none: false,
-                toward: None,
+                toward,
             });
             let p = sections.pieces.len() - 1;
             set(&mut sections.outs, wa, p)?;
