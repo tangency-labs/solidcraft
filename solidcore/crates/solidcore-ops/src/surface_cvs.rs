@@ -642,11 +642,40 @@ fn side_in(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
     }
 }
 
-/// The side of `face`'s box `pcurve` lies on: exactly ([`side_in`]), or, on a polynomial spline
-/// face, to a fit's accuracy ([`near_side`]). An edge fitted on its own, as an offset sheet's
-/// boundary is, lies that far off its surface's side, which is no trim.
+/// Whether the parameters `a` and `b`, on a range of length `range`, are one but for the rounding
+/// of getting to them: a cone's height is carried to its generator's parameters and back by the
+/// length of the generator, which can move an end by the last place.
+fn same_parameter(a: f64, b: f64, range: f64) -> bool {
+    (a - b).abs() <= 1e-12 * (1.0 + range.abs())
+}
+
+/// The side of the parameter box `domain` a pcurve lies on but for rounding ([`same_parameter`]).
+fn side_rounded(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
+    let Curve2::Spline { points: uv, .. } = pcurve else {
+        return None;
+    };
+    let [[u0, u1], [v0, v1]] = domain;
+    [
+        (0, u0, u1 - u0, Boundary::Left),
+        (0, u1, u1 - u0, Boundary::Right),
+        (1, v0, v1 - v0, Boundary::Bottom),
+        (1, v1, v1 - v0, Boundary::Top),
+    ]
+    .into_iter()
+    .find(|&(k, at, range, _)| {
+        uv.iter()
+            .all(|p| p.get(k).is_some_and(|&x| same_parameter(x, at, range)))
+    })
+    .map(|(.., side)| side)
+}
+
+/// The side of `face`'s box `pcurve` lies on: exactly ([`side_in`]) or but for rounding
+/// ([`side_rounded`]), or, on a polynomial spline face, to a fit's accuracy ([`near_side`]). An edge
+/// fitted on its own, as an offset sheet's boundary is, lies that far off its surface's side,
+/// which is no trim.
 fn face_side(face: &Face, pcurve: &Curve2) -> Option<Boundary> {
-    side_in(face.domain, pcurve).or_else(|| {
+    let on = side_in(face.domain, pcurve).or_else(|| side_rounded(face.domain, pcurve));
+    on.or_else(|| {
         if face.nurbs.is_some() || !matches!(face.surface, Surface::Spline { .. }) {
             return None;
         }
@@ -2123,7 +2152,11 @@ fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
         return Err(Error::Argument);
     };
     let trimmed = Err(Error::Unsupported("a trimmed face"));
-    if face.domain != [[u0, u1], [v0, v1]] {
+    let whole = [[u0, u1], [v0, v1]];
+    if !face.domain.iter().zip(&whole).all(|(on, of)| {
+        let range = of[1] - of[0];
+        same_parameter(on[0], of[0], range) && same_parameter(on[1], of[1], range)
+    }) {
         return trimmed;
     }
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
@@ -2617,6 +2650,26 @@ mod tests {
         // the same net the edits read
         let edit = control_net(&s).unwrap();
         assert_eq!(*net, edit);
+    }
+
+    /// A side off the box's by a last place is that side, and the face is whole; off by 1e-9 of
+    /// a box of [0, 1] it is a trim on a rational face.
+    #[test]
+    fn a_side_off_by_rounding_is_no_trim() {
+        let along = |v: f64| Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, v], [1.0, v]],
+        };
+        let unit = [[0.0, 1.0], [0.0, 1.0]];
+        let up = 1.0 + f64::EPSILON;
+        assert_eq!(side_in(unit, &along(up)), None);
+        assert_eq!(side_rounded(unit, &along(up)), Some(Boundary::Top));
+        assert_eq!(side_rounded(unit, &along(1.0 - 1e-9)), None);
+        let mut rounded = sheet();
+        rounded.faces[0].domain[1][1] = up;
+        assert!(!face_surface_net(&rounded, 0, 1000).unwrap().trimmed);
+        rounded.faces[0].domain[1][1] = 1.0 - 1e-9;
+        assert!(face_surface_net(&rounded, 0, 1000).unwrap().trimmed);
     }
 
     /// A trimmed face's net reads (its whole surface's), flagged trimmed; a face on a plane is
