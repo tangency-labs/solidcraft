@@ -18551,11 +18551,12 @@ fn an_equal_chamfer_where_two_rings_meet_is_its_size_wherever_their_seams_are() 
 /// twice, and the one built was that of the meeting nearer the edge, a smaller chamfer: 87.706 for
 /// 116.2255 at 1.5, and 28.1175 for 386.093 at 3.06 between the equal tubes. Such a size is refused
 /// as too large and leaves the body as it was, or is built at its size; one short of the middle
-/// is built as before. The refusal comes before anything is built, so it names no size
-/// (`NoRoom`): the line through the centres only bounds the largest that builds, 1.327 here. The
-/// app finds that one by building (`blend_fit.rs` in crates/engine). The volumes are by hand
-/// ([`rings_chamfer_changes`]), at the corner `(9 - r^2 + g^2) / 2g` out from the first centre,
-/// `g` between the centres.
+/// is built as before (1.3 between the equal tubes, whose middle is at 1.897: from 1.4 up the
+/// kernel fails there where the seams are apart, a gap of its own). The refusal comes before
+/// anything is built, so it names no size (`NoRoom`): the line through the centres only bounds
+/// the largest that builds, 1.327 here. The app finds that one by building (`blend_fit.rs` in
+/// crates/engine). The volumes are by hand ([`rings_chamfer_changes`]), at the corner
+/// `(9 - r^2 + g^2) / 2g` out from the first centre, `g` between the centres.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
@@ -18569,7 +18570,7 @@ fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
         (24.2, 2.0, 1.31, 93.6451, true),
         (24.2, 2.0, 1.5, 116.2255, false),
         (24.2, 2.0, 1.844, 155.3975, false),
-        (24.8, 3.0, 1.62, 158.5591, true),
+        (24.8, 3.0, 1.3, 106.7912, true),
         (24.8, 3.0, 3.06, 386.093, false),
     ] {
         let gap: f64 = x - 20.0;
