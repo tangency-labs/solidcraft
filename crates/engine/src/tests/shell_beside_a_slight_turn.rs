@@ -1,13 +1,18 @@
 use super::*;
 
-/// A bar 16 wide along x, its top flat to y = 0.79 and bent up from there, its +x end cut off
-/// `lean` from square and the end's top edge rounded `round`.
-fn leaning_bar(lean: f64, round: f64) -> Session {
+/// A bar 16 wide along x, its top flat to y = 0.79 and bent up from there (or, `curved`, one spline
+/// right across, a little bent at y = -8 already), its +x end cut off `lean` from square and the
+/// end's top edge rounded `round`.
+fn leaning_bar(curved: bool, lean: f64, round: f64) -> Session {
     let mut s = Session::default();
     let side = json!({"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
     run(&mut s, "sketch.create", json!({"plane": side, "name": "S0"}));
-    run(&mut s, "sketch.line", json!({"points": [[-8, 8], [0.7925, 8]]}));
-    run(&mut s, "sketch.spline.control_point", json!({"points": [[0.7925, 8], [5.271, 8], [8, 11]], "degree": 2}));
+    if curved {
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[-8, 8], [-3.686, 8], [5.271, 8], [8, 11]], "degree": 2}));
+    } else {
+        run(&mut s, "sketch.line", json!({"points": [[-8, 8], [0.7925, 8]]}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0.7925, 8], [5.271, 8], [8, 11]], "degree": 2}));
+    }
     run(&mut s, "sketch.line", json!({"points": [[8, 11], [8, 0], [-8, 0], [-8, 8]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S0", "distance": 40, "operation": "new", "body_name": "B"}));
@@ -24,7 +29,7 @@ fn leaning_bar(lean: f64, round: f64) -> Session {
 /// [`leaning_bar`] rounded 2, its straight top edge at y = -8 chamfered 0.4 on round the end;
 /// shelled to a wall of `wall`, open at the bottom.
 fn shelled(lean: f64, wall: f64) -> std::result::Result<f64, String> {
-    let mut s = leaning_bar(lean, 2.0);
+    let mut s = leaning_bar(false, lean, 2.0);
     run(&mut s, "solid.chamfer", json!({"edges": [[-12, -8, 8]], "distance": 0.4, "tangent_chain": true}));
     match s.execute("solid.shell", &json!({"faces": [[-10, 0, 0]], "thickness": wall})) {
         Ok(_) => Ok(volume(&mut s)),
@@ -70,10 +75,10 @@ fn a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow() {
     let wall = |thickness: f64| json!({"faces": [[-20, 0, 4]], "thickness": thickness});
     for (lean, round, distance, angle, thickness) in [(-2.0, 1.5, 0.2, 45, 0.5), (3.0, 3.0, 0.3, 45, 1.0), (1.0, 3.0, 0.2, 30, 0.5)] {
         let what = format!("{distance} at {angle} degrees, the end {lean} off square, a wall of {thickness}");
-        let mut plain = leaning_bar(lean, round);
+        let mut plain = leaning_bar(true, lean, round);
         let before = volume(&mut plain);
         run(&mut plain, "solid.shell", wall(thickness));
-        let mut s = leaning_bar(lean, round);
+        let mut s = leaning_bar(true, lean, round);
         run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": distance, "angle": format!("{angle} deg")}));
         let taken = before - volume(&mut s);
         assert!(taken > 0.05, "{what}: the chamfer takes {taken}");
@@ -81,7 +86,7 @@ fn a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow() {
         let (got, want) = (volume(&mut s), volume(&mut plain) - taken);
         assert!((got - want).abs() < 3e-4, "{what}: {got}, not {want}");
     }
-    let mut s = leaning_bar(3.0, 1.5);
+    let mut s = leaning_bar(true, 3.0, 1.5);
     run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg", "flip": true}));
     run(&mut s, "solid.shell", wall(0.5));
 }
