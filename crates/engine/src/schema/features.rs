@@ -2475,8 +2475,8 @@ fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneParam>, 
     }
 }
 
-/// Tilt faces by an angle about where they meet a neutral plane, so the part comes out of its
-/// mould along the pull direction. One undo step.
+/// Draft faces so the part comes out of its mould along the pull direction. By default,
+/// faces tilt about their intersection with the neutral plane. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_and_neutral_required)]
 pub struct DraftParams {
@@ -2484,15 +2484,22 @@ pub struct DraftParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
-    /// The draft angle.
+    /// The draft angle. Tangent draft takes 0° (the silhouette) up to but excluding 90°.
     pub angle: AngleExpr,
-    /// The neutral plane: the faces keep their size where they cross it.
+    /// The plane where tilted faces keep their size, or where a tangent draft ends.
     #[serde(default, deserialize_with = "neutral_plane")]
     #[schemars(with = "PlaneParam")]
     pub neutral: Option<PlaneParam>,
-    /// The pull direction, [x, y, z]. Default: the neutral plane's normal.
+    /// The pull direction, [x, y, z]. Defaults to the neutral plane's normal.
+    /// Tangent draft allows either direction perpendicular to that plane.
     #[serde(default)]
     pub pull: Option<Direction3>,
+    /// Fill undercuts to the neutral plane with walls tangent to a sphere, an axial ring
+    /// torus or a transverse cylindrical face on a convex extrusion. Changing the angle moves the
+    /// reflect lines where these walls start. Defaults to false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub tangent: Option<bool>,
     /// The body the faces are on, by name. Default: the body at each face.
     #[serde(default)]
     pub body: Option<String>,
