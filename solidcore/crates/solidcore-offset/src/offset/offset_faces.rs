@@ -162,7 +162,9 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
-use crate::offset::offset_executive::p2::local_operation_simple;
+use crate::offset::offset_executive::p2::{
+    local_operation_simple, local_operation_simple_swallowing,
+};
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
@@ -186,6 +188,7 @@ use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, 
 mod holes;
 pub mod lumps;
 mod pockets;
+mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -4139,9 +4142,9 @@ impl OffsetFacesExecutive {
         }
         let targets: Vec<Surface> = surfaces.clone();
         // The local operation takes the surfaces over, also when it fails.
-        local_operation_simple(k, b, &faces, surfaces)?;
+        let swallowed = local_operation_simple_swallowing(k, b, &faces, surfaces)?;
 
-        self.join_across_closed_walls(k, b, &targets, tol)
+        self.join_across_closed_walls(k, b, &targets, tol, swallowed)
     }
 
     /// Try the prepared screw operation transactionally. A refusal leaves the
@@ -4273,14 +4276,14 @@ impl OffsetFacesExecutive {
             .map(|(_, surface)| surface.clone())
             .collect::<Vec<_>>();
         let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
-        super::offset_executive::p2::local_operation_simple_for_thread(
+        let swallowed = super::offset_executive::p2::local_operation_simple_for_thread(
             k,
             body,
             &faces,
             surfaces,
             rounded_seam_joined,
         )?;
-        self.join_across_closed_walls(k, body, &targets, tol)
+        self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }
 
     /// The end of step 4 (fork 9504880, WR-566 addendum): the faces on the new surfaces collected, and the
@@ -4291,13 +4294,16 @@ impl OffsetFacesExecutive {
     /// other edge and vertex is kept. A face is on a new surface when it is a moved face
     /// ([`MARK_MOVED`]) lying on one ([`on_target`]): the fork's surface mark is on the
     /// moved faces' surfaces only, and a face that stayed may lie on the same plane. The
-    /// "moved no face" refusal is unchanged (any face on a new surface).
+    /// "moved no face" refusal is unchanged (any face on a new surface), but where the move took
+    /// one skin of the body over another whole (`swallowed`, #37378): a piece grown past the walls
+    /// of the hollow it lies in is inside the material, and no face of it is left.
     fn join_across_closed_walls(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         targets: &[Surface],
         tol: f64,
+        swallowed: bool,
     ) -> Result<()> {
         let mut moved_any = false;
         let mut is_target = Vec::new();
@@ -4322,7 +4328,7 @@ impl OffsetFacesExecutive {
                 }
             }
         }
-        if !moved_any {
+        if !moved_any && !swallowed {
             return Err(self.refuse(
                 OffsetFacesRefusal::NoEffect,
                 "the local operation reported success but moved no face onto its new surface",
@@ -5724,11 +5730,43 @@ impl OffsetFacesExecutive {
             return self.move_without_features(k, b, &features, how, rounds, tol);
         }
 
+        if !picked.is_empty() {
+            // 1. The blends that follow, and the picked rounds.
+            return self.follow_with_picked(k, b, faces, picked, how, tol);
+        }
+        // (not in the fork) a move that is refused is made again from the body as it was, the
+        // holes through rounds filled first and drilled again after (`through_holes`)
+        match b.with_rollback(
+            |b| self.move_past_plain_holes(k, b, faces, distance, tol),
+            Result::is_ok,
+        ) {
+            // (not where rounds are left behind: with its hole filled the moved face would cut into a
+            // round the lug's tip rule is not for)
+            Err(e) if !e.is_unported_or_cancelled() && self.trimmed != TrimmedRounds::Stay => {
+                self.past_through_holes(k, b, distance, tol, e)
+            }
+            r => r,
+        }
+    }
+
+    /// Steps 1 to 6 for the moved `faces` by `distance`, no round picked.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::follow_with_picked`].
+    fn move_past_plain_holes(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<()> {
         // (not in the fork, #24675) with a plain hole opening on a moved plane, a move that
         // refuses is made again from the body as it was, the holes filled first and drilled
         // again after (`holes`); that failing too, the first refusal stands. (Not with a
         // picked round, solidcraft#23043: the move without holes knows no picked rounds.)
-        if picked.is_empty() && !Self::plain_holes(k, b, faces, tol)?.is_empty() {
+        if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
             let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
             let blends = self.collect(k, b, faces, tol)?;
             let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
@@ -5755,8 +5793,9 @@ impl OffsetFacesExecutive {
             };
         }
 
-        // 1. The blends that follow, and the picked rounds.
-        self.follow_with_picked(k, b, faces, picked, how, tol)
+        // 1. The blends that follow.
+        let how = Move::By { distance, tol };
+        self.follow_with_picked(k, b, faces, Vec::new(), how, tol)
     }
 
     /// Steps 1 to 6 for the moved `faces` and the `picked` rounds

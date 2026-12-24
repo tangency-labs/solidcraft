@@ -104,7 +104,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             why:
                 why @ (solidcore_ops::OffsetRefusal::FacesApart
                 | solidcore_ops::OffsetRefusal::LoopsCross { .. }
-                | solidcore_ops::OffsetRefusal::EdgeVanishes),
+                | solidcore_ops::OffsetRefusal::EdgeVanishes { .. }),
             ..
         })
         | SmError::RefusedWithDiagnostic {
@@ -113,7 +113,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                     why:
                         why @ (solidcore_ops::OffsetRefusal::FacesApart
                         | solidcore_ops::OffsetRefusal::LoopsCross { .. }
-                        | solidcore_ops::OffsetRefusal::EdgeVanishes),
+                        | solidcore_ops::OffsetRefusal::EdgeVanishes { .. }),
                     ..
                 },
             ..
@@ -512,7 +512,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
         Ops::OffsetRefused { why, .. } => match why {
             Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
             Why::NotCertified { .. } => "the kernel could not tell whether a face moved in that far would fold over itself".into(),
-            Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
+            Why::EdgeVanishes { .. } => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
                                   (a thin crest or ridge, for example)"
                 .into(),
             Why::LoopGapUncertified => {
