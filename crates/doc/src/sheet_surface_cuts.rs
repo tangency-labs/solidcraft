@@ -56,6 +56,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_
 use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, holds_clear};
 use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
+use crate::sheet_surface_sides::MovedSides;
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -1928,7 +1929,14 @@ pub(crate) enum Absorbed {
     Refused(String),
 }
 
-pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh: bool, drawn: Option<&Drawn>) -> Result<Vec<(usize, Absorbed)>> {
+pub(crate) fn absorb(
+    before: &ModelState,
+    after: &ModelState,
+    f: &Feature,
+    weigh: bool,
+    drawn: Option<&Drawn>,
+    sides: Option<&MovedSides>,
+) -> Result<Vec<(usize, Absorbed)>> {
     if f.kind.is_sheet()
         || matches!(
             f.kind,
@@ -1976,6 +1984,12 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 }
             }
             Err(e) => {
+                // A side of the sheet moved in its plane, which no cut shows (it grew, or a bend
+                // went with it), is moved in the sheet's own outlines.
+                if let Some(moved) = sides.map(|s| s.on_sheet(sk, &was.body, &now.body)).transpose()?.flatten() {
+                    out.push((i, Absorbed::Read(Box::new(moved))));
+                    continue;
+                }
                 let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();
                 out.push((i, Absorbed::Refused(why.unwrap_or_else(|| format!("`{}`: what {} cut {e}", sk.body, f.name)))));
             }
@@ -2055,7 +2069,7 @@ pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(
 }
 
 /// How near two points of `b` are one: as near as the body's exact edges close its faces' loops.
-fn tolerance(b: &Body) -> f64 {
+pub(crate) fn tolerance(b: &Body) -> f64 {
     (b.size() * 1e-7).clamp(1e-7, 1e-3)
 }
 

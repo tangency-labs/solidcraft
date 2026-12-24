@@ -13773,7 +13773,7 @@ impl Model {
                 // `absorb_sheet_cuts`); a cached result already holds them.
                 if cached.is_none() {
                     r = r.and_then(|()| {
-                        absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning)
+                        absorb_sheet_cuts(eval_doc, vals, &state, &mut next, f, validation, &mut warning)
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
@@ -15795,6 +15795,7 @@ fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> St
 /// step, the body built again is weighed against the body cut.
 fn absorb_sheet_cuts(
     doc: &Document,
+    vals: &BTreeMap<String, Value>,
     before: &ModelState,
     after: &mut ModelState,
     f: &Feature,
@@ -15811,34 +15812,41 @@ fn absorb_sheet_cuts(
     // What isn't a cut is always weighed: material the sheet doesn't show (a join into a bend)
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
-    for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
+    // The sides an Offset Face moves, which the sheet can move with them.
+    let sides = match &f.kind {
+        FeatureKind::OffsetFace { faces, distance, .. } if !after.surface_sheets.is_empty() => {
+            Some(crate::sheet_surface_sides::MovedSides { at: crate::plain(faces), by: val(vals, distance, Kind::Length)? })
+        }
+        _ => None,
+    };
+    for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref(), sides.as_ref())? {
+        let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved);
+        // On a sheet whose side was moved a cut the sheet would hold as another shape (a leaning
+        // hole, which a sheet has square to it) stays on the body as well.
+        let same = match (&absorbed, after.surface_sheets.get(i).and_then(|sk| after.body(&sk.body))) {
+            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if stays => {
+                crate::sheet_surface_sides::same_solid(&read.1, &cut.body, crate::sheet_surface_cuts::tolerance(&cut.body))?
+            }
+            _ => true,
+        };
         let (mut sk, built) = match absorbed {
-            crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
+            crate::sheet_surface_cuts::Absorbed::Read(read) if same => *read,
+            crate::sheet_surface_cuts::Absorbed::Read(_) => {
+                leave_on_body(after, i, f, warning);
+                continue;
+            }
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
             crate::sheet_surface_cuts::Absorbed::Refused(why)
-                if cuts && matches!(&f.kind, FeatureKind::Extrude { operation: Operation::Intersect, .. }) =>
+                if cuts && !stays && matches!(&f.kind, FeatureKind::Extrude { operation: Operation::Intersect, .. }) =>
             {
                 return Err(DocError::Invalid(format!(
                     "{why}; this sheet machining cannot be read back onto the sheet: use a parallel extrude, or unfold the sheet before intersecting"
                 )));
             }
-            crate::sheet_surface_cuts::Absorbed::Refused(why) if cuts => return Err(DocError::Invalid(why)),
+            crate::sheet_surface_cuts::Absorbed::Refused(why) if cuts && !stays => return Err(DocError::Invalid(why)),
             crate::sheet_surface_cuts::Absorbed::Refused(_) => {
-                // Its body is no longer as it built it: what it said of the body's faces is gone.
-                if let Some(sk) = after.surface_sheets.get_mut(i) {
-                    sk.parts.clear();
-                }
-                if let Some(sk) = after.surface_sheets.get_mut(i).filter(|sk| sk.altered_by.is_none()) {
-                    sk.altered_by = Some(f.name.clone());
-                    append_warning(
-                        warning,
-                        format!(
-                            "`{}` is sheet metal: its flat pattern, DXF and bend table can't include this change yet and are refused; a later sheet metal feature rebuilds the body without it",
-                            sk.body
-                        ),
-                    );
-                }
+                leave_on_body(after, i, f, warning);
                 continue;
             }
         };
@@ -15861,6 +15869,25 @@ fn absorb_sheet_cuts(
     }
     note_press_in_hardware(doc, before, after, f, warning);
     Ok(())
+}
+
+/// Leaves what `f` changed on the body of sheet `i` alone, and marks the sheet, whose flat pattern
+/// is refused from there on (see `SurfaceSheet::altered_by`).
+fn leave_on_body(after: &mut ModelState, i: usize, f: &Feature, warning: &mut Option<String>) {
+    // Its body is no longer as it built it: what it said of the body's faces is gone.
+    if let Some(sk) = after.surface_sheets.get_mut(i) {
+        sk.parts.clear();
+    }
+    if let Some(sk) = after.surface_sheets.get_mut(i).filter(|sk| sk.altered_by.is_none()) {
+        sk.altered_by = Some(f.name.clone());
+        append_warning(
+            warning,
+            format!(
+                "`{}` is sheet metal: its flat pattern, DXF and bend table can't include this change yet and are refused; a later sheet metal feature rebuilds the body without it",
+                sk.body
+            ),
+        );
+    }
 }
 
 /// Press-in hardware a hole made in a sheet (#17752): what the sheet can't hold is a warning,
@@ -36678,7 +36705,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
         }
         // The normal evaluator runs these checks outside its feature validation scope.
         let (passed, _) = kernel::validating(kernel::Validation::EachStep, || {
-            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, st, &mut trial, f, validation, &mut None).is_ok()
+            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, vals, st, &mut trial, f, validation, &mut None).is_ok()
         });
         Ok(passed)
     });
