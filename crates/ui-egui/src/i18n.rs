@@ -235,6 +235,13 @@ fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{before}{}", locale.text(id)))
 }
 
+/// A save whose file can no longer be reached ends in the hint, after the file's name, which may
+/// itself contain the same words.
+fn save_unreachable(locale: Locale, text: &str) -> Option<String> {
+    let before = text.strip_suffix(solidcraft_engine::io::safe_write::SAVE_UNREACHABLE)?;
+    Some(format!("{before}{}", locale.text("diagnostic.save_unreachable")))
+}
+
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
 fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     if !text.ends_with('?') {
@@ -710,7 +717,8 @@ pub fn tr_engine_error(error: &str) -> String {
     if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
         return message;
     }
-    if let Some(message) = airfoil_binary_hint(locale, text)
+    if let Some(message) = save_unreachable(locale, text)
+        .or_else(|| airfoil_binary_hint(locale, text))
         .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))

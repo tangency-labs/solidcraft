@@ -262,6 +262,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         say_try_folder(app, &crate::friendly_error(command, e), &folder);
     }
     offer_container(app, &r);
+    offer_save_as(app, &r);
     false
 }
 
@@ -591,6 +592,15 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
 fn offer_container<T>(app: &mut SolveApp, r: &Result<T, String>) {
     if r.as_ref().err().is_some_and(|e| e.contains(solidcraft_engine::io::JSON_CANT_CARRY)) && app.status.as_ref().is_some_and(|s| s.2) {
         app.status_save_sc = true;
+    }
+}
+
+/// A save of the open design whose file the document portal no longer reaches: its toast offers
+/// Save As, which also gives the app permission for the place picked (#39171).
+fn offer_save_as<T>(app: &mut SolveApp, r: &Result<T, String>) {
+    if r.as_ref().err().is_some_and(|e| e.ends_with(solidcraft_engine::io::safe_write::SAVE_UNREACHABLE)) && app.status.as_ref().is_some_and(|s| s.2)
+    {
+        app.status_save_as = true;
     }
 }
 
@@ -1158,6 +1168,7 @@ pub(crate) fn say_try_folder(app: &mut SolveApp, error: &str, folder: &str) {
 fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, String>, try_folder: Option<&str>) {
     app.finish_save(command, result, try_folder);
     offer_container(app, result);
+    offer_save_as(app, result);
     show_warning(app, result);
 }
 
@@ -1777,6 +1788,62 @@ mod tests {
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
+    }
+
+    /// #39171: a Save whose file the document portal no longer reaches says so in the window's
+    /// language, and its toast offers Save As, which saves the design at the place picked. The
+    /// offer is about this design: another one opened meanwhile gets none.
+    #[test]
+    fn a_save_that_no_longer_reaches_its_file_offers_save_as() {
+        use solidcraft_engine::io::safe_write::SAVE_UNREACHABLE;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let fail = |h: &mut crate::scenario::Harness| {
+            let (send, done) = std::sync::mpsc::channel();
+            let error = solidcraft_engine::EngineError::Other(format!("Plate.sc: {SAVE_UNREACHABLE}"));
+            assert!(send.send((h.app.session.scratch(), Err(error))).is_ok());
+            h.app.saving = Some(super::Saving::single("file.save", done, Default::default()));
+            super::tick(&mut h.app, true);
+        };
+        for language in ["en", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = solidcraft_ui_text::Locale::for_language(language);
+            let error = format!("Plate.sc: {SAVE_UNREACHABLE}");
+            let _language = solidcraft_ui_text::scope(language);
+            assert_eq!(crate::i18n::tr_engine_error(&error), format!("Plate.sc: {}", locale.text("diagnostic.save_unreachable")), "{language}");
+        }
+        assert_eq!(solidcraft_ui_text::Locale::for_language("en").text("diagnostic.save_unreachable"), SAVE_UNREACHABLE);
+
+        fail(&mut h);
+        let (text, _, error) = h.app.status.clone().unwrap();
+        assert!(error && text.contains("Plate.sc: the file or its folder can no longer be reached"), "{text}");
+        assert!(h.app.offers_save_as() && h.app.session.is_dirty());
+        h.app.run("file.new", json!({"name": "Other", "new_tab": true})).unwrap();
+        assert!(!h.app.offers_save_as(), "the message is not about this design");
+        // Any other message takes the offer away.
+        fail(&mut h);
+        assert!(h.app.offers_save_as());
+        h.app.set_status("Saved", false);
+        assert!(!h.app.offers_save_as());
+
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        fail(&mut h);
+        let kept = h.dir.join("Kept.sc");
+        let chosen = kept.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.frame();
+        let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+        let module = modules.into_iter().find(|m| m["role"] == "notices").unwrap();
+        let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
+        let button = entries
+            .iter()
+            .flat_map(|n| n["kind"]["notice"]["actions"].as_array().unwrap())
+            .find(|a| a["id"].as_str().is_some_and(|id| id.ends_with("/save_as")))
+            .expect("the toast has a Save As button");
+        h.call_queued("ui.intent", json!({"node": button["id"], "instance": module["instance"], "act": "activate", "phase": "commit"}));
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        super::tick(&mut h.app, true);
+        assert!(kept.exists() && !h.app.session.is_dirty(), "{:?}", h.app.status);
     }
 
     /// Save As, with the dialog answering `path`, until the save has ended.

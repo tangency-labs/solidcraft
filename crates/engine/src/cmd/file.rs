@@ -3452,6 +3452,9 @@ fn write(
     if !host_saving(s)
         && let Some(folder) = missing_save_folder(path)
     {
+        if let Some(gone) = solidcraft_io::safe_write::portal_file_gone(std::path::Path::new(path), std::io::ErrorKind::NotFound) {
+            return Err(EngineError::Other(gone));
+        }
         return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
     }
     check_plugin_data_destination(s, path, true)?;
@@ -3849,6 +3852,8 @@ fn write_bytes(
             // A refused write already names the file.
             if solidcraft_io::safe_write::is_write_denied(&e) {
                 EngineError::Other(e.to_string())
+            } else if let Some(gone) = solidcraft_io::safe_write::portal_file_gone(std::path::Path::new(path), e.kind()) {
+                EngineError::Other(gone)
             } else {
                 EngineError::Other(format!("{path}: {e}"))
             }
@@ -7335,6 +7340,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let error = s.execute("file.save", &json!({})).unwrap_err().to_string();
         assert!(error.contains("no longer exists"), "{error}");
+    }
+
+    /// A Flatpak's design is saved through a path the document portal makes up. When its folder is
+    /// gone, Save says so in plain words, without that path, and the design stays open to be saved
+    /// elsewhere (#39171). The portal's folder can be gone too, or still be there.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_the_document_portal_no_longer_reaches_says_to_use_save_as() {
+        let runtime = std::env::temp_dir().join(format!("solidcraft-save-portal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime);
+        let grant = runtime.join("doc/abc123");
+        std::fs::create_dir_all(&grant).unwrap();
+        let path = grant.join("part.sc").to_string_lossy().to_string();
+        solidcraft_io::safe_write::with_test_document_portal_runtime_dir(&runtime, || {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            s.execute("file.save_as", &json!({"path": path})).unwrap();
+            s.execute("solid.sphere", &json!({"diameter": 5})).unwrap();
+            let expected = format!("part.sc: {}", solidcraft_io::safe_write::SAVE_UNREACHABLE);
+
+            // The portal's folder is there, and the write finds nothing behind the file's name:
+            // here a link to a link into a folder that is gone.
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(runtime.join("gone/part.sc"), runtime.join("link.sc")).unwrap();
+            std::os::unix::fs::symlink(runtime.join("link.sc"), &path).unwrap();
+            assert_eq!(missing_save_folder(&path), None);
+            assert_eq!(s.execute("file.save", &json!({})).unwrap_err().to_string(), expected);
+            assert!(s.is_dirty());
+
+            // The portal's folder is gone as well.
+            std::fs::remove_dir_all(&grant).unwrap();
+            assert_eq!(s.execute("file.save", &json!({})).unwrap_err().to_string(), expected);
+            assert!(s.is_dirty());
+
+            // Save As to a folder that is there saves it.
+            let kept = runtime.join("kept.sc").to_string_lossy().to_string();
+            s.execute("file.save_as", &json!({"path": kept})).unwrap();
+            assert!(!s.is_dirty());
+        });
+        let _ = std::fs::remove_dir_all(&runtime);
     }
 
     /// A host's save (a browser's) into one of the host's own folders is prepared: the folder is not

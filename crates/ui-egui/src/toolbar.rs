@@ -1163,6 +1163,11 @@ pub(crate) fn save_as(app: &mut SolveApp) {
     save_as_with_extension(app, own_design_extension(app));
 }
 
+/// Save As for the design itself, also while a drawing kept in a file of its own is shown.
+pub(crate) fn save_design_as(app: &mut SolveApp) {
+    save_as_with_extension(app, own_design_extension(app));
+}
+
 /// The extension Save As offers: the open file's own when it is one a design is saved as today
 /// (`.sc`, `.scprt` or `.scasm`, which hold the same design), a new part's or assembly's
 /// (`Session::save_extension`), else `.sc`.

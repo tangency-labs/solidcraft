@@ -1,0 +1,26 @@
+{
+  "en": {
+    "diagnostic.save_unreachable": "the file or its folder can no longer be reached. The design is still open: use Save As to save it again."
+  },
+  "ar": {
+    "diagnostic.save_unreachable": "لم يعد بالإمكان الوصول إلى الملف أو مجلده. لا يزال التصميم مفتوحًا: استخدم «حفظ باسم» لحفظه من جديد."
+  },
+  "de": {
+    "diagnostic.save_unreachable": "Die Datei oder ihr Ordner ist nicht mehr erreichbar. Die Konstruktion ist noch geöffnet: Mit „Speichern unter“ lässt sie sich erneut speichern."
+  },
+  "he": {
+    "diagnostic.save_unreachable": "לא ניתן עוד להגיע לקובץ או לתיקייה שלו. התכנון עדיין פתוח: השתמשו ב„שמירה בשם” כדי לשמור אותו שוב."
+  },
+  "ja": {
+    "diagnostic.save_unreachable": "ファイルまたはそのフォルダーにアクセスできなくなりました。デザインは開いたままです。「名前を付けて保存」で保存し直してください。"
+  },
+  "ko": {
+    "diagnostic.save_unreachable": "파일 또는 해당 폴더에 더 이상 접근할 수 없습니다. 디자인은 아직 열려 있습니다. '다른 이름으로 저장'으로 다시 저장하세요."
+  },
+  "vi": {
+    "diagnostic.save_unreachable": "không còn truy cập được tệp hoặc thư mục chứa tệp. Thiết kế vẫn đang mở: hãy dùng “Lưu thành tệp mới” để lưu lại."
+  },
+  "zh": {
+    "diagnostic.save_unreachable": "无法再访问该文件或其所在文件夹。设计仍处于打开状态：请使用“另存为”重新保存。"
+  }
+}
