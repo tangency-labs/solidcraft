@@ -171,16 +171,19 @@ impl UnprovedRounds {
 /// The finest level a short proof ([`GnSectionFsg::proving_shortly`]) cuts a span to: 2^2 = 4
 /// pieces, not the certificate's own 64 ([`super::certificate::SPAN_MAX_LEVEL`]). A span four
 /// pieces do not prove is halved, and its halves start from those pieces. Measured with
-/// [`GN_SHORT_PIECES`] and [`GN_SHORT_WAIT`] on 503 variable rounds on knife edges, half bores and
-/// rims (#32976, 2026-12-23): a sixth of level 6's time on the refused ones, and every round level
-/// 6 builds, to the same volumes, but one that took it three minutes. Level 0 lost two more.
+/// 8,000 pieces a proof and [`GN_SHORT_WAIT`] on 503 variable rounds on knife edges, half bores
+/// and rims (#32976, 2026-12-23): a sixth of level 6's time on the refused ones, and every round
+/// level 6 builds, to the same volumes, but one that took it three minutes. Level 0 lost two more.
 pub const GN_SHORT_FINEST: u32 = 2;
 
-/// The pieces a short proof ([`GnSectionFsg::proving_shortly`]) encloses before it is given up:
-/// the most any round built on those needed is 4,505, half of the proofs 116 or fewer. It counts
-/// the proof's work, not its spans: a long rim starts from many spans, each proved at once, and
-/// is no harder for it. Counted, not timed, so the same on every machine.
-pub const GN_SHORT_PIECES: usize = 8000;
+/// The pieces the short proofs ([`GnSectionFsg::proving_shortly`]) of one fillet enclose before
+/// they are given up, all its edges and tries together ([`crate::blend::fillet_law::ProofWork`]).
+/// The three-edge chain #32976 reports needs 2,262, its hardest single edge 1,870. Of the 165
+/// rounds in a set of 688 that build since #32976 and were refused before (2026-12-23), 2,000 and
+/// 3,000 both lose the same one, a knife edge asked for with and without its proof. It counts the
+/// proofs' work, not their spans: a long rim starts from many spans, each proved at once, and is no
+/// harder for it. Counted, not timed, so the same on every machine.
+pub const GN_SHORT_PIECES: usize = 2500;
 
 /// The first rounds of a short proof ([`GnSectionFsg::proving_shortly`]) that [`UnprovedRounds`]
 /// does not judge. Its pieces start 16 times longer than the certificate's own, on which that rule
@@ -229,9 +232,11 @@ pub struct GnSectionFsg {
     /// The certificate's budget of halvings beyond [`GN_HALVINGS_PER_SPAN`] per first span:
     /// [`GN_HALVING_BUDGET`] (lowered only by this module's tests).
     halving_budget: usize,
-    /// The finest level a span is cut to and the pieces enclosed at most, where the proof is a
-    /// short one ([`Self::proving_shortly`]). Not upstream.
-    short: Option<(u32, usize)>,
+    /// The pieces its certificate enclosed, refused or not ([`SpanReuse::pieces`]). Not upstream.
+    pub pieces: usize,
+    /// The pieces enclosed at most, where the proof is a short one ([`Self::proving_shortly`]).
+    /// Not upstream.
+    short: Option<usize>,
     /// `m_sArcs` (3aae1c4): order 1, how the ball's circles are built.
     pub arcs: ArcSection,
 }
@@ -1376,6 +1381,7 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
             short: None,
             arcs: ArcSection {
                 approximate_arcs: true,
@@ -1398,6 +1404,7 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
             short: None,
             arcs: ArcSection {
                 approximate_arcs: true,
@@ -1420,6 +1427,7 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
             short: None,
             arcs,
         }
@@ -1643,10 +1651,10 @@ impl GnSectionFsg {
     }
 
     /// This generator proving its surface shortly: spans cut to [`GN_SHORT_FINEST`] at the
-    /// finest, and the proof given up past [`GN_SHORT_PIECES`] pieces enclosed.
+    /// finest, and the proof given up past `most` pieces enclosed.
     #[must_use]
-    pub const fn proving_shortly(mut self) -> Self {
-        self.short = Some((GN_SHORT_FINEST, GN_SHORT_PIECES));
+    pub const fn proving_shortly(mut self, most: usize) -> Self {
+        self.short = Some(most);
         self
     }
 
@@ -2033,7 +2041,8 @@ impl GnSectionFsg {
         }
 
         // the certificate
-        let (mut stations, bound, spans, [certifications, halvings]) = self.certify(
+        let mut pieces = 0;
+        let certified = self.certify(
             k,
             faces,
             leader,
@@ -2045,7 +2054,10 @@ impl GnSectionFsg {
             equal_area,
             gn_law,
             law_round.is_some(),
-        )?;
+            &mut pieces,
+        );
+        self.pieces = pieces;
+        let (mut stations, bound, spans, [certifications, halvings]) = certified?;
         self.certified_bound = bound;
         self.certified_spans = spans;
         self.certifications = certifications;
@@ -2332,6 +2344,7 @@ impl GnSectionFsg {
         equal_area: bool,
         law: Option<&GnLaw<'_>>,
         net_law: bool,
+        pieces: &mut usize,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
@@ -2676,7 +2689,7 @@ impl GnSectionFsg {
                 inherit: item.inherit,
                 start: item.start,
                 over_is_halved: true,
-                finest: self.short.map(|s| s.0),
+                finest: self.short.map(|_| GN_SHORT_FINEST),
                 ..SpanReuse::default()
             };
             let bound = gn_certify_span_reusing(
@@ -2714,8 +2727,6 @@ impl GnSectionFsg {
         let mut unproved_rounds = UnprovedRounds::default();
         // the span certifications made, and the spans halved (against the budget)
         let (mut certifications, mut halvings) = (0_usize, 0_usize);
-        // the pieces those certifications enclosed
-        let mut pieces = 0_usize;
         let budget = bounds
             .len()
             .saturating_mul(GN_HALVINGS_PER_SPAN)
@@ -2816,7 +2827,7 @@ impl GnSectionFsg {
                         inherit: lj.as_deref(),
                         start: hint,
                         over_is_halved: true,
-                        finest: self.short.map(|s| s.0),
+                        finest: self.short.map(|_| GN_SHORT_FINEST),
                         ..SpanReuse::default()
                     };
                     let reads = reuse.reads_start(a.s, b.s);
@@ -2864,8 +2875,8 @@ impl GnSectionFsg {
                         )?;
                         reuse.first
                     };
-                    pieces = pieces.saturating_add(reuse.pieces);
-                    if self.short.is_some_and(|(_, most)| pieces > most) {
+                    *pieces = pieces.saturating_add(reuse.pieces);
+                    if self.short.is_some_and(|most| *pieces > most) {
                         return Err(SolidError::blend(
                             OP_CERTIFY,
                             BlendFailure::NotCertified {
@@ -3759,16 +3770,21 @@ mod tests {
             .stack_size(64 << 20)
             .spawn(|| {
                 let k = Kernel::default();
-                let round = |short: Option<(u32, usize)>| {
+                let round = |short: Option<usize>| {
                     let budget = GN_HALVING_BUDGET;
                     round_at_cylinder_root_proved(&k, 1, 1e-4, 1.0, budget, &[0.0, 1.0], short)
                 };
-                let shortly = GnSectionFsg::circle(ArcSection::default()).proving_shortly();
-                assert_eq!(shortly.short, Some((GN_SHORT_FINEST, GN_SHORT_PIECES)));
+                let shortly =
+                    GnSectionFsg::circle(ArcSection::default()).proving_shortly(GN_SHORT_PIECES);
+                assert_eq!(shortly.short, Some(GN_SHORT_PIECES));
                 let (built, g) = round(shortly.short);
                 built.unwrap();
                 assert!(g.certified_bound <= 0.1 * 1e-4);
-                let (refused, _) = round(Some((GN_SHORT_FINEST, 4)));
+                let needed = g.pieces;
+                assert!(needed > 4 && needed <= GN_SHORT_PIECES, "{needed}");
+                assert!(round(Some(needed)).0.is_ok());
+                let (refused, g) = round(Some(needed - 1));
+                assert!(g.pieces >= needed);
                 let error = refused.unwrap_err();
                 assert!(
                     matches!(
@@ -3872,7 +3888,7 @@ mod tests {
         round_at_cylinder_root_proved(k, knots, tol, scale, budget, wall_knots, None)
     }
 
-    /// [`round_at_cylinder_root`] with the short proof's finest level and pieces.
+    /// [`round_at_cylinder_root`] with the short proof's pieces.
     fn round_at_cylinder_root_proved(
         k: &Kernel,
         knots: usize,
@@ -3880,7 +3896,7 @@ mod tests {
         scale: f64,
         budget: usize,
         wall_knots: &[f64],
-        short: Option<(u32, usize)>,
+        short: Option<usize>,
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};

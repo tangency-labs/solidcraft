@@ -4233,8 +4233,9 @@ impl CircularCrossSectionFsg {
             }
         }
         let mut gn = GnSectionFsg::circle(arcs);
-        if ball.law.as_ref().is_some_and(|b| b.law.proves_shortly()) {
-            gn = gn.proving_shortly();
+        let shortly = ball.law.as_ref().filter(|b| b.law.proves_shortly());
+        if let Some(b) = shortly {
+            gn = gn.proving_shortly(b.law.proof_pieces_left());
         }
         let law_round = law_curves
             .as_ref()
@@ -4254,11 +4255,15 @@ impl CircularCrossSectionFsg {
             radius,
             law_round.as_ref(),
         );
+        if let Some(b) = shortly {
+            b.law.count_proof_pieces(gn.pieces);
+        }
         match first {
             Err(ref e) if matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })) => {
-                if let Some(r0) = constant_law_radius {
-                    let mut gn_const = GnSectionFsg::circle(arcs).proving_shortly();
-                    gn_const.build_given_ball(
+                if let (Some(r0), Some(b)) = (constant_law_radius, ball.law.as_ref()) {
+                    let left = b.law.proof_pieces_left();
+                    let mut gn_const = GnSectionFsg::circle(arcs).proving_shortly(left);
+                    let second = gn_const.build_given_ball(
                         k,
                         center_line,
                         [rail1, rail2],
@@ -4267,7 +4272,9 @@ impl CircularCrossSectionFsg {
                         [uv_a, uv_b],
                         r0,
                         None,
-                    )
+                    );
+                    b.law.count_proof_pieces(gn_const.pieces);
+                    second
                 } else {
                     first
                 }

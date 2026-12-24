@@ -76,7 +76,7 @@ use solidcore::blend::fillet_executive::session::{
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 pub use solidcore::blend::fillet_law::RoundSection;
-use solidcore::blend::fillet_law::RunOn;
+use solidcore::blend::fillet_law::{ProofWork, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -10287,7 +10287,7 @@ pub fn fillet_variable_chain_from_section(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    held_run_on_first(|run_on, curved| {
+    held_run_on_first(|run_on, curved, work| {
         ConcaveTrim::run_or_retry(|trim| {
             with_body("fillet_variable_chain", body, |k, b| {
                 let list = b.edge_list();
@@ -10319,7 +10319,11 @@ pub fn fillet_variable_chain_from_section(
                 };
                 let laws = laws
                     .into_iter()
-                    .map(|law| law.with_section(section).with_run_on(run_on))
+                    .map(|law| {
+                        law.with_section(section)
+                            .with_run_on(run_on)
+                            .with_proof_work(work)
+                    })
                     .collect();
                 let expect = blend_expect(k, b, contract)?;
                 let (r0, r1) = (
@@ -10355,7 +10359,8 @@ pub fn fillet_variable_chain_from_section(
 /// Runs `f` with a variable round's trace held past the edge ([`RunOn::Held`]), and where that
 /// is refused beside a curved face, on the untouched body again with each end stopped by itself
 /// ([`RunOn::PerEnd`], #32976). `f` sets its second argument where one of the faces beside its
-/// edges is curved; beside planes alone both run on the same, so the refusal stands.
+/// edges is curved; beside planes alone both run on the same, so the refusal stands. Its third is
+/// the one count of the pieces the short proofs of both tries enclose, for its laws to carry.
 ///
 /// The held round goes first, so a round it builds stays the one it was: neither run-on builds
 /// every round the other does. Where both are refused the first refusal is the answer, unless it
@@ -10363,9 +10368,12 @@ pub fn fillet_variable_chain_from_section(
 ///
 /// # Errors
 /// Those of `f`; a cancellation, a stop for fuel or a body changed meanwhile at once.
-fn held_run_on_first<T>(f: impl Fn(RunOn, &std::cell::Cell<bool>) -> Result<T>) -> Result<T> {
+fn held_run_on_first<T>(
+    f: impl Fn(RunOn, &std::cell::Cell<bool>, &ProofWork) -> Result<T>,
+) -> Result<T> {
     let curved = std::cell::Cell::new(false);
-    let held = match f(RunOn::Held, &curved) {
+    let work = ProofWork::default();
+    let held = match f(RunOn::Held, &curved, &work) {
         Err(
             e @ (Error::Cancelled
             | Error::OutOfFuel { .. }
@@ -10379,7 +10387,7 @@ fn held_run_on_first<T>(f: impl Fn(RunOn, &std::cell::Cell<bool>) -> Result<T>) 
         Err(e) if curved.get() => e,
         other => return other,
     };
-    match f(RunOn::PerEnd, &curved) {
+    match f(RunOn::PerEnd, &curved, &work) {
         Err(
             e @ (Error::Cancelled
             | Error::OutOfFuel { .. }
@@ -10439,7 +10447,7 @@ fn fillet_variable_impl(
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
     }
-    held_run_on_first(|run_on, curved| {
+    held_run_on_first(|run_on, curved, work| {
         ConcaveTrim::run_or_retry(|trim| {
             with_body("fillet_variable", body, |k, b| {
                 let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
@@ -10475,7 +10483,8 @@ fn fillet_variable_impl(
                 // checks refuse what does not build (§3.3 to §3.5)
                 let law = FilletLaw::of_radii(degree, knots, radii, reversed)?
                     .with_section(section)
-                    .with_run_on(run_on);
+                    .with_run_on(run_on)
+                    .with_proof_work(work);
                 // A seam splits the representation, not the requested round. Give every
                 // continuation its share of one law, rather than ending a variable round
                 // at the seam or repeating the whole law on each piece.
@@ -10530,7 +10539,10 @@ fn fillet_variable_impl(
                     let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
                     laws.into_iter()
                         .map(|law| {
-                            let law = law.with_section(section).with_run_on(run_on);
+                            let law = law
+                                .with_section(section)
+                                .with_run_on(run_on)
+                                .with_proof_work(work);
                             if cornered {
                                 law.keeping_parameter()
                             } else {
