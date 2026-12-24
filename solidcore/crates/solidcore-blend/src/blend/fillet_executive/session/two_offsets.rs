@@ -895,7 +895,7 @@ fn ruling(b: &crate::Brep, u: EdgeuseId) -> Result<Option<Vec3>> {
     let Some(face) = eu1::face(b, u)? else {
         return Ok(None);
     };
-    match crate::topology::face::p2::surface(b, face)?.map(|s| s.kind()) {
+    match crate::topology::face::p2::surface(b, face)?.map(crate::surface::surface::Surface::kind) {
         Some(SurfaceKind::SurfOfExtrusion(e)) => Ok(e.extrusion_vector().unitize().ok()),
         _ => Ok(None),
     }
