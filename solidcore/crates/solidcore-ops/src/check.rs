@@ -187,6 +187,23 @@ impl Body {
         })
     }
 
+    /// Whether the body passes through itself at one of `count` planes between each two neighbours
+    /// of `planes`, each a point and a normal
+    /// ([`solidcore::topology::brep::validation::slices::crosses_between`]). It finds walls that
+    /// pass through each other where no edge does, which [`Body::first_crossing`] does not.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body and of cutting it.
+    pub fn crosses_between(&self, planes: &[([f64; 3], [f64; 3])], count: u32) -> Result<bool> {
+        let planes: Vec<_> = planes
+            .iter()
+            .map(|(p, n)| ((*p).into(), (*n).into()))
+            .collect();
+        read_body("crossing slices", self, |k, b| {
+            solidcore::topology::brep::validation::slices::crosses_between(k, b, &planes, count)
+        })
+    }
+
     /// [`Body::check_scoped`] of a body nobody else reads, which it takes: the check runs on the
     /// body's own B-rep rather than on a copy of it (the copy [`Body::check_scoped`] makes so
     /// that the body it was asked about keeps nothing of the check). For a caller that made
