@@ -303,6 +303,7 @@ pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
 pub use eval::edge_refs;
+pub use eval::emboss_apart;
 pub use eval::emboss_box;
 pub use eval::emboss_middle;
 pub use eval::emboss_placement;
@@ -375,7 +376,7 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt, tapped_wall_probe_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};

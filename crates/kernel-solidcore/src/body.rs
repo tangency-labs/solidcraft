@@ -184,6 +184,17 @@ impl RecordCell {
         }
     }
 
+    /// For a record moved lazily and not moved yet: a copy of it moved now, each offset face's
+    /// bound as it was, not proved for the moved numbers, and the record itself still unmoved.
+    /// For what reads surfaces, curves and points only, never a bound (#26513); its numbers are
+    /// the moved record's bit for bit. `None` for any other record.
+    pub(crate) fn moved_to_look_at(&self) -> Option<Brep> {
+        match self {
+            RecordCell::Moved(m) if m.made.get().is_none() => crate::placement::moved_record(&m.source, &m.motion),
+            _ => None,
+        }
+    }
+
     /// The very same record: the same `Arc`, or the same part's record by the same motion,
     /// decided without moving either.
     pub(crate) fn same(&self, other: &RecordCell) -> bool {
@@ -3628,6 +3639,40 @@ impl Body {
         Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
     }
 
+    /// The part a lazily moved body not moved yet is a copy of, where it was made: the same faces,
+    /// edges and vertices in the same order, for what a rigid motion leaves as it is (#26513).
+    /// `None` for any other body.
+    pub(crate) fn before_its_move(&self) -> Option<Body> {
+        let lazy = self.record.lazy().filter(|_| self.record.pending())?;
+        Some(Body::bare(lazy.source().as_ref().clone(), None).with_unchecked_faces(self.unchecked_faces()))
+    }
+
+    /// The SMLib form a measure of this body reads. For a lazily moved copy whose record is not
+    /// made yet, one made for the caller alone from the record moved to be looked at
+    /// ([`RecordCell::moved_to_look_at`]): writing the copy's own record proves the bound of
+    /// every offset face again on the moved numbers, and reading it proves them once more, most
+    /// of the time of a first measure of a hollowed part, and a measure reads no bound (#26513).
+    /// So its blend faces are taken as stated. It is read as the copy's own record is and holds
+    /// the same numbers, so a part measures the same right after its move and in a design opened
+    /// again, to the last digit. Any other body, a copy that keeps a form or its refusal, and a
+    /// record that is not read that way (logged): [`Body::smlib`]. A stop is passed on.
+    pub(crate) fn measured_form(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if self.own().is_none()
+            && self.smlib.get().is_none()
+            && self.smlib.refusal().is_none()
+            && let Some(record) = self.record.moved_to_look_at()
+        {
+            let as_stated = crate::rigor::blend_face_indices(&record);
+            match solidcraft_smlib::Brep::from_record_unchecked(&record, true, &as_stated).map_err(|e| crate::smlib_error("SMLib measure", e)) {
+                Ok(form) => return Ok(std::sync::Arc::new(form)),
+                // Stopped, the measure is over: the copy's own record would only take longer.
+                Err(e @ KernelError::Stopped(_)) => return Err(e),
+                Err(e) => log::warn!("a placed copy is measured from its own record ({e})"),
+            }
+        }
+        self.smlib()
+    }
+
     /// Measure (once) and return the exact tight bounds of `lazy.source()`, reusing the source
     /// body's cached SMLib form if still alive and caching the result in `lazy.source_bounds` so
     /// every rigidly placed copy of the same template shares one measurement.
@@ -3789,6 +3834,12 @@ impl Body {
     /// is its triangles'. Measured once per record: a boolean asks for the box of every body it
     /// meets, and the same bodies come back feature after feature. A failure is not kept.
     pub fn exact_bounds(&self) -> Result<Aabb3> {
+        self.exact_bounds_on(None)
+    }
+
+    /// [`Body::exact_bounds`], read where they are not kept yet from `form`, the form
+    /// [`Body::measured_form`] gave the caller, so one measure makes it once.
+    pub(crate) fn exact_bounds_on(&self, form: Option<&solidcraft_smlib::Brep>) -> Result<Aabb3> {
         let _span = solidcraft_profile::span("kernel", "exact_bounds");
         // Another kernel's box, when it gives one: a tight box, as this is.
         if let Some(held) = self.held_bounds() {
@@ -3813,7 +3864,11 @@ impl Body {
                 }
             }
         } else {
-            let (lo, hi) = self.smlib()?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
+            let made = if form.is_none() { Some(self.measured_form()?) } else { None };
+            let Some(form) = form.or(made.as_deref()) else {
+                return Err(KernelError::Internal("a body's box has no form to read".into()));
+            };
+            let (lo, hi) = form.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
             Aabb3 { min: v3(lo), max: v3(hi) }
         };
         *slot = Some(b);
@@ -4776,7 +4831,7 @@ impl Body {
                 .triangles
                 .iter()
                 .filter_map(|t| mesh.tri(t))
-                .any(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
+                .any(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
             return Ok(if near {
                 PointClass::OnBoundary
             } else if mesh.contains(p) {

@@ -1846,7 +1846,160 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if thickness.is_finite() && thickness.abs() > 1e6 {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
     }
+    if body.is_surface() {
+        let meetings = meetings(body)?;
+        if let Some(first) = meetings.first() {
+            return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric);
+        }
+    }
     imp::thicken(body, thickness, symmetric)
+}
+
+/// A place where more than two sheets of a surface body meet.
+struct Meeting {
+    /// The middle of the edge there.
+    at: Vec3,
+    /// A face the edge bounds.
+    face: usize,
+    /// The other faces the edge bounds or lies on.
+    others: Vec<usize>,
+}
+
+/// Where more than two sheets of `body` meet: an edge three or more faces share, or a free edge
+/// lying along an edge two other faces share or across the inside of another face. Stitch leaves
+/// the third sheet of such a meeting unsewn, and the web of a T unsewn to the face under it
+/// (#37023). Two free edges lying along each other are two sheets, and are not listed.
+fn meetings(body: &Body) -> Result<Vec<Meeting>> {
+    let r = body.record();
+    let tol = r.edges.iter().map(|e| e.tolerance).fold(r.tolerance.max(1e-6), f64::max);
+    let mut free: Vec<Vec<usize>> = vec![Vec::new(); r.faces.len()];
+    for (e, edge) in r.edges.iter().enumerate() {
+        if let [u] = edge.uses.as_slice()
+            && let Some(list) = free.get_mut(u.face as usize)
+        {
+            list.push(e);
+        }
+    }
+    let boxes = body.face_boxes();
+    let near = |face: usize, p: Vec3| {
+        boxes.as_ref().and_then(|b| b.get(face)).is_none_or(|b| {
+            p.x >= b.min.x - tol
+                && p.y >= b.min.y - tol
+                && p.z >= b.min.z - tol
+                && p.x <= b.max.x + tol
+                && p.y <= b.max.y + tol
+                && p.z <= b.max.z + tol
+        })
+    };
+    let mut found = Vec::new();
+    // Three points inside each free edge, each paired with every other face near it.
+    let mut pairs: Vec<(usize, [f64; 3])> = Vec::new();
+    let mut asked: Vec<(usize, usize, usize)> = Vec::new();
+    for (e, edge) in r.edges.iter().enumerate() {
+        let points = crate::heal::curve_points(edge.parameters(), edge.interval);
+        let (Some(&start), Some(&at)) = (points.first(), points.get(2)) else { continue };
+        let Some((u, more)) = edge.uses.split_first() else { continue };
+        let face = u.face as usize;
+        if more.len() > 1 {
+            found.push(Meeting { at, face, others: more.iter().map(|m| m.face as usize).collect() });
+        }
+        // (an edge shrunk to a point, as at a cone's apex, lies along nothing)
+        if !more.is_empty() || points.iter().all(|p| p.dist(start) <= tol) {
+            continue;
+        }
+        for (k, &p) in points.iter().enumerate().skip(1).take(3) {
+            for other in (0..r.faces.len()).filter(|&o| o != face && near(o, p)) {
+                pairs.push((other, a3(p)));
+                asked.push((e, k, other));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(found);
+    }
+    // For each free edge and point, the sheets there besides its own, and their faces: one for
+    // a face whose own free edge the point is on, two for a face that runs on past it.
+    let mut sheets: std::collections::BTreeMap<(usize, usize), (usize, Vec<usize>)> = std::collections::BTreeMap::new();
+    for (&(e, k, other), (hit, &(_, p))) in asked.iter().zip(body.closest_on_faces(&pairs)?.into_iter().zip(&pairs)) {
+        if hit.is_none_or(|h| h.distance > tol) {
+            continue;
+        }
+        let rim = free.get(other).map_or(&[][..], Vec::as_slice);
+        let on_rim = !rim.is_empty() && body.closest_to_point(&[], rim, p)?.is_some_and(|c| c.distance <= tol);
+        let here = sheets.entry((e, k)).or_default();
+        here.0 += if on_rim { 1 } else { 2 };
+        here.1.push(other);
+    }
+    for (e, edge) in r.edges.iter().enumerate() {
+        let here: Vec<&Vec<usize>> = (1..4).filter_map(|k| sheets.get(&(e, k))).filter(|(n, _)| *n >= 2).map(|(_, faces)| faces).collect();
+        // (two of the three points: one alone may be where the edge only crosses a sheet)
+        if here.len() < 2 {
+            continue;
+        }
+        let at = crate::heal::curve_points(edge.parameters(), edge.interval).get(2).copied();
+        if let (Some(at), Some(u)) = (at, edge.uses.first()) {
+            found.push(Meeting { at, face: u.face as usize, others: here.into_iter().flatten().copied().collect() });
+        }
+    }
+    Ok(found)
+}
+
+/// The refusal of [`thicken`] where more than two sheets meet, at the edge through `at`.
+fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
+    let mm = crate::blend::trimmed_mm;
+    invalid(format!(
+        "not supported yet: thickening {why} where more than two sheets meet, at the edge through ({}, {}, {}) mm: thicken each sheet on its own",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    ))
+}
+
+/// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
+/// there, or turn one inside out, and say nothing (#37023), so each sheet (the faces joined across
+/// edges two faces share) is thickened on its own and the walls are united. Refused, naming the
+/// edge, where a sheet itself comes back to meet it.
+fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
+    let r = body.record();
+    let mut parent: Vec<usize> = (0..r.faces.len()).collect();
+    for edge in &r.edges {
+        if let [x, y] = edge.uses.as_slice() {
+            let (a, z) = (root(&mut parent, x.face as usize), root(&mut parent, y.face as usize));
+            if let Some(slot) = parent.get_mut(a) {
+                *slot = z;
+            }
+        }
+    }
+    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| root(&mut parent, o) == root(&mut parent, m.face))) {
+        return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
+    }
+    let mut sheets: std::collections::BTreeMap<usize, Vec<(usize, bool)>> = std::collections::BTreeMap::new();
+    for f in 0..r.faces.len() {
+        sheets.entry(root(&mut parent, f)).or_default().push((f, false));
+    }
+    let mut made: Option<Body> = None;
+    for picked in sheets.values() {
+        let part = taken(body, r, picked)?;
+        let wall = thicken(&part, thickness, symmetric)?;
+        // The wall's history over `body`, through the sheet taken from it.
+        let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
+        let wall = wall.with_checked_history(history, &record::counts(&[body]));
+        made = Some(match made {
+            None => wall,
+            Some(so_far) => {
+                let joined = crate::boolean(&so_far, &wall, crate::BoolOp::Union)?
+                    .ok_or_else(|| refused_where_sheets_meet(at, "sheets whose walls do not join"))?;
+                let history = joined.history().cloned().zip(so_far.history()).zip(wall.history()).and_then(|((mut h, a), b)| {
+                    h.substitute(1, b).ok()?;
+                    h.substitute(0, a).ok()?;
+                    h.renumber(&[Some(0), Some(0)], 1).ok()?;
+                    Some(h)
+                });
+                joined.with_checked_history(history, &record::counts(&[body]))
+            }
+        });
+    }
+    made.ok_or_else(|| invalid("thicken: no faces"))
 }
 
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
@@ -3068,7 +3221,8 @@ pub fn loft_sheet_merge_tangent(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bo
 /// end leaves, as the sampled blend's crown does: 0 at the speed of the straight way to the next
 /// section. The sections are planar sketch chains, joined as [`loft_sheet_shaped`] takes them, with
 /// no rails, connectors or end angles; at least one end is above `g0`.
-/// `homogeneous_spacing` as [`LoftShape::homogeneous_spacing`].
+/// `homogeneous_spacing` as [`LoftShape::homogeneous_spacing`], `control_point_ends` as
+/// [`LoftShape::control_point_ends`].
 ///
 /// # Errors
 /// Both ends `g0`, an end past `g3`, a crown outside −0.9 to 3, and what [`loft_sheet_shaped`]
@@ -3080,6 +3234,7 @@ pub fn loft_sheet_square_ends(
     continuity: [crate::Continuity; 2],
     crown: [f64; 2],
     homogeneous_spacing: bool,
+    control_point_ends: bool,
 ) -> Result<Body> {
     use crate::continuity_order::Construction;
     use solidcore_ops::sweep::LoftEnd;
@@ -3093,7 +3248,7 @@ pub fn loft_sheet_square_ends(
             return Err(invalid("a surface loft's crown must be within -0.9 and 3"));
         }
         if g != crate::Continuity::G0 {
-            *end = LoftEnd::Square { weight: 1.0 + c, order: g.order() };
+            *end = LoftEnd::Square { weight: 1.0 + c, order: g.order(), by_control_points: control_point_ends };
         }
     }
     let shape = LoftShape::default();
@@ -5198,8 +5353,12 @@ mod imp {
 
     /// The faces of `sheet` (a run's walls, each from what `prov` says, in its record's order)
     /// imprinted with `cuts` and kept where no cut removes a point inside them: the piece
-    /// between a run's mitres, each face from what its uncut face came from.
+    /// between a run's mitres, each face from what its uncut face came from. With no `cuts`
+    /// (a profile kept parallel turns no corner, so its runs meet as they are) it is the whole run.
     fn cut_back(sheet: &SmBrep, prov: &[FaceProv], cuts: &[Cut], size: f64) -> Result<(Brep, Vec<FaceProv>)> {
+        if cuts.is_empty() {
+            return Ok((checked(sheet, "sweep mitre")?, prov.to_vec()));
+        }
         let (_, order) = sheet.to_native_ordered().map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
         let tagged = sheet.tagged(0).map_err(sm("sweep mitre"))?;
         let Some(cut) = tagged.imprint(&cutting_planes(cuts, size)?).map_err(sm("sweep mitre"))? else {
@@ -5316,7 +5475,8 @@ mod imp {
         let over = |turn: f64| if translate { 0.0 } else { reach * (turn * 0.5).det_tan() * 1.1 + reach * 1e-3 + 1e-6 };
         let mut pose = *plane;
         // The mitre the next run starts from: its point, its normal (along the run) and the turn.
-        let mut entry = closing.filter(|_| !translate).map(|t| mitre(last_t, t).map(|(m, turn)| (start, m, turn))).transpose()?;
+        // Only moving along the path, a run has none, but a path that turns back is refused alike.
+        let mut entry = closing.map(|t| mitre(last_t, t).map(|(m, turn)| (start, m, turn))).transpose()?.filter(|_| !translate);
         let mut pieces = Vec::with_capacity(runs.len());
         for (ri, run) in runs.iter().enumerate() {
             let segs = path.get(run.clone()).ok_or_else(|| invalid("path run"))?;
@@ -5327,7 +5487,7 @@ mod imp {
                 Some(s) => Some(s.tangents().ok_or_else(bad)?.0),
                 None => closing,
             };
-            let exit = next.filter(|_| !translate).map(|t2| mitre(t1, t2)).transpose()?;
+            let exit = next.map(|t2| mitre(t1, t2)).transpose()?.filter(|_| !translate);
             let pre = entry.map_or(0.0, |(_, _, turn)| over(turn));
             let post = exit.map_or(0.0, |(_, turn)| over(turn));
             let mut along = Vec::with_capacity(segs.len() + 2);
@@ -6539,6 +6699,37 @@ mod tests {
         assert!(rel(area, 50.0) < 1e-9 && (lo.z + 3.0).abs() < 1e-6 && (hi.z - 2.0).abs() < 1e-6, "{area} {lo:?} {hi:?}");
     }
 
+    /// A profile kept parallel to itself round a sharp corner slides on without a mitre: a wall for
+    /// each line and each profile segment, joined at the corner. Its area is the line's travel
+    /// square to it, times its length: an upright line 2 long goes along both legs whole, one 2 long
+    /// in x travels 10 in y on each leg of (0, 0), (0, 10), (10, 20), and none of (0, 10) to (25, 10).
+    #[test]
+    fn a_profile_kept_parallel_round_a_corner_joins_its_walls_there() {
+        let options = crate::SweepOptions { orientation: crate::SweepOrientation::Parallel, ..crate::SweepOptions::default() };
+        let path = |points: &[(f64, f64)]| -> Vec<crate::PathSeg> {
+            points.windows(2).map(|w| crate::PathSeg::Line { a: Vec3::new(w[0].0, w[0].1, 0.0), b: Vec3::new(w[1].0, w[1].1, 0.0) }).collect()
+        };
+        let upright = vec![Seg2::Line { a: Vec2::new(0.0, -1.0), b: Vec2::new(0.0, 1.0) }];
+        let level = vec![Seg2::Line { a: Vec2::new(-1.0, 0.0), b: Vec2::new(1.0, 0.0) }];
+        let cases = [
+            (&upright, path(&[(0.0, 0.0), (0.0, 10.0), (10.0, 20.0)]), 2, 2.0 * (10.0 + 200f64.sqrt())),
+            (&upright, path(&[(0.0, 0.0), (0.0, 10.0), (25.0, 10.0)]), 2, 70.0),
+            (&upright, path(&[(0.0, 0.0), (0.0, 10.0), (25.0, 10.0), (25.0, -5.0)]), 3, 100.0),
+            (&level, path(&[(0.0, 0.0), (0.0, 10.0), (10.0, 20.0)]), 2, 40.0),
+        ];
+        for (profile, path, walls, want) in cases {
+            let body = sweep_sheet_with(&Plane::XZ, std::slice::from_ref(profile), &path, &options).unwrap();
+            let area = measure(&body).unwrap().area;
+            assert!((area - want).abs() < 1e-9 * want, "{path:?}: {area}, not {want}");
+            // One wall more for each leg, and the edge the walls share at each corner is one.
+            assert_eq!((body.face_count(), body.edge_count()), (walls, 3 * walls + 1), "{path:?}");
+        }
+        // Straight back along itself the second wall would lie on the first.
+        let back = path(&[(0.0, 0.0), (0.0, 10.0), (0.0, 4.0)]);
+        let refused = sweep_sheet_with(&Plane::XZ, &[upright], &back, &options).unwrap_err();
+        assert!(refused.to_string().contains("turns back on itself"), "{refused}");
+    }
+
     /// A line swept along a closed 3D sketch spline (eight fit points round a circle of radius 20)
     /// follows the spline exactly: one wall, closed round the path, not a wall along each line of
     /// the spline's samples (#17828). In a plane, the line square to it, the wall is a band of the
@@ -7398,6 +7589,114 @@ mod tests {
         let t = thicken(&s, 2.0, true).unwrap();
         let m = measure(&t).unwrap();
         assert!(rel(m.volume, 200.0) < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9, "{:?}", m.bbox);
+    }
+
+    /// Three 40 × 20 sheets on the Z axis, 120° apart, stitched and thickened by 1 half each way
+    /// (#37023): three 40 × 1 walls 20 tall. Two of them overlap, with h = 1/2, where y runs from
+    /// 0 to h between x = 0 and x = min(√3·y, (2h − y)/√3) of one wall's frame, an area of
+    /// h²/√3; the three meet in no area. So the section is 3·40 − 3·h²/√3 = 120 − √3/4 and the
+    /// volume 2400 − 5√3.
+    ///
+    /// To one side, two of the sheets are sewn and their walls mitred: on the side of the 120°
+    /// between them each loses a triangle of legs 1 and cot 60° = 1/√3, on the other side each
+    /// gains one, a section of 80 ∓ 1/√3. On the inner side the third wall is clear of them:
+    /// 20·(120 − 1/√3) = 2400 − 20/√3. On the outer side it lies across one of them in a section
+    /// of √3/2 (between x = 0 and x = (1 − u/2)·2/√3 for u from 0 to 1):
+    /// 20·(120 + 1/√3 − √3/2) = 2400 − 10/√3. Which side is which follows the pair sewn.
+    #[test]
+    fn thicken_three_sheets_on_one_edge_keeps_every_wall() {
+        let h = 3f64.sqrt() / 2.0;
+        let sheet = |x: Vec3| {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(0.0, 20.0)]),
+                holes: vec![],
+            };
+            patch_region(&Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, &r).unwrap()
+        };
+        let (a, b, c) = (sheet(Vec3::X), sheet(Vec3::new(-0.5, h, 0.0)), sheet(Vec3::new(-0.5, -h, 0.0)));
+        let s = stitch(&[&a, &b, &c], 1e-3).unwrap();
+        let t = thicken(&s, 1.0, true).unwrap();
+        let v = measure(&t).unwrap().volume;
+        let want = 2400.0 - 5.0 * 3f64.sqrt();
+        assert!(!t.is_surface() && rel(v, want) < 1e-9 && t.validity().is_empty(), "{v} vs {want}");
+        let mut sides = [1.0, -1.0].map(|one_side| {
+            let t = thicken(&s, one_side, false).unwrap();
+            assert!(!t.is_surface());
+            measure(&t).unwrap().volume
+        });
+        sides.sort_by(f64::total_cmp);
+        let want = [2400.0 - 20.0 / 3f64.sqrt(), 2400.0 - 10.0 / 3f64.sqrt()];
+        assert!(sides.iter().zip(want).all(|(&v, w)| rel(v, w) < 1e-9), "{sides:?} vs {want:?}");
+    }
+
+    /// Sheets 38.11, 19.97 and 37.81 long and 50 tall on the Z axis at 0°, 240° and 120°,
+    /// thickened by 1 to one side (#37023). Stitch sews two of them, whose walls turn into the
+    /// 120° between them and are mitred; the third's wall is in another third of the turn. Each
+    /// of the two sewn walls has a triangle of legs 1 and cot 60° = 1/√3 beyond the mitre, so
+    /// they share 2 · 1/(2√3) = 1/√3 of section: (38.11 + 19.97 + 37.81)·50 − 50/√3 =
+    /// 4794.5 − 28.867513 = 4765.632487.
+    #[test]
+    fn thicken_a_star_to_one_side_keeps_the_walls_it_has() {
+        let h = 3f64.sqrt() / 2.0;
+        let sheet = |x: Vec3, length: f64| {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(length, 0.0), Vec2::new(length, 50.0), Vec2::new(0.0, 50.0)]),
+                holes: vec![],
+            };
+            patch_region(&Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, &r).unwrap()
+        };
+        let (a, b, c) = (sheet(Vec3::X, 38.11), sheet(Vec3::new(-0.5, -h, 0.0), 19.97), sheet(Vec3::new(-0.5, h, 0.0), 37.81));
+        let s = stitch(&[&a, &b, &c], 1e-3).unwrap();
+        let t = thicken(&s, 1.0, false).unwrap();
+        let v = measure(&t).unwrap().volume;
+        let want = 4794.5 - 50.0 / 3f64.sqrt();
+        assert!(!t.is_surface() && rel(v, want) < 1e-9, "{v} vs {want}");
+    }
+
+    /// A 50 × 40 floor and a web 50 wide and 10 along its slope, leaning 30° from the floor's
+    /// middle, thickened by 1 to one side (#37023). With the web above and the floor's wall
+    /// below, the two share nothing: 50·40 + 50·10 = 2500. With the web below and the floor's
+    /// wall above, the same.
+    #[test]
+    fn thicken_a_leaning_web_to_one_side_keeps_both_walls() {
+        let h = 3f64.sqrt() / 2.0;
+        let sheet = |plane: Plane, height: f64| {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, height), Vec2::new(0.0, height)]),
+                holes: vec![],
+            };
+            patch_region(&plane, &r).unwrap()
+        };
+        let webbed = |up: f64| {
+            let floor = sheet(Plane::XY, 40.0);
+            let web = sheet(Plane { origin: Vec3::new(50.0, 20.0, 0.0), x: -Vec3::X, y: Vec3::new(0.0, 0.5, up * h) }, 10.0);
+            stitch(&[&floor, &web], 1e-3).unwrap()
+        };
+        for up in [1.0, -1.0] {
+            let t = thicken(&webbed(up), -up, false).unwrap();
+            let v = measure(&t).unwrap().volume;
+            assert!(!t.is_surface() && rel(v, 2500.0) < 1e-9, "{up}: {v}");
+        }
+    }
+
+    /// A 100 × 80 floor and a 100 × 50 web standing on its middle, thickened by 3 half each way
+    /// (#37023): the slabs are 100·80·3 = 24000 and 100·50·3 = 15000, and share the web's foot
+    /// inside the floor, 100·3·1.5 = 450: 38550.
+    #[test]
+    fn thicken_a_tee_keeps_the_whole_floor() {
+        let sheet = |plane: Plane, height: f64| {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, height), Vec2::new(0.0, height)]),
+                holes: vec![],
+            };
+            patch_region(&plane, &r).unwrap()
+        };
+        let floor = sheet(Plane::XY, 80.0);
+        let web = sheet(Plane { origin: Vec3::new(0.0, 40.0, 0.0), x: Vec3::X, y: Vec3::Z }, 50.0);
+        let s = stitch(&[&floor, &web], 1e-3).unwrap();
+        let t = thicken(&s, 3.0, true).unwrap();
+        let v = measure(&t).unwrap().volume;
+        assert!(!t.is_surface() && rel(v, 38550.0) < 1e-9 && t.validity().is_empty(), "{v}");
     }
 
     #[test]
