@@ -794,6 +794,13 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 pub struct CarriedTolerance(f64);
 
 impl CarriedTolerance {
+    /// How much wider than an operand brought it an entity may have become, as a share of its
+    /// tolerance. An edge's trims, made in the boolean where the operand had none, raise it by
+    /// what their proved distance is above the edge's gap: about 1.5e-5 of it. Without this a
+    /// result was refused or made by whether the operand had been measured before, which makes
+    /// its trims (tangency-labs/solidcraft#38238).
+    const HAIR: f64 = 1e-3;
+
     /// What `operands` bring, as they go into the boolean.
     ///
     /// # Errors
@@ -810,13 +817,15 @@ impl CarriedTolerance {
     }
 
     /// Raises the tolerance of the result `r` to cover its widest entity's
-    /// ([`cover_widest_tolerance`]) where an operand brought one that wide. A wider one the
-    /// boolean itself made is left for the check to refuse.
+    /// ([`cover_widest_tolerance`]) where an operand brought one that wide, but for a hair
+    /// ([`Self::HAIR`]). A wider one the boolean itself made is left for the check to refuse.
     ///
     /// # Errors
     /// Those of [`cover_widest_tolerance`].
     pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
-        if self.0 >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest_tolerance(r)? <= self.0 {
+        let widest = widest_tolerance(r)?;
+        if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest <= self.0 * (1.0 + Self::HAIR)
+        {
             cover_widest_tolerance(k, r)?;
         }
         Ok(())
@@ -844,6 +853,12 @@ mod tests {
         assert_eq!(brought.0.to_bits(), plain.tolerance().to_bits());
         CarriedTolerance(0.039).cover(&k, &mut wide).unwrap();
         assert_eq!(wide.tolerance().to_bits(), before.to_bits());
+        // (a hair wider than what was brought, as an edge is once its trims are made)
+        let mut raised = brep_copy(&mut k, &wide).unwrap();
+        CarriedTolerance(0.04 / (1.0 + 2e-5))
+            .cover(&k, &mut raised)
+            .unwrap();
+        assert!(raised.tolerance() > 4e-5, "{}", raised.tolerance());
         CarriedTolerance(0.04).cover(&k, &mut wide).unwrap();
         assert!(
             wide.tolerance() > 4e-5 && wide.tolerance() < 5e-5,
