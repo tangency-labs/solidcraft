@@ -1670,9 +1670,11 @@ fn still_there(body: &Body, now: &solidcraft_smlib::Brep, ahead: &[Vec3], p: Vec
         longest = Some((start, 1.0));
     }
     // Where another edge crosses it, or shares only its end, is no part of it.
+    // (Its length by way of its middle: a rim all the way round starts where it ends.)
     longest
-        .filter(|(a, z)| point(*a).zip(point(*z)).is_some_and(|(a, z)| a.dist(z) > 4.0 * slack))
-        .and_then(|(a, z)| point(0.5 * (a + z)))
+        .and_then(|(a, z)| Some((point(a)?, point(0.5 * (a + z))?, point(z)?)))
+        .filter(|(a, middle, z)| a.dist(*middle) + middle.dist(*z) > 4.0 * slack)
+        .map(|(_, middle, _)| middle)
         .ok_or_else(|| {
             KernelError::Invalid(format!(
                 "the edge at {p} is gone once the edges picked before it are extended: they run along it to its other end (leave it out, or extend it first)"
@@ -3176,6 +3178,22 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
+
+    /// Both rims of a tube of radius 5 and height 10 extended by 2 at once, picked away from its seam:
+    /// each rim is a closed edge, still there once the other is extended. 14 high, 2π·5 round.
+    #[test]
+    fn both_rims_of_a_tube_extend_at_once() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        for at in [[10.0, 0.0], [0.0, 10.0]] {
+            let at = at.map(|z| Vec3::new(-5.0, 0.0, z));
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+                let out =
+                    extend_surface(&tube, &at, &ExtendOptions { mode, limit: ExtendLimit::Distance(2.0), neighbours: true, angle: 0.0 }).unwrap();
+                assert!(rel(area(&out), 140.0 * PI) < 1e-7, "{mode:?}: {}", area(&out));
+            }
+        }
+    }
 
     /// The neighbouring piece's conversion for the join keeps its errors, as
     /// [`a_kernel_defect_joining_the_edges_is_internal`] keeps the join's: a kernel defect
