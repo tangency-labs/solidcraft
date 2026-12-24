@@ -313,7 +313,14 @@ fn tried<'a>(
             .iter()
             .filter(|s| s.free())
             .all(|s| advances(&other.net, s));
-        Ok((s, if forward { Fits::Advances } else { Fits::Passes }))
+        Ok((
+            s,
+            if forward {
+                Fits::Advances
+            } else {
+                Fits::Passes
+            },
+        ))
     };
     match attempt() {
         Ok(found) => Ok(Some(found)),

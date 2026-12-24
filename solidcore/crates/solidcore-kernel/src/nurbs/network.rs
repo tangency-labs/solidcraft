@@ -2596,9 +2596,8 @@ pub fn network_surface_noted(
     u: Vec<NetworkCurve>,
     v: Vec<NetworkCurve>,
     tol: Tolerances,
-) -> Result<
-    std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>,
-> {
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
+{
     surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)
 }
 
@@ -2652,9 +2651,8 @@ fn surface_within(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
-) -> Result<
-    std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>,
-> {
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
+{
     match build(k, u, v, tol, extra).map_err(|e| fit_failed(e, None)) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
@@ -10246,5 +10244,144 @@ mod tests {
         );
         let r = compared_with(Err(Stop::Failed(bad("not the spline space"))), &first).err();
         assert!(matches!(r, Some(Stop::Failed(_))), "{r:?}");
+    }
+
+    /// A flat face square to z along a curve, on the side of it that `outward` points away from:
+    /// `side` 1 leaves it the way of +x, -1 the way of -x.
+    struct FlatBeside(f64);
+    impl CrossFace for FlatBeside {
+        fn frame(&mut self, _: Vec3, tangent: Vec3) -> Option<FaceFrame> {
+            let normal = v(0.0, 0.0, 1.0);
+            let across = tangent.cross(normal);
+            let way = if across.x > 0.0 { self.0 } else { -self.0 };
+            Some(FaceFrame {
+                normal,
+                outward: across * (way / across.length()),
+                form: [0.0; 3],
+            })
+        }
+    }
+
+    /// The bent edge of #37172's tests at height `z`: the cubic Bézier curve of (0, -80), (80, 0),
+    /// (80, 0), (0, 80), which with `t` from its middle is `x = 240 (1/4 - t²)`,
+    /// `y = 80 (2 t³ + 1.5 t)`. In the middle `y' = 120` and `x'' = -480`, so it bends with radius
+    /// `120² / 480 = 30`, its tightest, about (30, 0): towards -x.
+    fn bent_edge<'a>(z: f64, side: f64, g: Continuity, strength: f64) -> NetworkCurve<'a> {
+        let c = NetworkCurve {
+            curve: Box::new(F(move |s: f64| {
+                let t = s - 0.5;
+                v(
+                    240.0 * (0.25 - t * t),
+                    80.0 * (2.0 * t * t * t + 1.5 * t),
+                    z,
+                )
+            })),
+            condition: Some(Condition::new(
+                g,
+                Box::new(FlatBeside(side)) as Box<dyn CrossFace>,
+            )),
+        };
+        strong(c, strength)
+    }
+
+    fn noted(u: Vec<NetworkCurve>) -> (BSplineSurface, Vec<SideNote>) {
+        let (s, _, notes) = network_surface_noted(&Kernel::default(), u, vec![], TOL)
+            .unwrap()
+            .unwrap();
+        (s, notes)
+    }
+
+    fn net_doubles_back(s: &BSplineSurface) -> bool {
+        use crate::surface::surface::assert_valid::fails_net_fold_test;
+        use crate::surface::surface::Surface as Whole;
+        fails_net_fold_test(&Kernel::default(), &Whole::from(s.clone())).unwrap()
+    }
+
+    /// #37172: two flat sheets 270 mm apart (z = 0 and z = 270) cut along the same bent edge
+    /// ([`bent_edge`]), the first left the way the edge bulges, the second towards the centre it
+    /// bends about. The step between them is square to both, so the natural tangent is 270 mm
+    /// long, straight out.
+    ///
+    /// G1: the surface is cubic across on one span, so the row beside the second edge is the edge
+    /// moved in by 270 / 3 = 90 mm. A curve moved by `d` towards the centre of a bend of radius
+    /// 30 runs at `1 - d / 30` of its speed there: -2, backwards, and forwards again at the ends,
+    /// so the row turns back twice, and Stitch refuses the surface. It runs forward for strengths
+    /// below 30 / 90 = 0.333: of 0.75, 0.5625, 0.4219, 0.3164 the last is the first.
+    ///
+    /// G2: cubic on three spans, knots 1/3 and 2/3: the second row is moved by
+    /// `270 (1/3 + 1/3) / 3 = 60` mm (the faces are flat, no second derivative): speed -1. Forward
+    /// below 30 / 60 = 0.5: 0.75³ = 0.4219.
+    ///
+    /// The first edge's rows move away from the centre, and are only longer: it keeps strength 1.
+    /// The surface still leaves both sheets in their planes, and with no curvature for G2.
+    #[test]
+    fn a_tangent_too_long_for_the_bend_of_its_side_is_shortened() {
+        for (g, strength) in [(Continuity::G1, 0.316_406_25), (Continuity::G2, 0.421_875)] {
+            let (s, notes) = noted(vec![
+                bent_edge(0.0, 1.0, g, 1.0),
+                bent_edge(270.0, -1.0, g, 1.0),
+            ]);
+            assert!(!net_doubles_back(&s), "{g:?}");
+            let curve = u_id(1);
+            assert_eq!(notes, vec![SideNote::Eased { curve, strength }], "{g:?}");
+            let s = s.nurb.as_ref().unwrap();
+            let (du, dv) = domain(s);
+            for k in 0..=20 {
+                let u = du[0] + (du[1] - du[0]) * f64::from(k) / 20.0;
+                for w in dv {
+                    let off = normal_off(s, u, w, v(0.0, 0.0, 1.0));
+                    assert!(off < 1e-6, "{g:?}: {off}° at {u}, {w}");
+                    let (_, _, second) = partials_v(s, u, w);
+                    if g == Continuity::G2 {
+                        assert!(second.z.abs() < 1e-6, "{second:?} at {u}, {w}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same sheets with the second tangent's strength chosen by the caller, the double just
+    /// below 1: it is kept, the net turns back as at 1, and the side is named.
+    #[test]
+    fn a_tangent_strength_the_caller_chose_is_kept_where_it_turns_back() {
+        for g in [Continuity::G1, Continuity::G2] {
+            let (s, notes) = noted(vec![
+                bent_edge(0.0, 1.0, g, 1.0),
+                bent_edge(270.0, -1.0, g, 1.0 - f64::EPSILON / 2.0),
+            ]);
+            assert!(net_doubles_back(&s), "{g:?}");
+            assert_eq!(notes, vec![SideNote::TurnsBack { curve: u_id(1) }], "{g:?}");
+        }
+    }
+
+    /// Sides that need no shorter tangent keep theirs: two lines 10 mm apart in one plane, facing
+    /// each other with G1. The tangents are the step, so the net's rows are at y = 0, 10/3, 20/3
+    /// and 10, and there is nothing to say.
+    #[test]
+    fn a_net_that_does_not_turn_back_keeps_its_tangents() {
+        let (s, notes) = noted(vec![plane_edge(0.0, 10.0, 1.0), plane_edge(10.0, 0.0, 1.0)]);
+        assert!(notes.is_empty(), "{notes:?}");
+        let s = s.nurb.as_ref().unwrap();
+        assert_eq!(s.m(), 3, "one cubic span across");
+        for i in 0..=s.n() {
+            for (j, y) in [0.0, 10.0 / 3.0, 20.0 / 3.0, 10.0].into_iter().enumerate() {
+                let c = s.cpt(i, j).unwrap();
+                assert!((c.y - y).abs() < 1e-9 && c.z.abs() < 1e-9, "{c:?}");
+            }
+        }
+    }
+
+    /// A side no length helps: it leaves its plane the way of +y, and the other curve is behind
+    /// it, at (y, z) = (-10, 1). The angle from +y to that step is `180° - atan(1 / 10)` = 174.3°,
+    /// and the turn of the net's columns is that at the least, more at every longer tangent. The
+    /// surface is built as asked, and the side named.
+    #[test]
+    fn a_side_no_tangent_length_cures_is_built_and_named() {
+        let (s, notes) = noted(vec![
+            plane_edge(0.0, 10.0, 1.0),
+            line(v(0.0, -10.0, 1.0), v(10.0, -10.0, 1.0)),
+        ]);
+        assert!(net_doubles_back(&s));
+        assert_eq!(notes, vec![SideNote::TurnsBack { curve: u_id(0) }]);
     }
 }
