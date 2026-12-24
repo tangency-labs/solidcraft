@@ -1762,33 +1762,36 @@ fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
     assert!((wheel - HUB).abs() < 1e-3 && hub > 8285.0, "rebuilt: Wheel {wheel}, Wheel (1) {hub}");
 }
 
-/// #38620: SolidCraft 0.69.0 saved `notch-tip-parted-0.69.0.sc`: a 10 x 4 x 3 block with a V notch
+/// #38620: SolidCraft 0.69.0 and 0.70.0 saved `notch-tip-parted-*.sc`: a 10 x 4 x 3 block with a V notch
 /// whose tip runs along its bottom face and ends inside it at y = 2, then shortened to y < 1,
 /// where the notch runs through. The section left is two of (5 + 3.8) / 2 x 3 = 13.2 mm² that
-/// meet only at the tip, so the block is two bodies of 13.2 mm³. 0.69.0 kept it as one of 26.4.
+/// meet only at the tip, so the block is two bodies of 13.2 mm³. They kept it as one of 26.4.
 /// The design opens as it was saved and stays so, the difference said, and Undo shows the two
-/// rebuilt. Half of the block taken off the notched one, which 0.69.0 refused, leaves
+/// rebuilt. Half of the block taken off the notched one, which they refused, leaves
 /// 5 x 4 x 3 - 3.6 = 56.4 mm³.
 #[test]
-fn a_block_parted_along_its_notch_tip_is_two_bodies_in_a_design_saved_by_0_69_0() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/notch-tip-parted-0.69.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path}));
-    let volumes = |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect() };
-    let shown = volumes(&opened);
-    assert!(shown.len() == 1 && (shown[0] - 26.4).abs() < 1e-6, "shown as 0.69.0 saved it: {shown:?}");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
-    let kept = volumes(&opened);
-    assert!(kept.len() == 1 && (kept[0] - 26.4).abs() < 1e-6, "kept as saved: {kept:?}");
-    run(&mut opened, "edit.undo", json!({}));
-    let rebuilt = volumes(&opened);
-    assert!(rebuilt.len() == 2 && rebuilt.iter().all(|v| (v - 13.2).abs() < 1e-6), "two bodies: {rebuilt:?}");
-    run(&mut opened, "timeline.delete", json!({"features": ["Shorten", "RearF"]}));
-    run(&mut opened, "solid.box", json!({"corner": [0, -1, -1], "length": 6, "width": 6, "height": 6, "body_name": "Half"}));
-    run(&mut opened, "solid.combine", json!({"target": "Block", "tools": ["Half"], "operation": "cut"}));
-    let half = volumes(&opened);
-    assert!(half.len() == 1 && (half[0] - 56.4).abs() < 1e-6, "half off: {half:?}");
+fn a_block_parted_along_its_notch_tip_is_two_bodies_in_designs_saved_by_0_69_0_and_0_70_0() {
+    for file in ["notch-tip-parted-0.69.0.sc", "notch-tip-parted-0.70.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let volumes =
+            |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect() };
+        let shown = volumes(&opened);
+        assert!(shown.len() == 1 && (shown[0] - 26.4).abs() < 1e-6, "{file}, shown as saved: {shown:?}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Block came out differently"), "{said}");
+        let kept = volumes(&opened);
+        assert!(kept.len() == 1 && (kept[0] - 26.4).abs() < 1e-6, "kept as saved: {kept:?}");
+        run(&mut opened, "edit.undo", json!({}));
+        let rebuilt = volumes(&opened);
+        assert!(rebuilt.len() == 2 && rebuilt.iter().all(|v| (v - 13.2).abs() < 1e-6), "two bodies: {rebuilt:?}");
+        run(&mut opened, "timeline.delete", json!({"features": ["Shorten", "RearF"]}));
+        run(&mut opened, "solid.box", json!({"corner": [0, -1, -1], "length": 6, "width": 6, "height": 6, "body_name": "Half"}));
+        run(&mut opened, "solid.combine", json!({"target": "Block", "tools": ["Half"], "operation": "cut"}));
+        let half = volumes(&opened);
+        assert!(half.len() == 1 && (half[0] - 56.4).abs() < 1e-6, "half off: {half:?}");
+    }
 }
 
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
