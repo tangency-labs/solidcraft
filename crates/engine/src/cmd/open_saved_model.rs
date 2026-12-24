@@ -792,12 +792,59 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> BTreeSet
     names
 }
 
-/// The pieces a Split Body step of `doc` makes of the body `name` in `rebuilt` that `saved` does not
-/// have: a split refused when the design was saved, or one that gives more pieces now. The body kept
-/// as it was saved holds their material. The pieces of a body that `name` only cuts are not among them.
-fn split_by_a_step(doc: &Document, saved: &ModelState, rebuilt: &ModelState, name: &str) -> Vec<String> {
-    let of_it = |piece: &&ModelBody| doc.feature(piece.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Split { body, .. } if body.0 == name));
-    rebuilt.bodies.iter().filter(|piece| saved.body(&piece.name).is_none()).filter(of_it).map(|piece| piece.name.clone()).collect()
+/// The bodies of `rebuilt` that `saved` does not have and whose material a saved body holds, each
+/// with that body: kept as it was saved, it takes them away with it. `built` are the steps of `doc`
+/// the saved model built. They are:
+/// - the pieces a Split Body refused when the design was saved, or giving more pieces now, makes of a
+///   saved body, or of one joined into a saved body since. The pieces of a body that a kept one only
+///   cuts are that body's;
+/// - what a later step separates or copies from such a piece: that step had no body to work on;
+/// - a copy a step built then too, called otherwise now because a piece has its name.
+fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebuilt: &ModelState) -> BTreeMap<String, String> {
+    let mut held: BTreeMap<&str, &str> = saved.bodies.iter().map(|body| (body.name.as_str(), body.name.as_str())).collect();
+    for step in doc.features.iter().rev().filter(|step| built.contains(&step.id)) {
+        if let FeatureKind::Combine { target, tools, .. } = &step.kind
+            && let Some(holder) = held.get(target.0.as_str()).copied()
+        {
+            for tool in tools {
+                held.entry(&tool.0).or_insert(holder);
+            }
+        }
+    }
+    let new: Vec<&ModelBody> = rebuilt.bodies.iter().filter(|body| saved.body(&body.name).is_none()).collect();
+    // A piece that took the name of another body of the saved model, which is kept.
+    let is_a_piece = |name: &str| match (saved.body(name), rebuilt.body(name)) {
+        (Some(then), Some(now)) => then.feature != now.feature && !built.contains(&now.feature),
+        _ => false,
+    };
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let from = |name: &str| found.get(name).cloned().or_else(|| saved.body(name).map(|body| body.name.clone()));
+        let holder = |body: &ModelBody| -> Option<String> {
+            if let Some(parent) = &body.split_from {
+                return from(parent).or_else(|| held.get(parent.as_str()).map(|name| (*name).to_string()));
+            }
+            let step = doc.feature(body.feature)?;
+            match &step.kind {
+                FeatureKind::Split { body: whole, .. } => {
+                    from(&whole.0).or_else(|| held.get(whole.0.as_str()).filter(|_| !built.contains(&step.id)).map(|name| (*name).to_string()))
+                }
+                _ if built.contains(&step.id) => {
+                    let of_step = |b: &&ModelBody| b.feature == step.id && b.split_from.is_none();
+                    let at = new.iter().copied().filter(of_step).position(|b| b.name == body.name)?;
+                    let renamed = |b: &&ModelBody| rebuilt.body(&b.name).is_some_and(|now| now.feature != step.id);
+                    saved.bodies.iter().filter(of_step).filter(renamed).nth(at).map(|b| b.name.clone())
+                }
+                kind => kind.input_bodies().iter().find_map(|name| found.get(name).cloned().or_else(|| is_a_piece(name).then(|| name.clone()))),
+            }
+        };
+        let more: Vec<_> =
+            new.iter().filter(|body| !found.contains_key(&body.name)).filter_map(|body| Some((body.name.clone(), holder(body)?))).collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
 }
 
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
@@ -985,6 +1032,10 @@ fn keep_bodies(
     if candidates.is_empty() && (total > 0 || used.is_empty()) {
         return (warnings, BTreeMap::new());
     }
+    // A step edited since the design opened makes what the edit asks for, not what was saved.
+    let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
+    let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt);
+    of_saved.retain(|name, _| !used.iter().any(|(_, bodies)| bodies.contains(name)));
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
     // stays (its features, its face references).
@@ -996,7 +1047,7 @@ fn keep_bodies(
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay.
             let mut removed = with_pieces(saved_state, &rebuilt, &body.name);
-            removed.extend(split_by_a_step(&before.doc, saved_state, &rebuilt, &body.name));
+            removed.extend(of_saved.iter().filter(|(_, holder)| **holder == body.name).map(|(name, _)| name.clone()));
             if !*still_built {
                 removed.remove(&body.name);
             }
