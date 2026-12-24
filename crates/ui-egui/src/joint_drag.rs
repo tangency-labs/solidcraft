@@ -825,11 +825,7 @@ mod tests {
         run(&mut h, "parameters.add", json!({"name": "open", "expression": "0 deg"}));
         run(&mut h, "joint.delete", json!({"joint": "Hinge"}));
         let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [0, 0, 1]});
-        run(
-            &mut h,
-            "joint.create",
-            json!({"type": "revolute", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Hinge", "values": ["open"]}),
-        );
+        run(&mut h, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Hinge", "values": ["open"]}));
         press_and_move(&mut h, a, b);
         assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
         let said = |h: &Harness| h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
