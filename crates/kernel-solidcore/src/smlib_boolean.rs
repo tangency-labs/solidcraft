@@ -99,11 +99,15 @@ mod smlib {
             return None;
         }
         let made = solidcore_ops::session::whatever_a_pair_holds(join)?;
-        let union = body(&made).smlib().ok()?;
         let held = pieces.iter().map(|p| p.smlib()).collect::<Result<Vec<_>>>().ok()?;
         let held: Vec<&solidcraft_smlib::Brep> = held.iter().map(|p| &**p).collect();
-        let whole = matches!(union.holds_every_piece(&held), Ok(true));
-        whole.then_some(made)
+        let whole = |union: &Body| union.smlib().is_ok_and(|u| matches!(u.holds_every_piece(&held), Ok(true)));
+        // The faces of one surface become one at the feature's end. Until then the pieces of a
+        // ball can meet at its poles in edges that measure as a different body (four quarters,
+        // 0.5 % less), so a union not shown whole as it stands is asked again as it is kept.
+        let union = body(&made);
+        let kept = whole(union) || crate::boolean_record::healed(union).is_ok_and(|healed| whole(&healed));
+        kept.then_some(made)
     }
 
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
