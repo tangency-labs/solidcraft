@@ -191,6 +191,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&properties::BODY_COLLISION_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyCollisionResult>)
         .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box)"),
+    CommandSpec::new("body.mass", "Include in Mass", crate::checked!("body.mass", properties::body_mass))
+        .icon("measure")
+        .contract(&properties::BODY_MASS_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::BodyMassResult>)
+        .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; saved in the design"),
     CommandSpec::new("body.edge_lines", "Edge Lines", crate::checked!("body.edge_lines", properties::body_edge_lines))
         .icon("eye")
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
@@ -290,7 +295,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "features: [ids or names] (sketches too); component?: where they go (default: the active one) → moved, component, bodies. \
              Ids, names and timeline order stay; the geometry stays where it is in the world; the bodies the features made move with \
              them. Refused while the timeline is rolled back, for a component placed more than once, and for a move that would break \
-             a feature (nothing changes)",
+             a feature or shift a body in the world, such as the copies a pattern left behind makes of a moved feature (nothing changes)",
         ),
     CommandSpec::new("browser.reparent", "Move to Component", crate::checked!("browser.reparent", reparent_items::reparent_items))
         .icon("move")
@@ -465,7 +470,8 @@ fn expressed_point(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(Vec3
         *slot = match entry {
             Value::Number(n) => n.as_f64().ok_or_else(|| bad(cmd, format!("{key} entries must be numbers or length expressions")))?,
             Value::String(e) => {
-                let x = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+                let x = crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length)
+                    .map_err(|err| bad(cmd, format!("{key}: {err}")))?;
                 if !solidcraft_doc::expr::references(e).is_empty() {
                     *keep = Some(e.trim().to_string());
                 }
@@ -685,7 +691,7 @@ pub(super) fn new_component(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(text) = p.get(BOM_QUANTITY).filter(|q| !q.is_null()) {
         let text = text.as_str().ok_or_else(|| bad(cmd, format!("`{BOM_QUANTITY}` is an expression, as text")))?;
-        bom::amount(&s.doc, text).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
+        crate::cmd::features::typed(text).and_then(|()| bom::amount(&s.doc, text)).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
         set_part_property(s, id, BOM_QUANTITY, json!(text))?;
     }
     if made_virtual {
@@ -763,6 +769,7 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.active_component = id;
     s.active_occurrence_path = path;
+    s.settle_active_placement();
     s.revision += 1;
     reply(ActivateResult { active: id, param_warnings: Vec::new() })
 }
@@ -914,7 +921,18 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    reply(delete_components(s, &[id], cmd)?)
+    // What built before and fails now is named in the reply, as `timeline.delete` names it: a plane
+    // made on the component's origin, and what was built on that plane, are left failing.
+    let worked = super::working_features(s);
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
+    let mut deleted = delete_components(s, &[id], cmd)?;
+    s.refresh();
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
+    deleted.failing = (!failing.is_empty()).then_some(failing);
+    reply(deleted)
 }
 
 /// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
@@ -938,6 +956,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     s.pin_body_names();
     let imported = imported_body_owners(s);
     let made = s.made_bodies();
+    let (placed_doc, placed_state) = (s.doc.clone(), s.model.state());
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
@@ -1027,12 +1046,13 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // The configuration columns of the deleted bodies go too: a new body may take their names.
     let surviving: std::collections::BTreeSet<&str> =
         d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
-    let deleted: std::collections::BTreeSet<String> = feature_bodies
+    let gone_bodies: Vec<(u64, String)> = feature_bodies
         .into_iter()
         .filter(|(feature, _)| removed.deleted.contains(feature))
-        .flat_map(|(_, names)| names)
-        .filter(|name| !surviving.contains(name.as_str()))
+        .flat_map(|(feature, names)| names.into_iter().filter(|name| !name.is_empty()).map(move |name| (feature, name)))
+        .filter(|(_, name)| !surviving.contains(name.as_str()))
         .collect();
+    let deleted: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
     d.remove_configuration_bodies(&deleted);
     let gone = removed.components;
     // Features elsewhere built on the component's sketches go with it.
@@ -1040,14 +1060,15 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     let dead = made.into_iter().chain(body_owners.iter().map(|(name, feature, _)| (*feature, name.clone())));
     let dead = dead.filter(|(feature, _)| taken(feature)).map(|(_, name)| name);
     // With the names each gone feature saved for its bodies, a suppressed one's included.
-    let dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
+    let mut dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
+    dead.extend(s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies));
     // The names no body holds any more are looked for in the model as it is now.
     s.refresh();
     s.forget_deleted_bodies(dead);
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
-    Ok(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+    Ok(DeleteResult { deleted: gone, features: removed.features, failing: None, param_warnings: Vec::new() })
 }
 
 /// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
@@ -1197,6 +1218,19 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         scratch.active_component = from;
         scratch.active_occurrence_path = None;
         let mut params = json!({"bodies": bodies, "copy": true});
+        // A body with an offset of its own (a STEP import's per-body placement) is shown through
+        // that offset: the copy is placed by it too, or it lands displaced by it (#34353). A Move
+        // run by a command gets no placements captured for it, so they are given here, as the
+        // command boundary gives them to a Move asked for directly.
+        let frames: Vec<Mat> = {
+            let state = scratch.model.state();
+            bodies
+                .iter()
+                .map(|name| state.body(name).and_then(|body| scratch.doc.model_body_offset(body)).copied().unwrap_or(solidcraft_doc::IDENTITY))
+                .collect()
+        };
+        let mut captured = json!({ "_copy_frames": frames });
+        let offset = frames.iter().any(|m| !solidcraft_doc::is_identity(m));
         // With the history rolled back the copies are named as they are made: renamed afterwards,
         // the later body of that name would be renamed too.
         if !later.is_empty() {
@@ -1208,7 +1242,11 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             }
             params["body_names"] = json!(names);
         }
-        let mut made = string_list(cmd, &scratch.execute("solid.move", &params)?, "created_bodies")?;
+        let moved = {
+            let _frames = crate::frames::copy_context("solid.move", offset.then_some(&mut captured));
+            scratch.execute("solid.move", &params)?
+        };
+        let mut made = string_list(cmd, &moved, "created_bodies")?;
         // Each copy is its body's name numbered as all copies are (`Cube (2)`, `Cube (2)(2)`): the
         // move names a copy of `Cube (2)` `Cube (2) (2)`.
         if made.len() == bodies.len() {
@@ -1292,14 +1330,18 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let src = if let Some(id) = selected { s.doc.occurrences.iter().find(|o| o.id == id) } else { s.doc.occurrence_of(comp) }
         .cloned()
         .ok_or_else(|| bad(cmd, "that component has no occurrence"))?;
-    if p.get("path").is_some() {
-        occurrence_path(s, p, src.id, cmd)?;
-    }
+    // The placement the copy is made from: the path given when it names one, else the first.
+    let source_path = if p.get("path").is_some() { Some(occurrence_path(s, p, src.id, cmd)?) } else { None };
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { src.parent };
     // An occurrence a link keeps is its linked design's, and so is what a kept component holds.
     if let Some(why) = super::component_link::kept_occurrence_refusal(s, src.id).or_else(|| super::component_link::kept_component_refusal(s, parent))
     {
         return Err(bad(cmd, why));
+    }
+    // A copy of a component holds what the component holds: not a place for it to go.
+    if s.doc.inside_component(parent, comp) {
+        let name = s.doc.components.iter().find(|c| c.id == comp).map_or("", |c| c.name.as_str());
+        return Err(bad(cmd, format!("can't place a copy of {name} inside itself or a component within it")));
     }
     let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
     let m = if bool_(p, "in_place") == Some(true) {
@@ -1314,14 +1356,15 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
-    // What the source placement hides, the copy hides (#25107). Naming every placed body is
-    // only worth it when something is hidden; otherwise every copy paid for the whole design.
-    if !s.visibility.hidden_bodies.is_empty() {
-        let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+    // What marks the source placement's bodies (hidden, locked, see-through), marks the copy's
+    // (#25107). Naming every placed body is only worth it when something is marked; otherwise
+    // every copy paid for the whole design.
+    let marks = crate::occurrences::BodyMarks::of(&s.visibility);
+    if !marks.is_empty() {
+        let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
         let to = [s.doc.first_path(parent), vec![id]].concat();
         let before = s.placed_body_names();
-        let hidden = s.visibility.hidden_bodies.clone();
-        s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
+        s.mark_copied_bodies(&before, &marks, (&from, &to), |b| Some(b.to_string()), Some);
     }
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
@@ -1392,10 +1435,17 @@ pub(super) fn occurrence_path(s: &Session, p: &Value, id: u64, cmd: &str) -> Res
         path
     };
     if path.last() != Some(&id) {
-        return Err(bad(cmd, "path and occurrence disagree"));
+        return Err(path_disagrees(cmd, &path));
     }
     s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(path)
+}
+
+/// The refusal of a `path` that does not end at the `occurrence` given with it: it says which
+/// occurrence the path ends at, the one `occurrence` must name.
+pub(crate) fn path_disagrees(cmd: &str, path: &[u64]) -> EngineError {
+    let last = path.last().map(|id| format!(" (here {id})")).unwrap_or_default();
+    bad(cmd, format!("path and occurrence disagree: `occurrence` is the last entry of `path`{last}"))
 }
 
 fn raw_point_exprs(p: &Value, key: &str, fallback: Vec3) -> [Expr; 3] {
@@ -1474,7 +1524,11 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(k) = ["translate", "axis", "angle", "origin"].into_iter().find(|k| p.get(*k).is_some()) {
             return Err(bad(cmd, format!("give either matrix or {k}, not both")));
         }
-        let (numbers, kept) = matrix::with_exprs(m, |e| s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()), cmd)?;
+        let (numbers, kept) = matrix::with_exprs(
+            m,
+            |e| crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()),
+            cmd,
+        )?;
         let delta = matrix::rigid(&numbers, matrix::tolerance(p, cmd)?, cmd)?;
         if kept.iter().any(Option::is_some) {
             expressed = Some(kept_move(kept, [delta[3][0], delta[3][1], delta[3][2]], Default::default(), [0.0; 3], solidcraft_doc::IDENTITY));
@@ -1494,7 +1548,9 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let (origin, origin_kept) = expressed_point(s, p, "origin", cmd)?;
         let axis = move_vector(p, "axis", Vec3::Z, false, cmd)?;
         let angle = match p.get("angle") {
-            Some(Value::String(e)) => s.doc.eval(e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?,
+            Some(Value::String(e)) => {
+                crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?
+            }
             None => 0.0,
             Some(value) => value.as_f64().ok_or_else(|| bad(cmd, "angle must be a number or angle expression"))?,
         };
@@ -1689,7 +1745,9 @@ fn absolute_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<Mat>> {
     let position = move_vector(&to, "position", Vec3::ZERO, true, cmd)?;
     let axis = move_vector(&to, "axis", Vec3::Z, false, cmd)?;
     let angle = match to.get("angle") {
-        Some(Value::String(e)) => s.doc.eval(e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?,
+        Some(Value::String(e)) => {
+            crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?
+        }
         None => 0.0,
         Some(value) => value.as_f64().ok_or_else(|| bad(cmd, "to.angle must be a number or angle expression"))?,
     };
@@ -1773,7 +1831,7 @@ fn place_occurrence(
         let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(solidcraft_doc::IDENTITY);
         let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
         let base_opt = p.get("base_transform").map(base_transform).transpose().map_err(|message| bad(cmd, message))?;
-        s.pending_moves.insert(id, next);
+        s.set_pending_move(id, next);
         if let Some(step) = pending_step {
             s.record_pending_move(id, doc_transform, prior_uncaptured, base_opt, next, step);
         }
@@ -1967,7 +2025,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(ref path) = m.path {
                 if path.0.last() != Some(&m.occurrence) {
-                    return Err(bad(cmd, "path and occurrence disagree"));
+                    return Err(path_disagrees(cmd, &path.0));
                 }
                 s.occurrence_placement(&path.0).map_err(|e| bad(cmd, e.to_string()))?;
             }
@@ -2194,8 +2252,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let n = uncaptured.len();
-    s.pending_moves.retain(|id, _| !uncaptured.contains_key(id));
-    s.pending_move_records.retain(|r| !uncaptured.contains_key(&r.occurrence));
+    s.clear_pending_moves_of(|id| uncaptured.contains_key(&id));
     for (&id, &m) in &uncaptured {
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
             o.base_transform.get_or_insert(o.transform);

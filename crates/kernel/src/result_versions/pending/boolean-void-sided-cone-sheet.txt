@@ -1,1 +1,0 @@
-boolean: remove only geometrically proved void-sided cone sheets after regularized solid booleans (#2963).
