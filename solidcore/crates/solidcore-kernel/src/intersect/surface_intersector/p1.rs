@@ -2161,11 +2161,14 @@ impl<'s> SurfaceIntersector<'s> {
     }
 
     /// Not upstream (#38848): [`SurfaceIntersector::is_point_on_curve_cached`] for a point of
-    /// the intersection where the surfaces cross at the angle whose sine is `sine`: a curve
+    /// the intersection where the unit normals' product (first by second) is `crossing`, its
+    /// length the sine of the angle the surfaces cross at: a curve
     /// within the tolerance of both surfaces can lie `tolerance / sine` beside the line they
     /// cross in, which at a small angle is past the ten tolerances that test looks out to.
     /// Curves up to that far are asked the same question (whether the surfaces part in
-    /// between).
+    /// between), and count only where the surfaces cross the same way round on them: between
+    /// two lines the surfaces cross in, they cross back, so the next line runs the other way
+    /// however near it is.
     ///
     /// Where two cylinders miss touching by a hair their lines turn back in a tight bend, and a
     /// curve 15 tolerances off one there was not seen; it was traced a second time in part, and
@@ -2178,14 +2181,14 @@ impl<'s> SurfaceIntersector<'s> {
         &self,
         k: &Kernel,
         point: Point3,
-        sine: f64,
+        crossing: Vec3,
         curves_3d: &[Curve],
         caches: &mut DropPointCaches,
     ) -> Result<bool> {
         if self.is_point_on_curve_cached(k, point, curves_3d, None, caches)? {
             return Ok(true);
         }
-        let reach = self.this_approx_tol_3d / sine;
+        let reach = self.this_approx_tol_3d / crossing.length();
         if !(reach.is_finite() && reach > 10.0 * self.this_approx_tol_3d) {
             return Ok(false);
         }
@@ -2208,11 +2211,39 @@ impl<'s> SurfaceIntersector<'s> {
                 && drop.distance < reach
                 && self.is_point_on_curve_gap_checked(k, curve, point, drop.parameter)?
                     == Some(true)
+                && self
+                    .crossing_near(k, curve.evaluate_point(k, drop.parameter)?)?
+                    .is_some_and(|there| there.dot(crossing) > 0.0)
             {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Not upstream (#38848): the product of the unit normals, first by second, at the feet of
+    /// `point` on the two surfaces; `None` where a foot or a normal is not found.
+    fn crossing_near(&self, k: &Kernel, point: Point3) -> Result<Option<Vec3>> {
+        let mut normals = [Vec3::ZERO; 2];
+        for (srf, normal) in self.surfaces.iter().zip(&mut normals) {
+            let domain = srf.natural_uv_domain_with_nurb(k)?;
+            let opts = crate::surface::surface::p5::DropPointOptions::default();
+            let foot = crate::error::ignored(
+                srf.drop_point::<crate::surface::surface::p4::NoObject>(k, point, &domain, &opts),
+            )?;
+            let Some(foot) = foot.filter(|d| d.success) else {
+                return Ok(None);
+            };
+            let left = Side::Left;
+            let Some(n) =
+                crate::error::ignored(srf.evaluate_normal(k, foot.result_uv, left, left))?
+            else {
+                return Ok(None);
+            };
+            *normal = n;
+        }
+        let [first, second] = normals;
+        Ok(Some(first.cross(second)))
     }
 
     /// The mid-gap test of [`SurfaceIntersector::is_point_on_curve`] as the fork runs it

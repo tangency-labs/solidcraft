@@ -774,7 +774,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             let surf_pnt = bss1.evaluate_point(k, uv)?;
 
             // Cases where surface normals are very close (traced on probation, above)
-            let sine;
+            let crossing;
             {
                 let norm1 = surface_evaluate_normal(k, bss1, uv)?;
                 let norm2 = surface_evaluate_normal(k, bss2, uv2)?;
@@ -790,7 +790,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                     }
                     low_angle_start = true;
                 }
-                sine = crate::math::det::sin(angle_rad);
+                crossing = norm1.cross(norm2);
                 // too small an angle for a loop above the tolerance
                 if low_angle_start && angle_rad < min_loop_angle_rad {
                     continue;
@@ -807,17 +807,15 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             )? {
                 continue;
             }
-            // Not upstream (#38848): a start point kept whatever it traces (not one on
-            // probation) is looked for as far off as a curve can lie at its angle
-            if !low_angle_start
-                && self.base.is_crossing_on_curve_cached(
-                    k,
-                    surf_pnt,
-                    sine,
-                    &out.curves_3d,
-                    &mut drop_caches,
-                )?
-            {
+            // Not upstream (#38848): the start point is looked for as far off as a curve can
+            // lie at its angle
+            if self.base.is_crossing_on_curve_cached(
+                k,
+                surf_pnt,
+                crossing,
+                &out.curves_3d,
+                &mut drop_caches,
+            )? {
                 continue;
             }
             if low_angle_start
