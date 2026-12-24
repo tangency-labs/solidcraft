@@ -143,9 +143,12 @@ fn face_trims(
     Ok(out)
 }
 
+/// The tolerances [`tolerances_beside`] finds: each edge's and each vertex's.
+type TolerancesBeside = (Vec<(EdgeId, f64)>, Vec<(VertexId, f64)>);
+
 /// Not upstream (#37063): the tolerances of the edges of face `f` and of their vertices, for
 /// [`put_tolerances_back`].
-fn tolerances_beside(b: &Brep, f: FaceId) -> Result<(Vec<(EdgeId, f64)>, Vec<(VertexId, f64)>)> {
+fn tolerances_beside(b: &Brep, f: FaceId) -> Result<TolerancesBeside> {
     let mut edges = Vec::new();
     let mut vertices = Vec::new();
     for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
@@ -166,10 +169,7 @@ fn tolerances_beside(b: &Brep, f: FaceId) -> Result<(Vec<(EdgeId, f64)>, Vec<(Ve
 /// Not upstream (#37063): the tolerances of [`tolerances_beside`] again where a trim dropped on a
 /// face's extension raised them past what the check accepts. That trim is gone once the face is
 /// moved, and the check measures the gap of the one that takes its place.
-fn put_tolerances_back(
-    b: &mut Brep,
-    (edges, vertices): &(Vec<(EdgeId, f64)>, Vec<(VertexId, f64)>),
-) -> Result<()> {
+fn put_tolerances_back(b: &mut Brep, (edges, vertices): &TolerancesBeside) -> Result<()> {
     use crate::topology::edgeuse::p3::raise_leaves_a_limit;
     for &(e, was) in edges {
         if raise_leaves_a_limit(b, was, b.edge(e)?.tolerance) {
