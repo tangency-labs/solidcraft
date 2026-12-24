@@ -114,6 +114,9 @@ pub const FEATURES: Accept = 1024;
 /// Bodies (viewport or browser) and/or upstream timeline features whose live created bodies are
 /// resolved dynamically on rebuild.
 pub const BODY_OR_FEATURE: Accept = BODIES | FEATURES;
+/// Sketch curves and/or upstream sketch features whose eligible curves are resolved dynamically
+/// on rebuild.
+pub const CURVE_OR_FEATURE: Accept = CURVES | FEATURES;
 /// Points of the sketch being modified; unlike POINTS these never enable cross-sketch picking.
 pub const SKETCH_POINTS: Accept = 2048;
 /// The origin point, picked as a vertex of no body (in the viewport or the browser's Origin).

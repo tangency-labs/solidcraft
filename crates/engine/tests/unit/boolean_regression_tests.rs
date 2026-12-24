@@ -7730,6 +7730,142 @@ fn half_disc_cut_beside_split_5e6() {
     check_half_disc_cut_beside_split(5e-6);
 }
 
+/// `solid.web`, `solid.rib`, and thin `solid.extrude` `curve_features` dynamically follow upstream
+/// sketch curves (ignoring construction lines), tolerate partial suppression with warnings, refuse
+/// non-sketch features / non-coplanar thin sketches / zero remaining curves, and survive save/reload.
+#[test]
+fn feature_curve_selection_rib_web_and_thin_extrude() {
+    // 1. `solid.web` with two upstream sketches (multi-sketch `curve_features`).
+    {
+        let mut s = crate::session();
+        // U-channel base: bottom plate + two side walls forming a cavity where webs attach.
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 5, "height": 20, "corner": [0, 0, 5], "operation": "join"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 5, "height": 20, "corner": [0, 55, 5], "operation": "join"})).unwrap();
+        let base_vol = solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+
+        // Sketch 1 at Z = 15: one regular web line + one construction line (must be ignored).
+        let sk1 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "WebSk1"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[25, 5], [25, 55]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[35, 5], [35, 55]], "construction": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Sketch 2 at Z = 15: one regular web line.
+        let sk2 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "WebSk2"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[75, 5], [75, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Non-sketch feature is refused.
+        let box_id = s.doc.features[0].id;
+        assert!(s.execute("solid.web", &json!({"curve_features": [box_id], "thickness": 4})).is_err());
+
+        let web_id =
+            s.execute("solid.web", &json!({"curve_features": [sk1, sk2], "thickness": 4, "depth": 10, "name": "DynWeb"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let one_web = 50.0 * 4.0 * 10.0;
+        let vol2 = solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+        assert!((vol2 - (base_vol + 2.0 * one_web)).abs() < 1e-1, "expected 2 webs ({} vs {vol2})", base_vol + 2.0 * one_web);
+
+        // Suppress sk2: warns and keeps sk1's web.
+        s.execute("timeline.suppress", &json!({"feature": sk2, "suppressed": true})).unwrap();
+        let vol1 = solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+        assert!((vol1 - (base_vol + one_web)).abs() < 1e-1, "expected 1 web after suppressing sk2 ({} vs {vol1})", base_vol + one_web);
+        assert!(
+            s.model.result(web_id).unwrap().warning.as_deref().is_some_and(|w| w.contains("suppressed")),
+            "expected suppression warning: {:?}",
+            s.model.result(web_id).unwrap().warning
+        );
+
+        // Suppress sk1 too: fails cleanly when 0 curves remain.
+        s.execute("timeline.suppress", &json!({"feature": sk1, "suppressed": true})).unwrap();
+        assert!(s.model.result(web_id).unwrap().error.is_some(), "expected error when all curve_features are suppressed");
+
+        // Unsuppress and check save/reload round-trip preserves `curve_features`.
+        s.execute("timeline.suppress", &json!({"feature": sk1, "suppressed": false})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature": sk2, "suppressed": false})).unwrap();
+        let saved = serde_json::to_string(&*s.doc).unwrap();
+        let loaded = solidcraft_doc::format::read(&saved).unwrap();
+        assert_eq!(loaded.feature(web_id).unwrap().kind.feature_curve_ids(), &[solidcraft_doc::FeatureId(sk1), solidcraft_doc::FeatureId(sk2)]);
+    }
+
+    // 2. Thin `solid.extrude` with `curve_features` (tracks curves, ignores construction,
+    //    refuses non-coplanar secondary sketch, survives save/reload).
+    {
+        let mut s = crate::session();
+        let sk1 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "ThinSk1"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 20], [40, 20]], "construction": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let sk2 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "ThinSk2"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 30], [40, 30]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let sk_offset = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "OffsetSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 50], [40, 50]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let ext_id = s
+            .execute("solid.extrude", &json!({"thin": true, "curve_features": [sk1, sk2], "thickness": 2, "distance": 10, "name": "DynThin"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let total_vol: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+        let expected = 2.0 * (40.0 * 2.0 * 10.0);
+        assert!((total_vol - expected).abs() < 1e-1, "expected 2 thin walls ({expected} vs {total_vol})");
+
+        // Non-coplanar secondary sketch fails cleanly.
+        let bad_err = s
+            .execute("solid.extrude", &json!({"thin": true, "curve_features": [sk1, sk_offset], "thickness": 2, "distance": 10}))
+            .unwrap_err()
+            .to_string();
+        assert!(bad_err.contains("coplanar"), "expected coplanar refusal: {bad_err}");
+
+        let saved = serde_json::to_string(&*s.doc).unwrap();
+        let loaded = solidcraft_doc::format::read(&saved).unwrap();
+        assert_eq!(loaded.feature(ext_id).unwrap().kind.feature_curve_ids(), &[solidcraft_doc::FeatureId(sk1), solidcraft_doc::FeatureId(sk2)]);
+    }
+
+    // 3. `solid.rib` with `curve_features` builds a rib cleanly.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 20, "height": 25, "corner": [0, 0, 5], "operation": "join"})).unwrap();
+        let plate_vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        let sk = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[5, 25], [25, 5]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.rib", &json!({"curve_features": [sk], "thickness": 4})).unwrap();
+        let vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        assert!((vol - (plate_vol + 800.0)).abs() < 1e-1, "expected triangular rib +800 mm³ ({} vs {vol})", plate_vol + 800.0);
+    }
+}
+
 /// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
 /// silent fallback to all bodies when the referenced feature is suppressed, and survives save/reload.
 #[test]

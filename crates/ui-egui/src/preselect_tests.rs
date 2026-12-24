@@ -9617,6 +9617,86 @@ fn feature_body_selection_cell_grid_and_target_bodies_sync() {
     app.dialog = None;
 }
 
+/// Rib, Web, and Thin Extrude dialogs accept `CURVE_OR_FEATURE` (`Sel::Feature` sketch picks),
+/// refuse non-sketch features and downstream sketches while editing, emit `curve_features`,
+/// restore them on Edit Feature, and expand picked sketch features to `Sel::SketchCurve` in viewport.
+#[test]
+fn feature_curve_selection_rib_web_and_thin_dialogs() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 60, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}},
+        {"command": "solid.box", "params": {"length": 5, "width": 20, "height": 25, "corner": [0, 0, 5], "operation": "join"}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSk"}},
+        {"command": "sketch.line", "params": {"points": [[5, 25], [25, 5]]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let box_id = app.session.doc.find_feature("PlateBox").unwrap().id;
+    let rib_sk = app.session.doc.find_feature("RibSk").unwrap().id;
+
+    // 1. Rib dialog accepts CURVE_OR_FEATURE, refuses non-sketch Box, emits curve_features, restores.
+    app.session.selection.clear();
+    app.start("solid.rib");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::CURVE_OR_FEATURE);
+        d.pick(s, Sel::Feature { id: box_id });
+        assert!(d.inputs[0].items.is_empty());
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("produces no sketch curves")), "unexpected error: {:?}", d.error);
+        d.error = None;
+        d.pick(s, Sel::Feature { id: rib_sk });
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: rib_sk }]);
+    }
+    let expanded = crate::viewport::displayed_selection(&app, &Sel::Feature { id: rib_sk });
+    assert_eq!(expanded.len(), 1, "RibSk has 1 drawn curve: {expanded:?}");
+    assert!(matches!(&expanded[0], Sel::SketchCurve { sketch: Some(sk), .. } if *sk == rib_sk));
+
+    let rib_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(rib_cmds[0].0, "solid.rib");
+    assert!(rib_cmds[0].1.get("curves").is_none());
+    assert_eq!(rib_cmds[0].1["curve_features"], json!([rib_sk]));
+    let rib_id = app.run(&rib_cmds[0].0, rib_cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    app.run("sketch.create", json!({"plane": "XY", "name": "LateSk"})).unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let late_sk = app.session.doc.find_feature("LateSk").unwrap().id;
+
+    let mut reopened_rib = crate::dialogs::for_feature(&app, rib_id, None).unwrap();
+    reopened_rib.editing = Some((rib_id, None));
+    assert_eq!(reopened_rib.inputs[0].items, vec![Sel::Feature { id: rib_sk }]);
+    reopened_rib.pick(&app.session, Sel::Feature { id: late_sk });
+    assert!(reopened_rib.error.as_deref().is_some_and(|e| e.contains("must come before")), "downstream error: {:?}", reopened_rib.error);
+    assert_eq!(reopened_rib.inputs[0].items, vec![Sel::Feature { id: rib_sk }]);
+
+    // 2. Thin Extrude accepts CURVE_OR_FEATURE, emits curve_features, and restores on Edit Feature.
+    app.session.selection.clear();
+    app.start("solid.extrude");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Extrude { thin, wall, distance, .. } = &mut d.kind {
+            *thin = true;
+            *wall = "2 mm".into();
+            *distance = "10 mm".into();
+        }
+        crate::dialogs::set_thin(&mut d.inputs, true);
+        assert_ne!(d.inputs[0].accept & crate::selection::FEATURES, 0);
+        d.pick(s, Sel::Feature { id: late_sk });
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: late_sk }]);
+    }
+    let ext_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(ext_cmds[0].0, "solid.extrude");
+    assert_eq!(ext_cmds[0].1["thin"], json!(true));
+    assert!(ext_cmds[0].1.get("curves").is_none());
+    assert_eq!(ext_cmds[0].1["curve_features"], json!([late_sk]));
+    let ext_id = app.run(&ext_cmds[0].0, ext_cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_ext = crate::dialogs::for_feature(&app, ext_id, None).unwrap();
+    assert_eq!(reopened_ext.inputs[0].items, vec![Sel::Feature { id: late_sk }]);
+}
+
 /// Living Hinge and Split Body dialogs accept `Sel::Feature` picks in their dynamic body inputs,
 /// emit `target_features` / `tool_body_features`, and restore them losslessly on Edit Feature.
 #[test]

@@ -2196,7 +2196,18 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
                 let (id, inside, body) = super::face::sketch_of_face(s, fp, cmd, str_(p, "face_body"), fixed_param(p, cmd)?)?;
                 (id, Some(ProfileSel::Points { points: vec![inside] }), Some(body))
             }
-            None => (feature_sketch(s, p, cmd)?, None, None),
+            None => {
+                let first_curve_sketch = if bool_(p, "thin").unwrap_or(false) && p.get("sketch").is_none_or(Value::is_null) {
+                    curve_feature_refs(s, p, cmd)?.first().map(|id| id.0)
+                } else {
+                    None
+                };
+                let sk = match first_curve_sketch {
+                    Some(id) => id,
+                    None => feature_sketch(s, p, cmd)?,
+                };
+                (sk, None, None)
+            }
         }
     };
     let mut extent = extent_param(s, p, cmd)?;
@@ -2857,20 +2868,66 @@ fn thin_outline(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<Option
 
 /// A thin extrude's wall from its parameters: along `curves`, or with `outline` (its picked
 /// profiles) along their outline, its `curves` then the curves of that outline.
+/// Resolve `curve_features` entries (sketch ids or names) into deduplicated `FeatureId`s,
+/// preferring the active component and rejecting ambiguous sketch names.
+pub(crate) fn curve_feature_refs(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_doc::FeatureId>> {
+    let items: Vec<&Value> = match p.get("curve_features") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) if a.len() <= 10_000 => a.iter().collect(),
+        Some(Value::Array(_)) => return Err(bad(cmd, "too many `curve_features`")),
+        Some(one @ (Value::Number(_) | Value::String(_))) => vec![one],
+        Some(_) => return Err(bad(cmd, "`curve_features` must be a list of sketch ids or names")),
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for v in items {
+        let id = match v {
+            Value::Number(n) => {
+                let id = n.as_u64().ok_or_else(|| bad(cmd, "`curve_features` entries must be sketch ids or names"))?;
+                let f = s.doc.feature(id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
+                if !matches!(f.kind, FeatureKind::Sketch { .. }) {
+                    return Err(bad(cmd, format!("`{}` is not a sketch", f.name)));
+                }
+                solidcraft_doc::FeatureId(id)
+            }
+            Value::String(name) => {
+                let f = sketch_or_feature(s, name, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{name}`")))?;
+                if !matches!(f.kind, FeatureKind::Sketch { .. }) {
+                    return Err(bad(cmd, format!("`{}` is not a sketch", f.name)));
+                }
+                solidcraft_doc::FeatureId(f.id)
+            }
+            _ => return Err(bad(cmd, "`curve_features` entries must be sketch ids or names")),
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&ProfileSel>) -> Result<ThinWall> {
     let st = s.model.state();
     let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
+    let curve_features = curve_feature_refs(s, p, cmd)?;
+    if outline.is_some() && !curve_features.is_empty() {
+        return Err(bad(cmd, "a thin extrude follows `curve_features` or the outline of `profiles`, not both"));
+    }
     let mut curves = string_list(cmd, p, "curves")?;
     if let Some(selection) = outline {
         let indices = solidcraft_doc::profile_selection_indices(ss, selection).map_err(|e| bad(cmd, e.to_string()))?;
         let mut seen = std::collections::BTreeSet::new();
         curves = indices.iter().filter_map(|i| ss.profiles.get(*i)).flat_map(|p| p.curve_ids()).filter(|c| seen.insert(c.clone())).collect();
-    } else if curves.is_empty() {
-        curves =
-            ss.sketch.curves.iter().filter(|c| !c.construction && !c.centerline && !c.infinite && c.link.is_none()).map(|c| c.id.clone()).collect();
+    } else if curves.is_empty() && curve_features.is_empty() {
+        curves = solidcraft_doc::sketch_curve_feature_ids(&ss.sketch, solidcraft_doc::CurveFilter::DRAWN);
     }
-    if curves.is_empty() || curves.len() > 1000 {
-        return Err(bad(cmd, "a thin extrude needs 1…1000 sketch curves (`curves`)"));
+    let dyn_count: usize = curve_features
+        .iter()
+        .filter_map(|id| st.sketch(id.0))
+        .map(|sk| solidcraft_doc::sketch_curve_feature_ids(&sk.sketch, solidcraft_doc::CurveFilter::DRAWN).len())
+        .sum();
+    let total = curves.len() + dyn_count;
+    if total == 0 || total > 1000 {
+        return Err(bad(cmd, "a thin extrude needs 1…1000 sketch curves (`curves` or `curve_features`)"));
     }
     if let Some(c) = curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
         return Err(bad(cmd, format!("no curve `{c}` in the sketch")));
@@ -2892,9 +2949,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves, outline: outline.is_some() };
+    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves, outline: outline.is_some(), curve_features };
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
-    thin_regions(s, ss, &thin, outline.unwrap_or(&ProfileSel::All)).map_err(|e| bad(cmd, e))?;
+    if thin.curve_features.is_empty() {
+        thin_regions(s, ss, &thin, outline.unwrap_or(&ProfileSel::All)).map_err(|e| bad(cmd, e))?;
+    }
     Ok(thin)
 }
 

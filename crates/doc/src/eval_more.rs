@@ -121,7 +121,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f, None)?;
+            let tools = rib_tools(doc, vals, &shown, f, None, Some(warning))?;
             apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -332,19 +332,26 @@ fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Re
 /// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
 /// the feature ran. Its own separate result cannot support or trim that seed. Actual
 /// copies still meet every solid at their new placement.
-pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
+pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
     let mut shown = targets_as_shown(st, src, &["*".to_string()])?;
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(vals, &shown, src, None)
+    rib_tools(doc, vals, &shown, src, None, None)
 }
 
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    Ok(rib_walls(vals, st, f, at, &[])?.into_iter().map(|(wall, _)| wall).collect())
+pub(super) fn rib_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    at: Option<&crate::Mat>,
+    warning: Option<&mut Option<String>>,
+) -> Result<Vec<Traced>> {
+    Ok(rib_walls(doc, vals, st, f, at, &[], warning)?.into_iter().map(|(wall, _)| wall).collect())
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -360,8 +367,8 @@ pub(super) enum WallSide {
 
 /// [`WallSide`] of each wall of rib `f`, built against `st` where it is drawn, for a copy to keep
 /// ([`rib_walls`]).
-pub(super) fn rib_sides(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
-    Ok(walls_before_fitting(vals, st, f, None, &[])?.into_iter().filter_map(|(_, side)| side).collect())
+pub(super) fn rib_sides(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
+    Ok(walls_before_fitting(doc, vals, st, f, None, &[], None)?.0.into_iter().filter_map(|(_, side)| side).collect())
 }
 
 /// Whether a copy of rib `f` keeps a side of the rib's own ([`rib_sides`]): the taper of a
@@ -380,42 +387,41 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
 /// for a copy. A separate rib or web is one fitted tool, with no side of its own
 /// ([`rib_sides`] reads its walls').
 pub(super) fn rib_walls(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
+    warning: Option<&mut Option<String>>,
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let walls = walls_before_fitting(vals, st, f, at, own)?;
-    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(walls) };
+    let (walls, resolved_curves) = walls_before_fitting(doc, vals, st, f, at, own, warning)?;
+    let FeatureKind::Rib { new_body: true, .. } = &f.kind else { return Ok(walls) };
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
     let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     check_tool_budget(&walls)?;
-    Ok(vec![(fitted_rib_tool(st, walls, curves)?, None)])
+    Ok(vec![(fitted_rib_tool(st, walls, &resolved_curves)?, None)])
 }
 
-/// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
+/// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted,
+/// alongside the resolved curve names used to build them.
 fn walls_before_fitting(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
-) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind else {
+    warning: Option<&mut Option<String>>,
+) -> Result<(Vec<(Traced, Option<WallSide>)>, Vec<String>)> {
+    let FeatureKind::Rib {
+        sketch, curves, curve_features, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, ..
+    } = &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
-    let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
-    // The sketch's normal as the copy carries it: a mirrored plane's own normal points the other
-    // way, and a wall on both sides of the sketch would narrow the wrong way.
-    let mut normal_there = None;
-    if let Some(m) = at {
-        let p = ss.plane;
-        normal_there = Some(crate::apply_vector(m, p.normal()));
-        ss.plane = Plane::new(apply_point(m, p.origin), crate::apply_vector(m, p.x), crate::apply_vector(m, p.y))
-            .ok_or_else(|| DocError::Invalid("the rib's sketch plane at the copy".into()))?;
-    }
+    let sources = super::resolve_curve_feature_sketches(doc, st, f, sketch.0, curves, curve_features, crate::CurveFilter::DRAWN, warning)?;
     let t = val(vals, thickness, Kind::Length)?;
     if !(t > 0.0) {
         return Err(DocError::Invalid("the rib thickness must be positive".into()));
@@ -424,7 +430,7 @@ fn walls_before_fitting(
     if !angle.is_finite() || angle.abs() >= std::f64::consts::FRAC_PI_2 {
         return Err(DocError::Invalid("the rib draft angle must be between −90° and 90°".into()));
     }
-    let draft = RibDraft { angle, pull: pull.map(|d| at.map_or(d.0, |m| crate::apply_vector(m, d.0))), both_sides: None };
+    let base_draft = RibDraft { angle, pull: pull.map(|d| at.map_or(d.0, |m| crate::apply_vector(m, d.0))), both_sides: None };
     let depth = match depth {
         Some(e) => Some(val(vals, e, Kind::Length)?)
             .filter(|d| *d > 0.0)
@@ -432,41 +438,61 @@ fn walls_before_fitting(
             .map(Some)?,
         None => None,
     };
-    if curves.is_empty() || curves.len() > 1000 {
+    let total_curves: usize = sources.iter().map(|(_, _, ids)| ids.len()).sum();
+    if total_curves == 0 || total_curves > 1000 {
         return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
     }
-    // A rib's curves are one chain in whatever order they were picked: listed end to end they
-    // are read as listed, else along the chain they make (as a sweep's path is).
-    let groups: Vec<Vec<String>> = if *web {
-        curves.iter().map(|c| vec![c.clone()]).collect()
-    } else if chain_points(&ss, curves).is_ok() {
-        vec![curves.clone()]
-    } else {
-        vec![ss.chain_order(curves).unwrap_or_else(|_| curves.clone())]
-    };
     let mut tools = Vec::new();
-    for (i, g) in groups.iter().enumerate() {
-        tools.push(if *normal {
-            let draft = RibDraft { both_sides: normal_there, ..draft };
-            // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
-            // plane's normal points against the mirrored normal.
-            let kept = match (own.get(i), normal_there) {
-                (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, ss.plane.normal()) { -side } else { *side }),
-                _ => None,
-            };
-            let (wall, grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, draft, kept)?;
-            (wall, grew.map(WallSide::Grows))
+    let mut resolved_names = Vec::new();
+    let mut wall_idx = 0usize;
+    for (sk_id, src_ss, src_curves) in sources {
+        let mut ss = src_ss.clone();
+        // The sketch's normal as the copy carries it: a mirrored plane's own normal points the other
+        // way, and a wall on both sides of the sketch would narrow the wrong way.
+        let mut normal_there = None;
+        if let Some(m) = at {
+            let p = ss.plane;
+            normal_there = Some(crate::apply_vector(m, p.normal()));
+            ss.plane = Plane::new(apply_point(m, p.origin), crate::apply_vector(m, p.x), crate::apply_vector(m, p.y))
+                .ok_or_else(|| DocError::Invalid("the rib's sketch plane at the copy".into()))?;
+        }
+        // A rib's curves are one chain in whatever order they were picked: listed end to end they
+        // are read as listed, else along the chain they make (as a sweep's path is).
+        let groups: Vec<Vec<String>> = if *web {
+            src_curves.iter().map(|c| vec![c.clone()]).collect()
+        } else if chain_points(&ss, &src_curves).is_ok() {
+            vec![src_curves.clone()]
         } else {
-            let narrows = match own.get(i) {
-                Some(WallSide::Narrows(n)) => Some(ss.plane.dir_to_world(*n)),
-                _ => None,
+            vec![ss.chain_order(&src_curves).unwrap_or_else(|_| src_curves.clone())]
+        };
+        for g in &groups {
+            for cid in g {
+                resolved_names.push(if sk_id == sketch.0 || curve_features.is_empty() { cid.clone() } else { format!("s{sk_id}_{cid}") });
+            }
+            let tool = if *normal {
+                let draft = RibDraft { both_sides: normal_there, ..base_draft };
+                // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
+                // plane's normal points against the mirrored normal.
+                let kept = match (own.get(wall_idx), normal_there) {
+                    (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, ss.plane.normal()) { -side } else { *side }),
+                    _ => None,
+                };
+                let (wall, grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, draft, kept)?;
+                (wall, grew.map(WallSide::Grows))
+            } else {
+                let narrows = match own.get(wall_idx) {
+                    Some(WallSide::Narrows(n)) => Some(ss.plane.dir_to_world(*n)),
+                    _ => None,
+                };
+                let draft = RibDraft { both_sides: narrows, ..base_draft };
+                let (wall, narrows) = rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, draft)?;
+                (wall, Some(WallSide::Narrows(narrows)))
             };
-            let draft = RibDraft { both_sides: narrows, ..draft };
-            let (wall, narrows) = rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, draft)?;
-            (wall, Some(WallSide::Narrows(narrows)))
-        });
+            tools.push(tool);
+            wall_idx += 1;
+        }
     }
-    Ok(tools)
+    Ok((tools, resolved_names))
 }
 
 /// Unit outward normal of the planar face through `p`: of the planar faces whose plane runs
