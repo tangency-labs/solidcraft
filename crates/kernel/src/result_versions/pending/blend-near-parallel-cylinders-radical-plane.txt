@@ -1,1 +1,0 @@
-blend: a fillet whose run-out fill offsets a face (offset_face_at, through the offset executive) gets the same reach bound where two cylinders whose stored axes differ only by rounding meet beside that face, so a fill that was skipped can be made, as offset-near-parallel-cylinders-radical-plane (#29695)
