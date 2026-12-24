@@ -4820,8 +4820,8 @@ fn a_notch_whose_tip_ends_inside_the_bottom_face_cuts_on_as_a_block_touching_its
 /// section there, worked out in rational numbers.
 #[test]
 fn a_join_that_seals_a_cavity_in_a_block_touching_itself_keeps_its_outer_shell_first() {
-    all_fixes();
     use BooleanOp::{Subtract, Union};
+    all_fixes();
     let prism = |p: &[[f64; 2]], from: f64, to: f64| {
         let at = |i: usize| [p[i % p.len()][0], from, p[i % p.len()][1]];
         let outline: Vec<_> = (0..p.len())
@@ -4847,10 +4847,10 @@ fn a_join_that_seals_a_cavity_in_a_block_touching_itself_keeps_its_outer_shell_f
     let bottom_notch = [[0.0, 0.0], [0.28, 1.912], [-0.28, 1.912]];
     let side_notch = [[5.0, 1.814], [1.357, 3.414], [0.182, -1.0]];
     let other_side_notch = [[5.0, 3.266], [2.76, 5.162], [1.85, -1.0]];
-    let cases = [
+    let cases = vec![
         (
             2.414,
-            [
+            vec![
                 (prism(&bottom_notch, 0.5, 2.0), Subtract, 95.75696),
                 (prism(&side_notch, -1.0, 2.0), Subtract, 81.78578651812367),
                 (
@@ -4867,7 +4867,7 @@ fn a_join_that_seals_a_cavity_in_a_block_touching_itself_keeps_its_outer_shell_f
         ),
         (
             4.162,
-            [
+            vec![
                 (
                     prism(&other_side_notch, -1.0, 2.0),
                     Subtract,
@@ -4892,15 +4892,70 @@ fn a_join_that_seals_a_cavity_in_a_block_touching_itself_keeps_its_outer_shell_f
         ),
     ];
     for (height, steps) in cases {
-        let mut body = sized([-5.0, 5.0], [0.0, 4.0], [0.0, height]);
-        for (tool, op, want) in steps {
-            body = boolean(round_tripped(&body), tool, op).unwrap().unwrap();
-            let report = body.check(CheckLevel::All).unwrap();
-            assert!(report.is_valid(), "{want}:\n{}", report.text);
-            assert!(near(volume(&body), want), "{} vs {want}", volume(&body));
+        for tripped in [false, true] {
+            let mut body = sized([-5.0, 5.0], [0.0, 4.0], [0.0, height]);
+            for (tool, op, want) in &steps {
+                let operand = if tripped { round_tripped(&body) } else { body };
+                body = boolean(operand, tool.copy().unwrap(), *op)
+                    .unwrap()
+                    .unwrap();
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{want}:\n{}", report.text);
+                assert!(near(volume(&body), *want), "{} vs {want}", volume(&body));
+            }
+            let last = volume(&body);
+            assert!(near(volume(&round_tripped(&body)), last), "{last}");
         }
-        let last = volume(&body);
-        assert!(near(volume(&round_tripped(&body)), last), "{last}");
+    }
+}
+
+/// #38620: a V channel along the bottom of a 10 x 6 x 3 block, its tip in the bottom face from
+/// inside the block (y = 1) to its end (y = 6), then closed by a web over 5 < y < 6: the tip ends
+/// inside the bottom face at both ends. The channel is 0.4 wide per unit of height each way, 3.6
+/// of the section's 30, so closed it leaves 180 - 4 x 3.6 = 165.6. The slice 2 < y < 4 taken off
+/// flush with the block parts it in two: 165.6 - 2 x 26.4 = 112.8. A web joined to a block with
+/// the two copies of the tip glued dropped the tip from the bottom face, and this cut was refused.
+#[test]
+fn a_block_cuts_across_a_channel_that_a_web_closed() {
+    all_fixes();
+    let vee = |from: f64, to: f64, top: f64| {
+        let corners = [
+            [0.0, from, 0.0],
+            [0.4 * top, from, top],
+            [-0.4 * top, from, top],
+        ];
+        let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+            start: corners[a],
+            end: corners[b],
+        });
+        let along = [0.0, 1.0, 0.0];
+        extrude(
+            &outline,
+            along,
+            to - from,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let sized = |corner: [f64; 3], size: [f64; 3]| make_box(corner, size).unwrap();
+    let mut body = sized([-5.0, 0.0, 0.0], [10.0, 6.0, 3.0]);
+    for (tool, op, solids, want) in [
+        (vee(1.0, 7.0, 5.0), BooleanOp::Subtract, 1, 162.0),
+        (vee(5.0, 6.0, 3.0), BooleanOp::Union, 1, 165.6),
+        (
+            sized([-5.0, 2.0, 0.0], [10.0, 2.0, 3.0]),
+            BooleanOp::Subtract,
+            2,
+            112.8,
+        ),
+    ] {
+        body = boolean(round_tripped(&body), tool, op).unwrap().unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{want}:\n{}", report.text);
+        assert_eq!(body.solid_count().unwrap(), solids, "{want}");
+        assert!(near(volume(&body), want), "{} vs {want}", volume(&body));
     }
 }
 

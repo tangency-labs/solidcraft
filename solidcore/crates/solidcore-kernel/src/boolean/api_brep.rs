@@ -214,27 +214,39 @@ struct TouchingEdge {
     ends: (u32, u32),
     shell: Option<crate::topology::ShellId>,
     faces: Vec<crate::topology::FaceId>,
-    /// A face of a closed surface on both sides of the edge, as at the seam of a cylinder
-    /// ([`edge_faces`]): the two sides are the two ends of the surface's parameter range.
-    seam: bool,
+    /// A face on both sides of the edge that is not to be glued ([`edge_faces`]).
+    apart: bool,
     kind: Option<core::mem::Discriminant<crate::curve::curve::p2::CurveKind>>,
 }
 
 impl TouchingEdge {
     /// Whether `other` may be a second copy of this edge, before its geometry is compared:
-    /// the same vertices and curve kind, both on faces (not wires), and neither a seam. The
+    /// the same vertices and curve kind, both on faces (not wires), and neither kept apart. The
     /// faces against those already glued are checked by [`copy_pairs`]. The shells may differ: the record round trip leaves a solid touching
     /// itself in two shells joined along the line, and the kernel shares one edge between
     /// shells that touch.
     fn may_copy(&self, other: &Self) -> bool {
         self.shell.is_some()
             && other.shell.is_some()
-            && !self.seam
-            && !other.seam
+            && !self.apart
+            && !other.apart
             && self.ends == other.ends
             && self.kind.is_some()
             && self.kind == other.kind
     }
+}
+
+/// What the gluing does with a copy of a line that has one face on both of its sides (a crack
+/// edge), as the tip of a notch has that runs along a face and ends inside it (#38620).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cracks {
+    /// Glued like any other, except at the seam of a closed surface ([`closes_on_itself`]): for a
+    /// cut and an intersect, which can part the solid at the line.
+    Glued,
+    /// Left apart, for a union and every other operation. A union can close the notch's open end,
+    /// and the line then ends inside the face at both ends. Of a glued line the merge keeps the
+    /// notch's walls only, not the face it lies in, and the next cut across it is refused.
+    Left,
 }
 
 /// The edges to glue, `(surviving, to_delete, orientation)`: in each bucket of edges that
@@ -455,9 +467,9 @@ fn about_circle(
 /// edge or with a copy already glued into it is not glued ([`copy_pairs`]). Returns the number
 /// of edges glued away.
 ///
-/// A copy with one face on both of its sides (a crack edge) is glued like any other (#38620),
-/// unless it may be the seam of a closed surface, whose two sides lie apart in the face's
-/// parameters ([`edge_faces`]); that stays as it is. A
+/// A copy with one face on both of its sides (a crack edge) is glued like any other for a cut and
+/// an intersect (#38620, `cracks`), unless it may be the seam of a closed surface, whose two sides
+/// lie apart in the face's parameters ([`edge_faces`]); that stays as it is. A
 /// notch whose tip runs along the bottom face of a block and ends inside it leaves the solid
 /// touching itself along the tip, with the bottom face on both sides of the line: the record
 /// writes one copy used twice by the bottom face and one between the notch's walls. Such copies
@@ -499,14 +511,18 @@ fn about_circle(
 /// A failure at an "after" site would leave the operand half glued, so a check up front
 /// cannot replace the snapshot. A snapshot the B-rep cannot take (a cleared surface owner,
 /// or nesting past the copy bound) means no gluing at all.
-pub(crate) fn glue_self_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<usize> {
-    let joins = split_end_joins(k, b)?;
+pub(crate) fn glue_self_touching_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cracks: Cracks,
+) -> Result<usize> {
+    let joins = split_end_joins(k, b, cracks)?;
     if joins.vertices.is_empty() {
-        return Ok(glue_copies_sharing_ends(k, b)?.len());
+        return Ok(glue_copies_sharing_ends(k, b, cracks)?.len());
     }
     // all or nothing over both steps: the operand as given when the copies are not all glued
     let Ok(saved) = b.snapshot() else {
-        return Ok(glue_copies_sharing_ends(k, b)?.len());
+        return Ok(glue_copies_sharing_ends(k, b, cracks)?.len());
     };
     let ub = k.upstream_ub_passed.clone();
     let mut glued = None;
@@ -537,7 +553,7 @@ pub(crate) fn glue_self_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<u
     }
     if failure.is_none() {
         b.refresh_cached_topology();
-        match glue_copies_sharing_ends(k, b) {
+        match glue_copies_sharing_ends(k, b, cracks) {
             Ok(pairs) => glued = Some(pairs),
             Err(e) => failure = Some(e),
         }
@@ -553,7 +569,7 @@ pub(crate) fn glue_self_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<u
         // a port defect or a cancellation goes on; an ordinary failure merges as given
         crate::error::native_failure::<()>(Err(e))?;
     }
-    Ok(glue_copies_sharing_ends(k, b)?.len())
+    Ok(glue_copies_sharing_ends(k, b, cracks)?.len())
 }
 
 /// Whether every pair of copies in `needed` ended in one edge: the edges are joined by the
@@ -631,7 +647,7 @@ struct SplitEndJoins {
 /// # Errors
 ///
 /// Those of the topology walk; [`SolidError::Cancelled`] when the boolean is cancelled.
-fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
+fn split_end_joins(k: &Kernel, b: &Brep, cracks: Cracks) -> Result<SplitEndJoins> {
     use crate::nurbs::crv_deviation::norm_up;
     use crate::topology::{edge, vertex, VertexId};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -805,7 +821,8 @@ fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
                 if ve == v || wf == w || !coincide(ve, wf) {
                     continue;
                 }
-                let (Some(x), Some(y)) = (copy_of(k, b, e)?, copy_of(k, b, f)?) else {
+                let (Some(x), Some(y)) = (copy_of(k, b, e, cracks)?, copy_of(k, b, f, cracks)?)
+                else {
                     continue;
                 };
                 if x.kind != y.kind || x.faces.iter().any(|g| y.faces.contains(g)) {
@@ -941,14 +958,15 @@ fn join_root(
     v
 }
 
-/// The shell of an edge's first face use, its faces (each once) and whether it is a seam, as
-/// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. It counts as a seam
-/// when a face on both of its sides has a surface that closes on itself in a direction, or one
-/// that gives no answer: such an edge is never glued, as before #38620.
+/// The shell of an edge's first face use, its faces (each once) and whether it is kept apart, as
+/// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. An edge with a face on
+/// both of its sides is, where `cracks` leaves them, and always where that face's surface closes
+/// on itself in a direction or gives no answer.
 fn edge_faces(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
+    cracks: Cracks,
 ) -> Result<(
     Option<crate::topology::ShellId>,
     Vec<crate::topology::FaceId>,
@@ -971,14 +989,14 @@ fn edge_faces(
     }
     faces.sort_unstable();
     // each side of the edge a face lies on holds two of its uses (an edge use and its mate)
-    let mut seam = false;
+    let mut apart = false;
     for uses in faces.chunk_by(|x, y| x == y) {
         if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
-            seam = seam || closes_on_itself(k, b, f)?;
+            apart = apart || cracks == Cracks::Left || closes_on_itself(k, b, f)?;
         }
     }
     faces.dedup();
-    Ok((shell, faces, seam))
+    Ok((shell, faces, apart))
 }
 
 /// Whether the surface of `f` is closed in either direction within the B-rep tolerance; `true`
@@ -1015,9 +1033,9 @@ fn closes_on_itself(k: &Kernel, b: &Brep, f: crate::topology::FaceId) -> Result<
 }
 
 /// An edge as [`split_end_joins`] compares it with another: its faces and curve kind, `None`
-/// for a wire edge, an edge without a curve or a seam, as [`TouchingEdge::may_copy`]
+/// for a wire edge, an edge without a curve or one kept apart, as [`TouchingEdge::may_copy`]
 /// refuses them.
-fn copy_of(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
+fn copy_of(k: &Kernel, b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<TouchingEdge>> {
     let Some(curve) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
     };
@@ -1025,21 +1043,25 @@ fn copy_of(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
     let Some(start) = crate::topology::edge::start_vertex(b, e)? else {
         return Ok(None);
     };
-    let (shell, faces, seam) = edge_faces(k, b, e)?;
-    Ok((shell.is_some() && !seam).then_some(TouchingEdge {
+    let (shell, faces, apart) = edge_faces(k, b, e, cracks)?;
+    Ok((shell.is_some() && !apart).then_some(TouchingEdge {
         edge: e,
         start,
         ends: (0, 0),
         shell,
         faces,
-        seam,
+        apart,
         kind,
     }))
 }
 
 /// [`glue_self_touching_edges`] of the copies that share their two vertices: the pairs glued,
 /// `(surviving, deleted)`, all of them or none ([`glue_all_or_none`]).
-fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId, EdgeId)>> {
+fn glue_copies_sharing_ends(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cracks: Cracks,
+) -> Result<Vec<(EdgeId, EdgeId)>> {
     use std::collections::BTreeMap;
 
     use crate::topology::brep::p7::glue_edges_general;
@@ -1072,7 +1094,7 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             ends,
             shell: None,
             faces: Vec::new(),
-            seam: false,
+            apart: false,
             kind: None,
         });
     }
@@ -1087,7 +1109,7 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             continue;
         };
         touch.kind = Some(core::mem::discriminant(curve.kind()));
-        (touch.shell, touch.faces, touch.seam) = edge_faces(k, b, touch.edge)?;
+        (touch.shell, touch.faces, touch.apart) = edge_faces(k, b, touch.edge, cracks)?;
     }
     // Whether the two edges' curves are proved within `tol` of each other.
     let coincide = |b: &Brep, x: EdgeId, y: EdgeId| -> Result<bool> {
@@ -1446,8 +1468,12 @@ fn merge_boolean_with_driver_in(
     // (not upstream) counted, for tests of how many booleans an operation runs
     k.work_counters.add_boolean();
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
-    glue_self_touching_edges(k, &mut brep1)?;
-    glue_self_touching_edges(k, &mut brep2)?;
+    let cracks = match operation {
+        BooleanOperation::Difference | BooleanOperation::Intersection => Cracks::Glued,
+        _ => Cracks::Left,
+    };
+    glue_self_touching_edges(k, &mut brep1, cracks)?;
+    glue_self_touching_edges(k, &mut brep2, cracks)?;
     let primary_orig_slots = u32::try_from(brep1.faces().slot_count()).unwrap_or(u32::MAX);
     let other_orig_slots = u32::try_from(brep2.faces().slot_count()).unwrap_or(u32::MAX);
     let mut primary = Some(brep1);
@@ -3026,7 +3052,7 @@ mod tests {
             ends: (1, 2),
             shell: Some(ShellId::from_index(0)),
             faces: faces.iter().map(|&f| FaceId::from_index(f)).collect(),
-            seam: false,
+            apart: false,
             kind: Some(core::mem::discriminant(line.kind())),
         }
     }
@@ -3149,9 +3175,9 @@ mod tests {
         assert_eq!(glued(&t, true), vec![(0, 1)]);
         let t = [touching(0, &[3, 4]), touching(1, &[5])];
         assert_eq!(glued(&t, true), vec![(0, 1)]);
-        // but not when it is the seam of face 5
+        // but not one kept apart
         let mut t = [touching(0, &[5]), touching(1, &[3, 4])];
-        t[0].seam = true;
+        t[0].apart = true;
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
         t.reverse();
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
@@ -3775,7 +3801,7 @@ mod tests {
         let combined = combine_disjoint_breps(&mut k, vec![a, b]).unwrap();
 
         // Case 1: Single tolerance scale across all vertices (exercises the 14-cell half grid).
-        let single = split_end_joins(&k, &combined).unwrap();
+        let single = split_end_joins(&k, &combined, Cracks::Left).unwrap();
         assert_eq!(single.vertices.len(), 2);
         assert_eq!(single.edges.len(), 1);
         for &(keep, drop) in &single.vertices {
@@ -3800,7 +3826,7 @@ mod tests {
                 multi_b.vertex_mut(v).unwrap().tolerance = 0.0;
             }
         }
-        let multi = split_end_joins(&k, &multi_b).unwrap();
+        let multi = split_end_joins(&k, &multi_b, Cracks::Left).unwrap();
         assert_eq!(multi.vertices, single.vertices);
         assert_eq!(multi.edges, single.edges);
         // Sanity check: every joined vertex pair still has live incident edges.
@@ -3816,9 +3842,9 @@ mod tests {
         let _ = one_v_b.add_vertex(Vec3::ZERO);
         let mut k_zero_fuel = Kernel::default();
         k_zero_fuel.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
-        assert!(split_end_joins(&k_zero_fuel, &empty_b).is_ok());
+        assert!(split_end_joins(&k_zero_fuel, &empty_b, Cracks::Left).is_ok());
         assert!(matches!(
-            split_end_joins(&k_zero_fuel, &one_v_b),
+            split_end_joins(&k_zero_fuel, &one_v_b, Cracks::Left),
             Err(SolidError::OutOfFuel { .. })
         ));
     }
