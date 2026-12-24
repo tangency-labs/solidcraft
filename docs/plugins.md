@@ -1308,7 +1308,7 @@ key is the argument the plugin receives. The design follows the
   Without `route`, or with `false`, a `vertex` field with several points is a set like any other
   selection field: a click on a picked point takes it out, and Preview runs with the clicked
   points only. `route` needs `accept` to be `vertex` alone and `maxItems` absent or above 1;
-  otherwise Run is off. SolidCraft 0.70.0 and earlier do not know `route` and leave Run off too, so
+  otherwise Run is off. SolidCraft 0.71.0 and earlier do not know `route` and leave Run off too, so
   a plugin that uses it should ask for a later `min_host_version`.
 - **What the plugin receives.** Each item is the app's selection reference, as `select.set`
   takes it: `{"type": "edge", "body": "Body1", "index": 3, "point": [x, y, z]}`,

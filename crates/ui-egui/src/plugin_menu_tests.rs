@@ -3956,8 +3956,9 @@ fn selection_fields_pick_in_the_viewport_each_into_its_own_field() {
 }
 
 /// Two corners of the box clicked in a `vertex` field with several points, the first one clicked
-/// again, then the pointer on a third: the points the field holds, and those Preview runs with.
-fn vertex_clicks(annotation: &Value) -> (Vec<cad_values::Vec3>, Vec<cad_values::Vec3>) {
+/// again, then the pointer on a third: the points the field holds, those Preview runs with, and
+/// whether Ctrl+click on the first held point took one out, with the points left.
+fn vertex_clicks(annotation: &Value) -> (Vec<cad_values::Vec3>, Vec<cad_values::Vec3>, (bool, Vec<cad_values::Vec3>)) {
     let points =
         |picks: &[Sel]| picks.iter().map(|sel| if let Sel::Vertex { point, .. } = sel { *point } else { panic!("{sel:?}") }).collect::<Vec<_>>();
     let mut h = box_and_pick_plugin();
@@ -3974,21 +3975,26 @@ fn vertex_clicks(annotation: &Value) -> (Vec<cad_values::Vec3>, Vec<cad_values::
     let (_, _, cmds) = preview_commands(&h.app).expect("the dialog is previewed");
     let previewed: Vec<Sel> = serde_json::from_value(cmds[0].1["params"]["corners"].clone()).unwrap();
     assert_eq!(points(&picks(&h)[0]), held, "Preview leaves the field as it was");
-    (held, points(&previewed))
+    let first = picks(&h)[0][0].clone();
+    let taken = crate::dialogs_frame::take_out(&mut h.app, &first);
+    (held, points(&previewed), (taken, points(&picks(&h)[0])))
 }
 
 #[test]
 fn a_vertex_field_with_several_points_is_a_set_unless_its_schema_makes_it_a_route() {
     use cad_values::Vec3;
     let (a, b, pointer) = (Vec3::new(20.0, 20.0, 0.0), Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 10.0));
-    // As in 0.70.0: a click on a picked point takes it out, and Preview shows only the clicked points.
+    // As in 0.70.0: a click on a picked point takes it out, Preview shows only the clicked points,
+    // and Ctrl+click has no route to take a point out of.
     for annotation in [json!({"version":1,"accept":["vertex"]}), json!({"version":1,"accept":["vertex"],"route":false})] {
-        assert_eq!(vertex_clicks(&annotation), (vec![b], vec![b]), "{annotation}");
+        assert_eq!(vertex_clicks(&annotation), (vec![b], vec![b], (false, vec![b])), "{annotation}");
     }
-    // A route takes the point again, and Preview adds the point under the pointer.
-    let (held, previewed) = vertex_clicks(&json!({"version":1,"accept":["vertex"],"route":true}));
+    // A route takes the point again, Preview adds the point under the pointer, and Ctrl+click takes
+    // out the point's last occurrence.
+    let (held, previewed, taken) = vertex_clicks(&json!({"version":1,"accept":["vertex"],"route":true}));
     assert_eq!(held, [a, b, a]);
     assert_eq!(previewed, [a, b, a, pointer]);
+    assert_eq!(taken, (true, vec![a, b]));
 }
 
 #[test]
