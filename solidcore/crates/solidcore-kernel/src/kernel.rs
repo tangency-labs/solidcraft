@@ -37,7 +37,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
 use crate::geom::context::Context;
@@ -176,6 +176,79 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
+    crossings: AddedCrossings,
+}
+
+/// The crossings of a plane that a curve's solve left out and that are read from the curve's
+/// control points instead (`surface::surface::plane_crossings`, not upstream,
+/// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
+/// they added any. An operation whose result is refused with them is done again without. A clone
+/// notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct AddedCrossings {
+    left_out: bool,
+    added: Arc<AtomicBool>,
+    dips: Arc<Mutex<Vec<Dip>>>,
+}
+
+/// A place where a curve of one body that goes through a plane of the other, by a crossing that was
+/// added, is farthest from that plane between two crossings: the pieces of the bodies there are to
+/// lie on the side it is on ([`AddedCrossings::dips`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dip {
+    /// The point of the curve.
+    pub at: [f64; 3],
+    /// How many times the tolerance of the solve it is away from the plane.
+    pub tolerances: f64,
+}
+
+impl AddedCrossings {
+    /// Such crossings stay left out, as the solve left them.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// As these, with a record of its own.
+    #[must_use]
+    pub fn watched(&self) -> Self {
+        Self {
+            left_out: self.left_out,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that some crossing was added.
+    pub fn note(&self) {
+        self.added.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes where the curves a crossing was added to are farthest from the plane.
+    pub fn note_dips(&self, dips: &[Dip]) {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(dips);
+    }
+
+    /// Where the curves a crossing was added to are farthest from the plane, between each two of
+    /// their crossings.
+    #[must_use]
+    pub fn dips(&self) -> Vec<Dip> {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl ContactReadings {
@@ -191,6 +264,26 @@ impl ContactReadings {
             reading,
             ..Self::default()
         }
+    }
+
+    /// These readings, adding crossings as `crossings` says and noting them there.
+    #[must_use]
+    pub fn with_crossings(self, crossings: &AddedCrossings) -> Self {
+        Self {
+            crossings: crossings.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the crossings a curve's solve left out.
+    #[must_use]
+    pub const fn crossings(&self) -> &AddedCrossings {
+        &self.crossings
+    }
+
+    /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
+    pub(crate) const fn adds_crossings(&self) -> bool {
+        !self.crossings.left_out
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.
@@ -369,6 +462,11 @@ pub struct Caches {
     /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
     /// kernel option.
     pub(crate) loose_vertex_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
+    /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
+    /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) no_rim_reach: Cell<bool>,
+    pub(crate) took_rim_reach: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -392,6 +490,8 @@ impl Default for Caches {
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
+            no_rim_reach: Cell::new(false),
+            took_rim_reach: Cell::new(false),
             contacts: ContactReadings::default(),
         }
     }
@@ -413,6 +513,7 @@ impl Caches {
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
+            no_rim_reach: Cell::new(self.no_rim_reach.get()),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
@@ -2962,6 +3063,7 @@ impl Kernel {
                 ),
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
+                no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -3200,6 +3302,29 @@ impl Kernel {
         let out = f(self);
         self.caches.loose_vertex_reach.set(held);
         out
+    }
+
+    /// Runs `f` with rounds run on past an end where a curved side comes back (`on`) or not,
+    /// and gives with its result whether one was; then restores the previous mode
+    /// (tangency-labs/solidcraft#38310).
+    pub fn with_rim_reach<T>(&mut self, on: bool, f: impl FnOnce(&mut Kernel) -> T) -> (T, bool) {
+        let held = self.caches.no_rim_reach.replace(!on);
+        let taken = self.caches.took_rim_reach.replace(false);
+        let out = f(self);
+        self.caches.no_rim_reach.set(held);
+        (out, self.caches.took_rim_reach.replace(taken))
+    }
+
+    /// Whether rounds are run on past an end where a curved side comes back
+    /// ([`Self::with_rim_reach`]).
+    #[must_use]
+    pub fn runs_on_to_rims(&self) -> bool {
+        !self.caches.no_rim_reach.get()
+    }
+
+    /// Notes that a round is run on so ([`Self::with_rim_reach`]).
+    pub fn note_rim_reach(&self) {
+        self.caches.took_rim_reach.set(true);
     }
 
     /// How this kernel's intersections read a contact that could be a touching line or a
