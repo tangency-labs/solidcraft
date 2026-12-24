@@ -1046,15 +1046,19 @@ fn a_round_in_two_arcs_splits_the_plate_where_they_join() {
         p(0.0, 40.0),
     ];
     let half = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
-    let arcs = [
-        (4, p(25.0 + half, 7.0 - half)),
-        (5, p(25.0 - half, 7.0 - half)),
-    ];
-    let curves = outline(&k, &points, &arcs);
-    for (lean, four) in [(5.0_f64, 62_691.373_534), (8.0, 50_612.908_057)] {
-        let degrees = det::atan2(lean, 10.0).to_degrees();
-        let (_, v) = built(&mut k, &curves, degrees, OffsetCornerType::CurveExtension);
-        assert_rel(v, four / 4.0, 1e-6);
+    // the second time with one arc's radius off by about 1e-10, as points rounded to nine digits
+    // give it: it touches that much later than the other
+    for off in [0.0, 1e-10] {
+        let arcs = [
+            (4, p(25.0 + half + off, 7.0 - half)),
+            (5, p(25.0 - half, 7.0 - half)),
+        ];
+        let curves = outline(&k, &points, &arcs);
+        for (lean, four) in [(5.0_f64, 62_691.373_534), (8.0, 50_612.908_057)] {
+            let degrees = det::atan2(lean, 10.0).to_degrees();
+            let (_, v) = built(&mut k, &curves, degrees, OffsetCornerType::CurveExtension);
+            assert_rel(v, four / 4.0, 1e-6);
+        }
     }
 }
 

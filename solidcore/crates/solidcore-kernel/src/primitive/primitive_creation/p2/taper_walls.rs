@@ -2341,7 +2341,22 @@ fn round_event(
             if best.is_some_and(|b| f >= b.f) {
                 continue;
             }
-            let split = |corner, hit, round, meets| Split {
+            // two arcs that join there touch at the same height but for rounding: from the later
+            // of the two on, both cross what they touched
+            let later = |f: f64, pairs: &[[usize; 2]]| -> Result<f64> {
+                let mut last = f;
+                for &[x, y] in pairs {
+                    let (wx, wy) = (sections.wall(x)?, sections.wall(y)?);
+                    let gap = |f| round_contact(wx, wy, moves, f, n).map(|(gap, _)| gap);
+                    if let (Some(g0), Some(g1)) = (gap(from), gap(below)) {
+                        if g0 > 0.0 && g0 > g1 {
+                            last = max2(last, from + (below - from) * min2(g0 / (g0 - g1), 1.0));
+                        }
+                    }
+                }
+                Ok(last)
+            };
+            let split = |f, corner, hit, round, meets| Split {
                 f,
                 corner,
                 hit,
@@ -2353,7 +2368,7 @@ fn round_event(
             let on_wall = sections.touched(live, prev, next, s, f, point, tol)?;
             best = match (on_round, on_wall) {
                 (Some(Touched::Inside), Some(Touched::Inside)) => {
-                    Some(split(c, s, Some(tangent_at(round, point)?), false))
+                    Some(split(f, c, s, Some(tangent_at(round, point)?), false))
                 }
                 // (solidcraft#39691) a round drawn in two arcs that touches where they join: the
                 // joint is where the section is cut, as at a corner
@@ -2362,21 +2377,31 @@ fn round_event(
                         && sections.grows(at(prev, j)?)?
                         && apart(prev, j, s)? =>
                 {
-                    Some(split(j, s, None, false))
+                    Some(split(
+                        later(f, &[[at(prev, j)?, s], [j, s]])?,
+                        j,
+                        s,
+                        None,
+                        false,
+                    ))
                 }
-                (Some(Touched::Inside), Some(Touched::Joint(j))) if apart(prev, j, c)? => {
-                    Some(split(j, c, None, false))
-                }
+                (Some(Touched::Inside), Some(Touched::Joint(j))) if apart(prev, j, c)? => Some(
+                    split(later(f, &[[c, at(prev, j)?], [c, j]])?, j, c, None, false),
+                ),
                 (Some(Touched::Joint(i)), Some(Touched::Joint(j)))
                     if sections.grows(i)?
                         && sections.grows(at(prev, i)?)?
                         && apart(prev, i, j)?
                         && apart(prev, i, at(prev, j)?)? =>
                 {
-                    Some(split(i, j, None, true))
+                    let (before_i, before_j) = (at(prev, i)?, at(prev, j)?);
+                    let pairs = [[i, j], [i, before_j], [before_i, j], [before_i, before_j]];
+                    Some(split(later(f, &pairs)?, i, j, None, true))
                 }
-                _ => best,
-            };
+                _ => None,
+            }
+            .filter(|s| best.is_none_or(|b| s.f < b.f))
+            .or(best);
         }
     }
     Ok(best)
