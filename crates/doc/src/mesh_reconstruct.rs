@@ -27,6 +27,8 @@ pub(crate) struct Reconstructed<'a> {
     pub facet_faces: usize,
     /// The tolerance the surfaces were fitted to (mm), after the fitter's limits.
     pub tolerance: f64,
+    /// Places read as two bands of cylinders or cones that could also be one round face.
+    pub also_round: usize,
     /// The part's own corners and facets, which its faces are named after: the mesh's as they are
     /// when it is one part.
     pub positions: Cow<'a, [Vec3]>,
@@ -85,12 +87,13 @@ struct Rebuilt {
     surface_faces: usize,
     facet_faces: usize,
     tolerance: f64,
+    also_round: usize,
 }
 
 impl Rebuilt {
     fn of<'a>(self, positions: Cow<'a, [Vec3]>, triangles: Cow<'a, [[u32; 3]]>) -> Reconstructed<'a> {
-        let Rebuilt { body, surface_faces, facet_faces, tolerance } = self;
-        Reconstructed { body, surface_faces, facet_faces, tolerance, positions, triangles }
+        let Rebuilt { body, surface_faces, facet_faces, tolerance, also_round } = self;
+        Reconstructed { body, surface_faces, facet_faces, tolerance, also_round, positions, triangles }
     }
 }
 
@@ -135,6 +138,7 @@ fn rebuild(
         surface_faces: fitted.iter().map(|f| f.brep.surface_faces()).sum(),
         facet_faces: fitted.iter().map(|f| f.brep.facet_faces()).sum(),
         tolerance: fitted.iter().map(|f| f.tolerance).fold(0.0, f64::max),
+        also_round: fitted.iter().map(|f| f.also_round).sum(),
     })
 }
 

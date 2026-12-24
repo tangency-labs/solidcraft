@@ -11,7 +11,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
 pub use solidcraft_kernel_api::mesh_fit::{
-    FACE_ORDER_VERSION, MeshFitError, MeshPart, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind,
+    ConvertedMesh, FACE_ORDER_VERSION, MeshFitError, MeshPart, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind, SourceMesh,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -50,6 +50,27 @@ pub fn separate_mesh_parts(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result
         Which::Solidcore => Solidcore.separate_mesh_parts(positions, triangles),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Ok(Vec::new()),
+    }
+}
+
+/// The mesh `repaired`, what [`repair_mesh`] made of the source mesh `given`, fitted as
+/// [`reconstruct_mesh`] fits a mesh, but refused where strips of zero-area triangles leave its
+/// sides open: closing them could keep a notch the repair cut. Refused for its open edges, and for
+/// nothing else, `given` is fitted instead. Also says which of the two the solid is made of.
+///
+/// # Errors
+/// [`MeshFitError`]: as [`reconstruct_mesh`], of `repaired`; where both are refused, the refusal
+/// of `repaired`.
+pub fn reconstruct_repaired_mesh(
+    repaired: SourceMesh<'_>,
+    given: SourceMesh<'_>,
+    tolerance: f64,
+) -> Result<(MeshReconstruction, ConvertedMesh), MeshFitError> {
+    match which(OpKind::MeshFit) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.reconstruct_repaired_mesh(repaired, given, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(MeshFitError::Failed(format!("fitting a mesh: {NO_KERNEL}").into())),
     }
 }
 
