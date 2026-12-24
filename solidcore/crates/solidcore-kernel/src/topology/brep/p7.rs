@@ -132,7 +132,7 @@ use crate::boolean::merge::p1::{MergeState, VertexCopy};
 use crate::boolean::merge::p2::{make_faceuse_with, MergeContext, MergeOperand, TopologyCopy};
 use crate::boolean::topology_intersector::p1::{Relations, TopologyIntersector};
 use crate::curve::crv_on_surf::CrvOnSurf;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{
     ignore_status, ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER,
@@ -1731,6 +1731,10 @@ fn make_face_with_curves_transfer_impl(
                     let Some(Some(curve)) = s3d.get_mut(ci) else {
                         return Err(null("missing curve"));
                     };
+                    // (not upstream) a line moved to its targets is left on [0, 1], while its
+                    // UV curve, the edge's trim curve, and the edge it is sewn to stay on the
+                    // interval it was lifted from: it is read over that interval again
+                    let lifted_from = curve.natural_interval();
                     let deformed = curve.deform_to_end_point_targets_on_surface(
                         k,
                         new_start,
@@ -1742,6 +1746,9 @@ fn make_face_with_curves_transfer_impl(
                         InValueType::Unconstrained,
                         Some((surface, None)),
                     )?;
+                    if let CurveKind::Line(line) = curve.kind_mut() {
+                        line.read_over(lifted_from)?;
+                    }
                     if let Some(d) = deformed {
                         if let Some(slot) = s3d.get_mut(ci) {
                             *slot = Some(d);
@@ -2411,7 +2418,11 @@ pub(crate) fn glue_edges_general_searching(
             eu1::set_orientation(b, deu2, o1)?;
         }
 
-        let surv_eus = ed::edgeuses(b, surv, None, None)?;
+        let surv_eus = if surv_wire {
+            ed::edgeuses(b, surv, None, None)?
+        } else {
+            Vec::new()
+        };
         ed::add_oriented_eu_pair(b, surv, deu1, deu2, Some(sector))?;
         // The moved edge uses now reference `surv`'s curve, interval and orientation, so
         // any gaps cached against `del` are stale (#21432).
@@ -2466,8 +2477,9 @@ pub(crate) fn glue_edges_general_searching(
 
         // Upstream destroys the deleted edge once its last pair has moved
         // (`delete pDeleteEdge`: its destruction notification and attribute cleanup).
+        // `del` was already unlinked from `b.edge_list` above via `remove_from_edge_list`.
         if b.edge(del)?.edgeuses.is_empty() {
-            ed::destroy(k, b, del, env)?;
+            ed::destroy_unlisted(k, b, del, env)?;
         }
         jj -= 2;
     }
@@ -3541,6 +3553,96 @@ mod tests {
         let (owners, edges, vertices) = build(&[]);
         assert_eq!((edges, vertices), (4, 4));
         assert!(owners.iter().all(Option::is_some), "{owners:?}");
+    }
+
+    /// The unit square again, its first side on the parameters -0.03 to 0.67 and ending 3e-5
+    /// short of the second: the gap is closed by moving both lines, and each edge still runs
+    /// over its UV curve's parameters, so the two agree at every parameter. The first edge's
+    /// line used to be left on 0 to 1, beside a trim curve on -0.03 to 0.67.
+    #[test]
+    fn a_line_moved_to_close_a_gap_keeps_its_parameters() {
+        let mut k = Kernel::default();
+        let mut b = Brep::new();
+        let region = b
+            .add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap();
+        b.set_infinite_region(Some(region));
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let mut uv_curves: Vec<Curve> = (0..4)
+            .map(|i| {
+                let (p, q) = (corners[i], corners[(i + 1) % 4]);
+                let short = if i == 0 { 3e-5 } else { 0.0 };
+                Curve::from(
+                    BSplineCurve::create_line_segment(
+                        2,
+                        Vec3::new(p.0, p.1, 0.0),
+                        Vec3::new(q.0 - short, q.1, 0.0),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let own = Extent1d::from_min_max(-0.03, 0.67);
+        assert!(uv_curves[0].reparam_bspline_to(&own).unwrap());
+        let mut owners = Vec::new();
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = ed::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        make_face_with_curve_owners_at_vertices(
+            &mut k,
+            &mut b,
+            Some(region),
+            FaceCurvesInput {
+                loops: vec![4],
+                curves_3d: None,
+                uv_curves: Some(uv_curves),
+                orientations: vec![OrientType::Same; 4],
+                loop_points: Vec::new(),
+            },
+            plane(),
+            &dom(),
+            OrientType::Same,
+            None,
+            &face_ref,
+            &[],
+            true,
+            &mut owners,
+            &mut env,
+        )
+        .unwrap();
+        let edges = p1::edges(&b, None).unwrap();
+        assert_eq!(edges.len(), 4);
+        let mut on_own = 0;
+        for e in edges {
+            let interval = b.edge(e).unwrap().interval;
+            if (interval.min() - own.min()).abs() < 1e-12 {
+                assert!((interval.max() - own.max()).abs() < 1e-12, "{interval:?}");
+                on_own += 1;
+            }
+            let edge = b.edge(e).unwrap();
+            let curve = edge.curve.as_ref().unwrap();
+            for eu in ed::edgeuses(&b, e, None, None).unwrap() {
+                let (Some(uv), _) = eu1::uv_trim_curve(&b, eu).unwrap() else {
+                    continue;
+                };
+                for f in [0.0, 0.25, 0.5, 1.0] {
+                    let t = interval.evaluate(f);
+                    let q = uv.evaluate_point(&k, t).unwrap();
+                    let on = plane().evaluate_point(&k, Point2::new(q.x, q.y)).unwrap();
+                    let at = curve.evaluate_point(&k, t).unwrap();
+                    assert!(on.distance(at) < 2e-5, "{e:?} at {t}: {on:?} {at:?}");
+                }
+            }
+        }
+        assert_eq!(on_own, 1);
     }
 
     #[test]
