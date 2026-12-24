@@ -1016,10 +1016,19 @@ ball, the normals of a plane, cylinder, cone, sphere or ring torus at its points
 cone given in closed form (a sphere's within `asin(ρ / |m - c|)` of the direction from its centre
 `c` to the ball's centre `m`, `ρ` the ball's radius), and θ is at least the angle between the two
 cones' axes less both half angles. The balls are widened by the reach they prove until that reach
-lies inside them. Where no angle is proved (the surfaces tangent or nearly so somewhere along the
-curve, a surface of another kind, a curve without a hull) the curve may lie anywhere across itself
-within the band of both tolerances, as at a boundary edge. That band is also the most a proved
+lies inside them. A plane square to the axis of a cylinder or cone needs no balls: every normal of
+either makes one angle with the axis (a quarter turn for a cylinder, `atan(1 / slope)` for a cone),
+so the plane crosses it everywhere at that angle (`plane_across_axis`). It holds up to the apex,
+which no ball about a small section near it stays clear of. Before, such a section had no reach, and
+the crossing of a cone's seam up to 2e-5 from the apex was taken onto the apex: the tip lost its
+seam. A section that leans has points nearer the apex than others, and a reach between the two would
+take part of the loop onto the apex, so it is left to the balls. Where no angle is proved (the
+surfaces tangent or nearly so somewhere along the curve, a surface of another kind, a curve without
+a hull) the curve may lie anywhere across itself within the band of both tolerances, as at a boundary edge. That band is also the most a proved
 reach counts: the seam edge that then stands for the curve has to hold it within both tolerances.
+A loop whose two ends the reach puts on one pole, and which stays within that band of the pole, is the
+pole: the two faces meet there at a point, and the loop makes no edge (`lies_on_pole`,
+`intersect/curve_class/p5.rs`). That is a plane at most its tolerance under a cone's apex.
 A classification reads the reach of its two surfaces (`SetIntersectData`) the first time it meets
 a seam or a pole (`source_reach_in`); the face intersection sets it for its curves
 (`intersection_curve_reach`, `topology/face/p3.rs`).
