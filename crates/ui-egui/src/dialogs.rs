@@ -19112,9 +19112,10 @@ mod awaiting_selection_tests {
 
     /// Buttons that wrap onto a second row need more than the message's share of a low dialog. Both
     /// rows show whole, with a line of the message and the field in use; in a still lower dialog the
-    /// text gives way to them. One row of buttons leaves the message its usual share (#39149).
+    /// text gives way to them. One row of buttons fits the message's usual share there, and needs
+    /// more than it only in the lower one, where it shows whole too (#39149).
     #[test]
-    fn wrapped_refusal_buttons_show_whole_in_a_low_dialog() {
+    fn refusal_buttons_show_whole_in_a_low_dialog() {
         use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
         use crate::tool_form::{Content, Field, render_refusal};
         use crate::ui_kit;
@@ -19193,6 +19194,9 @@ mod awaiting_selection_tests {
         let (body, notice, share) = draw(265.0, false);
         assert!((notice.height() - share).abs() < 1.0, "one row of buttons changes nothing: {notice:?} for {share}");
         assert!(body.contains_rect(rect("test:field")), "the field in use shows: {:?} in {body:?}", rect("test:field"));
+
+        let (_, notice, share) = draw(200.0, false);
+        assert!(notice.height() > share + 1.0, "one row needs more than {share} here: {notice:?}");
     }
 
     /// OK on a fillet whose saved edges are gone says so with the button that drops them: the
