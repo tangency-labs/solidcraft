@@ -4490,6 +4490,12 @@ impl FaceMotion {
         })
     }
 
+    /// The motion's translation when it is one (no turn), else `None`.
+    #[must_use]
+    pub fn translation(&self) -> Option<Vec3> {
+        (self.angle == 0.0).then_some(self.translate)
+    }
+
     /// The motion's parts as given and checked: the translation, the point the axis passes
     /// through, the unit axis and the angle in radians. The rotation comes first.
     pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
@@ -4536,7 +4542,7 @@ pub fn transformed_face_surface(
                 None
             }
         }
-        SurfaceKind::Cone(c) if angle == 0.0 && c.cylinder => {
+        SurfaceKind::Cone(c) if angle == 0.0 && (c.cylinder || c.semi_angle_deg == 0.0) => {
             let p = &c.rev.position;
             exact::dot(p.x_axis(), translate)
                 .zip(exact::dot(p.y_axis(), translate))

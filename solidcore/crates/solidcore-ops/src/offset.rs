@@ -39,8 +39,7 @@ use solidcore::offset::offset_executive::closed_thicken::{
 };
 use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
 use solidcore::offset::offset_executive::p2::{
-    inset_cutting_necks, local_operation_simple, offset_brep_simple, shell_brep_simple,
-    OffsetOptions, ShellOptions,
+    inset_cutting_necks, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -1061,7 +1060,12 @@ pub fn transform_face_with(
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
-        if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
+        // the construction chosen from the geometry ([`OffsetFacesExecutive::transform_following`]):
+        // the face and its rounds as one piece where the move classifies as a stretch, the
+        // face alone where it has no rounds to follow, the rounds taken off and put back
+        // otherwise
+        let mut exec = OffsetFacesExecutive::new();
+        if let Err(e) = exec.transform_following(k, b, picked, &motion, surface) {
             return Ok(Err(status(e, &in_order(order))));
         }
         let moved = std::mem::take(b);
