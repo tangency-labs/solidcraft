@@ -654,6 +654,11 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     // a group on a surface of no plausible size (a torus of a thousand on a small hole) takes a plausible type
     let mut out_groups = out_groups;
     super::refine::plausible_types(mesh, &mut out_groups);
+    // a shaft and the first row of the round at its end are on one torus too, though not on the round's: the rows of
+    // the groups beside it tell
+    if super::refine::round_beside_bands(mesh, &mut out_groups, &mut owner) > 0 {
+        drop_empty(&mut out_groups, &mut supergroups, &mut owner);
+    }
     // the arc through the three circles of two bands holds their vertices as the two cones do: unevenly turning
     // bands are the cones
     super::refine::part_uneven_bands(mesh, &mut out_groups, &mut owner);
