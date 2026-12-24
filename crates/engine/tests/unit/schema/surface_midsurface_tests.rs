@@ -291,6 +291,47 @@ fn joints_of(reply: &Value, kind: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// A 100 x 40 wall, 3 thick, stands on a 100 x 60 x 4 plate (its front at y = 31.5), with `change`
+/// made to it: the area of the default mid-surface and the reply's warning.
+fn wall_on_a_plate(change: Value) -> (f64, String) {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [0, 28.5, 4], "length": 100, "width": 3, "height": 40, "operation": "join", "targets": ["Part"]})),
+        ("solid.box", change),
+    ]);
+    let reply = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+    (solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area, warning)
+}
+
+/// A 10 x 10 pad or shallow recess covers 100 of the wall's 4000 mm², a fortieth: the wall is
+/// built from its own two faces and the patch is left for a decision. The plate's sheet at z = 2
+/// is 100 x 60 = 6000 mm², and the wall's at y = 30 runs from z = 2 to 44: 100 x 42 = 4200.
+#[test]
+fn a_small_pad_or_recess_leaves_the_wall_built() {
+    let pad = |d: f64| json!({"corner": [45, 31.5, 20], "length": 10, "width": d, "height": 10, "operation": "join", "targets": ["Part"]});
+    let recess = json!({"corner": [45, 30.5, 20], "length": 10, "width": 1, "height": 10, "operation": "cut", "targets": ["Part"]});
+    for change in [pad(0.5), pad(1.0), pad(2.0), recess] {
+        let (area, warning) = wall_on_a_plate(change.clone());
+        assert!((area - 10_200.0).abs() < 1e-6, "{change}: {area}, {warning}");
+    }
+    // The pad whose pair is within the thickness limit is said to be left.
+    let (_, warning) = wall_on_a_plate(pad(1.0));
+    assert!(warning.contains("need a decision"), "{warning}");
+}
+
+/// A pad 80 x 25 covers half of the wall: the wall is as much 4 thick as 3, and which to build
+/// stays a decision. Only the plate's two halves beside the wall are built, 100 x 28.5 each.
+#[test]
+fn a_wall_half_covered_by_a_pad_is_left_for_a_decision() {
+    let (area, warning) =
+        wall_on_a_plate(json!({"corner": [10, 31.5, 12], "length": 80, "width": 1, "height": 25, "operation": "join", "targets": ["Part"]}));
+    assert!((area - 5_700.0).abs() < 1e-6, "{area}");
+    assert!(warning.contains("2 pairs need a decision"), "{warning}");
+}
+
 /// A tube of radii 8 and 10 standing on a plate 60 x 60 x 4, its bore on through the plate: the
 /// tube's sheet (radius 9) runs down to the plate's halfway plane z = 2, and the plate's sheet
 /// reaches in to radius 9. 3600 - 81 pi + 2 pi 9 (40 - 2) = 3600 + 603 pi.
