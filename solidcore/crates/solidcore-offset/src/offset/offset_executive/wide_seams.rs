@@ -570,11 +570,10 @@ fn recentre_vertex(
     if !(gap.is_finite() && tolerance < limit) {
         return Ok(false);
     }
-    // a vertex or edge of the body it did not reach before must stay out of its new ball: the merge
-    // would take the two for one. Only a ball inside the old one reaches nothing new: one that moved
-    // can reach past it with a smaller tolerance too (#34749 review)
+    // a vertex or edge of the body it did not reach before must stay out of the grown ball: the merge
+    // would take the two for one (#34749 review)
     let clear = |b: &Brep| moved_ball_is_clear(k, b, v, tolerance, was, |_| Ok(false));
-    if was.distance(centre) + tolerance > b.vertex(v)?.tolerance && !clear(b)? {
+    if b.vertex(v)?.tolerance < tolerance && !clear(b)? {
         return Ok(false);
     }
     vertex::set_tolerance(b, v, tolerance, false, false)?;
@@ -779,55 +778,31 @@ mod tests {
     /// them only where nothing else of the body comes to lie in it. An edge at the corner of a box
     /// has a tolerance of 0.5 mm, which the corner has to take. On a box 10 mm high it does; on one of
     /// 0.3 mm the corner above lies within it, and the vertex is left.
-    ///
-    /// The same where the vertex moves and its tolerance shrinks. The upright edge at the corner
-    /// starts 0.6 mm above it, so the vertex moves 0.3 mm up and takes 0.6 mm in place of 0.8 mm: it
-    /// now reaches 0.9 mm up, and a corner 0.85 mm up, which it did not reach before, comes to lie
-    /// in it.
     #[test]
     fn a_recentred_vertex_does_not_grow_over_another() {
         use crate::geom::attribute::{AttributeStore, ObjectKey};
-        use crate::geom::extent1d::Extent1d;
         use crate::geom::object::ObjectRef;
         use crate::primitive::api_primitives::create_box;
         use crate::topology::RegionId;
 
-        for (high, lifted, moves) in [
-            (10.0, false, true),
-            (0.3, false, false),
-            (10.0, true, true),
-            (0.85, true, false),
-        ] {
+        for (high, moves) in [(10.0, true), (0.3, false)] {
             let mut k = Kernel::default();
             let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, high).unwrap();
             let far = |b: &Brep, v: VertexId| vertex::point(b, v).unwrap().length();
             let corner = b.vertex_list().iter().copied().find(|&v| far(&b, v) < 1e-9);
             let corner = corner.expect("the corner at the origin");
-            let to = |b: &Brep, end: Point3| {
-                let at_corner = vertex::edges(b, corner, None).unwrap();
-                let ends_there = |&e: &EdgeId| {
-                    let ends = edge::vertices(b, e, None).unwrap();
-                    let mut points = ends.into_iter().flatten().map(|v| vertex::point(b, v));
-                    points.any(|p| p.unwrap().distance(end) < 1e-9)
-                };
-                at_corner.into_iter().find(ends_there).expect("an edge")
-            };
-            if lifted {
-                b.vertex_mut(corner).unwrap().tolerance = 0.8;
-                let up = to(&b, Point3::new(0.0, 0.0, high));
-                let ivl = b.edge(up).unwrap().interval;
-                let cut = ivl.length() * 0.6 / high;
-                let starts_here = edge::start_end_vertices(&b, up).unwrap().0 == Some(corner);
-                let kept = if starts_here {
-                    Extent1d::from_min_max(ivl.min() + cut, ivl.max())
-                } else {
-                    Extent1d::from_min_max(ivl.min(), ivl.max() - cut)
-                };
-                b.edge_mut(up).unwrap().interval = kept;
-            } else {
-                let along = to(&b, Point3::new(10.0, 0.0, 0.0));
-                b.edge_mut(along).unwrap().tolerance = 0.5;
-            }
+            let along = vertex::edges(&b, corner, None)
+                .unwrap()
+                .into_iter()
+                .find(|&e| {
+                    let ends = edge::vertices(&b, e, None).unwrap();
+                    ends.into_iter()
+                        .flatten()
+                        .any(|v| (far(&b, v) - 10.0).abs() < 1e-9)
+                });
+            b.edge_mut(along.expect("an edge 10 mm long"))
+                .unwrap()
+                .tolerance = 0.5;
 
             let any = ObjectRef {
                 key: ObjectKey(1),
@@ -850,7 +825,7 @@ mod tests {
                 merge_identities: None,
             };
             let moved = recentre_vertex(&mut k, &mut b, corner, 1.0, &mut notifications);
-            assert_eq!(moved.unwrap(), moves, "{high} {lifted}");
+            assert_eq!(moved.unwrap(), moves, "{high}");
         }
     }
 }

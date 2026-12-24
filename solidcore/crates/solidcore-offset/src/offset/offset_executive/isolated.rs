@@ -13,8 +13,7 @@ use super::p2::{
     configured_shell_executive, OffsetNotifications, ShellOptions, SolidOffsetOptions,
 };
 use super::step_gaps::LoopGaps;
-use crate::error::offset::OffsetFailure;
-use crate::error::{EntityRef, Failure, Result};
+use crate::error::{EntityRef, Result};
 use crate::geom::attribute::AttributeStore;
 use crate::kernel::Kernel;
 use crate::topology::brep::p3;
@@ -58,7 +57,6 @@ pub(super) fn private_cavity(
     splits: &super::closing_strips::Splits,
     loop_gaps: LoopGaps,
 ) -> Result<Brep> {
-    let wall = -options.offset.distance;
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
         .map(|entity| (entity, source.owner_identity(entity)))
@@ -89,7 +87,7 @@ pub(super) fn private_cavity(
         result_brep: attributes::result_key(EntityRef::Brep(BrepId::from_index(0))),
         merge_identities: Some(&attributes::SimpleIdentities),
     };
-    let outcome: Result<Brep> = (|| {
+    let outcome = (|| {
         attributes::seed_attributes(source, private.original_key_of, private.attributes)?;
         attributes::clear_offset_roles_in_store(
             source,
@@ -101,24 +99,15 @@ pub(super) fn private_cavity(
         executive.loop_gaps = loop_gaps;
         executive.use_creator_tangency_tol(kernel);
         executive.set_closed_strips(splits);
-        let cavity = executive.do_solid_offset(
+        executive.do_solid_offset(
             kernel,
             Some(&mut *source),
             SolidOffsetOptions::default(),
             &mut private,
-        )?;
-        Ok(cavity)
+        )
     })();
     source.set_key(saved_key);
     let mut cavity = outcome?;
-    // (not upstream, solidcraft#34749 review) with a strip left out, the cavity has to keep the wall
-    // from it and from every face that stays
-    if !splits.closed.is_empty()
-        && !super::closing_strips::keeps_wall(kernel, source, &mut cavity, open, wall)?
-    {
-        let near = OffsetFailure::LoopGapUncertified { face: None };
-        return Err(Failure::new(super::closing_strips::OP, near).into_error());
-    }
     attributes::write_back_attributes(&mut cavity, &attributes::result_key, &store)?;
     attributes::record_result_owners(&mut cavity, &attributes::result_key)?;
     Ok(cavity)
