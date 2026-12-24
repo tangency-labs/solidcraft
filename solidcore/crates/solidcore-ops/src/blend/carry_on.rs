@@ -366,7 +366,8 @@ pub enum OverHoles<B> {
 /// angle to its face, or no deeper than the kernel reads it, has no such column, and is refused
 /// where the blend builds. Where a face ends so near the contact line that the blend is as good as
 /// level with it there ([`Raised::ledge`]), what can't be built this way is left to [`carry_on`],
-/// whose blend then has no ledge. `found`: the edge's faces, as [`super::carried_faces`] gives them;
+/// whose blend then has no ledge. Else only the faces that hold the whole contact line are carried
+/// on for it: the blend then still rolls on over the end of the other. `found`: the edge's faces, as [`super::carried_faces`] gives them;
 /// `size`: the body's size.
 ///
 /// # Errors
@@ -386,10 +387,18 @@ pub fn blend_over_holes<O: CarryOnOps>(
     if !faces.iter().any(|(_, r)| r.short) || faces.iter().all(|(_, r)| r.lids.is_empty()) {
         return Ok(OverHoles::No);
     }
-    let ledge = faces.iter().any(|(_, r)| r.ledge);
-    match over_holes(ops, body, &faces, size, blend) {
-        Ok(OverHoles::Refused) | Err(_) if !ledge => Ok(OverHoles::No),
-        out => out,
+    let whole: Vec<CarriedFace> = faces
+        .iter()
+        .filter(|(_, r)| !r.ledge)
+        .map(|&(c, _)| *c)
+        .collect();
+    match over_holes(ops, body, &faces, size, &blend) {
+        out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
+        _ if whole.len() == faces.len() => Ok(OverHoles::No),
+        out => match carry_on(ops, body, &whole, size, &blend) {
+            Ok(Some(built)) => Ok(OverHoles::Built(built)),
+            _ => out,
+        },
     }
 }
 
