@@ -424,6 +424,15 @@ impl Body {
         unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
     }
 
+    /// The distances of many points to the nearest face: refused, the stub has no kernel to
+    /// measure them.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn surface_distances(&self, _points: &[Vec3], _slack: f64) -> Result<Vec<Option<f64>>> {
+        refused("Body::surface_distances")
+    }
+
     /// The face's plane, when it is planar; none (counted) in the stub build.
     #[must_use]
     pub fn face_plane(&self, _index: usize) -> Option<Plane> {

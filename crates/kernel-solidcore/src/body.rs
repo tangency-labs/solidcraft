@@ -2646,6 +2646,40 @@ impl Body {
         out
     }
 
+    /// The distance from each of `points` to the nearest face, at most `slack` more than the exact
+    /// least ([`solidcore_ops::Body::nearest_distances`]), `None` where no face answers: for the
+    /// many points of another body's surface ([`Body::area_samples`]), wherever they lie, where
+    /// [`Body::nearest_distances`] is for a few and gives up far off. In parts on several threads,
+    /// each on a copy of the body, as the kernel holds a body for a whole call. Stops with the
+    /// work over this thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a point or `slack` that is not finite or a `slack` below zero;
+    /// [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body and the
+    /// kernel's failure.
+    pub fn surface_distances(&self, points: &[Vec3], slack: f64) -> Result<Vec<Option<f64>>> {
+        /// Points a part holds, many enough that copying the body and boxing its faces is a
+        /// small share of the part's work.
+        const PART: usize = 4096;
+        const THREADS: usize = 8;
+        let form = self.exact_form("surface distances")?;
+        let (body, order) = &*form;
+        let parts: Vec<&[Vec3]> = points.chunks(PART).collect();
+        let measured = crate::par::map_on_threads(&parts, THREADS, |part| {
+            let xyz: Vec<[f64; 3]> = part.iter().map(|p| [p.x, p.y, p.z]).collect();
+            crate::watch::under_stop(|| {
+                let (own, order) = body.copy_with_order(order)?;
+                own.nearest_distances(&order, &xyz, slack)
+            })
+            .map_err(|e| ops_failure("surface distances", e))
+        });
+        let mut out = Vec::with_capacity(points.len());
+        for part in measured {
+            out.extend(part.ok_or_else(|| KernelError::Internal("surface distances: a worker failed".into()))??);
+        }
+        Ok(out)
+    }
+
     /// The face of `self` nearest `p` within `tol`, or `None`.
     pub fn face_at(&self, p: Vec3, tol: f64) -> Option<usize> {
         self.face_and_dist_at(p, tol).map(|(_, f)| f)
