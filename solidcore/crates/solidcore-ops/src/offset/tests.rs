@@ -3646,6 +3646,67 @@ fn a_feature_narrower_than_twice_the_wall_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// The same features on a block shelled with a face open (an enclosure standing on thin feet, a
+/// lid with a locating pin): the wall in front of the open face is gone, but the feature is
+/// still filled by the wall of its own sides, so it stays solid on the hollow of the block
+/// without it. Every pin's side collapses onto its axis, which refused the shell wherever a
+/// face was open.
+///
+/// Closed form on the 30 x 20 x 10 block with the wall t and its bottom open: 6000 and the
+/// features, less (30 - 2t)(20 - 2t)(10 - t). With its x = 0 side open: less
+/// (30 - t)(20 - 2t)(10 - 2t).
+///
+/// A pin on the open face itself has no wall under it to stand on: still refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_feature_narrower_than_twice_the_wall_stays_solid_beside_an_open_face() {
+    all_fixes();
+    let join = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let bottom = |b: &Body| face(b, &order(b), |x| x.max.z.abs() < 1e-6);
+    let side = |b: &Body| face(b, &order(b), |x| x.max.x.abs() < 1e-6);
+    let open_below = |t: f64| ABC - (30.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - t);
+    let pins = |at: &[[f64; 2]]| {
+        at.iter().fold(block(), |b, &[x, y]| {
+            join(b, make_cylinder([x, y, 10.0], 1.25, 5.0).unwrap())
+        })
+    };
+    let pin = PI * 1.25 * 1.25 * 5.0;
+
+    // one pin: thinner than the wall, and just as thin
+    for t in [1.25, 1.5, 2.0] {
+        let b = pins(&[[15.0, 10.0]]);
+        shells_to(&b, &[bottom(&b)], t, open_below(t) + pin, "a pin");
+    }
+    // four, and one side open instead of the bottom
+    let feet = [[4.0, 4.0], [26.0, 4.0], [4.0, 16.0], [26.0, 16.0]];
+    let b = pins(&feet);
+    shells_to(&b, &[bottom(&b)], 2.0, open_below(2.0) + 4.0 * pin, "feet");
+    let b = pins(&feet);
+    let want = ABC + 4.0 * pin - 28.0 * 16.0 * 6.0;
+    shells_to(&b, &[side(&b)], 2.0, want, "feet, a side open");
+    // the bottom and a side open: the cavity runs out through both
+    let b = pins(&feet);
+    let want = ABC + 4.0 * pin - 28.0 * 16.0 * 8.0;
+    shells_to(&b, &[bottom(&b), side(&b)], 2.0, want, "feet, two open");
+    // a half ball r 1.5 on the top
+    let b = join(block(), make_sphere([15.0, 10.0, 10.0], 1.5).unwrap());
+    let dome = 2.0 / 3.0 * PI * 1.5 * 1.5 * 1.5;
+    shells_to(&b, &[bottom(&b)], 2.0, open_below(2.0) + dome, "a dome");
+
+    // the pin on the face that is opened
+    let b = pins(&[[15.0, 10.0]]);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 10.0).abs() < 1e-6 && (x.max.z - 10.0).abs() < 1e-6
+    });
+    let before = volume(&b);
+    assert!(shell(&b, &order(&b), &[top], -2.0).is_err());
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// Three pins r 0.5, 2 high, on the top of the 30 x 20 x 10 block, shelled closed with a wall
 /// of their radius (solidcore#3353, acid-8 stage 5's seven bosses): each pin's side collapses
 /// onto its axis, so all three come off together, what is left is shelled once (two shells in
@@ -12570,6 +12631,189 @@ mod drafts {
         );
         assert!(!text.contains("not supported yet"), "{text}");
         assert_eq!(c.to_smb(false).unwrap(), before);
+    }
+
+    /// The L of two legs, each `x`, `y` from 0 to 30 and 12 wide, 24 high, its inside upright
+    /// edge rounded by `r`: the body, and the record indices of its two inside walls and the round.
+    fn rounded_l(r: f64) -> (crate::Body, Order, [usize; 3]) {
+        let b = crate::boolean::boolean(
+            make_box([0.0; 3], [30.0, 12.0, 24.0]).unwrap(),
+            make_box([0.0; 3], [12.0, 30.0, 24.0]).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        round(&b, &[[12.0, 12.0, 12.0]], r);
+        let o = order(&b);
+        let faces = [side(&b, &o, 0, 12.0), side(&b, &o, 1, 12.0), curved(&b, &o)];
+        (b, o, faces)
+    }
+
+    /// The edges of `b` through `at` rounded by `r`.
+    fn round(b: &crate::Body, at: &[[f64; 3]], r: f64) {
+        let edges: Vec<usize> = at.iter().map(|&p| super::edge_at(b, p)).collect();
+        let sizes = vec![r; at.len()];
+        let kind = crate::blend::Blend::Round;
+        let corners = crate::blend::Corners::Filled;
+        crate::blend::blend(b, kind, &edges, &sizes, &[], corners).unwrap();
+    }
+
+    /// The volume of [`rounded_l`]'s block with its two inside walls drafted out into the notch
+    /// by 5 degrees from the end they stay at, sharp: a leg is `w = 12 + s z` wide at the
+    /// height z, s = tan 5 degrees, the section `60 w - w^2`, so over the height h
+    /// `V = 60 (12 h + s h^2 / 2) - ((12 + s h)^3 - 12^3) / (3 s)`.
+    fn sharp_l() -> f64 {
+        let (h, s) = (24.0, TAN_FIVE);
+        let w = 12.0 + s * h;
+        60.0 * (12.0 * h + s * h * h / 2.0) - (w * w * w - 1728.0) / (3.0 * s)
+    }
+
+    /// The area between two walls square to each other and a round of radius 1 tangent to both:
+    /// a unit square less a quarter disc.
+    const CORNER: f64 = 1.0 - PI / 4.0;
+
+    fn valid(b: &crate::Body, faces: usize) {
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        assert!(b.is_manifold_solid().unwrap());
+        assert_eq!(b.counts().unwrap()[0], faces);
+    }
+
+    /// solidcraft#37939: an inside round drafted with its two walls, its radius `r - s z` zero
+    /// at `z = r / s`, s = tan 5 degrees. With `r = 12 s` that is z = 12, half way up the block:
+    /// below, the cone fills [`CORNER`] times its radius squared, in all
+    /// `CORNER r^2 12 / 3`; above, the walls meet in a sharp edge. The block's 8 faces and the
+    /// cone. The mirrored draft, about the top, uses the round up going down: the same volume.
+    /// It was refused, "a drafted cone would close within the face".
+    #[test]
+    fn an_inside_round_a_draft_uses_up_half_way_ends_in_a_point() {
+        all_fixes();
+        let r = 12.0 * TAN_FIVE;
+        let want = sharp_l() + CORNER * r * r * 12.0 / 3.0;
+        for (neutral, angle) in [([0.0; 3], -five()), ([0.0, 0.0, 24.0], five())] {
+            let (b, o, faces) = rounded_l(r);
+            draft(&b, &o, &faces, neutral, Z, Z, angle).unwrap();
+            assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+            valid(&b, 9);
+        }
+    }
+
+    /// The same block with a round of 3, whose radius is 3 - 24 s = 0.9003 at the top: the cone
+    /// runs the whole height, and fills `CORNER (3^3 - (3 - 24 s)^3) / (3 s)`.
+    #[test]
+    fn an_inside_round_a_draft_leaves_to_the_top_stays_a_cone() {
+        all_fixes();
+        let (b, o, faces) = rounded_l(3.0);
+        draft(&b, &o, &faces, [0.0; 3], Z, Z, -five()).unwrap();
+        let top = 3.0 - 24.0 * TAN_FIVE;
+        let want = sharp_l() + CORNER * (27.0 - top * top * top) / (3.0 * TAN_FIVE);
+        assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+        valid(&b, 9);
+    }
+
+    /// A round picked without its walls closes on its own axis between walls that stay: refused
+    /// as a pin is (#22807), the body as it came in.
+    #[test]
+    fn an_inside_round_drafted_without_its_walls_until_it_closes_is_refused() {
+        all_fixes();
+        let (b, o, faces) = rounded_l(12.0 * TAN_FIVE);
+        let before = b.to_smb(false).unwrap();
+        assert_eq!(
+            draft(&b, &o, &faces[2..], [0.0; 3], Z, Z, -five()).unwrap_err(),
+            Error::OffsetRefused {
+                face: None,
+                why: crate::OffsetRefusal::DraftConeCloses,
+            }
+        );
+        assert_eq!(b.to_smb(false).unwrap(), before);
+    }
+
+    /// The block of [`an_inside_round_a_draft_uses_up_half_way_ends_in_a_point`] with a hollow
+    /// 0.01 each way inside it, 0.19 behind the wall x = 12 and 1.26 from the round's axis at
+    /// (12 + r, 12 + r), r = 12 s = 1.0499. The corner's wedge passes 1.25 times as far past
+    /// the round as the edge does: at the height 0.5 it runs from `r - 0.5 s = 1.01` out to
+    /// `1.01 (1 + 1.25 (sqrt 2 - 1)) = 1.53`. Joining it would fill the hollow, whose
+    /// volume, 1e-6, is below what the volume check can tell: refused, the hollow kept.
+    #[test]
+    fn a_round_that_runs_out_beside_a_small_hollow_is_refused_not_filled() {
+        all_fixes();
+        let (b, _, _) = rounded_l(12.0 * TAN_FIVE);
+        let b = crate::boolean::boolean(
+            b,
+            make_box([11.80, 12.83, 0.5], [0.01; 3]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&b);
+        let faces = [
+            face(&b, &o, |bx| {
+                (bx.min().x - 12.0).abs() < 1e-9 && (bx.max().x - 12.0).abs() < 1e-9
+            }),
+            face(&b, &o, |bx| {
+                (bx.min().y - 12.0).abs() < 1e-9 && (bx.max().y - 12.0).abs() < 1e-9
+            }),
+            curved(&b, &o),
+        ];
+        let before = b.to_smb(false).unwrap();
+        assert_eq!(
+            draft(&b, &o, &faces, [0.0; 3], Z, Z, -five()).unwrap_err(),
+            Error::OffsetRefused {
+                face: None,
+                why: crate::OffsetRefusal::DraftConeCloses,
+            }
+        );
+        assert_eq!(b.to_smb(false).unwrap(), before);
+    }
+
+    /// The attempt after a refusal leaves the failure reported as the refusal's, whatever
+    /// failed inside it (solidcraft#37939).
+    #[test]
+    fn a_discarded_attempt_leaves_the_first_refusals_failure() {
+        let b = make_box([0.0; 3], [1.0; 3]).unwrap();
+        let refuse = |why: Error| {
+            crate::session::with_body("a try", &b, |_, _| Ok(Err::<(), _>(why.clone())))
+                .and_then(|r| r)
+        };
+        assert_eq!(refuse(Error::NoRoom), Err(Error::NoRoom));
+        let first = crate::session::failed_so_far();
+        assert!(first.0.is_some());
+        let made = crate::offset::run_out::or_as_refused(|| {
+            let failed = refuse(Error::Argument);
+            assert_ne!(crate::session::failed_so_far(), first);
+            failed.map(Some)
+        });
+        assert_eq!(made, Ok(None));
+        assert_eq!(crate::session::failed_so_far(), first);
+    }
+
+    /// The outside corner (solidcraft#37939): the four sides of a 20 x 16 x 24 block with its
+    /// four upright edges rounded by `r = 12 s`, drafted in 5 degrees about the bottom. The
+    /// sharp block's section at z is `(20 - 2 s z)(16 - 2 s z)`, over the height h
+    /// `320 h - 36 s h^2 + 4 s^2 h^3 / 3`; each round takes `CORNER r^2 12 / 3` off it, up to
+    /// its point at z = 12. The block's 6 faces and four cones.
+    #[test]
+    fn four_outside_rounds_a_draft_uses_up_half_way_end_in_points() {
+        all_fixes();
+        let (h, s) = (24.0, TAN_FIVE);
+        let r = 12.0 * s;
+        let b = make_box([0.0; 3], [20.0, 16.0, h]).unwrap();
+        let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 16.0], [0.0, 16.0]];
+        round(&b, &corners.map(|[x, y]| [x, y, 12.0]), r);
+        let o = order(&b);
+        // every face but the two flat ends
+        let mut faces: Vec<usize> = (0..o.faces.len()).collect();
+        for end in [0.0, h] {
+            let flat = face(&b, &o, |bx| {
+                (bx.min().z - end).abs() < 1e-9 && (bx.max().z - end).abs() < 1e-9
+            });
+            faces.retain(|&f| f != flat);
+        }
+        assert_eq!(faces.len(), 8);
+        draft(&b, &o, &faces, [0.0; 3], Z, Z, five()).unwrap();
+        let sharp = 320.0 * h - 36.0 * s * h * h + 4.0 * s * s * h * h * h / 3.0;
+        let want = sharp - 4.0 * CORNER * r * r * 12.0 / 3.0;
+        assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+        valid(&b, 10);
     }
 
     /// A cylinder along the pull z whose axis runs parallel to the neutral plane x = c is refused
