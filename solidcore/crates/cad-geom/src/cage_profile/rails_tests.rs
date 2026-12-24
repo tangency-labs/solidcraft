@@ -907,6 +907,19 @@ fn a_rail_that_runs_along_the_plane_of_a_ring_is_refused_and_one_bent_on_it_is_n
         along(&sections, &[level], &loft(8, 2, false)).unwrap_err(),
         wanted
     );
+    // The tube with two segments along, and a rail with a step of 4 outward in the plane of
+    // the ring at height 15: (10, 0, 15) lies on it as much as (14, 0, 15) does, and the
+    // ring is not taken to the end of the step.
+    let step = vec![
+        v(10.0, 0.0, 0.0),
+        v(10.0, 0.0, 15.0),
+        v(14.0, 0.0, 15.0),
+        v(10.0, 0.0, 30.0),
+    ];
+    assert_eq!(
+        along(&tube(), &[step], &loft(16, 2, false)).unwrap_err(),
+        wanted
+    );
     // A rail with one point of its own in that plane, where it bends, passes it there.
     let bent = vec![v(0.0, -10.0, 0.0), v(0.0, -12.0, 15.0), v(0.0, -10.0, 30.0)];
     let on = limit_points(&along(&sections, &[bent], &loft(8, 2, false)).unwrap());
@@ -1347,6 +1360,70 @@ fn rails_that_pass_a_ring_less_than_a_segment_apart_are_refused_though_they_touc
     let on = limit_points(&along(&sections, &rails, &loft(16, 2, false)).unwrap());
     assert!(near(on[16], spoke(12.0, 0.0, 15.0)), "{:?}", on[16]);
     assert!(near(on[17], spoke(12.5, 22.5, 15.0)), "{:?}", on[17]);
+}
+
+#[test]
+fn rails_drawn_a_segment_apart_on_a_circle_read_as_chords_are_not_refused_as_too_close() {
+    // The tube with six segments around, the stations every 60 degrees from +X, and a rail
+    // on the middle of each segment, at 30, 90, ... 330 degrees, that bulges by 2: the rails
+    // lie exactly a segment apart. The circles are 256 chords, and a rail's point on the
+    // circle lies outside the chord it touches, so its place comes out a hair off the middle
+    // and two of the rails a hair less than a segment apart: 1.7e-7 of a segment (measured).
+    let sections = tube();
+    let rails: Vec<Vec<Vec3>> = (0..6)
+        .map(|rail| tent(30.0 + 60.0 * f64::from(rail), 2.0))
+        .collect();
+    let cage = along(&sections, &rails, &loft(6, 2, false)).unwrap();
+    // The surface passes every rail's point at height 15, within the 1e-7 to which a ring is
+    // moved onto its rails, near the middle of the rail's segment.
+    for rail in 0..6 {
+        let want = spoke(12.0, 30.0 + 60.0 * f64::from(rail), 15.0);
+        let off = passes(&cage, 0.5 + f64::from(rail), want);
+        assert!(off < 2e-7, "rail {rail}: {off}");
+    }
+    // The ring through six points p on a circle of radius r, every 60 degrees: its controls
+    // are c = k p, where (c before + 4 c + c after) / 6 = p, and the points before and after
+    // add up to p, so (1 + 4) k / 6 = 1 and k = 6/5. Half-way between two stations the curve
+    // takes 1, 23, 23 and 1 of the four controls about it, over 48: seen from that middle the
+    // first and last lie at 90 degrees and the inner two at 30, so it passes
+    // 6/5 x 23 x 2 cos 30 / 48 r = 23 root 3 / 40 r from the axis. Through the rails' 12 the
+    // stations lie at 12 x 40 / (23 root 3) = 160 root 3 / 23 = 12.049049 from the axis. The
+    // ring the rails start from has its stations on the chords, up to 10 (1 - cos(180 / 256
+    // degrees)) = 0.00075 inside the circle, and is moved by about 1.2 times: within 0.001.
+    let reach = 160.0 * 3.0_f64.sqrt() / 23.0;
+    let on = limit_points(&cage);
+    for station in 0..6 {
+        let got = on[6 + station];
+        let want = spoke(reach, 60.0 * station as f64, 15.0);
+        assert!(got.dist(want) < 1e-3, "station {station}: {got:?} {want:?}");
+    }
+    // Five segments around and a rail on the middle of each, two of them 9.4e-8 of a segment
+    // less than a segment apart (measured): each is passed too.
+    let rails: Vec<Vec<Vec3>> = (0..5)
+        .map(|rail| tent(36.0 + 72.0 * f64::from(rail), 2.0))
+        .collect();
+    let cage = along(&sections, &rails, &loft(5, 2, false)).unwrap();
+    for rail in 0..5 {
+        let want = spoke(12.0, 36.0 + 72.0 * f64::from(rail), 15.0);
+        let off = passes(&cage, 0.5 + f64::from(rail), want);
+        assert!(off < 2e-7, "rail {rail}: {off}");
+    }
+}
+
+/// How near the surface of `cage`, an open tube without corners, passes `point` on its ring
+/// 1, looked for within a tenth of a segment of `place` by halving the stretch by thirds.
+fn passes(cage: &ProfileCage, place: f64, point: Vec3) -> f64 {
+    let off = |at: f64| surface(cage, 1.0, at).dist(point);
+    let (mut low, mut high) = (place - 0.1, place + 0.1);
+    for _ in 0..200 {
+        let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+        if off(a) < off(b) {
+            high = b;
+        } else {
+            low = a;
+        }
+    }
+    off(0.5 * (low + high))
 }
 
 #[test]

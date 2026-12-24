@@ -910,8 +910,11 @@ that it runs across the loft there and passes the ring at no one point, and
 two rails that lie less than one segment apart around the loft: where they
 touch a section, at their places as drawn between two sections, or where
 their points lie straight off a ring between two sections as it is lofted
-without rails. Two rails that pass beyond one corner of such a ring, seen
-along both sides that meet in it, both have the corner for their place and are
+without rails. Up to a hundred-thousandth of a segment less is let pass, so
+rails drawn exactly a segment apart on a curved section, which reading it as
+chords brings a hair nearer, are not refused, as rails on the middles of the
+six segments of a circle. Two rails that pass beyond one corner of such a
+ring, seen along both sides that meet in it, both have the corner for their place and are
 refused so. Take more segments around the
 sections, or one rail there. It refuses rails
 that no ring was found to pass through together within 0.01 mm, with the

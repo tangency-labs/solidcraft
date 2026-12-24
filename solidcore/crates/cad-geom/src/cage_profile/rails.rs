@@ -30,7 +30,9 @@
 //! at its place. A rail on a sharp corner of both sections, or within [`RAIL_REACH`] of one
 //! ([`nearest`]), has the corner's station for its place on every ring between them and
 //! keeps the corner. Two rails whose places so found on a ring, as it is lofted without
-//! them, lie less than a segment apart are refused, as two that touch a section so close.
+//! them, lie less than a segment apart are refused, as two that touch a section so close;
+//! rails drawn a segment apart on a curved section, which reading it as chords may bring a
+//! hair nearer, are not ([`APART`]).
 //!
 //! Around the ring every station takes a share of each rail's move ([`portions`]). Between two
 //! neighbouring rails that open no more than a third of a turn at the ring's middle, the
@@ -94,9 +96,13 @@ pub const MAX_RAIL_CROSSINGS: usize = 8;
 /// solvable by it, each as far as the others let it, and rows that do not are solved to
 /// within that share.
 const GIVE: f64 = 1e-12;
-/// How far apart around a ring two rails lie at the least, in segments, less what rounding
-/// takes.
-const APART: f64 = 1.0 - 1e-9;
+/// How far apart around a ring two rails lie at the least, in segments: one, less a
+/// hundred-thousandth for rounding and for reading the curves as chords. A rail drawn exactly
+/// a segment from the next on a curved section comes out a little nearer to it, as the chord
+/// that it touches runs straight under the curve: on a circle of 256 chords with three, five
+/// or six segments around and a rail on the middle of each, up to 1.7e-7 of a segment nearer
+/// (measured).
+const APART: f64 = 1.0 - 1e-5;
 /// How many times a ring is read against its rails and moved at the most. A ring that comes
 /// nearer to its rails pass by pass is not stopped for coming nearer slowly, as beyond the
 /// tip of a narrow section, where a pass may leave more than half of what it found; this
