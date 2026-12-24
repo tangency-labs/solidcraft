@@ -2499,6 +2499,7 @@ mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
+mod notch_rounds_ball_saved;
 mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;

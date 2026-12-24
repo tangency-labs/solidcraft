@@ -825,6 +825,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   there. That round has no face to run on along past the vertex, while the other runs on over
   the side edge, so the mitre starts where the rails cross ahead of the vertex along the
   closing round's rail, not ahead along both (`rails_crossing`, `fillet_geom/p2.rs`).
+  Where the shared face turns back at the vertex (a notch between the rounded edges: the face
+  is all round the vertex but for the notch) the rails cross behind the vertex along both.
+  Neither round ends at its edge's end: each runs on past it, over its other face continued,
+  as far as the other's rail, and the mitre runs from that crossing to the side edge. Two
+  equal chamfers `d` in a notch of angle `a` between planes cross `d / tan(a / 2)` behind
+  the vertex. Faces that are not planes are continued along the edge as far as twice that
+  distance, taken between the rails' tangent lines at the vertex (`rails_crossing_behind`:
+  a face that ends there runs on along its tangent), not by a share of their own length,
+  which says nothing of where the rails cross.
   Where four edges meet at the vertex, the two rounds' other faces do not meet in one side edge:
   an end face lies between them, bounded by the two side edges. The mitre is the same crease,
   from the rails' crossing on the shared face to where it meets the end face, and each round
