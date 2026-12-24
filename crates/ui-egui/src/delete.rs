@@ -94,6 +94,10 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
+    // An automatic centre mark or line picked on the sheet is hidden from its view (#34859).
+    if crate::drawing_sheet_page::auto_marks::hide_picked(app) {
+        return;
+    }
     let mut params = selection_params(app);
     // The keys reach here only while no field has the keyboard: with nothing else picked, a frame
     // or datum open in its tool goes as a selected item does.
@@ -115,6 +119,7 @@ pub fn nothing_to_delete(app: &SolveApp) -> bool {
     is_empty(&selection_params(app))
         && edited_joint(app).is_none()
         && app.viewport.notes.selected.is_none()
+        && crate::drawing_sheet_page::auto_marks::picked(app).is_none()
         && crate::browser::weld_to_delete(app).is_none()
 }
 
