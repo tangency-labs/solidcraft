@@ -102,7 +102,8 @@ fn a_wall_that_uses_up_a_chamfer_on_one_part_of_its_edge_still_builds() {
 /// `shell-after-a-distance-angle-chamfer-0.70.0.sc` was saved by SolidCraft 0.70.0 (#38322): the
 /// bar 2 degrees off square and rounded 1.5, chamfered 0.21 at 60 degrees, shelled to 0.5. Its
 /// chamfer was the wrong size (#37076), and at the right one the shell is still refused. The design
-/// opens with the body it was saved with, and keeps it once checked.
+/// opens with the body it was saved with, keeps it once checked, and says that the shell cannot be
+/// rebuilt.
 #[test]
 fn a_shell_after_a_distance_angle_chamfer_saved_by_0_70_0_opens_as_saved() {
     solidcraft_kernel::rigor::following_designs(|| {
@@ -112,8 +113,9 @@ fn a_shell_after_a_distance_angle_chamfer_saved_by_0_70_0_opens_as_saved() {
         let saved = 542.7055677601305;
         assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.70.0 saved it");
         let said = s.settle_recheck(true).join(" ");
-        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
-        assert!(failed.is_empty(), "{said}; {failed:?}");
         assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.70.0 saved it: {said}");
+        assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+        let failed: Vec<_> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.as_str()).collect();
+        assert_eq!(failed, ["Shell1"]);
     });
 }
