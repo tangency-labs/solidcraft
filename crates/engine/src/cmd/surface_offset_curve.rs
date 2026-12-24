@@ -94,7 +94,11 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // An offset curve already in the sketch takes the new values (the dialog's Edit), read in
         // the model that link reads, with the frames its source sketch was captured in.
-        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::FaceOffset { .. }), report)?,
+        Some(link) => {
+            let (made, mut report, gone) = relink(s, cmd, &link, src, |old| matches!(old, LinkSource::FaceOffset { .. }), report)?;
+            report.warnings.extend(gone);
+            (made, report)
+        }
     };
     let stopped_at = report.stopped_at.iter().map(|p| [p.x, p.y, p.z]).collect();
     serde_json::to_value(OffsetCurveResult {

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
+use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Reread, Sketch, SurfaceDirection};
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
@@ -1737,7 +1737,7 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
 /// A source sketch the link already read is read where it was captured, as the link's refresh
 /// reads it: an edit of the distance alone must not re-pin it to where its component stands now,
 /// nor resolve it there. The 3D curves the change no longer makes go with their 3D constraints,
-/// as deleting them would.
+/// as deleting them would, and are said last.
 pub(super) fn relink<T>(
     s: &mut Session,
     cmd: &str,
@@ -1745,7 +1745,7 @@ pub(super) fn relink<T>(
     src: LinkSource,
     is_kind: impl Fn(&LinkSource) -> bool,
     check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
-) -> Result<(LinkMade, T)> {
+) -> Result<(LinkMade, T, Option<String>)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
@@ -1784,21 +1784,31 @@ pub(super) fn relink<T>(
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         // Another pick on the same faces makes some of the same curves, which keep their ids: they
-        // are found by what the link read until now, in the same model.
-        let picks = matches!(r.source, LinkSource::FaceOffset { .. }) && !solidcraft_doc::project::same_offset_pick(&old.source, &src);
-        let was = if picks { reading_before(s, &doc, captured, id, &old, (&vals, &plane, frame.as_ref()))? } else { None };
-        if picks && solidcraft_doc::project::offset_repicked(was.as_ref(), &r) {
-            let held = was.map(|was| was.wire_pieces).unwrap_or_default();
-            // A place along one drawn curve says nothing of one along another: those go by their
-            // order alone.
-            let drawn = matches!(&r.source, LinkSource::FaceOffset { from, .. } if matches!(**from, LinkSource::SketchCurve { .. }));
-            let mut now = r.wire_pieces.clone();
-            if drawn {
-                now.iter_mut().flat_map(|pieces| pieces.values_mut()).for_each(Vec::clear);
+        // are found by what the link read until now, in the same model. A frozen link's curves are
+        // from an earlier one, so what it reads now is first told against them.
+        let offset = matches!(r.source, LinkSource::FaceOffset { .. });
+        let picks = offset && !solidcraft_doc::project::same_offset_pick(&old.source, &src);
+        let checked_again = picks || (offset && old.frozen);
+        let was = if checked_again { reading_before(s, &doc, captured, id, &old, (&vals, &plane, frame.as_ref()))? } else { None };
+        // how what was read gives the curves the link has: a lost link's last curves are not what its
+        // source gives
+        let how = match &was {
+            Some(was) if !old.lost => sk.reread_link_wires(link, &was.wires, &was.wire_sources)?,
+            _ => Reread::Nowhere,
+        };
+        let known = how != Reread::Nowhere;
+        // A place along one drawn curve says nothing of one along another.
+        let mut now = r.wire_pieces.clone();
+        if solidcraft_doc::project::offset_drawn_curve(&old.source) != solidcraft_doc::project::offset_drawn_curve(&r.source) {
+            now.iter_mut().flat_map(|pieces| pieces.values_mut()).for_each(Vec::clear);
+        }
+        match &was {
+            _ if !checked_again => sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?,
+            Some(was) if known && picks && solidcraft_doc::project::offset_repicked(Some(was), &r) => {
+                sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, &was.wire_pieces, &now, how)?;
             }
-            sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, &held, &now)?;
-        } else {
-            sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?;
+            Some(_) if known => sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?,
+            _ => sk.set_link_wires_unread(link, &r.wires, &r.wire_sources, &now, old.lost || was.is_none())?,
         }
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
@@ -1813,7 +1823,8 @@ pub(super) fn relink<T>(
             sk.drop_wire_constraints_on(gone);
         }
         let (curves, points) = link_parts(sk, link);
-        Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked))
+        let gone = solidcraft_doc::project::curves_gone(&what, &before, &wires);
+        Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked, gone))
     })
 }
 

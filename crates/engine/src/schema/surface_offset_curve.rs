@@ -171,6 +171,7 @@ pub struct OffsetCurveResult {
     /// Why the offset does not run on across a smooth edge where it would, when that failed rather
     /// than ended (a fold, too many faces, a fit past the tolerance): it stays on one face, is cut
     /// short there, or leaves a piece out. Each says the reason.
+    /// Of an edit, last: the 3D curves the link had and has no longer, by their ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds

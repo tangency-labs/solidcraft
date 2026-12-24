@@ -93,39 +93,75 @@ struct Source {
 struct Along {
     /// The whole range of the curve picked, which the source may be a part of.
     range: [f64; 2],
-    /// Its length (mm), that of the curves picked before it, and that of all of them.
-    length: f64,
-    before: f64,
-    whole: f64,
+    /// Its length (mm), that of the curves picked before it, and that of all of them; none where the
+    /// kernel can't measure one of them.
+    lengths: Option<Lengths>,
     /// Read from its end: an edge its face's loop runs along backward. So an edge that is made anew
     /// the other way round starts at the same end.
     back: bool,
 }
 
+/// The lengths of [`Along`].
+#[derive(Clone, Copy)]
+struct Lengths {
+    own: f64,
+    before: f64,
+    whole: f64,
+}
+
 impl Along {
     /// An edge, a piece of its own, that its face's loop runs along `forward` or not.
     fn edge(curve: &brep::Curve, range: [f64; 2], forward: bool) -> Result<Self> {
-        let length = length_of(curve, range)?;
-        Ok(Self { range, length, before: 0.0, whole: length, back: !forward })
+        let lengths = length_of(curve, range)?.map(|own| Lengths { own, before: 0.0, whole: own });
+        Ok(Self { range, lengths, back: !forward })
     }
 
-    /// The part of the piece from the curve's parameter `a` to `b`, and the length of the whole
-    /// piece (mm): the parameter's share of the curve taken for the length's. From is the larger
-    /// where the piece is read from the curve's end.
-    fn span(&self, a: f64, b: f64) -> [f64; 3] {
+    /// Each of `curves`, one after the other along the same piece.
+    fn curves(curves: &[(brep::Curve, [f64; 2])]) -> Result<Vec<Self>> {
+        let own = curves.iter().map(|(curve, range)| length_of(curve, *range)).collect::<Result<Option<Vec<f64>>>>()?;
+        let whole: f64 = own.iter().flatten().sum();
+        let mut before = 0.0;
+        let along = curves.iter().enumerate().map(|(k, (_, range))| {
+            let own = own.as_ref().and_then(|own| own.get(k)).copied();
+            let lengths = own.map(|own| Lengths { own, before, whole });
+            before += own.unwrap_or_default();
+            Self { range: *range, lengths, back: false }
+        });
+        Ok(along.collect())
+    }
+
+    /// The part of the piece from `curve`'s parameter `a` to `b`, and the length of the whole piece,
+    /// in mm along it whatever the curve's parameter does. From is the larger where the piece is read
+    /// from the curve's end. None where the kernel can't measure it.
+    fn span(&self, curve: &brep::Curve, a: f64, b: f64) -> Result<Option<[f64; 3]>> {
+        let Some(Lengths { own, before, whole }) = self.lengths.filter(|l| l.whole > 0.0) else { return Ok(None) };
         let [lo, hi] = self.range;
-        let at = |t: f64| self.before + self.length * ((t - lo) / (hi - lo)).clamp(0.0, 1.0);
-        let (from, to) = (at(a), at(b));
-        if self.back { [self.whole - from, self.whole - to, self.whole] } else { [from, to, self.whole] }
+        // the kernel's length from the curve's start; from its end where it can't tell a part so
+        // short at the start
+        let at = |t: f64| -> Result<Option<f64>> {
+            if t <= lo {
+                return Ok(Some(before));
+            }
+            if t >= hi {
+                return Ok(Some(before + own));
+            }
+            let near = match length_of(curve, [lo, t])? {
+                Some(near) => Some(near),
+                None => length_of(curve, [t, hi])?.map(|far| own - far),
+            };
+            Ok(near.map(|near| before + near.clamp(0.0, own)))
+        };
+        let (Some(from), Some(to)) = (at(a)?, at(b)?) else { return Ok(None) };
+        Ok(Some(if self.back { [whole - from, whole - to, whole] } else { [from, to, whole] }))
     }
 }
 
-/// The length of `curve` over `range` (mm), its parameter's where the kernel gives none.
-fn length_of(curve: &brep::Curve, range: [f64; 2]) -> Result<f64> {
+/// The length of `curve` over `range` (mm); none where the kernel gives none.
+fn length_of(curve: &brep::Curve, range: [f64; 2]) -> Result<Option<f64>> {
     match solidcore_ops::curve::arc_length(curve, Some(range)) {
-        Ok(length) if length > 0.0 => Ok(length),
+        Ok(length) => Ok((length.is_finite() && length >= 0.0).then_some(length)),
         Err(e) if crate::body::ops_stopped(&e) => Err(refused(e)),
-        _ => Ok(range[1] - range[0]),
+        Err(_) => Ok(None),
     }
 }
 
@@ -698,12 +734,7 @@ pub fn offset_on_face_measured(
                 return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
             }
             let mut out = Vec::new();
-            let lengths = curves.iter().map(|(curve, range)| length_of(curve, *range)).collect::<Result<Vec<f64>>>()?;
-            let whole: f64 = lengths.iter().sum();
-            let mut before = 0.0;
-            for ((curve, range), length) in curves.iter().zip(lengths) {
-                let along = Along { range: *range, length, before, whole, back: false };
-                before += length;
+            for ((curve, range), along) in curves.iter().zip(Along::curves(curves)?) {
                 check_on_faces(&region, curve, *range)?;
                 // each part on the face it lies on (the picked face first): a curve that runs on
                 // across a smooth edge (an offset curve's own wire) is offset from each face
@@ -864,7 +895,7 @@ pub fn offset_on_face_measured(
             }
             for r in pieces {
                 let [lo, hi] = [made.source_at(&s, r[0])?, made.source_at(&s, r[1])?];
-                out.spans.push(s.along.span(lo, hi));
+                out.spans.push(s.along.span(&s.curve, lo, hi)?);
                 out.curves.push((curve.clone(), r));
             }
         }
@@ -1284,6 +1315,23 @@ fn cut<T: Fn(Vec3) -> bool>(inside: &impl Fn([f64; 2]) -> T, curve: &brep::Curve
 mod region_tests {
     use super::*;
     use solidcore_record::{Plane, Seg2, Vec2};
+
+    /// Two lines 3 and 4 long one after the other are from 0 to 3 and 3 to 7 of 7, the middle half of
+    /// the second from 4 to 6. With one among them that the kernel can't measure (over a range
+    /// the wrong way round), no place is made up from the parameter for any of them.
+    #[test]
+    fn a_source_that_cant_be_measured_says_no_place_along_it() {
+        let line = |x: f64, long: f64| (brep::Curve::Line { start: [x, 0.0, 0.0], end: [x + long, 0.0, 0.0] }, [0.0, 1.0]);
+        let two = [line(0.0, 3.0), line(3.0, 4.0)];
+        let along = Along::curves(&two).unwrap();
+        assert_eq!(along[0].span(&two[0].0, 0.0, 1.0).unwrap(), Some([0.0, 3.0, 7.0]));
+        let [from, to, whole] = along[1].span(&two[1].0, 0.25, 0.75).unwrap().unwrap();
+        assert!((from - 4.0).abs() < 1e-9 && (to - 6.0).abs() < 1e-9 && whole == 7.0, "{from} {to} {whole}");
+        let with_none = [line(0.0, 3.0), (line(3.0, 4.0).0, [1.0, 0.0])];
+        for (along, (curve, _)) in Along::curves(&with_none).unwrap().iter().zip(&with_none) {
+            assert_eq!(along.span(curve, 0.25, 0.75).unwrap(), None);
+        }
+    }
 
     /// The parts of a curve's runs on a face past those another face has: cut at both ends of one
     /// taken inside a run, at one end where it overlaps the run's end, nothing of a run it covers,

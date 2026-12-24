@@ -1355,11 +1355,11 @@ fn resolve_uncached(
             wire_pieces = joined
                 .iter()
                 .map(|from| {
-                    let mut on = solidcraft_sketch::WirePieces::new();
+                    let mut on: BTreeMap<String, Vec<Option<[f64; 3]>>> = BTreeMap::new();
                     for (piece, span) in from.iter().filter_map(|&i| all.get(i).zip(offset.spans.get(i))) {
                         on.entry(piece.clone()).or_default().push(*span);
                     }
-                    on
+                    on.into_iter().map(|(piece, spans)| (piece, known_places(spans))).collect::<solidcraft_sketch::WirePieces>()
                 })
                 .collect();
             Vec::new()
@@ -1801,7 +1801,7 @@ fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 
 fn offset_wires(
     curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     pieces: &[String],
-    spans: &[[f64; 3]],
+    spans: &[Option<[f64; 3]>],
     tol: f64,
 ) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, Vec<solidcraft_sketch::WireSource>, Vec<Vec<usize>>)> {
     let named = curves.into_iter().enumerate().map(|(i, c)| (c, pieces.get(i).map_or("", String::as_str), i));
@@ -1811,12 +1811,17 @@ fn offset_wires(
     let wires = join_wires(wires, tol, true);
     let source = |w: &JoinedWire| {
         let own = w.from.iter().filter(|&&i| pieces.get(i).is_some_and(|piece| *piece == w.piece));
-        solidcraft_sketch::WireSource { piece: w.piece.clone(), spans: own.filter_map(|&i| spans.get(i).copied()).collect() }
+        solidcraft_sketch::WireSource { piece: w.piece.clone(), spans: known_places(own.map(|&i| spans.get(i).copied().flatten())) }
     };
     let sources = wires.iter().map(source).collect();
     let joined = wires.iter().map(|w| w.from.clone()).collect();
     let (pts, exact) = wires.into_iter().map(|w| (w.pts, w.exact)).unzip();
     Ok((pts, exact, sources, joined))
+}
+
+/// The places of a wire's curves along one piece; none (not known where) where one of them isn't known.
+fn known_places(spans: impl IntoIterator<Item = Option<[f64; 3]>>) -> Vec<[f64; 3]> {
+    spans.into_iter().collect::<Option<_>>().unwrap_or_default()
 }
 
 /// The name of the piece of the source `found` (a [`LinkSource::FaceOffset`]) each of `pieces` is:
@@ -1864,14 +1869,14 @@ fn offset_piece_name(st: &ModelState, found: &LinkSource, piece: crate::kernel::
 /// edge, another face or another curve, not only another distance, tolerance or side. `was` is the
 /// link's old source read in the same model (none where it no longer reads).
 pub fn offset_repicked(was: Option<&Resolved>, now: &Resolved) -> bool {
-    let curve = |r: &Resolved| match &r.source {
-        LinkSource::FaceOffset { from, .. } => match from.as_ref() {
-            LinkSource::SketchCurve { sketch, curve } => Some((*sketch, curve.clone())),
-            _ => None,
-        },
-        _ => None,
-    };
-    !was.is_some_and(|was| was.picked_piece == now.picked_piece && curve(was) == curve(now))
+    !was.is_some_and(|was| was.picked_piece == now.picked_piece && offset_drawn_curve(&was.source) == offset_drawn_curve(&now.source))
+}
+
+/// The sketch curve an offset curve's source starts from, by its sketch and id; none from an edge.
+pub fn offset_drawn_curve(source: &LinkSource) -> Option<(u64, &str)> {
+    let LinkSource::FaceOffset { from, .. } = source else { return None };
+    let LinkSource::SketchCurve { sketch, curve } = from.as_ref() else { return None };
+    Some((*sketch, curve.as_str()))
 }
 
 /// Whether two offset curves' sources pick the same place, word for word: they differ at most in
@@ -3396,18 +3401,24 @@ fn wire_ids(sk: &Sketch, link: &str) -> Vec<String> {
 /// and has no more (`now`), and why the offset does not run on where carrying it on failed, as
 /// the command that makes one says.
 fn offset_shortfall(before: &[String], now: &[String], r: &Resolved, doc: &Document) -> Vec<String> {
+    let of = r.source.describe_with(&|id| doc.feature_label(id));
+    let lost = curves_gone(&of, before, now);
+    lost.into_iter().chain(r.notes.iter().map(|note| format!("{of}: {note}"))).collect()
+}
+
+/// What says that a link of the source `of` had the 3D curves `before` and has no longer all of them
+/// (`now`), by their ids; none where it has.
+pub fn curves_gone(of: &str, before: &[String], now: &[String]) -> Option<String> {
     /// The most curves named; the rest are counted.
     const NAMED: usize = 5;
-    let of = r.source.describe_with(&|id| doc.feature_label(id));
     let now: std::collections::BTreeSet<&String> = now.iter().collect();
     let gone: Vec<&str> = before.iter().filter(|w| !now.contains(w)).map(String::as_str).collect();
-    let lost = (!gone.is_empty()).then(|| {
+    (!gone.is_empty()).then(|| {
         let more = gone.len().saturating_sub(NAMED);
         let named = gone.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
         format!("{of} no longer gives the 3D curve{} {named}{more}", if gone.len() == 1 { "" } else { "s" })
-    });
-    lost.into_iter().chain(r.notes.iter().map(|note| format!("{of}: {note}"))).collect()
+    })
 }
 
 /// Whether nothing outside sketch `id` names its curves: every feature built from it takes the
@@ -8157,13 +8168,17 @@ mod offset_wires_tests {
     fn the_first_curves_wire_stays_first_when_one_joins_onto_its_start() {
         let curves = vec![line(10.0, 20.0), line(30.0, 40.0), line(0.0, 10.0)];
         let at = [[0.0, 5.0, 10.0], [2.0, 7.0, 10.0], [0.0, 10.0, 10.0]];
-        let (wires, exact, sources, joined) = offset_wires(curves.clone(), &["".into(), "F".into(), "N".into()], &at, 1e-9).unwrap();
+        let (wires, exact, sources, joined) = offset_wires(curves.clone(), &["".into(), "F".into(), "N".into()], &at.map(Some), 1e-9).unwrap();
         assert_eq!(spans(&wires), [[0.0, 20.0], [30.0, 40.0]]);
         assert_eq!(exact[0].len(), 2);
         // where along the piece it is of, not along the one that joined onto it
         let source = |piece: &str, at: [f64; 3]| solidcraft_sketch::WireSource { piece: piece.into(), spans: vec![at] };
         assert_eq!(sources, [source("", at[0]), source("F", at[1])]);
         assert_eq!(joined, [vec![2, 0], vec![1]]);
+        // two of one piece joined, the place of one not known: nothing is said of either
+        let one = [Some(at[0]), None, None];
+        let (_, _, sources, _) = offset_wires(curves.clone(), &["".into(), "F".into(), "".into()], &one, 1e-9).unwrap();
+        assert_eq!(sources.iter().map(|s| s.spans.len()).collect::<Vec<_>>(), [0, 0]);
         let (plain, _) = joined_wires(curves, 1e-9).unwrap();
         assert_eq!(spans(&plain), [[30.0, 40.0], [0.0, 20.0]]);
     }
@@ -8179,9 +8194,9 @@ mod offset_wires_tests {
         let alone = joined_wires(ring.clone(), 1e-9).unwrap().0;
         assert_eq!(spans(&alone), [[6.0, 9.0], [-5.0, 5.0]]);
         let names = |more: &[&str]| ["", "", ""].iter().chain(more).map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(offset_wires(ring.clone(), &names(&[]), &at, 1e-9).unwrap().0, alone);
+        assert_eq!(offset_wires(ring.clone(), &names(&[]), &at.map(Some), 1e-9).unwrap().0, alone);
         let on: Vec<_> = ring.into_iter().chain([line(20.0, 30.0)]).collect();
-        let (wires, _, sources, _) = offset_wires(on, &names(&["C"]), &at, 1e-9).unwrap();
+        let (wires, _, sources, _) = offset_wires(on, &names(&["C"]), &at.map(Some), 1e-9).unwrap();
         assert_eq!(spans(&wires), [[6.0, 9.0], [-5.0, 5.0], [20.0, 30.0]]);
         assert_eq!(sources.iter().map(|s| s.piece.as_str()).collect::<Vec<_>>(), ["", "", "C"]);
         assert_eq!(sources.iter().map(|s| s.spans.clone()).collect::<Vec<_>>(), [vec![at[1]], vec![at[2], at[0]], vec![at[3]]]);

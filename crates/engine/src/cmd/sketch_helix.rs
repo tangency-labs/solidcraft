@@ -104,7 +104,10 @@ fn helix(s: &mut Session, p: &Value) -> Result<Value> {
             .map_err(|e| bad(cmd, e.to_string()))?;
             (one_link(s, cmd, LinkKind::Include, src)?, r)
         }
-        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::Helix { .. }), report)?,
+        Some(link) => {
+            let (made, report, _) = relink(s, cmd, &link, src, |old| matches!(old, LinkSource::Helix { .. }), report)?;
+            (made, report)
+        }
     };
     serde_json::to_value(HelixResult {
         made,

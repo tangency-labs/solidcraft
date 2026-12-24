@@ -317,6 +317,7 @@ pub use wire::DEFAULT_INK_DIAMETER;
 pub use wire::MAX_FIT_POINTS;
 pub use wire::MAX_WIRE_POINTS;
 pub use wire::MIN_CONTROL_POINTS;
+pub use wire::Reread;
 pub use wire::Wire;
 pub use wire::WireArc;
 pub use wire::WireControl;
