@@ -4531,7 +4531,11 @@ mod imp {
     /// a result it passes is kept as checked ([`kept_as_checked`]), and one it fails for more
     /// than curve faults `r` already has comes with that check. `unchecked`: the faces of `r` that
     /// are unproved, as in [`stitched_with`].
-    pub(super) fn stitched_as_read(r: &Brep, unchecked: &[usize], tol: f64) -> Result<(Body, Option<History>, Option<solidcraft_smlib::CheckReport>)> {
+    pub(super) fn stitched_as_read(
+        r: &Brep,
+        unchecked: &[usize],
+        tol: f64,
+    ) -> Result<(Body, Option<History>, Option<solidcraft_smlib::CheckReport>)> {
         let (mut passed, mut fails) = (None, None);
         let (body, h) = stitched_with(r, unchecked, tol, true, false, |input, sewn, h| {
             let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
