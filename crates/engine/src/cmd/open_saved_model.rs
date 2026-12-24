@@ -24,7 +24,8 @@
 //! held another way (a plane by another of its points) still matches while a moved hole, a mirrored
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Then a spline face
-//! along a flat one is looked at in every piece of it: a narrow bump can lie between those points. Last,
+//! along a flat one is looked at in every piece of it: a narrow bump can lie between those points. So is one that
+//! lies in a flat face's plane, by its area: it can be folded over itself there. Last,
 //! the faces that are not the same surface in the same place must have the same area together, and a solid
 //! the same volume: a face folded over itself inside its own outline covers the same points. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
@@ -536,29 +537,78 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     }
     // A face held another way can still bulge between the points looked at (#36318: a narrow bump
     // in a wall): a flat one is measured by itself, whatever its share of the volume.
-    let (on_a, on_b) = on.as_ref()?;
+    let ((on_a, on_b), (edges_a, edges_b)) = (on.as_ref()?, targets.as_ref()?);
     if bulged(on_a, on_b, tol) {
         return Some(FOLLOWS_ITS_CURVE.to_string());
     }
-    None
+    folded(on_a, on_b, (edges_a, edges_b), tol)
+        .or_else(|| folded(on_b, on_a, (edges_b, edges_a), tol).map(|(rebuilt, saved)| (saved, rebuilt)))
+        .map(|(saved, rebuilt)| format!("{CHANGED_AREA}{saved:.3} mm² saved, {rebuilt:.3} mm² rebuilt"))
+}
+
+/// The areas of a spline face of `a` and the flat face of `b` it lies in, where they differ: the
+/// spline lies folded over itself in that plane, between the same edges, so every point of either
+/// is on the other. A Boundary Surface on a loop with an inward corner did in 0.70.0 (#38273).
+///
+/// [`changed_size`] allows an area what the bodies' tolerances do, and a folded face has wide ones:
+/// its corners are held to 0.4 mm. But two faces in one plane differ in area only by what lies
+/// between their rims, so how far the rims really are apart is measured here instead.
+fn folded(a: &Target, b: &Target, (edges_a, edges_b): (&[Vec<usize>], &[Vec<usize>]), tol: f64) -> Option<(f64, f64)> {
+    let near = tol + BASE_TOL;
+    let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+    (0..a.members).filter(|i| !analytic(a.body, *i)).find_map(|i| {
+        let marks = a.samples.get(i).filter(|marks| !marks.is_empty())?;
+        let m = b.near(*marks.last()?).into_iter().find(|m| flat_side(b.body, *m).is_some_and(|flat| flat.holds(marks, near)))?;
+        // The one face in the other's place: this one's points are in that one, and their rims are
+        // one. (Whether a folded face holds a point beside its fold can't be asked.)
+        let spread = face_points(a.body, i, edges_a, tol);
+        let rims = [edges_a.get(i)?, edges_b.get(m)?];
+        let points = |body: &solidcraft_kernel::Body, k: usize| -> Vec<Vec<[f64; 3]>> { rims[k].iter().map(|e| edge_points(body, *e)).collect() };
+        let (rim_a, rim_b) = (points(a.body, 0), points(b.body, 1));
+        // How far a point is from the other's rim. A solve that fails cannot tell, and gives the tolerance.
+        let off = |body: &solidcraft_kernel::Body, rim: &[usize], p: &[f64; 3]| {
+            body.closest_to_point(&[], rim, *p).ok().flatten().map_or(tol, |c| c.distance)
+        };
+        let apart = rim_a
+            .iter()
+            .flatten()
+            .map(|p| off(b.body, rims[1], p))
+            .chain(rim_b.iter().flatten().map(|p| off(a.body, rims[0], p)))
+            .fold(BASE_TOL, f64::max);
+        if apart > near || !spread.iter().all(|p| b.query.face_contains(m, v(*p), near)) {
+            return None;
+        }
+        let (area_a, area_b) = (a.body.face_area(i).ok()??, b.body.face_area(m).ok()??);
+        let rounding = 1e-5 * area_a.max(area_b);
+        if (area_a - area_b).abs() <= rounding {
+            return None;
+        }
+        // An edge's length by its points at a quarter, half and three quarters of it.
+        let around: f64 = rim_a.iter().flat_map(|e| e.windows(2)).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum();
+        ((area_a - area_b).abs() > apart * around + rounding).then_some((area_a, area_b))
+    })
+}
+
+/// The plane of face `f` of `body`, where it is flat.
+fn flat_side(body: &solidcraft_kernel::Body, f: usize) -> Option<FlatSide> {
+    match solidcraft_kernel::face_surface_kind(body, f) {
+        solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
+            Some(FlatSide { normal: normal.vec().into(), point: point.into() })
+        }
+        _ => None,
+    }
 }
 
 /// Whether a spline face of `b` runs along one of `a`'s flat faces, all round its edges, and leaves
 /// its plane by more than `tol` in between ([`FlatSide::left_by`]). A face whose net is not read
 /// cannot tell.
 fn bulged(a: &Target, b: &Target, tol: f64) -> bool {
-    let plane = |f: usize| match solidcraft_kernel::face_surface_kind(a.body, f) {
-        solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
-            Some(FlatSide { normal: normal.vec().into(), point: point.into() })
-        }
-        _ => None,
-    };
     let near = tol + BASE_TOL;
     (0..b.members).filter(|f| !analytic(b.body, *f)).any(|f| {
         let Some(marks) = b.samples.get(f).filter(|marks| !marks.is_empty()) else { return false };
         // The flat face it was: every edge point of the spline is on it.
         let mut beside = marks.last().map(|mark| a.near(*mark)).unwrap_or_default().into_iter().chain([f]);
-        let Some(was) = beside.find_map(|m| plane(m).filter(|was| was.holds(marks, near))) else { return false };
+        let Some(was) = beside.find_map(|m| flat_side(a.body, m).filter(|was| was.holds(marks, near))) else { return false };
         let Ok(net) = solidcraft_kernel::nets::face_net(b.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
         let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
         // (only what lies inside the face's loops is the face)
