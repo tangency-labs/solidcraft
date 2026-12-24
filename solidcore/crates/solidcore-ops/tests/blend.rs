@@ -12073,7 +12073,8 @@ fn a_corner_round_three_quarters_of_the_rims_rests_on_the_walls_under_them() {
 /// The same at 15 degrees with r 6, where a slot only 0.1 high is met by a hundredth of the ball's
 /// way along the walls: the point its deepest section reaches there, the ball's centre at z = 5.808,
 /// is (25 + a, 15 + a, z), a = (18 - 5.808) tan 15 - 6 / cos 15 + 6 cos 15 / sqrt(2 + 2 sin^2 15)
-/// and z = 5.808 + 12 sin 15 / sqrt(2 + 2 sin^2 15).
+/// and z = 5.808 + 12 sin 15 / sqrt(2 + 2 sin^2 15). With the centre at z = 4.618 it is the corner
+/// edge's own band that opens such a slot, between two of its even stations.
 #[test]
 fn a_round_into_a_slot_behind_its_mitre_s_lower_end_is_refused() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
@@ -12110,11 +12111,13 @@ fn a_round_into_a_slot_behind_its_mitre_s_lower_end_is_refused() {
     let low = [24.268, 14.268, 6.725];
     let lean = 15.0_f64.to_radians();
     let deep = 6.0 / (2.0 + 2.0 * det::sin(lean).powi(2)).sqrt();
-    let a = (18.0 - 5.808) * det::tan(lean) - 6.0 / det::cos(lean) + deep * det::cos(lean);
-    let thin = [25.0 + a, 15.0 + a, 5.808 + 2.0 * deep * det::sin(lean)];
+    let [upper, lower] = [5.808, 4.618].map(|z| {
+        let a = (18.0 - z) * det::tan(lean) - 6.0 / det::cos(lean) + deep * det::cos(lean);
+        let open = [25.0 + a, 15.0 + a, z + 2.0 * deep * det::sin(lean)];
+        slotted(15.0, open, 0.25, 0.1)
+    });
     let (long, short) = (slotted(5.0, low, 0.25, 0.25), slotted(5.0, low, -1.5, 0.25));
-    let sliver = slotted(15.0, thin, 0.25, 0.1);
-    for (body, draft, r) in [(&long, 5.0, 5.9), (&sliver, 15.0, 6.0)] {
+    for (body, draft, r) in [(&long, 5.0, 5.9), (&upper, 15.0, 6.0), (&lower, 15.0, 6.0)] {
         match round(body, draft, r) {
             Err(Error::TooLarge { why, .. }) => assert_eq!(why, Some(RoomReason::BreaksThrough)),
             other => panic!("{draft} deg: {other:?}"),
