@@ -4,13 +4,14 @@
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]
 use cad_geom::det::DetMath;
+use cad_geom::disk_union::{DiskShare, disk_shares};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
 use super::cut_holes;
 use super::{
-    Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap, Panel,
-    Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds, develop, flat_hole_masses, fold, hole_masses,
-    overlap_across, shared_edge_ways, zone_middle, zones_cross,
+    Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend, HoleMass, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal,
+    Lap, Panel, Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds, develop, flat_hole_masses, fold,
+    hole_masses, overlap_across, shared_edge_ways, zone_middle, zones_cross,
 };
 use cad_values::Vec2;
 use cad_values::Vec3;
@@ -1424,7 +1425,7 @@ fn cut_holes_meet_across_a_grids_cells_and_sizes() {
 fn a_perforation_hole_through_a_flat_panel_is_a_cylinder() {
     let (r, t) = (1.5, T);
     let Some(frame) = Rigid3::frame(Vec3::new(1.0, 2.0, 3.0), Vec3::Y, Vec3::Z) else { panic!("a frame") };
-    let masses = flat_hole_masses(&frame, &[(Vec2::new(10.0, 20.0), r)], t).unwrap_or_else(|e| panic!("{e:?}"));
+    let masses = flat_hole_masses(&frame, &[(Vec2::new(10.0, 20.0), r)], &[], t).unwrap_or_else(|e| panic!("{e:?}"));
     let [hole] = masses.as_slice() else { panic!("one hole") };
     let v = PI * r * r * t;
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
@@ -1438,7 +1439,7 @@ fn a_perforation_hole_through_a_flat_panel_is_a_cylinder() {
             assert!(close(*got, want), "{:?}", hole.inertia);
         }
     }
-    assert_eq!(flat_hole_masses(&frame, &[(Vec2::ZERO, r)], 0.0), Err(HoleRefusal::Thickness));
+    assert_eq!(flat_hole_masses(&frame, &[(Vec2::ZERO, r)], &[], 0.0), Err(HoleRefusal::Thickness));
 }
 
 /// A bend that runs through a perforation hole bends it with the sheet, and the hole's volume
@@ -1459,15 +1460,79 @@ fn a_perforation_hole_a_bend_runs_through_keeps_its_volume() {
         let width = f0.dist(n0);
         let beside = middle + (n0 - f0) * (12.0 / width);
         let holes = [(middle, 0.4 * width), (middle, 2.0 * width), (beside, 2.0)];
-        let masses = hole_masses(&panels, &material, &bends, &holes, T).unwrap_or_else(|e| panic!("{e:?}"));
+        let masses = hole_masses(&panels, &material, &bends, &holes, &[], T).unwrap_or_else(|e| panic!("{e:?}"));
         for ((_, r), hole) in holes.iter().zip(&masses) {
             let v = PI * r * r * T;
             assert!((hole.volume - v).abs() <= 1e-9 * v, "{toward}: {} against {v}", hole.volume);
         }
         let Some(cylinder) = masses.get(2) else { panic!("three holes") };
         let Some(base) = panels.first().and_then(|p| p.place) else { panic!("the base is placed") };
-        let on_base = flat_hole_masses(&base.0, &[(base.1.inverse().point(beside), 2.0)], T).unwrap_or_else(|e| panic!("{e:?}"));
+        let on_base = flat_hole_masses(&base.0, &[(base.1.inverse().point(beside), 2.0)], &[], T).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(on_base.first(), Some(cylinder), "{toward}");
+    }
+}
+
+/// Holes that overlap take out their union, on a panel, across a bend's tangent lines and inside
+/// its zone. A hole none of which is taken weighs the same found round its outline as whole. A wide hole
+/// and a narrower one in it, the narrower in the solid already, add up to the wide one alone:
+/// volume, faces and walls, centroid and inertia. And two that cross take their disks less the
+/// lens they share, times the thickness, as the neutral fiber lies mid-thickness.
+#[test]
+fn perforation_holes_that_overlap_take_out_their_union() {
+    type Moments = (f64, f64, Vec3, [[f64; 3]; 3]);
+    // Volume, area, first moment, and the second moments' inertia about the origin.
+    let sum = |holes: &[HoleMass]| {
+        holes.iter().fold((0.0, 0.0, Vec3::ZERO, [[0.0; 3]; 3]), |(v, a, first, mut about): Moments, h| {
+            let c = [h.centroid.x, h.centroid.y, h.centroid.z];
+            let c2: f64 = c.iter().map(|x| x * x).sum();
+            for (i, row) in about.iter_mut().enumerate() {
+                for (j, cell) in row.iter_mut().enumerate() {
+                    *cell += h.inertia[i][j] + h.volume * (if i == j { c2 } else { 0.0 } - c[i] * c[j]);
+                }
+            }
+            (v + h.volume, a + h.area, first + h.centroid * h.volume, about)
+        })
+    };
+    let same = |a: Moments, b: Moments, what: &str| {
+        let near = |x: f64, y: f64, scale: f64| assert!((x - y).abs() <= 1e-9 * scale, "{what}: {x} against {y}");
+        near(a.0, b.0, b.0);
+        // A whole hole's wall ends at asin(1 - 2^-53), short of its top by 1.5e-8 of a radian.
+        near(a.1, b.1, 10.0 * b.0);
+        let far = b.2.len();
+        near(a.2.dist(b.2), 0.0, far);
+        for (x, y) in a.3.iter().flatten().zip(b.3.iter().flatten()) {
+            near(*x, *y, far * far / b.0);
+        }
+    };
+    let lens = |r: f64, d: f64| 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    for toward in [true, false] {
+        let mut b = bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0));
+        b.toward_material = toward;
+        let (panels, material, bends, zone) = perforated_bracket(b);
+        let [n0, n1] = zone.near;
+        let [f0, f1] = zone.far;
+        let middle = (n0 + n1 + f0 + f1) * 0.25;
+        let across = f0 - n0;
+        let width = across.len();
+        let masses = |holes: &[(Vec2, f64)], shares: &[DiskShare]| {
+            sum(&hole_masses(&panels, &material, &bends, holes, shares, T).unwrap_or_else(|e| panic!("{e:?}")))
+        };
+        for (at, r) in [(middle, 0.45 * width), (middle, 2.0 * width), (n0 + (n1 - n0) * 0.5, 0.8 * width), (middle - across * 5.0, 2.0)] {
+            let what = format!("{toward} {at:?} {r}");
+            let whole = masses(&[(at, r)], &[]);
+            same(masses(&[(at, r)], &[DiskShare::Less(Vec::new())]), whole, &what);
+            let (dx, dy) = (across * (0.3 * r / width), (n1 - n0) * (0.2 * r / n1.dist(n0)));
+            let small = (at + dx + dy, 0.5 * r);
+            let shares = disk_shares(&[(small, true), ((at, r), false)]);
+            assert_eq!(shares, [DiskShare::Whole, DiskShare::Less(vec![small])]);
+            same(masses(&[small, (at, r)], &shares), whole, &what);
+            let other = (at + dx + dy, r);
+            let pair = masses(&[(at, r), other], &disk_shares(&[((at, r), false), (other, false)]));
+            let want = (2.0 * PI * r * r - lens(r, at.dist(other.0))) * T;
+            assert!((pair.0 - want).abs() <= 1e-9 * want, "{what}: {} against {want}", pair.0);
+            // The same hole again takes nothing.
+            same(masses(&[(at, r), (at, r)], &disk_shares(&[((at, r), false), ((at, r), false)])), whole, &what);
+        }
     }
 }
 
@@ -1480,7 +1545,7 @@ fn perforation_holes_the_masses_are_refused_for() {
     let [n0, _] = zone.near;
     let [f0, _] = zone.far;
     let end = (n0 + f0) * 0.5;
-    let refused = |panels: &[HolePanel], c: Vec2, t: f64| hole_masses(panels, &material, &bends, &[(c, 1.0)], t).err();
+    let refused = |panels: &[HolePanel], c: Vec2, t: f64| hole_masses(panels, &material, &bends, &[(c, 1.0)], &[], t).err();
     assert_eq!(refused(&panels, end, T), Some(HoleRefusal::AcrossBendEnd));
     assert_eq!(refused(&panels, Vec2::new(500.0, 500.0), T), Some(HoleRefusal::NoPanel));
     assert_eq!(refused(&panels, Vec2::new(50.0, 40.0), f64::NAN), Some(HoleRefusal::Thickness));
@@ -1491,10 +1556,10 @@ fn perforation_holes_the_masses_are_refused_for() {
         (Vec2::new(f64::INFINITY, 40.0), 1.0),
         (Vec2::new(50.0, f64::NAN), 1.0),
     ] {
-        assert_eq!(hole_masses(&panels, &material, &bends, &[hole], T).err(), Some(HoleRefusal::Hole), "{hole:?}");
+        assert_eq!(hole_masses(&panels, &material, &bends, &[hole], &[], T).err(), Some(HoleRefusal::Hole), "{hole:?}");
         let flat = Rigid3::frame(Vec3::ZERO, Vec3::X, Vec3::Y);
         if let Some(flat) = flat {
-            assert_eq!(flat_hole_masses(&flat, &[hole], T), Err(HoleRefusal::Hole), "{hole:?}");
+            assert_eq!(flat_hole_masses(&flat, &[hole], &[], T), Err(HoleRefusal::Hole), "{hole:?}");
         }
     }
     if let Some(base) = panels.first_mut() {

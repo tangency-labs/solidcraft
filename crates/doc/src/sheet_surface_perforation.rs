@@ -9,9 +9,12 @@
 //! takes out, and which go into the solid, is solidcore's ([`solidcraft_feature_sheet_metal::hole_masses`],
 //! [`solidcraft_feature_sheet_metal::cut_holes`]): here the sheet's panels, their material in the flat and its
 //! bends' zones are gathered for it, and its refusals are worded.
+//! Holes of two fields may overlap (a field left in the timeline, and one put over it): the metal
+//! is gone once, so they take out their union ([`cad_geom::disk_union`]), those the solid has first.
 
 use std::collections::HashSet;
 
+use cad_geom::disk_union::{Disk, DiskShare, disk_shares};
 use cad_values::{Loop2, Region2, Vec2};
 use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
 
@@ -94,6 +97,85 @@ fn flat_holes(sk: &SurfaceSheet) -> Vec<FlatHole> {
             })
         })
         .collect()
+}
+
+/// What each hole of `sk`'s fields answers for where they overlap, the holes in the solid (marked)
+/// first. One field's holes are a pitch apart, wider than a hole, so they are whole.
+fn shares(sk: &SurfaceSheet, holes: &[(Disk, bool)]) -> Vec<DiskShare> {
+    match sk.perforations.len() {
+        0 | 1 => vec![DiskShare::Whole; holes.len()],
+        _ => disk_shares(holes),
+    }
+}
+
+/// What a perforation field makes in the sheet's flat, each hole of the sheet once however many
+/// fields have it (see [`SurfaceSheet::perforation_fields`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PerforationField {
+    /// Its holes' centres, but for those that are, or lie inside, another field's hole.
+    pub holes: Vec<Vec2>,
+    /// How many holes are left out for that.
+    pub repeated: usize,
+    /// The area its holes open, less what another field's holes open of it (mm²).
+    pub open_area: f64,
+}
+
+/// `sk`'s fields in their order and what each makes, in `sk`'s own flat.
+pub(crate) fn fields(sk: &SurfaceSheet) -> Vec<PerforationField> {
+    let holes: Vec<Vec<Vec2>> = sk.perforations.iter().map(|p| sk.perforation_holes(p)).collect();
+    let disks: Vec<(Disk, bool)> =
+        sk.perforations.iter().zip(&holes).flat_map(|(p, holes)| holes.iter().map(|&c| ((c, p.diameter / 2.0), false))).collect();
+    let mut shares = shares(sk, &disks).into_iter();
+    sk.perforations
+        .iter()
+        .zip(holes)
+        .map(|(p, holes)| {
+            let mut field = PerforationField::default();
+            let mut whole = 0usize;
+            for (centre, share) in holes.into_iter().zip(shares.by_ref()) {
+                match share {
+                    DiskShare::Within => {
+                        field.repeated += 1;
+                        continue;
+                    }
+                    DiskShare::Whole => whole += 1,
+                    DiskShare::Less(_) => field.open_area += share.area((centre, p.diameter / 2.0)),
+                }
+                field.holes.push(centre);
+            }
+            field.open_area += whole as f64 * DiskShare::Whole.area((Vec2::ZERO, p.diameter / 2.0));
+            field
+        })
+        .collect()
+}
+
+/// What to say of `sk`'s last field when holes of it overlap holes of the fields before it, as when
+/// Perforate is run again over a field left in the timeline: how many do, and whose they are.
+pub(crate) fn overlap_note(sk: &SurfaceSheet) -> Option<String> {
+    let (last, before) = sk.perforations.split_last()?;
+    if before.is_empty() {
+        return None;
+    }
+    let disks = |p: &crate::sheet::SheetPerforation, fixed: bool| -> Vec<(Disk, bool)> {
+        sk.perforation_holes(p).into_iter().map(|c| ((c, p.diameter / 2.0), fixed)).collect()
+    };
+    let own = disks(last, false);
+    let overlapping = |fixed: Vec<(Disk, bool)>| {
+        let n = fixed.len();
+        let all: Vec<(Disk, bool)> = fixed.into_iter().chain(own.iter().copied()).collect();
+        disk_shares(&all).into_iter().skip(n).filter(|share| *share != DiskShare::Whole).count()
+    };
+    let count = overlapping(before.iter().flat_map(|p| disks(p, true)).collect());
+    if count == 0 {
+        return None;
+    }
+    let mut met: Vec<String> = before.iter().filter(|p| overlapping(disks(p, true)) > 0).map(|p| format!("F{}", p.feature)).collect();
+    met.dedup();
+    Some(format!(
+        "{count} of its {} holes overlap holes of an earlier perforation ({}): what they share is measured once, and a hole both have is in the flat pattern once; suppress the perforation you don't need",
+        own.len(),
+        met.join(", ")
+    ))
 }
 
 /// Why `sk`'s holes have no masses or cannot go into its solid, worded.
@@ -180,7 +262,7 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
             return Err(invalid());
         }
     }
-    let mut holes = flat_holes(sk);
+    let holes = flat_holes(sk);
     if holes.is_empty() {
         return Ok(Vec::new());
     }
@@ -189,19 +271,22 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
         true => Some(sk.develop().map_err(|e| DocError::Invalid(e.to_string()))?),
         false => None,
     };
-    // The body has the holes cut into it: only the others come off its measure.
+    // The body has the holes cut into it: only the others come off its measure, and of those only
+    // what the holes in the body, and one another, leave of them.
+    let mut cut: HashSet<(u64, usize)> = HashSet::new();
     if let Some(dev) = dev.as_ref().filter(|_| holes.iter().any(|h| h.model)) {
-        let cut: HashSet<(u64, usize)> = modelled_holes(sk, dev, &[])?.into_iter().map(|h| (h.feature, h.index)).collect();
-        holes.retain(|h| !cut.contains(&(h.feature, h.index)));
+        cut.extend(modelled_holes(sk, dev, &[])?.into_iter().map(|h| (h.feature, h.index)));
     }
-    let circles: Vec<(Vec2, f64)> = holes.iter().map(|h| (h.centre, h.radius)).collect();
+    let disks: Vec<(Disk, bool)> = holes.iter().map(|h| ((h.centre, h.radius), cut.contains(&(h.feature, h.index)))).collect();
+    let (circles, shares): (Vec<Disk>, Vec<DiskShare>) =
+        disks.iter().zip(shares(sk, &disks)).filter(|((_, cut), _)| !cut).map(|((disk, _), share)| (*disk, share)).unzip();
     // Laid out flat, the flat is one plane, the sheet's own flat frame (never a panel's, which a
     // cut can take away): every hole is a cylinder through it.
     let masses = match dev.filter(|_| !sk.unfolded) {
-        None => solidcraft_feature_sheet_metal::flat_hole_masses(&sk.flat, &circles, t),
+        None => solidcraft_feature_sheet_metal::flat_hole_masses(&sk.flat, &circles, &shares, t),
         Some(dev) => {
             let (panels, material, bends) = hole_sheet(sk, &dev, true)?;
-            solidcraft_feature_sheet_metal::hole_masses(&panels, &material, &bends, &circles, t)
+            solidcraft_feature_sheet_metal::hole_masses(&panels, &material, &bends, &circles, &shares, t)
         }
     };
     scaled(sk, masses.map_err(|r| refused(sk, r))?)

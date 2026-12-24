@@ -34,6 +34,7 @@ pub mod cylinder;
 pub mod det;
 pub mod dimension;
 pub mod dimension_snap;
+pub mod disk_union;
 pub mod drawing_break;
 pub mod eigen;
 pub mod ellipse_distance;

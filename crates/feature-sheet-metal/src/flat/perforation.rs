@@ -19,6 +19,9 @@
 //! decided exactly ([`Loop2::holds`]); how near a zone's edge comes to it, on the edge's own curve
 //! (a line or an arc exactly, any other curve by a search refined by Newton's method).
 //!
+//! Holes that overlap, as those of two fields over one area do, are taken out once: each hole's
+//! mass is that of its share of them ([`cad_geom::disk_union`]), found round the share's outline.
+//!
 //! Not upstream (SolidCraft's perforation physical properties, `crates/doc`'s
 //! `sheet_surface_perforation`, moved into the kernel so the layers above compute no geometry,
 //! docs/layers.md §1).
@@ -28,7 +31,7 @@
 
 use crate::data::{HoleMass, HolePanel};
 use cad_geom::det::DetMath;
-use std::collections::{BTreeMap, HashMap};
+use cad_geom::disk_union::{Arc, DiskShare, PlaneMoments, TOUCH, is_disk, near_disks, share_outline};
 use std::f64::consts::PI;
 
 use super::fold::Bent;
@@ -112,26 +115,29 @@ const GAUSS_8: [(f64, f64); 8] = [
 const PANELS: usize = 8;
 
 /// The holes of a sheet laid out flat, `t` thick: every hole a cylinder through the flat, whose
-/// plane lies in space at `flat` (the sheet's own flat frame).
+/// plane lies in space at `flat` (the sheet's own flat frame). `shares` are what the holes answer
+/// for where they overlap ([`cad_geom::disk_union::disk_shares`]), in the same order; a hole past their end is
+/// whole. A hole that answers for nothing has no mass here.
 ///
 /// # Errors
 /// [`HoleRefusal::Thickness`] when `t` is not a positive number, and
 /// [`HoleRefusal::Hole`] when a hole's centre or radius is not a number or its radius is not
 /// positive.
-pub fn flat_hole_masses(flat: &Rigid3, holes: &[Circle], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
+pub fn flat_hole_masses(flat: &Rigid3, holes: &[Circle], shares: &[DiskShare], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
     if !(t.is_finite() && t > 0.0) {
         return Err(HoleRefusal::Thickness);
     }
-    if !holes.iter().all(readable) {
+    if !holes.iter().all(is_disk) {
         return Err(HoleRefusal::Hole);
     }
-    Ok(holes.iter().map(|&(c, r)| cylinder(flat, c, r, t)).collect())
+    Ok(holes.iter().enumerate().filter_map(|(k, &hole)| through_panel(flat, |p| p, hole, shares.get(k), t)).collect())
 }
 
 /// The holes of a folded sheet, `t` thick, as circles in the developed flat: what each takes out
 /// of the body. `panels` are the sheet's panels by index, `material` each panel's material in the
 /// flat (the loose pieces with the panels they lie in), and `bends` the bends' zones. A zone with
-/// no length or no width, or a bend that does not turn, is no zone a hole can reach.
+/// no length or no width, or a bend that does not turn, is no zone a hole can reach. `shares` are
+/// as in [`flat_hole_masses`].
 ///
 /// # Errors
 /// [`HoleRefusal`]: a thickness that is not a positive number, a hole whose centre or radius is
@@ -142,12 +148,13 @@ pub fn hole_masses(
     material: &[(usize, Region2)],
     bends: &[HoleBend],
     holes: &[Circle],
+    shares: &[DiskShare],
     t: f64,
 ) -> Result<Vec<HoleMass>, HoleRefusal> {
     if !(t.is_finite() && t > 0.0) {
         return Err(HoleRefusal::Thickness);
     }
-    if !holes.iter().all(readable) {
+    if !holes.iter().all(is_disk) {
         return Err(HoleRefusal::Hole);
     }
     let zones: Vec<BendZone> = bends.iter().filter_map(BendZone::new).collect();
@@ -159,19 +166,23 @@ pub fn hole_masses(
         }
     };
     let mut out = Vec::new();
-    for &(c, r) in holes {
+    for (k, &(c, r)) in holes.iter().enumerate() {
+        let share = shares.get(k);
+        if share == Some(&DiskShare::Within) {
+            continue;
+        }
         match place(&zones, material, c, r)? {
             // A tab is laid out with its panel and folds with it: the panel's chart carried on.
             Place::Panel(i) | Place::Tab(i) => {
                 let (frame, flat) = panel(i)?;
-                out.push(cylinder(&frame, flat.inverse().point(c), r, t));
+                out.extend(through_panel(&frame, |p| flat.inverse().point(p), (c, r), share, t));
             }
             Place::Bend(zone) => {
                 if !zone.holds_along(c, r) {
                     return Err(HoleRefusal::AcrossBendEnd);
                 }
                 let [a, b] = zone.panels;
-                out.push(zone.bent_hole(c, r, t, panel(a)?, panel(b)?)?);
+                out.extend(zone.bent_hole(c, r, share, t, panel(a)?, panel(b)?)?);
             }
             Place::TwoBends => return Err(HoleRefusal::TwoBends),
         }
@@ -202,7 +213,7 @@ pub fn cut_holes(
     holes: &[(Circle, u64, bool)],
     keep_out: &[Region2],
 ) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
-    if !holes.iter().all(|(h, _, _)| readable(h)) {
+    if !holes.iter().all(|(h, _, _)| is_disk(h)) {
         return Err(HoleRefusal::Hole);
     }
     let zones: Vec<BendZone> = bends.iter().filter_map(BendZone::new).collect();
@@ -217,43 +228,12 @@ pub fn cut_holes(
         }
         out.push(on);
     }
-    // Two fields' holes in the solid that meet, found from the narrower of the two: each hole is
-    // compared with those of its own size and each wider one (radii within a factor of two) in its
-    // own and the neighbouring cells of that size's grid. A size's cells are as wide as its widest
-    // hole and the contact distance, so two holes that touch lie at most a cell apart.
-    let cut: Vec<(Vec2, f64, u64)> = holes.iter().zip(&out).filter(|(_, on)| on.is_some()).map(|(&((c, r), field, _), _)| (c, r, field)).collect();
-    let size = |r: f64| r.det_log2().floor() as i32;
-    let key = |p: Vec2, cell: f64| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
-    let mut grids: BTreeMap<i32, SizeGrid> = BTreeMap::new();
-    for h in &cut {
-        let (cell, _) = grids.entry(size(h.1)).or_insert_with(|| (TOUCH, HashMap::new()));
-        *cell = cell.max(2.0 * h.1 + TOUCH);
-    }
-    for (k, h) in cut.iter().enumerate() {
-        if let Some((cell, grid)) = grids.get_mut(&size(h.1)) {
-            grid.entry(key(h.0, *cell)).or_default().push(k);
-        }
-    }
-    for (k, &(c, r, field)) in cut.iter().enumerate() {
-        let own = size(r);
-        for (&wide, (cell, grid)) in grids.range(own..) {
-            let (i, j) = key(c, *cell);
-            for di in -1..=1 {
-                for dj in -1..=1 {
-                    for &o in grid.get(&(i + di, j + dj)).into_iter().flatten() {
-                        let Some(&(oc, or, other)) = cut.get(o) else {
-                            continue;
-                        };
-                        // Two holes of one size are compared once, from the first.
-                        if (wide > own || o > k) && other != field && c.dist(oc) <= r + or + TOUCH {
-                            let fields = [field.min(other), field.max(other)];
-                            return Err(HoleRefusal::Meet { fields });
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Two fields' holes in the solid that meet.
+    let (cut, fields): (Vec<Circle>, Vec<u64>) = holes.iter().zip(&out).filter(|(_, on)| on.is_some()).map(|(&(h, field, _), _)| (h, field)).unzip();
+    near_disks(&cut, |k, o| match (fields.get(k), fields.get(o)) {
+        (Some(&a), Some(&b)) if a != b => Err(HoleRefusal::Meet { fields: [a.min(b), a.max(b)] }),
+        _ => Ok(()),
+    })?;
     Ok(out.into_iter().zip(holes).map(|(on, &((c, r), _, _))| on.map(|i| (i, cut_out(c, r)))).collect())
 }
 
@@ -262,14 +242,6 @@ fn cut_out(c: Vec2, r: f64) -> Loop2 {
     let half = |start: f64| Seg2::Arc { center: c, radius: r, start, sweep: -PI };
     Loop2 { segs: vec![half(2.0 * PI), half(PI)] }
 }
-
-/// How near a hole in the solid may come to another hole or a keep-out region and still be clear
-/// of it (mm): nearer, the two would share a point, which the solid cannot have.
-const TOUCH: f64 = 1e-6;
-
-/// One size of hole's grid in [`cut_holes`]: its cells' width, and the holes in each cell by their
-/// place among the holes cut into the solid.
-type SizeGrid = (f64, HashMap<(i64, i64), Vec<usize>>);
 
 /// Where a hole lies in a sheet's flat (see [`place`]).
 enum Place<'z, 'a> {
@@ -301,11 +273,6 @@ fn place<'z, 'a>(zones: &'z [BendZone<'a>], material: &[(usize, Region2)], c: Ve
     })
 }
 
-/// Whether a hole is one: its centre a point and its radius a positive number.
-fn readable(&(c, r): &Circle) -> bool {
-    c.x.is_finite() && c.y.is_finite() && r.is_finite() && r > 0.0
-}
-
 /// A hole of radius `r` through a flat panel whose chart lies in space at `frame`: a cylinder
 /// round the chart's point `at`, `t` deep along the frame's `z`.
 fn cylinder(frame: &Rigid3, at: Vec2, r: f64, t: f64) -> HoleMass {
@@ -319,6 +286,42 @@ fn cylinder(frame: &Rigid3, at: Vec2, r: f64, t: f64) -> HoleMass {
         centroid: frame.point(Vec3::new(at.x, at.y, t / 2.0)),
         inertia: transformed(&own, &axes(frame)),
     }
+}
+
+/// What a hole through a flat panel takes out: the panel's chart lies in space at `frame`, and
+/// `chart` takes a point of the flat into it. None when its `share` leaves nothing of it.
+fn through_panel(frame: &Rigid3, chart: impl Fn(Vec2) -> Vec2, (c, r): Circle, share: Option<&DiskShare>, t: f64) -> Option<HoleMass> {
+    match share {
+        None | Some(DiskShare::Whole) => Some(cylinder(frame, chart(c), r, t)),
+        Some(DiskShare::Within) => None,
+        Some(DiskShare::Less(bites)) => {
+            let bites: Vec<Circle> = bites.iter().map(|&(o, or)| (chart(o), or)).collect();
+            prism(frame, (chart(c), r), &bites, t)
+        }
+    }
+}
+
+/// The least part of a hole a share of it is kept for: less is round-off.
+const LEAST_SHARE: f64 = 1e-12;
+
+/// What `bites` leave of a hole through a flat panel whose chart lies in space at `frame`, all in
+/// the chart: a prism `t` deep along the frame's `z`. None when they leave nothing.
+fn prism(frame: &Rigid3, (at, r): Circle, bites: &[Circle], t: f64) -> Option<HoleMass> {
+    let m = PlaneMoments::of(at, &share_outline((at, r), bites));
+    if !(m.area > LEAST_SHARE * PI * r * r) {
+        return None;
+    }
+    // About the centroid: across the frame's x and y, and through the thickness.
+    let ([x, y], second) = m.central();
+    let [xx, xy, yy] = second.map(|s| s * t);
+    let zz = m.area * t * t * t / 12.0;
+    let own = [[yy + zz, -xy, 0.0], [-xy, xx + zz, 0.0], [0.0, 0.0, xx + yy]];
+    Some(HoleMass {
+        volume: m.area * t,
+        area: m.length * t - 2.0 * m.area,
+        centroid: frame.point(Vec3::new(at.x + x, at.y + y, t / 2.0)),
+        inertia: transformed(&own, &axes(frame)),
+    })
 }
 
 /// The rotation of `frame` as a matrix: its axes as columns.
@@ -433,8 +436,16 @@ impl<'a> BendZone<'a> {
 
     /// The hole of radius `r` round `c` that the bend runs through, `t` deep: its part in the zone
     /// as the bend maps it, and its parts on the `a` and `b` panels (each panel's frame in space
-    /// and where the flat lays its chart).
-    fn bent_hole(&self, c: Vec2, r: f64, t: f64, a: (Rigid3, Rigid2), b: (Rigid3, Rigid2)) -> Result<HoleMass, HoleRefusal> {
+    /// and where the flat lays its chart). None when its `share` leaves nothing of it.
+    fn bent_hole(
+        &self,
+        c: Vec2,
+        r: f64,
+        share: Option<&DiskShare>,
+        t: f64,
+        a: (Rigid3, Rigid2),
+        b: (Rigid3, Rigid2),
+    ) -> Result<Option<HoleMass>, HoleRefusal> {
         let (ca, cw) = self.coords(c);
         let (axis_point, axis) = self.bent.axis();
         let flat = |(frame, at): (Rigid3, Rigid2)| {
@@ -461,6 +472,20 @@ impl<'a> BendZone<'a> {
             .ok_or(HoleRefusal::Unreadable)?;
         let at = |a: f64, w: f64| c + self.along * (a - ca) + self.across * (w - cw);
         let mut sum = Sum::default();
+        if let Some(DiskShare::Less(bites)) = share {
+            // Along and across the zone, as `at` reads them.
+            let local = |p: Vec2| {
+                let (a, w) = self.coords(p);
+                Vec2::new(a, w)
+            };
+            let bites: Vec<Circle> = bites.iter().map(|&(o, or)| (local(o), or)).collect();
+            for arc in share_outline((local(c), r), &bites) {
+                for (w0, w1, map) in parts {
+                    sum.arc(map, &at, ca, &arc, t, (w0, w1), middle).ok_or(HoleRefusal::Unreadable)?;
+                }
+            }
+            return if sum.volume > LEAST_SHARE * PI * r * r * t { sum.hole(middle).map(Some) } else { Ok(None) };
+        }
         for (w0, w1, map) in parts {
             let (w0, w1) = (w0.max(cw - r), w1.min(cw + r));
             if w1 - w0 <= r * 1e-12 {
@@ -468,7 +493,7 @@ impl<'a> BendZone<'a> {
             }
             sum.part(map, &at, (ca, cw), r, t, (w0, w1), middle).ok_or(HoleRefusal::Unreadable)?;
         }
-        sum.hole(middle)
+        sum.hole(middle).map(Some)
     }
 }
 
@@ -509,39 +534,79 @@ impl Sum {
                 let a = ca + half * xa;
                 let da = wa * half;
                 let p = at(a, w);
-                for (xd, wd) in GAUSS_3 {
-                    let depth = t / 2.0 * (1.0 + xd);
-                    let (x, stretch) = map(p, depth)?;
-                    let dv = stretch * dw * da * wd * t / 2.0;
-                    let d = x - middle;
-                    self.volume += dv;
-                    self.first += d * dv;
-                    for (row, di) in self.second.iter_mut().zip([d.x, d.y, d.z]) {
-                        for (cell, dj) in row.iter_mut().zip([d.x, d.y, d.z]) {
-                            *cell += di * dj * dv;
-                        }
-                    }
-                }
-                // The faces it opens: the sheet's surface and the face a thickness in.
-                for depth in [0.0, t] {
-                    self.faces += map(p, depth)?.1 * dw * da;
-                }
+                self.column(map, p, dw, da, t, middle)?;
             }
         }
         // Its walls: round the hole's edge, where it lies across from w0 to w1, through the
-        // thickness. A wall's way round the edge is stretched across by the volume's stretch, and
-        // its way through the thickness is not.
+        // thickness.
         let (s0, s1) = ((((w0 - cw) / r).clamp(-1.0, 1.0)).det_asin(), (((w1 - cw) / r).clamp(-1.0, 1.0)).det_asin());
         for (b0, b1) in [(s0, s1), (PI - s1, PI - s0)] {
             for (beta, weight) in panels(b0, b1) {
                 let (sin, cos) = beta.det_sin_cos();
                 let p = at(ca + r * cos, cw + r * sin);
-                for (xd, wd) in GAUSS_8 {
-                    let depth = t / 2.0 * (1.0 + xd);
-                    let (_, stretch) = map(p, depth)?;
-                    self.walls += weight * r * (sin * sin + (stretch * cos).det_powi(2)).sqrt() * wd * t / 2.0;
+                self.wall(map, p, weight * r, (sin, cos), t)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Adds what lies under the flat point `p` through the thickness `t`, for an area `dw` by `da`
+    /// of the flat there. Moments about `middle`. None where the map can't place a point.
+    fn column(&mut self, map: &PartMap, p: Vec2, dw: f64, da: f64, t: f64, middle: Vec3) -> Option<()> {
+        for (xd, wd) in GAUSS_3 {
+            let depth = t / 2.0 * (1.0 + xd);
+            let (x, stretch) = map(p, depth)?;
+            let dv = stretch * dw * da * wd * t / 2.0;
+            let d = x - middle;
+            self.volume += dv;
+            self.first += d * dv;
+            for (row, di) in self.second.iter_mut().zip([d.x, d.y, d.z]) {
+                for (cell, dj) in row.iter_mut().zip([d.x, d.y, d.z]) {
+                    *cell += di * dj * dv;
                 }
             }
+        }
+        // The faces it opens: the sheet's surface and the face a thickness in.
+        for depth in [0.0, t] {
+            self.faces += map(p, depth)?.1 * dw * da;
+        }
+        Some(())
+    }
+
+    /// Adds what the outline's piece `arc` (along and across the zone) gives the part of a share
+    /// that lies across from `w0` to `w1`, as `map` and `at` take it (see [`Sum::part`]). By Green's
+    /// theorem a part's integral is that round its outline of the integral along the joint, from
+    /// `from` to the outline, times the way across: the outline's straight edges at `w0` and `w1`
+    /// go no way across. Along an arc the integrand is analytic.
+    fn arc(&mut self, map: &PartMap, at: &dyn Fn(f64, f64) -> Vec2, from: f64, arc: &Arc, t: f64, (w0, w1): (f64, f64), middle: Vec3) -> Option<()> {
+        for (b0, b1) in arc.between(w0, w1) {
+            // Half a turn at most for the Gauss panels, as for a whole hole.
+            let n = ((b1 - b0) / PI).ceil().clamp(1.0, 2.0) as u32;
+            let step = (b1 - b0) / f64::from(n);
+            for k in 0..n {
+                for (beta, weight) in panels(b0 + step * f64::from(k), b0 + step * f64::from(k + 1)) {
+                    let (sin, cos) = beta.det_sin_cos();
+                    let Vec2 { x: a, y: w } = arc.at((sin, cos));
+                    let dw = arc.sign * weight * arc.radius * cos;
+                    let half = (a - from) / 2.0;
+                    for (xa, wa) in GAUSS_3 {
+                        self.column(map, at(from + half * (1.0 + xa), w), dw, wa * half, t, middle)?;
+                    }
+                    self.wall(map, at(a, w), arc.sign * weight * arc.radius, (sin, cos), t)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Adds the wall under a length `ds` of a hole's edge at the flat point `p`, where the edge's
+    /// angle has this sine and cosine, through the thickness. A wall's way round the edge is
+    /// stretched across by the volume's stretch, and its way through the thickness is not.
+    fn wall(&mut self, map: &PartMap, p: Vec2, ds: f64, (sin, cos): (f64, f64), t: f64) -> Option<()> {
+        for (xd, wd) in GAUSS_8 {
+            let depth = t / 2.0 * (1.0 + xd);
+            let (_, stretch) = map(p, depth)?;
+            self.walls += ds * (sin * sin + (stretch * cos).det_powi(2)).sqrt() * wd * t / 2.0;
         }
         Some(())
     }
