@@ -167,6 +167,12 @@ fn change_line(change: &ParamChange) -> String {
 fn keep(app: &mut SolveApp, as_new: bool) {
     let design = app.session.uid;
     let Some(draft) = app.design_note_drafts.of(design).cloned() else { return };
+    // The command would only wait for the rebuild, and its answer with it: a refusal then would
+    // have no draft to go back to.
+    if app.session.provisional {
+        app.set_localized_status(tr!("ui.design_notes_rebuilding").to_owned(), true);
+        return;
+    }
     let kept = match &draft.note {
         Some(_) if !as_new && draft.lost(&app.session.doc) => {
             app.set_localized_status(tr!("ui.design_notes_lost").to_owned(), true);
@@ -657,6 +663,37 @@ mod tests {
             assert_ne!(draft.box_id(design, "text"), draft.box_id(design + 1, "text"));
             act(&mut h.app, &ctx, Act::Discard);
         }
+    }
+
+    /// A design still being rebuilt after it was opened takes no note yet: the draft stays, also when
+    /// the rebuilt design takes its place, and is kept then. Delete Note waits for the rebuild.
+    #[test]
+    fn a_note_waits_in_the_window_while_the_design_is_rebuilt() {
+        let (mut h, ctx, _, note) = one_note();
+        for start in [Act::New, Act::Edit(note)] {
+            act(&mut h.app, &ctx, start.clone());
+            write(&mut h, "Mine");
+            h.app.session.provisional = true;
+            act(&mut h.app, &ctx, Act::Keep);
+            assert_eq!(draft(&h).map(|d| d.text.as_str()), Some("Mine"), "{start:?}");
+            assert!(h.app.rebuild_queue.is_empty(), "{start:?}: nothing waits without its draft");
+            assert_eq!(h.app.status.as_ref().map(|(text, _, _)| text.as_str()), Some(tr!("ui.design_notes_rebuilding")));
+
+            let mut rebuilt = solidcraft_engine::Session::default();
+            *rebuilt.doc_mut() = (*h.app.session.doc).clone();
+            let was = h.app.session.uid;
+            assert!(crate::documents::replace_provisional(&mut h.app, rebuilt));
+            assert!(!h.app.session.provisional && h.app.session.uid != was);
+            act(&mut h.app, &ctx, Act::Keep);
+            assert!(draft(&h).is_none() && texts(&h).contains(&"Mine"), "{start:?}: {:?}", texts(&h));
+        }
+        h.app.session.provisional = true;
+        let count = texts(&h).len();
+        act(&mut h.app, &ctx, Act::Delete(note));
+        assert_eq!(texts(&h).len(), count, "not yet");
+        h.app.session.provisional = false;
+        crate::file_load::run_after_rebuild(&mut h.app);
+        assert!(texts(&h).len() == count - 1 && !h.app.session.doc.design_notes.entries.iter().any(|n| n.id == note));
     }
 
     /// The reason of a turn's note can be taken out; a note is not emptied altogether.
