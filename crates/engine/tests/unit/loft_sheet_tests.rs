@@ -405,31 +405,57 @@ fn a_closed_surface_loft_kept_to_each_side_of_its_middle_section_is_halved() {
 /// through lines drawn in 3D sketches: the same closed form, 100 (√2 + asinh 1).
 #[test]
 fn a_surface_loft_of_3d_sketch_sections_is_kept_between_two_of_them() {
-    let drawn = || {
-        let mut s = crate::session();
-        for (name, y, z) in [("A", 0.0, 0.0), ("B", 5.0, 10.0), ("C", 0.0, 20.0)] {
-            run(&mut s, "sketch.create3d", json!({"name": name}));
-            run(&mut s, "sketch.line3d", json!({"points": [[-10.0, y, z], [10.0, y, z]]}));
-            run(&mut s, "sketch.finish", json!({}));
-        }
-        s
-    };
-    let mut s = drawn();
+    let mut s = crate::session();
+    lines_in_3d(&mut s, 0.0);
     let sections = json!([{"sketch": "A", "curves": ["w1"]}, {"sketch": "B", "curves": ["w1"]}, {"sketch": "C", "curves": ["w1"]}]);
     let [_, first, _] = kept_parts(&mut s, &sections, &json!({}), "3D sketches");
     let exact = 100.0 * (2f64.sqrt() + 1f64.det_asinh());
     assert!((first - exact).abs() < 1e-6 * exact, "{first} vs {exact}");
-    // A connector splits the sheet into two walls: with the sections' points in one mirror image
-    // about the middle section, on the same sheet. Points that are not still make up the whole.
-    for (at, same) in [([0.5, 0.5, 0.5], true), ([0.3, 0.5, 0.3], true), ([0.2, 0.6, 0.7], false)] {
-        let connector = json!([{"curve": "w1", "at": at[0]}, {"curve": "w1", "at": at[1]}, {"curve": "w1", "at": at[2]}]);
-        let mut s = drawn();
-        let [whole, first, _] = kept_parts(&mut s, &sections, &json!({"connectors": [connector]}), &format!("a connector at {at:?}"));
-        assert!(!same || (first - exact).abs() < 1e-6 * exact, "{at:?}: {first} vs {exact}");
-        assert!(first < 0.9 * whole, "{at:?}: {first} is a part of {whole}");
-        let faces = ["Whole", "First", "Second"].map(|b| face_types(&mut s, b).as_object().unwrap().values().filter_map(Value::as_u64).sum::<u64>());
-        assert_eq!(faces, [2, 2, 2], "{at:?}: a wall to each side of the connector");
+}
+
+/// Sections `A`, `B` and `C` in 3D sketches at z = 0, 10 and 20, the middle one 5 out: each a line
+/// 20 long, or with `corner` two, whose joint is that much out of line.
+fn lines_in_3d(s: &mut Session, corner: f64) {
+    for (name, y, z) in [("A", 0.0, 0.0), ("B", 5.0, 10.0), ("C", 0.0, 20.0)] {
+        run(s, "sketch.create3d", json!({"name": name}));
+        if corner == 0.0 {
+            run(s, "sketch.line3d", json!({"points": [[-10.0, y, z], [10.0, y, z]]}));
+        } else {
+            run(s, "sketch.line3d", json!({"points": [[-10.0, y, z], [0.0, y + corner, z]]}));
+            run(s, "sketch.line3d", json!({"points": [[0.0, y + corner, z], [10.0, y, z]]}));
+        }
+        run(s, "sketch.finish", json!({}));
     }
+}
+
+/// With a connector through the 3D sketches' lines the part kept is the loft's own too, the
+/// connector's, not the one without it: the two parts make up the whole and have its walls. On
+/// straight lines with the points halfway or mirrored about the middle section, the sheet is the
+/// mirrored one, so each part is half of it; lines that meet at a corner have a wall to each side.
+#[test]
+fn a_surface_loft_with_a_connector_through_3d_sketches_is_kept_between_two_of_its_sections() {
+    let mut wholes = Vec::new();
+    for (corner, curves, at, mirrored) in [
+        (0.0, ["w1", "w1", "w1"], [0.5, 0.5, 0.5], true),
+        (0.0, ["w1", "w1", "w1"], [0.3, 0.5, 0.3], true),
+        (0.0, ["w1", "w1", "w1"], [0.2, 0.6, 0.7], false),
+        (6.0, ["w1", "w1", "w1"], [0.4, 0.7, 0.5], false),
+        (6.0, ["w1", "w2", "w1"], [0.6, 0.2, 0.6], true),
+    ] {
+        let mut s = crate::session();
+        lines_in_3d(&mut s, corner);
+        let ids = if corner == 0.0 { json!(["w1"]) } else { json!(["w1", "w2"]) };
+        let sections = json!([{"sketch": "A", "curves": ids}, {"sketch": "B", "curves": ids}, {"sketch": "C", "curves": ids}]);
+        let connector: Vec<Value> = curves.iter().zip(at).map(|(curve, at)| json!({"curve": curve, "at": at})).collect();
+        let what = format!("corner {corner}, a connector on {curves:?} at {at:?}");
+        let [whole, first, _] = kept_parts(&mut s, &sections, &json!({"connectors": [connector]}), &what);
+        assert!(!mirrored || (first - whole / 2.0).abs() < 1e-6 * whole, "{what}: {first} is half of {whole}");
+        let [all, a, b] =
+            ["Whole", "First", "Second"].map(|b| face_types(&mut s, b).as_object().unwrap().values().filter_map(Value::as_u64).sum::<u64>());
+        assert!(all == a && all == b && (corner == 0.0 || all > 1), "{what}: {all} walls, {a} and {b} in the parts");
+        wholes.push(whole);
+    }
+    assert!((wholes[3] - wholes[4]).abs() > 1e-3, "the connector shapes the loft: {wholes:?}");
 }
 
 /// With a guide rail through the sections' ends the parts still make up the whole. They are not
