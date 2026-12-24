@@ -465,7 +465,23 @@ fn torus_of_a_span(k: &Kernel, form: &BSplineSurface) -> Result<Option<Implicit>
     let Some(net) = form.gw_nurb() else {
         return Ok(None);
     };
-    for span in decompose_to_bez(net)?.iter().flatten() {
+    // The widest first: the shorter an arc, the more the rounding of its points moves the centre
+    // and radius read off it, which the proof here can take and that of the next extension not. A
+    // conic arc's middle weight squared over the product of its end weights is the squared cosine
+    // of half its angle, however the weights are scaled.
+    let short = |span: &Net| {
+        let net = span.cpts();
+        let w = |i: usize, j: usize| {
+            let point = net.get(i).and_then(|row| row.get(j));
+            point.map_or(f64::NAN, |c| c.w)
+        };
+        let u = w(1, 0) * w(1, 0) / (w(0, 0) * w(2, 0));
+        let v = w(0, 1) * w(0, 1) / (w(0, 0) * w(0, 2));
+        u.max(v)
+    };
+    let mut spans: Vec<Net> = decompose_to_bez(net)?.into_iter().flatten().collect();
+    spans.sort_by(|a, b| short(a).total_cmp(&short(b)));
+    for span in &spans {
         let span = BSplineSurface::from_gw_nurb(span);
         let implicit = match AnalyticSupport::derive(k, SupportKind::Torus, &span) {
             Ok(support) => support.implicit(),
@@ -539,22 +555,24 @@ impl TorusForm {
             return Ok(None);
         }
         let within = |tol| crate::surface::recognise::analytic_of_form(k, &form, tol);
-        let strict = within(0.0)?;
-        let near = match &strict {
-            Some(found) => matches!(found.implicit, Implicit::Torus { .. }),
-            None => within(FITTED)?
-                .is_some_and(|found| matches!(found.implicit, Implicit::Torus { .. })),
-        };
-        // the numbers fitted to a form carried on can be a few last places off, which the proof
-        // that the form lies on them takes and the extension's own, tighter, need not: a span the
-        // first extension left as it was has them, so its numbers come first
-        let read = if near {
-            torus_of_a_span(k, &form)?
+        // the strict reading first: a wider one takes the first fit inside it, whose numbers the
+        // extension's proof need not take
+        let implicit = if let Some(found) = within(0.0)? {
+            found.implicit
         } else {
-            None
-        };
-        let Some(implicit) = read.or_else(|| strict.map(|found| found.implicit)) else {
-            return Ok(None);
+            // the numbers fitted to a form carried on can be a few last places off: a span the
+            // first extension left as it was has them
+            let near = within(FITTED)?
+                .is_some_and(|found| matches!(found.implicit, Implicit::Torus { .. }));
+            let read = if near {
+                torus_of_a_span(k, &form)?
+            } else {
+                None
+            };
+            let Some(implicit) = read else {
+                return Ok(None);
+            };
+            implicit
         };
         let Implicit::Torus {
             centre,
@@ -838,7 +856,6 @@ fn extended_on(
         });
     }
     if !lies_on(&cur, &implicit)? {
-        eprintln!("PROBE38255 lies_on {implicit:?} {:?}", cur.gw_nurb());
         return Err(refused(ExtendRefusal::NotExact, None));
     }
     let mut surface = carrier.carry_round_on_continuation(Surface::from(cur));
@@ -1301,7 +1318,6 @@ fn extend_side(
             return Ok(Built::WeightVanishes);
         };
         if !g.is_finite() {
-            eprintln!("PROBE38255 not finite at {e}");
             return Ok(Built::NotExact);
         }
         let bound = g.bound();
@@ -1321,7 +1337,6 @@ fn extend_side(
             out
         };
         let Some(made) = super::extension_surface(net, &out) else {
-            eprintln!("PROBE38255 no surface at {e}: {net:?} {out:?}");
             return Ok(Built::NotExact);
         };
         Ok(Built::Surface(made, bound))
@@ -1604,7 +1619,6 @@ fn certify_iso(
         let height = f.axis.dot(x0) / w0;
         let d0 = least(w0, ww0);
         if d0.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
-            eprintln!("PROBE38255 weight {w0} {ww0}");
             return Err(refused(ExtendRefusal::NotExact, None));
         }
         let a0 = lift(h0, ww0) + height.abs() * ww0;
@@ -1629,7 +1643,6 @@ fn certify_iso(
         if dk.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
             || reach.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
         {
-            eprintln!("PROBE38255 far {far:?} {wk} {wwk}");
             return Err(refused(ExtendRefusal::NotExact, None));
         }
         let turn = 2.0 * (g(8) * lift(hk, wwk) / dk / reach + gamma(12));
@@ -1647,7 +1660,6 @@ fn certify_iso(
         if off.abs() <= limit {
             continue;
         }
-        eprintln!("PROBE38255 off {off:e} limit {limit:e} {iso:?} {side:?} {f:?} {points:?}");
         return Err(refused(ExtendRefusal::NotExact, None));
     }
     Ok(())

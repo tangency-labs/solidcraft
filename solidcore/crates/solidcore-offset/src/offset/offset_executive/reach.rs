@@ -360,6 +360,7 @@ fn tube_share(form: &TorusForm) -> f64 {
 /// `margin` as a labelled one is ([`carried_on_by_margin`]). Extended as any B-spline it went a
 /// quarter of the open turn at each end of its tube, however far it was asked, and a face moved a
 /// second time could lie past that: the wall no longer met it on the inside of the lip (#38230).
+/// Where the ring refuses to go on at all, it is extended as any B-spline is.
 ///
 /// # Errors
 ///
@@ -369,10 +370,17 @@ fn carried_on_form(k: &Kernel, torus: &Surface, form: &TorusForm, margin: f64) -
         .iter()
         .partition(|&&side| form.round_the_axis(side));
     let by = |base: &Surface, sides: &[BoxSide], margin: f64| {
-        as_far_as_it_goes(base, margin, &|asked| form.extended(k, base, sides, asked))
+        as_far_as_it_goes(margin, &|asked| form.extended(k, base, sides, asked))
     };
-    let grown = by(torus, &tube, margin.min(tube_share(form)))?;
-    by(&grown, &axis, margin)
+    // (a wall left as it is meets nothing: the lip goes, with no refusal)
+    let grown = match by(torus, &tube, margin.min(tube_share(form)))? {
+        Some(grown) => by(&grown, &axis, margin)?,
+        None => None,
+    };
+    match grown {
+        Some(grown) => Ok(grown),
+        None => carried_round(k, torus, &BoxSide::ALL, margin),
+    }
 }
 
 /// The largest angle, in degrees, between a moved face and one beside it that counts as running
@@ -542,7 +550,7 @@ fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
 ///
 /// Only a cancellation.
 fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) -> Result<Surface> {
-    as_far_as_it_goes(torus, margin, &|asked| {
+    let made = as_far_as_it_goes(margin, &|asked| {
         let made = torus.extended_sides_keeping_parameters(
             k,
             sides,
@@ -550,20 +558,20 @@ fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) ->
             asked,
         )?;
         Ok(made.surface)
-    })
+    })?;
+    Ok(made.unwrap_or_else(|| torus.clone()))
 }
 
-/// `torus` as `extend` carries it on by `margin`, or by the longest of [`ROUND_TRIES`] shorter
-/// reaches it is not refused at; `torus` itself where there is none.
+/// A torus as `extend` carries it on by `margin`, or by the longest of [`ROUND_TRIES`] shorter
+/// reaches it is not refused at; `None` where there is none.
 ///
 /// # Errors
 ///
 /// Only a cancellation.
 fn as_far_as_it_goes(
-    torus: &Surface,
     margin: f64,
     extend: &dyn Fn(f64) -> Result<Surface>,
-) -> Result<Surface> {
+) -> Result<Option<Surface>> {
     let mut asked = margin;
     for _ in 0..ROUND_TRIES {
         match extend(asked) {
@@ -575,10 +583,10 @@ fn as_far_as_it_goes(
             }
             Err(e) if e.is_cancelled() => return Err(e),
             Err(_) => break,
-            Ok(made) => return Ok(made),
+            Ok(made) => return Ok(Some(made)),
         }
     }
-    Ok(torus.clone())
+    Ok(None)
 }
 
 /// `base`, or the surface it is the offset of, as a torus: `base` itself where that is one, or a
