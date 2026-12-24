@@ -1256,6 +1256,56 @@ fn a_sketch_dimension_far_from_the_origin_takes_no_wall_a_little_beside_its_own(
     assert_eq!((status.as_str(), faces), ("ok", vec![format!("F{extrude}:side:lower"), format!("F{extrude}:side:right")]), "{why}");
 }
 
+/// A plate 80 x 50 x 12 whose bottom side is drawn in two collinear lines, `first` as far as (30, 0)
+/// and `second` from there on, with 50 ±0.1 between `entities` of its sketch.
+fn plate_with_a_side_in_two_lines(entities: [&str; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let points = json!([[0, 0], [30, 0], [80, 0], [80, 50], [0, 50]]);
+    let ids = json!(["first", "second", "right", "top", "left"]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+    run(&mut s, "sketch.dimension", json!({"entities": entities, "value": 50, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate"}));
+    s
+}
+
+/// A side drawn in two collinear lines is one face, named after the first of them. The distance from
+/// the top's corner to either line is on that one face, in the list and in STEP, where the second
+/// line's was lost. So is the distance from the point the two lines share to the top: both lines made
+/// the face, and it is named once.
+#[test]
+fn a_sketch_dimension_to_either_of_two_collinear_lines_is_on_the_one_face_they_made() {
+    let mut on = Vec::new();
+    for entities in [["top.start", "first"], ["top.start", "second"], ["first.end", "top"]] {
+        let mut s = plate_with_a_side_in_two_lines(entities);
+        let (_, _, status, why, mut faces) = pmi_listed(&mut s).remove(0);
+        faces.sort();
+        assert_eq!((status.as_str(), faces.len()), ("ok", 2), "{entities:?}: {why}");
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert_eq!((reply["dimensions"].as_u64(), reply.get("not_written"), written.len()), (Some(1), None, 1), "{entities:?}: {reply}");
+        // The bottom side is the plane y = 0, the top y = 50.
+        let mut ends: Vec<&str> = written[0].1.iter().map(|item| item.split(',').nth(1).unwrap()).collect();
+        ends.sort();
+        assert!(written[0].1.iter().all(|item| item.starts_with("PLANE ")) && ends == ["0", "50"], "{entities:?}: {written:?}");
+        on.push(faces);
+    }
+    assert!(on.iter().all(|faces| *faces == on[0]), "one and the same two faces: {on:?}");
+}
+
+/// The bottom side of such a plate pushed out by 10 is the cap of the push, which also answers to the
+/// names of the side it moved. Neither line made that cap, so a distance to either is lost, not on it.
+#[test]
+fn a_sketch_dimension_to_a_side_that_was_pushed_is_not_on_the_cap_the_push_left() {
+    for line in ["first", "second"] {
+        let mut s = plate_with_a_side_in_two_lines(["top.start", line]);
+        assert_eq!(pmi_listed(&mut s)[0].2, "ok", "{line}");
+        run(&mut s, "solid.press_pull", json!({"face": [40, 0, 6], "face_body": "Plate", "distance": 10}));
+        let (_, _, status, why, faces) = pmi_listed(&mut s).remove(0);
+        assert!(status == "lost" && why.contains(&format!("`{line}`")) && faces.is_empty(), "{line}: {status}: {why}");
+    }
+}
+
 /// A sketch dimension isn't put on the faces of a body a Move or an Align took away from its sketch
 /// yet, and says that and which features moved it, not that the bore is no cylinder. Moved along the
 /// bore's axis alone the faces are still where the sketch has them.
