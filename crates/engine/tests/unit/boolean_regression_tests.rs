@@ -395,6 +395,21 @@ fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
     assert!((volume(&s, "Part") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Part"));
 }
 
+/// A cone 663 mm high met by a box turned 6.6e-5 degrees, whose sides touch the cone's foot: right
+/// in SolidCraft 0.70.0 too, 107,722,262.969 mm³. A corner of the overlap 1e-3 mm or less inside the
+/// box was once read as outside it, and the right body refused for that.
+#[test]
+fn a_large_cone_met_by_a_box_turned_by_a_hair_still_intersects() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/cone_box_turned_by_a_hair_intersect.json")).unwrap();
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let (got, want) = (volume(&s, "P"), 107_722_262.969);
+    assert!((got - want).abs() < 1e-8 * want, "{got} expected {want}");
+}
+
 /// #38144: a 0.61 mm cube intersected with a box turned 5.4e-5 rad about x and 2.8e-5 rad about y
 /// reported success and left the whole cube, 0.2288384. The overlap is 0.0195785989, by hand in
 /// solidcore-ops' `a_cube_met_by_a_slightly_turned_box_gives_their_overlap_or_is_refused`: it

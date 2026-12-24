@@ -1,0 +1,6 @@
+{"commands": [
+{"command": "solid.cone", "params": {"radius": 260.2854567395579, "top_radius": 192.79237541420213, "height": 663.237899542291, "base": [260.2854567395579, 260.2854567395579, 0], "operation": "new", "body_name": "P"}},
+{"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 1192.8439107420031, "width": 1601.35370135492, "height": 1021.5412444669191, "operation": "new", "body_name": "T"}},
+{"command": "solid.move", "params": {"bodies": ["T"], "origin": [0.0, 800.67685067746, 510.77062223345956], "axis": [0.7358477185695611, -0.5484763008408157, 0.3971169632387255], "angle": 6.613991315839849e-05, "translate": [0, 0, 0]}},
+{"command": "solid.combine", "params": {"target": "P", "tools": ["T"], "operation": "intersect"}}
+]}

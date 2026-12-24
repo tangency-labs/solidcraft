@@ -829,11 +829,31 @@ pub fn brep_zone_tol_3d(k: &Kernel, b: &Brep, _small: SmallTopoType) -> f64 {
     }
 }
 
-/// Not upstream (#38144): how far from `b` a point of tolerance `tol` lies before it is `times`
-/// clear of it: `times` the larger of `tol` and `b`'s zone tolerance.
+/// Not upstream (#38144): how far from `b` a point of tolerance `tol` lies before it is clear of
+/// it: `times` the larger of `tol` and `b`'s zone tolerance, and no less than `share` of `side`,
+/// the longest side of the bodies ([`longest_side`]).
 #[must_use]
-pub fn clear_of_brep(k: &Kernel, b: &Brep, tol: f64, times: f64) -> f64 {
-    times * tol.max(brep_zone_tol_3d(k, b, SmallTopoType::NormalSize))
+pub fn clear_of_brep(k: &Kernel, b: &Brep, tol: f64, times: f64, share: f64, side: f64) -> f64 {
+    (times * tol.max(brep_zone_tol_3d(k, b, SmallTopoType::NormalSize))).max(share * side)
+}
+
+/// Not upstream (#38144): the longest side of the boxes along the axes that hold `breps`, each its
+/// own. A body whose box cannot be made adds nothing.
+///
+/// # Errors
+/// A cancellation or a spent work budget.
+pub fn longest_side(k: &Kernel, breps: &[&Brep]) -> Result<f64> {
+    let mut longest = 0.0_f64;
+    for b in breps {
+        match crate::query::api_queries::brep_bounding_box(k, b, false) {
+            Ok(held) => {
+                longest = longest.max(held.x_length().max(held.y_length()).max(held.z_length()))
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(longest)
 }
 
 /// A B-rep's approximation tolerance, half its zone tolerance

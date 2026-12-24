@@ -27,7 +27,7 @@ use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{
-    brep_zone_tol_3d, clear_of_brep, skin_reach_3d, zone_tol3d, SmallTopoType,
+    brep_zone_tol_3d, clear_of_brep, longest_side, skin_reach_3d, zone_tol3d, SmallTopoType,
 };
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
@@ -855,7 +855,8 @@ impl Witnesses {
     /// Not upstream (#38144): a vertex of an intersection's `result` that lies clear of one of
     /// the operands. An intersection lies in both, so each point of it is in each operand's
     /// material or on its boundary. A vertex located in an operand's void at [`CLEAR_OF`] times
-    /// the largest of its own tolerance and the two bodies' is a point the result holds and
+    /// the largest of its own tolerance and the two bodies', and at [`CLEAR_OF_SIDE`] of the longer
+    /// operand's longest side, is a point the result holds and
     /// that operand does not: the result keeps material outside it, and an intersection of the
     /// operands was missed (a cube met by a box turned 6e-5 rad came back whole). `None` for a
     /// difference, whose witnesses stand for the void, and for operands that are not all solids.
@@ -871,10 +872,17 @@ impl Witnesses {
             return Ok(None);
         }
         let held = vertices(k, result)?;
+        let operands: Vec<&Brep> = self.0.iter().map(|check| &check.against).collect();
+        let side = longest_side(k, &operands)?;
         for check in self.0.iter().filter(|check| check.material) {
             let points: Vec<([f64; 3], f64)> = held
                 .iter()
-                .map(|&(at, tol)| (at, clear_of_brep(k, &check.against, tol, CLEAR_OF)))
+                .map(|&(at, tol)| {
+                    (
+                        at,
+                        clear_of_brep(k, &check.against, tol, CLEAR_OF, CLEAR_OF_SIDE, side),
+                    )
+                })
                 .collect();
             let located = locate_points_with_tolerances(k, &check.against, &points);
             let clear = points.iter().zip(located).find(|(_, l)| {
@@ -899,6 +907,12 @@ impl Witnesses {
 /// tolerances, so a vertex the kernel placed rightly is within two of both; twice that leaves
 /// the tolerance bands of a right result out of it.
 const CLEAR_OF: f64 = 4.0;
+
+/// How far from an operand such a vertex lies as well, as a share of the longest side of the two.
+/// On operands of 0.4 to 1.7 m turned against each other by a hair, a true corner of the
+/// intersection was located in the void of the operand it lies 0.00008 to 0.0012 mm inside of
+/// (tangency-labs/solidcraft#38192): up to a fifth of this.
+const CLEAR_OF_SIDE: f64 = 1e-5;
 
 /// Not upstream (#35905): the vertices of a union's solid operands, which its result must hold.
 /// A vertex lies on its operand's boundary, so it lies in the union's material or on its
