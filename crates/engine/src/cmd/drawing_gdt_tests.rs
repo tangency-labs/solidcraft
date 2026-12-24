@@ -1386,6 +1386,42 @@ fn the_rules_answer_the_same_for_a_turned_part_and_know_its_face_with_or_without
     }
 }
 
+/// #36558: the length of an edge is the distance between the faces at its ends on a part that was
+/// moved, and after the part got so short that the point the edge was picked at is a corner.
+#[test]
+fn an_edges_length_is_a_width_on_a_moved_part_and_on_a_shorter_one() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    let block = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": "h", "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": block["component"], "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let picked = json!([{"edge": [0, 0, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": picked, "type": "vertical", "text_at": [-20, 15]}));
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [-60, 15], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true}),
+    );
+    let told = |s: &mut Session, when: &str| {
+        let checked = run(s, "annotation.check", json!({}));
+        assert_eq!(checked["counts"], json!([{"kind": "zone_shape", "count": 1}]), "{when}: {checked}");
+        assert!(checked.get("unchecked").is_none(), "{when}: {checked}");
+    };
+    told(&mut s, "as made");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": block["occurrence"], "translate": [200, 0, 0], "move_grounded": true}));
+    told(&mut s, "moved");
+    for height in ["50 mm", "10 mm"] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": height}));
+        told(&mut s, height);
+    }
+    // #36555: so a query for the face at either end finds it.
+    for at in [[240, 20, 10], [240, 20, 0]] {
+        let found = run(&mut s, "annotation.query", json!({"on": {"face": at}, "kind": "dimension"}));
+        assert_eq!(ids(&found), [format!("dimension/{plane}/k1")], "{found}");
+    }
+}
+
 /// #36558: a datum that isn't found could be the feature itself, so that rule doesn't pass; and the
 /// choices for a pick are read off the model as it is now, never as it was before an edit.
 #[test]

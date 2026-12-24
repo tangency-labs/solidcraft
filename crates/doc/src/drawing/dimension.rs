@@ -1065,10 +1065,17 @@ impl Document {
 
     /// The points of the two vertices of edge `edge` of `b`, placed through `path`; `None` without them.
     fn placed_ends(&self, b: &ModelBody, edge: usize, path: &[u64]) -> Result<Option<[Vec3; 2]>> {
-        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
-        let Some([Some(start), Some(end)]) = b.body.topology().edge_vertices(edge).map(|ends| ends.map(vertex)) else { return Ok(None) };
+        let Some(ends) = own_ends(b, edge) else { return Ok(None) };
         let frame = self.body_frame_at(b, path)?;
-        Ok(Some([apply_point(&frame, start), apply_point(&frame, end)]))
+        Ok(Some(ends.map(|p| apply_point(&frame, p))))
+    }
+
+    /// The two ends of the one straight edge `edge` finds on `model`, found by its name wherever it
+    /// went, exactly and in its body's own place, unplaced, where the kernel reads the body. `None`
+    /// when it isn't found as one edge, or isn't straight.
+    pub fn straight_edge_ends(&self, model: &Model, edge: &ModelEdge) -> Option<[Vec3; 2]> {
+        let (part, ReferenceShape::StraightEdge(_)) = self.reference_shape(model, Reference::Edge(edge))? else { return None };
+        own_ends(model.state().bodies.get(part.body)?, part.index)
     }
 
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
@@ -2564,6 +2571,13 @@ impl Leads {
 /// `edge` without its `~k`: a blend names the edge it rounds as it was, whichever of several it was.
 fn untied(edge: &EdgeName) -> EdgeName {
     EdgeName { faces: edge.faces.clone(), tie: None }
+}
+
+/// The points of the two vertices of edge `edge` of `b`, in the body's own place; `None` without them.
+fn own_ends(b: &ModelBody, edge: usize) -> Option<[Vec3; 2]> {
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
+    let [start, end] = b.body.topology().edge_vertices(edge)?.map(vertex);
+    Some([start?, end?])
 }
 
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed

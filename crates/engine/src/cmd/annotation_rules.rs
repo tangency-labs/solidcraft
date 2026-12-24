@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg};
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
-use solidcraft_doc::drawing::dimension::{EdgePick, Reference, ReferencePart, ReferenceShape};
+use solidcraft_doc::drawing::dimension::{ModelEdge, Reference, ReferencePart, ReferenceShape};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
@@ -465,7 +465,7 @@ fn width<'a>(s: &Session, sketch: &'a Sketch, kind: &ConstraintKind, frame: &Pla
     let [a, b] = linked_ends(sketch, kind)?;
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
     let along = frame.dir_to_world(dir);
-    let ends = if a == b { edge_ends(s, source(sketch, a)?)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
+    let ends = if a == b { edge_ends(s, sketch, a)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
     Some((along, ends.map(|(body, at)| (body, flat_faces_at(s, body, at, along)))))
 }
 
@@ -493,11 +493,15 @@ fn end(source: &LinkSource) -> Option<(&str, Vec3)> {
     }
 }
 
-/// The two ends of the straight edge a dimension of its length is linked to.
-fn edge_ends<'a>(s: &Session, source: &'a LinkSource) -> Option<[(&'a str, Vec3); 2]> {
-    let LinkSource::Edge { body, at } = source else { return None };
-    let ends = s.doc.edge_line(&s.model, &EdgePick::Point(*at), &[]).ok()?;
-    Some(ends.map(|p| (body.as_str(), p)))
+/// The body and the two ends of the straight edge that `link`, a dimension of its length, projects.
+/// The edge is the one the link names: the point it was picked at may be a corner by now, or lie
+/// elsewhere on a part that was moved.
+fn edge_ends<'a>(s: &Session, sketch: &'a Sketch, link: &str) -> Option<[(&'a str, Vec3); 2]> {
+    let link = sketch.links.iter().find(|l| l.id == link)?;
+    let (LinkSource::Edge { body, .. }, Some(name)) = (&link.source, &link.edge_name) else { return None };
+    let origin_feature = s.model.state().body(body)?.feature;
+    let edge = ModelEdge { body: body.clone(), origin_feature, name: name.clone(), path: Vec::new() };
+    Some(s.doc.straight_edge_ends(&s.model, &edge)?.map(|p| (body.as_str(), p)))
 }
 
 /// The flat faces of `body` square to `along` that pass through `at`.
