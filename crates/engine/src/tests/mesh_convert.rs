@@ -1207,6 +1207,7 @@ fn the_parts_of_a_moved_mesh_stand_where_the_mesh_was_shown() {
         assert_eq!(lowest, [("Mesh", 0., by), ("Mesh (2)", 30., by)]);
     }
 }
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]

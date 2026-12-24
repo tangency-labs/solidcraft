@@ -1,5 +1,7 @@
 //! Tests of telling a mesh's separate parts and their hollows apart ([`super`]).
 
+use solidcore_kernel::kernel::CancelToken;
+
 use super::*;
 
 /// The box from `lo` to `hi`, wound outward, or into it (a hollow) when `hollow`, added to
@@ -7,7 +9,7 @@ use super::*;
 fn add_box(mesh: &mut TriMesh, lo: [f64; 3], hi: [f64; 3], hollow: bool) {
     let corner = |i: usize| {
         let of = |axis: usize| {
-            if i >> axis & 1 == 0 {
+            if (i >> axis) & 1 == 0 {
                 lo[axis]
             } else {
                 hi[axis]
@@ -43,7 +45,7 @@ fn boxes(of: &[([f64; 3], [f64; 3], bool)]) -> TriMesh {
 }
 
 fn parts_of(mesh: &TriMesh) -> std::result::Result<Vec<MeshPart>, ReconstructionError> {
-    separate_parts(&Kernel::new(), &mesh.positions, &mesh.triangles)
+    separate_parts(&Kernel::default(), &mesh.positions, &mesh.triangles)
 }
 
 /// The volume each shell of each part encloses, negative for a hollow.
@@ -171,7 +173,9 @@ fn far_from_the_origin_a_hollow_keeps_its_part_and_cancelling_stops() {
     let far = |x: f64| [1e6 + x, -2e6 + x, 3e6 + x];
     let mesh = boxes(&[(far(0.), far(10.), false), (far(2.), far(4.), true)]);
     assert_eq!(volumes(&parts_of(&mesh).unwrap()), [vec![1000., -8.]]);
-    let k = Kernel::new();
-    k.cancel();
+    let mut k = Kernel::default();
+    let stop = CancelToken::new();
+    stop.cancel();
+    k.set_cancel_token(stop);
     assert!(separate_parts(&k, &mesh.positions, &mesh.triangles).is_err());
 }
