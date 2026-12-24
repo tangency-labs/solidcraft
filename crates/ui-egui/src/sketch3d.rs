@@ -944,13 +944,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         // Beside the cursor: what the point snapped to, or the plane a dedicated 3D tool draws in.
         let shown = if label == "Plane" { drawing_plane(app, t.cmd, proj).map(|(_, name)| name) } else { Some(label) };
         if let Some(label) = shown.filter(|label| *label != "Plane") {
-            painter.text(
-                s + vec2(10.0, -14.0),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::proportional(solidcraft_theme::Tokens::get().font_micro),
-                tk.text,
-            );
+            let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(solidcraft_theme::Tokens::get().font_micro), tk.text);
+            let hint = egui::Align2::LEFT_BOTTOM.anchor_size(s + vec2(10.0, -14.0), galley.size());
+            let hint = crate::tool_cursor::clear_of_badge(app, painter, proj.rect, hint);
+            painter.galley(hint.min, galley, tk.text);
+            crate::scenario::publish_rect("viewport:snap_hint", hint);
         }
         painter.text(
             crate::tool_cursor::readout_at(painter, proj.rect, s),
@@ -1098,15 +1096,15 @@ pub fn delete_selected(app: &mut SolveApp) -> bool {
     true
 }
 
-/// A drag in progress: its axis or its plane's normal, the undo depth when it began and the
+/// A drag in progress: its axis or its plane's normal, the undo history when it began and the
 /// pointer's offset.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Drag {
     axis: Option<Vec3>,
     /// The drag plane's normal when there is no axis: the view direction at the press, or the
     /// sketch plane's normal for the square of the older handles.
     normal: Vec3,
-    depth: usize,
+    start: crate::undo_merge::GestureStart,
     grab: Vec3,
 }
 
@@ -1128,7 +1126,7 @@ pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
         (None, view, p)
     };
     let grab = target(proj, press, axis, normal, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, normal, depth: app.session.undo.len(), grab }));
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, normal, start: crate::undo_merge::GestureStart::of(&app.session.undo), grab }));
     true
 }
 
@@ -1154,11 +1152,11 @@ pub fn dragging() -> bool {
 }
 
 pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
-    let Some(Drag { axis, normal, depth, grab }) = DRAG.with(|d| *d.borrow()) else { return };
+    let Some(Drag { axis, normal, start, grab }) = DRAG.with(|d| d.borrow().clone()) else { return };
     let Some((w, i, p)) = selected(app) else { return };
     let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
     if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z]})).is_ok() {
-        app.session.undo.truncate(depth + 1);
+        start.fold(&mut app.session.undo);
     }
 }
 

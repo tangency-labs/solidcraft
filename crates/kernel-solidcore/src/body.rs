@@ -1162,6 +1162,15 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// [`Body::left_unchecked`] for a result valid by construction ([`crate::validation::Unchecked::proved`]):
+    /// the feature's end makes its SMLib form beside the evaluation, as its check would have,
+    /// and checks it only where SMLib's import refuses its record.
+    pub(crate) fn left_proved(self, what: &str) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, &[]);
+        unchecked.proved = true;
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
     /// Leave the subtract's check for the feature, preserving its target identity.
     pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
         let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
@@ -5435,6 +5444,21 @@ impl Body {
         Ok(n.map(|n| solidcraft_kernel_api::UnitNormal { value: n.value, bound: n.bound }))
     }
 
+    /// Side edge midpoints and radius for a full round, given the two
+    /// (wall, edge) pairs and end caps in record order.
+    ///
+    /// # Errors
+    /// A mesh, invalid indices or failure to query the exact body.
+    pub fn full_round_section(&self, walls: [(usize, usize); 2], caps: [usize; 2]) -> Result<Option<([Vec3; 2], f64)>> {
+        let [a, b] = walls;
+        let side = |(face, edge)| self.edge_line(edge).map(|line| (face, edge, line.direction.into()));
+        let (Some(first), Some(second)) = (side(a), side(b)) else { return Ok(None) };
+        let form = self.exact_form("full round")?;
+        let (body, order) = &*form;
+        let section = body.full_round_section(order, [first, second], caps).map_err(|e| ops_failure("full round", e))?;
+        Ok(section.map(|s| (s.points.map(Vec3::from), s.radius)))
+    }
+
     /// The rim of faces `faces`: the edges with a face of the set on one side only, in record
     /// order ([`solidcore_ops::Body::rim_edges`]). Empty when the faces close up on their own.
     ///
@@ -6944,6 +6968,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
         S::Unproved { face } => Straight::Unproved { face },
         S::Undecided => Straight::Undecided,
     }
+}
+
+/// Whether a run supported just inside a curve leaves the part at its tip.
+///
+/// # Errors
+/// A point classification failed on one of the solids.
+pub fn leaves_support_edge<'a>(solids: impl IntoIterator<Item = &'a Body>, probes: cad_geom::plane_geom::EdgeRunProbes) -> Result<bool> {
+    solidcore_ops::measure::leaves_support_edge(solids, probes, |body, point| {
+        body.classify_point(point).map(|class| match class {
+            PointClass::Inside => solidcore_ops::PointClass::Inside,
+            PointClass::Outside => solidcore_ops::PointClass::Outside,
+            PointClass::OnBoundary => solidcore_ops::PointClass::OnBoundary,
+        })
+    })
 }
 
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
