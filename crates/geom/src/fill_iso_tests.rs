@@ -827,7 +827,6 @@ fn the_fairing_energy_looks_at_every_pair_that_overlaps() {
         assert!(got.len() < (cu * cv).pow(2) && got.iter().any(|(a, b, _)| a != b));
     }
 }
-<<<<<<< b294063f26b7ab30f7e0ca9e6365f7a8d9397359
 
 /// Opposite sides of one patch with breaks 2·10⁻⁵ apart (#37171): the side's break moves onto the
 /// other's with the same control points, so each of its pieces keeps its shape, and the map says
@@ -872,8 +871,6 @@ fn a_near_break_of_the_opposite_side_moves_onto_it_without_changing_the_points()
         assert!(map.is_empty());
     }
 }
-||||||| d917cbe37fe31
-=======
 
 /// How far a point of the bowl `z = (x² + y²) / 40` is from its axis at the loop's corners.
 const RIM: f64 = 10.0;
@@ -1124,4 +1121,3 @@ fn a_loop_constants_close_keeps_its_edges_control_points() {
         }
     }
 }
->>>>>>> wip/fill-loops-of-fillet-edges
