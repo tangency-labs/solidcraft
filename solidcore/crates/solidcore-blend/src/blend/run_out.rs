@@ -54,7 +54,7 @@ use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
-use crate::prism::profile::{halves, height, point_of, Region2, H2};
+use crate::prism::profile::{halves, height, point_of, Loop2, Region2, Seg2, H2};
 use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -114,7 +114,8 @@ pub enum RunOutSection {
     /// of the edge, runs along the face it keeps to the arc's start, along the arc to where it
     /// ends on the far edge or the floor's plane (and on along that plane to the far edge), and
     /// closes through the air behind the faces: no line of it lies on a face of the part but
-    /// that crease.
+    /// that crease. Where something stands off the narrow face, the loop closes along that face
+    /// instead ([`RunOut::flush_with_side`]).
     PastSide {
         /// The arc's centre.
         centre: [f64; 2],
@@ -202,6 +203,34 @@ pub struct RunOut {
     /// the section is turned a whole turn about it, not carried along the edge's line, and
     /// [`RunOut::from`] and [`RunOut::to`] are not read.
     pub about: Option<RevolveAxis>,
+    /// For a round past a narrow face ([`plan_past_narrow_side`]): how it is built where
+    /// something stands off that face ([`RunOut::flush_with_side`]). `None` for a whole circle
+    /// ([`RunOut::about`]): the air past its narrow face is no straight prism.
+    side: Option<SideClosing>,
+}
+
+/// The narrow face a round runs past.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SideClosing {
+    /// The round's section closed along the face.
+    flush: RunOutSection,
+    /// Into the face from the edge.
+    into: Vec3,
+    /// The face's outward normal.
+    out: Vec3,
+}
+
+/// The air past the plane of the narrow face a round runs past: the region `region` of `frame`
+/// (x along the edge, y into the face) between `levels` along the frame's normal. It starts a
+/// ten thousandth of the section's reach off the plane.
+#[derive(Debug, Clone)]
+pub struct SideAir {
+    /// The face's plane.
+    pub frame: Frame,
+    /// Along the whole prism, and past the whole section each way from the edge.
+    pub region: Region2,
+    /// Lower first.
+    pub levels: [f64; 2],
 }
 
 /// An axis a run-out's section is turned about ([`RunOut::about`]).
@@ -464,6 +493,56 @@ impl RunOut {
                 })
             })
             .collect()
+    }
+}
+
+impl RunOut {
+    /// For a round past a narrow face: the air past that face's plane, and this run-out with
+    /// its section closed along the face. The round takes nothing past the plane, but the
+    /// section of [`plan_past_narrow_side`] closes through the air there, and so takes what
+    /// stands off the face (tangency-labs/solidcraft#36434). Where a piece to cut reaches into
+    /// that air, the run-out returned is the one to build. `None` for every other run-out, and
+    /// for the one returned.
+    #[must_use]
+    pub fn flush_with_side(&self) -> Option<(SideAir, Self)> {
+        let side = self.side?;
+        let (_, along) = self.x.cross(self.y).length_and_unit()?;
+        let [near, deep] = [self.reach * 1e-4, self.reach * 4.0];
+        let ring = [
+            [self.from, -deep],
+            [self.to, -deep],
+            [self.to, deep],
+            [self.from, deep],
+        ]
+        .map(|[x, y]| crate::math::Point2::new(x, y));
+        let air = SideAir {
+            frame: Frame {
+                origin: [self.origin.x, self.origin.y, self.origin.z],
+                x_axis: [along.x, along.y, along.z],
+                y_axis: [side.into.x, side.into.y, side.into.z],
+            },
+            region: Region2 {
+                outer: Loop2 {
+                    segs: ring
+                        .iter()
+                        .zip(ring.iter().cycle().skip(1))
+                        .map(|(&a, &b)| Seg2::Line { a, b })
+                        .collect(),
+                },
+                holes: Vec::new(),
+            },
+            levels: if along.cross(side.into).dot(side.out) > 0.0 {
+                [near, deep]
+            } else {
+                [-deep, -near]
+            },
+        };
+        let flush = Self {
+            section: side.flush,
+            side: None,
+            ..*self
+        };
+        Some((air, flush))
     }
 }
 
@@ -2888,39 +2967,48 @@ pub(crate) fn round_past_side(
         [d[0] * h * 2.0, d[1] * h * 2.0]
     };
     let behind_t0 = [t0[0] + a_out[0] * h, t0[1] + a_out[1] * h];
-    let mut then = [[0.0; 2]; 5];
-    let mut lines = 0;
-    for p in (!keep_edges)
-        .then_some(foot)
-        .into_iter()
-        .chain([air, behind_edge, behind_t0, t0])
-    {
-        if let Some(slot) = then.get_mut(lines) {
-            *slot = p;
-            lines += 1;
-        }
-    }
     // counterclockwise in the frame: where the loop's points (the arc by its ends and middle)
     // turn clockwise, it is run backwards
-    let mut section = RunOutSection::PastSide {
-        centre,
-        radius: r,
-        start,
-        sweep,
-        end,
-        then,
-        lines,
+    let closed = |after: &[[f64; 2]]| {
+        let mut then = [[0.0; 2]; 5];
+        let mut lines = 0;
+        for &p in (!keep_edges).then_some(&foot).into_iter().chain(after) {
+            if let Some(slot) = then.get_mut(lines) {
+                *slot = p;
+                lines += 1;
+            }
+        }
+        let section = RunOutSection::PastSide {
+            centre,
+            radius: r,
+            start,
+            sweep,
+            end,
+            then,
+            lines,
+        };
+        let mut ring = vec![t0, mid, end];
+        ring.extend(then.iter().take(lines).copied());
+        let twice_area: f64 = ring
+            .iter()
+            .zip(ring.iter().cycle().skip(1))
+            .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+            .sum();
+        if twice_area < 0.0 {
+            reversed(section)
+        } else {
+            section
+        }
     };
-    let mut ring = vec![t0, mid, end];
-    ring.extend(then.iter().take(lines).copied());
-    let twice_area: f64 = ring
-        .iter()
-        .zip(ring.iter().cycle().skip(1))
-        .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
-        .sum();
-    if twice_area < 0.0 {
-        section = reversed(section);
-    }
+    let section = closed(&[air, behind_edge, behind_t0, t0]);
+    // along the narrow face's line to as high over the kept face as behind_t0 is: the two
+    // faces of a convex edge are not one plane, so the line leaves the kept face
+    let rise = -dot(f_in, a_out);
+    let side = (round.about.is_none() && rise > ONE_PRISM_ANGLE).then(|| SideClosing {
+        flush: closed(&[[-f_in[0] * h / rise, -f_in[1] * h / rise], behind_t0, t0]),
+        into: f_in3,
+        out: f_out3,
+    });
     // a point within the section: halfway from the arc's middle to the edge's corner
     let inside2 = [mid[0] * 0.5, mid[1] * 0.5];
     let to3 = |p: [f64; 2]| round.origin + round.x * p[0] + round.y * p[1];
@@ -2937,6 +3025,7 @@ pub(crate) fn round_past_side(
             } else {
                 [Some(contact), None]
             },
+            side,
             ..*round
         },
         contact,
@@ -3936,6 +4025,7 @@ pub(crate) fn one(
         pick_ends: [None; 2],
         on_end: tolerance,
         about: None,
+        side: None,
     })
 }
 
