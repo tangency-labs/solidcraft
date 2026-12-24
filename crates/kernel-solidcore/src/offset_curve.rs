@@ -492,12 +492,9 @@ impl<'a> Region<'a> {
         }
         // the straight measure's chord search settles to a tenth of the tolerance: at the loose one
         // a probe could stay where the offset itself leaves
-        let made = if self.straight() {
-            self.alone(s, r, distance, tolerance).map(|_| ())
-        } else {
-            solidcore_ops::curve::offset_ends_on_surface_over(&s.curve, r, self.sheet(s.face)?.record(), distance, s.side, distance).map(|_| ())
-        };
-        match made {
+        let loose = if self.straight() { tolerance } else { distance };
+        let sheet = self.sheet(s.face)?.record();
+        match solidcore_ops::curve::offset_ends_on_surface_over(&s.curve, r, sheet, distance, s.side, loose, self.ops_measure()) {
             Ok(_) => Ok(true),
             Err(e) if leaves_surface(&e) => Ok(false),
             Err(e) => Err(refused(e)),

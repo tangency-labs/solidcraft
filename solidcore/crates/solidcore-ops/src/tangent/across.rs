@@ -611,7 +611,7 @@ fn across_faces(
                 measure.kernel(),
             )
             .map(|ends| Told::Ends(ends.iter().map(|e| e.as_ref().and_then(told)).collect()))
-            .map_err(crate::error::status));
+            .map_err(|e| crate::error::status(e.into_solid_error())));
         }
         if matches!(ask, Ask::Stays) {
             return Ok(geodesics_stay_across(
@@ -628,7 +628,7 @@ fn across_faces(
                 measure.kernel(),
             )
             .map(|()| Told::Stays)
-            .map_err(crate::error::status));
+            .map_err(|e| crate::error::status(e.into_solid_error())));
         }
         let made_across = match geodesic_offset_across(
             k,
@@ -644,7 +644,7 @@ fn across_faces(
             measure.kernel(),
         ) {
             Ok(made) => made,
-            Err(e) => return Ok(Err(crate::error::status(e))),
+            Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
         };
         let (fit, worst) = (&made_across.offset.curve, made_across.offset.worst);
         if worst > tolerance {

@@ -3520,13 +3520,15 @@ pub fn offset_source_parameter(curve: &Curve, range: [f64; 2], t: f64) -> Result
     })?
 }
 
-/// The ends of [`offset_on_surface_over`]'s offset over `range`, each the end of its own geodesic,
-/// settled to a tenth of `tolerance`, with no curve fitted between them: whether the geodesics
-/// there stay on the surface, however short the range is. (The offset of a very short range has
-/// its stations nearer each other than they are settled, and can read as folding over itself.)
+/// The ends of [`offset_on_surface_measured_over`]'s offset over `range`, each found by its own
+/// geodesic, settled to a tenth of `tolerance`, with no curve fitted between them: whether the
+/// offset there stays on the surface, however short the range is. Measured straight, a geodesic
+/// runs farther than `distance`, so it may leave where one along the surface does not. (The offset
+/// of a very short range has its stations nearer each other than they are settled, and can read as
+/// folding over itself.)
 ///
 /// # Errors
-/// As [`offset_on_surface_over`]'s for one station.
+/// As [`offset_on_surface_measured_over`]'s for one station.
 pub fn offset_ends_on_surface_over(
     curve: &Curve,
     range: [f64; 2],
@@ -3534,8 +3536,9 @@ pub fn offset_ends_on_surface_over(
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
+    measure: OffsetMeasure,
 ) -> Result<[[f64; 3]; 2]> {
-    use solidcore::curve::geodesic_offset::{geodesic_end, Side};
+    use solidcore::curve::geodesic_offset::{geodesic_end_measured, Side};
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
         return Err(Error::Argument);
@@ -3570,7 +3573,7 @@ pub fn offset_ends_on_surface_over(
             .iter_mut()
             .zip([made.interval.min(), made.interval.max()])
         {
-            match geodesic_end(
+            match geodesic_end_measured(
                 k,
                 surface,
                 &face.uv_domain,
@@ -3579,6 +3582,7 @@ pub fn offset_ends_on_surface_over(
                 distance,
                 side,
                 tolerance,
+                measure.kernel(),
             ) {
                 Ok((p, _)) => *end = [p.x, p.y, p.z],
                 Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),

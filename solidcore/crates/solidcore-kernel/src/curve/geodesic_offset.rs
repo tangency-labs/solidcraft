@@ -41,7 +41,7 @@
 
 use crate::curve::curve::Curve;
 pub use crate::curve::straight_offset::Measure;
-use crate::curve::straight_offset::{straight_end, Faces};
+use crate::curve::straight_offset::{straight_end, straight_faces, Faces};
 use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -95,7 +95,8 @@ pub enum Overrun {
     /// The distance is past the curve's radius of curvature on the surface: the offset folds
     /// over itself.
     Folds,
-    /// A geodesic runs out of the surface's parameter box.
+    /// A geodesic runs out of the surface's parameter box, or off the faces it is carried on
+    /// across; measured straight, also a point the distance away that lies off them.
     Leaves,
 }
 
@@ -138,6 +139,12 @@ impl GeodesicError {
             GeodesicError::Overrun(o) => SolidError::invalid_input(OP, o.reason()),
             GeodesicError::Kernel(e) => e,
         }
+    }
+
+    /// Whether the offset left the surface (or the faces it runs on across): a caller cuts it there.
+    #[must_use]
+    pub fn is_leaving(&self) -> bool {
+        matches!(self, GeodesicError::Overrun(Overrun::Leaves))
     }
 }
 
@@ -244,26 +251,8 @@ pub fn geodesic_offset_measured(
         return Err(invalid("an interval of the curve finite and increasing"));
     }
     let one = [(surface, *domain)];
-    let none = [Vec::new()];
-    let anywhere = |_: usize, _: Point3| true;
-    // the faces the straight measure's polish reads (none for the surface measure)
-    let faces = match measure {
-        Measure::Surface => None,
-        Measure::Straight => {
-            Some(Faces::new(k, &one, &none, &anywhere).map_err(GeodesicError::Kernel)?)
-        }
-    };
-    let end_at = |t: f64| match &faces {
-        None => shoot.end_at(t),
-        Some(faces) => straight_end(faces, curve, t, distance, shoot.settle, |s| {
-            shoot
-                .end_at_length(t, s)
-                .map(|(p, c)| (p, c, 0))
-                .map_err(GeodesicError::into_solid_error)
-        })
-        .map(|(p, c, _)| (p, c))
-        .map_err(GeodesicError::Kernel),
-    };
+    let faces = straight_faces(k, &one, &ALONE, &anywhere, measure)?;
+    let end_at = |t: f64| shoot.measured_end(t, faces.as_ref());
     fitted(
         k,
         |count| {
@@ -281,6 +270,14 @@ pub fn geodesic_offset_measured(
         |t| Ok(end_at(t)?.0),
         tolerance,
     )
+}
+
+/// A surface alone, as the straight measure's polish reads its faces: joined to none, and read
+/// everywhere in its parameter box (the caller cuts at the trims).
+static ALONE: [Vec<usize>; 1] = [Vec::new()];
+
+fn anywhere(_: usize, _: Point3) -> bool {
+    true
 }
 
 /// Refused where neighbouring `ends` run back against the curve's direction carried to them
@@ -424,10 +421,44 @@ pub fn geodesic_end(
     side: Side,
     tolerance: f64,
 ) -> Result<(Point3, Vec3)> {
+    geodesic_end_measured(
+        k,
+        surface,
+        domain,
+        curve,
+        t,
+        distance,
+        side,
+        tolerance,
+        Measure::Surface,
+    )
+}
+
+/// [`geodesic_end`] with the distance measured as `measure` says: the point of
+/// [`geodesic_offset_measured`]'s offset at `t`. Measured straight, the geodesic it lies along runs
+/// farther than `distance` and may leave the surface where one of that length does not.
+///
+/// # Errors
+/// As [`geodesic_offset_measured`]'s for one station.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_end_measured(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    t: f64,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+    measure: Measure,
+) -> Result<(Point3, Vec3)> {
     if !t.is_finite() {
         return Err(invalid("a parameter of the curve finite"));
     }
-    Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?.end_at(t)
+    let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
+    let one = [(surface, *domain)];
+    let faces = straight_faces(k, &one, &ALONE, &anywhere, measure)?;
+    shoot.measured_end(t, faces.as_ref())
 }
 
 /// The geodesic of length `length` that leaves `from` (its foot on `surface` over `domain`)
@@ -1342,6 +1373,19 @@ impl Shoot<'_> {
     /// direction, so at the end it is the same expression in the end's `w` and `n`.
     fn end_at(&self, t: f64) -> Result<(Point3, Vec3)> {
         self.end_at_length(t, self.distance)
+    }
+
+    /// [`Shoot::end_at`] with the distance measured along the surface, or, given the `faces` the
+    /// straight measure's polish reads (the surface alone), in a straight line.
+    fn measured_end(&self, t: f64, faces: Option<&Faces<'_>>) -> Result<(Point3, Vec3)> {
+        let Some(faces) = faces else {
+            return self.end_at(t);
+        };
+        let curve = self.curve.ok_or_else(|| invalid("a station of no curve"))?;
+        let (p, carried, _) = straight_end(faces, curve, t, self.distance, self.settle, |s| {
+            self.end_at_length(t, s).map(|(p, c)| (p, c, 0))
+        })?;
+        Ok((p, carried))
     }
 
     /// [`Shoot::end_at`] for a geodesic of length `length` (the straight measure's search runs

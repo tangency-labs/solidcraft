@@ -34,8 +34,8 @@
 //! Measured, not proved: as the surface measure.
 
 use super::curve::Curve;
-use super::geodesic_across::is_leaving;
-use crate::error::{Result, SolidError};
+use super::geodesic_offset::{GeodesicError, Overrun, Result};
+use crate::error::SolidError;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec3};
@@ -62,42 +62,50 @@ pub enum Measure {
     Straight,
 }
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
+fn invalid(reason: &'static str) -> GeodesicError {
+    GeodesicError::Kernel(SolidError::invalid_input(OP, reason))
 }
 
 /// The refusal of a station whose straight distance from the curve stops growing short of the
 /// distance along the straightest path on the face leaving the curve square to it (or whose
 /// point there the tube about the curve only grazes): what is checked, not that the face has no
 /// such point farther on.
-fn no_reach() -> SolidError {
+fn no_reach() -> GeodesicError {
     invalid(
         "the offset finds no point that far in a straight line: along the straightest path on the face leaving the curve, the face turns back before the straight distance reaches it",
     )
 }
 
-/// The refusal of a polish that steps off the faces: the surface measure's word, so a caller
-/// cuts the offset there as it cuts a geodesic leaving.
-fn leaves() -> SolidError {
-    invalid(
-        "the offset leaves the surface: its point the distance away in a straight line lies off the faces",
-    )
+/// The refusal of a polish that steps off the faces: the surface measure's own, so a caller cuts
+/// the offset there as it cuts a geodesic leaving.
+fn leaves() -> GeodesicError {
+    GeodesicError::Overrun(Overrun::Leaves)
+}
+
+/// The search or the polish not settled in `steps`.
+fn unsettled(steps: usize) -> GeodesicError {
+    GeodesicError::Kernel(SolidError::NotConverged {
+        operation: OP,
+        iterations: u32::try_from(steps).unwrap_or(u32::MAX),
+    })
 }
 
 /// The point and first partial derivatives of `surface` at `uv`, read as the geodesics read them
 /// (`Surface::evaluate` from the left, no tangent made up where one is zero): the drops' `(u, v)`
 /// and the Newton steps' then agree with the shot the guess came from.
 fn partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<(Point3, Vec3, Vec3)> {
-    let d = surface.evaluate(
-        k,
-        uv,
-        1,
-        1,
-        EvaluateFlags {
-            non_zero_tangents: false,
-            ..EvaluateFlags::default()
-        },
-    )?;
+    let d = surface
+        .evaluate(
+            k,
+            uv,
+            1,
+            1,
+            EvaluateFlags {
+                non_zero_tangents: false,
+                ..EvaluateFlags::default()
+            },
+        )
+        .map_err(GeodesicError::Kernel)?;
     let at = |i: usize, j: usize| -> Result<Vec3> {
         d.get(i)
             .and_then(|r| r.get(j))
@@ -138,7 +146,8 @@ impl<'a> Faces<'a> {
                 } else {
                     domain.v_interval()
                 };
-                Ok(if surface.is_periodic(k, &domain, along)? {
+                let periodic = surface.is_periodic(k, &domain, along);
+                Ok(if periodic.map_err(GeodesicError::Kernel)? {
                     side.length()
                 } else {
                     0.0
@@ -153,6 +162,24 @@ impl<'a> Faces<'a> {
             on_face,
             periods,
         })
+    }
+}
+
+/// The faces ([`Faces::new`]) as the straight measure's polish reads them; none for the surface
+/// measure.
+///
+/// # Errors
+/// Those of [`Faces::new`].
+pub(crate) fn straight_faces<'a>(
+    k: &'a Kernel,
+    faces: &'a [(&'a Surface, Extent2d)],
+    joined: &'a [Vec<usize>],
+    on_face: &'a dyn Fn(usize, Point3) -> bool,
+    measure: Measure,
+) -> Result<Option<Faces<'a>>> {
+    match measure {
+        Measure::Surface => Ok(None),
+        Measure::Straight => Faces::new(k, faces, joined, on_face).map(Some),
     }
 }
 
@@ -198,7 +225,9 @@ impl Faces<'_> {
         let Some(&(surface, domain)) = self.surfaces.get(i) else {
             return Ok(None);
         };
-        let f = surface.drop_point::<NoObject>(self.k, p, &domain, &DropPointOptions::default())?;
+        let f = surface
+            .drop_point::<NoObject>(self.k, p, &domain, &DropPointOptions::default())
+            .map_err(GeodesicError::Kernel)?;
         if !f.success || f.gap > near {
             return Ok(None);
         }
@@ -216,9 +245,10 @@ impl Faces<'_> {
 /// settle (a tenth of the tolerance).
 ///
 /// # Errors
-/// `InvalidInput` for a curve with no tangent at `t`, no point the distance away (the chord stops
-/// growing, the tube grazes the face), a polish off the faces (as leaving); `NotConverged` when
-/// the search or the polish does not settle; those of `shoot`, the evaluations and the drops.
+/// [`Overrun::Leaves`] for a polish off the faces; `InvalidInput` for a curve with no tangent at
+/// `t` or no point the distance away (the chord stops growing, the tube grazes the face);
+/// `NotConverged` when the search or the polish does not settle; those of `shoot`, the evaluations
+/// and the drops.
 pub(crate) fn straight_end(
     faces: &Faces<'_>,
     curve: &Curve,
@@ -228,7 +258,9 @@ pub(crate) fn straight_end(
     mut shoot: impl FnMut(f64) -> Result<(Point3, Vec3, usize)>,
 ) -> Result<(Point3, Vec3, usize)> {
     let k = faces.k;
-    let c = curve.evaluate(k, t, 1, false, true)?;
+    let c = curve
+        .evaluate(k, t, 1, false, true)
+        .map_err(GeodesicError::Kernel)?;
     let (Some(&p), Some(&d1)) = (c.first(), c.get(1)) else {
         return Err(invalid("a curve's derivatives"));
     };
@@ -282,7 +314,7 @@ fn chord_root(
         let secant = if hi.is_none() && s > safe {
             match shoot(s) {
                 Ok(a) => Some(a).filter(|a| a.0.distance(p) >= lo.1),
-                Err(e) if is_leaving(&e) => None,
+                Err(e) if e.is_leaving() => None,
                 Err(e) => return Err(e),
             }
         } else {
@@ -310,10 +342,7 @@ fn chord_root(
             return Err(no_reach());
         }
     }
-    Err(SolidError::NotConverged {
-        operation: OP,
-        iterations: u32::try_from(MAX_SEARCH).unwrap_or(u32::MAX),
-    })
+    Err(unsettled(MAX_SEARCH))
 }
 
 /// Newton's rule from `start`, a geodesic's end on face `face`, for the point of `faces` at
@@ -396,10 +425,7 @@ fn polish(
             return Ok((q, face));
         }
     }
-    Err(SolidError::NotConverged {
-        operation: OP,
-        iterations: u32::try_from(MAX_POLISH).unwrap_or(u32::MAX),
-    })
+    Err(unsettled(MAX_POLISH))
 }
 
 #[cfg(test)]

@@ -68,7 +68,6 @@ fn straight(
         tol,
         Measure::Straight,
     )
-    .map_err(crate::curve::geodesic_offset::GeodesicError::into_solid_error)
 }
 
 /// A ruling of a cylinder R10 at angle 1 rad, offset 10 either way: the rulings 10 from it in a
@@ -224,7 +223,7 @@ fn a_straight_distance_past_the_faces_reach_is_refused() {
     });
     let e = straight(&k, &wall, &ruling, 25.0, Side::Left, 1e-6).unwrap_err();
     assert!(e.to_string().contains("turns back"), "{e}");
-    assert!(!e.to_string().contains("leaves the surface"), "{e}");
+    assert!(!e.is_leaving(), "{e}");
 }
 
 /// The chord search on a made-up geodesic: a circle of radius 10 from `p` (the chord
@@ -350,7 +349,7 @@ fn a_polish_step_past_the_side_is_no_point_off_the_face() {
             let want = at(std::f64::consts::PI / 3.0);
             assert!(face == 0 && q.distance(want) <= 1e-6, "{q:?} {want:?}");
         } else {
-            assert!(r.as_ref().is_err_and(is_leaving), "{r:?}");
+            assert!(r.as_ref().is_err_and(GeodesicError::is_leaving), "{r:?}");
         }
     }
 }

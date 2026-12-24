@@ -11,7 +11,7 @@
 //! against its own face's trims at [`LEG_SAMPLES`] points along it, its end among them, as the
 //! caller's outline cut reads the offset (sampled, not exact). A leg that runs over a trim (a
 //! hole, a trim inside the box) or a side with no face to take it on (a crease, the sheet's edge)
-//! ends the station: refused as leaving the surface, the single-face offset's word, so a caller
+//! ends the station: refused as [`Overrun::Leaves`], as the single-face offset is, so a caller
 //! that keeps the runs whose geodesics stay keeps them here too. Past [`MAX_LEGS`] legs a
 //! station is refused as such, not as leaving. Where a geodesic meets a vertex of several faces, the
 //! first face joined there may hold the point and still not take it on (it would leave that face at
@@ -27,10 +27,10 @@
 use super::curve::Curve;
 use super::geodesic_offset::{
     fitted, geodesic_end, geodesic_leg, station_params, unfolded, GeodesicError, GeodesicOffset,
-    Overrun, Side,
+    Overrun, Result, Side,
 };
-use super::straight_offset::{straight_end, Faces, Measure};
-use crate::error::{Result, SolidError};
+use super::straight_offset::{straight_end, straight_faces, Faces, Measure};
+use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
@@ -49,30 +49,20 @@ pub const MAX_LEGS: usize = 64;
 /// The points along each leg (its end among them) read against its face's trims.
 pub const LEG_SAMPLES: usize = 32;
 
-/// The refusal of a station whose geodesic leaves the faces: the single-face offset's word.
-fn leaves() -> SolidError {
-    SolidError::invalid_input(
-        OP,
-        "the offset leaves the surface: a geodesic reaches a crease, a trim or the edge of the faces joined smoothly",
-    )
+/// The refusal of a station whose geodesic leaves the faces (at a crease, a trim or the edge of
+/// the faces joined smoothly): the single-face offset's own.
+fn leaves() -> GeodesicError {
+    GeodesicError::Overrun(Overrun::Leaves)
 }
 
 /// The refusal of a station whose geodesic runs over more faces than the legs allowed: not the
 /// outline, so a caller does not cut the offset as if it had left.
-fn too_many_legs() -> SolidError {
-    SolidError::invalid_input(
-        OP,
-        "a geodesic of the offset runs over more faces than allowed (MAX_LEGS)",
-    )
+fn too_many_legs() -> GeodesicError {
+    invalid("a geodesic of the offset runs over more faces than allowed (MAX_LEGS)")
 }
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
-}
-
-/// Whether `e` is the single-face offset's (or this one's) refusal of a geodesic leaving.
-pub fn is_leaving(e: &SolidError) -> bool {
-    e.to_string().contains("leaves the surface")
+fn invalid(reason: &'static str) -> GeodesicError {
+    GeodesicError::Kernel(SolidError::invalid_input(OP, reason))
 }
 
 /// Where a chain of pieces (each its two end points, in any order) stops: the ends no other end
@@ -125,10 +115,11 @@ pub struct AcrossFaces {
 /// polish steps off one).
 ///
 /// # Errors
-/// `InvalidInput` for no face, an interval not finite and increasing, a geodesic leaving the
-/// faces, one past `max_legs` faces, ends that fold over, the single-face offset's refusals
-/// of a station, and the straight measure's (no point that far, a polish off the faces); those
-/// of the evaluations, the drops and the fit.
+/// [`Overrun::Leaves`] for a geodesic leaving the faces or, measured straight, a polish off them;
+/// [`Overrun::Folds`] for ends that fold over; `InvalidInput` for no face, an interval not finite
+/// and increasing, a geodesic past `max_legs` faces, the single-face offset's refusals of a
+/// station, and the straight measure's (no point that far); those of the evaluations, the drops and
+/// the fit.
 #[allow(clippy::too_many_arguments)]
 pub fn geodesic_offset_across(
     k: &Kernel,
@@ -166,13 +157,12 @@ pub fn geodesic_offset_across(
     // each station once: a fit that doubles its stations asks for the ones it had again, and
     // for the middles it measured at as stations
     let shot = std::cell::RefCell::new(std::collections::BTreeMap::new());
-    // the fit's own error type: this module's refusals as kernel ones
     let end_at = |t: f64| {
         if let Some(&end) = shot.borrow().get(&t.to_bits()) {
             return Ok(end);
         }
         let mut c = false;
-        let end = across.station(t, &mut c).map_err(GeodesicError::Kernel)?;
+        let end = across.station(t, &mut c)?;
         if c {
             crossed.set(true);
         }
@@ -195,8 +185,7 @@ pub fn geodesic_offset_across(
         },
         |t| Ok(end_at(t)?.0),
         tolerance,
-    )
-    .map_err(GeodesicError::into_solid_error)?;
+    )?;
     let mut ends: Vec<StationEnd> = shot
         .borrow()
         .iter()
@@ -250,7 +239,7 @@ pub fn geodesic_ends_across(
         .iter()
         .map(|&t| match across.station(t, &mut false) {
             Ok((point, _, face)) => Ok(Some(StationEnd { t, point, face })),
-            Err(e) if is_leaving(&e) => Ok(None),
+            Err(e) if e.is_leaving() => Ok(None),
             Err(e) => Err(e),
         })
         .collect()
@@ -292,7 +281,7 @@ pub fn geodesics_stay_across(
     };
     let (a, ta, _) = across.station(interval.min(), &mut false)?;
     let (b, tb, _) = across.station(interval.max(), &mut false)?;
-    unfolded(&[a, b], &[ta, tb]).map_err(GeodesicError::into_solid_error)
+    unfolded(&[a, b], &[ta, tb])
 }
 
 /// The geodesic shooting of one offset across the region (module notes).
@@ -315,20 +304,6 @@ struct Across<'a> {
     straight: Option<Faces<'a>>,
 }
 
-/// The faces as the straight measure's polish reads them; none for the surface measure.
-fn straight_faces<'a>(
-    k: &'a Kernel,
-    faces: &'a [(&'a Surface, Extent2d)],
-    joined: &'a [Vec<usize>],
-    on_face: &'a dyn Fn(usize, Point3) -> bool,
-    measure: Measure,
-) -> Result<Option<Faces<'a>>> {
-    match measure {
-        Measure::Surface => Ok(None),
-        Measure::Straight => Faces::new(k, faces, joined, on_face).map(Some),
-    }
-}
-
 impl Across<'_> {
     /// Whether `p` lies on face `i` (into `faces`) within its trims.
     fn on(&self, i: usize, p: Point3) -> bool {
@@ -341,13 +316,16 @@ impl Across<'_> {
         let Some((surface, domain)) = self.faces.get(i) else {
             return Ok(None);
         };
-        let foot =
-            surface.drop_point::<NoObject>(self.k, p, domain, &DropPointOptions::default())?;
+        let foot = surface
+            .drop_point::<NoObject>(self.k, p, domain, &DropPointOptions::default())
+            .map_err(GeodesicError::Kernel)?;
         if !foot.success {
             return Ok(None);
         }
         let uv: Point2 = foot.result_uv;
-        let (q, su, sv) = surface.evaluate_1st_derivatives(self.k, uv, false, false)?;
+        let (q, su, sv) = surface
+            .evaluate_1st_derivatives(self.k, uv, false, false)
+            .map_err(GeodesicError::Kernel)?;
         Ok(su.cross(sv).unitize().ok().map(|n| (n, q.distance(p))))
     }
 
@@ -386,11 +364,14 @@ impl Across<'_> {
             self.tolerance,
         ) {
             Ok((end, tangent)) => return Ok((end, tangent, 0)),
-            Err(GeodesicError::Overrun(Overrun::Leaves)) => {}
-            Err(e) => return Err(e.into_solid_error()),
+            Err(e) if e.is_leaving() => {}
+            Err(e) => return Err(e),
         }
         // in legs: the start as the single-face offset takes it
-        let c = self.curve.evaluate(k, t, 1, false, true)?;
+        let c = self
+            .curve
+            .evaluate(k, t, 1, false, true)
+            .map_err(GeodesicError::Kernel)?;
         let (Some(&p), Some(&tangent)) = (c.first(), c.get(1)) else {
             return Err(invalid("a curve's derivatives"));
         };
@@ -446,8 +427,7 @@ impl Across<'_> {
                         (leg.run, leg.end, leg.way)
                     }
                     Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
-                    Err(GeodesicError::Overrun(Overrun::Leaves)) => return Err(leaves()),
-                    Err(e) => return Err(e.into_solid_error()),
+                    Err(e) => return Err(e),
                 };
             let (n1, _) = self.normal(face, q)?.ok_or_else(leaves)?;
             let out = along.cross(n1) * sign;

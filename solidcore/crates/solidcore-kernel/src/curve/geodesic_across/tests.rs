@@ -82,6 +82,6 @@ fn a_geodesic_through_a_vertex_goes_on_into_the_face_across_it() {
             .map(|l| l.iter().copied().filter(|&g| g != 3).collect())
             .collect();
         let refused = walk(&without_d).unwrap_err();
-        assert!(is_leaving(&refused), "{refused}");
+        assert!(refused.is_leaving(), "{refused}");
     }
 }
