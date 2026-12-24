@@ -208,9 +208,9 @@ pub struct FindLimitsResult {
     pub name: String,
     pub values: Vec<FoundLimits>,
     pub refine_mm: f64,
-    /// `brep`: distances between the parts' solids.
+    /// `brep`: solid gaps. `mesh`: at least one pair used contact triangles.
     pub gap_method: String,
-    /// Absolute accuracy of the measured gaps, in millimetres.
+    /// Largest gap error allowance over the searches in both directions, in millimetres.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts are checked.
     pub pairs: usize,

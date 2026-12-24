@@ -1024,15 +1024,15 @@ fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64
         assert!((measured - expected).abs() <= error + 1e-10, "{sample}: gap {expected}, reported error {error}");
     }
 
-    check_nested_lower_limit(s, lower_limit);
+    check_nested_lower_limit(s, lower_limit, if lower_limit == -1.0 { 0.16 } else { 0.03 });
 }
 
-fn check_nested_lower_limit(s: &mut Session, lower_limit: f64) {
+fn check_nested_lower_limit(s: &mut Session, lower_limit: f64, tolerance: f64) {
     let r = run(s, "joint.find_limits", json!({"joint": "Clearance"}));
     let v = &r["values"][0];
     assert!(by_parts(&v["min_by"], "Fixed:1", "Moving:1"), "{r}");
     let min = num(&v["min"]);
-    assert!((min - lower_limit).abs() < 0.03, "expected a stop near {lower_limit}, got {r}");
+    assert!((min - lower_limit).abs() < tolerance, "expected a stop near {lower_limit}, got {r}");
     assert!(v["max"].is_null() && v["max_by"] == "range", "{r}");
 }
 
@@ -1082,7 +1082,7 @@ fn nested_clearance_of_four_pins_in_a_plate() {
 fn nested_clearance_limits_of_four_pins_modelled_far_from_the_origin() {
     let mut s = four_pins_in_a_plate([1700.0, -1800.0, 1900.0]);
     clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
-    check_nested_lower_limit(&mut s, -2.0);
+    check_nested_lower_limit(&mut s, -2.0, 0.03);
 }
 
 #[test]

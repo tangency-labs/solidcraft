@@ -3,19 +3,17 @@
 //! into each other at a sample ([`ContactGeometry::overlaps`]) and closes in on where they first
 //! touch through placements known to be clear ([`ContactGeometry::gap`]), flat parts such as plates
 //! and pins on their outlines ([`solidcraft_feature_contact`]). Interference depth reads the
-//! exact bodies, as does the gap report.
+//! exact bodies. Gap queries use the contact triangles if the solid search runs out of work.
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::body_values::{BodyGap, Penetration};
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
 use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
 use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
-use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::bad;
@@ -26,6 +24,9 @@ const MAX_PLACEMENTS: usize = 4096;
 const MAX_BODIES: usize = 256;
 const MAX_TRIANGLES: usize = 50_000;
 const MAX_WORK: usize = 50_000_000;
+/// Give each pair at a placement a short solid search. Keep this allowance
+/// separate from the triangle work so it cannot use up main's sweep budget.
+const SOLID_GAP_POLLS: usize = 512;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
 /// meet, at each sample and bisection step.
 pub(super) const MAX_INTERSECTIONS: usize = 2048;
@@ -396,6 +397,45 @@ pub(super) struct ContactDepth {
 /// The member pairs found passing into each other, with their certified depth, and whether every
 /// pair was decided (an exact intersection that failed leaves a pair undecided).
 pub(super) type ContactHits = (Vec<(Member, Member, f64)>, bool);
+
+/// The bodies of a geometry where one placement puts them. A body's mesh is placed the first time
+/// a pair asks for it: most pairs are apart by their boxes alone, and their meshes are not placed.
+struct Placed<'g> {
+    bodies: &'g [CachedBody],
+    frames: &'g [Mat],
+    /// For each body a box that holds its placed mesh ([`reach_box`]).
+    reach: Vec<Aabb3>,
+    meshes: Vec<OnceCell<(Mesh, Aabb3)>>,
+}
+
+impl<'g> Placed<'g> {
+    fn new(bodies: &'g [CachedBody], frames: &'g [Mat]) -> Self {
+        let reach = bodies.iter().zip(frames).map(|(body, frame)| reach_box(body, frame)).collect();
+        Placed { bodies, reach, meshes: frames.iter().map(|_| OnceCell::new()).collect(), frames }
+    }
+
+    /// Body `i`'s mesh placed, and its box.
+    fn mesh(&self, i: usize) -> Option<&(Mesh, Aabb3)> {
+        let (body, frame) = (self.bodies.get(i)?, self.frames.get(i)?);
+        Some(self.meshes.get(i)?.get_or_init(|| ContactGeometry::placed(body, frame)))
+    }
+}
+
+/// A box that holds `body`'s contact mesh placed by `frame`: its exact box placed there, grown by how
+/// far the mesh may be off it: twice the record's tolerance, as [`solidcraft_kernel::apart`] grows
+/// it, the mesh's chord, and for rounding a quarter of the least tolerance a pair's boxes are tested
+/// to. Where two such boxes are apart, so are the meshes'.
+/// The whole space where that cannot be told (a box that is empty or not finite).
+fn reach_box(body: &CachedBody, frame: &Mat) -> Aabb3 {
+    let off = 2.0 * body.body.tolerance() + body.chord + 0.25 * 1e-4 * body.size.max(1.0);
+    let reach = placed_box(&body.exact_box, frame).inflated(off);
+    if !body.exact_box.is_empty() && reach.min.is_finite() && reach.max.is_finite() {
+        reach
+    } else {
+        let all = f64::INFINITY;
+        Aabb3 { min: Vec3::new(-all, -all, -all), max: Vec3::new(all, all, all) }
+    }
+}
 
 /// Whether two frames are the same to the bit: a NaN matches only the same NaN, and 0 does not
 /// match -0, so a depth cached at one placement is used only there.
@@ -928,6 +968,14 @@ impl ContactGeometry {
         box_distance(&ba.exact_box, &placed_box(&bb.exact_box, &mat_mul(&into_a, fb)))
     }
 
+    /// The mesh of `body` placed by `frame`, and its box.
+    fn placed(body: &CachedBody, frame: &Mat) -> (Mesh, Aabb3) {
+        let positions = body.mesh.positions.iter().map(|p| apply_point(frame, *p)).collect();
+        let mesh = Mesh { positions, triangles: body.mesh.triangles.clone(), ..Mesh::default() };
+        let bounds = mesh.bounds();
+        (mesh, bounds)
+    }
+
     /// The pairs of bodies of set members that pass into each other in `s` (every pair, or the
     /// first found when `all` is false), decided on the exact bodies: their intersection holds
     /// volume. Bodies that only touch, such as a cam and its follower, share none. Only bodies
@@ -1340,33 +1388,63 @@ pub(super) struct Gap {
     pub(super) b: Member,
     /// Zero where they overlap or the gap is within the measurement's precision of zero.
     pub(super) mm: f64,
-    /// Absolute error in this member pair's minimum, including other body pairs.
-    pub(super) error: f64,
     /// The nearest points (world), on a's body and on b's.
     pub(super) at: (Vec3, Vec3),
     /// The bodies (indices in [`ContactGeometry`]) those points are on.
     pub(super) bodies: (usize, usize),
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct GapAccuracy {
+    used_mesh: bool,
+    pub(super) error: f64,
+}
+
+impl GapAccuracy {
+    pub(super) fn method(self) -> &'static str {
+        if self.used_mesh { "mesh" } else { "brep" }
+    }
+
+    pub(super) fn include(&mut self, other: Self) {
+        self.used_mesh |= other.used_mesh;
+        self.error = self.error.max(other.error);
+    }
+}
+
+pub(super) struct GapWork {
+    /// Main's shared triangle and depth budget. Solid-gap polls are separate.
+    pub(super) spent: usize,
+    pub(super) accuracy: GapAccuracy,
+    budget: usize,
+    solid_polls: usize,
+}
+
+impl GapWork {
+    pub(super) fn new(budget: usize) -> Self {
+        Self { spent: 0, accuracy: GapAccuracy::default(), budget, solid_polls: SOLID_GAP_POLLS }
+    }
+}
+
 impl ContactGeometry {
     /// The gap between the nearest bodies of each pair of set members in `s`, up to
-    /// `cutoff`, nearest first. The exact solid query charges its polls to `budget`.
-    pub(super) fn gaps(&self, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
-        self.gaps_at_precision(s, cutoff, self.gap_precision(), false, work, budget)
+    /// `cutoff`, nearest first. The mesh traversal charges its work to the sweep budget.
+    pub(super) fn gaps(&self, s: &Session, cutoff: f64, work: &mut GapWork) -> Result<Vec<Gap>> {
+        self.gaps_at_precision(s, cutoff, self.gap_precision(), false, work)
     }
 
     /// Find a contact for a stop. A single proved contact is sufficient.
-    pub(super) fn contact_gap(&self, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Option<Gap>> {
-        Ok(self.gaps_at_precision(s, cutoff, self.gap_precision(), true, work, budget)?.into_iter().next())
+    pub(super) fn contact_gap(&self, s: &Session, cutoff: f64, work: &mut GapWork) -> Result<Option<Gap>> {
+        Ok(self.gaps_at_precision(s, cutoff, self.gap_precision(), true, work)?.into_iter().next())
     }
 
     /// Report clearances with a target width of 10 µm per metre of body size.
-    pub(super) fn reported_gaps(&self, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
-        self.gaps_at_precision(s, f64::INFINITY, self.scale() * 1e-5, false, work, budget)
+    pub(super) fn reported_gaps(&self, s: &Session, work: &mut GapWork) -> Result<Vec<Gap>> {
+        self.gaps_at_precision(s, f64::INFINITY, self.scale() * 1e-5, false, work)
     }
 
-    fn gaps_at_precision(&self, s: &Session, cutoff: f64, precision: f64, any_contact: bool, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
+    fn gaps_at_precision(&self, s: &Session, cutoff: f64, precision: f64, any_contact: bool, work: &mut GapWork) -> Result<Vec<Gap>> {
         let frames = self.frames(s)?;
+        let fallback = OnceCell::new();
         let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
         let mut undecided = false;
         for (a, b, oa, ob) in &self.pairs {
@@ -1379,27 +1457,58 @@ impl ContactGeometry {
             let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
-            let allowed = budget.saturating_sub(*work);
-            let mut remaining = allowed;
-            let gap = solidcraft_kernel::solid_gap_at((&ba.body, fa), (&bb.body, fb), precision, reach, &mut remaining);
-            *work += allowed - remaining;
-            match gap? {
+            let mut remaining = if work.spent < work.budget { work.solid_polls } else { 0 };
+            let measured = match solidcraft_kernel::solid_gap_at((&ba.body, fa), (&bb.body, fb), precision, reach, &mut remaining)? {
                 BodyGap::Within { distance, error, at: [pa, pb] } => {
-                    if closest.is_none_or(|g| distance <= g.mm) {
-                        let error = closest.map_or(error, |g| error.max(g.error));
-                        nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm: distance, error, at: (pa, pb), bodies: (*a, *b) });
-                    } else if let Some(g) = nearest.get_mut(&key) {
-                        g.error = g.error.max(error);
+                    work.accuracy.error = work.accuracy.error.max(error);
+                    Some((distance, pa, pb))
+                }
+                BodyGap::Apart => None,
+                BodyGap::WorkLimit => {
+                    let (placed, tris, trees) = fallback.get_or_init(|| {
+                        let tris: Vec<OnceCell<Vec<[Vec3; 3]>>> = self.bodies.iter().map(|_| OnceCell::new()).collect();
+                        let trees: Vec<OnceCell<Bvh>> = self.bodies.iter().map(|_| OnceCell::new()).collect();
+                        (Placed::new(&self.bodies, &frames), tris, trees)
+                    });
+                    let (Some(ra), Some(rb)) = (placed.reach.get(*a), placed.reach.get(*b)) else {
+                        return Err(limit("invalid contact geometry pair"));
+                    };
+                    if box_distance(ra, rb) > reach {
+                        continue;
+                    }
+                    work.accuracy.include(GapAccuracy { used_mesh: true, error: ba.chord + bb.chord + precision });
+                    let (Some((ma, bounds_a)), Some((mb, bounds_b))) = (placed.mesh(*a), placed.mesh(*b)) else {
+                        return Err(limit("invalid contact geometry pair"));
+                    };
+                    if box_distance(bounds_a, bounds_b) > reach {
+                        continue;
+                    }
+                    let tris_of =
+                        |i: usize, mesh: &Mesh| Some(tris.get(i)?.get_or_init(|| mesh.triangles.iter().filter_map(|t| mesh.tri(t)).collect()));
+                    let (Some(ta), Some(tb), Some(tree)) = (tris_of(*a, ma), tris_of(*b, mb), trees.get(*b)) else {
+                        return Err(limit("invalid contact geometry pair"));
+                    };
+                    let tree = tree.get_or_init(|| {
+                        work.spent = work.spent.saturating_add(tb.len());
+                        Bvh::new(&tb.iter().map(tri_box).collect::<Vec<_>>())
+                    });
+                    match mesh_gap(ta, tb, tree, bounds_a, bounds_b, reach, &mut work.spent, work.budget) {
+                        Err(e) if any_contact && ran_out(&e).is_some() => {
+                            undecided = true;
+                            if !nearest.is_empty() {
+                                break;
+                            }
+                            continue;
+                        }
+                        gap => gap?,
                     }
                 }
-                BodyGap::Apart => {}
-                _ if any_contact => {
-                    undecided = true;
-                    if !nearest.is_empty() {
-                        break;
-                    }
-                }
-                _ => return Err(limit(OUT_OF_GAP_WORK)),
+                _ => return Err(limit("unsupported body gap result")),
+            };
+            if let Some((mm, pa, pb)) = measured
+                && closest.is_none_or(|g| mm <= g.mm)
+            {
+                nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
             }
         }
         if undecided && nearest.is_empty() {
@@ -1607,11 +1716,184 @@ fn placed_box(local: &Aabb3, frame: &Mat) -> Aabb3 {
     world
 }
 
+fn tri_box(t: &[Vec3; 3]) -> Aabb3 {
+    let mut b = Aabb3::EMPTY;
+    for p in t {
+        b.add(*p);
+    }
+    b
+}
+
 /// The distance between two boxes (0 where they overlap).
 fn box_distance(a: &Aabb3, b: &Aabb3) -> f64 {
     let axis = |a0: f64, a1: f64, b0: f64, b1: f64| (b0 - a1).max(a0 - b1).max(0.0);
     let (x, y, z) = (axis(a.min.x, a.max.x, b.min.x, b.max.x), axis(a.min.y, a.max.y, b.min.y, b.max.y), axis(a.min.z, a.max.z, b.min.z, b.max.z));
     (x * x + y * y + z * z).sqrt()
+}
+
+/// The gap between meshes `a` and `b` (their triangles; `tree` over b's) and their nearest
+/// points, when within `cutoff` (None: farther). 0 where their surfaces cross, and where one
+/// lies wholly inside the other.
+#[allow(clippy::too_many_arguments)]
+fn mesh_gap(
+    a: &[[Vec3; 3]],
+    b: &[[Vec3; 3]],
+    tree: &Bvh,
+    ba: &Aabb3,
+    bb: &Aabb3,
+    cutoff: f64,
+    work: &mut usize,
+    budget: usize,
+) -> Result<Option<(f64, Vec3, Vec3)>> {
+    let mut best: Option<(f64, Vec3, Vec3)> = None;
+    // An upper bound to prune with when there is no limit: a vertex of each near the other.
+    let mut bound = cutoff;
+    if !bound.is_finite() {
+        let centre = bb.center();
+        let near = |list: &[[Vec3; 3]], to: Vec3| list.iter().map(|t| t[0]).min_by(|p, q| p.dist(to).total_cmp(&q.dist(to)));
+        if let Some(pa) = near(a, centre)
+            && let Some(pb) = near(b, pa)
+        {
+            *work = work.saturating_add(a.len() + b.len());
+            bound = pa.dist(pb);
+            best = Some((bound, pa, pb));
+        }
+    }
+    for ta in a {
+        let box_a = tri_box(ta);
+        if box_distance(&box_a, bb) > bound {
+            continue;
+        }
+        // Both callbacks read the bound the other tightens.
+        let (visits, shared) = (Cell::new(0usize), Cell::new(bound));
+        tree.visit(
+            |node| {
+                visits.set(visits.get() + 1);
+                box_distance(node, &box_a) <= shared.get()
+            },
+            |j| {
+                let Some(tb) = b.get(j as usize) else { return };
+                visits.set(visits.get() + 8);
+                let (d, pa, pb) = tri_distance(ta, tb);
+                if d <= shared.get() && best.is_none_or(|(x, _, _)| d < x) {
+                    shared.set(d);
+                    best = Some((d, pa, pb));
+                }
+            },
+        );
+        bound = shared.get();
+        let visits = visits.get();
+        *work = work.saturating_add(visits);
+        if *work > budget {
+            return Err(limit(OUT_OF_GAP_WORK));
+        }
+        if bound <= 0.0 {
+            return Ok(best);
+        }
+    }
+    // Wholly inside, no surface crossing: a vertex of one inside the other.
+    let overlap =
+        ba.min.x <= bb.max.x && bb.min.x <= ba.max.x && ba.min.y <= bb.max.y && bb.min.y <= ba.max.y && ba.min.z <= bb.max.z && bb.min.z <= ba.max.z;
+    if overlap {
+        *work = work.saturating_add(a.len() + b.len());
+        for (p, other) in [(a.first().map(|t| t[0]), b), (b.first().map(|t| t[0]), a)] {
+            if let Some(p) = p
+                && super::inside(p, other)
+            {
+                return Ok(Some((0.0, p, p)));
+            }
+        }
+    }
+    Ok(best.filter(|(d, _, _)| *d <= cutoff))
+}
+
+/// The distance between triangles `a` and `b`, with their nearest points (0 where they cross).
+fn tri_distance(a: &[Vec3; 3], b: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
+    for (x, y) in [(a, b), (b, a)] {
+        for i in 0..3 {
+            if let (Some(p), Some(q)) = (x.get(i), x.get((i + 1) % 3))
+                && let Some(hit) = segment_hits_triangle(*p, *q, y)
+            {
+                return (0.0, hit, hit);
+            }
+        }
+    }
+    let mut best = (f64::INFINITY, a[0], b[0]);
+    let mut keep = |pa: Vec3, pb: Vec3| {
+        let d = pa.dist(pb);
+        if d < best.0 {
+            best = (d, pa, pb);
+        }
+    };
+    for p in a {
+        keep(*p, super::closest(*p, b[0], b[1], b[2]));
+    }
+    for q in b {
+        keep(super::closest(*q, a[0], a[1], a[2]), *q);
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            let (pa, pb) = segment_closest(a[i], a[(i + 1) % 3], b[j], b[(j + 1) % 3]);
+            keep(pa, pb);
+        }
+    }
+    best
+}
+
+/// Where the segment `p`→`q` hits triangle `t` (endpoints count), if it crosses its plane.
+pub(super) fn segment_hits_triangle(p: Vec3, q: Vec3, t: &[Vec3; 3]) -> Option<Vec3> {
+    let d = q - p;
+    let (e1, e2) = (t[1] - t[0], t[2] - t[0]);
+    let h = d.cross(e2);
+    let det = e1.dot(h);
+    // Parallel (or degenerate): the vertex and edge distances answer it.
+    if det.abs() < 1e-12 * e1.len().max(1e-300) * e2.len().max(1e-300) * d.len().max(1e-300) {
+        return None;
+    }
+    let f = 1.0 / det;
+    let sv = p - t[0];
+    let u = f * sv.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qv = sv.cross(e1);
+    let v = f * d.dot(qv);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let along = f * e2.dot(qv);
+    (0.0..=1.0).contains(&along).then(|| p + d * along)
+}
+
+/// The nearest points of segments p1q1 and p2q2.
+fn segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let (d1, d2, r) = (q1 - p1, q2 - p2, p1 - p2);
+    let (a, e, f) = (d1.dot(d1), d2.dot(d2), d2.dot(r));
+    let eps = 1e-24;
+    let (s, t) = if a <= eps && e <= eps {
+        (0.0, 0.0)
+    } else if a <= eps {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= eps {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > eps * a * e { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    (p1 + d1 * s, p2 + d2 * t)
 }
 
 #[cfg(test)]
