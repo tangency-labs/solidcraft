@@ -365,8 +365,9 @@ fn growing_face_retains_stationary_hole_arcs_and_shared_centre() {
 }
 
 #[test]
-fn touching_or_crossed_face_boundaries_refuse_without_retargeting_ids() {
-    for x in [9.0, 11.0] {
+fn crossed_face_boundaries_refuse_without_retargeting_ids() {
+    // A hole crossing the face's round edge from inside (9.5) and from outside (10.5).
+    for x in [9.5, 10.5] {
         let mut sk = Sketch::new();
         let link = sk.add_link(LinkKind::Project, face(), &[LinkGeom::Circle(Vec2::ZERO, 10.0), LinkGeom::Circle(Vec2::ZERO, 1.0)]).unwrap();
         let saved = sk.clone();
@@ -375,6 +376,48 @@ fn touching_or_crossed_face_boundaries_refuse_without_retargeting_ids() {
         assert_eq!(sk.curves, saved.curves);
         assert!(sk.link(&link).unwrap().lost);
     }
+}
+
+/// A hole whose circle is tangent to its face's outer edge touches the outer loop at one point
+/// and crosses nothing (#34281): the face projects and its link stays current, for a straight
+/// edge, a round one with the hole inside it, and a hole touching another hole from outside.
+#[test]
+fn a_hole_tangent_to_another_loop_projects_and_refreshes() {
+    let rect = |x1: f64, y1: f64| {
+        let p = [Vec2::ZERO, Vec2::new(x1, 0.0), Vec2::new(x1, y1), Vec2::new(0.0, y1)];
+        (0..4).map(|i| LinkGeom::Line(p[i], p[(i + 1) % 4])).collect::<Vec<_>>()
+    };
+    let with = |mut outer: Vec<LinkGeom>, holes: &[LinkGeom]| {
+        outer.extend_from_slice(holes);
+        outer
+    };
+    let faces = [
+        with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.0, 15.0), 5.0)]),
+        with(vec![LinkGeom::Circle(Vec2::ZERO, 10.0)], &[LinkGeom::Circle(Vec2::new(9.0, 0.0), 1.0)]),
+        with(rect(40.0, 30.0), &[LinkGeom::Circle(Vec2::new(10.0, 15.0), 5.0), LinkGeom::Circle(Vec2::new(20.0, 15.0), 5.0)]),
+        // The edge's midpoint (20, 15), and the round edge's seam point (10, 0), lie within
+        // rounding of the hole but a long way from the point of tangency: they decide nothing.
+        with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.0, 15.0001), 5.0)]),
+        with(vec![LinkGeom::Circle(Vec2::ZERO, 10.0)], &[LinkGeom::Circle(Vec2::new(8.99999999955, 8.99999999985e-5), 1.0)]),
+    ];
+    for (n, geom) in faces.iter().enumerate() {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), geom).unwrap();
+        assert_eq!(sk.link_curves(&link).len(), geom.len(), "face {n}");
+        assert!(!sk.update_link(&link, geom).unwrap(), "face {n}");
+        assert!(!sk.link(&link).unwrap().lost, "face {n}");
+    }
+    // The hole moved off the edge is followed; moved through it, it crosses and refuses.
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &faces[0]).unwrap();
+    let off = with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(14.0, 15.0), 5.0)]);
+    sk.update_link(&link, &off).unwrap();
+    assert!(!sk.link(&link).unwrap().lost);
+    sk.update_link(&link, &faces[0]).unwrap();
+    assert!(!sk.link(&link).unwrap().lost);
+    let through = with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.5, 15.0), 5.0)]);
+    assert!(sk.update_link(&link, &through).is_err());
+    assert!(sk.link(&link).unwrap().lost);
 }
 
 /// A plate with a block and a pad joined on it: the pad's corner meets the block's corner
