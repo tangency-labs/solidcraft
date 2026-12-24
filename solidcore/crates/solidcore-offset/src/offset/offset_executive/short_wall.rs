@@ -493,7 +493,9 @@ pub(super) fn closes(
             continue;
         };
         let walls = [kept, gone, beyond];
-        if outlasts(wall, walls, [other, corner, far], d, tol, parallel) {
+        if !k.short_walls.none_stay()
+            && outlasts(wall, walls, [other, corner, far], d, tol, parallel)
+        {
             k.short_walls.note_stayed();
             return Ok(false);
         }

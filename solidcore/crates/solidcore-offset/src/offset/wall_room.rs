@@ -623,6 +623,9 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
 /// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall show
 /// nothing.
 ///
+/// One sample off `made` is enough to count a face as opened, so a hollow only partly lost
+/// behind it is not seen ([`opening_partly_lost`]).
+///
 /// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
 ///
 /// # Errors
@@ -634,6 +637,34 @@ pub(crate) fn opening_lost(
     made: &Brep,
     open: &[FaceId],
     wall: f64,
+) -> Result<bool> {
+    closed_over(k, b, made, open, wall, false)
+}
+
+/// (not upstream, solidcraft#38534) [`opening_lost`], of any part of an open face: whether one of
+/// the samples that lies over the hollow is still on `made`. It sees one piece of a hollow lost
+/// where another piece opens the same face.
+///
+/// # Errors
+/// Those of [`opening_lost`].
+pub(crate) fn opening_partly_lost(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    closed_over(k, b, made, open, wall, true)
+}
+
+/// [`opening_lost`], or with `partly` [`opening_partly_lost`].
+fn closed_over(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    partly: bool,
 ) -> Result<bool> {
     if open.is_empty() || !is_manifold_solid(b)? {
         return Ok(false);
@@ -709,13 +740,16 @@ pub(crate) fn opening_lost(
                     Err(e) => return Err(e),
                 }
             }
-            if !touches {
-                opened = true;
+            if touches {
+                closed.push(p);
+                continue;
+            }
+            opened = true;
+            if !partly {
                 break;
             }
-            closed.push(p);
         }
-        if closed.is_empty() || opened {
+        if closed.is_empty() || opened && !partly {
             continue;
         }
         if corners.is_none() {

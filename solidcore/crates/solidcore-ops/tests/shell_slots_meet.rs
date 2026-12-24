@@ -364,3 +364,129 @@ fn a_shell_of_two_turned_slots_keeps_the_corner_where_they_cross() {
         assert!((v - 6_027.898_812).abs() < 1e-5, "{v}");
     }
 }
+
+/// `block` less each slot: an outline, the height it starts at and how tall it is.
+fn slotted(block: [f64; 3], slots: &[([[f64; 2]; 4], f64, f64)]) -> Body {
+    let mut body = make_box([0.0; 3], block).unwrap();
+    for (outline, z, height) in slots {
+        let tool = prism(outline, *z, *height);
+        body = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    body
+}
+
+/// Four turned slots in a 30 x 24 x 20 block shelled 2.5 with the bottom open (solidcraft#38534).
+/// By hand, with each slot its rectangle turned and moved: the block, 14400 less the union of the
+/// outlines in every layer between the slots' floors and ceilings, is 11747.842. The hollow is
+/// 25 x 19 (475) from 0 to 17.5, less in every layer the union there of the outlines grown by 2.5
+/// all round, floors and ceilings too: from 0 to 7.959040 it is 475 - 237.755, to 11.627507
+/// 475 - 435.343, to 14.959040 475 - 378.918, to 17.102299 475 - 272.199, then 475. That is
+/// 2977.392, which leaves 8770.450.
+#[test]
+fn a_shell_of_four_turned_slots_is_still_made() {
+    let slots = [
+        (
+            [
+                [11.544_692_008_396, 7.755_640_708_756],
+                [17.635_338_171_459, 13.846_284_881_428],
+                [10.811_603_991_604, 20.670_021_291_244],
+                [4.720_957_828_541, 14.579_377_118_572],
+            ],
+            10.459_04,
+            2.0,
+        ),
+        (
+            [
+                [17.486_745_628_634, 32.165_479_173_096],
+                [10.331_685_371_029, 5.462_387_243_598],
+                [19.008_786_371_366, 3.137_368_826_904],
+                [26.163_846_628_971, 29.840_460_756_402],
+            ],
+            10.459_04,
+            4.143_259,
+        ),
+        (
+            [
+                [6.676_408_358_317, 23.204_964_192_269],
+                [23.776_065_840_316, 6.105_301_793_018],
+                [29.989_127_641_683, 12.318_361_807_731],
+                [12.889_470_159_684, 29.418_024_206_982],
+            ],
+            -1.0,
+            10.127_507,
+        ),
+        (
+            [
+                [14.826_909_302_741, 20.875_146_104_139],
+                [4.706_273_212_949, 3.345_698_481_974],
+                [12.451_478_697_259, -1.126_000_104_139],
+                [22.572_114_787_051, 16.403_447_518_026],
+            ],
+            10.459_04,
+            2.0,
+        ),
+    ];
+    let body = slotted([30.0, 24.0, 20.0], &slots);
+    assert!((body.volume(1e-10).unwrap() - 11_747.842_495).abs() < 1e-4);
+    let top = [6.536_775_217_819, 8.975_165_350_146, 0.0];
+    let v = shelled(&body, top, 2.5).unwrap();
+    assert!((v - 8_770.450_497).abs() < 1e-4, "{v}");
+}
+
+/// Four turned slots in a 55.232891 x 27.394986 x 23.00562 block shelled 3 with the top open
+/// (solidcraft#38534). By hand as above: the block, less the slots' union layer by layer, is
+/// 31435.489. The hollow is the block moved in by 3 (49.232891 x 21.394986) from 3 up to the top,
+/// less the slots grown by 3, 13147.003, which leaves 18288.486. The slot through the whole block
+/// parts the hollow in two, 7769.778 and 5377.225, and both reach the open face. The larger was
+/// left solid without a word. A shell may be refused, but never so.
+#[test]
+fn a_shell_that_loses_one_of_the_hollows_under_its_open_face_is_refused() {
+    let slots = [
+        (
+            [
+                [23.807_612_759_599, 20.363_962_352_38],
+                [39.363_959_708_978, 4.807_610_929_551],
+                [42.192_387_240_401, 7.636_037_647_62],
+                [26.636_040_291_022, 23.192_389_070_449],
+            ],
+            -1.0,
+            25.005_62,
+        ),
+        (
+            [
+                [27.919_872_851_483, 10.531_087_429_591],
+                [31.419_874_330_758, 4.468_910_457_16],
+                [40.080_127_148_517, 9.468_912_570_409],
+                [36.580_125_669_242, 15.531_089_542_84],
+            ],
+            8.522_229,
+            4.301_062,
+        ),
+        (
+            [
+                [18.901_920_984_799, 24.490_378_592_664],
+                [33.901_927_324_546, -1.490_379_860_613],
+                [39.098_079_015_201, 1.509_621_407_336],
+                [24.098_072_675_454, 27.490_379_860_613],
+            ],
+            -1.0,
+            6.808_202,
+        ),
+        (
+            [
+                [24.499_999_653_589, 21.000_001_905_256],
+                [13.499_999_653_59, 20.999_998_094_744],
+                [13.500_000_346_411, 18.999_998_094_744],
+                [24.500_000_346_41, 19.000_001_905_256],
+            ],
+            8.522_229,
+            15.483_391,
+        ),
+    ];
+    let body = slotted([55.232_891, 27.394_986, 23.005_62], &slots);
+    assert!((body.volume(1e-10).unwrap() - 31_435.489_356).abs() < 1e-4);
+    let top = [41.493_248_921_5, 14.330_023_483_353, 23.005_62];
+    if let Ok(v) = shelled(&body, top, 3.0) {
+        assert!((v - 18_288.486_001).abs() < 1e-4, "{v}");
+    }
+}
