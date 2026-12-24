@@ -4178,11 +4178,17 @@ fn editing_stages(
     // `result_empty` lets ops still give `EmptyRefuted` priority where an operand vertex proves
     // material).
     // Passes that never settled leave the common edges unsure, and give no evidence.
-    let open_loop = if state.intersection_loop_closed || !settled {
+    // Asked for a closed loop too where a contact was in doubt (`ContactReadings::asks_evidence`,
+    // tangency-labs/solidcraft#38099).
+    let asked = kernels.primary.contact_readings().asks_evidence();
+    let open_loop = if (state.intersection_loop_closed && !asked) || !settled {
         None
     } else {
         open_loop_evidence(kernels, primary, other, state, operation, faces)?
     };
+    if state.intersection_loop_closed && open_loop.is_some() {
+        kernels.primary.contact_readings().note_contradicted();
+    }
     resolve_tangent_patches(kernels, state, faces, marks);
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
     if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {

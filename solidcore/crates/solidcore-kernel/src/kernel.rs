@@ -192,6 +192,7 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     tried_again: bool,
+    unproved: bool,
     given: Arc<AtomicU8>,
 }
 
@@ -203,6 +204,7 @@ impl ContactReadings {
     const COPIED_OFF: u8 = 16;
     const PAIRED: u8 = 32;
     const SEPARATED: u8 = 64;
+    const CONTRADICTED: u8 = 128;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -220,6 +222,16 @@ impl ContactReadings {
     pub fn tried_again(self) -> Self {
         Self {
             tried_again: true,
+            ..self
+        }
+    }
+
+    /// These, for the last tries of an operation all of whose results were refused: a result is
+    /// not asked for the evidence of [`Self::asks_evidence`].
+    #[must_use]
+    pub fn unproved(self) -> Self {
+        Self {
+            unproved: true,
             ..self
         }
     }
@@ -280,6 +292,36 @@ impl ContactReadings {
     /// tolerance, which [`ContactReading::Close`] does not do.
     pub(crate) fn note_copied_off(&self) {
         self.given.fetch_or(Self::COPIED_OFF, Ordering::Relaxed);
+    }
+
+    /// Whether a boolean is to look for a face whose class another of its edges contradicts
+    /// (`boolean::merge::p4::open_loop_evidence`) though its intersection loop is closed: where
+    /// an edge was copied, a crossing given or two curves told apart, or in a try without one of
+    /// these. A separate piece that a face stops just short of may be left out whole there, and
+    /// the result still passes every check of its own.
+    pub(crate) fn asks_evidence(&self) -> bool {
+        let doubts = Self::COPIED_OFF | Self::PAIRED | Self::SEPARATED;
+        self.tried_again
+            && !self.unproved
+            && (self.given.load(Ordering::Relaxed) & doubts != 0
+                || matches!(
+                    self.reading,
+                    ContactReading::Close
+                        | ContactReading::Merged
+                        | ContactReading::Joined
+                        | ContactReading::JoinedClose
+                ))
+    }
+
+    /// Notes that a result was refused by the evidence of [`Self::asks_evidence`].
+    pub(crate) fn note_contradicted(&self) {
+        self.given.fetch_or(Self::CONTRADICTED, Ordering::Relaxed);
+    }
+
+    /// Whether a result was refused by the evidence of [`Self::asks_evidence`].
+    #[must_use]
+    pub fn contradicted(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::CONTRADICTED != 0
     }
 
     /// Whether an edge is copied onto a face of another kind only within the tolerance

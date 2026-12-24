@@ -267,11 +267,24 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
         readings = ContactReadings::default().tried_again();
         first = reading_contacts(readings.clone(), &mut attempt);
     }
-    let others = readings
+    let others: Vec<_> = readings
         .others()
         .map(|other| ContactReadings::by(other).tried_again())
         .collect();
-    settling(first, others, attempt, stands)
+    let tried: Vec<_> = std::iter::once(readings)
+        .chain(others.iter().cloned())
+        .collect();
+    let answer = settling(first, others, &mut attempt, &stands);
+    if !tried.iter().any(ContactReadings::contradicted) || stands(&answer) {
+        return answer;
+    }
+    // Where the evidence of a piece left out refused a try and none stands, the operation answers
+    // as it did before that was asked for, in its failure too: such a piece may be thinner than
+    // the tolerance, and a caller may go on from one failure and not from another.
+    let _ = (take_failure_detail(), take_failure_code());
+    let by = |other| ContactReadings::by(other).tried_again().unproved();
+    let before = reading_contacts(by(ContactReading::Merged), &mut attempt);
+    settling(before, vec![by(ContactReading::Joined)], attempt, stands)
 }
 
 /// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection

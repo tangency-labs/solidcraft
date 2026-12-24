@@ -89,8 +89,11 @@ fn a_cut_beside_a_rounded_bore_saved_by_0_70_0_takes_out_both_pieces() {
 /// tangency-labs/solidcraft#38099: a box that begins a few hundredths beside the bore's nearest
 /// point, with its side just short of it, is cut out of the tube. The first four had built, and
 /// are refused where the two crossing curves beside that point are told apart (#34746): they are
-/// done again without it. The last two were refused before, and build with it once no edge of the
-/// bore is copied onto the side.
+/// done again without it. The next two were refused before, and build with it once no edge of the
+/// bore is copied onto the side. With both crossings of the round's edge given, the last left the
+/// smaller of its two pieces standing, 0.0155 mm³, and passed every check: a face of the piece had
+/// the class of the wrong side, which another of its edges contradicts, so it is done again with
+/// one crossing.
 ///
 /// The volumes are worked out as for the designs above.
 #[test]
@@ -112,6 +115,12 @@ fn a_box_corner_beside_a_rounded_bore_s_nearest_point_still_cuts() {
             [-6.987114904752595, 2.813150235928767, -1.0],
             [7.013074875494621, 2.186849734011914, 13.280123775148013],
             4779.295646654,
+        ),
+        (
+            [12.934597566208545, 7.862, 1.873, 27.5],
+            [-5.985077211956538, 3.4011608780204696, -1.0],
+            [6.297537234346524, 4.460838543367429, 29.5],
+            8902.948930379,
         ),
     ];
     for ([outer, bore, round, height], corner, [length, width, tall], want) in cuts {
