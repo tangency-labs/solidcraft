@@ -1010,6 +1010,93 @@ fn curved_clearance_sweep_finds_both_piston_limits_open() {
     assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
 }
 
+fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64) -> f64, lower_limit: f64) {
+    clearance_joint(s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": end, "step": step, "report_gaps": true}));
+    assert!(r["stopped_by"].is_null() && r["budget_ran_out"].is_null(), "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(num(&samples.last().unwrap()["value"]), end, "{r}");
+    let error = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..0.2).contains(&error), "{r}");
+    for sample in samples {
+        let expected = gap(num(&sample["value"]));
+        let measured = num(&sample["min_gap_mm"]);
+        assert!((measured - expected).abs() <= error + 1e-10, "{sample}: gap {expected}, reported error {error}");
+    }
+
+    check_nested_lower_limit(s, lower_limit);
+}
+
+fn check_nested_lower_limit(s: &mut Session, lower_limit: f64) {
+    let r = run(s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(by_parts(&v["min_by"], "Fixed:1", "Moving:1"), "{r}");
+    let min = num(&v["min"]);
+    assert!((min - lower_limit).abs() < 0.03, "expected a stop near {lower_limit}, got {r}");
+    assert!(v["max"].is_null() && v["max_by"] == "range", "{r}");
+}
+
+#[test]
+fn nested_clearance_of_a_lid_in_a_box() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]);
+    run(&mut s, "solid.box", json!({"corner": [-27, -17, 3], "length": 54, "width": 34, "height": 30, "operation": "cut"}));
+    block(&mut s, "Moving", [-26.6, -16.6, 5.0], [53.2, 33.2, 10.0]);
+    check_nested_clearance(&mut s, 40.0, 5.0, |t| 0.4_f64.det_hypot((t - 25.0).max(0.0)), -2.0);
+}
+
+#[test]
+fn nested_clearance_of_a_cone_in_a_conical_pocket() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-25.0, -25.0, 0.0], [50.0, 50.0, 38.0]);
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 40], "axis": [0, 0, -1], "radius": 19, "height": 38, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 35], "axis": [0, 0, -1], "radius": 16, "height": 32}));
+    check_nested_clearance(&mut s, 1.0, 0.25, |t| (0.5 + t * 0.5) / 1.25_f64.sqrt(), -1.0);
+}
+
+fn four_pins_in_a_plate(offset: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    let [ox, oy, oz] = offset;
+    let positions = [(-12.0, -9.0), (-12.0, 9.0), (12.0, -9.0), (12.0, 9.0)];
+    block(&mut s, "Fixed", [ox - 20.0, oy - 17.0, oz], [40.0, 34.0, 10.0]);
+    for (x, y) in positions {
+        run(&mut s, "solid.cylinder", json!({"base": [ox + x, oy + y, oz - 1.0], "radius": 2.4, "height": 12, "operation": "cut"}));
+    }
+    block(&mut s, "Moving", [ox - 19.0, oy - 16.0, oz + 12.0], [38.0, 32.0, 4.0]);
+    for (x, y) in positions {
+        run(&mut s, "solid.cylinder", json!({"base": [ox + x, oy + y, oz + 5.0], "radius": 2, "height": 8, "operation": "join"}));
+    }
+    s
+}
+
+#[test]
+fn nested_clearance_of_four_pins_in_a_plate() {
+    for offset in [[0.0; 3], [1700.0, -1800.0, 1900.0]] {
+        check_nested_clearance(&mut four_pins_in_a_plate(offset), 4.0, 1.0, |_| 0.4, -2.0);
+    }
+}
+
+#[test]
+fn nested_clearance_limits_of_four_pins_modelled_far_from_the_origin() {
+    let mut s = four_pins_in_a_plate([1700.0, -1800.0, 1900.0]);
+    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    check_nested_lower_limit(&mut s, -2.0);
+}
+
+#[test]
+fn nested_clearance_of_a_stepped_shaft_in_its_bore() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0; 3], axis, 20.0, 40.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 10, "height": 28, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 20], "radius": 15, "height": 21, "operation": "cut"}));
+    round_part(&mut s, "Moving", [0.0, 0.0, 10.0], axis, 9.5, 16.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 22], "radius": 14.5, "height": 10, "operation": "join"}));
+    check_nested_clearance(&mut s, 4.0, 1.0, |_| 0.5, -2.0);
+}
+
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
 fn bolt_on_block(side: f64) -> Session {
     let mut s = Session::default();
