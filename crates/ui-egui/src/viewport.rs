@@ -528,6 +528,8 @@ pub struct ViewportState {
     /// The middle button is down and no chord button has joined it yet, so its release may still be
     /// a middle click (which centres the view, CATIA) rather than a turn or a zoom.
     pub(crate) chord_press: bool,
+    /// Middle press retained for drag zoom after a side release clears egui's shared origin.
+    pub(crate) chord_origin: Option<Pos2>,
     /// The point a CATIA middle click centred the view on: orbits turn about it until another
     /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589). Zooms,
     /// pans and turns keep it. Each view has its own (`documents::ViewMotion`); read it through
@@ -1121,7 +1123,12 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
     let cam = drawn_camera(app);
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let bounds = scene_bounds(app);
-    Proj { cam, vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)), rect, bounds: Some(bounds) }
+    Proj {
+        cam,
+        vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)),
+        rect,
+        bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))),
+    }
 }
 
 /// The far plane the picture's projection uses: the grid's fade ends before that plane cuts the
@@ -15623,7 +15630,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // fit must not take away the only control the toast and the chip still give.
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
     let computing_since = app.computing_shown_since().filter(|_| !panel);
-    let agent_computing = app.agent_computing().is_some() && !panel;
+    let agent_computing = app.agent_computing().is_some() && !panel && !app.agent_quiet();
     // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
     let welds_rebuilding = computing_since.is_none() && app.session.weld_beads_building();
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
@@ -15804,9 +15811,9 @@ fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) 
 /// are only added.
 pub(crate) fn select(app: &mut SolveApp, sel: Option<Sel>, add: bool, toggle: bool) {
     if !add {
-        // A joint or a component picked in the browser (highlighted even when hidden) lets go:
-        // V, Delete and the other commands then act on what the click picked (#34383).
-        app.tree.picked_joints.clear();
+        // Rows picked in the browser (a joint is highlighted even when hidden) let go: V, Delete
+        // and the other commands then act on what the click picked (#34383).
+        crate::browser::let_go_of_picks(app);
         app.tree.picked_components.clear();
     }
     match sel {
@@ -15952,8 +15959,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         return;
     }
     if crate::tspline_edit::active(app) {
-        let size = egui::Vec2::splat(2.0 * crate::cage_edit::POINT_REACH);
-        let handles = crate::tspline_edit::boxed(app, proj, |at| bx.takes_rect(Rect::from_center_size(at, size)));
+        let handles = crate::tspline_edit::boxed(app, proj, &bx);
         crate::tspline_edit::apply_picks(app, handles.into_iter(), add, allow_toggle);
         return;
     }
@@ -16343,9 +16349,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         app.dialog = Some(d);
         return;
     }
-    // A marquee that replaces the selection lets a selected weld go too, also when it took nothing.
+    // A marquee that replaces the selection lets a selected weld and rows picked in the browser go
+    // too, as a click does, also when it took nothing.
     if !add {
         app.tree.selected_weld = None;
+        crate::browser::let_go_of_picks(app);
+        app.tree.picked_components.clear();
     }
     let items = serde_json::to_value(&out).unwrap_or_default();
     if app.run("select.set", json!({"items": items, "add": add})).is_ok() {
@@ -18272,6 +18281,26 @@ mod tests {
         assert!(!crossing.rect.contains(proj.to_screen(Vec3::ZERO).unwrap()));
         box_select(&mut h.app, &proj, crossing, false, true);
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [line(0)]);
+    }
+
+    /// A marquee that replaces the selection lets go of what was picked in the Browser, as a click
+    /// does, so Delete can't take a canvas or joint with the bodies boxed. One that adds keeps it.
+    #[test]
+    fn a_marquee_lets_go_of_browser_picks_unless_it_adds() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        let rect = h.app.viewport.rect.unwrap();
+        let canvas = solidcraft_engine::doc::ids::ObjectId::numbered(3);
+        for add in [true, false] {
+            h.app.tree.picked_canvases = vec![canvas];
+            h.app.tree.picked_joints = vec![4];
+            let proj = projection(&h.app, rect);
+            box_select(&mut h.app, &proj, BoxSel::from_drag(rect.left_top(), rect.right_bottom()), add, true);
+            assert!(matches!(h.app.session.selection.as_slice(), [Sel::Body { .. }]), "add={add}: {:?}", h.app.session.selection);
+            let kept = (h.app.tree.picked_canvases.len(), h.app.tree.picked_joints.len());
+            assert_eq!(kept, if add { (1, 1) } else { (0, 0) }, "add={add}");
+        }
     }
 
     #[test]
