@@ -1131,6 +1131,7 @@ impl Surface {
                 radius: s.radius,
                 inside_out: s.inside_out,
                 latitude_from_axis: s.latitude_from_axis,
+                poles_in: s.poles_in,
             })),
             SurfaceKind::Torus(s) => SurfaceKind::Torus(Box::new(Torus {
                 base: s.base().clone_for_evaluation(depth + 1)?,

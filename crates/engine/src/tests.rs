@@ -1233,6 +1233,8 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
     assert!((low - 11980.0).abs() < 0.02 && (high - 11980.0).abs() < 0.02, "{low} {high}");
 }
 
+mod sketch_face_plane_saved;
+
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
 /// halves, and `body` cuts the half named.
 #[test]
@@ -2440,7 +2442,6 @@ mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
-mod bore_rim_box_side;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
@@ -2460,13 +2461,16 @@ mod curvature_radius;
 mod curved_seam_round;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
+mod draft_hair_hole_saved;
 mod drafted_off_xy_saved;
+mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_reduce_failed;
+mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
@@ -2483,13 +2487,17 @@ mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
+mod join_beside_chamfered_bore;
 mod join_copies_saved;
+mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
 mod leaning_common_saved;
 mod leaning_loft_shell_saved;
+mod leg_foot_cut_saved;
+mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
@@ -2499,6 +2507,7 @@ mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
+mod near_crossings_saved;
 mod notch_rounds_ball_saved;
 mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
@@ -2509,6 +2518,7 @@ mod offset_face_round_past_corner;
 mod offset_flanged_plate;
 mod offset_over_a_piece_saved;
 mod offset_over_features;
+mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2524,6 +2534,7 @@ mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
+mod rib_round_at_boss_seam_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
@@ -2534,10 +2545,14 @@ mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod shell_a_duct_whose_quick_try_gaps;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
+mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
+mod shelled_ball_saved;
 mod short_pin_under_a_blend;
+mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
@@ -2545,6 +2560,7 @@ mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
+mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
@@ -2557,9 +2573,11 @@ mod thin_lens_saved;
 mod thin_lofts_join_refused_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
+mod torus_seam_touched_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
+mod turned_pocket_wall_lost_saved;
 mod varying_round_curved_side_saved;
 mod window_round_saved;
 mod xz_plane;
@@ -15423,6 +15441,66 @@ fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
         let along = 90.0 + 5.0 * std::f64::consts::PI + 50.0;
         assert!(chain > cut(1.0, along) && chain < cut(2.0, along), "{chain}");
         assert!(chain > alone * 1.2, "{chain} vs {alone}");
+    }
+}
+
+#[test]
+fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
+    let make_wedge = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 8, "width": 10, "height": 8, "corner": [2, 10, 2]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 18, "height": 20, "base": [0, 0, 0], "axis": "Z", "operation": "intersect"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 18, "height": 20, "base": [0, 0, 0], "axis": "X", "operation": "cut"}));
+        s
+    };
+
+    // High-ratio linear (6:1, 10:1) and smooth multi-station variable fillets on the knife edge.
+    for params in [
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 0.3, "radius2": 0.05, "start": [10, 15, 10]}),
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 1.0, "radius2": 0.1, "start": [10, 15, 10]}),
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 1.0, "radius2": 0.1, "mid": [[0.5, 0.3]], "smooth": true, "start": [10, 15, 10]}),
+    ] {
+        let mut s = make_wedge();
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", params);
+        let after = volume(&mut s);
+        assert!(after < before, "expected fillet to remove material: before={before} after={after}");
+    }
+
+    // Equal-radius variable chain into an earlier 0.5 mm top-rim round builds as one chain
+    // without warning that an edge was left sharp.
+    {
+        let mut s = make_wedge();
+        run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
+        let before = volume(&mut s);
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.1, "radius2": 0.1, "start": [10, 15, 10]}),
+        );
+        let w = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(w.is_empty(), "expected no warning on full-chain equal-radius variable fillet, got: {w}");
+        assert!(volume(&mut s) < before);
+    }
+
+    // When both edges of the tangent chain are explicitly picked and the varying chain cannot be
+    // built (and the continuation edge also fails on its own), return the chain's own refusal
+    // rather than a misleading single-edge "not blended with it" error.
+    {
+        let mut s = make_wedge();
+        run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
+        let res = s.execute(
+            "solid.fillet",
+            &json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.2, "radius2": 0.05, "start": [10, 15, 10]}),
+        );
+        let Err(crate::EngineError::Other(msg)) = res else {
+            panic!("expected chain refusal for 0.2 -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
+        };
+        assert!(
+            msg.contains("the variable fillet is larger than the faces beside its edges allow"),
+            "expected chain size refusal rather than fallback error, got: {msg}"
+        );
+        assert!(!msg.contains("not blended with it"), "picked chain must not report single-edge 'not blended' error: {msg}");
     }
 }
 
