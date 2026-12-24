@@ -115,10 +115,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     state.pull = Some(inputs);
 }
-/// The report of the preview on screen; none while its inputs are not the panel's.
-pub(super) fn shown(state: &State) -> Option<&serde_json::Value> {
-    state.report.as_ref().filter(|_| state.desired.is_some() && state.desired == state.applied && state.error.is_none())
-}
 /// The pull's result in words, and whether each line is good news.
 pub(super) fn lines(app: &SolveApp, report: &serde_json::Value) -> Vec<(String, bool)> {
     let mm = |value: &serde_json::Value| value.as_f64().map_or_else(|| "?".to_owned(), |v| format!("{v:.3}"));

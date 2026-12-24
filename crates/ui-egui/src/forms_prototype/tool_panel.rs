@@ -2,6 +2,7 @@
 use super::*;
 
 mod circular_panel;
+mod curve_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
@@ -16,6 +17,7 @@ const SURFACE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continu
 pub(super) enum Mode {
     Bridge,
     Collapse,
+    EditCurve,
     EraseFill,
     Extrude,
     Fill,
@@ -37,6 +39,7 @@ impl Mode {
         match self {
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
+            Self::EditCurve => "forms.edit_curve.title",
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
@@ -94,6 +97,7 @@ pub(super) struct State {
     circular: Option<circular_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
+    curve: Option<curve_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
     match_adjacent: usize,
@@ -176,7 +180,8 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
+    {
         return Some("forms.prototype.surface_fixed_grid");
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
@@ -263,8 +268,11 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
+    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
         return Some("forms.fill.cap_rim_editing");
+    }
+    if mode == Mode::EditCurve && curve_panel::Inputs::new(form, &tool_selection(app, mode).0).is_none() {
+        return Some("forms.edit_curve.select_chain");
     }
     if mode == Mode::Fill
         && form.hierarchy.is_some()
@@ -484,6 +492,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
+        curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -571,6 +580,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Smooth {
         return smooth_panel::params(app, state);
+    }
+    if state.mode == Mode::EditCurve {
+        return curve_panel::params(app, state);
     }
     if state.mode == Mode::Surface {
         let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.surface_required").to_owned())?;
@@ -752,6 +764,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::EditCurve {
+        curve_panel::show(app, ui, state);
     }
     if state.mode == Mode::Pull {
         pull_panel::show(app, ui, state);
@@ -1005,6 +1020,10 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let now = ui.input(|i| i.time);
     let request = params(app, state);
     update_request(state, request, now);
+    // A handle on its way with the pointer is no typing: its preview follows at once.
+    if curve_panel::dragging(state) {
+        state.deadline = now;
+    }
     if state.pending.is_none()
         && state.desired != state.applied
         && !state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given))
@@ -1045,6 +1064,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     }
     if state.mode == Mode::Pull {
         pull_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
+    if state.mode == Mode::EditCurve {
+        curve_panel::pointer(app, ui, proj, input, &mut state);
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1172,6 +1196,20 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
         }
     }
 }
+/// What a preview's reply tells beside the Form's state, for the tool that shows it: Pull's
+/// result, the curve of Edit by Curve.
+fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
+    reply.get("pull").or_else(|| reply.get("edit_curve")).cloned()
+}
+/// What the preview on screen told; none while its inputs are not the panel's.
+fn shown(state: &State) -> Option<&serde_json::Value> {
+    state.report.as_ref().filter(|_| state.desired.is_some() && state.desired == state.applied && state.error.is_none())
+}
+/// The pointer is on something of the open tool that a press takes hold of (a handle of Edit
+/// by Curve), so the press does not turn the view.
+pub(super) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| curve_panel::owns_pointer(state, proj, pos))
+}
 fn can_apply(state: &State) -> bool {
     state.pending.is_none() && state.desired.is_some() && state.desired == state.applied && state.error.is_none()
 }
@@ -1244,7 +1282,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
 fn compute_sync(app: &mut SolveApp, state: &mut State, given: serde_json::Value) {
     match app.session.execute("form.prototype.tool.preview", &given) {
         Ok(reply) => {
-            state.report = reply.get("pull").cloned();
+            state.report = told(&reply);
             state.applied = Some(given);
             state.failed = None;
             state.error = None;
@@ -1276,7 +1314,7 @@ pub(super) fn tick(app: &mut SolveApp) {
     if current {
         match result.and_then(|prepared| app.session.accept_commands(prepared).map_err(|e| e.to_string())) {
             Ok(replies) => {
-                state.report = replies.iter().find_map(|(_, reply)| reply.get("pull").cloned());
+                state.report = replies.iter().find_map(|(_, reply)| told(reply));
                 state.applied = Some(given);
                 state.failed = None;
                 state.error = None;
@@ -2363,7 +2401,7 @@ mod tests {
             update_request(state, Ok(given.clone()), 0.0);
             compute_sync(&mut app, state, given);
             assert!(state.error.is_none(), "{:?}", state.error);
-            let report = pull_panel::shown(state).unwrap().clone();
+            let report = shown(state).unwrap().clone();
             (pull_panel::lines(&app, &report), pull_panel::marks(&report).len())
         };
         let (lines, marks) = told(&mut state, false, "");
@@ -2371,7 +2409,7 @@ mod tests {
         assert_eq!((lines.len(), marks), (1, 1), "{lines:?}");
         let (lines, marks) = told(&mut state, true, "");
         assert!(lines[0].0.starts_with("Offset kept") && lines[0].0.contains("0.005") && lines[0].1, "{lines:?}");
-        let raised = &pull_panel::shown(&state).unwrap()["clearance"]["raised"];
+        let raised = &shown(&state).unwrap()["clearance"]["raised"];
         assert!(lines[1].0.starts_with(&format!("Points raised: {raised}, ")), "{raised}: {lines:?}");
         assert_eq!(marks, 0);
         // The six points over the middles of the box's faces are 6.5 mm off it, the others nearer.
@@ -2379,7 +2417,7 @@ mod tests {
         assert!(lines.last().unwrap().0.ends_with("6 (out of reach)."), "{lines:?}");
         // With other inputs in the panel the result is not shown.
         update_request(&mut state, Ok(json!({"pull":{}})), 1.0);
-        assert!(pull_panel::shown(&state).is_none());
+        assert!(shown(&state).is_none());
         // What the rest of the Form does is a line of its own, and every verdict has words.
         for (verdict, reason, says) in
             [("unproven", "work_limit", "not proved"), ("not_measured", "sheet", "surface body"), ("not_measured", "form_kind", "refinement")]

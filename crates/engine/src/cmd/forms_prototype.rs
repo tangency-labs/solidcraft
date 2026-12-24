@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 mod blend;
+mod edit_curve;
+#[cfg(test)]
+mod edit_curve_tests;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
@@ -22,6 +25,7 @@ const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
 const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
+const EDIT_CURVE: TypedContract<params::EditCurve> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const ISOLATE: TypedContract<params::Isolate> = TypedContract::new();
@@ -102,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Start an isolated tool preview. Apply keeps one action; Cancel restores source, undo and redo exactly."),
     CommandSpec::new("form.prototype.tool.preview","Update Form Tool Preview",crate::checked!("form.prototype.tool.preview",tool_preview)).icon("edit")
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
-        .params("Exactly one of topology, project, pull or smooth: typed parameters of that Form command. Every update starts from the original tool source."),
+        .params("Exactly one of topology, project, pull, smooth or edit_curve: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
         .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
         .params(concat!(
@@ -141,6 +145,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.smooth", "Smooth Form", crate::checked!("form.prototype.smooth", smooth)).icon("edit")
         .noundo().doc_only().contract(&SMOOTH).output(output_schema_for::<params::Reply>)
         .params("vertices?: distinct indices, all points when empty; weights?: one 0..1 per vertex, scales strength; mode?: smooth|even_out (even_out takes only the part of each step along the cage); strength?: above 0, at most 1 (0.5); iterations?: 1..100 (1); points?: control|surface. Rim and crease points slide along the rim or crease as it is; their corners and sharp points stay. One undoable edit; refused when nothing moves."),
+    CommandSpec::new("form.prototype.edit_curve", "Edit Form by Curve", crate::checked!("form.prototype.edit_curve", edit_curve::edit_curve)).icon("edit")
+        .noundo().doc_only().contract(&EDIT_CURVE).output(output_schema_for::<params::Reply>)
+        .params("edges: [[a,b]] Form edges that join end to end into one chain, open or closed; handles?: 2..16 on an open chain, 3..16 on a closed one, at most the chain's points (5 open, 6 closed, fewer on a shorter chain); positions?: [[x,y,z]] mm, one per handle in the chain's order (the handles that bring the curve nearest the chain as it is); points?: surface|control; on_curve?: bool (false). The curve is the smooth spline through the handles; handle j has the place along the curve that chain point stations[j] has along the chain. Every chain point keeps its offset from the curve: it moves by as much as the curve has moved at its own place along the chain since it was fitted, so the fitted curve moves nothing; with on_curve the points go onto the curve there, which evens the chain out. The reply's edit_curve gives vertices (the chain in order), closed, handles, stations, curve (a polyline to draw) and held (frozen points and the rim of a Form Surface, which stay). Symmetry partners follow. A chain that is its own image under the Form's symmetry has handles that are images of each other: positions that are not meet at their mean, one at a point on the plane or axis goes onto it, and the handles are told as used; a chain that holds partners of its points without being its own image is refused. The handles of a chain that is its own image under the Form's symmetry: an even count where no point stays in place, a multiple of the sectors on a ring around the axis; omitted, the nearest count that has such places. One undoable edit; a chain that would not move is left as it is."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -281,7 +288,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 12] = [
+    let operations: [Preview; 13] = [
         ("extrude", args.extrude.is_some(), extrude::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
@@ -290,6 +297,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("project", args.project.is_some(), project),
         ("pull", args.pull.is_some(), pull::pull),
         ("smooth", args.smooth.is_some(), smooth),
+        ("edit_curve", args.edit_curve.is_some(), edit_curve::edit_curve),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("make_circular", args.make_circular.is_some(), make_circular),
         ("unweld", args.unweld.is_some(), unweld),
@@ -315,6 +323,10 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     // What Pull found (points that stay, the offset kept or not) is part of its preview too.
     if let Some(pull) = told.get("pull") {
         reply["pull"] = pull.clone();
+    }
+    // The curve of Edit by Curve, with the handles the tool shows.
+    if let Some(curve) = told.get("edit_curve") {
+        reply["edit_curve"] = curve.clone();
     }
     s.forms_prototype = Some(next);
     Ok(reply)
