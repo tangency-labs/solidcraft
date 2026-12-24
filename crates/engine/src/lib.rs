@@ -4304,9 +4304,14 @@ impl Session {
     /// (or after waiting for them, with `wait`), and when one refused a feature's bodies,
     /// evaluate the design again, which fails that feature with the check's error: except during
     /// a live edit, which a refresh would end (a later call does it). Returns whether it
-    /// refreshed.
+    /// refreshed. Without `wait`, an evaluation that would build the refused feature a second time
+    /// is made beside the caller first, and a later call takes what it made
+    /// ([`solidcraft_doc::Model::retry_beside`]).
     pub fn settle_feature_checks(&mut self, wait: bool) -> bool {
         if self.model.settle_feature_checks(wait) && self.live_links.is_none() {
+            if !wait && self.model.retry_beside(&self.doc) {
+                return false;
+            }
             self.refresh();
             return true;
         }

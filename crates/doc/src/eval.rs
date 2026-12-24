@@ -421,20 +421,19 @@ impl ModelBody {
     /// have a recipe, remembers what that gave: a later
     /// evaluation cutting it the same way takes that instead of cutting again.
     fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation) -> Result<Option<Traced>> {
-        // A certified retry must rebuild a fast cut. A preview with checks off
-        // may be recording operands for a later check, so do not replay it here.
-        let key =
-            recipe_of(tools).filter(|_| validation != kernel::Validation::Off && matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (recipe, bop == BoolOp::Cut, &self.name, validation.id(), certify_digest(kernel::rigor::rigor())).hash(&mut h);
-                h.finish()
-            });
+        // A certified retry must rebuild a fast cut. With checks off nothing is left for a later
+        // check here: only features that never cut this way record it (`takes_unchecked_build`).
+        let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (recipe, bop == BoolOp::Cut, &self.name, validation.id(), certify_digest(kernel::rigor::rigor())).hash(&mut h);
+            h.finish()
+        });
         let known = key.and_then(|k| self.cuts.lock().ok().and_then(|cuts| cuts.iter().find(|c| c.key == k).cloned()));
-        // EachStep checked before insertion. EachFeature stored the cut before
+        // EachStep checked before insertion, and Off checks nothing. EachFeature stored the cut before
         // its check ran: reuse only a pass, never a refusal or a missing check.
         // failing_check shares the record's report and runs outside the cuts lock.
         if let Some(c) = known
-            && (validation == kernel::Validation::EachStep
+            && (validation != kernel::Validation::EachFeature
                 || c.left.as_ref().is_some_and(|b| kernel::failing_check(&b.body).is_ok_and(|check| check.passed())))
         {
             return Ok(c.left);
@@ -5066,6 +5065,12 @@ pub struct Model {
     /// A check refusal settled after its evaluation returned, for the next `evaluate` to fail the
     /// refused feature with.
     carried_refusal: Option<overlap::Carried>,
+    /// What the second try of a refused feature made beside the window ([`Model::retry_beside`]):
+    /// offered to the next evaluation alone.
+    retried: Option<Arc<Primed>>,
+    /// The refusal last tried again beside the window (its feature and inputs), so the same one
+    /// is not tried there without end.
+    retried_beside: Option<(u64, u64)>,
     /// A check refusal was settled that no evaluation has brought in yet.
     feature_refusal_owed: bool,
     /// Post-marker occurrence transforms from the last `evaluate` when `CapturePosition` or
@@ -11997,10 +12002,54 @@ impl Model {
                     self.fingerprinted = None;
                     self.placement_inputs = None;
                 }
+                overlap::Outcome::Retried(made) => {
+                    self.retried = Some(made);
+                    self.feature_refusal_owed = true;
+                }
                 overlap::Outcome::Passed => {}
             }
         }
         self.feature_refusal_owed
+    }
+
+    /// Whether a refusal by a feature's check gets a second, certified try: with "Certify
+    /// geometry" off, outside a preview.
+    fn retries_refusals(&self, doc: &Document) -> bool {
+        self.preview == PreviewRigor::Off && kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast
+    }
+
+    /// Make the evaluation of `doc` that [`Model::settle_feature_checks`] says is owed to a refused
+    /// check beside the caller, on a copy, where it would build the refused feature again:
+    /// certified, and then checked, which can take many times as long as the first build. It counts
+    /// as a running check until it ends ([`Model::checking_features`]), and is settled as one: the
+    /// evaluation owed then takes what it made. `false` when the caller is to evaluate itself: it
+    /// waits for its checks ([`Model::set_background_checks`]), nothing would be built again, the
+    /// same refusal was tried beside it just before, or no thread could start.
+    pub fn retry_beside(&mut self, doc: &Arc<Document>) -> bool {
+        if !self.background_checks || self.no_cache || !self.feature_refusal_owed || !self.retries_refusals(doc) {
+            return false;
+        }
+        let Some(at) = self.carried_refusal.as_ref().map(|c| (c.id, c.key)) else { return false };
+        if self.retried_beside == Some(at) {
+            return false;
+        }
+        let mut copy = self.clone();
+        copy.background_checks = false;
+        let doc = doc.clone();
+        let from = self.results.iter().position(|r| r.id == at.0).unwrap_or(0);
+        // The copy evaluates as this model would: `retries_refusals` says the design runs fast.
+        let made = move || {
+            kernel::rigor::following_designs(|| {
+                copy.evaluate(&doc);
+                copy.offered()
+            })
+        };
+        let Some(pending) = overlap::Pending::retry(from, made) else { return false };
+        self.feature_checks = Some(pending);
+        self.carried_refusal = None;
+        self.feature_refusal_owed = false;
+        self.retried_beside = Some(at);
+        true
     }
 
     /// An import's SMLib check of its parts is still running ([`kernel::ImportReport::checks`]).
@@ -12628,14 +12677,19 @@ impl Model {
     /// fingerprint leaves the placement out, and `ahead` may be a model built before the bodies
     /// it places moved (another configuration row's).
     pub fn prime_also(&mut self, ahead: &Model) {
-        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
-        self.primed.push(Primed {
-            context: ahead.context,
-            validation: ahead.validation,
+        self.primed.push(ahead.offered());
+    }
+
+    /// This model's results as another takes them ([`Model::prime_also`]).
+    fn offered(&self) -> Primed {
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
+        Primed {
+            context: self.context,
+            validation: self.validation,
             results: Arc::new(results),
-            poses: Arc::new(ahead.poses.clone()),
-            component_keys: Arc::new(ahead.component_keys.clone()),
-        });
+            poses: Arc::new(self.poses.clone()),
+            component_keys: Arc::new(self.component_keys.clone()),
+        }
     }
 
     /// This model's evaluation, kept with an undo or redo step ([`Model::offer`]): its results
@@ -12777,10 +12831,27 @@ impl Model {
         if self.shown_only {
             return;
         }
+        // A second try still running beside a window is of the design as it was: it is stopped, not
+        // waited for. Where its feature still has the same inputs, its check refuses it again, and
+        // it is tried again beside the window.
+        if self.background_checks
+            && let Some(retry) = self.feature_checks.take_if(|p| p.retrying())
+        {
+            retry.cancel();
+        }
         // The checks the last evaluation left running stand before anything is built on them.
+        let owed = self.carried_refusal.is_some();
         self.settle_feature_checks(true);
         self.feature_refusal_owed = false;
-        let carried = self.carried_refusal.take();
+        // A refusal a window has not seen yet is not tried again on the window's thread either.
+        let carried = self.carried_refusal.take().filter(|_| owed || !self.background_checks || !self.retries_refusals(doc));
+        let retried = self.retried.take();
+        if retried.is_none() {
+            self.retried_beside = None;
+        }
+        // A window's evaluation leaves such a refusal to be tried again beside the window
+        // ([`Model::retry_beside`]).
+        let hold_refusal = self.background_checks && !self.no_cache && self.retries_refusals(doc);
         let prepared_meshes = self.prepared_meshes.take();
         // A failed sketch held for its editor is built again from the evaluated design: when the
         // sketch and every feature after it fail, the results end in the state they ended in
@@ -12858,7 +12929,7 @@ impl Model {
                 Some((f.id, layout))
             })
             .collect();
-        let primed: Vec<Primed> = self.primed.iter().filter(|p| !self.no_cache && p.context == base_ctx).cloned().collect();
+        let primed: Vec<Primed> = self.primed.iter().chain(retried.as_deref()).filter(|p| !self.no_cache && p.context == base_ctx).cloned().collect();
         // Copies evaluated under `Validation::Off` in this same context otherwise (a live
         // preview's): their recorded builds of rounds and chamfers are taken and checked here
         // ([`UncheckedBuild`]).
@@ -12988,7 +13059,7 @@ impl Model {
                 }
             }
             for (i, f) in doc.features.iter().enumerate().skip(start) {
-                if let Some(outcome) = checks.settle(false, &self.cache, &self.kept) {
+                if let Some(outcome) = checks.settle(false, hold_refusal, &self.cache, &self.kept) {
                     match outcome {
                         overlap::Settlement::Refused(refused) => {
                             back = Some(*refused);
@@ -14057,7 +14128,7 @@ impl Model {
             }
             // Every check still running ends before the results stand, unless they are left to end
             // beside the caller ([`Model::set_background_checks`]): those that ended are settled.
-            if let Some(outcome) = checks.settle(!self.background_checks, &self.cache, &self.kept) {
+            if let Some(outcome) = checks.settle(!self.background_checks, hold_refusal, &self.cache, &self.kept) {
                 match outcome {
                     overlap::Settlement::Refused(refused) => {
                         back = Some(*refused);
