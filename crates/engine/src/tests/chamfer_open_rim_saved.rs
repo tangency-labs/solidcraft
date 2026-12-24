@@ -182,3 +182,23 @@ fn a_slanted_edge_is_chamfered_to_its_size_however_it_was_cut() {
     let took = [slanted_cut_chamfered(30.0), slanted_cut_chamfered(46.6), slanted_cut_of_the_issue()];
     assert!(took.iter().all(|t| (t - by_hand).abs() < 1e-3), "{took:?} against {by_hand}");
 }
+
+/// #38168: `chamfer-slanted-cut-of-one-offset-0.69.0.sc`, saved by SolidCraft 0.69.0
+/// (`solidcraft-cli run --save`), is [`slanted_cut_of_the_issue`]. 0.69.0 held one offset along the
+/// whole edge, so the chamfer took 2.468 mm3 there, where its size takes 4.447. The design opens as
+/// saved, the note says the part came out differently, and Undo shows the chamfer at its size.
+#[test]
+fn a_slanted_edge_0_69_0_chamfered_too_little_has_its_size_after_undo() {
+    let by_hand = chamfered_off_a_slanted_edge(15.83, -4.33, 0.9129, 0.474);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-cut-of-one-offset-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved: {} against {saved}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let more = saved - volume(&mut s);
+    assert!((more - (by_hand - 2.468)).abs() < 2e-3, "takes {more} more than in 0.69.0, against {by_hand} - 2.468");
+}
