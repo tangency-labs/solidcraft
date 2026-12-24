@@ -2008,6 +2008,9 @@ fn run_waits_for_the_dialog_hooks_answer() {
         let hook = dialog.hook.as_mut().unwrap();
         hook.submitted = Some(hook.generation);
         hook.pending = Some((hook.generation, receive));
+        // The form's waiting line stays away until the test calls for it (it comes after 500 ms of
+        // real time, which a loaded machine can spend anywhere in these steps).
+        hook.changed_at = f64::INFINITY;
         h.frames(2);
         h.step(&json!({"click":{"handle":"plugin_dialog:run"}})).unwrap();
         h.frames(2);
@@ -2015,6 +2018,9 @@ fn run_waits_for_the_dialog_hooks_answer() {
         assert!(dialog.run_when_settled && dialog.running.is_none() && dialog.error.is_none());
         assert!(h.app.control_held.is_empty(), "nothing runs before the hook answers");
         let Some(answered) = answer else {
+            // The waiting line comes in the very frame the pointer moves to Cancel, after Cancel was
+            // found, and pushes it down: the click still lands on it (#39160).
+            h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap().changed_at = crate::now_ms() - 500.0;
             h.step(&json!({"click":{"handle":"plugin_dialog:cancel"}})).unwrap();
             assert!(h.app.plugin_menu.dialogs.is_empty() && h.app.control_held.is_empty(), "Cancel gives up the waiting run");
             continue;
