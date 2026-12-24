@@ -97,13 +97,27 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         )
     };
 
+    // How far the bodies a Scale works on move: its point and directions are in their frame. Read
+    // from the model before the Scale, where a body a later feature uses up is still there. A
+    // Scale whose bodies aren't found goes as it moves itself.
+    let scaled_delta = |f: &Feature| -> Option<solidcraft_doc::Mat> {
+        let FeatureKind::Scale { bodies, body_features, .. } = &f.kind else { return None };
+        let made = s.model.state_before(f.id).scaled_body_maker(bodies, body_features);
+        let delta = |of: &Feature| {
+            if moving.contains(&of.id) { mat_mul(&to_dest, &s.doc.component_transform(of.component)) } else { solidcraft_doc::IDENTITY }
+        };
+        Some(made.and_then(|id| s.doc.feature(id)).map_or_else(|| delta(f), delta))
+    };
+
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
     for old in &moved {
         let delta = mat_mul(&to_dest, &s.doc.component_transform(old.component));
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
-        if !is_identity(&delta) {
+        if let Some(bodies) = scaled_delta(old) {
+            f.kind.transform_geometry_on_bodies(&delta, &bodies);
+        } else if !is_identity(&delta) {
             match &mut f.kind {
                 FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
                     explicit_planes(plane)
@@ -146,6 +160,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if picks_on_bodies(&f.kind) {
             f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+        }
+        if let Some(bodies) = scaled_delta(f) {
+            f.kind.transform_geometry_on_bodies(&solidcraft_doc::IDENTITY, &bodies);
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()
