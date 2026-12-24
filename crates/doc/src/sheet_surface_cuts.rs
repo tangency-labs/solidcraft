@@ -540,9 +540,16 @@ fn coplanar_flat_panel_wall(
         if pts.is_empty() {
             return false;
         }
-        let under: Vec<(usize, Vec<usize>)> = if matches!(face_surface(now, wall), Some(FaceSurface::Plane { .. })) {
+        let under: Vec<(usize, Vec<usize>)> = if let Some(FaceSurface::Plane { normal: wall_n, .. }) = face_surface(now, wall) {
             let here = (face_surface(now, wall), face);
-            was_faces.iter().filter(|(_, old, _)| same_surface(here, *old, accept, &region_bounds)).map(|(o, _, edges)| (*o, edges.clone())).collect()
+            was_faces
+                .iter()
+                .filter(|(_, old, _)| {
+                    same_surface(here, *old, accept, &region_bounds)
+                        && matches!(old.0, Some(FaceSurface::Plane { normal: old_n, .. }) if wall_n.dot(old_n) > 0.5)
+                })
+                .map(|(o, _, edges)| (*o, edges.clone()))
+                .collect()
         } else {
             Vec::new()
         };
@@ -585,6 +592,9 @@ fn coplanar_flat_panel_wall(
                 Lean::Square => {
                     if pts.iter().any(|&pt| in_panel(pt) && !in_under(under, pt)) {
                         has_new_panel_part = true;
+                    }
+                    if !under.is_empty() && pts.iter().any(|&pt| in_under(under, pt)) {
+                        any_coplanar = true;
                     }
                     if !pts.iter().all(|&pt| in_panel(pt)) {
                         if under.is_empty() || !pts.iter().all(|&pt| in_panel(pt) || in_under(under, pt)) {
