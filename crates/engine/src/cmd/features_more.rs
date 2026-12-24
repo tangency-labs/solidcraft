@@ -487,15 +487,17 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Refuses the Emboss `id`, just made or edited and built, whose raised profile stands apart from the
-/// bodies it joins (#34357). `old` is the Emboss before the edit: one that already stood apart, as a
-/// design saved by an older version may hold, can still have its depth or its text changed.
+/// bodies it joins, or whose profile runs past the side picked and changes another one (#34357).
+/// `old` is the Emboss before the edit: one that was already so, as a design saved by an older
+/// version may hold, can still have its depth or its text changed.
 pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_doc::Feature>) -> Result<()> {
-    let apart = |s: &Session, id: u64| {
-        s.doc.feature(id).filter(|f| matches!(f.kind, FeatureKind::Emboss { deboss: false, .. }))?;
+    let wrong = |s: &Session, id: u64| {
+        let FeatureKind::Emboss { deboss, .. } = s.doc.feature(id)?.kind else { return None };
         let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
-        solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state)
+        solidcraft_doc::emboss_past_picked_side(built)
+            .or_else(|| if deboss { None } else { solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state) })
     };
-    let Some(why) = apart(s, id) else { return Ok(()) };
+    let Some(why) = wrong(s, id) else { return Ok(()) };
     if let Some(mut old) = old {
         // Built again as it was, at its place: the model shown may not hold the steps before it.
         let old_id = old.id;
@@ -507,8 +509,12 @@ pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_d
             *slot = old;
         }
         doc.marker = doc.feature_index(old_id).map(|at| at.saturating_add(1));
+        // Evaluated, not taken from a result kept: one saved by an older version has no warning to
+        // read. The copy gets a cache of its own, as it shares this session's.
+        before.model.cache = Default::default();
+        before.model.results.iter_mut().filter(|r| r.id == old_id).for_each(|r| r.stale = true);
         before.refresh();
-        if apart(&before, old_id).is_some() {
+        if wrong(&before, old_id).is_some() {
             return Ok(());
         }
     }

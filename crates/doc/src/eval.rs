@@ -34591,7 +34591,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
-pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, emboss_past_picked_side, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]

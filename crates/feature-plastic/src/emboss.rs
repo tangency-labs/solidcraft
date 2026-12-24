@@ -224,9 +224,17 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     })
 }
 
+/// The solid pieces of an emboss onto a picked face ([`emboss_project_pieces`]).
+pub struct ProjectedPieces {
+    pub pieces: Vec<Body>,
+    /// A profile runs past the edge of the side of the body the pick is on, while it crosses
+    /// another side whole: `pieces` then holds both sides (#34357).
+    pub past_picked_side: bool,
+}
+
 /// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
 /// applying the final boolean so callers can track each boolean step's kernel lineage.
-pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Vec<Body>> {
+pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<ProjectedPieces> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -407,9 +415,10 @@ fn fitted_pieces(
     prisms: &[Body],
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
-) -> Result<Vec<Body>> {
+) -> Result<ProjectedPieces> {
     // Every region must reach the face: one that misses it would leave its letter out.
     let mut pieces = Vec::new();
+    let mut past_picked_side = false;
     let mut missed = Vec::new();
     for (i, prism) in prisms.iter().enumerate() {
         let Some(mut piece) = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Intersect)? else {
@@ -421,8 +430,9 @@ fn fitted_pieces(
             // body. Where the crossing nearest the pick alone separates the prism's ends, it is
             // the one raised; the others are the far side, which the profile only reaches through
             // the body (#34357). `None` for an intersection in one patch.
-            let picked = match nearest_projected_patch(body, face, at, piece.lumps()?)? {
-                Some(patch) if patch_separates_ends(prism, &patch, plane, start, end)? => Some(patch),
+            let nearest = nearest_projected_patch(body, face, at, piece.lumps()?)?;
+            let picked = match &nearest {
+                Some(patch) if patch_separates_ends(prism, patch, plane, start, end)? => Some(patch.clone()),
                 _ => None,
             };
             if let Some(patch) = picked {
@@ -436,6 +446,8 @@ fn fitted_pieces(
                     missed.push((i + 1).to_string());
                     continue;
                 }
+                // It fits by another crossing: the one picked does not separate the ends.
+                past_picked_side |= nearest.is_some();
             }
         }
         pieces.push(piece);
@@ -451,7 +463,7 @@ fn fitted_pieces(
     if pieces.is_empty() {
         return Err(refuse("the profile does not meet the selected face"));
     }
-    Ok(pieces)
+    Ok(ProjectedPieces { pieces, past_picked_side })
 }
 
 /// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
@@ -460,7 +472,7 @@ fn fitted_pieces(
 /// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
 /// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth)?;
+    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth)?.pieces;
     guard("emboss", || apply_pieces(body, pieces, depth))
 }
 
