@@ -1779,7 +1779,16 @@ fn a_ball_whose_face_has_a_point_off_its_poles_for_a_bound_imports_whole() {
 /// of radius f at a from the centre, the cap π(R − h)²(2R + h)/3 and the cone's frustum
 /// π(h − a)(r² + rf + f²)/3 (a cylinder for f = r); its surface loses the cap's 2πR(R − h) for
 /// the wall's π(r + f)√((h − a)² + (r − f)²) and the floor's πf². A flat cut is the hole whose
-/// floor is its rim's plane.
+/// floor is its rim's plane. A hole right through loses both caps and the cylinder 2h long between
+/// them, and for both caps' sphere has the wall 2πr·2h.
+///
+/// #38773: two rims straight across the ball from each other, as a hole right through has, among
+/// other rims. Which side of a rim the face is on was proved about the axis through a point of the
+/// next rim only, and for the rim across the ball that axis meets the first rim too: nothing was
+/// proved, the face was taken for what its rims enclose, and the solid came in closed at a tenth
+/// of its volume. And a hole whose rim passes 0.02° inside the sphere's pole, between two of the
+/// points the reader samples it at: the rim was taken not to go round the pole, the face had no
+/// seam to the pole, and with a hole round the other pole the ball came in open, with no volume.
 #[test]
 fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     use std::f64::consts::PI;
@@ -1794,6 +1803,11 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
         )
     };
     let flat = |at: f64| hole((radius * radius - at * at).sqrt(), (radius * radius - at * at).sqrt(), at);
+    let through = {
+        let h = (radius * radius - r * r).sqrt();
+        let cap = radius - h;
+        (2.0 * PI * cap * cap * (2.0 * radius + h) / 3.0 + 2.0 * PI * r * r * h, 4.0 * PI * r * h - 4.0 * PI * radius * cap)
+    };
     let unit = |a: [f64; 3]| {
         let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
         [a[0] / l, a[1] / l, a[2] / l]
@@ -1804,6 +1818,18 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     let beside = unit([slanted[1], -slanted[0], 0.0]);
     let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
     let minus = |a: [f64; 3]| a.map(|c| -c);
+    let third = unit([
+        tilted[1] * across[2] - tilted[2] * across[1],
+        tilted[2] * across[0] - tilted[0] * across[2],
+        tilted[0] * across[1] - tilted[1] * across[0],
+    ]);
+    // A hole whose rim passes 0.02° inside the north pole: its axis that much less than the rim's
+    // half angle from +z, towards +x. The rim starts 11.25° round from the pole's side, so the pole
+    // is half way between two of its sixteenths.
+    let (near_pole, rim_start) = {
+        let (t, f) = (((r / radius).det_asin().to_degrees() - 0.02).to_radians(), 78.75_f64.to_radians());
+        ([t.det_sin(), 0.0, t.det_cos()], [f.det_sin() * -t.det_cos(), f.det_cos(), f.det_sin() * t.det_sin()])
+    };
     let ball = |centre: [f64; 3], holes: &dyn Fn(&mut PoleLoopBall)| {
         let mut file = PoleLoopBall::bounded_by_rims(centre, radius);
         holes(&mut file);
@@ -1811,7 +1837,7 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     };
     let (origin, far) = ([0.0; 3], [3000.0, -2000.0, 1000.0]);
     type Holes<'a> = &'a dyn Fn(&mut PoleLoopBall);
-    let cases: [(&str, [f64; 3], Holes, usize, Vec<(f64, f64)>); 13] = [
+    let cases: [(&str, [f64; 3], Holes, usize, Vec<(f64, f64)>); 17] = [
         ("a blind hole", origin, &|b| b.bore(y, z, r, Some(6.0)), 3, vec![hole(r, r, 6.0)]),
         ("a blind hole, tilted, far from the origin", far, &|b| b.bore(tilted, across, r, Some(6.0)), 3, vec![hole(r, r, 6.0)]),
         ("its wall without a seam", origin, &|b| b.tapered(y, z, [r, r], 6.0), 3, vec![hole(r, r, 6.0)]),
@@ -1884,6 +1910,48 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
         ),
         ("a cut flat", origin, &|b| b.cut(y, z, 8.0), 2, vec![flat(8.0)]),
         ("a square pocket", origin, &|b| b.square_pocket(2.0, 6.0), 6, Vec::new()),
+        (
+            "a hole right through and a blind hole beside it",
+            origin,
+            &|b| {
+                b.bore(y, z, r, None);
+                b.bore(x, z, r, Some(6.0));
+            },
+            4,
+            vec![through, hole(r, r, 6.0)],
+        ),
+        (
+            "a hole right through and a blind hole on each side of it",
+            origin,
+            &|b| {
+                b.bore(y, z, r, None);
+                b.bore(x, z, r, Some(6.0));
+                b.bore(minus(x), z, r, Some(6.0));
+            },
+            6,
+            vec![through, hole(r, r, 6.0), hole(r, r, 6.0)],
+        ),
+        (
+            "blind holes straight across from each other, and one beside them",
+            origin,
+            &|b| {
+                b.bore(tilted, across, r, Some(6.0));
+                b.bore(minus(tilted), across, r, Some(6.0));
+                b.bore(across, third, r, Some(6.0));
+            },
+            7,
+            vec![hole(r, r, 6.0); 3],
+        ),
+        (
+            "a blind hole whose rim passes close by the pole, and one round the other pole",
+            origin,
+            &|b| {
+                b.bore(near_pole, rim_start, r, Some(6.0));
+                b.bore(minus(z), x, r, Some(6.0));
+            },
+            5,
+            vec![hole(r, r, 6.0); 2],
+        ),
     ];
     let mut failed = Vec::new();
     for (case, centre, holes, faces, taken) in cases {

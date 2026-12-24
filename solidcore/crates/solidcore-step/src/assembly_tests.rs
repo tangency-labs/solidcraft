@@ -2006,6 +2006,8 @@ fn a_sphere_face_between_rims_alone_is_the_sphere_less_their_patches() {
         ("two rims", vec![(y, 4.0, true), (left, 4.0, true)], 2),
         ("two rims, the second round the first one's axis", vec![(unit([0.1, 1.0, 0.0]), 4.0, true), (down, 3.5, true)], 1),
         ("six rims", [a, b, c, minus(a), minus(b), minus(c)].map(|d| (d, 4.4, true)).to_vec(), 5),
+        // #38773: about the axis through a point of the second rim, the first runs through it too.
+        ("two rims straight across from each other, and one beside them", vec![(y, 4.0, true), (down, 4.0, true), (left, 4.0, true)], 2),
     ] {
         let mut asm = sphere_between_rims(&rims);
         let before = asm.faces[0].loops.clone();
