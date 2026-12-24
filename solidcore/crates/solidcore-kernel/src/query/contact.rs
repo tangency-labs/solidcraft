@@ -1341,18 +1341,30 @@ pub fn solid_gap(
     b: &mut Brep,
     placement: &GapPlacement,
 ) -> Result<Contact> {
+    // The box used to cull rays during containment must come from the solid too.
+    let locks = (a.locked_bounding_box(), b.locked_bounding_box());
+    a.set_locked_bounding_box(None);
+    b.set_locked_bounding_box(None);
+    let result = solid_gap_unlocked(k, a, b, placement);
+    a.set_locked_bounding_box(locks.0);
+    b.set_locked_bounding_box(locks.1);
+    result
+}
+
+fn solid_gap_unlocked(
+    k: &Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    placement: &GapPlacement,
+) -> Result<Contact> {
     let (width, cutoff) = (placement.width, placement.cutoff);
     let beyond = |lower| placement.world_lower(lower) > placement.world_cutoff;
     k.check_cancelled(SOLID_GAP)?;
     let _exact = NetScope::exact(k);
     // The face boxes used to choose an origin can miss the interior of a
     // ruled face. Only the enclosing ray boxes can rule out containment.
-    let enclosing = |body: &mut Brep| -> Result<_> {
-        let locked = body.locked_bounding_box();
-        body.set_locked_bounding_box(None);
-        let b = brep_ray_box(k, body);
-        body.set_locked_bounding_box(locked);
-        let b = b?;
+    let enclosing = |body: &Brep| -> Result<_> {
+        let b = brep_ray_box(k, body)?;
         Ok((b.min(), b.max()))
     };
     let (a_box, b_box) = (enclosing(a)?, enclosing(b)?);
@@ -3681,7 +3693,7 @@ mod tests {
     fn a_gap_ignores_locked_boxes_and_preserves_the_lock() {
         let mut k = Kernel::default();
         let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
-        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut b = create_box(&mut k, Point3::new(3.0, 3.0, 3.0), 4.0, 4.0, 4.0).unwrap();
         let locked = crate::geom::extent3d::Extent3d::from_points(
             Point3::new(100.0, 0.0, 0.0),
             Point3::new(110.0, 10.0, 10.0),
