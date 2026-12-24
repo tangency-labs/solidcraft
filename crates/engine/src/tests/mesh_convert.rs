@@ -2295,3 +2295,35 @@ fn a_sketch_on_a_folded_mesh_converted_by_0_69_1_stays_on_its_face() {
         }
     }
 }
+
+/// `folded-pyramid-post-side-0.69.1.sc` and `folded-pyramid-post-base-0.69.1.sc`, saved by the
+/// 0.69.1 release CLI: the same pyramid (60 mm³) with a 0.8 x 0.8 post from 2 mm below its base to
+/// 8 mm up through one side, a shell of its own listed first in the mesh. 0.69.1 kept the two as
+/// overlapping shells of 12 faces. A 0.2 x 0.2 x 1 block stands on that side, or on the folded base,
+/// at the point of its plane nearest the origin, where the sketch has its own. Rebuilt, the parts are
+/// one solid: the pyramid's 5 faces, the post's two ends and its four walls in two pieces each, 15.
+/// The side is 24x + 15y + 10z = 240 (its normal 901^½ long), so the post's axis (5.6, 5) leaves the
+/// pyramid at z = 3.06 and they share 0.64 · 3.06 mm³. The block is where it was, its centre 0.5 mm
+/// out from that point along the face's normal.
+#[test]
+fn a_sketch_on_a_folded_mesh_united_with_a_post_stays_on_its_face() {
+    let side = Vec3::new(24., 15., 10.) * (240. / 901. + 0.5 / 901f64.sqrt());
+    for (file, centre) in [("folded-pyramid-post-side-0.69.1.sc", side), ("folded-pyramid-post-base-0.69.1.sc", Vec3::new(0., 0., -0.5))] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let _ = opened.settle_recheck(true);
+        run(&mut opened, "edit.undo", json!({}));
+        assert_no_errors(&opened);
+        let m = run(&mut opened, "inspect.measure", json!({}));
+        let body = |name: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{file}: {m}"));
+        let united = body("pfirst");
+        assert_eq!(united["faces"], 15, "{file}: {united}");
+        assert!(rel(united["volume_mm3"].as_f64().unwrap(), 60. + 0.64 * (10. - 3.06)) < 1e-9, "{file}: {united}");
+        let block = body("Body1");
+        assert!(rel(block["volume_mm3"].as_f64().unwrap(), 0.04) < 1e-9, "{file}: {block}");
+        for (at, expected) in block["center_of_mass"].as_array().unwrap().iter().zip([centre.x, centre.y, centre.z]) {
+            assert!((at.as_f64().unwrap() - expected).abs() < 1e-9, "{file}: {block}");
+        }
+    }
+}
