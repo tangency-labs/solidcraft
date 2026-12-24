@@ -1479,6 +1479,40 @@ fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
     }
 }
 
+/// #29481: a block 60 x 40 x 30 with a notch 15 wide, 15 tall and 2 deep cut in its side, the
+/// inside edge under the notch's ceiling chamfered wider than that ceiling is deep: by 2.5, and by
+/// two distances. The chamfer is clipped at the block's side, and the whole body then forgot where
+/// its faces came from: Create Sketch on the notch's faces and the chamfer was refused, "this face
+/// can't keep an attachment". Every flat face takes an attached sketch now: the block's six, the
+/// notch's back, floor and two ends, and the chamfer. The chamfer adds, over the notch's 15, its
+/// triangle less the part past the block's side: `2.5^2 / 2 - 0.5^2 / 2 = 3` by 2.5.
+#[test]
+fn every_flat_face_takes_a_sketch_after_a_chamfer_wider_than_the_face_beside_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-29481-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (label, sizes) in [("equal", json!({"distance": 2.5})), ("two", json!({"distance": 2.5, "distance2": 4}))] {
+        let mut s = Session::default();
+        let block = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": block, "distance": 30, "body_name": "Part"}));
+        let notch = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 38], "p1": [35, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": notch, "distance": 15, "operation": "cut", "targets": ["Part"]}));
+        let mut chamfer = json!({"edges": [[27.5, 38, 20]]});
+        chamfer.as_object_mut().unwrap().extend(sizes.as_object().unwrap().clone());
+        run(&mut s, "solid.chamfer", chamfer);
+        assert!(timeline_errors(&s).is_empty(), "{label}: {:?}", timeline_errors(&s));
+        if label == "equal" {
+            let (got, want) = (exact_volume(&s, "Part"), 60.0 * 40.0 * 30.0 - 15.0 * 15.0 * 2.0 + 15.0 * 3.0);
+            assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+        }
+        assert_eq!(sketch_and_extrude_on_every_flat_face(&s, &dir, label), 11, "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Refs #2351: after a boss splits the ring boundary, picks at other azimuths
 /// must still find the same planar annulus (the comment's #4732 construction).
 #[test]

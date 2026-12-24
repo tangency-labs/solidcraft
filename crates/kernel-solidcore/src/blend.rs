@@ -790,16 +790,21 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     let rec = Faces::of(body)?;
     let steps = CarryOn { body, faces: Some((&rec, e)) };
     let lost = std::cell::RefCell::new(None);
-    let blend = |carried: &Body| {
-        blend(carried).inspect_err(|e| {
+    let blend = |carried: &Traced| {
+        carried.blended(&[pick], &picked, &blend).inspect_err(|e| {
             let code = crate::failure::code_for(e);
             if code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
                 lost.borrow_mut().get_or_insert_with(|| (e.clone(), code));
             }
         })
     };
-    match solidcore_ops::carry_on(&steps, body, &found, body.size(), blend) {
-        Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
+    match solidcore_ops::carry_on(&steps, &Traced::asked(body), &found, body.size(), blend) {
+        // The union of the body and the added material says it in one step; the fallback route's
+        // last step has no body operand, so there it is the steps' composed.
+        Ok(Some(c)) => {
+            let from = if c.history { c.body.body.history().cloned() } else { c.body.from };
+            Ok(Some(over_body_alone(c.body.body, from, body, &picked)))
+        }
         Ok(None) => lost.into_inner().map_or(Ok(None), |(e, code)| Err(crate::failure::remember(e, code))),
         Err(f) => Err(carried_on_failure(failed_step(f))),
     }
@@ -834,8 +839,9 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     if picks.len() < 2 {
         return Ok(None);
     }
-    let Ok((mut picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
+    let Ok((at, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
     // several picks along one edge are that edge once
+    let mut picked = at.clone();
     picked.sort_unstable();
     picked.dedup();
     let Some(&first) = picked.first() else { return Ok(None) };
@@ -844,10 +850,71 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
     let steps = CarryOn { body, faces: Some((&rec, first)) };
-    match solidcore_ops::carry_on_loop(&steps, body, &plan, body.size(), blend) {
-        Ok(Some(b)) => Ok(Some(b.without_history())),
+    let blend = |carried: &Traced| carried.blended(picks, &at, &blend);
+    match solidcore_ops::carry_on_loop(&steps, &Traced::asked(body), &plan, body.size(), blend) {
+        Ok(Some(b)) => Ok(Some(over_body_alone(b.body, b.from, body, &picked))),
         Ok(None) => Ok(None),
         Err(f) => Err(carried_on_failure(failed_step(f))),
+    }
+}
+
+/// A body one of [`CarryOn`]'s steps made, with where its faces and edges came from: a history
+/// over the body the blend was asked on (operand 0) and everything the recipe made of its own, its
+/// slabs, boxes and prisms, as one operand after it ([`Traced::MADE`]). Each step's own history
+/// is over that step's operands alone, so the steps' are composed as they run. `None` where a
+/// step reported no history or its lineage cannot be expressed: never a guess.
+struct Traced {
+    body: Body,
+    from: Option<crate::history::History>,
+}
+
+impl Traced {
+    /// The operand that stands for what the recipe made of its own.
+    const MADE: usize = 1;
+
+    /// The body the blend was asked on.
+    fn asked(body: &Body) -> Traced {
+        Traced { from: crate::boolean_record::kept(body, 0, 2), body: body.clone() }
+    }
+
+    /// A body the recipe made of its own. Which of its faces is which never matters, only that
+    /// none is the asked body's.
+    fn made(body: Body) -> Traced {
+        use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, FaceProv, History};
+        let mut from = History::identity(&body);
+        from.operands = 2;
+        from.faces.fill(FaceProv { origins: vec![FaceOrigin::Face { operand: Traced::MADE, face: 0 }], change: Change::Generated });
+        for e in &mut from.edges {
+            e.origins = vec![EdgeOrigin::Edge { operand: Traced::MADE, edge: 0 }];
+        }
+        Traced { body, from: Some(from) }
+    }
+
+    /// `blend` of the edges `picks` take on this body, which on the asked body are `edges`, one a
+    /// pick. An edge the recipe cut again on this body is a new one by its history, but the same
+    /// picks take it, so what the blend makes of it is made of the asked body's edge.
+    fn blended(&self, picks: &[Vec3], edges: &[usize], blend: impl Fn(&Body) -> Result<Body>) -> Result<Traced> {
+        use crate::history::EdgeOrigin;
+        let body = blend(&self.body)?;
+        let from = body.history().and_then(|h| {
+            let mut before = self.from.clone()?;
+            let (here, _) = crate::blend_smlib::picked_edges(&self.body, picks).ok()?;
+            if here.len() != edges.len() {
+                return None;
+            }
+            for &e in &here {
+                before.edges.get_mut(e)?.origins.clear();
+            }
+            for (&e, &edge) in here.iter().zip(edges) {
+                let origin = EdgeOrigin::Edge { operand: 0, edge };
+                let origins = &mut before.edges.get_mut(e)?.origins;
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+            crate::boolean_record::composed(h.clone().substituted(0, &before))
+        });
+        Ok(Traced { body, from })
     }
 }
 
@@ -860,31 +927,37 @@ struct CarryOn<'a> {
 }
 
 impl solidcore_ops::CarryOnOps for CarryOn<'_> {
-    type Body = Body;
+    type Body = Traced;
     type Error = KernelError;
 
-    fn extrude(&self, plane: &solidcore_record::Plane, regions: &[solidcore_record::Region2], from: f64, to: f64) -> Result<Vec<Body>> {
-        crate::build::extrude(plane, regions, from, to)
+    fn extrude(&self, plane: &solidcore_record::Plane, regions: &[solidcore_record::Region2], from: f64, to: f64) -> Result<Vec<Traced>> {
+        Ok(crate::build::extrude(plane, regions, from, to)?.into_iter().map(Traced::made).collect())
     }
 
-    fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
-        crate::build::cylinder(base, axis, radius, height)
+    fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Traced> {
+        crate::build::cylinder(base, axis, radius, height).map(Traced::made)
     }
 
-    fn box_solid(&self, min: Vec3, max: Vec3) -> Result<Body> {
-        crate::box_solid(min, max)
+    fn box_solid(&self, min: Vec3, max: Vec3) -> Result<Traced> {
+        crate::box_solid(min, max).map(Traced::made)
     }
 
-    fn boolean(&self, a: &Body, b: &Body, op: solidcore_ops::CarryOnBool) -> Result<Option<Body>> {
+    fn boolean(&self, a: &Traced, b: &Traced, op: solidcore_ops::CarryOnBool) -> Result<Option<Traced>> {
         let op = match op {
             solidcore_ops::CarryOnBool::Union => crate::BoolOp::Union,
             solidcore_ops::CarryOnBool::Cut => crate::BoolOp::Cut,
             solidcore_ops::CarryOnBool::Intersect => crate::BoolOp::Intersect,
         };
-        crate::boolean(a, b, op)
+        Ok(crate::boolean(&a.body, &b.body, op)?.map(|body| {
+            let from = match (body.history(), &a.from, &b.from) {
+                (Some(h), Some(a), Some(b)) => crate::boolean_record::composed(h.clone().over(&[a, b])),
+                _ => None,
+            };
+            Traced { body, from }
+        }))
     }
 
-    fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
+    fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Traced, solidcore_ops::Raised)> {
         let (rec, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
         let raised = match self.body.ops_body() {
             Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked),
@@ -902,7 +975,7 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         };
         if raised.rims.is_empty() {
             // the face itself, by its index, for its sheet
-            return Ok((crate::surfaces::taken(self.body, &rec.rec, &[(c.face, false)])?, raised));
+            return Ok((Traced::made(crate::surfaces::taken(self.body, &rec.rec, &[(c.face, false)])?), raised));
         }
         let mut whole = Brep::clone(&rec.rec);
         if let Some(f) = whole.faces.get_mut(c.face) {
@@ -911,49 +984,51 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
                 solidcore_record::brep::Loop::Vertex { .. } => true,
             });
         }
-        Ok((crate::surfaces::taken(self.body, &whole, &[(c.face, false)])?, raised))
+        Ok((Traced::made(crate::surfaces::taken(self.body, &whole, &[(c.face, false)])?), raised))
     }
 
-    fn pieces(&self, b: &Body) -> Result<Vec<Body>> {
-        b.lumps()
+    fn pieces(&self, b: &Traced) -> Result<Vec<Traced>> {
+        // Only ever cut away, so where their faces came from is not worked out.
+        Ok(b.body.lumps()?.into_iter().map(|body| Traced { body, from: None }).collect())
     }
 
-    fn faces_sheet(&self, faces: &[usize]) -> Result<Body> {
+    fn faces_sheet(&self, faces: &[usize]) -> Result<Traced> {
         let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
         // the faces themselves, by their indices, for one sheet
         let picked: Vec<(usize, bool)> = faces.iter().map(|&f| (f, false)).collect();
-        crate::surfaces::taken(self.body, &rec.rec, &picked)
+        crate::surfaces::taken(self.body, &rec.rec, &picked).map(Traced::made)
     }
 
-    fn thicken_both_sides(&self, sheet: &Body, thickness: f64) -> Result<Body> {
-        crate::thicken(sheet, thickness, true)
+    fn thicken_both_sides(&self, sheet: &Traced, thickness: f64) -> Result<Traced> {
+        crate::thicken(&sheet.body, thickness, true).map(Traced::made)
     }
 
-    fn exact_bounds(&self, b: &Body) -> Result<solidcraft_geom::Aabb3> {
-        b.exact_bounds()
+    fn exact_bounds(&self, b: &Traced) -> Result<solidcraft_geom::Aabb3> {
+        b.body.exact_bounds()
     }
 
-    fn volume(&self, b: &Body) -> Result<f64> {
-        crate::measure(b).map(|m| m.volume)
+    fn volume(&self, b: &Traced) -> Result<f64> {
+        crate::measure(&b.body).map(|m| m.volume)
     }
 
-    fn closed(&self, b: Body) -> Result<Body> {
-        closed(self.body, b)
+    fn closed(&self, b: Traced) -> Result<Traced> {
+        Ok(Traced { body: closed(self.body, b.body)?, from: b.from })
     }
 
-    fn rolled_off_other_face(&self, c: &solidcore_ops::CarriedFace, carried: &Body, rounded: &Body) -> Result<bool> {
+    fn rolled_off_other_face(&self, c: &solidcore_ops::CarriedFace, carried: &Traced, rounded: &Traced) -> Result<bool> {
         let Some((rec, e)) = self.faces else { return Ok(false) };
-        rolled_off_other_face(self.body, rec, e, c.face, carried, rounded, c.along)
+        rolled_off_other_face(self.body, rec, e, c.face, &carried.body, &rounded.body, c.along)
     }
 
-    fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Body, history: bool) -> Result<bool> {
+    fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Traced, history: bool) -> Result<bool> {
         if history {
             return Ok(joined
+                .body
                 .history()
                 .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face }))));
         }
         let what = "checking the carried face";
-        let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
+        let jform = joined.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
         solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across).map_err(|err| crate::body::ops_failure(what, err))
     }
 }
@@ -990,9 +1065,9 @@ fn failed_step(f: solidcore_ops::StepFailure<KernelError>) -> FailedStep {
 /// as one column down to the floor, so that each wall is one face from the floor up. This only
 /// sequences the operations. `Ok(None)` where it does not apply, or where the chamfer fails on
 /// the body with the walls carried on: the caller keeps SMLib's refusal. Where the chamfer
-/// builds there but a later step fails, [`KernelError::Failed`] naming that step and why. The
-/// result has no history: its faces come through several booleans, and a guessed history is
-/// never given. Its steps are checked as they are built whatever the evaluation checks.
+/// builds there but a later step fails, [`KernelError::Failed`] naming that step and why. Its
+/// history over `body` is its steps' composed ([`Traced`]). Its steps are checked as they are
+/// built whatever the evaluation checks.
 fn filled_past_rim(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     crate::validation::validating(crate::Validation::EachStep, || filled_past_rim_steps(body, picks, reach, blend)).0
 }
@@ -1017,8 +1092,9 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
     let steps = CarryOn { body, faces: None };
-    solidcore_ops::fill_past_rim(&steps, body, &plan, blend)
-        .map(|joined| joined.map(Body::without_history))
+    let blend = |carried: &Traced| carried.blended(picks, &picked, &blend);
+    solidcore_ops::fill_past_rim(&steps, &Traced::asked(body), &plan, blend)
+        .map(|joined| joined.map(|b| over_body_alone(b.body, b.from, body, &picked)))
         .map_err(|f| filled_past_rim_failure(failed_step(f)))
 }
 
@@ -1040,51 +1116,67 @@ pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec
     crate::blend_smlib::fillet_setback(body, edges, radius, setbacks).and_then(|b| closed(body, b))
 }
 
-/// `joined` (the union of `body` and the material a round of its edge `edge` adds, its history
-/// over those two) with its history over `body` alone, as a fillet reports it: a face or an
-/// edge of the body stays that; a face only the added material brought is made in place of
-/// the edge, and an edge where such a face meets a face of the body is where the edge's round
-/// meets that face. Without a history where the union reported none or the rewritten one does
-/// not describe the body: a result is never given a guessed history.
-fn over_body_alone(joined: Body, body: &Body, edge: usize) -> Body {
+/// `joined` (`body` with the material a blend of its edges `edges` adds) with its history over
+/// `body` alone, as a fillet reports it, from `union`, its history over `body` and the added
+/// material: a face or an edge of the body, or a blend of one of its edges, stays that; a face only
+/// the added material brought is made in place of the edge, and an edge where such a face meets a
+/// face of the body is where the edge's round meets that face. Where the blend is of several edges
+/// such a face is of no one of them, and is given no origin. Without a history where `union` is
+/// none or the rewritten one does not describe the body: a result is never given a guessed history.
+fn over_body_alone(joined: Body, union: Option<crate::history::History>, body: &Body, edges: &[usize]) -> Body {
     use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
-    let Some(union) = joined.history().filter(|h| h.operands == 2).cloned() else { return joined.without_history() };
-    let round = FaceOrigin::Edge { operand: 0, edge };
-    // An origin in the body stays; one in the added material is the round.
-    let of_body = |o: &FaceOrigin| match *o {
-        FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } => operand == 0,
-        FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => false,
+    let Some(union) = union.filter(|h| h.operands == 2) else { return joined.without_history() };
+    let round = match edges {
+        [edge, rest @ ..] if rest.iter().all(|e| e == edge) => Some(FaceOrigin::Edge { operand: 0, edge: *edge }),
+        _ => None,
     };
-    let faces = union
+    // What a face came from over the body alone: its origins in the body, where it has any (a face
+    // of the body the added material's face was joined to is that face, grown), else the blend.
+    let over_body = |origins: &[FaceOrigin]| -> Vec<FaceOrigin> {
+        let of_body = |o: &&FaceOrigin| match **o {
+            FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } => operand == 0,
+            FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => false,
+        };
+        let own: Vec<FaceOrigin> = origins.iter().filter(of_body).copied().collect();
+        if own.is_empty() { round.into_iter().collect() } else { own }
+    };
+    let faces: Vec<FaceProv> = union
         .faces
         .iter()
         .map(|f| {
-            let origins: Vec<FaceOrigin> = f.origins.iter().filter(|o| of_body(o)).copied().collect();
-            if origins.is_empty() {
-                return FaceProv { origins: vec![round], change: Change::Generated };
-            }
-            // A face of the body the added material's face was joined to is that face, grown.
-            let change = if f.change == Change::Merged && origins.len() == 1 { Change::Modified } else { f.change };
+            let origins = over_body(&f.origins);
+            let change = match f.change {
+                _ if !origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })) => Change::Generated,
+                Change::Merged if origins.len() == 1 => Change::Modified,
+                change => change,
+            };
             FaceProv { origins, change }
         })
         .collect();
-    let side = |s: &Side| Side::new(s.origins().iter().map(|o| if of_body(o) { *o } else { round }));
+    let meet = |a: Option<Side>, b: Option<Side>| match (a, b) {
+        (Some(a), Some(b)) if a != b => Some(EdgeOrigin::meet(a, b)),
+        _ => None,
+    };
     let edges = union
         .edges
         .iter()
         .map(|e| {
-            let origins = e
+            let mut origins: Vec<EdgeOrigin> = e
                 .origins
                 .iter()
                 .filter_map(|o| match o {
                     EdgeOrigin::Edge { operand: 0, .. } => Some(o.clone()),
                     EdgeOrigin::Edge { .. } => None,
-                    EdgeOrigin::Meet { a, b } => match (side(a), side(b)) {
-                        (Some(a), Some(b)) if a != b => Some(EdgeOrigin::meet(a, b)),
-                        _ => None,
-                    },
+                    EdgeOrigin::Meet { a, b } => meet(Side::new(over_body(a.origins())), Side::new(over_body(b.origins()))),
                 })
                 .collect();
+            // An edge the added material brought is where the two faces it separates now meet.
+            if origins.is_empty()
+                && let [a, b] = e.faces.as_slice()
+            {
+                let side = |f: usize| faces.get(f).and_then(|f| Side::new(f.origins.iter().copied()));
+                origins.extend(meet(side(*a), side(*b)));
+            }
             EdgeProv { faces: e.faces.clone(), origins }
         })
         .collect();
@@ -2853,6 +2945,14 @@ mod tests {
         assert!(m.bbox.min.dist(before.bbox.min) < 1e-6 && m.bbox.max.dist(before.bbox.max) < 1e-6, "{:?}", m.bbox);
         let valid = crate::validity(&rounded);
         assert!(valid.ok(), "{valid:?}");
+        assert_faces_known("D boss", &body, &rounded, &picks, 4.0 * 2.0_f64.sqrt(), 4.04);
+        // Its history: the faces of no one edge are the two flat ones that cut the round off where
+        // the block's front turns into its rounds, 6.5 from either side.
+        let h = rounded.history().unwrap();
+        let mut ends: Vec<f64> =
+            (0..rounded.face_count()).filter(|&f| h.faces[f].origins.is_empty()).map(|f| rounded.planar_face(f).unwrap().origin.z).collect();
+        ends.sort_by(f64::total_cmp);
+        assert!(ends.len() == 2 && (ends[0] - 6.5).abs() < 1e-9 && (ends[1] - 40.5).abs() < 1e-9, "{ends:?}");
     }
 
     /// The rim of a slot whose end arcs come within 1.14 mm of the plate's side (#33563): its
@@ -3215,6 +3315,161 @@ mod tests {
         let added = m.volume - crate::measure(&body).unwrap().volume;
         assert!(m.shells == 1 && added > 0.0 && added < 2.0 * length * d * d / 2.0, "added {added}");
         assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
+    }
+
+    /// `out`, `body` blended at `picks`, says where each of its faces and edges came from, and
+    /// that is so: every origin holds against the geometry of `body` (a face made of an edge
+    /// within `made` of it, a face grown over the blend's room within `grown` of what it was), the
+    /// faces made of an edge are made of the picked edges and of no other, all of them, and every
+    /// other face is of the body's faces, a flat one still in the plane it was in. Where several
+    /// edges are blended at once, a face that cuts the blend off where the body has none to carry
+    /// on is of no one edge, and may have no origin.
+    fn assert_faces_known(case: &str, body: &Body, out: &Body, picks: &[Vec3], made: f64, grown: f64) {
+        use crate::boolean_record::tests::{Reach, checked};
+        use crate::history::FaceOrigin;
+        assert!(out.history().is_some(), "{case}: no history");
+        let h = checked(out, &[body], 0.01, Reach { made, moved: grown }, &|_| picks.len() > 1);
+        let (picked, _) = crate::blend_smlib::picked_edges(body, picks).unwrap();
+        let mut blended = BTreeSet::new();
+        for (i, f) in h.faces.iter().enumerate() {
+            for o in &f.origins {
+                match *o {
+                    FaceOrigin::Edge { operand: 0, edge } => {
+                        blended.insert(edge);
+                        assert!(f.origins.iter().all(|o| matches!(o, FaceOrigin::Edge { .. })), "{case}: face {i} {f:?}");
+                    }
+                    FaceOrigin::Face { operand: 0, face } => {
+                        let (now, was) = (&out.record().faces[i].surface, &body.record().faces[face].surface);
+                        if let (Surface::Plane { .. }, Surface::Plane { .. }) = (now, was) {
+                            let (now, was) = (out.planar_face(i).unwrap(), body.planar_face(face).unwrap());
+                            let (n, m) = (now.x.cross(now.y), was.x.cross(was.y));
+                            assert!(n.cross(m).length() < 1e-9 && (now.origin - was.origin).dot(m).abs() < 1e-6, "{case}: face {i} {f:?}");
+                        }
+                    }
+                    _ => panic!("{case}: face {i} {f:?}"),
+                }
+            }
+        }
+        assert_eq!(blended, picked.into_iter().collect(), "{case}: the edges blended");
+    }
+
+    /// A 60 x 40 x 30 block with a notch `deep` deep, 15 wide and 15 tall in its side y = 40, and
+    /// the middle of the edge along the notch's back under its ceiling.
+    fn notched_block(deep: f64) -> (Body, Vec3) {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 30.0)).unwrap();
+        let notch = crate::box_solid(Vec3::new(20.0, 40.0 - deep, 5.0), Vec3::new(35.0, 50.0, 20.0)).unwrap();
+        (crate::boolean(&block, &notch, crate::BoolOp::Cut).unwrap().unwrap(), Vec3::new(27.5, 40.0 - deep, 20.0))
+    }
+
+    /// #29481: a chamfer of an inside edge wider than the face beside it (the ceiling of a notch
+    /// 2 deep) is clipped at the block's side, and said where none of its faces came from, so
+    /// none of them could keep a sketch. Now each is the block's face it was, or the chamfer of
+    /// the picked edge, as for a chamfer that fits (1.5). By `d` down the notch's back and `e`
+    /// along its ceiling the section is the triangle `d e / 2`, less, past the side, the one it is
+    /// similar to by `(e - 2) / e`, over the notch's 15. The ceiling is covered and the chamfer is
+    /// new, so there are as many faces as before.
+    #[test]
+    fn a_chamfer_wider_than_the_face_beside_it_keeps_where_every_face_came_from() {
+        use crate::history::FaceOrigin;
+        let (body, pick) = notched_block(2.0);
+        let before = crate::measure(&body).unwrap().volume;
+        assert!((before - (72_000.0 - 450.0)).abs() < 1e-6, "{before}");
+        let section = |d: f64, e: f64| d * e / 2.0 * (1.0 - ((e - 2.0).max(0.0) / e).det_powi(2));
+        let mut cases = vec![(1.5, 1.5, chamfer_carrying_face(&body, &[pick], 1.5).unwrap())];
+        for d in [2.5, 4.0] {
+            assert!(chamfer(&body, &[pick], d).is_err(), "{d} fits");
+            cases.push((d, d, chamfer_carrying_face(&body, &[pick], d).unwrap()));
+        }
+        // By two distances: which of the two runs along the ceiling is the kernel's choice, and
+        // `flip` takes the other.
+        let two = [false, true].map(|flip| chamfer_sides_carrying_face(&body, &[pick], 2.5, ChamferSide::Distance(4.0), flip).unwrap());
+        let added = |b: &Body| crate::measure(b).unwrap().volume - before;
+        let ceiling_long = added(&two[0]) < added(&two[1]);
+        for (out, long) in two.into_iter().zip([ceiling_long, !ceiling_long]) {
+            let (d, e) = if long { (2.5, 4.0) } else { (4.0, 2.5) };
+            cases.push((d, e, out));
+        }
+        for (d, e, out) in &cases {
+            let case = format!("{d} by {e}");
+            assert!(out.validity().is_empty(), "{case}: {:?}", out.validity());
+            let want = 15.0 * section(*d, *e);
+            assert!((added(out) - want).abs() < 1e-6, "{case}: added {}, want {want}", added(out));
+            assert_eq!(out.face_count(), if *e > 2.0 { body.face_count() } else { body.face_count() + 1 }, "{case}");
+            assert_faces_known(&case, &body, out, &[pick], d.max(*e), d.max(*e));
+            // every face of the block but the covered ceiling is still there, each once
+            let h = out.history().unwrap();
+            let of = |f: usize| h.faces.iter().filter(|p| p.origins.contains(&FaceOrigin::Face { operand: 0, face: f })).count();
+            let gone: Vec<usize> = (0..body.face_count()).filter(|&f| of(f) == 0).collect();
+            assert!((0..body.face_count()).all(|f| of(f) <= 1), "{case}");
+            assert_eq!(gone.len(), usize::from(*e > 2.0), "{case}: {gone:?}");
+            for f in gone {
+                let plane = body.planar_face(f).unwrap();
+                assert!((plane.origin.z - 20.0).abs() < 1e-9 && plane.x.cross(plane.y).z.abs() > 1.0 - 1e-9, "{case}: {plane:?} is gone");
+            }
+        }
+    }
+
+    /// The same of several edges in one chamfer, each face made of its own edge: the four edges
+    /// round a racetrack pocket's floor, one circle round a round pocket's, both floor edges of a
+    /// slot through a cylinder, and two edges of one notch that meet in its corner.
+    #[test]
+    fn a_chamfer_of_several_edges_past_their_rims_keeps_which_edge_made_each_face() {
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let pocketed = |segs: Vec<Seg2>| {
+            let plate = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 60.0, 10.0)).unwrap();
+            let pocket = crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 9.5, 11.0).unwrap().pop().unwrap();
+            cut(&plate, &pocket)
+        };
+        let track = pocketed(vec![
+            Seg2::Line { a: Vec2::new(20.0, 9.0), b: Vec2::new(40.0, 9.0) },
+            Seg2::Arc { center: Vec2::new(40.0, 15.0), radius: 6.0, start: -std::f64::consts::FRAC_PI_2, sweep: PI },
+            Seg2::Line { a: Vec2::new(40.0, 21.0), b: Vec2::new(20.0, 21.0) },
+            Seg2::Arc { center: Vec2::new(20.0, 15.0), radius: 6.0, start: std::f64::consts::FRAC_PI_2, sweep: PI },
+        ]);
+        let round = pocketed(vec![Seg2::Arc { center: Vec2::new(30.0, 30.0), radius: 20.0, start: std::f64::consts::FRAC_PI_4, sweep: 2.0 * PI }]);
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let slotted = cut(&rod, &crate::box_solid(Vec3::new(9.5, -2.0, -1.0), Vec3::new(11.0, 2.0, 21.0)).unwrap());
+        let (notched, under) = notched_block(2.0);
+        let cases = [
+            (
+                "racetrack",
+                track,
+                vec![Vec3::new(30.0, 9.0, 9.5), Vec3::new(46.0, 15.0, 9.5), Vec3::new(30.0, 21.0, 9.5), Vec3::new(14.0, 15.0, 9.5)],
+                1.0,
+            ),
+            ("round pocket", round, vec![Vec3::new(50.0, 30.0, 9.5)], 1.0),
+            ("slot", slotted, vec![Vec3::new(9.5, -2.0, 10.0), Vec3::new(9.5, 2.0, 10.0)], 0.5),
+            ("notch corner", notched, vec![under, Vec3::new(20.0, 38.0, 12.5)], 2.5),
+        ];
+        for (case, body, picks, d) in &cases {
+            assert!(chamfer(body, picks, *d).is_err(), "{case} fits");
+            let out = chamfer_carrying_face(body, picks, *d).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_faces_known(case, body, &out, picks, d * 2.0_f64.sqrt(), d * 2.0_f64.sqrt());
+            if *case == "notch corner" {
+                continue; // by two distances the kernel makes one face of both edges at such a corner, past the rims or not
+            }
+            let sides = chamfer_sides_carrying_face(body, picks, 0.8 * d, ChamferSide::Distance(*d), false).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_faces_known(&format!("{case} by sides"), body, &sides, picks, d * 2.0_f64.sqrt(), d * 2.0_f64.sqrt());
+        }
+    }
+
+    /// A round of the edge a ledge makes with a wall it stands out of, 0.004 wider than the ledge:
+    /// what it adds past the ledge's face is thinner than a boolean takes on its own, so the
+    /// round is built by cutting the rest away from the rounded body, and its faces still say
+    /// where they came from. Its material is its section `r^2 (1 - pi/4)` over the ledge's 20:
+    /// what is cut off past the ledge stands under `0.004^2 / 2r` tall, 1e-7 of that section.
+    #[test]
+    fn a_round_hardly_wider_than_its_ledge_keeps_where_every_face_came_from() {
+        let wall = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+        let ledge = crate::box_solid(Vec3::new(-2.496, 10.0, 1.5), Vec3::new(5.0, 30.0, 16.8)).unwrap();
+        let body = crate::boolean(&wall, &ledge, crate::BoolOp::Union).unwrap().unwrap();
+        let (pick, r) = (Vec3::new(0.0, 20.0, 16.8), 2.5);
+        assert!(fillet(&body, &[pick], r).is_err());
+        let (out, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty() && out.validity().is_empty(), "{:?}", out.validity());
+        let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+        assert!((added - 20.0 * r * r * (1.0 - PI / 4.0)).abs() < 1e-5, "{added}");
+        assert_faces_known("ledge", &body, &out, &[pick], r, 1.01 * r);
     }
 
     /// The carried-on sequence checks each step as it is built, whatever the evaluation around it
