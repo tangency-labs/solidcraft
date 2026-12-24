@@ -1099,6 +1099,19 @@ fn a_query_tells_the_placements_of_a_part_apart() {
     }
     let all = run(&mut s, "annotation.query", json!({"plane": plane, "members": true}));
     assert_eq!(all["items"][0]["targets"][0]["path"], json!([second]), "{all}");
+    // A tolerance put on the first placement by its path isn't on the second, though the first is also
+    // where the part is without a path.
+    let on = json!({"face": {"point": [44, 25, 6], "path": [first]}});
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": on, "at": [60, 40], "characteristic": "cylindricity", "tolerance_mm": 0.1}),
+    )["id"]
+        .clone();
+    for (on, found) in [(on, 1), (json!({"face": [44, 25, 6]}), 1), (json!({"face": {"point": [244, 25, 6], "path": [second]}}), 0)] {
+        assert_eq!(run(&mut s, "annotation.query", json!({"on": on, "kind": "frame"}))["total"], found, "{on}");
+    }
+    run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
 
     run(&mut s, "component.delete", json!({"component": part["component"]}));
     let lost = run(&mut s, "annotation.query", json!({"status": "lost"}));
@@ -1106,6 +1119,38 @@ fn a_query_tells_the_placements_of_a_part_apart() {
     assert_eq!(run(&mut s, "annotation.check", json!({}))["counts"], json!([{"kind": "lost", "count": 2}]));
     let listed = run(&mut s, "annotation.list", json!({}));
     assert!(listed["items"].as_array().unwrap().iter().all(|i| i["status"] == "lost"), "{listed}");
+}
+
+/// #36555: a later step that cuts a rim or a face in pieces doesn't hide what was saved on it: each
+/// piece asks about the whole, whether the dimension still reads (a cut that only touches the rim) or
+/// is lost with it (a slot across the hole).
+#[test]
+fn a_query_finds_what_was_saved_on_a_rim_and_a_face_that_a_later_step_cut_in_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
+    let round = |x: i32, z: i32, radius: i32, height: i32, name: &str| json!({"base": [x, 25, z], "axis": "Z", "radius": radius, "height": height, "operation": "cut", "targets": ["Plate"], "name": name});
+    run(&mut s, "solid.cylinder", round(40, -1, 8, 14, "Bore"));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [48, 25, 12], "body": "Plate"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [20, 60]}));
+    let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [70, 10, 12]}, "at": [0, -10]}))["id"].clone();
+    let (size, datum) = ([format!("dimension/{plane}/k1")], [format!("datum/{datum}")]);
+    let asked = |s: &mut Session, on: Value| run(s, "annotation.query", json!({"on": on}));
+
+    // A pocket whose round side only touches the bore puts a corner on the rim.
+    run(&mut s, "solid.cylinder", round(52, 10, 4, 5, "Touch"));
+    for on in [json!({"face": [40, 33, 6]}), json!({"edge": [40, 33, 12]})] {
+        let found = asked(&mut s, on);
+        assert_eq!((ids(&found), &found["items"][0]["status"]), (size.to_vec(), &json!("ok")), "{found}");
+    }
+    run(&mut s, "timeline.delete", json!({"feature": "Touch"}));
+
+    let slot = json!({"corner": [36, -1, 8], "length": 8, "width": 52, "height": 5, "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.box", slot);
+    for (on, wanted) in [([48, 25, 6], &size), ([70, 10, 12], &datum), ([10, 10, 12], &datum)] {
+        let found = asked(&mut s, json!({"face": on}));
+        assert_eq!((&ids(&found)[..], &found["items"][0]["status"]), (&wanted[..], &json!("lost")), "{on:?}: {found}");
+    }
 }
 
 /// #36555: with one of its two ends gone a dimension keeps the number it was saved with, and never

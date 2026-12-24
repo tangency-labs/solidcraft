@@ -235,7 +235,8 @@ again. It holds inside one design.
 An entry whose face or edge is gone stays in the answer, with its `status` and the findings
 of `annotation.check`. `suppressed` means that a suppressed or rolled back step made it, so it
 comes back with the step, and `lost` that the model no longer has it. Its number is then the one
-it was saved with, however the rest of the model changes.
+it was saved with, however the rest of the model changes. Where a later step cut the face or edge in
+pieces, asking for any piece finds what was saved on the whole.
 
 The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window
 shows. A dimension's `upper` and `lower` are worked out from its tolerance, but not yet for a fit

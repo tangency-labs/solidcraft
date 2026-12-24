@@ -218,7 +218,7 @@ impl Asked {
         // What the model no longer has may be asked for without saying which placement it was on.
         let here = reference.path.is_empty() || reference.path == self.path || (gone && self.path.is_empty());
         let named = here && same_edge(&reference.name, &self.name) && self.body.as_ref().is_none_or(|b| *b == reference.body);
-        named || (!gone && part(s, reference).is_some_and(|p| self.has(&p, &reference.path)))
+        named || (!gone && parts(s, reference).iter().any(|part| self.has(part, &reference.path)))
     }
 
     /// Whether `part`, saved for the placement `path`, is asked about. One saved without a placement
@@ -239,17 +239,17 @@ impl Asked {
     }
 }
 
-/// The face or edge of the model `reference` finds now. None for a corner, which is no part of a face
-/// or an edge.
-fn part(s: &Session, reference: &ReferenceResult) -> Option<ReferencePart> {
-    let origin_feature = s.model.state().body(&reference.body)?.feature;
+/// The face or edge of the model `reference` finds now, or the pieces a later step cut it into: what
+/// is saved on it is lost then, and is still asked about with each piece. None for a corner, which is
+/// no part of a face or an edge.
+fn parts(s: &Session, reference: &ReferenceResult) -> Vec<ReferencePart> {
+    let Some(origin_feature) = s.model.state().body(&reference.body).map(|b| b.feature) else { return Vec::new() };
     let (body, name, path) = (reference.body.clone(), reference.name.clone(), reference.path.clone());
-    let found = match reference.kind.as_str() {
-        "face" => s.doc.reference_shape(&s.model, Reference::Face(&ModelFace { body, origin_feature, name, path })),
-        "edge" => s.doc.reference_shape(&s.model, Reference::Edge(&ModelEdge { body, origin_feature, name, path })),
-        _ => None,
-    };
-    found.map(|(part, _)| part)
+    match reference.kind.as_str() {
+        "face" => s.doc.reference_parts(&s.model, Reference::Face(&ModelFace { body, origin_feature, name, path })),
+        "edge" => s.doc.reference_parts(&s.model, Reference::Edge(&ModelEdge { body, origin_feature, name, path })),
+        _ => Vec::new(),
+    }
 }
 
 /// The feature that made the face or edge called `name`. An edge between two features' faces came

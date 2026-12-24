@@ -115,8 +115,8 @@ pub use crate::model_ref::{
     AngleArm, AxisLine, BodyPoint, Candidate, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection, ModelEdge,
     ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
-use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
-use crate::naming::{face_name_exact, face_names};
+use crate::name_lookup::{BodyEdges, EdgeMatch, edges_between_named_faces, face_has_name, faces_with_stem};
+use crate::naming::{face_name_exact, face_names, strip_piece};
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
 use crate::{
     DocError, Document, MAX_PLACEMENT_DEPTH, Mat, Model, ModelBody, ModelState, Result, apply_point, apply_vector, ids, map_plane, mat_inverse,
@@ -1296,9 +1296,35 @@ impl Document {
         if component == 0 { Vec::new() } else { path.to_vec() }
     }
 
+    /// Every face or edge `reference` finds on `model` (#36555): the one [`Document::reference_shape`]
+    /// gives, or each piece of a face or an edge that later features cut. Only a name without a number
+    /// has pieces, since a numbered one is one piece of several. Empty when nothing is found, and for a
+    /// point.
+    pub fn reference_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        if let Some((part, _)) = self.reference_shape(model, reference) {
+            return vec![part];
+        }
+        let (name, origin_feature, path) = match reference {
+            Reference::Face(face) => (&face.name, face.origin_feature, &face.path),
+            Reference::Edge(edge) => (&edge.name, edge.origin_feature, &edge.path),
+            Reference::Point(_) => return Vec::new(),
+        };
+        let mut lookup = Lookup::new(self, model);
+        let Ok((body, _)) = lookup.body(reference.body(), origin_feature, path) else { return Vec::new() };
+        let Some(b) = lookup.state.bodies.get(body) else { return Vec::new() };
+        let edge = matches!(reference, Reference::Edge(_));
+        let pieces = match edge {
+            true => edges_between_named_faces(b, name),
+            false if strip_piece(name) == name => faces_named(b, name).0,
+            false => Vec::new(),
+        };
+        pieces.into_iter().map(|index| ReferencePart { body, path: self.own_path(b, path), edge, index }).collect()
+    }
+
     /// The faces and edges that stand for the same thing as the one `reference` finds on `model`, that
-    /// one with them (#36555). Someone who asks about a hole's wall also means what is saved on its
-    /// rim, such as its diameter. Read off the body's exact surfaces, curves and topology:
+    /// one with them, or each piece of it (#36555). Someone who asks about a hole's wall also means
+    /// what is saved on its rim, such as its diameter. Read off the body's exact surfaces, curves and
+    /// topology:
     ///
     /// - a cylinder or cone face, with the circles and arcs that bound it (a keyed bore's too);
     /// - a circle or an arc, with the cylinder and cone faces it bounds and their other circles;
@@ -1306,31 +1332,32 @@ impl Document {
     ///   ([`solidcraft_kernel::like_features`]);
     /// - any other face or edge, alone: a hole's rim on a flat face is the hole's, not the face's.
     ///
-    /// Empty when `reference` isn't found as one face or edge, and for a point.
+    /// Empty when `reference` isn't found, and for a point.
     pub fn feature_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
-        let Some((asked, _)) = self.reference_shape(model, reference) else { return Vec::new() };
+        let pieces = self.reference_parts(model, reference);
+        let Some(asked) = pieces.first().cloned() else { return Vec::new() };
         let state = model.state();
-        let Some(b) = state.bodies.get(asked.body) else { return vec![asked] };
+        let Some(b) = state.bodies.get(asked.body) else { return pieces };
+        let picked: BTreeSet<usize> = pieces.iter().map(|piece| piece.index).collect();
         let topology = b.body.topology();
         let circle = |e: &usize| matches!(b.body.edge_curve_kind(*e), EdgeCurveKind::Circle { .. });
         let round =
             |f: &usize| matches!(face_surface_kind(&b.body, *f), FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
         let mut faces: BTreeSet<usize> = match asked.edge {
-            true if circle(&asked.index) => topology.edge_faces(asked.index).into_iter().filter(round).collect(),
-            true => BTreeSet::new(),
-            false => Some(asked.index).into_iter().filter(round).collect(),
+            true => picked.iter().copied().filter(circle).flat_map(|e| topology.edge_faces(e)).filter(round).collect(),
+            false => picked.iter().copied().filter(round).collect(),
         };
         let bounds = |f: &usize| topology.face_edge_loops(*f).into_iter().flatten().flatten().map(|(e, _)| e as usize).filter(circle);
         let mut edges: BTreeSet<usize> = faces.iter().flat_map(bounds).collect();
         // A body the kernel can't group keeps what its own faces and edges say.
         for whole in solidcraft_kernel::like_features(&b.body).into_iter().flatten().flatten() {
             let held = if asked.edge { &whole.rims } else { &whole.faces };
-            if held.contains(&asked.index) {
+            if held.iter().any(|index| picked.contains(index)) {
                 faces.extend(whole.faces);
                 edges.extend(whole.rims);
             }
         }
-        if asked.edge { &mut edges } else { &mut faces }.insert(asked.index);
+        if asked.edge { &mut edges } else { &mut faces }.extend(picked);
         let part = |edge: bool, index: usize| ReferencePart { body: asked.body, path: asked.path.clone(), edge, index };
         faces.iter().map(|f| part(false, *f)).chain(edges.iter().map(|e| part(true, *e))).collect()
     }
