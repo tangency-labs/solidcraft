@@ -2490,6 +2490,7 @@ mod kicad_import;
 pub(crate) mod large_step_import;
 mod leaning_loft_shell_saved;
 mod loft_ring;
+mod loft_shell_edge_in_pieces_saved;
 mod loft_spacing;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
