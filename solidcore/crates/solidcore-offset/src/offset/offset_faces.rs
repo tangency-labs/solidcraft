@@ -4778,8 +4778,14 @@ impl OffsetFacesExecutive {
         } else {
             Vec::new()
         };
-        let once = |k: &mut Kernel, b: &mut Brep, keep: bool, past_gaps: bool| -> Result<PutBack> {
+        let once = |k: &mut Kernel,
+                    b: &mut Brep,
+                    keep: bool,
+                    past_gaps: bool,
+                    end_rims: bool|
+         -> Result<PutBack> {
             let mut session = FilletSession::new(k, b)?;
+            session.set_end_rim_trim(end_rims);
             let status = session
                 .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
                 .and_then(|()| {
@@ -4790,6 +4796,7 @@ impl OffsetFacesExecutive {
             let info = session.error_info();
             let (code, comment) = (info.code, info.comment.clone());
             let crossed_gap = session.crossed_gap();
+            let passed_end_rim = session.passed_end_rim();
             drop(session);
             if status.is_ok() {
                 stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
@@ -4800,17 +4807,18 @@ impl OffsetFacesExecutive {
                 comment,
                 lost: None,
                 crossed_gap,
+                passed_end_rim,
             })
+        };
+        let whole = |b: &Brep, made: &PutBack| -> Result<bool> {
+            Ok(made.status.is_ok()
+                && (!closed || crate::topology::brep::p2::is_closed_manifold(b)?))
         };
         // (not in the fork, tangency-labs/solidcraft#37597) Where the blends end at a groove the
         // move opened across them and do not go back so, they run on past it.
-        let blend = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<PutBack> {
-            let whole = |b: &Brep, made: &PutBack| -> Result<bool> {
-                Ok(made.status.is_ok()
-                    && (!closed || crate::topology::brep::p2::is_closed_manifold(b)?))
-            };
+        let blend = |k: &mut Kernel, b: &mut Brep, keep: bool, end_rims: bool| -> Result<PutBack> {
             let before = b.snapshot()?;
-            let first = once(k, b, keep, false)?;
+            let first = once(k, b, keep, false, end_rims)?;
             if !first.crossed_gap
                 || matches!(&first.status, Err(e) if e.is_unported_or_cancelled())
                 || whole(b, &first)?
@@ -4819,7 +4827,7 @@ impl OffsetFacesExecutive {
             }
             let after = std::mem::take(b);
             b.restore(before);
-            match once(k, b, keep, true) {
+            match once(k, b, keep, true, end_rims) {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Ok(PutBack { status: Err(e), .. }) if e.is_unported_or_cancelled() => {
                     return Err(e)
@@ -4830,17 +4838,43 @@ impl OffsetFacesExecutive {
             *b = after;
             Ok(first)
         };
-        let made = if watched.is_empty() && !open {
-            blend(k, b, false)?
-        } else {
-            put_back_round(k, b, closed, &watched, blend)?
+        let put_back = |k: &mut Kernel, b: &mut Brep, end_rims: bool| -> Result<PutBack> {
+            if watched.is_empty() && !open {
+                blend(k, b, false, end_rims)
+            } else {
+                put_back_round(k, b, closed, &watched, |k, b, keep| {
+                    blend(k, b, keep, end_rims)
+                })
+            }
         };
+        let (log, before) = (k.blend_face_log.clone(), b.snapshot()?);
+        let mut made = put_back(k, b, false)?;
+        // (not in the fork, #32426) Blends that go back in none of these ways, a rail having left
+        // its face across the rim beside an end wall: tried again trimmed by both walls, as the
+        // blend was made. Where that fails too, the first failure is the answer.
+        if made.passed_end_rim && matches!(&made.status, Err(e) if !e.is_unported_or_cancelled()) {
+            let failed_log = std::mem::replace(&mut k.blend_face_log, log);
+            let after = std::mem::take(b);
+            b.restore(before);
+            let again = match put_back(k, b, true) {
+                Err(e) | Ok(PutBack { status: Err(e), .. }) if e.is_cancelled() => return Err(e),
+                Ok(again) if again.lost.is_none() && whole(b, &again)? => Some(again),
+                _ => None,
+            };
+            if let Some(again) = again {
+                made = again;
+            } else {
+                k.blend_face_log = failed_log;
+                *b = after;
+            }
+        }
         let PutBack {
             status,
             code,
             comment,
             lost,
             crossed_gap: _,
+            passed_end_rim: _,
         } = made;
         if let Some((what, at)) = lost {
             return Err(self.refuse(
@@ -4908,6 +4942,9 @@ struct PutBack {
     /// A blend ends at, or runs on past, a gap in one of its faces
     /// ([`FilletSession::crossed_gap`]).
     crossed_gap: bool,
+    /// A rail left its face across the rim beside an end wall
+    /// ([`FilletSession::passed_end_rim`]).
+    passed_end_rim: bool,
 }
 
 /// (not in the fork) The followed blends put back on `b` by `blend` with none of `watched`

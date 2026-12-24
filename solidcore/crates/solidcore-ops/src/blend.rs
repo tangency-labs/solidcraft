@@ -1505,18 +1505,23 @@ impl ConcaveTrim {
     /// failure). All of it once more at a looser tolerance where that is what is left to try
     /// ([`or_at_a_looser_tolerance`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        or_at_a_looser_tolerance(|| {
-            let trim = Self::on();
-            match f(&trim) {
-                Err(e)
-                    if trim.taken.get()
-                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-                {
-                    f(&Self::with(false))
-                }
-                other => other,
-            }
-        })
+        then_at_end_rims(
+            || {
+                or_at_a_looser_tolerance(|| {
+                    let trim = Self::on();
+                    match f(&trim) {
+                        Err(e)
+                            if trim.taken.get()
+                                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                        {
+                            f(&Self::with(false))
+                        }
+                        other => other,
+                    }
+                })
+            },
+            ends_the_work,
+        )
     }
 }
 
@@ -2142,6 +2147,7 @@ fn pass_on(
         }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
+        s.set_end_rim_trim(END_RIMS.with(std::cell::Cell::get) == EndRims::Trimmed);
         s.set_ride_edges(p.trim.ride_edges);
         let call = SessionCall {
             corner,
@@ -2208,6 +2214,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+            END_RIMS.with(|c| c.set(EndRims::Watching(true)));
         }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
@@ -3833,8 +3842,13 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    let made = then_at_end_rims(
+        || {
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        },
+        ends_the_work,
     );
     op.end(&made);
     made
@@ -4595,6 +4609,75 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
         .try_with(|c| c.replace(was))
         .unwrap_or(SeamSplit::Off);
     (made, left)
+}
+
+/// (not upstream, #32426) Whether this thread's blends trim an open concave round by the rim
+/// beside its end wall ([`FilletSession::set_end_rim_trim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndRims {
+    /// Outside [`then_at_end_rims`]: no.
+    Off,
+    /// No, on the first try; `true` once a session's rail left its face across such a rim
+    /// ([`FilletSession::passed_end_rim`]).
+    Watching(bool),
+    /// Yes: the second try.
+    Trimmed,
+}
+
+thread_local! {
+    static END_RIMS: std::cell::Cell<EndRims> = const { std::cell::Cell::new(EndRims::Off) };
+}
+
+/// `run` as it is without the end-rim trim; only where all of it is refused, and a rail left
+/// its face across a rim beside an end wall, `run` again with the trim. Where that does not
+/// build either, the first refusal stands. So the trim changes no blend that builds without it:
+/// a caller with ways of its own past a blend's refusal runs them all inside this, since inside
+/// it a blend refused is refused at once, and tries no trim itself. `stops`: whether an error is
+/// no refusal but the end of the work (a cancellation).
+///
+/// # Errors
+/// `run`'s.
+pub fn then_at_end_rims<T, E>(
+    run: impl Fn() -> std::result::Result<T, E>,
+    stops: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    struct Restore(EndRims);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            let _ = END_RIMS.try_with(|c| c.set(before));
+        }
+    }
+    if END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+        return run();
+    }
+    let _restore = Restore(EndRims::Off);
+    END_RIMS.with(|c| c.set(EndRims::Watching(false)));
+    let refused = match run() {
+        Err(e) if !stops(&e) => e,
+        done => return done,
+    };
+    if END_RIMS.with(std::cell::Cell::get) != EndRims::Watching(true) {
+        return Err(refused);
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    END_RIMS.with(|c| c.set(EndRims::Trimmed));
+    match run() {
+        Err(e) if !stops(&e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        done => done,
+    }
+}
+
+/// Whether `e` ends a blend's work rather than refusing it.
+const fn ends_the_work(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+    )
 }
 
 /// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).

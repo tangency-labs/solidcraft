@@ -2543,6 +2543,7 @@ mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
+mod rib_roots_saved;
 mod rib_round_at_boss_seam_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
