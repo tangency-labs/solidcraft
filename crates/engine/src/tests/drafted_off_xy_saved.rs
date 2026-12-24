@@ -350,3 +350,19 @@ fn a_tapered_thin_extrude_refused_by_0_69_0_builds_when_opened() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert!(rel(volume(&mut opened), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut opened));
 }
+
+#[test]
+fn try_neg_hollow_app() {
+    for (mid, r2, m, wall) in [(0.987_25, 1.5, 1.52, 1.02), (0.9865, 1.28, 1.303, 1.08)] {
+        eprintln!("NEG ==== {mid} {wall}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":80,"height":20,"operation":"new","body_name":"A"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body":"A","edges":[[0,40,20]],"radius":1.5,"type":"variable","radius2":r2,"start":[0,0,20],"mid":[[mid,m]],"smooth":false}),
+        );
+        let r = s.execute("solid.shell", &json!({"body":"A","faces":[],"thickness":wall}));
+        eprintln!("NEG result {:?} volume {}", r.is_ok(), volume(&mut s));
+    }
+}
