@@ -432,6 +432,8 @@ pub(super) struct Closing {
     pub height: f64,
     /// Where the neighbours' insets meet, on the same section.
     pub met: Point3,
+    /// The neighbour beyond the convex corner.
+    pub beside: FaceId,
     /// The unit directions the two neighbours run on in past `corners[2]`.
     pub on: [Vec3; 2],
     /// The sine within which directions count as one.
@@ -475,6 +477,8 @@ pub(super) fn closing(
         return Ok(None);
     };
     let (mut ends, mut sides) = ([first, second], [a, b]);
+    let [(_, f1), (_, f2)] = beyond;
+    let beside = if wall.reentrant == 1 { f1 } else { f2 };
     if wall.reentrant == 1 {
         ends.reverse();
         sides.reverse();
@@ -506,6 +510,7 @@ pub(super) fn closing(
         along: v,
         height: high - low,
         met: lift(met),
+        beside,
         on,
         slack: read.slack,
         sliver: sliver.filter(|s| *s > 0.0),

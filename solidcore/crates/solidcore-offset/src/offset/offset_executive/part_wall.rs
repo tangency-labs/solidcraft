@@ -99,9 +99,12 @@ fn find_in(
                 let Some(c) = ignored(closing(k, b, p, [one, two], d, parallel))?.flatten() else {
                     continue;
                 };
-                // the wall runs from the one edge to the other, not on their outer sides
-                let middle = (c.corners[0] + c.corners[1]) * 0.5 + c.along * (c.height / 2.0);
-                if on_face(k, b, p, middle)? {
+                // The wall runs from the one edge to the other, not on their outer sides, and the
+                // neighbour carried on meets the other one on its face, not past its end: there
+                // that one closes up before this wall does.
+                let up = c.along * (c.height / 2.0);
+                let middle = (c.corners[0] + c.corners[1]) * 0.5 + up;
+                if on_face(k, b, p, middle)? && on_face(k, b, c.beside, c.corners[2] + up)? {
                     found.push(c);
                 }
             }
@@ -110,13 +113,17 @@ fn find_in(
     Ok(found)
 }
 
-/// Whether `p` lies inside face `f`.
+/// Whether `p` lies on face `f`, its boundary among it.
 fn on_face(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<bool> {
     let within = CLEAR * b.tolerance();
     let Some(uv) = ignored(face_parameters_at_point(k, b, f, p, within))?.flatten() else {
         return Ok(false);
     };
-    Ok(ignored(face_classify_uv(k, b, f, uv))? == Some(PointClassType::Face))
+    let class = ignored(face_classify_uv(k, b, f, uv))?;
+    Ok(matches!(
+        class,
+        Some(PointClassType::Face | PointClassType::Edge | PointClassType::Vertex)
+    ))
 }
 
 /// The body `b` with the slivers beside its closing walls cut off, and its faces `open` found
