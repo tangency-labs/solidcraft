@@ -3,6 +3,7 @@
 //! exact curves are measured, never the display mesh.
 
 use solidcraft_doc::{ModelBody, ModelState};
+use solidcraft_geom::Seg2Geom;
 use solidcraft_kernel::PlanarPiece;
 use solidcraft_kernel::api::{Loop2, Plane, Seg2};
 
