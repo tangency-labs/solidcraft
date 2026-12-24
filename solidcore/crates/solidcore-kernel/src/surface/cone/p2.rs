@@ -719,12 +719,6 @@ impl Cone {
         Ok(cone)
     }
 
-    /// This is a cone from here on, not a cylinder, whatever its radii: for an edit of a
-    /// cylinder's NURB into a cone's ([`Self::lean_cylinder`] does the same).
-    pub(crate) const fn clear_cylinder(&mut self) {
-        self.cylinder = false;
-    }
-
     /// The inherited NURB (`SmBSplineSurface` base object), mutably: an edit of the
     /// NURB (as through upstream's `GetGwNurbPointer`) leaves the analytic data as it
     /// was until [`Self::rebuild_step_from_nurb_parameters`].

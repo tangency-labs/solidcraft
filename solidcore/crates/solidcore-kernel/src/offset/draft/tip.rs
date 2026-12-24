@@ -8,7 +8,7 @@
 use super::definition::{cone_draft, cone_edit, Draft};
 use crate::geom::certified::above;
 use crate::kernel::Kernel;
-use crate::math::{det, max2, min2, Point3, Vec3, EFF_ZERO};
+use crate::math::{det, max2, min2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::ControlPointForm;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -43,29 +43,33 @@ fn rows(net: &BSplineSurface, from: Point3, up: Vec3) -> Result<Vec<Row>> {
 
 impl Cone {
     /// The face on this cone or cylinder drafted by `draft` as [`Cone::drafted_about_plane`]
-    /// drafts it, but closed to a point exactly at the end where that leaves a radius within
+    /// drafts it, but closed to a point exactly at an end where that leaves a radius within
     /// `reach` of 0, with the draft that does so. That draft's angle differs from `draft`'s by
     /// what takes the end's radius to 0, so with R0 the radius on the neutral plane and h the
     /// end's height above it, the slope is `-R0 / h`. The radius law is affine in the height and
     /// both pass through the hinge circle, so between the hinge and that end no point moves by
     /// more than `reach`.
     ///
-    /// `None` where no end comes that near a point, where both do or the end that does is not the
-    /// net's own end, where the hinge circle or this cone itself is within `reach` of a point, or
-    /// where the other end would then be too.
+    /// Where no end comes that near a point, the cone `draft` itself gives. Its numbers are the
+    /// draft's own on the edited net, proved there, and no circle is fitted to its ends: far from
+    /// the origin a small end's fit is all rounding, and [`Cone::drafted_about_plane`], which
+    /// reads the ends back, refuses it.
+    ///
+    /// `None` where both ends come that near a point, where this cone, its hinge circle or a
+    /// control point between the ends does, or where the cone closes between them.
     ///
     /// # Errors
     ///
     /// Those of [`cone_draft`], of the net's queries and of the construction that are no operation
     /// failure (`SolidError::is_operation_failure`); one that is gives `None`.
-    pub fn drafted_to_its_tip(
+    pub fn drafted_on_its_net(
         &self,
         k: &Kernel,
         outward: bool,
         draft: &Draft,
         reach: f64,
     ) -> Result<Option<(Self, Draft)>> {
-        let Ok(d) = cone_draft(self, outward, draft)? else {
+        let Ok(mut d) = cone_draft(self, outward, draft)? else {
             return Ok(None);
         };
         if !above(d.r0, reach) {
@@ -77,21 +81,21 @@ impl Cone {
         let high = net.iter().fold(f64::NEG_INFINITY, |m, r| max2(m, r.height));
         let closes = |h: f64| (d.r0 + h * d.turned).abs() <= reach;
         let tip = match (closes(low), closes(high)) {
-            (true, false) => low,
-            (false, true) => high,
-            _ => return Ok(None),
+            (true, true) => return Ok(None),
+            (true, false) => Some(low),
+            (false, true) => Some(high),
+            (false, false) => None,
         };
         let mut closed = *draft;
-        // `turned` is `tan(atan(slope) - lean angle)` ([`cone_draft`]), solved for the angle
-        closed.angle = d.lean * (det::atan(d.slope) - det::atan(-d.r0 / tip));
-        let Ok(d) = cone_draft(self, outward, &closed)? else {
-            return Ok(None);
-        };
-        let point = d.centre + d.along * tip;
-        let mut cone = self.clone();
-        // a cylinder's flag would make the rebuild refuse the unequal radii
-        // ([`Cone::lean_cylinder`])
-        cone.clear_cylinder();
+        if let Some(tip) = tip {
+            // `turned` is `tan(atan(slope) - lean angle)` ([`cone_draft`]), solved for the angle
+            closed.angle = d.lean * (det::atan(d.slope) - det::atan(-d.r0 / tip));
+            d = match cone_draft(self, outward, &closed)? {
+                Ok(d) => d,
+                Err(_) => return Ok(None),
+            };
+        }
+        let mut form = self.rev.base().copy();
         for r in net {
             let was = if self.is_cylinder() {
                 d.r0
@@ -101,31 +105,22 @@ impl Cone {
             if !above(was, reach) {
                 return Ok(None);
             }
-            let moved = if (r.height - tip).abs() <= reach {
-                point
-            } else {
-                let now = d.r0 + r.height * d.turned;
-                if !above(now, EFF_ZERO) {
-                    return Ok(None);
+            let moved = match tip {
+                Some(tip) if (r.height - tip).abs() <= reach => d.centre + d.along * tip,
+                _ => {
+                    let now = d.r0 + r.height * d.turned;
+                    if !above(now, reach) {
+                        return Ok(None);
+                    }
+                    let foot = d.centre + d.along * r.height;
+                    foot + (r.point - foot) * (now / was)
                 }
-                let foot = d.centre + d.along * r.height;
-                foot + (r.point - foot) * (now / was)
             };
-            let (i, j) = r.at;
-            let form = ControlPointForm::EuclideanRational;
-            if cone_edit(
-                cone.base_mut()
-                    .set_control_point(form, i, j, moved, r.weight),
-            )?
-            .is_err()
-            {
+            let ((i, j), euclidean) = (r.at, ControlPointForm::EuclideanRational);
+            if cone_edit(form.set_control_point(euclidean, i, j, moved, r.weight))?.is_err() {
                 return Ok(None);
             }
         }
-        if cone_edit(cone.rebuild_step_from_nurb_parameters(k))?.is_err() {
-            return Ok(None);
-        }
-        let form = cone.rev.base().copy();
         match self.drafted_on_source_axis(k, form, d) {
             Ok(cone) => Ok(Some((cone, closed))),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
