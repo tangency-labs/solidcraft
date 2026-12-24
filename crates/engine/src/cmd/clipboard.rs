@@ -173,9 +173,12 @@ pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
 /// another component they are only those copied with it: with none it takes part in that
 /// component's bodies, as a feature made there does.
 fn pasted_participants(s: &Session, f: &Feature, comp: u64, bodies: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
-    // The original's own list where it is still there: a body renamed since the copy has its new
-    // name in it.
-    let listed = s.doc.feature(f.id).map_or(&f.participants, |now| &now.participants);
+    let every = |name: &str| name == "*" || name.starts_with(PART_SCOPE);
+    // The list as it was copied. Where a body in it is gone, the original's own, if that is still
+    // there: a body renamed since the copy has its new name in it.
+    let state = s.model.state();
+    let whole = f.participants.iter().all(|name| every(name) || state.body(name).is_some());
+    let listed = if whole { &f.participants } else { s.doc.feature(f.id).map_or(&f.participants, |now| &now.participants) };
     let here = f.component == comp;
     let mut left = Vec::new();
     let taken = listed
@@ -183,7 +186,7 @@ fn pasted_participants(s: &Session, f: &Feature, comp: u64, bodies: &BTreeMap<St
         .filter_map(|name| match bodies.get(name) {
             Some(copy) => Some(copy.clone()),
             None if here => {
-                if name != "*" && !name.starts_with(PART_SCOPE) {
+                if !every(name) {
                     left.push(name.clone());
                 }
                 Some(name.clone())
@@ -800,6 +803,20 @@ mod tests {
         run(&mut s, "body.rename", json!({"body": "Top", "name": "Lid"}));
         run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
         assert_eq!((holes_in(&s, "Lid"), holes_in(&s, "Under")), (2.0, 0.0));
+    }
+
+    /// #39383: the pasted hole is the one that was copied: other bodies given to the original since
+    /// are not its own.
+    #[test]
+    fn a_hole_pasted_after_its_original_was_given_another_body_changes_the_copied_one() {
+        let mut s = two_plates();
+        cut_top(&mut s, "hole");
+        run(&mut s, "timeline.copy", json!({"features": ["Cut"]}));
+        let under = json!({"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 5, "targets": ["Under"]});
+        run(&mut s, "timeline.redefine", json!({"feature": "Cut", "command": "solid.hole", "params": under}));
+        assert_eq!((holes_in(&s, "Top"), holes_in(&s, "Under")), (0.0, 1.0));
+        run(&mut s, "timeline.paste", json!({"translate": [20, 20, 0]}));
+        assert_eq!((holes_in(&s, "Top"), holes_in(&s, "Under")), (1.0, 1.0));
     }
 
     /// #39383: a hole pasted into another component changes the bodies there, not the ones its
