@@ -3998,6 +3998,18 @@ pub fn brep_volume_default(k: &Kernel, b: &mut Brep, accuracy: f64) -> Result<f6
     )
 }
 
+/// Not upstream: whether `b` encloses `volume`, to one part in ten million of it: a cut that left
+/// its body as it was. What a boolean takes away is far more than that of a body whose cut was
+/// worth making; the integration is ten times as accurate.
+///
+/// # Errors
+/// Those of [`brep_volume`].
+pub fn encloses_the_same_volume(k: &Kernel, b: &mut Brep, volume: f64) -> Result<bool> {
+    const SAME: f64 = 1e-7;
+    let now = brep_volume_default(k, b, 0.1 * SAME)?;
+    Ok((now - volume).abs() <= SAME * volume.abs())
+}
+
 /// [`brep_mass_properties`] without per-entity mass attributes. Uses `density`
 /// uniformly, ignoring attributes attached to `b` and leaving them intact.
 /// Missing UV trims may be created as in [`brep_mass_properties`].

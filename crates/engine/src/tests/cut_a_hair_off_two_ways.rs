@@ -1,6 +1,20 @@
 use super::*;
 use solidcraft_derive::json;
 
+/// The plate `P`, up to where the leg's foot stands on it, and the leg lofted from foot to top: each
+/// an outline and its height.
+fn leg_on_a_plate(s: &mut Session, plate: (&[[f64; 2]], f64), foot: (&[[f64; 2]], f64), top: (&[[f64; 2]], f64)) {
+    for (name, (points, z)) in [("B", plate), ("L0", foot), ("L1", top)] {
+        let mut points = points.to_vec();
+        points.push(points[0]);
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(s, "sketch.line", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "solid.extrude", json!({"sketch": "B", "distance": foot.1, "operation": "new", "body_name": "P"}));
+    run(s, "solid.loft", json!({"sections": [{"sketch": "L0"}, {"sketch": "L1"}], "operation": "join", "targets": ["P"]}));
+}
+
 /// #37439: a box that cuts or meets a twisted leg standing on a plate, its front a hair off the
 /// plate's back and its floor a hair below the plate's top. 0.69.0 built all twelve; the gap
 /// between the two level planes then made the boolean finer than the leg's sides close to, and it
@@ -30,17 +44,8 @@ fn a_box_a_hair_off_a_plates_edge_two_ways_cuts_the_leg_on_it() {
     let mut wrong = Vec::new();
     for (top, operation, back, up, [from, to], volume) in cases {
         let mut s = Session::default();
-        let mut outline = |name: &str, z: f64, mut points: Vec<[f64; 2]>| {
-            points.push(points[0]);
-            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
-            run(&mut s, "sketch.line", json!({"points": points}));
-            run(&mut s, "sketch.finish", json!({}));
-        };
-        outline("B", 0.0, vec![[0.0, 0.0], [40.0, 0.0], [40.0, 19.0], [30.0, 20.0], [10.0, 20.0], [0.0, 19.0]]);
-        outline("L0", 10.0, vec![[5.0, 0.0], [35.0, 0.0], [35.0, 20.0], [5.0, 20.0]]);
-        outline("L1", 30.0, top.to_vec());
-        run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": 10, "operation": "new", "body_name": "P"}));
-        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "L0"}, {"sketch": "L1"}], "operation": "join", "targets": ["P"]}));
+        let plate = [[0.0, 0.0], [40.0, 0.0], [40.0, 19.0], [30.0, 20.0], [10.0, 20.0], [0.0, 19.0]];
+        leg_on_a_plate(&mut s, (&plate, 0.0), (&[[5.0, 0.0], [35.0, 0.0], [35.0, 20.0], [5.0, 20.0]], 10.0), (&top, 30.0));
         let tool = json!({
             "corner": [from, 20.0 + back, 10.0 + up], "length": to - from, "width": 8, "height": 25.0 - up,
             "operation": operation, "targets": ["P"]
@@ -57,4 +62,41 @@ fn a_box_a_hair_off_a_plates_edge_two_ways_cuts_the_leg_on_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #37439: 0.69.0 gave this plate and leg back whole, 104.981 mm3 too much, and said nothing. The
+/// boolean that runs again after a refusal must not bring that back: the right volume (the plate and
+/// the leg less the box, each level section clipped and integrated) or a refusal.
+#[test]
+fn a_cut_run_again_never_leaves_the_body_whole() {
+    let mut s = Session::default();
+    let plate = [
+        [0.0, 0.0],
+        [51.61142499213361, 0.0],
+        [51.61142499213361, 18.807938365599195],
+        [34.43650904726053, 19.797829858525468],
+        [7.384079989706404, 19.797829858525468],
+        [0.0, 18.807938365599195],
+    ];
+    let foot = [
+        [3.1712453860232372, 7.864896478562614],
+        [47.34209544836502, 7.864896478562614],
+        [47.34209544836502, 19.797829858525468],
+        [3.1712453860232372, 19.797829858525468],
+    ];
+    let top = [
+        [5.834498003371586, 1.7423622876656575],
+        [48.12419037779342, 14.495633009588218],
+        [44.678842831016674, 25.920364049422425],
+        [2.389150456594841, 13.167093327499863],
+    ];
+    leg_on_a_plate(&mut s, (&plate, 0.0), (&foot, 34.81282241527144), (&top, 50.5134299286111));
+    let tool = json!({
+        "corner": [7.384079989706404, 19.797824858525466, 34.81277241527144], "length": 27.052429057554125, "width": 11.87869791511528, "height": 18.840779016007595,
+        "operation": "cut", "targets": ["P"]
+    });
+    if s.execute("solid.box", &tool).is_ok() {
+        let got = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 43_201.514_472).abs() < 7e-3, "{got}");
+    }
 }

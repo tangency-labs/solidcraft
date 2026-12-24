@@ -21,6 +21,7 @@ use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
     matched_tolerances, matched_tolerances_or_without_planes, sized_tolerances, CarriedTolerance,
+    WithoutPlanes,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -29,6 +30,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::{brep_volume_default, encloses_the_same_volume};
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -249,13 +251,10 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         // is not sound: once more without it. Only a body proved sound is taken.
         if let Some(without) = without_planes {
             if expect.solid() && refused_or_unsound(k, &mut done)? {
-                let again = without
-                    .matched(k)
-                    .and_then(|(ca, cb)| matched_pair(k, ca, cb, op, expect, Contract::Proved));
-                match again {
-                    Ok(Done::Body(..)) => done = again,
+                match without_the_gap(k, without, op, expect) {
+                    Ok(Some(body)) => done = Ok(body),
                     Err(stop) if stop.is_cancelled() => return Err(stop),
-                    _ => {}
+                    Ok(None) | Err(_) => {}
                 }
             }
         }
@@ -296,6 +295,36 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
         Ok(Done::Empty) => false,
         Err(e) => !e.is_unported_or_cancelled() && !e.root_cause().is_not_certified(),
     })
+}
+
+/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
+/// tightened them, where that gives a body proved sound. `None` for a cut that takes nothing
+/// away: the refusal before it says the bodies meet, and at the wider tolerance the cut can miss
+/// a wedge that starts a hair inside the tool.
+///
+/// # Errors
+/// The kernel's, from the matching, the boolean and the volumes.
+fn without_the_gap(
+    k: &mut Kernel,
+    operands: WithoutPlanes,
+    op: BooleanOp,
+    expect: Expect,
+) -> KernelResult<Option<Done>> {
+    let (mut a, b) = operands.matched(k)?;
+    let whole = if op == BooleanOp::Subtract {
+        Some(brep_volume_default(k, &mut a, 1e-8)?)
+    } else {
+        None
+    };
+    let Done::Body(mut body, outward) = matched_pair(k, a, b, op, expect, Contract::Proved)? else {
+        return Ok(None);
+    };
+    if let Some(whole) = whole {
+        if encloses_the_same_volume(k, &mut body, whole)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Done::Body(body, outward)))
 }
 
 /// `a` op `b` of operands whose tolerances are matched, with [`boolean_with`]'s checks of the
