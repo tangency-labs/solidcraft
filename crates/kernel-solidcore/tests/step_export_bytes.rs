@@ -271,6 +271,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "7849cb9448066ed5"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "755d089ebdf2a70c"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
+    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "75791aa3e10d3b28"),
     ("(assembly)", "86173d4e44182a16"),
 ];
 
@@ -419,6 +420,7 @@ fn step_export_keeps_its_bytes_and_reads_back() {
         author: "a".into(),
         organization: "o".into(),
         description: "d".into(),
+        ..Default::default()
     };
     let out = step_export_products(&products, 0, &header).unwrap();
     table.push(("(assembly)".into(), digest(&out)));
