@@ -488,7 +488,9 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   characteristic, tolerance zone, supported modifiers and ordered datum references. It supplies
   validated text and local geometry below the UI. On a drawing, the **Feature Control Frame** tool
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
-  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`).
+  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
+  by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
+  would on its size dimension.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
