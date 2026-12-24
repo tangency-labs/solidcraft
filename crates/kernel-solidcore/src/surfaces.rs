@@ -4039,9 +4039,12 @@ struct SpanPlace {
 /// The fraction of the line `to` nearest the point at `fraction` of the line `from`, which has the
 /// same ends to within [`solidcraft_kernel_api::PATH_JOIN`]; an end stays that end.
 fn fraction_on([a, b]: [Vec3; 2], [c, d]: [Vec3; 2], fraction: f64) -> f64 {
-    let (along, at) = (d - c, a + (b - a) * fraction - c);
-    let square = along.dot(along);
-    if fraction <= 0.0 || fraction >= 1.0 || !(square > 0.0) { fraction } else { (at.dot(along) / square).clamp(0.0, 1.0) }
+    if fraction <= 0.0 || fraction >= 1.0 {
+        return fraction;
+    }
+    solidcore_ops::sweep::space_loft_curve_point(&[crate::PathSeg::Line { a, b }], fraction)
+        .and_then(|at| crate::point_path::fraction_on_span(&crate::PathSeg::Line { a: c, b: d }, at.into()).ok())
+        .unwrap_or(fraction)
 }
 
 /// A span as a line's two ends.
