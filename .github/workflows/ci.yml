@@ -634,7 +634,13 @@ jobs:
               # full-ci again on a head that passed, or on a clean merge of main into one, runs nothing a
               # second time. Two rare heads do run, because the merge tooling cannot see their carry: a rebased
               # or reworded commit with the same files, and a merge of main that got fast checks of its own.
-              carried=$(merge_state --full-ci | sed -n 's/^carried=//p')
+              state=$(merge_state --full-ci)
+              carried=$(sed -n 's/^carried=//p' <<<"$state")
+              if grep -q '^again=' <<<"$state"; then
+                # In the summary to read, and as a notice, which the API lists, to count.
+                echo "Tests run again: clean merge had its own checks." >> "$GITHUB_STEP_SUMMARY"
+                echo "::notice title=full-ci::tests run again: clean merge had its own checks"
+              fi
             else
               carried=$(merge_state | sed -n 's/^carried=//p')
             fi

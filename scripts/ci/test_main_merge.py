@@ -267,10 +267,13 @@ class Reuse(unittest.TestCase):
         # checks:refresh was added, or the push could not read the earlier pass (an API error, see below):
         # either way Clippy passed on the merge itself and its tests were skipped.
         self.merged_head(clippy="success")
-        self.assertEqual(self.carried("--full-ci"), "carried=")
+        self.assertEqual(self.carried("--full-ci"), "again=u5\ncarried=")
         self.assertEqual(self.carried(), "carried=u5")
         # also when another job of that run failed
         self.merged_head(clippy="success", conclusion="failure")
+        self.assertEqual(self.carried("--full-ci"), "again=u5\ncarried=")
+        # no earlier pass: an ordinary first full run, nothing to count
+        self.chain = []
         self.assertEqual(self.carried("--full-ci"), "carried=")
 
     def test_an_api_error_carries_nothing(self):
