@@ -102,6 +102,46 @@ fn an_empty_sketch_keeps_its_planes_origin() {
     assert_eq!(h.app.cam.distance, 123.0);
 }
 
+#[test]
+fn look_at_edge_menu_and_ctrl_8_share_the_camera_and_flip() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.look_at_anim = false;
+    h.app.run("solid.box", json!({"body_name":"Block","length":40,"width":30,"height":10})).unwrap();
+    h.settle();
+    h.app.run("select.set", json!({"items":[{"type":"edge","body":"Block","point":[7,0,10]}]})).unwrap();
+    let selection = h.app.session.selection.clone();
+    let before = h.app.cam;
+    for (preset, command) in [("fusion", "ui.lookAt"), ("solidworks", "view.normal_to")] {
+        h.app.preferences.nav = preset.into();
+        let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        let look = items.iter().find(|i| i.id == command && i.enabled).unwrap();
+        crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+        h.frames(90);
+        let back = h.app.cam.back();
+        assert!(back.x.abs() > 0.999999);
+        h.step(&json!({"key":"8","cmd":true})).unwrap();
+        h.frames(90);
+        assert!(h.app.cam.back().dist(-back) < 2e-6);
+        assert_eq!((h.app.cam.distance, h.app.cam.fov), (before.distance, before.fov));
+        assert_eq!(h.app.session.selection, selection);
+    }
+}
+
+#[test]
+fn look_at_finished_curve_menu_keeps_zoom_instead_of_fitting_the_sketch() {
+    let (mut h, sketch) = far_sketch();
+    let id = h.app.session.world_state().unwrap().sketch(sketch).unwrap().sketch.curves[0].id.clone();
+    h.app.session.selection = vec![solidcraft_engine::Sel::ExternalSketchCurve { sketch, id }];
+    h.app.cam.distance = 20.;
+    h.app.cam.pitch = 0.3;
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let look = items.iter().find(|i| i.id == "ui.lookAt" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+    assert!(h.app.cam.back().z > 0.999999);
+    assert_eq!(h.app.cam.distance, 20.);
+}
+
 /// The viewport menu's Look At (#4105): the same turn as the navigation bar's, for the planar
 /// face under the right-click and for a plane.
 #[test]

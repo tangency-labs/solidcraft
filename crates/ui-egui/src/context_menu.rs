@@ -1497,7 +1497,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
     }
-    let sketch = app.menu.ink_sketch.or_else(|| sel_sketch(app));
+    let curve_owner = sel.iter().find_map(|s| match s {
+        Sel::SketchCurve { sketch: Some(id), .. } | Sel::ExternalSketchCurve { sketch: id, .. } => Some(*id),
+        _ => None,
+    });
+    let sketch = app.menu.ink_sketch.or_else(|| sel_sketch(app)).or(curve_owner);
     if (app.session.active_sketch.is_some() || sketch.is_none()) && crate::brush_3d::has_stroke_selection(app) {
         let direct = sel.iter().all(|s| matches!(s, Sel::ExternalSketchCurve { .. }));
         if direct {
@@ -1546,8 +1550,23 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "select.invert", "Invert Selection"));
         v.push(Item::sep());
     }
+    let look_at_pick = || {
+        let normal = cmd(app, "view.normal_to", "Normal to Selection");
+        if app.preferences.nav == "solidworks" {
+            normal.with(json!({"camera": app.cam}))
+        } else {
+            act("ui.lookAt", "Look At", "lookat").on(normal.enabled)
+        }
+    };
     if let Some(sketch) = sketch.filter(|_| !solid) {
-        v.extend(sketch_items(app, sketch, true));
+        let mut items = sketch_items(app, sketch, true);
+        // Keep the browser's whole-sketch framing separate from a viewport curve pick.
+        if curve_owner == Some(sketch)
+            && let Some(item) = items.iter_mut().find(|i| i.id == "ui.lookAt")
+        {
+            *item = look_at_pick();
+        }
+        v.extend(items);
     } else if has(|s| matches!(s, Sel::Face { .. })) {
         let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
@@ -1648,6 +1667,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
+        v.push(look_at_pick());
         v.push(cmd(app, "solid.fillet", "Fillet"));
         v.push(cmd(app, "solid.chamfer", "Chamfer"));
         v.push(Item::sep());
