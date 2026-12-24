@@ -372,7 +372,7 @@ fn a_bore_along_a_wall_is_seen_where_it_breaks_into_a_recess() {
         let state = s.model.state();
         let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
         let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
-        assert!((area - 8_210.9184).abs() < 1e-6, "{area}, {warning}");
+        assert!((area - 8_210.918_4).abs() < 1e-6, "{area}, {warning}");
     }
 }
 
