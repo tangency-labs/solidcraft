@@ -930,8 +930,12 @@ pub fn remove_ring_extending_neighbours(
             Some(i) => Some(*shorter.get(i)?),
         };
         match remove_extended_feature(body, order, faces, Boundary::Ring, distance) {
-            Ok(removed) => removed,
+            Ok(removed) => {
+                eprintln!("PROBE try {distance:?}: closed {}", removed.is_some());
+                removed
+            }
             Err(e) => {
+                eprintln!("PROBE try {distance:?}: {e:?}");
                 if matches!(e, Error::Internal(_)) {
                     internal.get_or_init(|| e);
                 }
@@ -1094,7 +1098,23 @@ fn remove_extended_feature_capped(
                 executive.set_feature_ext_dist(d);
             }
             executive.set_end_caps(&caps);
-            if !executive.do_defeature(k)?.is_empty() {
+            let kept = executive.do_defeature(k);
+            if boundary == Boundary::Ring {
+                eprintln!("PROBE ring {distance:?}: kept {kept:?}");
+                if let Some(feature) = executive.features().get(i) {
+                    for l in &feature.loops {
+                        eprintln!(
+                            "PROBE loop of {} edges: patch {} used {} limit {:?} cause {:?}",
+                            l.base_edges.len(),
+                            l.base_patch.is_some(),
+                            l.use_b_patch,
+                            l.limit,
+                            l.cause
+                        );
+                    }
+                }
+            }
+            if !kept?.is_empty() {
                 return Ok(false);
             }
             let (joined, crossed) = executive
