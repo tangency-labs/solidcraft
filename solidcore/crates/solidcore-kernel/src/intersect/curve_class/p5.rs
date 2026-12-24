@@ -435,7 +435,7 @@ fn append_unique<O: PartialEq>(dst: &mut Vec<O>, src: impl IntoIterator<Item = O
 ///   rational quadratic, whose circle is checked at samples only, and every other kind
 ///   give `None`.
 /// - `interval` lies in the natural interval, so nothing is evaluated past its ends.
-fn drop_reach_box(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Option<Extent3d> {
+pub(crate) fn drop_reach_box(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Option<Extent3d> {
     let spline = match curve.kind() {
         CurveKind::BSpline(c) => {
             if c.degree().ok()? == 2 && c.is_rational().ok()? {
@@ -883,6 +883,32 @@ impl<O: ClassObject> CurveClassification<O> {
         )
     }
 
+    /// [`CurveClassification::intersect_vertices_mut`] stopping immediately after the first
+    /// vertex that enters the surf/surf/surf refinement block (`refine_vertex_solutions`),
+    /// returning `Ok(Some(idx))` at that vertex's slice index so a pre-pruned caller can finish
+    /// remaining face vertices against the possibly edited curve. Returns `Ok(None)` when no
+    /// vertex entered refinement.
+    pub(crate) fn intersect_vertices_mut_stopping_on_refine(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        vertices: &[O],
+        surface: &Surface,
+        has_big_gaps: bool,
+        uv_space_okay: bool,
+    ) -> Result<Option<usize>> {
+        self.intersect_vertices_impl(
+            k,
+            &mut Mutable(geometry),
+            vertices,
+            surface,
+            has_big_gaps,
+            uv_space_okay,
+            true,
+            true,
+        )
+    }
+
     /// The body of [`CurveClassification::intersect_vertices`]. With `keep_curve_cache`
     /// off every vertex drop builds its own curve cache (the reference the kept cache
     /// must reproduce).
@@ -896,6 +922,31 @@ impl<O: ClassObject> CurveClassification<O> {
         uv_space_okay: bool,
         keep_curve_cache: bool,
     ) -> Result<()> {
+        let _ = self.intersect_vertices_impl(
+            k,
+            access,
+            vertices,
+            surface,
+            has_big_gaps,
+            uv_space_okay,
+            keep_curve_cache,
+            false,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn intersect_vertices_impl(
+        &mut self,
+        k: &Kernel,
+        access: &mut impl Access<O>,
+        vertices: &[O],
+        surface: &Surface,
+        has_big_gaps: bool,
+        uv_space_okay: bool,
+        keep_curve_cache: bool,
+        stop_on_refine: bool,
+    ) -> Result<Option<usize>> {
         // work in 3d when asked
         let mut wrapped = {
             let original_curve = self.curve_geometry(access.geometry())?;
@@ -921,7 +972,7 @@ impl<O: ClassObject> CurveClassification<O> {
         // (not upstream) the box the drops below can reach ([`drop_reach_box`]), taken
         // again after the surf/surf/surf block may edit the curve; `None` until taken
         let mut reach: Option<Option<Extent3d>> = None;
-        for &vertex in vertices {
+        for (idx, &vertex) in vertices.iter().enumerate() {
             let geometry = access.geometry();
             let vertex_zone = object_zone_tol_3d(k, geometry, Some(vertex))?;
             // Not upstream: a vertex the face surrounds on every side (a pole) bounds no
@@ -1057,6 +1108,7 @@ impl<O: ClassObject> CurveClassification<O> {
             }
             // GWC:CHANGED_SSS: when the curve being classified is an intersection curve
             // and there are multiple vertex drop points or one out-of-tolerance one
+            let mut entered_refine = false;
             if self.surface1().is_some()
                 && self.surface2().is_some()
                 && (solutions.len() > 1
@@ -1066,6 +1118,7 @@ impl<O: ClassObject> CurveClassification<O> {
                                 && s.start.solution_value < tolerance
                         })))
             {
+                entered_refine = true;
                 curve_cache = None;
                 reach = None;
                 self.refine_vertex_solutions(
@@ -1081,7 +1134,24 @@ impl<O: ClassObject> CurveClassification<O> {
                 )?;
             }
             // end GWC:CHANGED_SSS
+            // Not upstream (#24694): the largest gap between a loose vertex's point and its
+            // edges' curve ends, when it is a large part of the vertex's tolerance
+            let loose_gap = if ordinary_contact && k.caches.loose_vertex_reach.get() {
+                loose_vertex_end_gap(k, access.geometry(), vertex, point, vertex_zone)?
+            } else {
+                None
+            };
             for solution in solutions.as_slice() {
+                // Not upstream (#24694): the vertex stands for its edges' ends too, so a
+                // point is on it only within its reach (half its tolerance) of those ends
+                // as well. A loose vertex whose edges end a large part of its tolerance from
+                // its point, at a point as far again from it, is not at that point: the
+                // merge could not cover both (`certified_vertex_gaps`).
+                if loose_gap
+                    .is_some_and(|gap| solution.start.solution_value + gap > 0.5 * vertex_zone)
+                {
+                    continue;
+                }
                 // Match IsWithinXSectTol3dOfFaces' strict incidence bound, including
                 // when the legacy large-gap projection would admit this contact.
                 if contact_bound.is_some_and(|bound| solution.start.solution_value >= bound) {
@@ -1164,8 +1234,11 @@ impl<O: ClassObject> CurveClassification<O> {
                     false,
                 )?;
             }
+            if stop_on_refine && entered_refine {
+                return Ok(Some(idx));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The surf/surf/surf block of `IntersectVertices` (SmCurveClass.cpp:14826-15095):
@@ -2196,6 +2269,73 @@ fn counts_differ<O: ClassObject>(
             other: other.size(),
         },
     )
+}
+
+/// Not upstream (#24694): the largest gap between `vertex`'s point and the curve end of
+/// each of its open edges nearer that point, when it passes a quarter of `vertex_zone` (a
+/// loose vertex, as a part read at a coarse stated tolerance holds); `None` otherwise and
+/// for a handle that is no B-rep vertex. A valid vertex keeps these gaps within half its
+/// tolerance; one read at a fine tolerance keeps them near rounding.
+///
+/// # Errors
+///
+/// Those of the topology walks and the curve evaluations.
+fn loose_vertex_end_gap<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ClassGeometry<O>,
+    vertex: O,
+    point: Point3,
+    vertex_zone: f64,
+) -> Result<Option<f64>> {
+    let Some((b, EntityRef::Vertex(v))) = geometry.topology_entity(vertex) else {
+        return Ok(None);
+    };
+    let gap = vertex_end_gap(k, b, v, point)?;
+    Ok((gap > 0.25 * vertex_zone).then_some(gap))
+}
+
+/// Not upstream (tangency-labs/solidcraft#24694): whether B-rep `b` has a loose vertex, one
+/// whose edges' curve ends lie more than a quarter of its tolerance from its point
+/// ([`loose_vertex_end_gap`]): only a boolean with such an operand may differ on its second
+/// try ([`crate::kernel::Kernel::with_loose_vertex_reach`]).
+///
+/// # Errors
+///
+/// Those of the topology walks and the curve evaluations.
+pub(crate) fn has_loose_vertex(k: &Kernel, b: &Brep) -> Result<bool> {
+    for (v, vertex) in b.vertices().iter() {
+        if vertex_end_gap(k, b, v, vertex.point)? > 0.25 * vertex.tolerance {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The largest gap between `point` and the curve end nearer it of each open edge of
+/// vertex `v` of `b`.
+fn vertex_end_gap(
+    k: &Kernel,
+    b: &Brep,
+    v: crate::topology::VertexId,
+    point: Point3,
+) -> Result<f64> {
+    let mut gap: f64 = 0.0;
+    for e in crate::topology::vertex::edges(b, v, None)? {
+        let ed = b.edge(e)?;
+        let Some(curve) = ed.curve.as_ref() else {
+            continue;
+        };
+        let start = crate::topology::edge::start_vertex(b, e)?;
+        let end = crate::topology::edge::end_vertex(b, e)?;
+        if start == end {
+            continue;
+        }
+        let near = point
+            .distance(curve.evaluate_point(k, ed.interval.min())?)
+            .min(point.distance(curve.evaluate_point(k, ed.interval.max())?));
+        gap = gap.max(near);
+    }
+    Ok(gap)
 }
 
 #[cfg(test)]

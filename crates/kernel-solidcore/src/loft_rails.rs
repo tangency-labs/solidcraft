@@ -249,9 +249,17 @@ struct Rail {
 /// (polylines; see the module notes), in loft order: each entry one section's (or station's)
 /// curves. `closed` says whether the sections close. Without rails the sections' own curves come
 /// back. With rails, the sections' k-th curves are first brought to one form ([`unified`]) so
-/// that their control points correspond.
-pub(crate) fn railed(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_ending(sections, closed, rails, fit, false).map(|(rows, _)| rows)
+/// that their control points correspond. `homogeneous_spacing` as
+/// [`crate::LoftShape::homogeneous_spacing`]: the stations are then the ones such a loft was made
+/// with.
+pub(crate) fn railed(
+    sections: &[Section],
+    closed: bool,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    homogeneous_spacing: bool,
+) -> Result<Vec<Vec<CurveN<4>>>> {
+    railed_ending(sections, closed, rails, fit, false, homogeneous_spacing).map(|(rows, _)| rows)
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
@@ -290,7 +298,8 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
     };
     let mut all = sections.to_vec();
     all.push(tip);
-    let (mut rows, along) = railed_ending(&all, true, rails, fit, true)?;
+    // No loft to a point through several sections is older than the spacing its stations take.
+    let (mut rows, along) = railed_ending(&all, true, rails, fit, true, false)?;
     rows.pop();
     Ok((rows, along))
 }
@@ -298,7 +307,15 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
 /// the rails meet there, and the point each guides is the one it guided at the section before.
 /// With the rows, where each lies along the loft (0 to 1); none without rails.
-fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
+/// `homogeneous_spacing` as [`railed`] takes it.
+fn railed_ending(
+    sections: &[Section],
+    closed: bool,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    to_point: bool,
+    homogeneous_spacing: bool,
+) -> Result<ToPoint> {
     if rails.is_empty() {
         return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
     }
@@ -322,6 +339,21 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
     // Three or more rails warp each station, which moves its curves' control points: each curve
     // is given the spans the warp needs first, as solidcore gives its own loft's.
     let sections = &if many { refined_for_rails(sections, rails.len())? } else { sections.clone() };
+    let lead = sections.first().map(|s| &s.curves).ok_or_else(|| fail("sections"))?;
+    // Each section's control points in space with their weights (`pctrl`: x, y, z, w) and alone
+    // (`ctrl`).
+    let pctrl: Vec<Vec<Vec<[f64; 4]>>> = sections
+        .iter()
+        .map(|s| {
+            s.curves
+                .iter()
+                .map(|c| {
+                    let (pts, ws) = points(c);
+                    pts.iter().zip(ws).map(|(p, w)| [p.x, p.y, p.z, w]).collect()
+                })
+                .collect()
+        })
+        .collect();
     let ctrl: Vec<Vec<Vec<Vec3>>> = sections.iter().map(|s| s.curves.iter().map(|c| points(c).0).collect()).collect();
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
     for p in ctrl.iter().flatten().flatten() {
@@ -363,11 +395,53 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
         return Err(KernelError::Invalid("two loft sections sit on top of each other".into()));
     }
     along.iter_mut().for_each(|u| *u /= total);
-    // Each control point follows a cubic through the sections whose tangents the whole section
-    // shares: tangent-continuous through every middle section, and straight between two equal
-    // sections, so those stay equal.
+    // The plain loft between the sections. Between two, each control point (and its weight) runs
+    // straight. Across more it follows a cubic whose tangents the whole section shares:
+    // tangent-continuous through every middle section, and straight between two equal sections,
+    // so those stay equal. A loft that keeps its old spacing also keeps the stations it was made
+    // with: each control point on the curve (quadratic, or cubic from four sections) through its
+    // counterparts, which can overshoot a section.
+    let degree = (count - 1).min(3);
+    let across: Vec<Vec<CurveN<4>>> = if count == 2 || !homogeneous_spacing {
+        Vec::new()
+    } else {
+        (0..n)
+            .map(|k| {
+                (0..lead.get(k).map_or(0, |c| c.ctrl.len()))
+                    .map(|j| {
+                        let pts: Vec<[f64; 4]> = pctrl.iter().filter_map(|s| s.get(k)?.get(j).copied()).collect();
+                        CurveN::interpolate(&along, &pts, degree).map_err(|e| fail(&e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<_>>()?
+    };
+    let carried = |v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
+        let (Some(a), Some(b)) = (pctrl.first(), pctrl.last()) else { return Err(fail("sections")) };
+        if count == 2 {
+            let lerp = |p: &[f64; 4], q: &[f64; 4]| [0, 1, 2, 3].map(|i| p[i] + (q[i] - p[i]) * v);
+            return Ok(a.iter().zip(b).map(|(ea, eb)| ea.iter().zip(eb).map(|(p, q)| lerp(p, q)).collect()).collect());
+        }
+        across.iter().map(|cs| cs.iter().map(|c| c.eval(v).map(|(h, _)| h).ok_or_else(|| fail("the plain loft"))).collect()).collect()
+    };
+    // The station curves: the lead's degree and knots, the plain loft's points and weights.
+    let curves_of = |h: &[Vec<[f64; 4]>]| -> Result<Vec<CurveN<4>>> {
+        lead.iter()
+            .zip(h)
+            .map(|(c, pts)| {
+                if pts.iter().any(|q| !(q[3] > 0.0) || !q.iter().all(|x| x.is_finite())) {
+                    return Err(fail("the plain loft"));
+                }
+                let ctrl = pts.iter().map(|q| [q[0] * q[3], q[1] * q[3], q[2] * q[3], q[3]]).collect();
+                Ok(CurveN { degree: c.degree, knots: c.knots.clone(), ctrl })
+            })
+            .collect()
+    };
     let rows: Vec<Vec<_>> = sections.iter().map(|s| s.curves.iter().map(loft_curve).collect()).collect();
     let plain = |v: f64| -> Result<Vec<CurveN<4>>> {
+        if count == 2 || homogeneous_spacing {
+            return curves_of(&carried(v)?);
+        }
         solidcore_ops::sweep::railed::interpolate_rail_stations(&rows, &along, v)
             .map(|cs| cs.into_iter().map(curve_n).collect())
             .map_err(|e| fail(&e.to_string()))

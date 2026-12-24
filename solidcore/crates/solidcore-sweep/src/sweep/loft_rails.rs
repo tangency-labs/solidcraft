@@ -209,6 +209,7 @@ impl Tolerance {
 }
 
 /// How a railed loft is built.
+#[allow(clippy::struct_excessive_bools)] // independent settings, not exclusive states
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RailLoftOptions {
     /// How the rails size a station.
@@ -227,9 +228,14 @@ pub struct RailLoftOptions {
     pub max_wires: usize,
     /// Whether stations warped along three or more rails lean where their guided points lie
     /// across the loft's direction, as they did before that was mended (the walls beside such a
-    /// section then tilt off it): for a caller that keeps the shape of a loft it made then. Off,
-    /// every station's guided points land on the rails.
+    /// section then tilt off it): for a caller that keeps the shape of a loft it made
+    /// then. Off, every station's guided points land on the rails.
     pub leaning_warp: bool,
+    /// Whether the wires are spaced as before #33625 ([`SkinStarts::homogeneous_spacing`]): for
+    /// a caller that keeps the shape of a loft it made then. The stations between more than two
+    /// sections are then the ones it was made with too: each control point on the curve through
+    /// its counterparts, which can overshoot a section.
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoftOptions {
@@ -245,6 +251,7 @@ impl RailLoftOptions {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -681,8 +688,9 @@ fn size_of(sections: &[Vec<(Plain, NurbCurve)>]) -> Result<f64> {
     Ok(lo.distance(hi))
 }
 
-// The centreline loft retains its global interpolation in the transported frame.
-// Guide-rail lofts use the shared vector blend in interpolate_rail_stations below.
+// The centreline loft retains its global interpolation in the transported frame, and a
+// guide-rail loft made with it keeps it (RailLoftOptions::homogeneous_spacing).
+// Other guide-rail lofts use the shared vector blend in interpolate_rail_stations below.
 /// The plain loft across more than two sections at the parameters `along`: per (curve, control
 /// point), the curve through its counterparts in every section (the kernel's interpolation of
 /// degree `min(3, sections - 1)`). None for two sections: [`blend`] goes straight between them.
@@ -1544,6 +1552,9 @@ struct Loft<'a> {
     rails: &'a [&'a Curve],
     opts: &'a RailLoftOptions,
     along: Vec<f64>,
+    /// With [`RailLoftOptions::homogeneous_spacing`], per (curve, control point), its curve
+    /// across the sections ([`across_curves`]); else none.
+    across: Vec<Vec<NurbCurve>>,
     normals: Vec<Vec3>,
     anchors: Vec<Vec<Anchor>>,
     /// The planes its stations keep ([`side_planes()`]).
@@ -1689,6 +1700,11 @@ impl<'a> Loft<'a> {
         for u in &mut along {
             *u /= total;
         }
+        let across = if opts.homogeneous_spacing {
+            across_curves(&sections, &along)?
+        } else {
+            Vec::new()
+        };
         let planes = if rails.len() <= 2 {
             let columns: Vec<Vec<Vec<Point3>>> = (0..n)
                 .map(|k| {
@@ -1721,6 +1737,7 @@ impl<'a> Loft<'a> {
             rails,
             opts,
             along,
+            across,
             normals: Vec::new(),
             anchors: Vec::new(),
             planes,
@@ -1848,10 +1865,11 @@ impl<'a> Loft<'a> {
     /// every curve of the section
     /// ([`interpolate_rail_stations`]). Between just two sections that is the straight [`blend`],
     /// taken directly: through weighted points and back it would differ in the last digits, and
-    /// those decide where the next wire goes.
+    /// those decide where the next wire goes. A loft that keeps its old spacing also keeps the
+    /// stations it was made with ([`across_curves`]).
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
-        if self.sections.len() == 2 {
-            return blend(&self.sections, &[], v);
+        if self.sections.len() == 2 || self.opts.homogeneous_spacing {
+            return blend(&self.sections, &self.across, v);
         }
         interpolate_rail_stations(&self.rows, &self.along, v)?
             .iter()
@@ -2611,6 +2629,10 @@ fn skin_of(
         SkinStarts::MATCHED
     } else {
         SkinStarts::default()
+    };
+    let starts = SkinStarts {
+        homogeneous_spacing: opts.homogeneous_spacing,
+        ..starts
     };
     skin_through(k, &curves, opts.degree, opts.cap, starts)
 }

@@ -192,17 +192,63 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
     }
 }
 
-/// The fixture was written by the 0.69.0 release CLI: the two cubic-Bezier sides
-/// in `a_single_rail_airfoil_loft_keeps_the_equal_sections_span`, 100 mm apart,
+/// `loft-circles-leave-angle-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 40 x 5 block
+/// from z = 10, and a loft from a circle of radius 5 (z = 0) to one of radius R (z = 10) joined
+/// to it, leaving the first at 60 degrees. R was changed from 6 to 10 mm, where 0.69.0 refused
+/// the loft: between the quarters' ends its turn was 1.41 times too large, and turned the wall
+/// into the circle's plane.
+///
+/// Turned alike all round, the wall is the surface of revolution of the cubic Hermite from
+/// (r, z) = (5, 0) with the derivative (5 cos 60 + 10 sin 60, 10 cos 60 - 5 sin 60) to (10, 10)
+/// with (5, 10). Its volume is `pi ∫ r² z' dt`, of degree 8 in `t`: 2249.316941337 by Simpson's
+/// rule on 4000 steps, beside the block's 8000.
+#[test]
+fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-circles-leave-angle-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+}
+
+/// Both fixtures were written by the release CLI of the version in their name: the two
+/// cubic-Bezier sides in `a_single_rail_airfoil_loft_keeps_the_equal_sections_span`, 100 mm apart,
 /// followed by a section scaled by 0.8 and shifted 20 mm over the last 20 mm.
+fn airfoil_loft_saved_by(version: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-rails-airfoil-{version}.sc"));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// 0.69.0 spaced its lofts another way, and a loft it saved keeps the shape it was made with,
+/// its stations between the sections included: it rebuilds to the saved volume and follows edits.
+/// A new loft of the same sketches does not pinch between its equal sections
+/// (`a_single_rail_airfoil_loft_keeps_the_equal_sections_span`).
+#[test]
+fn a_railed_loft_saved_by_0_69_0_rebuilds_as_it_was() {
+    let mut opened = airfoil_loft_saved_by("0.69.0");
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.kept_as_saved().is_empty(), "no saved body is kept in its place");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let rebuilt = volume(&mut again);
+    assert!(rel(rebuilt, saved) < 1e-9, "rebuilt: {rebuilt}, saved {saved}");
+}
+
+/// 0.71.0 made the loft with today's spacing and pinched the span between the equal sections.
 /// Green's theorem gives the airfoil area as 162 mm². The equal span alone
 /// therefore contributes 16200 mm³. The full volume is at most the root area
 /// times the rail's chord-length bound used in the command regression.
 #[test]
-fn a_railed_loft_saved_by_0_69_0_says_it_came_out_differently() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rails-airfoil-0.69.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path}));
+fn a_railed_loft_saved_by_0_71_0_says_it_came_out_differently() {
+    let mut opened = airfoil_loft_saved_by("0.71.0");
     let saved = volume(&mut opened);
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
