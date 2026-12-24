@@ -99,19 +99,16 @@ mod smlib {
     /// is done once more with its vertices beside the seams
     /// ([`solidcore_ops::session::splits_beside_seams`], #38396), its answer is held against more than
     /// the first: one that is [`wrong_after_a_refusal`] is refused, so that a refusal never turns
-    /// into a wrong body. It may take [`SECOND_WORK`] and no more, and it is not made at all where
-    /// this is the certified run after a fast one that was refused, answer beside the seams included.
+    /// into a wrong body. It may take [`SECOND_WORK`] and no more. The certified run after a fast
+    /// one that was refused makes it too: a fast answer can pass here and fail the full check, where
+    /// the certified one passes both.
     fn second_held<T>(operands: &[&Body], op: BoolOp, attempt: impl FnOnce() -> Result<T>, body: impl Fn(&T) -> Option<&Body>) -> Result<T> {
         use solidcore_ops::fuel::{self, Fuel};
         if !solidcore_ops::session::splits_beside_seams() {
             return attempt();
         }
-        let certified_after_fast = crate::rigor::retry_follows() && crate::rigor::rigor() == crate::rigor::Rigor::Certified;
         // (the answer of more than two bodies cannot be held against them, see `refuting`)
         let &[a, b] = operands else { return Err(not_met()) };
-        if certified_after_fast {
-            return Err(not_met());
-        }
         let limit = Fuel::Limit(SECOND_WORK);
         let made = fuel::within(limit, || {
             let made = attempt()?;
