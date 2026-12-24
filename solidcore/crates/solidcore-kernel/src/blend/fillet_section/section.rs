@@ -52,7 +52,7 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
-use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
 use crate::surface::procedural_blend::{
     count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
 };
@@ -329,8 +329,8 @@ pub(crate) fn section_law(
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::station_setbacks)
-            .map(GnLaw::EqualSetback)
+            .and_then(ChamferDefinition::station_size)
+            .map(GnLaw::from)
             .or_else(|| shared.map(GnLaw::SharedProfile))),
     }
 }
@@ -1684,11 +1684,16 @@ impl GnSectionFsg {
                 let cp = p.curve_parameter;
                 let w0 = uvs[0].evaluate_point(cp)?;
                 let w1 = uvs[1].evaluate_point(cp)?;
-                let t = p.user_doubles.first().copied().unwrap_or(f64::NAN);
+                let Some(&t) = p.user_doubles.first().filter(|t| t.is_finite()) else {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionDegenerate(SectionDegeneracy::NoLength),
+                    ));
+                };
                 pts.push((t, [w0.x, w0.y, w1.x, w1.y, cp]));
             }
             // (std::sort by `<`)
-            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
             let (Some(&(t_front, _)), Some(&(t_back, _))) = (pts.first(), pts.last()) else {
                 // "the round's stations have no length"
                 return Err(SolidError::blend(
@@ -1737,7 +1742,7 @@ impl GnSectionFsg {
                     }
                 }
             }
-            at.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+            at.sort_by(f64::total_cmp);
             for &aj in &at {
                 if ss.last().is_some_and(|&b| aj - b <= 1.0e-9 * law_scale) {
                     continue;
@@ -1830,17 +1835,37 @@ impl GnSectionFsg {
                 None => 0.0,
             };
             let rl: [&BSplineCurve; 2] = [&*rail1, &*rail2];
+            // a held distance and angle: the centre may lie on or behind the distance's face
+            // (`HeldAngle`), so a face's side is the other foot's, and its offset may be 0
+            let on_angle = matches!(
+                chamfer.and_then(ChamferDefinition::station_size),
+                Some(StationSize::Angle(_))
+            );
+            let across = [
+                rail2.evaluate_point(s_first)?,
+                rail1.evaluate_point(s_first)?,
+            ];
             let rows = r
                 .iter_mut()
                 .zip(side.iter_mut())
                 .zip(rl)
                 .zip(uvs.iter())
                 .zip(faces)
-                .zip(radii);
-            for (((((rf, sf), rail), uv), face), radius) in rows {
+                .zip(radii)
+                .zip(across);
+            for ((((((rf, sf), rail), uv), face), radius), across) in rows {
                 let rho = rail.evaluate_point(s_first)?;
                 let w = uv.evaluate_point(s_first)?;
                 let nrm = unit_normal(k, face, Point2::new(w.x, w.y))?;
+                if on_angle {
+                    *rf = radius.abs();
+                    *sf = if (across - rho).dot(nrm) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    continue;
+                }
                 let off = m - rho;
                 // the ball's radius where the solver gives it (its offsets'), else as the
                 // rails stand off
@@ -2230,11 +2255,7 @@ impl GnSectionFsg {
         // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
         // A chamfer held at every station is proved either way (T-7073): its stations are
         // solved from the feet's normals, which sampling the rails does not check
-        if k.uncertified()
-            && chamfer
-                .and_then(ChamferDefinition::station_setbacks)
-                .is_none()
-        {
+        if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2266,7 +2287,8 @@ impl GnSectionFsg {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
-        let uncertified = k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_)));
+        let uncertified =
+            k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_) | GnLaw::HeldAngle(_)));
         let sampled_sys = StationSystem {
             faces,
             leader: center,
