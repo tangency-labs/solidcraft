@@ -1432,7 +1432,8 @@ fn section_point(x: f64, y: f64, z: f64) -> solidcraft_engine::Sel {
 fn section_first_click_takes_each_origin_plane() {
     for name in ["XY", "XZ", "YZ"] {
         let mut h = harness();
-        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        // Keep the box away from the three squares. A coincident face is a valid support too.
+        h.app.run("solid.box", json!({"corner":[25,25,25],"length":20,"width":20,"height":10})).unwrap();
         h.app.start("inspect.section");
         h.frames(3);
         h.step(&json!({"click":{"plane":name}})).unwrap();
