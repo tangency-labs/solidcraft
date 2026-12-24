@@ -2639,6 +2639,47 @@ fn emboss_onto_several_faces_puts_each_profile_on_the_face_under_it() {
     assert!(rel(volume(&mut loaded), before + 8.) < 1e-9, "{}", volume(&mut loaded) - before);
 }
 
+/// #21423: an emboss onto several faces keeps each face of the body under its exact name.
+#[test]
+fn emboss_onto_several_faces_keeps_the_faces_exact_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    let lean = std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, -3, 12], "x_dir": [1, 0, 0], "y_dir": [0, lean, lean]}, "name": "Lean"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, 4], "p1": [1, 6]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -6], "p1": [1, -4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "Lean", "depth": 1, "face": [20, 15, 10], "faces": [[20, 0, 5]], "direction": "normal_to_face"}));
+    let faces = run(&mut s, "model.faces", json!({"body": "Block"}))["faces"].as_array().unwrap().clone();
+    // The box's top (z = 10) and front (y = 0), each with one 2 x 2 footprint in it.
+    for (axis, sign, level, name) in [(2_usize, 1.0, 10.0, "F1:+z"), (1, -1.0, 0.0, "F1:-y")] {
+        let face = faces
+            .iter()
+            .find(|f| {
+                f["plane_normal"].as_array().is_some_and(|n| n[axis].as_f64().unwrap_or(0.0) * sign > 0.99)
+                    && (f["point"][axis].as_f64().unwrap() - level).abs() < 1e-4
+                    && f["area"].as_f64().unwrap_or(0.0) > 300.0
+            })
+            .expect("surviving box face");
+        assert_eq!(solidcraft_doc::naming::strip_piece(face["name"].as_str().unwrap()), name, "{face}");
+        assert_eq!(face["exact"], json!(true), "{face}");
+    }
+}
+
+/// #21423: `direction` and `stop_at_edge` of the wrong JSON type are refused, not left out.
+#[test]
+fn emboss_refuses_a_direction_or_stop_of_the_wrong_type() {
+    let mut s = block_logo([5., 5.], [15., 15.]);
+    let saved = s.doc.to_json();
+    for (key, value) in [("direction", json!(true)), ("stop_at_edge", json!("true"))] {
+        let mut p = json!({"sketch": "Logo", "depth": 2, "face": [20, 15, 10]});
+        p[key] = value;
+        let e = s.execute("solid.emboss", &p).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be")), "{e}");
+    }
+    assert_eq!(s.doc.to_json(), saved);
+}
+
 /// #20386: an Emboss places its profiles itself, by a shift along the sketch's x and y, on a
 /// picked face and without one. The sketch stays where it is.
 #[test]

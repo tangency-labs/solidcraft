@@ -2361,6 +2361,22 @@ fn emboss_direction_icons_are_centred_top_to_bottom_in_their_tile() {
     }
 }
 
+/// A further Target Face on another body than the first is refused, not sent as a point the
+/// command would look for on the first body (#21423).
+#[test]
+fn emboss_refuses_a_further_target_face_on_another_body() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "solid.emboss").unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: 1, index: 0 }];
+    let face = |body: &str, x: f64| Sel::Face { body: body.into(), index: 0, point: Vec3::new(x, 0.0, 0.0) };
+    d.inputs[1].items = vec![face("Body1", 0.0), face("Body2", 10.0)];
+    let e = apply_commands(&h.app, &d).unwrap_err();
+    assert!(e.contains("faces of one body"), "{e}");
+    d.inputs[1].items = vec![face("Body1", 0.0), face("Body1", 10.0)];
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["faces"].as_array().map(Vec::len), Some(1), "{commands:?}");
+}
+
 /// Texts these dialogs draw themselves read in the user's language: the joints' Play button, the
 /// Motion Study's Loop, the Stitch tolerance hint, the Flange type and the Emboss note.
 #[test]

@@ -626,4 +626,27 @@ mod tests {
         assert_eq!(checked(1.0, 0), Err(EmbossRefusal::DepthOrProfiles));
         assert_eq!(checked(-1.0, 4096), Ok(()));
     }
+
+    #[test]
+    fn every_segment_of_a_long_outline_is_sampled() {
+        // A strip with 200 corners along each long side: 400 segments.
+        let low = (0..200).map(|i| Vec2::new(f64::from(i), 0.0));
+        let high = (0..200).rev().map(|i| Vec2::new(f64::from(i), 1.0));
+        let corners: Vec<Vec2> = low.chain(high).collect();
+        let strip = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 1.0, z: 0.0 } };
+        assert_eq!(outline_samples(&plane, &[strip]).len(), 400);
+    }
+
+    #[test]
+    fn a_round_the_profile_passes_beside_along_its_axis_is_not_run_onto() {
+        // Two rounds tangent along the same line, one from z = 0 to 20 and one from 30 to 50: a
+        // profile from z = 1 to 2 running past the line reaches only the first.
+        let laid = Plane { origin: Vec3 { x: 0.0, y: 10.0, z: 0.0 }, x: Vec3 { x: -1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 0.0, z: 1.0 } };
+        let z = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
+        let frame = touches(&laid, (Vec3::ZERO, z, 10.0, true), 1e-8).unwrap();
+        let near = TangentWall { origin: Vec3::ZERO, axis: z, radius: 10.0, frame, angles: (0.0, std::f64::consts::PI), heights: (0.0, 20.0) };
+        let far = TangentWall { heights: (30.0, 50.0), ..near };
+        assert_eq!(onto_wall(&laid, &[rect(-5.0, 1.0, 4.0, 2.0)], &[far, near], 1e-8), Ok(Some(1)));
+    }
 }

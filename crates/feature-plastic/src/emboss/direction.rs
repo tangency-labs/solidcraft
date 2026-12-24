@@ -853,4 +853,70 @@ mod tests {
             assert!((b.max.y - 11.).abs() < 1e-6 && (b.min.y + 10.).abs() < 1e-6, "stop {stop}: {b:?}");
         }
     }
+
+    #[test]
+    fn a_profile_goes_on_the_wall_by_the_meeting_that_lies_on_its_trimmed_face() {
+        // The half of the post with y <= 0 and its top cap, which the line along y runs beside.
+        // From y = 30 that line meets the whole cylinder first at y = +10, off the face, and
+        // then at y = -10, on it.
+        let half = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::new(0., 0.), radius: 10., start: std::f64::consts::PI, sweep: std::f64::consts::PI },
+                    Seg2::Line { a: Vec2::new(10., 0.), b: Vec2::new(-10., 0.) },
+                ],
+            },
+            holes: vec![],
+        };
+        let body = solidcraft_kernel::extrude(&Plane::XY, &[half], 0., 20.).unwrap().remove(0);
+        let top = face_where(&body, |s| matches!(s, Surf::Plane { n, .. } if n.z > 0.5));
+        let faces = [(wall(&body), Vec3::new(0., -10., 10.)), (top, Vec3::new(0., -5., 20.))];
+        let result = emboss_on_faces(&body, &faces, &facing_y(30.), &[rect(-2., 8., 2., 12.)], 1., EmbossDirection::Sketch, false).unwrap();
+        // 4 tall, between radius 10 and 11 over |x| <= 2.
+        let across = |r: f64| 2. * (r * r - 4.).sqrt() + r * r * cad_geom::det::asin(2. / r);
+        let want = 4. * (across(11.) - across(10.));
+        assert!((volume(&result) - volume(&body) - want).abs() < 1e-6, "{} vs {want}", volume(&result) - volume(&body));
+    }
+
+    #[test]
+    fn a_stopped_emboss_on_a_thin_sphere_adds_nothing_inside_it() {
+        // A shell 0.05 thick. On the solid ball the slab's overlap lies in material, so what the
+        // ball gains is the emboss alone; the shell must gain exactly that.
+        let ball = solidcraft_kernel::sphere(Vec3::ZERO, 10.).unwrap();
+        let hollow = solidcraft_kernel::sphere(Vec3::ZERO, 9.95).unwrap();
+        let shell = solidcraft_kernel::boolean(&ball, &hollow, BoolOp::Cut).unwrap().unwrap();
+        let added = |body: &Body| {
+            let face = face_where(body, |s| matches!(s, Surf::Sphere { r, .. } if (r - 10.).abs() < 1e-9));
+            let square = [rect(-2., -2., 2., 2.)];
+            let result = emboss_on_face(body, face, Vec3::new(0., 10., 0.), &facing_y(20.), &square, 1., EmbossDirection::Sketch, true).unwrap();
+            volume(&result) - volume(body)
+        };
+        assert!((added(&shell) - added(&ball)).abs() < 1e-6, "{} vs {}", added(&shell), added(&ball));
+    }
+
+    #[test]
+    fn a_stopped_deboss_leaves_what_stands_just_above_the_face() {
+        // A block with an arm held 0.05 above its top, joined by a post at one end.
+        let side = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let corners = [(0., 0.), (20., 0.), (20., 10.), (2., 10.), (2., 10.05), (18., 10.05), (18., 12.), (0., 12.)];
+        let outline = Region2 { outer: Loop2::polygon(&corners.map(|(x, z)| Vec2::new(x, z))), holes: vec![] };
+        let body = solidcraft_kernel::extrude(&side, &[outline], 0., 20.).unwrap().remove(0);
+        let top = face_where(&body, |s| matches!(s, Surf::Plane { n, d } if n.z > 0.5 && (d - 10.).abs() < 1e-9));
+        let above = Plane::new(Vec3::new(10., -10., 30.), Vec3::X, Vec3::Y).unwrap();
+        let square = [rect(-2., -2., 2., 2.)];
+        let result = emboss_on_face(&body, top, Vec3::new(10., -10., 10.), &above, &square, -1., EmbossDirection::Sketch, true).unwrap();
+        // 4 x 4 sunk 1 into the top; the arm over it is untouched.
+        assert!((volume(&body) - volume(&result) - 16.).abs() < 1e-6, "{}", volume(&body) - volume(&result));
+    }
+
+    #[test]
+    fn a_stopped_emboss_far_deeper_than_the_ball_reaches_its_depth() {
+        let ball = solidcraft_kernel::sphere(Vec3::ZERO, 10.).unwrap();
+        let face = face_where(&ball, |s| matches!(s, Surf::Sphere { .. }));
+        let square = [rect(-2., -2., 2., 2.)];
+        let result = emboss_on_face(&ball, face, Vec3::new(0., 10., 0.), &facing_y(20.), &square, 100., EmbossDirection::Sketch, true).unwrap();
+        // The middle of the square runs along +y out to radius 10 + 100.
+        let b = result.exact_bounds().unwrap();
+        assert!((b.max.y - 110.).abs() < 1e-6, "{b:?}");
+    }
 }
