@@ -58,6 +58,7 @@ use solidcore::blend::blend_refusal::{
     chain_continuation, chains_among, law_corner_where_it_closes, swallowed_tangent_bridges,
     BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
+use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
     sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
@@ -2349,6 +2350,14 @@ const PICKED_ID: u64 = ids::USER_1 - 1;
 /// The attribute id of [`InputEdge`]: ops' own, below `ids::USER_1` (`-1..=-7` are used).
 const INPUT_EDGE_ID: u64 = ids::USER_1 - 8;
 
+/// The attribute id of [`Picked`] inside one blend session's two passes ([`overflow_first`],
+/// [`roll_over`]), apart from [`PICKED_ID`]. Such a session may be one turn of a blend built in
+/// turns ([`in_turns`]), whose picks still carry the turns' tags, numbered over every turn's
+/// picks. Under one id the session would read those tags in place of its own (the first
+/// attribute of an id is the one found) and leave picks sharp, and would take off tags the
+/// later turns find their edges by.
+const PASS_PICKED_ID: u64 = ids::USER_1 - 11;
+
 /// An edge of the Roll-over's input that was not asked, put on before its first pass and
 /// handed on through every split and copy ([`roll_over`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -2857,7 +2866,7 @@ fn overflow_first(
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
         fresh.add_attribute(
             EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            Attribute::application(PASS_PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         // A non-overflowing edge coupled to another edge (e.g., a TightCorner bridge arc whose
         // radius only builds together with its flanking straight rounds) cannot go first on its
@@ -2968,7 +2977,7 @@ fn overflow_first(
         if let Err(e) = one {
             return Ok(Err(e));
         }
-        untagged(&mut fresh)?;
+        untagged_under(&mut fresh, PASS_PICKED_ID)?;
         return Ok(Ok(fresh));
     }
     // the picks a round of a lead edge runs on into, and the input for them all in one pass where
@@ -3002,7 +3011,7 @@ fn overflow_first(
     for i in rest {
         let mut left = false;
         for e in fresh.edge_list().to_vec() {
-            if picked_on(&fresh, e).is_some_and(|(_, p)| p == i) {
+            if picked_under(&fresh, e, PASS_PICKED_ID).is_some_and(|(_, p)| p == i) {
                 rest_edges.push(e);
                 rest_sizes.push(sizes.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
@@ -3065,7 +3074,7 @@ fn overflow_first(
             return Ok(Err(Error::StripEdgeLeftSharp { at }));
         }
     }
-    untagged(&mut fresh)?;
+    untagged_under(&mut fresh, PASS_PICKED_ID)?;
     Ok(Ok(fresh))
 }
 
@@ -3111,7 +3120,7 @@ fn chain_as_one(
         if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
             return Ok(Err(e));
         }
-        untagged(&mut whole)?;
+        untagged_under(&mut whole, PASS_PICKED_ID)?;
         finish(k, whole, proved)
     };
     match build() {
@@ -3349,7 +3358,7 @@ fn roll_over(
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
         fresh.add_attribute(
             EntityRef::Edge(to),
-            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            Attribute::application(PASS_PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         let companion = companions.contains(&e);
         if companion || roll_overs.iter().any(|r| r.concave == e) {
@@ -3450,7 +3459,7 @@ fn roll_over(
             // (#22151), B2's piece between the rails' crossing and V, which the second pass's
             // corner covers. This applies only to B2 itself. Its companions
             // can include convex edges at the far end of the chain.
-            if picked_on(&fresh, e).is_some_and(|(_, p)| p == i)
+            if picked_under(&fresh, e, PASS_PICKED_ID).is_some_and(|(_, p)| p == i)
                 && (companion || is_concave_edge(k, &mut fresh, e)?)
             {
                 remnants.push(e);
@@ -3539,7 +3548,7 @@ fn roll_over(
             return Ok(Err(e));
         }
     }
-    untagged(&mut fresh)?;
+    untagged_under(&mut fresh, PASS_PICKED_ID)?;
     Ok(Ok(fresh))
 }
 
@@ -3934,9 +3943,15 @@ fn blend_impl_tried(
         {
             // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
             // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
-            band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-                build(copy, Some(copy_order), sizes)
-            })
+            band_features::round_over(
+                body,
+                order,
+                kind,
+                edges,
+                sizes,
+                options,
+                |copy, copy_order| build(copy, Some(copy_order), sizes),
+            )
         } else {
             Ok(None)
         }
@@ -4998,6 +5013,8 @@ fn blend_routes(
     // whether a session refused the blend for taking polygon faces whole exactly at their
     // limit ([`taken_whole::at_limit_apart`])
     let limit = std::cell::Cell::new(PolygonLimit::default());
+    // a corner no turn comes to is filled once for the mitre and for Auto's turns
+    let kept = (kind == Blend::Round && any_mitre_first(turn, edge_turns)).then(keep_curved_fills);
     let first = crate::attempts::run("ops.blend.session", || {
         blend_session(
             body,
@@ -5070,6 +5087,7 @@ fn blend_routes(
         }
         other => other,
     };
+    drop(kept);
     let blended = match first {
         // Auto never refuses a blend the mitre builds: its swept turns are chosen per corner
         // ([`TurnChoice::Auto`]), each one the blend corner builds on its own, but a swept turn
@@ -5425,6 +5443,42 @@ fn blend_routes(
                     return Err(e);
                 }
                 Ok(None) | Err(_) => {}
+            }
+            // (not upstream) a convex round that ends partly under a face and partly past that
+            // face's side, on one in the same plane (a slab on part of a block's top): the round
+            // stops at that plane. The executives end a round on one face
+            if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                match crate::attempts::run_opt("ops.blend.square_ends", || {
+                    blend_running_out(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        options.contract,
+                        options.judge,
+                        RunOutPlan::SquareEnds,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
+                }
             }
             // (not upstream) two chamfers on the long edges of a narrow flat strip, wider than it:
             // they meet in a crease along it, where what that takes off is known
@@ -9986,7 +10040,7 @@ fn blend_running_out(
     use solidcore::blend::run_out::{
         plan, plan_chamfer_cut, plan_past_narrow_ends, plan_past_narrow_side,
         plan_past_overlapping_strips, plan_past_swallowed_chain, plan_past_swallowed_strip,
-        plan_past_swallowed_strips, RunOutKind,
+        plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -10026,6 +10080,10 @@ fn blend_running_out(
                 plan_past_swallowed_strips(k, b, &picked, kind, each)?
             }
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
+            RunOutPlan::SquareEnds => match kind {
+                RunOutKind::Round => plan_to_square_ends(k, b, &picked, each)?,
+                RunOutKind::Chamfer => None,
+            },
             RunOutPlan::ChamferCut => match kind {
                 RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each)?,
                 RunOutKind::Round => None,
@@ -10501,6 +10559,10 @@ enum RunOutPlan {
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
+    /// After the executives refused: convex rounds that stop at the planes square to their edges'
+    /// ends, where the faces there cover only part of a round's end
+    /// ([`solidcore::blend::run_out::plan_to_square_ends`]).
+    SquareEnds,
     /// After the executives refused: convex rounds wider than a face beside them whose far
     /// edge is concave, keeping that edge or rolled past it
     /// ([`solidcore::blend::run_out::plan_past_narrow_side`]).
