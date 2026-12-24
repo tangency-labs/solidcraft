@@ -235,6 +235,22 @@ impl Vec3Geom for Vec3 {
 /// The squared length under which a line's direction is taken as no direction.
 const NO_DIRECTION_SQ: f64 = 1.0e-24;
 
+/// The two points at distance `offset` from `point` along each coordinate axis.
+#[must_use]
+pub fn axis_offset_points(point: Vec3, offset: f64) -> [Vec3; 6] {
+    let x = Vec3::X * offset;
+    let y = Vec3::Y * offset;
+    let z = Vec3::Z * offset;
+    [
+        point - x,
+        point + x,
+        point - y,
+        point + y,
+        point - z,
+        point + z,
+    ]
+}
+
 /// A point's distance to a polyline: the nearest of its segments' own distances.
 #[must_use]
 pub fn polyline_distance(point: Vec3, points: &[Vec3]) -> f64 {
@@ -494,6 +510,17 @@ pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
             along
         },
     )
+}
+
+/// The point `length` from `from` towards `to`: where an arrow of a fixed length drawn from
+/// `from` at `to` ends (a widget's arrow on the screen, its length in pixels). `from` itself when
+/// `to` is not [`EPS`] away from it or a number is not finite.
+#[must_use]
+pub fn point_toward(from: Vec2, to: Vec2, length: f64) -> Vec2 {
+    match (to - from).normalized() {
+        Some(way) if length.is_finite() => from + way * length,
+        _ => from,
+    }
 }
 
 /// The unit directions leaving a run of points at its two ends, `(first, last)`, along its end
@@ -853,6 +880,17 @@ mod tests {
     }
 
     #[test]
+    fn point_toward_stops_at_its_length_and_stays_put_without_a_direction() {
+        let p = |x, y| Vec2::new(x, y);
+        assert_eq!(point_toward(p(1.0, 1.0), p(4.0, 5.0), 10.0), p(7.0, 9.0));
+        assert_eq!(point_toward(p(1.0, 1.0), p(1.0, 1.0), 10.0), p(1.0, 1.0));
+        assert_eq!(
+            point_toward(p(1.0, 1.0), p(f64::NAN, 5.0), 10.0),
+            p(1.0, 1.0)
+        );
+    }
+
+    #[test]
     fn nearest_point_takes_the_first_of_the_nearest_and_skips_what_is_not_finite() {
         let pts = [
             (0, Vec3::new(3.0, 0.0, 0.0)),
@@ -906,5 +944,41 @@ mod off_unrolled_chord_tests {
         );
         assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
+    }
+}
+
+/// Stack nonnegative layer thicknesses upward from zero, retaining each layer's two faces.
+/// Refuse nonfinite values or a total exceeding `limit` before returning any bands.
+pub fn stacked_bands(thicknesses: &[f64], limit: f64) -> Option<Vec<(f64, f64)>> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let mut z = 0.0;
+    let mut bands = Vec::with_capacity(thicknesses.len());
+    for &t in thicknesses {
+        if !t.is_finite() || t < 0.0 {
+            return None;
+        }
+        let top = z + t;
+        if !top.is_finite() || top > limit {
+            return None;
+        }
+        bands.push((z, top));
+        z = top;
+    }
+    Some(bands)
+}
+
+#[cfg(test)]
+mod stacked_band_tests {
+    #[test]
+    fn bands_accumulate_and_refuse_invalid_dimensions() {
+        assert_eq!(
+            super::stacked_bands(&[0.25, 0.0175, 1.0], 2.0),
+            Some(vec![(0.0, 0.25), (0.25, 0.2675), (0.2675, 1.2675)])
+        );
+        for values in [&[1.0, 2.0][..], &[-1.0], &[f64::NAN], &[f64::INFINITY]] {
+            assert!(super::stacked_bands(values, 2.0).is_none());
+        }
     }
 }

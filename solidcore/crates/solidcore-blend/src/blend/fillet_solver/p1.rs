@@ -409,8 +409,8 @@ impl FilletSurfaceGenerator {
     /// round between NURBS faces is its definition, the rails and uv curves rebuilt on its
     /// stations ([`CircularCrossSectionFsg::definition_surface`], the fork's cc08236).
     /// With it, a round whose centre line or a
-    /// rail turns at a knot (a corner of its radius law) is skinned piece by piece between
-    /// the turns and the pieces joined there
+    /// rail turns at a knot, or whose radius law has a corner there however slight, is skinned
+    /// piece by piece between the corners and the pieces joined there
     /// ([`CircularCrossSectionFsg::piecewise_surface`], the fork's 6eecf04); for a ball
     /// whose radius varies the pieces are returned too, for the solver to keep (the fork's
     /// `AddLawCornerPieces`, 7babe17).
@@ -429,9 +429,7 @@ impl FilletSurfaceGenerator {
         ball: Option<&crate::blend::fillet_standard_solver::p2::CircleBall>,
     ) -> Result<(Surface, Option<crate::blend::law_corners::LawCornerPieces>)> {
         use crate::blend::fillet_standard_solver::p1::RailSurface;
-        use crate::blend::fillet_standard_solver::touch_circle::{
-            corner_angle, fillet_curve_corners,
-        };
+        use crate::blend::fillet_standard_solver::touch_circle::round_corners;
         if let Self::GnSection(g) = self {
             let center =
                 center_line.ok_or_else(|| SolidError::invalid_input(OP, "NULL centre line"))?;
@@ -458,9 +456,9 @@ impl FilletSurfaceGenerator {
                 return Ok((s, None));
             }
             // the fork's `SmGnSectionFSG::CircleSurface` (6eecf04, 5fbffc9): where the
-            // centre line or a rail turns, the round skinned piece by piece and joined
-            let corners =
-                fillet_curve_corners(center, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
+            // centre line or a rail turns, or the radius law has a corner, the round skinned
+            // piece by piece and joined
+            let corners = round_corners(center, rail1, rail2, points, ball)?;
             if !corners.is_empty() {
                 // (each piece by its definition where it is one, #430)
                 let definition = crate::blend::fillet_standard_solver::p2::PieceDefinitionInputs {
@@ -700,6 +698,9 @@ pub struct FilletSolver {
     ///
     /// [`FilletVertex::facing_end`]: crate::blend::fillet_geom::p1::FilletVertex::facing_end
     pub extend_to_facing_end: bool,
+    /// Not upstream: the blend of an open edge was run on so past both its ends, all the way
+    /// round.
+    pub runs_all_round: bool,
     /// Fork `m_dTraceReach` (WR-609, `fixes.fillet_trace_reaches_rails`): how far (3D)
     /// the trace's base surface domains reach past their own at least, across the edge
     /// (`0` = by the extension factor alone; [`FilletSolver::domain_extension`]).
@@ -772,6 +773,10 @@ pub struct FilletSolver {
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
+    /// Not upstream (#16948): the sharp edges each rail rides partway, as the rails' judgement
+    /// took them (`RailsFit::rides_edge`), where its caller asks for rides. The rollover recovery
+    /// rides these and no other.
+    pub ridden_edges: [Vec<EdgeId>; 2],
     /// Not upstream (solidcore-native): whether the solver's edge is a piece of an edge split
     /// where its ball's contact crosses a tangent seam ([`crate::blend::contact_crossings`]),
     /// in the session that builds those pieces (`FilletSession::set_seam_split`). Only there
@@ -919,6 +924,7 @@ impl FilletSolver {
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
             rolled_edges: [None, None],
+            ridden_edges: [Vec::new(), Vec::new()],
             seam_split: false,
             edgeuses: [None, None],
             executive: None,
@@ -937,6 +943,7 @@ impl FilletSolver {
             saved_offsets: [0.0, 0.0],
             surface_extension_factor: 0.5,
             extend_to_facing_end: false,
+            runs_all_round: false,
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
