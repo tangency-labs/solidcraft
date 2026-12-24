@@ -506,9 +506,9 @@ touch a further face.
 A face that runs through the point where a dip's ball touches the face beside the round, a pocket's
 wall cut down there, is not tangent to the ball and can cross its zone once both have moved. Most
 such shells build with the two taken as only touching, as the tangent faces there are, and are made
-so. One that is refused is made again with the pair cut (), and kept where no hollow
+so. One that is refused is made again with the pair cut (`ZoneCrossings`), and kept where no hollow
 is lost and the wall is nowhere thinner than asked
-().
+(`a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell`).
 
 ### 5.2 Mitres and the reach, as they run today
 
