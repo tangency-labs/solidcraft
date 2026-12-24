@@ -142,9 +142,12 @@ fn own_size(s: &Session, r: &Resized, point: Vec3, body: Option<&str>) -> std::r
     let n = &f.name;
     let own = |field, old: &Expr| Ok(Own { field, old: old.clone(), edge: None });
     match &f.kind {
+        FeatureKind::Fillet { style: FilletStyle::FullRound, .. } => {
+            Err(format!("{n} is a full round, and the sides set its radius: change the distance between them instead"))
+        }
         FeatureKind::Fillet { style, radius, edge_radii, .. } => {
             let other = match style {
-                FilletStyle::Constant => None,
+                FilletStyle::Constant | FilletStyle::FullRound => None,
                 FilletStyle::TwoDistance { .. } => Some("a fillet of two distances"),
                 FilletStyle::Variable { .. } => Some("a variable fillet"),
                 FilletStyle::Spline { .. } => Some("a fillet whose radius varies along a spline"),

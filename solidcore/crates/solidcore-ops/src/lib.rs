@@ -199,6 +199,7 @@ pub use blend::chamfer_sides_ordered_with;
 pub use blend::chamfer_sides_with;
 pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
+pub use blend::edge_rides_left;
 pub use blend::edges_kept;
 pub use blend::edges_share_wedge;
 pub use blend::fill_past_rim;
