@@ -141,7 +141,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_trim")
         .contract(&INSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body (a surface body of one face); distance: expr (more than 0: how far in from the face's edges, measured along the face); keep: [x,y,z] or [[x,y,z]] (a point on the part to keep, at least the distance in from the edges; several points where what is left comes apart). The face trimmed back from every edge by the distance, its surface unchanged: each edge's offset along the face, rounded about each corner where the face turns in; a hole grows by the distance. Refused where nothing that far from the edges is left at a point, never a band kept instead", feature_common_doc!())),
+        .params(concat!("body (a surface body: every face of it, inset from the sheet's outline; where the outline passes from one face to the next it must run straight on, as a line into its round); distance: expr (more than 0: how far in from the sheet's outline, measured along it); keep: [x,y,z] or [[x,y,z]] (a point on the part to keep, at least the distance in from the edges; several points where what is left comes apart). The sheet trimmed back from its outline by the distance, its surfaces unchanged: each edge's offset along its face, rounded about each corner where the outline turns in; a hole grows by the distance. Refused where nothing that far from the outline is left at a point, never a band kept instead; on a sheet of several faces also, for now, where a hole or a notch lies nearer than the distance to an edge two faces share, or an end face is shorter than it", feature_common_doc!())),
     CommandSpec::new("surface.untrim", "Untrim", crate::checked!("surface.untrim", untrim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_untrim")
@@ -454,7 +454,7 @@ fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::ReverseNormal { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
 }
 
-/// `surface.inset`: a one-face surface body trimmed back from its edges by a distance along it.
+/// `surface.inset`: a surface body trimmed back from its edges by a distance along it.
 fn inset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.inset";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
