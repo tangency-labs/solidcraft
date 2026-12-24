@@ -264,11 +264,12 @@ fn where_text(app: &SolveApp, note: &Note) -> String {
     on_and_at(note.target.as_ref().map(target_text), &at)
 }
 
-/// The same for an agent: in millimetres and with a face's index too, as the commands take them.
+/// The same for an agent: in millimetres and with a face's or an edge's index too, as the commands take them.
 fn where_for_agent(note: &Note) -> String {
     let at = format!("({:.1}, {:.1}, {:.1}) mm", note.anchor.x, note.anchor.y, note.anchor.z);
     let target = note.target.as_ref().map(|target| match (target.kind.as_str(), target.index) {
         ("face", Some(index)) => named(target, &format!("{} (index {index})", face_numbers::number(index))),
+        ("edge", Some(index)) => named(target, &format!("{} (index {index})", index + 1)),
         _ => target_text(target),
     });
     on_and_at(target, &at)
@@ -281,10 +282,11 @@ fn on_and_at(target: Option<String>, at: &str) -> String {
     }
 }
 
-/// What a note is on, as people read it.
+/// What a note is on, as people read it: faces and edges are counted from 1, as in Select Other.
 fn target_text(target: &NoteTarget) -> String {
     let number = match (target.kind.as_str(), target.index) {
         ("face", Some(index)) => face_numbers::number(index).to_string(),
+        ("edge", Some(index)) => (index + 1).to_string(),
         (_, Some(index)) => index.to_string(),
         (_, None) => String::new(),
     };
@@ -360,6 +362,21 @@ mod tests {
         assert!(where_text(&h.app, &note).starts_with(&format!("face {} of \"Box\" at ", index + 1)), "{}", where_text(&h.app, &note));
         let copied = agent_text(&h.app);
         assert!(copied.contains(&format!("face {} (index {index}) of \"Box\" at (5.0, 10.0, 30.0) mm", index + 1)), "{copied}");
+    }
+
+    /// The same for an edge.
+    #[test]
+    fn an_edge_is_numbered_as_in_select_other_and_the_agent_gets_its_index_too() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.run("select.set", json!({"items": [{"type": "edge", "body": "Box", "point": [5.0, 0.0, 30.0]}]})).unwrap();
+        h.app.run("note.add", json!({"text": "Break this edge"})).unwrap();
+        let index = h.app.session.doc.notes[0].target.as_ref().unwrap().index.unwrap();
+        assert_eq!(selection_target(&h.app).unwrap(), format!("edge {} of \"Box\"", index + 1));
+        let note = h.app.session.doc.notes[0].clone();
+        assert!(where_text(&h.app, &note).starts_with(&format!("edge {} of \"Box\" at ", index + 1)), "{}", where_text(&h.app, &note));
+        let copied = agent_text(&h.app);
+        assert!(copied.contains(&format!("edge {} (index {index}) of \"Box\" at ", index + 1)), "{copied}");
     }
 
     /// The list reads in the design's unit; the copied text stays in millimetres, as commands read it.
