@@ -708,8 +708,10 @@ fn clear_conversation(
     #[cfg(not(target_arch = "wasm32"))]
     {
         chat.export_tools = None;
+        chat.transcript_cache.clear();
     }
     chat.items.clear();
+    chat.reset_scroll();
     chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;

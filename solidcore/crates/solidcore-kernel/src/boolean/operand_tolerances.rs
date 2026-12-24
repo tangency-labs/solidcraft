@@ -18,23 +18,35 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
-use crate::geom::certified::{distance, UNDERFLOW_ROOT};
+use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
-    USE_DEFAULT, ZONE_TOL_3D,
+    GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p2::{cover_widest_tolerance, widest_tolerance};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::{edge, vertex, Brep, EdgeId};
+
+/// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
+/// `direction`, times the length of `direction`. A body moved or turned into place stores each
+/// coordinate to an ulp of its own size, so each axis counts by its share of `direction`: a
+/// large coordinate square to `direction` moves nothing along it.
+fn stored_rounding_along(direction: Point3, p: Point3, q: Point3) -> f64 {
+    gamma(12)
+        * (direction.x.abs() * (p.x.abs() + q.x.abs())
+            + direction.y.abs() * (p.y.abs() + q.y.abs())
+            + direction.z.abs() * (p.z.abs() + q.z.abs()))
+}
 
 /// Two different drops of a corner on the two straight edges of a planar corner are
 /// two places. If both lie in the intersection search bands but past the edges' own
@@ -80,7 +92,10 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
                 if ![v.point, q].into_iter().all(|p| {
                     let delta = p - position.origin();
                     let round = gamma(12) * delta.length() + UNDERFLOW_ROOT;
-                    delta.dot(normal).abs() <= round * len
+                    // The local offset does not show what a coordinate far from the
+                    // origin was rounded by when it was stored.
+                    let stored = stored_rounding_along(normal, p, position.origin());
+                    delta.dot(normal).abs() <= round * len + stored
                 }) {
                     continue;
                 }
@@ -129,8 +144,12 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
                     let gap = foot.length();
                     let contact = coincidence_tol_3d(k, q_zone, ed.tolerance);
                     // The foot is distinctly off this edge, but the wider intersection
-                    // search still includes it (including rounding at the band's end).
-                    if !(gap - rounding > contact && gap - rounding <= q_zone + ed.tolerance) {
+                    // search still includes it (including rounding at the band's end, that
+                    // of the stored coordinates too).
+                    let stored = stored_rounding_along(foot, support.line_point(), q) / gap;
+                    if !(gap - rounding > contact
+                        && gap - rounding - stored <= q_zone + ed.tolerance)
+                    {
                         continue;
                     }
                     for &(other_foot, other_zone, other_gap, other_error) in &feet {
@@ -141,6 +160,56 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
                     }
                     feet.push((foot, ed.tolerance, gap - rounding, rounding));
                 }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+/// Distinct parallel analytic supports introduce a feature even when neither
+/// operand has a short edge (a plane just inside a block is the simplest case).
+/// Use a lower bound on their separation, excluding supports already coincident
+/// at their declared tolerances. Resolving rounding alone would turn tolerated
+/// offsets at a curved seam into artificial sliver features.
+fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    for fa in a.faces().ids() {
+        k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
+        let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let ap = pa.position();
+        let n = ap.z_axis();
+        let len = n.length();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        for fb in b.faces().ids() {
+            let Some(SurfaceKind::Plane(pb)) = b.face(fb)?.surface.as_ref().map(Surface::kind)
+            else {
+                continue;
+            };
+            let bp = pb.position();
+            // Only exactly parallel stored normals: near-parallel planes can
+            // intersect, so their origin offset is not a separation bound.
+            if n.cross(bp.z_axis()).length() != 0.0 {
+                continue;
+            }
+            let delta = bp.origin() - ap.origin();
+            let gap = delta.dot(n).abs() / len;
+            // Three subtractions, three products, two additions and division;
+            // gamma(12) also covers normal length and the final subtraction.
+            let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
+            let separation = gap - round;
+            // An offset inside either face's declared coincidence reach is
+            // already one place, not a feature to resolve more finely. In
+            // particular, tightening to a fraction of such an offset would
+            // invalidate the absorbed vertex balls used at curved seams.
+            let size = ap.origin().length().max(bp.origin().length());
+            let coincidence =
+                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
+            if separation > coincidence {
+                smallest = smallest.min(separation);
             }
         }
     }
@@ -214,6 +283,13 @@ fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
 /// Where that gap fits inside the imprint's search band, the imprint can put the outer rim on
 /// the inner rim's disc and discard the material between them. Lower the working zone only
 /// for a positive gap proved after rounding, keeping exact coincidences as contacts.
+///
+/// A gap within the rounding of the rims' coordinates is a contact too: two evaluations of one
+/// point of a rim can differ by [`GAP_REMEASURE_ULPS`] units in the last place of its largest
+/// coordinate, so a narrower gap does not tell two places apart, and the operands need not be
+/// provable at a zone finer than it. For a pin of radius 2.5 filling a hole 1.07e-12 wider, 3 m
+/// from the origin, the attempt halved the trims until its budget was spent, and the operands
+/// then kept their zones all the same (#36208).
 fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let b_rims = circular_rims(k, b)?;
@@ -225,6 +301,9 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
         let Some(other_rims) = b_rims.get(&center) else {
             continue;
         };
+        let far = center
+            .into_iter()
+            .fold(0.0f64, |far, x| far.max(f64::from_bits(x).abs()));
         for (rim, normal, tol) in rims {
             for &(other, other_normal, other_tol) in other_rims {
                 k.check_cancelled(OP_DISTINCT_RIMS)?;
@@ -238,7 +317,9 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
                 // the source zone, even when the rims themselves are already distinct.
                 let reach = coincidence_reach_3d(k, tol, other_tol, size)
                     .max(zone_reach_3d(tol + other_tol, size));
-                if separation <= reach {
+                let largest = far + size;
+                let one_place = GAP_REMEASURE_ULPS * (next_up(largest) - largest);
+                if separation > one_place && separation <= reach {
                     smallest = smallest.min(separation);
                 }
             }
@@ -251,7 +332,8 @@ fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> R
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    tighten_for_clearance(k, a, b, first.min(second))
+    let planes = distinct_parallel_planes(k, a, b)?;
+    tighten_for_clearance(k, a, b, first.min(second).min(planes))
 }
 
 /// Both operands must validate at their resulting zones before either is changed.
@@ -357,6 +439,59 @@ fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> 
         tightened(k, coarse, need)?;
     }
     Ok(())
+}
+
+/// Whether one of `a` and `b` carries a valid sub-default zone tolerance strictly finer than the
+/// other's, so a boolean refused with [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`]
+/// may be retried after tightening the coarser operand to that finer tolerance
+/// ([`tighten_coarse_to_sub_default_finer`]).
+pub(super) fn has_sub_default_finer(a: &Brep, b: &Brep) -> bool {
+    let (ta, tb) = (a.tolerance(), b.tolerance());
+    let (fine, coarse) = match ta.partial_cmp(&tb) {
+        Some(core::cmp::Ordering::Less) => (ta, tb),
+        Some(core::cmp::Ordering::Greater) => (tb, ta),
+        _ => return false,
+    };
+    fine.is_finite()
+        && fine > 0.0
+        && fine != UNINIT_TOL
+        && fine != USE_DEFAULT
+        && fine < ZONE_TOL_3D
+        && fine < coarse
+}
+
+/// Retry helper for [`crate::boolean::api_brep`]: after a boolean is refused with
+/// [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`], tighten the coarser operand to
+/// the finer operand's sub-default zone tolerance when the coarser operand validates at that
+/// zone. Returns `true` when the coarser operand's tolerance was strictly lowered.
+///
+/// Keeping [`tightened_to_finer`] at `main`'s `FEATURE_MARGIN * shortest_edge` on the first try
+/// leaves ordinary joins of fine-tolerance STEP parts across nanometre/micron gaps untouched,
+/// while letting sub-default operands whose loops touch at the default zone succeed on retry
+/// regardless of operand order.
+///
+/// # Errors
+/// Those of [`valid_at_zone`] and [`tightened`].
+pub(super) fn tighten_coarse_to_sub_default_finer(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<bool> {
+    if !has_sub_default_finer(a, b) {
+        return Ok(false);
+    }
+    let (coarse, fine) = match a.tolerance().partial_cmp(&b.tolerance()) {
+        Some(core::cmp::Ordering::Greater) => (a, b),
+        Some(core::cmp::Ordering::Less) => (b, a),
+        _ => return Ok(false),
+    };
+    let before = coarse.tolerance();
+    let need = fine.tolerance();
+    if valid_at_zone(k, coarse, need)? {
+        tightened(k, coarse, need)?;
+        return Ok(coarse.tolerance() < before);
+    }
+    Ok(false)
 }
 
 /// The edges of `into` that lie wholly within the tolerance of a vertex of `other`, each
@@ -647,9 +782,108 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
     Ok(())
 }
 
+/// The widest face, edge or vertex tolerance the operands of a boolean bring to it, each within
+/// what its own body's tolerance allows ([`LARGE_SMALL_SIZE_RATIO`] times it).
+///
+/// The kernel's result has its first operand's tolerance, and keeps each entity's. An imported
+/// part read at 0.003 mm can have an edge 0.08 mm off its face, which its tolerance allows; cut
+/// from a box at the default 0.00002 mm, that edge is past what the box's tolerance allows, and
+/// the check refused a sound result (`SmBrep` tests #59 and #82). The part cut by the box, with
+/// the part's tolerance, was made (tangency-labs/solidcraft#32173).
+#[derive(Debug, Clone, Copy)]
+pub struct CarriedTolerance(f64);
+
+impl CarriedTolerance {
+    /// What `operands` bring, as they go into the boolean.
+    ///
+    /// # Errors
+    /// Those of the entity walks.
+    pub fn of(operands: [&Brep; 2]) -> Result<Self> {
+        let mut most = 0.0_f64;
+        for b in operands {
+            let widest = widest_tolerance(b)?;
+            if widest < LARGE_SMALL_SIZE_RATIO * b.tolerance() {
+                most = most.max(widest);
+            }
+        }
+        Ok(Self(most))
+    }
+
+    /// Raises the tolerance of the result `r` to cover its widest entity's
+    /// ([`cover_widest_tolerance`]) where an operand brought one that wide. A wider one the
+    /// boolean itself made is left for the check to refuse.
+    ///
+    /// # Errors
+    /// Those of [`cover_widest_tolerance`].
+    pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
+        if self.0 >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest_tolerance(r)? <= self.0 {
+            cover_widest_tolerance(k, r)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result keeps a tolerance wider than any an operand brought, for the check to refuse; one
+    /// an operand brought is covered, by a thousandth of it. An operand whose own tolerance does
+    /// not allow its widest entity brings only what it does allow of the other.
+    #[test]
+    fn only_a_tolerance_an_operand_brought_is_covered() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let plain = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let mut wide = brep_copy(&mut k, &plain).unwrap();
+        let e = wide.edges().ids().next().unwrap();
+        edge::set_tolerance(&mut wide, e, 0.04, true, true).unwrap();
+        let before = wide.tolerance();
+        let brought = CarriedTolerance::of([&wide, &plain]).unwrap();
+        assert_eq!(brought.0.to_bits(), plain.tolerance().to_bits());
+        CarriedTolerance(0.039).cover(&k, &mut wide).unwrap();
+        assert_eq!(wide.tolerance().to_bits(), before.to_bits());
+        CarriedTolerance(0.04).cover(&k, &mut wide).unwrap();
+        assert!(
+            wide.tolerance() > 4e-5 && wide.tolerance() < 5e-5,
+            "{}",
+            wide.tolerance()
+        );
+        let brought = CarriedTolerance::of([&plain, &wide]).unwrap();
+        assert_eq!(brought.0.to_bits(), 0.04_f64.to_bits());
+    }
+
+    /// Parallel supports inside the native coincidence reach must not shrink
+    /// an operand's tolerance. A gap past that reach still resolves a thin cut.
+    #[test]
+    fn parallel_support_features_respect_native_coincidence() {
+        let mut k = Kernel::default();
+        for gap in [-1.5e-9, -5e-10, 0.0, 5e-10, 1.5e-9, 5e-9, 2e-5] {
+            let mut a =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 0.6, 0.4, 0.25)
+                    .unwrap();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, gap, 0.0),
+                0.6,
+                0.4,
+                0.25,
+            )
+            .unwrap();
+            let separation = distinct_parallel_planes(&k, &a, &b).unwrap();
+            if gap == 2e-5 {
+                assert!((separation - gap).abs() < gamma(64));
+            } else {
+                // Remaining distinct support pairs are separated by at least
+                // the box height, not the tolerated displacement of its sides.
+                assert!(separation > 0.2);
+                let before = (a.tolerance(), b.tolerance());
+                matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+                assert_eq!((a.tolerance(), b.tolerance()), before);
+            }
+        }
+    }
 
     #[test]
     fn a_fine_tool_does_not_prevent_refining_the_stock_rim() {
@@ -674,6 +908,45 @@ mod tests {
             stock.tolerance()
         );
         assert_eq!(tool.tolerance(), fine_zone);
+    }
+
+    /// #36208: 3 m from the origin two evaluations of a point can differ by 2^11 units in the
+    /// last place of its largest coordinate, 2^11 * 2^-41 = 9.3e-10. Rims 1.07e-12 apart are one
+    /// contact there, so no finer zone is tried: the match costs the polls of equal rims. Rims
+    /// 1e-8 apart are two, as are rims 1.07e-12 apart about the origin, where the bound is
+    /// 2^11 * 2^-51 = 9.1e-13.
+    #[test]
+    fn rims_closer_than_their_coordinates_resolve_are_one_contact() {
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let filled = 2.500_000_000_001_071_6;
+        let far = Point3::new(3028.95, 3251.2, 2392.875);
+        let clearance = |at, radius| {
+            let mut k = Kernel::default();
+            let a = create_cylinder(&mut k, at, radius, 12.7).unwrap();
+            let b = create_cylinder(&mut k, at, 2.5, 12.7).unwrap();
+            distinct_circular_rims(&k, &a, &b).unwrap()
+        };
+        assert!(clearance(far, filled).is_infinite());
+        assert!(clearance(far, 2.5).is_infinite());
+        let wide = clearance(far, 2.5 + 1e-8);
+        assert!((wide - 1e-8).abs() < 1e-11, "{wide:e}");
+        let near = clearance(Point3::ZERO, filled);
+        assert!((near - (filled - 2.5)).abs() < 1e-13, "{near:e}");
+
+        let polls = |radius| {
+            let mut k = Kernel::default();
+            let mut a = create_cylinder(&mut k, far, radius, 12.7).unwrap();
+            let mut b = create_cylinder(&mut k, far, 2.5, 12.7).unwrap();
+            let zones = (a.tolerance(), b.tolerance());
+            let counted = CancelToken::after_polls(u64::MAX);
+            k.set_cancel_token(counted.clone());
+            matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+            assert_eq!((a.tolerance(), b.tolerance()), zones);
+            counted.polls().unwrap()
+        };
+        assert_eq!(polls(filled), polls(2.5));
     }
 
     #[test]
@@ -893,5 +1166,49 @@ mod tests {
         let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
         assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
         assert!(balls.near(5.0).is_empty());
+    }
+
+    /// On the first try, `matched_tolerances` keeps `main`'s edge-length budget and leaves a
+    /// default peer untouched when the sub-default operand has long edges; the `FaceLoopsTouch`
+    /// retry helper `tighten_coarse_to_sub_default_finer` tightens the default peer to the
+    /// finer operand's zone tolerance in both operand orders.
+    #[test]
+    fn matched_tolerances_keeps_default_peer_until_finer_retry_both_orders() {
+        let mut k = Kernel::default();
+        let make_pair = |k: &mut Kernel| {
+            let mut fine = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(0.0, 0.0, 0.0),
+                0.1,
+                0.1,
+                0.3,
+            )
+            .unwrap();
+            tightened(k, &mut fine, 1e-6).unwrap();
+            let coarse = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(-2.0, -2.0, 0.0),
+                4.0,
+                4.0,
+                1.0,
+            )
+            .unwrap();
+            (fine, coarse)
+        };
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut fine, &mut coarse).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut fine, &mut coarse).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
+
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut coarse, &mut fine).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut coarse, &mut fine).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
     }
 }
