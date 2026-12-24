@@ -2466,3 +2466,48 @@ fn intersect_saved_as_chords_redrawn_as_one_ellipse_reports_the_constraint_on_a_
     assert!(matches!(sk.curves[curves[0]].kind, CurveKind::Ellipse { .. }));
     assert!(!sk.link(&link).unwrap().lost);
 }
+
+/// #36558: a dimension from a corner of a projected face to the centre of a hole in it goes from the
+/// outline when that is read without the hole. Kept, it reads what it last did, also when the face is
+/// resized meanwhile. Once the hole is in the outline again, moved too, it is back on the projection by
+/// the names of the edges it was on, and nothing of what was kept is left.
+#[test]
+fn a_kept_dimension_reads_its_last_geometry_until_its_edges_are_projected_again() {
+    let names = |n: usize| -> Vec<String> { ["south", "east", "north", "west", "hole"].iter().take(n).map(|name| name.to_string()).collect() };
+    let drilled = |size: f64, x: f64, y: f64| -> Vec<LinkGeom> { square(size).into_iter().chain([LinkGeom::Circle(Vec2::new(x, y), 3.0)]).collect() };
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &drilled(10.0, 2.0, 4.0)).unwrap();
+    sk.update_link_named(&link, &drilled(10.0, 2.0, 4.0), &names(5)).unwrap();
+    let at = |x: f64, y: f64| sk.points.iter().position(|p| p.link.is_some() && p.pos.dist(Vec2::new(x, y)) < 1e-9).unwrap();
+    let (p, q) = (at(10.0, 10.0), at(2.0, 4.0));
+    let id = sk.add_constraint(ConstraintKind::Distance { p, q, value: 10.0 }, None).unwrap();
+    sk.constraints[0].driven = true;
+    // What the dimension measures, and the link of both its points.
+    let reading = |sk: &Sketch| {
+        let kind = &sk.constraints.iter().find(|c| c.id == id)?.kind;
+        let links: Vec<_> = kind.indices().0.into_iter().map(|p| sk.points[p].link.clone().unwrap()).collect();
+        assert_eq!(links[0], links[1]);
+        Some((crate::measure_dimension(sk, kind).unwrap(), links[0].clone()))
+    };
+    let reads = |sk: &Sketch, length: f64, on: &str| reading(sk).is_some_and(|(v, link)| (v - length).abs() < 1e-9 && link == on);
+    // From (10, 10) to (2, 4): 8 across and 6 up.
+    assert!(reads(&sk, 10.0, &link), "{:?}", reading(&sk));
+
+    for size in [10.0, 12.0] {
+        let saved = sk.clone();
+        sk.update_link_named(&link, &square(size), &names(4)).unwrap();
+        sk.find_kept_dimensions();
+        assert!(reading(&sk).is_none(), "{size}: there is no hole to find it on");
+        sk.keep_dimensions(&saved);
+        assert!(reads(&sk, 10.0, &format!("{link}.kept")), "{size}: {:?}", reading(&sk));
+        let kept: Vec<_> = sk.links.iter().map(|l| (l.kept_from(), l.frozen, l.hidden)).collect();
+        assert_eq!(kept, [(None, false, false), (Some(link.as_str()), true, true)], "{size}");
+    }
+
+    // From (12, 12) to (0, -4): 12 across and 16 up.
+    sk.update_link_named(&link, &drilled(12.0, 0.0, -4.0), &names(5)).unwrap();
+    sk.find_kept_dimensions();
+    assert!(reads(&sk, 20.0, &link), "{:?}", reading(&sk));
+    // The origin, four corners and the centre.
+    assert_eq!((sk.links.len(), sk.curves.len(), sk.points.len()), (1, 5, 6));
+}

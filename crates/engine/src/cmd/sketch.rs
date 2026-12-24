@@ -6944,22 +6944,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
-    // An annotation plane keeps a dimension on an edge that is gone from a projected face, and the
-    // edit reads the links again without it before it starts. Dimensions, what is drawn on the plane
-    // and whole projections are deleted from the plane as it is saved, so that such a dimension stays
-    // unless it is named. Part of a projection needs the links read again, as the rest of it is broken
-    // off where the model has it now: a dimension named with it that is gone by then is deleted too.
-    let plane = sketch_store::target(s, p, cmd).ok().filter(|_| model_edit).and_then(|id| s.doc.annotations.plane(id));
-    let kept: std::collections::BTreeSet<String> = plane.map(|p| p.sketch.constraints.iter().map(|c| c.id.clone()).collect()).unwrap_or_default();
-    let saved = plane.map(|p| &p.sketch).filter(|sk| {
-        let holds = |id: &String| kept.contains(id) || sk.link(id).is_some() || sk.curve_index(id).is_some() || sk.point_index(id).is_some();
-        ids.iter().all(holds) && super::sketch_links::touched_links(sk, &ids).is_empty()
-    });
-    let saved = saved.cloned();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
-        if let Some(saved) = saved {
-            *sk = saved;
-        }
         let mut curves = Vec::new();
         let mut points = Vec::new();
         let mut cons = Vec::new();
@@ -6993,7 +6978,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else if sk.groups.iter().any(|b| &b.id == id) {
                 // A group's id ungroups it: its curves stay, as plain geometry.
                 sk.ungroup(id)?;
-            } else if !kept.contains(id) {
+            } else {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
         }
