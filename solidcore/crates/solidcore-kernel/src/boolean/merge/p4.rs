@@ -2429,6 +2429,7 @@ fn open_loop_failure(
                 edge,
                 in_other,
                 result_empty: false,
+                misplaced: None,
             },
         ),
         _ => error,
@@ -2622,31 +2623,39 @@ struct Misplaced {
 /// not, or misses one it should. A face's recorded class is not the end of it: walls that lie on
 /// each other (the two sides of a zero-width slit, a strip of no width between two edges) are
 /// sorted out later in the merge, and there the class can read as a conflict in a result that is
-/// right. A point that cannot be classified shows nothing.
+/// right. A reading that fails for any other reason than a cancellation shows nothing, so the
+/// result stays. One with no material left is refused as that by its own check
+/// (`solid_result_holds`).
 ///
 /// # Errors
 ///
-/// A cancellation or an unported step of the classification.
+/// A cancellation or a spent work budget, nothing else.
 fn wrong_in_result(
     k: &Kernel,
     result: &mut Brep,
     proofs: &[Misplaced],
-) -> Result<Option<SectorConflict>> {
+) -> Result<Option<Misplaced>> {
     if result.face_list().is_empty() {
-        return Ok(proofs.iter().find(|p| p.keep).map(|p| p.conflict));
+        return Ok(proofs.iter().find(|p| p.keep).copied());
+    }
+    match holds_material(result) {
+        Ok(false) => return Ok(None),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(true) | Err(_) => {}
     }
     let query = BrepQuery::of_brep(result);
     for proof in proofs {
-        let Some(located) = ignored(p1::classify_point_editing_disabled(
+        let located = match p1::classify_point_editing_disabled(
             k,
             &query,
             result,
             proof.at,
             proof.tolerance,
             true,
-        ))?
-        else {
-            continue;
+        ) {
+            Ok(located) => located,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
         };
         let on_boundary = match located.point_class() {
             PointClassType::Region => false,
@@ -2654,7 +2663,7 @@ fn wrong_in_result(
             _ => continue,
         };
         if on_boundary != proof.keep {
-            return Ok(Some(proof.conflict));
+            return Ok(Some(*proof));
         }
     }
     Ok(None)
@@ -4759,6 +4768,7 @@ fn editing_stages(
                     edge: conflict.edge,
                     in_other: conflict.in_other,
                     result_empty: faces.keep.is_empty() && faces.other_keep.is_empty(),
+                    misplaced: None,
                 },
             ));
         }
@@ -4950,17 +4960,13 @@ fn editing_stages(
             );
         }
     }
-    // With the loop closed the finished result is asked; one with no material left is refused as
-    // that by its own check (`solid_result_holds`).
-    let open_loop = if proofs.is_empty()
-        || !closed
-        || (!primary.face_list().is_empty() && !holds_material(primary)?)
-    {
-        open_loop
+    // With the loop closed the finished result is asked.
+    let refuted = if closed && !proofs.is_empty() {
+        wrong_in_result(kernels.primary, primary, &proofs)?.map(|p| (p.conflict, Some(p.at)))
     } else {
-        wrong_in_result(kernels.primary, primary, &proofs)?
+        open_loop.map(|conflict| (conflict, None))
     };
-    if let Some(conflict) = open_loop {
+    if let Some((conflict, misplaced)) = refuted {
         if let Some(crossing) = crossing {
             return Err(SolidError::boolean(OP, crossing));
         }
@@ -4971,6 +4977,7 @@ fn editing_stages(
                 edge: conflict.edge,
                 in_other: conflict.in_other,
                 result_empty: primary.face_list().is_empty(),
+                misplaced,
             },
         ));
     }
@@ -5125,13 +5132,19 @@ fn manifold_boolean_transformed(
     }
 }
 
-/// Maps the crossing point of a [`BooleanFailure::OperandSelfIntersects`] error from the
-/// temporary shifted frame back to model space when `inverse` is present.
+/// Maps the point of a [`BooleanFailure::OperandSelfIntersects`] error, or of a misplaced piece
+/// ([`BooleanFailure::LoopLeftOpenAcrossCut`]), from the temporary shifted frame back to model
+/// space when `inverse` is present.
 fn untransform_self_intersection_point(
     err: SolidError,
     inverse: Option<&Axis2Placement>,
 ) -> SolidError {
-    let Some(crossing @ BooleanFailure::OperandSelfIntersects { .. }) = err.boolean_failure()
+    let Some(
+        crossing @ (BooleanFailure::OperandSelfIntersects { .. }
+        | BooleanFailure::LoopLeftOpenAcrossCut {
+            misplaced: Some(_), ..
+        }),
+    ) = err.boolean_failure()
     else {
         return err;
     };
@@ -5141,7 +5154,15 @@ fn untransform_self_intersection_point(
 }
 
 fn untransform_crossing(crossing: &mut BooleanFailure, inverse: Option<&Axis2Placement>) {
-    if let (BooleanFailure::OperandSelfIntersects { at, .. }, Some(inverse)) = (crossing, inverse) {
+    if let (
+        BooleanFailure::OperandSelfIntersects { at, .. }
+        | BooleanFailure::LoopLeftOpenAcrossCut {
+            misplaced: Some(at),
+            ..
+        },
+        Some(inverse),
+    ) = (crossing, inverse)
+    {
         *at = inverse.transform_point(*at);
     }
 }

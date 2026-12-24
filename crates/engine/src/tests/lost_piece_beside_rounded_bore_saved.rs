@@ -15,7 +15,10 @@ fn right_or_refused(s: &mut Session, op: &str, want: f64) {
     let after = volumes(s);
     match done {
         Ok(_) => assert!(after.len() == 1 && (after[0].1 - want).abs() < 1e-5, "{op}: {after:?}, not {want}"),
-        Err(e) => assert_eq!(after, before, "{op}: the design is as it was: {e}"),
+        Err(e) => {
+            assert_eq!(after, before, "{op}: the design is as it was: {e}");
+            assert!(e.to_string().contains("a separate piece of one body was put on the wrong side"), "{op}: says what is wrong: {e}");
+        }
     }
 }
 
