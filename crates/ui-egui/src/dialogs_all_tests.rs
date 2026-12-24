@@ -4278,6 +4278,47 @@ fn editing_a_rectangular_pattern_previews_skipped_copies_and_keeps_them_omitted_
     assert_eq!(h.app.session.preview(&apply).unwrap().after.bodies.len(), 2);
 }
 
+/// #37664: a button per skipped instance, on one row, made the dialog as wide as all of them and
+/// took OK out of the window. They wrap, and past a few rows they scroll.
+#[test]
+fn many_skipped_instances_leave_the_pattern_dialog_its_size() {
+    let open = |skip: Vec<u32>| {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Seed"})).unwrap();
+        let params =
+            json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 7, "spacing1": 5, "dir2": [0, 1, 0], "count2": 15, "spacing2": 5, "skip": skip});
+        let made = h.app.run("solid.pattern.rectangular", params).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        h.settle();
+        // Leave room for the Restore rows.
+        h.step(&json!({"click": {"handle": "dialog:section:Direction 2"}})).unwrap();
+        h.frames(2);
+        h
+    };
+    let few = open(vec![2]).app.viewport.dialog_rect.expect("the pattern window");
+    let mut h = open((2..=61).collect());
+    let many = h.app.viewport.dialog_rect.expect("the pattern window");
+    assert!((many.width() - few.width()).abs() < 1.0, "{} wide with one skipped, {} with 60", few.width(), many.width());
+    let row = crate::ui_kit::row_height();
+    assert!(many.height() < few.height() + 6.0 * row, "{} high with one skipped, {} with 60", few.height(), many.height());
+    let [x, y] = h.at(&json!({"handle": "dialog:OK"})).unwrap();
+    assert!(many.contains(egui::pos2(x as f32, y as f32)), "OK is in the dialog");
+    // The first buttons stand whole beside or below each other.
+    let rects: Vec<egui::Rect> = (2..=5).map(|n| solidcraft_ui_registry::rect_of(&format!("pattern:restore:{n}")).unwrap()).collect();
+    assert!(rects.iter().all(|r| r.left() >= many.left() && r.right() <= many.right()), "{rects:?} in {many:?}");
+    assert!(rects.iter().all(|r| (r.width() - rects[0].width()).abs() < 4.0), "none is cut short: {rects:?}");
+    assert!(rects[3].top() > rects[0].top(), "they wrap: {rects:?}");
+    // In a window tall enough to show them without scrolling the dialog, one is clicked.
+    h.call("ui.resize", json!({"width": 1600, "height": 1600}));
+    h.frames(6);
+    h.settle();
+    h.step(&json!({"click": {"handle": "pattern:restore:2"}})).unwrap();
+    let left = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!((left.len(), left[0]), (59, 3));
+}
+
 #[test]
 fn pattern_skip_uses_the_viewports_selection_shape_modifiers_and_navigation() {
     let mut h = Harness::new();
