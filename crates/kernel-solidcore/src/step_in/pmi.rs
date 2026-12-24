@@ -729,18 +729,26 @@ fn zone_of(form: &str) -> Option<PmiZone> {
     }
 }
 
+/// The most modifiers read on one tolerance or datum. STEP has them in a set, and fewer kinds of them.
+const MODIFIER_LIMIT: usize = 64;
+
 /// The Ⓜ or Ⓛ among modifiers, and the others, which SolidCraft has no place for, in plain words.
 /// Files write them in a list, or one alone without it.
 fn modifiers(params: &[Param]) -> (Option<PmiMaterial>, Vec<String>) {
+    let all = params.iter().flat_map(|p| p.as_list().unwrap_or(std::slice::from_ref(p)));
+    // Many tolerances can share one datum, so none of them looks through a list of megabytes.
+    if params.len() > MODIFIER_LIMIT || all.clone().nth(MODIFIER_LIMIT).is_some() {
+        return (None, vec![format!("more than {MODIFIER_LIMIT} modifiers")]);
+    }
     let (mut kept, mut lost) = (None, Vec::new());
-    for m in params.iter().flat_map(|p| p.as_list().unwrap_or(std::slice::from_ref(p))).filter(|m| **m != Param::Null) {
+    for m in all.filter(|m| **m != Param::Null) {
         let word = match m {
             Param::Typed(_, v) => v.first().and_then(Param::as_enum),
             _ => m.as_enum(),
         };
         match word.and_then(material) {
             Some(m) if kept.is_none_or(|had| had == m) => kept = Some(m),
-            // The first few say why; a hostile list has no end.
+            // The first few say why.
             _ if lost.len() < 8 => lost.push(word.map_or_else(|| "a modifier with a value".to_owned(), |w| clip(w).to_lowercase().replace('_', " "))),
             _ => {}
         }
@@ -1006,6 +1014,7 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects
                 .to_owned();
             let (material, lost) = modifiers(c.params().get(5..).unwrap_or(&[]));
             if !lost.is_empty() {
+                let label = clip(&label);
                 return Err(cannot_keep(&lost.iter().map(|m| format!("{m} on datum {label}")).collect::<Vec<_>>()));
             }
             datums.push(PmiDatumRef { label, material });
