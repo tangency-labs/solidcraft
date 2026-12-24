@@ -51,6 +51,7 @@ use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::procedural_blend::exact::revolved_circle_torus;
@@ -665,43 +666,35 @@ pub(crate) fn rail_passes_side_edge_end(
         Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
     );
     if !constant || !constant_section || rail > 1 {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let tol = target.tolerance();
     // the solver's edge, its faces and offsets
     let [Some(u0), Some(u1)] = solver.edgeuses else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let Some(filleted) = eu1::edge(target, u0)? else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let (Some(f0), Some(f1)) = (eu1::face(target, u0)?, eu1::face(target, u1)?) else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let faces = [f0, f1];
     let mut offsets = [0.0; 2];
     for (offset, i) in offsets.iter_mut().zip(0..2) {
         let Some(slot) = solver.surface(i)? else {
-            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         };
         *offset = slot.surface.offset_distance();
     }
     let (Some(&s_face), Some(&offset)) = (faces.get(rail), offsets.get(rail)) else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     // E: from the corner's vertex to W, between S and P
     let Some(e) = eu1::edge(target, side)? else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     if e == filleted || edge::is_closed(target, e)? {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let (start, end) = (edge::start_vertex(target, e)?, edge::end_vertex(target, e)?);
@@ -713,16 +706,13 @@ pub(crate) fn rail_passes_side_edge_end(
         None
     };
     let Some(far) = far else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let e_faces = edge::faces(target, e, None)?;
     if e_faces.len() != 2 || !e_faces.contains(&s_face) {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let Some(&p_face) = e_faces.iter().find(|&&f| f != s_face) else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     // P a plane too, or a cylinder holding E's line (checked at R below): R, on E's line, is
@@ -737,25 +727,20 @@ pub(crate) fn rail_passes_side_edge_end(
     };
     // the rail in closed form, and E's line
     let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let Some(contact) = section.contact(rail, offset) else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let Some(e_curve) = edge::curve(target, e)?.cloned() else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     if e_curve.is_line(k, 3, CURVE_TOL)?.is_none() {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let origin = crate::topology::vertex::point(target, vertex)?;
     let w = crate::topology::vertex::point(target, far)?;
     let Ok(u) = (w - origin).unitize() else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     // R: where the rail's line, contact + s d, crosses E's line, origin + l u (both on S's
@@ -764,7 +749,6 @@ pub(crate) fn rail_passes_side_edge_end(
     let (a, b) = (d.dot(u), contact - origin);
     let det = 1.0 - a * a;
     if det.is_nan() || det <= DIR_TOL {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let l = (b.dot(u) - a * b.dot(d)) / det;
@@ -772,18 +756,15 @@ pub(crate) fn rail_passes_side_edge_end(
     let r = origin + u * l;
     let miss = (contact + d * s - r).length();
     if miss.is_nan() || miss > tol {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let past = l - (w - origin).dot(u);
     if past.is_nan() || past <= tol {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     // a cylindrical P holds E's line from W to R: every point of the segment on it
     if let Some(cylinder) = &p_cylinder {
         if !cylinder.holds_segment(w, r, tol) {
-            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
     }
@@ -801,13 +782,11 @@ pub(crate) fn rail_passes_side_edge_end(
             continue;
         };
         if !leaves_off_e(u, tn) {
-            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
         stops = true;
     }
     if !stops {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     // R on S
@@ -824,7 +803,6 @@ pub(crate) fn rail_passes_side_edge_end(
         &crate::surface::surface::p5::DropPointOptions::default(),
     )?;
     if !dropped.success {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     }
     let mut class = crate::intersect::point_class::PointClassification::<EntityRef>::new(tol);
@@ -848,11 +826,6 @@ pub(crate) fn rail_passes_side_edge_end(
         .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
         .fold(0.0_f64, f64::max);
     let closes = LOOP_GAP_ZONES * tol + crate::nurbs::math::gamma(16) * size;
-    eprintln!(
-        "probe rail {rail}: past {past:e}, closes {closes:e}, tol {tol:e}, fit {fit:e}, w {w:?}, r {r:?}, class {:?} {:?}",
-        class.point_class(),
-        class.object()
-    );
     // the edge of S that R is on within its tolerance, if any: which side of it R is on is
     // decided below, not by the tolerance
     let passing = match (class.point_class(), class.object()) {
@@ -868,7 +841,6 @@ pub(crate) fn rail_passes_side_edge_end(
         crate::nurbs::knots::Side::Left,
     )?;
     let Ok(across) = normal.cross(u).unitize() else {
-        eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
         return Ok(None);
     };
     let frame = SegmentFrame {
@@ -880,13 +852,11 @@ pub(crate) fn rail_passes_side_edge_end(
     };
     for edge_id in crate::topology::face::p4::edges(target, s_face, None, false, None)? {
         if !edge_clear_of_segment(k, target, edge_id, far, &frame)? {
-            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
     }
     if let Some(n) = passing {
         if !runs_beyond_segment(target, n, far, &frame, contact)? {
-            eprintln!("probe rail_passes_side_edge_end declined at {}", line!());
             return Ok(None);
         }
     }
@@ -921,7 +891,6 @@ pub(crate) fn rail_passes_side_edge_end(
         }
         _ => None,
     };
-    eprintln!("probe rail {rail}: past the end, short {short:?}");
     Ok(Some(PastEnd {
         turned: TurnedBack {
             far,
@@ -983,21 +952,17 @@ fn short_top_end(
             continue;
         }
         if next.is_some() {
-            eprintln!("probe short_top_end declined at {}", line!());
             return Ok(None);
         }
         next = Some(n);
     }
     let Some(n) = next else {
-        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     };
     if !runs_beyond_segment(target, n, far, frame, contact)? {
-        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     if !arc_in_plane(k, target, p_face, frame, arc)? {
-        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     let radius = arc.from.distance(arc.centre);
@@ -1006,12 +971,10 @@ fn short_top_end(
     };
     // W', on the arc before its other end
     let Some(at) = on_arc(frame.w - arc.centre) else {
-        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     };
     let (back, whole) = (arc.from.distance(at), arc.from.distance(arc.to));
     if back.is_nan() || whole.is_nan() || back >= whole {
-        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     // the cap's edge is joined to N, and covers N at R
@@ -1025,24 +988,20 @@ fn short_top_end(
     let own = edge::tolerance(target, n)?;
     let near = distance(arc.from)?;
     if near.is_nan() || near > fit + own {
-        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     let covers = (2.0 * near).max(fit).max(own);
     let gap = at.distance(frame.w);
     if gap.is_nan() || gap > covers {
-        eprintln!("probe short_top_end declined at {}", line!());
         return Ok(None);
     }
     let (first, last) = (arc.from - arc.centre, at - arc.centre);
     for part in [0.25, 0.5, 0.75] {
         let Some(p) = on_arc(first + (last - first) * part) else {
-            eprintln!("probe short_top_end declined at {}", line!());
             return Ok(None);
         };
         let gap = distance(p)?;
         if gap.is_nan() || gap > covers {
-            eprintln!("probe short_top_end declined at {}", line!());
             return Ok(None);
         }
     }
@@ -1074,7 +1033,6 @@ fn arc_in_plane(
         &crate::surface::surface::p5::DropPointOptions::default(),
     )?;
     if !dropped.success {
-        eprintln!("probe arc_in_plane declined at {}", line!());
         return Ok(false);
     }
     let normal = surface.evaluate_normal(
@@ -1084,7 +1042,6 @@ fn arc_in_plane(
         crate::nurbs::knots::Side::Left,
     )?;
     let Ok(normal) = normal.unitize() else {
-        eprintln!("probe arc_in_plane declined at {}", line!());
         return Ok(false);
     };
     Ok(normal.cross(arc.axis).length() * arc.from.distance(arc.centre) <= frame.tol)
@@ -1136,6 +1093,129 @@ fn runs_beyond_segment(
         || (edge_side < -frame.tol && rail_side > frame.tol))
 }
 
+/// Points whose hull holds a piece of a curve ([`hull_over`]).
+struct Hull {
+    points: Vec<Point3>,
+    /// The error of the piece's extraction on its homogeneous coefficients.
+    extract_err: f64,
+    /// Its smallest weight.
+    w_min: f64,
+}
+
+impl Hull {
+    /// The rounding of the points' coordinates in `frame`, as [`edge_clear_of_segment`] counts
+    /// it: the extraction's error carried through the quotient by a weight (as
+    /// `RailPiece::ball` widens it), then the frame's own. `None` where it is not finite.
+    fn rounding(&self, frame: &SegmentFrame) -> Option<f64> {
+        let size = self
+            .points
+            .iter()
+            .chain(std::iter::once(&frame.w))
+            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+            .fold(frame.length.abs(), f64::max);
+        let carried = if self.extract_err > 0.0 {
+            self.extract_err * (1.0 + size) / (self.w_min - self.extract_err)
+        } else {
+            0.0
+        };
+        let err = crate::nurbs::math::gamma(16) * size + carried;
+        (size.is_finite() && err.is_finite()).then_some(err)
+    }
+}
+
+/// The Euclidean control points of `nurb` over `[lo, hi]`, a part of its knot range, which hold
+/// its curve there in their hull; `None` for a 2D or non-finite net, or a weight not proved
+/// positive.
+///
+/// # Errors
+/// Those of the extraction.
+fn hull_over(nurb: &NurbCurve, lo: f64, hi: f64) -> Result<Option<Hull>> {
+    use crate::nurbs::math::{gamma, NOW, NOZ};
+    let (Some(&first), Some(&last)) = (nurb.knots().first(), nurb.knots().last()) else {
+        return Ok(None);
+    };
+    let mut extract_err = 0.0_f64;
+    let segment = if first < lo || hi < last {
+        let largest = nurb
+            .cpts()
+            .iter()
+            .flat_map(|c| {
+                let wt = if c.w == NOW { 1.0 } else { c.w };
+                [c.x.abs(), c.y.abs(), c.z.abs(), wt.abs()]
+            })
+            .fold(0.0_f64, f64::max);
+        extract_err = gamma(16 * (nurb.degree() + 1)) * largest;
+        nurb.extract_seg(lo, hi)?
+    } else {
+        nurb.clone()
+    };
+    let mut w_min = f64::INFINITY;
+    let mut points = Vec::new();
+    for c in segment.cpts() {
+        if c.z == NOZ {
+            return Ok(None);
+        }
+        let wt = if c.w == NOW { 1.0 } else { c.w };
+        // weights proved positive keep the curve in the hull
+        let finite = c.x.is_finite() && c.y.is_finite() && c.z.is_finite();
+        if !(finite && crate::geom::certified::above(wt - extract_err, 0.0)) {
+            return Ok(None);
+        }
+        w_min = w_min.min(wt);
+        points.push(Point3::new(c.x / wt, c.y / wt, c.z / wt));
+    }
+    Ok(Some(Hull {
+        points,
+        extract_err,
+        w_min,
+    }))
+}
+
+/// How often [`keeps_to_side`] halves a piece. The control points of a piece lie off its curve by
+/// a share that falls with the square of its length, so ten halvings take the worst net to about
+/// a millionth of what it was.
+const SIDE_HALVINGS: u32 = 10;
+
+/// Whether `nurb` over `[lo, hi]` is proved to pass the line of `frame`'s segment nowhere by more
+/// than the tolerance, seen from the side `side` (1 for `h >= 0`, -1 for `h <= 0`): the control
+/// points of each piece are on that side within the tolerance less their rounding, and a piece
+/// whose are not is halved.
+///
+/// # Errors
+/// Those of the extraction.
+fn keeps_to_side(
+    nurb: &NurbCurve,
+    lo: f64,
+    hi: f64,
+    frame: &SegmentFrame,
+    side: f64,
+) -> Result<bool> {
+    let mut pieces = vec![(lo, hi, 0)];
+    while let Some((lo, hi, halvings)) = pieces.pop() {
+        let Some(hull) = hull_over(nurb, lo, hi)? else {
+            return Ok(false);
+        };
+        let Some(err) = hull.rounding(frame) else {
+            return Ok(false);
+        };
+        let least = err - frame.tol;
+        if hull
+            .points
+            .iter()
+            .all(|&p| side * frame.coords(p).1 >= least)
+        {
+            continue;
+        }
+        let middle = lo + 0.5 * (hi - lo);
+        if halvings == SIDE_HALVINGS || !(lo < middle && middle < hi) {
+            return Ok(false);
+        }
+        pieces.push((middle, hi, halvings + 1));
+        pieces.push((lo, middle, halvings + 1));
+    }
+    Ok(true)
+}
+
 /// Whether the boundary edge `edge_id` of S is proved not to cross the open segment of
 /// `frame` (from W, the vertex `far`, to R), with the points in `frame`'s coordinates (a
 /// along, h across) and `err` the rounding of each coordinate: `gamma(16)` of the largest
@@ -1152,7 +1232,9 @@ fn runs_beyond_segment(
 ///   within `err` (every point's `h >= -err`, or every point's `h <= err`): it then never
 ///   reaches the other side by more than `err`, so it does not cross the segment. It may
 ///   touch the line h = 0 (within `err`) anywhere along the segment, not only at W; touching
-///   is not crossing, and that is all this proves. A line from W running along the segment's
+///   is not crossing, and that is all this proves. A fitted B-spline tangent to the line at W
+///   can pass it there by a part of its fit: it is held to the side within the tolerance instead,
+///   piece by piece ([`keeps_to_side`]), where it does not keep to both. A line from W running along the segment's
 ///   line toward R (its far end within the tolerance of the line, ahead of W) lies on the
 ///   segment and is not clear.
 ///
@@ -1169,21 +1251,22 @@ fn edge_clear_of_segment(
     far: VertexId,
     frame: &SegmentFrame,
 ) -> Result<bool> {
-    use crate::nurbs::math::{gamma, NOW, NOZ};
     let Some(curve) = edge::curve(target, edge_id)?.cloned() else {
         return Ok(false);
     };
     let ivl = edge::interval(target, edge_id)?;
     let at_w = edge::start_vertex(target, edge_id)? == Some(far)
         || edge::end_vertex(target, edge_id)? == Some(far);
-    // the extraction's error on the homogeneous coefficients, and the smallest weight
-    let mut extract_err = 0.0_f64;
-    let mut w_min = f64::INFINITY;
-    let points: Vec<Point3> = if curve.is_line(k, 3, CURVE_TOL)?.is_some() {
-        vec![
-            curve.evaluate_point(k, ivl.min())?,
-            curve.evaluate_point(k, ivl.max())?,
-        ]
+    let mut spline = None;
+    let hull = if curve.is_line(k, 3, CURVE_TOL)?.is_some() {
+        Hull {
+            points: vec![
+                curve.evaluate_point(k, ivl.min())?,
+                curve.evaluate_point(k, ivl.max())?,
+            ],
+            extract_err: 0.0,
+            w_min: 1.0,
+        }
     } else {
         // a circle or another conic is checked on its exact spline form, over the same parameters
         let Some(nurb) = curve.b_spline_base().and_then(|base| base.nurb.as_ref()) else {
@@ -1196,58 +1279,19 @@ fn edge_clear_of_segment(
         if !(first <= lo && lo < hi && hi <= last) {
             return Ok(false);
         }
-        let segment = if first < lo || hi < last {
-            let largest = nurb
-                .cpts()
-                .iter()
-                .flat_map(|c| {
-                    let wt = if c.w == NOW { 1.0 } else { c.w };
-                    [c.x.abs(), c.y.abs(), c.z.abs(), wt.abs()]
-                })
-                .fold(0.0_f64, f64::max);
-            extract_err = gamma(16 * (nurb.degree() + 1)) * largest;
-            nurb.extract_seg(lo, hi)?
-        } else {
-            nurb.clone()
+        let Some(hull) = hull_over(nurb, lo, hi)? else {
+            return Ok(false);
         };
-        let mut out = Vec::new();
-        for c in segment.cpts() {
-            if c.z == NOZ {
-                return Ok(false);
-            }
-            let wt = if c.w == NOW { 1.0 } else { c.w };
-            // weights proved positive keep the curve in the hull
-            let finite = c.x.is_finite() && c.y.is_finite() && c.z.is_finite();
-            if !(finite && crate::geom::certified::above(wt - extract_err, 0.0)) {
-                return Ok(false);
-            }
-            w_min = w_min.min(wt);
-            out.push(Point3::new(c.x / wt, c.y / wt, c.z / wt));
-        }
-        out
+        spline = Some((nurb, lo, hi));
+        hull
     };
+    let Some(err) = hull.rounding(frame) else {
+        return Ok(false);
+    };
+    let points = hull.points;
     let Some(&last_point) = points.last() else {
         return Ok(false);
     };
-    let size = points
-        .iter()
-        .chain(std::iter::once(&frame.w))
-        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
-        .fold(frame.length.abs(), f64::max);
-    if !size.is_finite() {
-        return Ok(false);
-    }
-    // the extraction's error carried through the quotient by a weight (as
-    // `RailPiece::ball` widens it), then the frame's own rounding
-    let carried = if extract_err > 0.0 {
-        extract_err * (1.0 + size) / (w_min - extract_err)
-    } else {
-        0.0
-    };
-    let err = gamma(16) * size + carried;
-    if !err.is_finite() {
-        return Ok(false);
-    }
     let coords: Vec<(f64, f64)> = points.iter().map(|&p| frame.coords(p)).collect();
     let clear = frame.tol + err;
     if at_w {
@@ -1271,7 +1315,20 @@ fn edge_clear_of_segment(
         }
         let above = coords.iter().all(|&(_, h)| h >= -err);
         let below = coords.iter().all(|&(_, h)| h <= err);
-        return Ok(above || below);
+        if above || below {
+            return Ok(true);
+        }
+        // N tangent to E at W, its curve fitted: the control points beside W can lie past the
+        // line by more than the curve does
+        let Some((nurb, lo, hi)) = spline else {
+            return Ok(false);
+        };
+        // (on both sides within the tolerance, it runs along the line: not proved)
+        let (up, down) = (
+            keeps_to_side(nurb, lo, hi, frame, 1.0)?,
+            keeps_to_side(nurb, lo, hi, frame, -1.0)?,
+        );
+        return Ok(up != down);
     }
     let all = |f: &dyn Fn(f64, f64) -> bool| coords.iter().all(|&(a, h)| f(a, h));
     Ok(all(&|a, _| a < -clear)
@@ -3326,6 +3383,43 @@ mod tests {
     /// inside it, do. A chord with its ends and midpoint within the tolerance but farther off
     /// between them does not (the unit cylinder along z: W on it, R and the midpoint 0.01 off,
     /// more than 0.0104 off at five-twelfths), nor a ruling just past the tolerance, nor NaN.
+    /// A fitted edge tangent to the segment's line at W. The control points of the span at W are
+    /// `(0, 0)`, `(0.473, -8.7e-5)`, `(1.231, 0.039)`, `(2.328, 0.25)` along and across: the second
+    /// lies 8.7e-5 past the line, and the curve itself, `h = -2.61e-4 t + 0.1175 t^2 + ...`, at most
+    /// `(2.61e-4)^2 / (4 * 0.1175) = 1.45e-7`. So it keeps to the side it rises on within 1e-5 and
+    /// not within 1e-8, and never to the other. A net 1e-6 off the line keeps to both.
+    #[test]
+    fn a_fitted_edge_tangent_at_w_keeps_to_the_side_its_curve_is_on() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let edge = |h: [f64; 4]| {
+            let points = [0.0, 0.473, 1.231, 2.328]
+                .iter()
+                .zip(h)
+                .map(|(&a, h)| CPoint::new(a, h, 0.0, 1.0))
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            NurbCurve::new(points, 3, knots).expect("curve")
+        };
+        let keeps = |curve: &NurbCurve, tol: f64, side: f64| {
+            let frame = super::SegmentFrame {
+                w: Point3::new(0.0, 0.0, 0.0),
+                along: Vec3::new(1.0, 0.0, 0.0),
+                across: Vec3::new(0.0, 1.0, 0.0),
+                length: 0.01,
+                tol,
+            };
+            super::keeps_to_side(curve, 0.0, 1.0, &frame, side).expect("proof")
+        };
+        let rising = edge([0.0, -8.7e-5, 0.039, 0.25]);
+        assert!(keeps(&rising, 1e-5, 1.0));
+        assert!(!keeps(&rising, 1e-8, 1.0));
+        assert!(!keeps(&rising, 1e-5, -1.0));
+        let along = edge([0.0, 1e-6, -1e-6, 0.0]);
+        assert!(keeps(&along, 1e-5, 1.0) && keeps(&along, 1e-5, -1.0));
+    }
+
     #[test]
     fn a_cylinder_holds_a_segment_only_within_the_tolerance_all_along_it() {
         let cylinder = Cylinder {
