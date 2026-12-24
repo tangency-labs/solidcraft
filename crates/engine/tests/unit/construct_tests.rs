@@ -1052,7 +1052,7 @@ fn midplane_can_take_the_other_bisector_of_planes_that_meet() {
     let to_xy = |s: &Session, name: &str| {
         let m = plane(s, name);
         assert!(on_plane(&m, Vec3::ZERO) && on_plane(&m, Vec3::new(25.0, 0.0, 0.0)), "{name} holds the X axis: {m:?}");
-        m.normal().dot(Vec3::Z).abs().clamp(0.0, 1.0).acos().to_degrees()
+        m.normal().dot(Vec3::Z).abs().clamp(0.0, 1.0).det_acos().to_degrees()
     };
     assert!((slope.dot(Vec3::Z).abs() - 0.5).abs() < 1e-9, "60° apart: {slope:?}");
     assert!((to_xy(&s, "Near") - 30.0).abs() < 1e-6 && (to_xy(&s, "Far") - 60.0).abs() < 1e-6);
