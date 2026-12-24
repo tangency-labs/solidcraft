@@ -7,7 +7,7 @@ use super::*;
 ///
 /// By hand: at a height `y` square to both axes each cylinder is a strip, the strips share a
 /// parallelogram, and the parallelograms add up to 1951.7 of the first cylinder's 9252.1 mm3:
-/// 7300.389295 is left, twice the end that was saved.
+/// 7300.389295 is left. The end that was saved is half of it but for 0.04, by which its own cut was off.
 #[test]
 fn a_cylinder_that_lost_an_end_to_a_cut_a_hair_past_its_wall_saved_by_0_69_0_gets_it_back() {
     let path =
@@ -19,7 +19,7 @@ fn a_cylinder_that_lost_an_end_to_a_cut_a_hair_past_its_wall_saved_by_0_69_0_get
         m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum::<f64>()
     };
     let end = volume(&mut opened);
-    assert!((end - 7300.389295 / 2.0).abs() < 1e-2, "shown as saved: {end}");
+    assert!((end - 3650.234265).abs() < 1e-3, "shown as saved: {end}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     assert!((volume(&mut opened) - end).abs() < 1e-6, "kept as saved");

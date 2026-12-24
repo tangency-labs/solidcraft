@@ -2155,6 +2155,61 @@ impl<'s> SurfaceIntersector<'s> {
         Ok(false)
     }
 
+    /// Not upstream (#38848): [`SurfaceIntersector::is_point_on_curve_cached`] for a point of
+    /// the intersection where the surfaces cross at the angle whose sine is `sine`: a curve
+    /// within the tolerance of both surfaces can lie `tolerance / sine` beside the line they
+    /// cross in, which at a small angle is past the ten tolerances that test looks out to.
+    /// Curves up to that far are asked the same question (whether the surfaces part in
+    /// between).
+    ///
+    /// Where two cylinders miss touching by a hair their lines turn back in a tight bend, and a
+    /// curve 15 tolerances off one there was not seen; it was traced a second time in part, and
+    /// the boolean met an edge with too many faces.
+    ///
+    /// # Errors
+    ///
+    /// As [`SurfaceIntersector::is_point_on_curve`].
+    pub(crate) fn is_crossing_on_curve_cached(
+        &self,
+        k: &Kernel,
+        point: Point3,
+        sine: f64,
+        curves_3d: &[Curve],
+        caches: &mut DropPointCaches,
+    ) -> Result<bool> {
+        if self.is_point_on_curve_cached(k, point, curves_3d, None, caches)? {
+            return Ok(true);
+        }
+        let reach = self.this_approx_tol_3d / sine;
+        if !(reach.is_finite() && reach > 10.0 * self.this_approx_tol_3d) {
+            return Ok(false);
+        }
+        for (jj, curve) in curves_3d.iter().enumerate() {
+            if curve.is_degenerate(k, EFF_ZERO, None)? {
+                continue;
+            }
+            let drop = curve.drop_point_in(
+                k,
+                &curve.natural_interval(),
+                point,
+                None,
+                reach,
+                None,
+                SolverOperation::Minimize,
+                caches,
+                jj,
+            )?;
+            if drop.success
+                && drop.distance < reach
+                && self.is_point_on_curve_gap_checked(k, curve, point, drop.parameter)?
+                    == Some(true)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The mid-gap test of [`SurfaceIntersector::is_point_on_curve`] as the fork runs it
     /// (tangency-labs/smlib bcc6f01, `IsPointOnCurve`): `None` when a drop fails (its
     /// status or its `bOk`) or a point cannot be evaluated, so there is no evidence;

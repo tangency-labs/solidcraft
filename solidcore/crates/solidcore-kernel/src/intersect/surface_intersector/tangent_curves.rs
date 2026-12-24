@@ -382,7 +382,7 @@ pub(crate) fn find_tangent_curves(
             if num_cross >= 2
                 && !node_known
                 && !along_one_line(&cross_dirs)
-                && tr.meets(k, &p.x)? != Some(false)
+                && tr.branches_meet(k, &p.x)?
             {
                 nodes.push(p);
                 node_dirs.push(cross_dirs);
