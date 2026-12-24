@@ -276,10 +276,11 @@ pub(crate) fn compose_regions(
 /// as the sew joins points.
 const CLEAR: f64 = 1e-6;
 
-/// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it.
-/// Matches the kernel's planar boolean vertex-merge reach (`2e-5` mm): a cut corner within kernel
-/// vertex tolerance of a tangent line can pull the shared endpoint off the exact line by more than
-/// `1e-7` mm while the piece still runs along the bend (#35449).
+/// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it, and a
+/// cut's outline that turns back there still touch it. Matches the kernel's planar boolean
+/// vertex-merge reach (`2e-5` mm): a cut corner within kernel vertex tolerance of a tangent line can
+/// pull the shared endpoint off the exact line by more than `1e-7` mm while the piece still runs
+/// along the bend (#35449). A followed curve is out by a few millionths there.
 const ON_LINE: f64 = 2e-5;
 
 /// The grid (mm) the pieces are laid on (see [`on_grid`]): a corner this near a line is on it.
@@ -372,9 +373,17 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     // each piece's corner there part of the way to it, the panel's and the zone's to two places,
     // and the folded pieces would not meet (#37952).
     let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
-    let onto = |l: &Loop2| Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
-    let cuts: Vec<Region2> =
-        dev.cuts.iter().map(|c| on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
+    // An edge shorter than the planar booleans' vertices reach goes before that: they lost the
+    // panel or the bend it ran into (#37189).
+    let onto = |l: &Loop2| {
+        let segs = cad_geom::sketch::loop_without_short_pieces(&l.segs, ON_LINE);
+        Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&segs, &lines, ON_LINE, ON_GRID) }
+    };
+    let cuts: Vec<Region2> = dev
+        .cuts
+        .iter()
+        .map(|c| on_grid(&on_the_bends(dev, &Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })))
+        .collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
     let mut out = cut_from(pieces, &across, work)?;
     let mut late = Vec::new();
@@ -389,6 +398,15 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     }
     let cut = cut_from(out, &late, work)?;
     Ok(halved(sort_zones(dev, cut, work)?, work))
+}
+
+/// Cut `cut` with its outline on the tangent line of each bend it only touches (see
+/// [`cad_geom::loop_touch::touching`]): a curve read off a folded wall is only as near the line as
+/// it was followed, and short of it, or past it, it would part the bend from its panel by a sliver.
+fn on_the_bends(dev: &Development, cut: &Region2) -> Region2 {
+    let lines = || dev.zones.iter().flat_map(|z| [z.near, z.far]);
+    let put = |l: &Loop2| lines().fold(l.clone(), |l, line| cad_geom::loop_touch::touching(&l, line, ON_LINE));
+    Region2 { outer: put(&cut.outer), holes: cut.holes.iter().map(put).collect() }
 }
 
 /// The pieces with each arc of more than three quarters of a turn (a hole's whole circle) halved
@@ -444,6 +462,18 @@ fn halved(mut pieces: Pieces, work: &mut FlatWork) -> Pieces {
     Regions { geometry, origins }
 }
 
+/// Closes the outlines of `regions` where a boolean left them open by more than the sew joins
+/// ([`CLEAR`]): where two cuts' outlines cross at a corner of each, a hair apart, it takes the
+/// corners for one and leaves the curves short of each other, and the folded faces would not close
+/// there (#37189).
+fn ends_met(regions: &mut [Region2]) {
+    let met = |l: &mut Loop2| l.segs = cad_geom::sketch::loop_with_ends_met(&l.segs, CLEAR, ON_LINE);
+    for r in regions {
+        met(&mut r.outer);
+        r.holes.iter_mut().for_each(met);
+    }
+}
+
 /// `pieces` less `cuts`, joined first: what each piece leaves, each a piece of the same kind.
 fn cut_from(mut pieces: Pieces, cuts: &[&Region2], work: &mut FlatWork) -> Result<Pieces> {
     if !charge_sources(work, pieces.origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 1, false) {
@@ -452,12 +482,14 @@ fn cut_from(mut pieces: Pieces, cuts: &[&Region2], work: &mut FlatWork) -> Resul
     if cuts.is_empty() {
         return Ok(pieces);
     }
-    let cuts = stage("joining what is cut from the flat", planar_union(Regions::unknown(cuts.iter().map(|c| (*c).clone()).collect()), work))?;
+    let mut cuts = stage("joining what is cut from the flat", planar_union(Regions::unknown(cuts.iter().map(|c| (*c).clone()).collect()), work))?;
+    ends_met(&mut cuts.geometry);
     let mut out = Vec::with_capacity(pieces.geometry.len());
     let mut origins = Vec::new();
     for (k, (piece, region)) in pieces.geometry.into_iter().enumerate() {
         let source = pieces.origins.get(k).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
-        let cut = stage("cutting the flat", boolean_past_holes(&[region], &cuts.geometry, BoolOp::Cut, &[source], &cuts.origins, work))?;
+        let mut cut = stage("cutting the flat", boolean_past_holes(&[region], &cuts.geometry, BoolOp::Cut, &[source], &cuts.origins, work))?;
+        ends_met(&mut cut.geometry);
         out.extend(cut.geometry.into_iter().map(|r| (piece, r)));
         origins.extend(cut.origins);
     }

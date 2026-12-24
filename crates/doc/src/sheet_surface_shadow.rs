@@ -489,6 +489,16 @@ enum End {
     Found(usize, f64),
 }
 
+impl End {
+    /// Whether both are the same corner, or corners found on one edge.
+    fn same_place(&self, other: &End) -> bool {
+        match (self, other) {
+            (End::Known(a), End::Known(b)) | (End::Found(a, _), End::Found(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// A wall's surface as its producer names it (a sphere's own, in closed form, not its NURBS
 /// form, whose pole a projection can't settle near), and whether its natural normal turns
 /// against the wall's out of the material.
@@ -656,8 +666,37 @@ impl Reader<'_> {
     /// Wall `f`'s fold from `from`, a corner on its edge `at` (an edge of `edges`, and its
     /// parameter there), to where it leaves the wall: at one of `ends`, or at a corner it finds on
     /// one of `edges`. A fold round the wall from a point inside it (no edge; `ends` that point
-    /// alone) ends where it started.
-    fn fold(&self, f: usize, from: Vec3, at: Option<(usize, f64)>, ends: &[Vec3], edges: &[Edge]) -> Result<(Vec<Vec3>, End), String> {
+    /// alone) ends where it started. One of so few steps that a curve through them would only be
+    /// near it (a fold 2 mm long in two steps left the drilled edge outside its outline, #37189) is
+    /// followed again in shorter ones.
+    fn fold_closely(&self, f: usize, from: Vec3, at: Option<(usize, f64)>, ends: &[Vec3], edges: &[Edge]) -> Result<(Vec<Vec3>, End), String> {
+        const STEPS: usize = 4;
+        let (path, end) = self.fold(f, from, at, ends, edges, self.step)?;
+        // One that runs straight in the flat is on its curve however few its points are.
+        let laid: Vec<Vec2> = path.iter().filter_map(|p| self.slab.depth(*p).map(|d| d.at)).collect();
+        let straight = laid.first().zip(laid.last()).is_some_and(|(a, b)| {
+            let chord = Seg2::Line { a: *a, b: *b };
+            laid.iter().all(|p| chord.distance_to(*p) <= self.tol * 10.0)
+        });
+        if path.len() > STEPS || straight {
+            return Ok((path, end));
+        }
+        let run: f64 = path.iter().zip(path.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
+        let step = (run / STEPS as f64).max(self.tol * 100.0);
+        Ok(match self.fold(f, from, at, ends, edges, step) {
+            // Where the fold turns at once (over the line a bend starts at) it is only followed in
+            // steps too short to be an outline's edges.
+            Ok((finer, there))
+                if there.same_place(&end) && finer.windows(2).rev().skip(1).all(|w| matches!(w, [a, b] if a.dist(*b) > step * 0.25)) =>
+            {
+                (finer, there)
+            }
+            _ => (path, end),
+        })
+    }
+
+    /// [`Reader::fold_closely`] once, in steps of at most `most`.
+    fn fold(&self, f: usize, from: Vec3, at: Option<(usize, f64)>, ends: &[Vec3], edges: &[Edge], most: f64) -> Result<(Vec<Vec3>, End), String> {
         let lost = || format!("a fold of a wall of the cut on {} can't be followed", self.name);
         let way = |p: Vec3, prev: Option<Vec3>| -> Option<Vec3> {
             let (n, g) = self.slope(f, p)?;
@@ -682,7 +721,7 @@ impl Reader<'_> {
         } else {
             return Err(lost());
         };
-        let (mut path, mut p, mut step) = (vec![from], from, self.step);
+        let (mut path, mut p, mut step) = (vec![from], from, most);
         while path.len() < MAX_FOLD_POINTS {
             // A corner it was looking for, close ahead (not the one it started at, at the start).
             let away = path.len() > 3;
@@ -719,7 +758,7 @@ impl Reader<'_> {
             }
             path.push(x);
             if w.dot(dir) > (TAU / 160.0).det_cos() {
-                step = (step * 1.5).min(self.step);
+                step = (step * 1.5).min(most);
             }
             (p, dir) = (x, w);
         }
@@ -777,8 +816,24 @@ impl Reader<'_> {
 }
 
 /// A piece of the outline: its points in space, in order, its exact segments in the chart where
-/// known, and a wall face bounding it (for orienting open boundary chains).
-struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>);
+/// known, a wall face bounding it (for orienting open boundary chains), and each point's place
+/// along it: on an edge its parameter, on a fold how far the fold has run.
+struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>, Vec<f64>);
+
+impl Piece {
+    /// The fold of wall `f` along `path`.
+    fn fold(path: Vec<Vec3>, f: usize) -> Piece {
+        let mut run = 0.0;
+        let steps = path.iter().zip(path.iter().take(1).chain(&path));
+        let along = steps
+            .map(|(p, before)| {
+                run += p.dist(*before);
+                run
+            })
+            .collect();
+        Piece(path, Vec::new(), Some(f), along)
+    }
+}
 
 /// The shadow on the panel `name` in `slab` of what a cut took through it, from the body `now`
 /// it left and the faces it made there (`walls`, faces of `now`), as regions of the panel's
@@ -885,7 +940,7 @@ pub(crate) fn shadow(
             .collect();
         while let Some((from, i, t)) = open.pop() {
             let ends: Vec<Vec3> = open.iter().map(|o| o.0).collect();
-            let (path, end) = r.fold(f, from, Some((i, t)), &ends, &edges)?;
+            let (path, end) = r.fold_closely(f, from, Some((i, t)), &ends, &edges)?;
             match end {
                 End::Known(i) => {
                     nth(&open, i, "fold corner")?;
@@ -898,7 +953,7 @@ pub(crate) fn shadow(
                     edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
                 }
             }
-            folds.push(Piece(path, Vec::new(), Some(f)));
+            folds.push(Piece::fold(path, f));
         }
     }
     // A wall whose edges lean both ways with no corner on them has a fold all round inside it.
@@ -920,8 +975,8 @@ pub(crate) fn shadow(
         let pair = wide.iter().flat_map(|a| narrow.iter().map(move |b| (*a, *b))).min_by(|x, y| x.0.dist(x.1).total_cmp(&y.0.dist(y.1)));
         if let Some((a, b)) = pair {
             let from = r.seed(f, a, b)?;
-            let (path, _) = r.fold(f, from, None, &[from], &edges)?;
-            folds.push(Piece(path, Vec::new(), Some(f)));
+            let (path, _) = r.fold_closely(f, from, None, &[from], &edges)?;
+            folds.push(Piece::fold(path, f));
         }
     }
     // The edges' pieces on the outline: between corners, where their walls lean as the outline
@@ -938,9 +993,14 @@ pub(crate) fn shadow(
             if !edge.kind.outline(&wide) {
                 continue;
             }
-            let mut pts = vec![edge.curve.point(a).ok_or_else(unread)?];
-            pts.extend(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p));
-            pts.push(edge.curve.point(b).ok_or_else(unread)?);
+            let at = |t: f64| edge.curve.point(t).map(|p| (t, p)).ok_or_else(unread);
+            let mut inner: Vec<(f64, Vec3)> = samples.iter().filter(|(t, _)| *t > a && *t < b).copied().collect();
+            // A piece too short to hold the edge's own points is read at points of its own, not as
+            // its chord.
+            if inner.len() < 3 {
+                inner = [0.25, 0.5, 0.75].iter().map(|u| at(a + (b - a) * u)).collect::<Result<_, _>>()?;
+            }
+            let (along, pts) = std::iter::once(at(a)?).chain(inner).chain([at(b)?]).unzip();
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
             // a tangent line).
@@ -949,7 +1009,7 @@ pub(crate) fn shadow(
                 [Some(k), Some(l), Some(m)] if k == l && l == m => exact(&edge.curve, a, b, &k.0, &k.1),
                 _ => Vec::new(),
             };
-            pieces.push(Piece(pts, segs, edge.kind.wall()));
+            pieces.push(Piece(pts, segs, edge.kind.wall(), along));
         }
     }
     let loops = assemble(&r, pieces, around, sheet_outline)?;
@@ -1156,19 +1216,19 @@ fn cycle_to_segs(
     let mut runs: Vec<Run> = Vec::new();
     let mut last: Option<Vec2> = None;
     for (k, back) in cycle {
-        let Piece(points, exact, _) = nth(pieces, *k, "outline piece")?;
+        let Piece(points, exact, _, along) = nth(pieces, *k, "outline piece")?;
         if !exact.is_empty() {
             let segs: Vec<Seg2> = if *back { exact.iter().rev().map(Seg2::reversed).collect() } else { exact.clone() };
             last = segs.last().map(Seg2::end);
             runs.push(Run::Exact(segs));
             continue;
         }
-        let mut pts: Vec<Vec3> = points.clone();
+        let mut pts: Vec<(f64, Vec3)> = along.iter().copied().zip(points.iter().copied()).collect();
         if *back {
             pts.reverse();
         }
         let mut run = Vec::new();
-        for p in pts {
+        for (at, p) in pts {
             let mut c = r.slab.depth(p).ok_or_else(broken)?.at;
             if r.slab.angular()
                 && let Some(prev) = last
@@ -1176,7 +1236,7 @@ fn cycle_to_segs(
                 c.y += ((prev.y - c.y) / TAU).round() * TAU;
             }
             last = Some(c);
-            run.push(c);
+            run.push((at, c));
         }
         runs.push(Run::Points(run));
     }
@@ -1191,12 +1251,12 @@ fn cycle_to_segs(
         let (end, start) = (prev_run.end(), next_run.start());
         match (prev_run, next_run) {
             (Run::Points(prev), Run::Exact(_)) => {
-                if let (Some(p), Some(s)) = (prev.last_mut(), start) {
+                if let (Some((_, p)), Some(s)) = (prev.last_mut(), start) {
                     *p = s;
                 }
             }
             (_, Run::Points(next)) => {
-                if let (Some(p), Some(e)) = (next.first_mut(), end) {
+                if let (Some((_, p)), Some(e)) = (next.first_mut(), end) {
                     *p = e;
                 }
             }
@@ -1211,12 +1271,12 @@ fn cycle_to_segs(
     if closed {
         match runs.as_mut_slice() {
             [.., Run::Points(tail)] => {
-                if let Some(l) = tail.last_mut() {
+                if let Some((_, l)) = tail.last_mut() {
                     *l = first;
                 }
             }
             [Run::Points(head), ..] => {
-                if let Some(f) = head.first_mut() {
+                if let Some((_, f)) = head.first_mut() {
                     *f = finish;
                 }
             }
@@ -1225,11 +1285,11 @@ fn cycle_to_segs(
     }
     if r.slab.angular() {
         let pts = || runs.iter().filter_map(|run| if let Run::Points(v) = run { Some(v) } else { None }).flatten();
-        let mean = pts().map(|p| p.y).sum::<f64>() / pts().count().max(1) as f64;
+        let mean = pts().map(|(_, p)| p.y).sum::<f64>() / pts().count().max(1) as f64;
         let shift = ((around - mean) / TAU).round() * TAU;
         for run in &mut runs {
             if let Run::Points(v) = run {
-                for p in v {
+                for (_, p) in v {
                     p.y += shift;
                 }
             }
@@ -1240,7 +1300,7 @@ fn cycle_to_segs(
             .flat_map(|run| match run {
                 Run::Points(run) => {
                     let n = run.len();
-                    let is_loop = n > 2 && run.first().zip(run.last()).is_some_and(|(a, b)| a.dist(*b) <= r.tol * 1e-3);
+                    let is_loop = n > 2 && run.first().zip(run.last()).is_some_and(|((_, a), (_, b))| a.dist(*b) <= r.tol * 1e-3);
                     match (is_loop, run.get(..=n / 2), run.get(n / 2..)) {
                         (true, Some(head), Some(tail)) => vec![Run::Points(head.to_vec()), Run::Points(tail.to_vec())],
                         _ => vec![Run::Points(run)],
@@ -1281,7 +1341,7 @@ fn orient_open_chain(
     let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
     let mut steps: Vec<[Vec2; 2]> = Vec::new();
     for &(k, _) in cycle {
-        let Piece(pts, _, wall) = nth(pieces, k, "outline piece")?;
+        let Piece(pts, _, wall, _) = nth(pieces, k, "outline piece")?;
         let Some(f) = *wall else { continue };
         let interior: Vec<Vec3> = if pts.len() >= 3 {
             [pts.len() / 2, pts.len() / 4, (3 * pts.len()) / 4]
@@ -1327,23 +1387,24 @@ fn close_open_chains(
     Ok((closed.loops, junctions))
 }
 
-/// A run of an outline in the chart: points a curve is put through, or exact segments.
+/// A run of an outline in the chart: points a curve is put through, each with its place along it,
+/// or exact segments.
 enum Run {
-    Points(Vec<Vec2>),
+    Points(Vec<(f64, Vec2)>),
     Exact(Vec<Seg2>),
 }
 
 impl Run {
     fn start(&self) -> Option<Vec2> {
         match self {
-            Run::Points(v) => v.first().copied(),
+            Run::Points(v) => v.first().map(|(_, p)| *p),
             Run::Exact(segs) => segs.first().map(Seg2::start),
         }
     }
 
     fn end(&self) -> Option<Vec2> {
         match self {
-            Run::Points(v) => v.last().copied(),
+            Run::Points(v) => v.last().map(|(_, p)| *p),
             Run::Exact(segs) => segs.last().map(Seg2::end),
         }
     }
@@ -1352,8 +1413,8 @@ impl Run {
     fn extent(&self) -> f64 {
         match self {
             Run::Points(v) => {
-                let Some(v0) = v.first().filter(|_| v.len() >= 2) else { return 0.0 };
-                v.iter().map(|p| p.dist(*v0)).fold(0.0, f64::max)
+                let Some((_, v0)) = v.first().filter(|_| v.len() >= 2) else { return 0.0 };
+                v.iter().map(|(_, p)| p.dist(*v0)).fold(0.0, f64::max)
             }
             Run::Exact(segs) => segs.iter().map(Seg2::length).sum(),
         }

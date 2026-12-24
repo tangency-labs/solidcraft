@@ -166,6 +166,7 @@ fn planar_error(e: solidcore_ops::Error) -> KernelError {
         solidcore_ops::Error::Argument => KernelError::Invalid("planar boolean tolerance must be finite and between 1e-9 and 1 mm".into()),
         solidcore_ops::Error::Profile(_) => KernelError::Invalid(format!("planar boolean: {e}")),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("planar regions: {m}")),
+        e if crate::body::ops_stopped(&e) => KernelError::Stopped(format!("planar regions: {e}")),
         e => KernelError::Failed(format!("planar regions: {e}")),
     }
 }
