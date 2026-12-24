@@ -1047,6 +1047,7 @@ impl Error {
                 | OffsetRefusal::FaceCloses { .. }
                 | OffsetRefusal::DraftClosesWall { .. }
                 | OffsetRefusal::LoopGapUncertified
+                | OffsetRefusal::LoopGapOpen { .. }
                 | OffsetRefusal::TangentGapUncertified
                 | OffsetRefusal::VoidsTouch { .. }
                 | OffsetRefusal::Unsound { .. }
@@ -1297,6 +1298,18 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// Two faces that meet at a corner have offsets that do not: the segment across the gap
+    /// between them lies `off` from the refused face's offset, more than `tolerance`
+    /// (solidcraft#37063).
+    LoopGapOpen {
+        /// The face across the edge that stops at the gap, by its record index, `None` where
+        /// the call's order does not hold it.
+        beside: Option<usize>,
+        /// How far the segment lies from the refused face's offset.
+        off: f64,
+        /// How far it may lie.
+        tolerance: f64,
+    },
     /// The moved face's new surface and a face beside it that stays (`side`) have no common
     /// point within `clear` of `vertex`, where their edge ends: their meeting turns back short
     /// of it (a notch's wall passed by a drafted side), so no extension of that face reaches
@@ -1591,6 +1604,22 @@ impl std::fmt::Display for OffsetRefusal {
                 write!(
                     f,
                     "how far its neighbours extend to meet it has no certified bound"
+                )
+            }
+            OffsetRefusal::LoopGapOpen {
+                beside,
+                off,
+                tolerance,
+            } => {
+                write!(f, "its offset no longer meets the offset of ")?;
+                match beside {
+                    Some(beside) => write!(f, "face {beside}")?,
+                    None => write!(f, "the face beside it")?,
+                }
+                write!(
+                    f,
+                    " at their corner: a bridge across the gap is {off} off, past the \
+                     tolerance {tolerance}"
                 )
             }
             OffsetRefusal::LoopGapUncertified => {
@@ -4095,6 +4124,14 @@ mod remedy_tests {
             (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
             (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
             (offset(OffsetRefusal::LoopGapUncertified), UNSUPPORTED),
+            (
+                offset(OffsetRefusal::LoopGapOpen {
+                    beside: Some(1),
+                    off: 2e-3,
+                    tolerance: 1e-3,
+                }),
+                UNSUPPORTED,
+            ),
             (
                 offset(OffsetRefusal::SideMissesFace {
                     side: Some(2),
