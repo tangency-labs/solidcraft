@@ -204,6 +204,6 @@ pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), 
 pub mod data;
 pub mod flat;
 #[cfg(feature = "test-support")]
-pub use flat::the_flat_fails_from_now_on;
+pub use flat::{folds_so_far, the_flat_fails_from_now_on};
 pub mod ops;
 pub mod route;

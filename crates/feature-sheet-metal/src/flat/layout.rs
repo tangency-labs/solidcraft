@@ -446,6 +446,15 @@ pub fn the_flat_fails_from_now_on() {
     SWITCHED_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// How often [`super::fold`] was called in this process: the same test asks that no part's solid comes from it.
+#[cfg(feature = "test-support")]
+pub fn folds_so_far() -> usize {
+    FOLDS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) static FOLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The sheet's thickness and K-factor are a rule's, bounded as the rule's own check bounds them:
 /// a thickness of more than 0, and a K-factor from 0 to 1 that keeps the neutral surface within
 /// the thickness. Anything else (a NaN, a negative thickness) would lay every zone out NaN or
