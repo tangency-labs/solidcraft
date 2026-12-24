@@ -2538,6 +2538,7 @@ mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_lost_pocket_saved;
 mod short_pin_under_a_blend;
+mod short_trim_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
