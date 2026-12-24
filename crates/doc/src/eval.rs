@@ -915,25 +915,37 @@ impl ModelBody {
     /// points leave them out, as [`ModelBody::whole_edge`] takes those pieces for one edge.
     ///
     /// Kept for the geometry: a body that replaced this one's (a configuration clone) keeps its
-    /// own table in the old one's place, so asking again reuses it. A table worked out while a
-    /// body another kernel holds gave no answer for a curve or surface is not kept, so a later
-    /// ask reads them again (#30729 review).
+    /// own table in the old one's place, so asking again reuses it, and proper rigid placements
+    /// share their definition's table. A table worked out while a body another kernel holds gave
+    /// no answer for a curve or surface, or while the crease query was transiently interrupted, is
+    /// not kept, so a later ask reads them again (#30729 review).
     pub fn running_on(&self) -> Arc<kernel::RunningOn> {
         if let Some(points) = self.kept_running_on() {
             return points;
         }
-        let points = Arc::new(kernel::RunningOn::of(&self.body));
+        let (body, cell) = self.running_on_cell();
+        let points = Arc::new(kernel::RunningOn::of(body));
         if points.complete() {
-            let mut kept = self.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            *kept = Some((self.body.clone(), points.clone()));
+            let mut kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *kept = Some((body.clone(), points.clone()));
         }
         points
     }
 
+    /// The body and cache cell [`ModelBody::running_on`] reads from: a proper rigid placement's
+    /// definition, or this body's own.
+    fn running_on_cell(&self) -> (&Body, &std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>) {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.running_on_cell(),
+            None => (&self.body, &self.running_on),
+        }
+    }
+
     /// The kept [`ModelBody::running_on`] table, when it is this geometry's.
     fn kept_running_on(&self) -> Option<Arc<kernel::RunningOn>> {
-        let kept = self.running_on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.as_ref().filter(|(body, _)| placed_mesh::same_triangles(body, &self.body)).map(|(_, points)| points.clone())
+        let (body, cell) = self.running_on_cell();
+        let kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref().filter(|(kept_body, _)| placed_mesh::same_triangles(kept_body, body)).map(|(_, points)| points.clone())
     }
 
     /// Whether [`ModelBody::running_on`] has been worked out for this geometry yet (it reads the
@@ -5483,6 +5495,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And those whose start face was chosen by a normal's rounding (a plate turned up on its
         // edge read from either face) rebuild once.
         "recognize-start-face-rounding".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. })
+        && doc.features.iter().take_while(|g| g.id != f.id).any(|g| matches!(g.kind, FeatureKind::SheetCornerJoin { .. }))
+    {
+        // Saved flanges after a Corner Join kept the rule's gap from the wall beside, not the
+        // join's (#34234): they rebuild once.
+        "flange-keeps-corner-join-gap-34234".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetRecognize { face: None, .. }) {
         // Saved sheet-metal recognitions with no picked start face predating outer-outline and
@@ -31738,8 +31757,8 @@ struct ReplayBuilt {
 const FILLET_COPIES_TOGETHER: usize = 3;
 
 /// The most edge picks one blend call of the kernel takes (`fillet_each` and its kin in
-/// `crates/kernel-solidcore/src/blend.rs` refuse more: "select 1…1000 edges").
-const KERNEL_MAX_PICKS: usize = 1000;
+/// `crates/kernel-solidcore/src/blend.rs` refuse more: "select 1…4096 edges", #35335).
+const KERNEL_MAX_PICKS: usize = kernel::MAX_BLEND_EDGES;
 
 #[cfg(test)]
 thread_local! {
@@ -33504,7 +33523,7 @@ fn replay_planned(
         // As a Combine's copies change its target, the copies sew into the same body, or into this
         // pattern's copy of it for the same instance where the pattern copies that body too. A
         // refined weld of two Forms is still refused.
-        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None, faces_one_way } = &src.kind {
+        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None, faces_one_way } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -33573,8 +33592,14 @@ fn replay_planned(
                     .map(|b| Ok(moved_copy(b, transform_pattern_copy(&f.kind, &b.body, m)?, placement.instance)))
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> = std::iter::once(&mb.body).chain(copies.iter().map(|c| &c.body)).collect();
-                // its sheets face one way across a seam where the Stitch's own do
-                let made = if *faces_one_way { kernel::stitch_sheets(&refs, tol)? } else { kernel::stitch(&refs, tol)? };
+                // A copy kept a surface is sewn by solidcore, as the Stitch's own result is (another
+                // kernel's stitch has no closed surface to keep: it makes the solid). Its sheets
+                // face one way across a seam where the Stitch's own do.
+                let made = match (*stays_surface, *faces_one_way) {
+                    (true, one_way) => kernel::stitch_as_surface(&refs, tol, false, one_way)?,
+                    (false, true) => kernel::stitch_sheets(&refs, tol)?,
+                    (false, false) => kernel::stitch(&refs, tol)?,
+                };
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
                 let mut sewn_copy = Traced::step(made, &operands);
@@ -33582,8 +33607,9 @@ fn replay_planned(
                     sewn_copy = sewn_copy.also_copy_of(src.id, placement.instance);
                 }
                 let mut out = mb.remade(sewn_copy);
-                // Sewn closed, a surface body is a solid, as the Stitch's own result is.
-                out.sheet = false;
+                // Sewn closed, a surface body is a solid, or stays a surface body, as the Stitch's own
+                // result does.
+                out.sheet = *stays_surface;
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = out;
                 }

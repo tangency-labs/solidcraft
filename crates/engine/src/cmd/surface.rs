@@ -64,7 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); faces_one_way?: bool (default true: two sheets that run on into each other across a seam a third ends on are joined there, so they face the same way whatever the order; false: sewn in the order they come, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it); faces_one_way?: bool (default true: two sheets that run on into each other across a seam a third ends on are joined there, so they face the same way whatever the order; false: sewn in the order they come, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
@@ -199,6 +199,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             sketch: None,
             profiles: ProfileSel::All,
             profiles_3d: Vec::new(),
+            loops_3d: Vec::new(),
             body: body.map(BodyName),
             edges: edges.into_iter().map(Position).collect(),
             crown,
@@ -222,6 +223,8 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             sketch: Some(SketchId(sketch)),
             profiles,
             profiles_3d,
+            // Named by `add_feature`, as the profiles are.
+            loops_3d: Vec::new(),
             body: None,
             edges: Vec::new(),
             crown,
@@ -1462,6 +1465,12 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faces_one_way` must be true or false"))?,
     };
+    // Unlike the operations that build a surface, Stitch makes a solid of a result that closes
+    // unless asked to keep it a surface body.
+    let stays_surface = match p.get("stays_surface") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`stays_surface` must be true or false"))?,
+    };
     add_feature(
         s,
         p,
@@ -1470,6 +1479,7 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
             body_features,
             tolerance,
             allow_open,
+            stays_surface,
             form_seam: None,
             faces_one_way,
         },
@@ -5038,6 +5048,70 @@ mod tests {
         assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some("Stitch result `A` remains open (boundary edges: 6)."));
     }
 
+    /// A 20 mm square tube's four walls and its two end patches close a cube. Sewn with
+    /// `stays_surface`, they stay one closed surface body: 6 faces, 4 · 400 + 2 · 400 = 2400 in
+    /// area, no volume, through reopening and a redefine that leaves the option out. Without it,
+    /// or by a later Stitch of the closed body, they are the cube's solid, 20³ = 8000.
+    #[test]
+    fn stitch_keeps_a_closed_result_a_surface_body_when_asked() {
+        let build = |stitch: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "W"}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "B"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "T"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "T", "body_name": "Top"}));
+            let reply = run(&mut s, "surface.stitch", stitch);
+            assert!(reply["warning"].is_null(), "{reply}");
+            s
+        };
+        let surface = |s: &mut Session| {
+            {
+                let st = s.world_state().unwrap();
+                assert_eq!(st.bodies.len(), 1);
+                let b = st.body("W").unwrap();
+                assert_eq!((b.is_surface(), b.is_closed_sheet(), b.is_closed()), (true, true, false));
+                assert_eq!((b.body.face_count(), b.body.open_edge_count().unwrap()), (6, 0));
+            }
+            assert!((area(s, "W") - 2400.0).abs() < 2400.0 * 1e-9, "{}", area(s, "W"));
+            let measured = run(s, "inspect.measure", json!({"bodies": ["W"]}));
+            let r = &measured["bodies"][0];
+            assert_eq!((r["faces"].as_u64(), r["volume_mm3"].is_null()), (Some(6), true), "{r}");
+        };
+        let solid = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let b = st.body("W").unwrap();
+            assert_eq!((b.is_surface(), b.is_closed()), (false, true));
+            assert!((volume(s, "W") - 8000.0).abs() < 8000.0 * 1e-9, "{}", volume(s, "W"));
+        };
+
+        let mut s = build(json!({"bodies": ["W", "B", "Top"], "stays_surface": true, "name": "Close"}));
+        surface(&mut s);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        surface(&mut cold);
+        run(&mut cold, "timeline.redefine", json!({"feature": "Close", "command": "surface.stitch", "params": {"bodies": ["W", "B", "Top"]}}));
+        surface(&mut cold);
+        // A later Stitch of the closed surface body alone makes the solid.
+        run(&mut cold, "surface.stitch", json!({"bodies": ["W"]}));
+        solid(&cold);
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Close", "command": "surface.stitch", "params": {"bodies": ["W", "B", "Top"], "stays_surface": false}}),
+        );
+        solid(&s);
+
+        // Left out, the closed result is a solid, as it always was.
+        solid(&build(json!({"bodies": ["W", "B", "Top"]})));
+        let mut s = build(json!({"bodies": ["W"], "allow_open": true}));
+        let err = s.execute("surface.stitch", &json!({"bodies": ["W", "B", "Top"], "stays_surface": "yes"})).unwrap_err().to_string();
+        assert!(err.contains("stays_surface"), "{err}");
+    }
+
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
     #[test]
     fn stitch_reports_open_boundary_edges() {
@@ -6182,6 +6256,28 @@ mod tests {
         // Refused: no path, and a path curve that is not there.
         assert!(s.execute("surface.sweep", &json!({"sketch": "S", "curves": ["l"], "path_sketch": "P"})).is_err());
         assert!(s.execute("surface.sweep", &json!({"sketch": "S", "curves": ["l"], "path_sketch": "P", "path": ["nope"]})).is_err());
+    }
+
+    /// #37441: `sweep-strip-past-a-corner-0.70.0.sc`, a line 2 high swept along two lines of 10 with a
+    /// sharp corner between them and a tangent quarter arc of radius 10, was saved by 0.70.0 with a
+    /// strip left past the corner. It opens as it was saved, says that it came out differently, and
+    /// Undo shows it rebuilt: 2 × the path's length.
+    #[test]
+    fn a_sweep_saved_by_0_70_0_with_a_strip_past_a_corner_says_it_came_out_differently() {
+        let (saved, right) = (73.617929, 2.0 * (20.0 + 5.0 * std::f64::consts::PI));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-strip-past-a-corner-0.70.0.sc");
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = area(s, "Wall");
+            assert!((got - want).abs() < 1e-6 * want, "{when}: {got}, not {want}");
+        };
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        is(&opened, saved, "shown as it was saved at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Wall came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        is(&opened, saved, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        is(&opened, right, "rebuilt");
     }
 
     /// A curve drawn part way along the path is swept over the whole path, from whichever end it is

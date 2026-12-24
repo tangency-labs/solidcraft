@@ -697,6 +697,14 @@ pub fn stitch_sheets_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Res
     refused("stitch")
 }
 
+/// Surface bodies sewn into one that stays a surface where its shells close.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool, _one_way: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// A body's faces taken apart: each picked face its own surface body, and the faces left, if
 /// any, one surface body.
 ///
@@ -1380,6 +1388,13 @@ pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam:
 #[must_use]
 pub fn sweep_face_count(_b: &Body) -> usize {
     0
+}
+
+/// The axes of the rounds Offset Face extended beside the faces it moved to make `b`: none known
+/// of a body another kernel holds.
+#[must_use]
+pub fn extended_rounds(_b: &Body) -> &[([f64; 3], [f64; 3])] {
+    &[]
 }
 
 /// What a terminal face is, under the solidcore build's name (#32651).

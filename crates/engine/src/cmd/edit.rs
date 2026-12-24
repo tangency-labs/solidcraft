@@ -3045,6 +3045,21 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
+    // A patch's 3D loops picked anew, or saved before their curves were: their curves now.
+    if let FeatureKind::Patch { sketch: Some(sketch), profiles_3d, loops_3d, .. } = &nf.kind {
+        let same = matches!(&f.kind, FeatureKind::Patch { sketch: Some(was), profiles_3d: had, .. } if was == sketch && had == profiles_3d);
+        let named = loops_3d.len() == profiles_3d.len() && loops_3d.iter().zip(profiles_3d).all(|(l, i)| l.names(sketch.0, *i));
+        if !profiles_3d.is_empty() && (!named || !same || sets_path(set, "profiles_3d")) {
+            s.flush_deferred_edits();
+            if s.model.state().sketch(sketch.0).is_some() {
+                super::features::stable_patch_loops(s, &mut nf.kind);
+            } else if !same && s.doc.feature_index(sketch.0).is_some_and(|si| s.doc.marker.is_some_and(|m| si >= m)) {
+                // Rolled back: the loops there now can't be read. The same ones sent again keep
+                // the curves they have.
+                return Err(picks_past_marker(cmd, &f.name, "3D loops"));
+            }
+        }
+    }
     if !nf.kind.same_frame_inputs(&f.kind) {
         s.flush_deferred_edits();
         let st = s.model.state_before(id);
@@ -5612,6 +5627,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faces_one_way").or_insert_with(|| json!(faces_one_way));
+    }
+    // Nor `stays_surface`: a redefine keeps a closed result the surface body it was.
+    if let FeatureKind::Stitch { stays_surface: true, .. } = &old.kind
+        && cid == "surface.stitch"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("stays_surface").or_insert_with(|| json!(true));
     }
     // A stored length is sent through the command again, which reads a bare number in the
     // design's units; a stored bare number is millimetres, so say so.
