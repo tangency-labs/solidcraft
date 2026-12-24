@@ -1300,7 +1300,25 @@ pub fn chamfer_max(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<
 /// for [`fillet_max_why`].
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_max");
-    attempts::run("app.fit.chamfer_max", || largest_that_fits(distance, hint, |d| chamfer(body, edges, d)))
+    let blend = |d| chamfer(body, edges, d);
+    // no size named: where the faces say about where the largest lies, the search starts there (#38239)
+    let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
+    attempts::run("app.fit.chamfer_max", || match near {
+        Some(near) => largest_that_fits_near(distance, near, blend),
+        None => largest_that_fits(distance, hint, blend),
+    })
+}
+
+/// About where the largest equal chamfer of these edges lies, where solidcore works it out from
+/// their faces ([`solidcore_ops::chamfer_size_estimate`]).
+fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
+    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    // several picks along one edge are that edge once
+    picked.sort_unstable();
+    picked.dedup();
+    let form = body.ops_body()?;
+    let (ops, order) = &*form;
+    solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -1341,11 +1359,34 @@ fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result
     solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
+/// The same search started at `near`, where the faces say the largest size lies about
+/// ([`solidcore_ops::largest_that_fits_near`]).
+fn largest_that_fits_near(size: f64, near: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| {
+        searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits_near(size, Some(near), FIT_CANDIDATES, candidate, refusal))
+    })
+}
+
 /// The most candidates [`largest_that_fits`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
 const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 
 /// The same search with a budget of `budget` candidates (blends built or refused).
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
+    searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal))
+}
+
+/// One size built and checked, as [`searched`] gives it to the kernel's search.
+type Candidate<'a> = &'a dyn Fn(f64) -> Result<Body>;
+
+/// What a candidate's failure says of its size, as [`searched`] gives it to the kernel's search.
+type Refusal<'a> = &'a dyn Fn(&KernelError) -> solidcore_ops::FitRefusal;
+
+/// What `search` finds with `blend` as its candidates, each checked as it is built, and with what
+/// their failures say of the size.
+fn searched(
+    blend: impl Fn(f64) -> Result<Body>,
+    search: impl FnOnce(Candidate<'_>, Refusal<'_>) -> Result<solidcore_ops::FitSearch<Body, KernelError>>,
+) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
     let cancelled = || {
@@ -1377,7 +1418,7 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
-    let s = solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)?;
+    let s = search(&candidate, &refusal)?;
     Ok(FitSearch { found: s.found, smallest_refused: s.smallest_refused, tried: s.tried })
 }
 
@@ -4641,6 +4682,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #38239: a ball of radius 25 with a bore of radius 15 along y, its axis 8 above the centre, both
+    /// rims chamfered 5. The wall between the rims is `2 sqrt(625 - 23^2) = 2 sqrt 96` where it is
+    /// narrowest, and the chamfer's estimate a quarter of that, 4.89898.
+    /// The search names the size it named before (4.896, the first row of the issue with #37488),
+    /// in a few chamfers where halving from 5 takes 12.
+    #[test]
+    fn the_largest_chamfer_of_a_bored_ball_s_rims_is_found_in_a_few_chamfers() {
+        let ball = crate::sphere(Vec3::ZERO, 25.0).unwrap();
+        let bore = crate::cylinder(Vec3::new(0.0, -50.0, 8.0), Vec3::Y, 15.0, 100.0).unwrap();
+        let body = crate::boolean(&ball, &bore, crate::BoolOp::Cut).unwrap().unwrap();
+        let mut rims = Vec::new();
+        for turn in 0..18 {
+            let angle = (f64::from(turn) * 20.0).to_radians();
+            let (x, z) = (15.0 * angle.det_cos(), 8.0 + 15.0 * angle.det_sin());
+            let y = (625.0 - x * x - z * z).sqrt();
+            rims.extend([Vec3::new(x, y, z), Vec3::new(x, -y, z)]);
+        }
+        let estimate = chamfer_estimate(&body, &rims).expect("a rim between a ball and a bore");
+        assert!((estimate - 0.5 * 96.0_f64.sqrt()).abs() < 1e-6, "{estimate}");
+        let search = chamfer_max_why(&body, &rims, 5.0, None).unwrap();
+        assert_eq!(search.found.map(|f| f.0), Some(4896.0 * 0.001));
+        assert!(search.tried <= 5, "{} chamfers", search.tried);
+        // no estimate for an edge between other faces
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        assert_eq!(chamfer_estimate(&block, &[Vec3::new(0.5, 0.0, 1.0)]), None);
     }
 
     /// A refusal names its estimate as the largest size that fits, and only then.

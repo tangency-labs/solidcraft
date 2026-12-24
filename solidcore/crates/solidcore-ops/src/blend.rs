@@ -135,6 +135,7 @@ mod round_into_wall;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::BandFeatureKind;
+pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
@@ -146,7 +147,7 @@ pub use resize::{
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
-    fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
+    fit_step, largest_that_fits, largest_that_fits_near, FitRefusal, FitSearch, FIT_CANDIDATES,
 };
 
 /// A fillet chain removed from a copy, with the input record entities that survive the edit.
