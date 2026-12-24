@@ -715,6 +715,12 @@ impl FileLoad {
     pub fn idle(&self) -> bool {
         self.running.is_none() && self.waiting.is_empty() && self.queued.is_empty()
     }
+    /// Whether an export is still writing its file, or one queued for the tab `shown` is about to:
+    /// quitting waits for it, or the file is never written. A cancelled one is not waited for.
+    pub(crate) fn exporting(&self, shown: u64) -> bool {
+        self.running.as_ref().is_some_and(|r| r.request.kind.exports() && r.ready.is_none() && !r.cancelled())
+            || self.queued.iter().any(|q| q.kind.exports() && q.tab.is_none_or(|tab| tab == shown))
+    }
     /// Signal cancellation, release the import slot and drop queued requests.
     pub fn cancel(&mut self) {
         self.cancel_running();

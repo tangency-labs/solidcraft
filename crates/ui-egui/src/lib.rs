@@ -7219,10 +7219,11 @@ impl SolveApp {
         }
     }
 
-    /// Whether the host can close: queued view preferences have reached disk, or quitting has
+    /// Whether the host can close: an export still being written is on disk (the window stays, with
+    /// its progress and Cancel), and queued view preferences have reached disk, or quitting has
     /// waited `view_memory::QUIT_WAIT` (10 s) for them (another process may hold their file).
     pub fn ready_to_quit(&self) -> bool {
-        self.quit_requested && crate::view_memory::quit_may_proceed(&self.quit_wait)
+        self.quit_requested && !self.file_load.exporting(self.docs.current_tab()) && crate::view_memory::quit_may_proceed(&self.quit_wait)
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
