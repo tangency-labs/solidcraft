@@ -1474,7 +1474,7 @@ pub fn edgeuses(
 /// without face are skipped), filtered by `attribute`.
 pub fn faces(b: &Brep, e: EdgeId, attribute: Option<&AttributeFilter<'_>>) -> Result<Vec<FaceId>> {
     let mut out: Vec<FaceId> = Vec::new();
-    for eu in edgeuses(b, e, None, None)? {
+    for &eu in &b.edge(e)?.edgeuses {
         if eu1::is_loop_edgeuse(b, eu)? {
             // Skip dangling loop-typed edgeuses
             let Some(face) = eu1::face(b, eu)? else {
@@ -1496,7 +1496,7 @@ pub fn shells(
     attribute: Option<&AttributeFilter<'_>>,
 ) -> Result<Vec<Option<ShellId>>> {
     let mut out = Vec::new();
-    for eu in edgeuses(b, e, None, None)? {
+    for &eu in &b.edge(e)?.edgeuses {
         let shell = eu1::shell(b, eu)?;
         let keep = match attribute {
             None => true,
@@ -1520,7 +1520,7 @@ pub fn regions(
     attribute: Option<&AttributeFilter<'_>>,
 ) -> Result<Vec<Option<RegionId>>> {
     let mut out = Vec::new();
-    for eu in edgeuses(b, e, None, None)? {
+    for &eu in &b.edge(e)?.edgeuses {
         let shell = eu1::shell(b, eu)?.ok_or_else(|| null("GetRegions: edge use without shell"))?;
         let region = eu1::shell_region(b, shell)?;
         let keep = match attribute {
@@ -1621,7 +1621,7 @@ pub fn number_face_occurances(b: &Brep, e: EdgeId, face: Option<FaceId>) -> Resu
     let face = face.ok_or_else(|| null("GetNumberFaceOccurances: null face"))?;
     let fu = face2::upward_faceuse(b, face)?;
     let mut count = 0;
-    for eu in edgeuses(b, e, None, None)? {
+    for &eu in &b.edge(e)?.edgeuses {
         if eu1::faceuse(b, eu)? == fu {
             count += 1;
         }
