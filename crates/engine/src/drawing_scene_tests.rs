@@ -6485,7 +6485,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(job_for(s, &d, front, view, state, Vec::new()))).run()
+            Job(Work::View(Box::new(job_for(s, &d, front, view, state, Vec::new())))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));

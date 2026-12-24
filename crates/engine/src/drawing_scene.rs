@@ -5128,8 +5128,9 @@ type ShownFor = (Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>);
 pub struct Job(Work);
 
 enum Work {
-    View(ViewJob),
-    Picture(PictureJob),
+    // Boxed: each has a session of its own, about 16 KB, and a `Job` moves between threads.
+    View(Box<ViewJob>),
+    Picture(Box<PictureJob>),
     Image(images::ImageJob),
 }
 
@@ -5341,10 +5342,10 @@ pub fn begin(s: &mut Session) -> Option<Job> {
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => {
             let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
-            Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
+            Some(Job(Work::View(Box::new(job_for(s, &d, id, view.clone(), state, near)))))
         }
         Next::Images => images::job(s).map(|job| Job(Work::Image(job))),
-        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
+        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(Box::new(job)))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
 }
