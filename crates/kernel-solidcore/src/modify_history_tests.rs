@@ -575,6 +575,25 @@ fn a_piece_a_moved_face_or_its_wall_comes_to_touch_is_joined() {
     }
 }
 
+/// #38507 review: in the 30 hollow of a 40 cube, an 8 x 13.5 post 6 deep has its face moved 18 over a
+/// 4 x 6 x 1 piece with two sides flush with the post's. The kernel's move refuses that; it is one bar
+/// of 24, which holds the piece whole.
+#[test]
+fn a_face_moved_over_a_flush_piece_in_a_closed_hollow_builds() {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let lo = Vec3::from(lo);
+        box_solid(lo, lo + Vec3::from(size)).unwrap()
+    };
+    let with = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let walls = boolean(&block([-20.0; 3], [40.0; 3]), &block([-15.0; 3], [30.0; 3]), BoolOp::Cut).unwrap().unwrap();
+    let post = with(&walls, &block([-9.0, -5.0, -7.0], [6.0, 8.0, 13.5]));
+    let b = with(&post, &block([-1.0, -5.0, 5.5], [4.0, 6.0, 1.0]));
+    let r = crate::offset_faces(&b, &[Vec3::new(-3.0, -1.0, 0.0)], 18.0).unwrap();
+    let want = 64_000.0 - 27_000.0 + 24.0 * 8.0 * 13.5;
+    assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{} not {want}", r.measured_volume().unwrap());
+    r.history().unwrap().check(&r, &[&b]).unwrap();
+}
+
 /// #38490: a face moved partly over a separate piece of its body, over one that is flush with its
 /// walls, or along another piece adds the space there was. Beside a 30 x 25 x 25 block: a bar the
 /// face passes that sticks out of the block's wall by 5; a post its walls are flush with. Above

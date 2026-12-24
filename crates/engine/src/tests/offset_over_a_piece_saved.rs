@@ -101,7 +101,8 @@ fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
 /// Two pieces that end up crossing are not one inside the other, and neither is dropped. In `N`
 /// the inner 10 cube's underside goes 25 down, out through the outer cube's floor: the walls
 /// (64000 - 8000), the bar in the hollow (100 x 15) and the bar below the cube (100 x 10). In `P`
-/// the small cube's near side goes 8 into the big one, which is refused.
+/// the small cube's near side goes 8, over the 5 between them and 3 into the big one: one body, the
+/// big cube with a 10 x 5 x 5 bar on it.
 #[test]
 fn a_piece_moved_part_way_into_another_is_not_dropped() {
     let new = |s: &mut Session, name: &str, at: [f64; 3], side: f64| {
@@ -120,10 +121,10 @@ fn a_piece_moved_part_way_into_another_is_not_dropped() {
     new(&mut s, "P", [0.0; 3], 20.0);
     new(&mut s, "Q", [25.0, 5.0, 5.0], 5.0);
     run(&mut s, "solid.combine", json!({"target": "P", "tools": ["Q"], "operation": "join"}));
-    let moved = s.execute("solid.offset_face", &json!({"faces": [[25, 7, 7]], "distance": 8, "body": "P"}));
-    assert!(moved.is_err(), "{moved:?}");
-    let got = volume(&mut s);
-    assert!(rel(got, 8000.0 + 125.0) < 1e-9, "{got}");
+    run(&mut s, "solid.offset_face", json!({"faces": [[25, 7, 7]], "distance": 8, "body": "P"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let [volume, area] = ["volume_mm3", "area_mm2"].map(|k| m["bodies"][0][k].as_f64().unwrap());
+    assert!(rel(volume, 8000.0 + 10.0 * 25.0) < 1e-9 && rel(area, 2400.0 + 10.0 * 20.0) < 1e-9, "{volume} {area}");
 }
 
 /// A 60 x 50 x 20 block with a pocket and a closed hollow lies in the hollow of a box around it.

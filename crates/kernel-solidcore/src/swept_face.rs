@@ -62,7 +62,7 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         return Ok(None);
     }
     if let Some(along) = along {
-        match trimmed(op, body, &flat, along, moved)? {
+        match trimmed(op, body, &flat, along, Some(moved))? {
             Swept::Right => return Ok(None),
             Swept::Trimmed(body) => return Ok(Some(*body)),
             Swept::Untold => {}
@@ -77,6 +77,22 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         return Err(KernelError::Invalid(format!("{op}: the face would pass through another face of the body; try a smaller distance or angle")));
     }
     Ok(None)
+}
+
+/// The body with its flat face `face` moved out by `along`, where the kernel refused the move:
+/// [`trimmed`] without the kernel's result, for a body of separate pieces or with a hollow and a face
+/// whose neighbours run along the move. The kernel's own move can come to nothing where a corner or
+/// an edge of a piece it passes lies on the walls it makes (#38507). `None` for any other move.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Result<Option<Body>> {
+    let &[face] = faces else { return Ok(None) };
+    let Some(plane) = body.planar_face(face).filter(|_| along > 0.0) else { return Ok(None) };
+    Ok(match trimmed(op, body, &[(face, plane)], along, None)? {
+        Swept::Trimmed(body) => Some(*body),
+        Swept::Right | Swept::Untold => None,
+    })
 }
 
 /// What [`trimmed`] finds.
@@ -94,11 +110,11 @@ enum Swept {
 /// beside. Untold where a face's neighbours do not run square to it (a drafted or a slanted
 /// pocket), or two of the faces sweep one space. `moved` tells that by its volume and where its
 /// face lies, or, of separate pieces or with a hollow, `body` by its faces ([`walls_run_along`]):
-/// `moved` can have one of its pieces inside out.
+/// `moved` can have one of its pieces inside out, and is `None` where the kernel made none.
 ///
 /// # Errors
 /// The move cuts the body into more pieces than it had, or a stop.
-fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &Body) -> Result<Swept> {
+fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Option<&Body>) -> Result<Swept> {
     let mut spaces = Vec::with_capacity(flat.len());
     let mut space = 0.0;
     for (face, _) in flat {
@@ -108,11 +124,16 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &B
         space += volume;
         spaces.push((*face, sheet, swept));
     }
-    let (Some(before), Some(after)) = (unless_stopped(body.measured_volume())?, unless_stopped(moved.measured_volume())?) else {
-        return Ok(Swept::Untold);
+    let Some(before) = unless_stopped(body.measured_volume())? else { return Ok(Swept::Untold) };
+    let moved = match moved {
+        None => None,
+        Some(moved) => match unless_stopped(moved.measured_volume())? {
+            Some(after) => Some((moved, after)),
+            None => return Ok(Swept::Untold),
+        },
     };
     let same = |a: f64, b: f64| (a - b).abs() <= SWEPT_SHARE * space + BODY_SHARE * before;
-    if same(after, before + space.copysign(along)) {
+    if let Some((moved, _)) = moved.filter(|&(_, after)| same(after, before + space.copysign(along))) {
         for (face, plane) in flat {
             if !carried_straight(body, *face, plane.normal() * along, moved)? {
                 return Ok(Swept::Untold);
@@ -144,9 +165,11 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &B
     }
     let Some(made) = made else { return Ok(Swept::Untold) };
     let Some(volume) = unless_stopped(made.measured_volume())? else { return Ok(Swept::Untold) };
-    let lands = flat.iter().any(|(face, plane)| lands_on_another(body, *face, &plane.offset(along)));
-    if same(volume, after) && !lands && !less_area(&made, moved)? {
-        return Ok(Swept::Right);
+    if let Some((moved, _)) = moved.filter(|&(_, after)| same(volume, after)) {
+        let lands = flat.iter().any(|(face, plane)| lands_on_another(body, *face, &plane.offset(along)));
+        if !lands && !less_area(&made, moved)? {
+            return Ok(Swept::Right);
+        }
     }
     if made.material_region_count() > body.material_region_count() {
         return Err(KernelError::Invalid(format!("{op}: the face would cut the body into separate pieces; try a smaller distance")));
