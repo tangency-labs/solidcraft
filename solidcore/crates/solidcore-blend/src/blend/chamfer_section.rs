@@ -50,8 +50,8 @@ pub(crate) enum Section {
     /// The offsets `r_1`, `r_2` of the chamfer, the first along support 1.
     Fits([f64; 2]),
     /// The same for a chamfer so wide that its offsets, which meet twice, meet at its own feet
-    /// past the line through the faces' centres of curvature (across a thin lens): a build takes
-    /// the meeting nearer the edge ([`foot_of_offsets`]), a chamfer of another size.
+    /// past the line through the faces' centres of curvature (across a thin lens): a build usually
+    /// takes the meeting nearer the edge ([`foot_of_offsets`]), a chamfer of another size.
     Beyond([f64; 2]),
     /// No chamfer of these sizes on the section, and why.
     NoChamfer(&'static str),
@@ -555,7 +555,7 @@ pub(crate) fn blocked_by(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Opti
 /// The arc length along the support `on` to the foot of a chamfer of the offsets `r`: its point
 /// `p` stands off each face's curve by its offset, `kappa |p|^2 - 2 p . m = kappa r^2 - 2 r`
 /// (a straight face's `p . m = r`), so both `p . m` are linear in `|p|^2`. Of two such points
-/// the one nearer the edge, as a build takes it. `None` where no point stands off both.
+/// the one nearer the edge, as a build usually takes it. `None` where no point stands off both.
 pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usize) -> Option<f64> {
     let [a, b] = &supports(wedge, kappa);
     let held = |f: &Support, r: f64| r - 0.5 * f.kappa * r * r;
@@ -697,18 +697,26 @@ mod tests {
     /// the other's mirror image in the line through the centres. For 0.7 and 1.31 on each face
     /// they meet at the asked feet on the edge's side of that line; for 1.5 and 1.844 on its far
     /// side, and nearer the edge at shorter feet. The angle that reaches the same feet is the same
-    /// chamfer.
+    /// chamfer. Between two circles of radius 3, 4.8 apart, the line is `sqrt(3.6) = 1.897` along
+    /// each face: 1.7 and 1.8 fit, 2.5 and 2.4 are past it.
     #[test]
     fn a_chamfer_past_the_middle_of_a_lens_is_told_apart() {
-        let wedge = det::acos(4.64 / 12.0);
-        let kappa = [1.0 / 3.0, 0.5];
-        for (d, past) in [(0.7, false), (1.31, false), (1.5, true), (1.844, true)] {
+        let unlike = (det::acos(4.64 / 12.0), [1.0 / 3.0, 0.5]);
+        let alike = (det::acos(0.28), [1.0 / 3.0; 2]);
+        for ((wedge, kappa), [d, e], past) in [
+            (unlike, [0.7; 2], false),
+            (unlike, [1.31; 2], false),
+            (unlike, [1.5; 2], true),
+            (unlike, [1.844; 2], true),
+            (alike, [1.7, 1.8], false),
+            (alike, [2.5, 2.4], true),
+        ] {
             let [a, b] = supports(wedge, kappa);
-            let (fa, fb) = (a.arc_at(d).unwrap(), b.arc_at(d).unwrap());
+            let (fa, fb) = (a.arc_at(d).unwrap(), b.arc_at(e).unwrap());
             let line = sub(b.point(fb), a.point(fa));
             let angle = det::acos(-dot(line, a.tangent(fa)) / dot(line, line).sqrt());
             for size in [
-                ChamferSize::Distances([d; 2]),
+                ChamferSize::Distances([d, e]),
                 ChamferSize::DistanceAngle { distance: d, angle },
             ] {
                 let got = offsets(wedge, kappa, size).unwrap();

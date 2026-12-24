@@ -15668,9 +15668,13 @@ fn a_bored_balls_rim_takes_a_two_distance_round_to_its_closed_form() {
     let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
     let body = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
     let rim = edge_at(&body, [0.0, 2.0, root21]);
-    match fillet_two_distances(&body, &[rim], [3.0, 0.1], false) {
-        Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }) => {}
-        other => panic!("3 on the ball, 0.1 down the bore: not refused: {other:?}"),
+    // (and 5.9 on the ball, 5 down the bore: past the plane through the ball's centre square to
+    // the bore, 4.58 down it, its offsets meet a second time nearer the rim)
+    for sizes in [[3.0, 0.1], [5.9, 5.0]] {
+        match fillet_two_distances(&body, &[rim], sizes, false) {
+            Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }) => {}
+            other => panic!("{sizes:?} on the ball and down the bore: not refused: {other:?}"),
+        }
     }
     assert!(rel(body.volume(1e-12).unwrap(), whole) <= 1e-9);
     let rod = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
@@ -17836,6 +17840,17 @@ fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
                     assert_eq!(after.to_bits(), before.to_bits(), "{case}");
                 }
                 Err(e) => panic!("{case}: {e:?}"),
+            }
+            // unequal, both past the line (1.897 along each face of these two)
+            if x == 24.8 && !builds {
+                let sizes = ChamferSecond::Distance(2.4);
+                let made = chamfer_sides_facing(&body, &circle, 2.5, sizes, [0.0, 0.0, 1.0]);
+                assert!(
+                    matches!(made, Err(Error::TooLarge { .. })),
+                    "{case}: {made:?}"
+                );
+                let after = body.volume(1e-12).unwrap();
+                assert_eq!(after.to_bits(), before.to_bits(), "{case}: 2.5 and 2.4");
             }
         }
     }
