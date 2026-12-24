@@ -2070,8 +2070,9 @@ fn a_notched_cylinder_with_a_small_bottom_round_shells_alike_at_every_angle() {
 }
 
 /// solidcraft#38034, the angles of the notch at which the shell turns the side's seam clear of it
-/// (those of #18285): the same cup and the same closed form as above, and a cone's cup (radius 8 at
-/// the bottom, 10 at the top) that is the same solid at 0 and at 45 degrees.
+/// (those of #18285): the same cup and the same closed form as above, the cup hollowed closed,
+/// one with a blind Ø6 x 10 hole up from its bottom whose mouth is rounded too, and a cone's cup
+/// (radius 8 at the bottom, 10 at the top).
 ///
 /// Before, the shell was refused: the turned seam cut the round's upper circle at one more place
 /// than the lower one, and the insets of the side and the bottom are mated across the round
@@ -2080,6 +2081,9 @@ fn a_notched_cylinder_with_a_small_bottom_round_shells_alike_at_every_angle() {
 /// The sharp shell has the 9 faces, 18 edges and 12 vertices counted above (a notch wall that its
 /// seam cuts in two is joined before the shell). The round adds a face, a circle, a seam and a
 /// vertex, and each of its two circles keeps the cut at the turned seam: an edge and a vertex.
+/// Closed, the rim is two faces, one outside and one inside. The hole adds a wall, an end, two
+/// circles, a seam and two vertices outside and inside, and its round as many as the other
+/// without a cut: the hole's seam is not turned.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
 fn a_small_bottom_round_shells_where_the_seam_is_turned_clear_of_the_notch() {
@@ -2090,45 +2094,90 @@ fn a_small_bottom_round_shells_where_the_seam_is_turned_clear_of_the_notch() {
             blend(body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
         }
     };
-    // the volume of the cup shelled 1 in and open at its top
-    let hollowed = |body: &Body, round: f64, counts: [usize; 3], case: &str| -> f64 {
+    // the volume of the cup shelled 1 in, open at its top or closed
+    let hollowed = |body: &Body, open: bool, radii: &[f64], counts: [usize; 3], case: &str| {
         let o = order(body);
-        let top = face(body, &o, |bx| {
-            (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+        let top = open.then(|| {
+            face(body, &o, |bx| {
+                (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+            })
         });
-        shell(body, &o, &[top], -1.0).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        shell(body, &o, top.as_slice(), -1.0).unwrap_or_else(|e| panic!("{case}: {e:?}"));
         let report = body.check(crate::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{case}: {}", report.text);
         assert!(body.is_manifold_solid().unwrap(), "{case}");
-        assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "{case}");
+        let shells = body.to_record().unwrap().0.shells.len();
+        assert_eq!(shells, if open { 1 } else { 2 }, "{case}");
         assert_eq!(body.counts().unwrap(), counts, "{case}");
-        let radii = round_radii(body);
-        assert!(
-            same_radii(&radii, &[round][..usize::from(round > 0.0)]),
-            "{case}: {radii:?}"
-        );
+        let got = round_radii(body);
+        assert!(same_radii(&got, radii), "{case}: {got:?}");
         volume(body)
     };
-    let sharp = PI * 100.0 * 50.0
-        - 10.0 * discs_overlap(10.0, 1.2, 10.0)
-        - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    let near = |got: f64, want: f64, case: &str| {
+        assert!(rel(got, want) < 1e-9, "{case}: {got:.10} want {want:.10}");
+    };
+    let outside = PI * 100.0 * 50.0 - 10.0 * discs_overlap(10.0, 1.2, 10.0);
+    let sharp = outside - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    let on_the_bottom = [-6.0, -8.0, 0.0];
     for at in [25.0, 45.0, 280.0] {
         for round in [0.0, 0.5, 0.9, 1.0_f64] {
             let case = format!("cylinder, round {round}, notch at {at}");
-            let counts = if round > 0.0 {
-                [10, 22, 15]
+            let (counts, radii) = if round > 0.0 {
+                ([10, 22, 15], vec![round])
             } else {
-                [9, 18, 12]
+                ([9, 18, 12], vec![])
             };
             let body = notched_cylinder(at, 0.6131);
-            rounded(&body, [-6.0, -8.0, 0.0], round);
-            let got = hollowed(&body, round, counts, &case);
-            let want = sharp - ring_off_a_rim(10.0, round);
-            assert!(rel(got, want) < 1e-9, "{case}: {got:.10} want {want:.10}");
+            rounded(&body, on_the_bottom, round);
+            let got = hollowed(&body, true, &radii, counts, &case);
+            near(got, sharp - ring_off_a_rim(10.0, round), &case);
         }
     }
+
+    let body = notched_cylinder(25.0, 0.6131);
+    rounded(&body, on_the_bottom, 0.5);
+    let got = hollowed(&body, false, &[0.5], [11, 22, 15], "closed");
+    let cavity = PI * 81.0 * 48.0 - 10.0 * discs_overlap(9.0, 2.2, 10.0);
+    near(got, outside - cavity - ring_off_a_rim(10.0, 0.5), "closed");
+
+    // the hole takes 9 pi x 10 off the outside and 16 pi x 10 off the cavity; its mouth's ring
+    // lies outside the hole's radius
+    let hole = make_cylinder([0.0, 0.0, -5.0], 3.0, 15.0).unwrap();
+    let body = crate::boolean::boolean(
+        notched_cylinder(45.0, 0.6131),
+        hole,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    rounded(&body, on_the_bottom, 0.5);
+    rounded(&body, [-1.8, -2.4, 0.0], 0.5);
+    let got = hollowed(&body, true, &[0.5, 0.5], [15, 30, 20], "with a hole");
+    let mouth = 2.0 * PI * (3.5 * (1.0 - PI / 4.0) * 0.25 - 0.125 / 6.0);
+    let want = sharp + 70.0 * PI - ring_off_a_rim(10.0, 0.5) - mouth;
+    near(got, want, "with a hole");
+
+    // the cone's radius grows by 1/25 of the height, and its inset's is `slant` less; the round's
+    // section is the circle of radius 0.5 about (`spine`, 0.5), and reaches up to `touch`
+    let radius = |z: f64| 8.0 + z / 25.0;
+    let slant = (1.0 + 1.0 / 625.0_f64).sqrt();
+    let notched = |bottom: f64, floor: f64, inset: f64, notch: f64| {
+        integral(bottom, 50.0, |z| PI * det::powi(radius(z) - inset, 2))
+            - integral(floor, 50.0, |z| {
+                discs_overlap(radius(z) - inset, notch, 10.0)
+            })
+    };
+    let (spine, touch) = (
+        radius(0.5) - 0.5 * slant,
+        0.5 * (1.0 - 1.0 / (25.0 * slant)),
+    );
+    let ring = integral(0.0, touch, |z| {
+        let arc = spine + (0.25 - det::powi(0.5 - z, 2)).max(0.0).sqrt();
+        PI * (det::powi(radius(z), 2) - arc * arc)
+    });
+    let want = notched(0.0, 40.0, 0.0, 1.2) - notched(1.0, 39.0, slant, 2.2) - ring;
     // at 0 degrees the first attempt builds, with no seam turned
-    let cone = |at: f64, counts: [usize; 3]| {
+    for (at, counts) in [(0.0_f64, [10, 20, 13]), (45.0, [10, 22, 15])] {
         let (sa, ca) = det::sin_cos(at.to_radians());
         let (s, c) = det::sin_cos(0.6131_f64);
         let cup = crate::make_cone([0.0; 3], 8.0, 10.0, 50.0).unwrap();
@@ -2144,10 +2193,9 @@ fn a_small_bottom_round_shells_where_the_seam_is_turned_clear_of_the_notch() {
             .unwrap()
             .unwrap();
         rounded(&cup, [-4.8, -6.4, 0.0], 0.5);
-        hollowed(&cup, 0.5, counts, &format!("cone, notch at {at}"))
-    };
-    let (want, got) = (cone(0.0, [10, 20, 13]), cone(45.0, [10, 22, 15]));
-    assert!(rel(got, want) < 1e-9, "cone: {got:.10} want {want:.10}");
+        let case = format!("cone, notch at {at}");
+        near(hollowed(&cup, true, &[0.5], counts, &case), want, &case);
+    }
 }
 
 /// solidcraft#38034 on a hollow side: a 40 x 40 x 30 block with a Ø12 bore through it, a Ø2.4 x 6
