@@ -131,6 +131,7 @@ mod carry_on;
 mod consume;
 mod exact_round;
 mod fill_past_flat;
+mod past_end_face;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -5612,6 +5613,39 @@ fn blend_routes(
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
                     past_opening::round_past_opening(body, order, edges, &each, options, split)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // (tangency-labs/solidcraft#38845) a convex round whose end passes over the wall of a
+            // boss, or whose end there the kernel cannot build: the round on the part without the
+            // boss, cut off at the boss's wall ([`past_end_face::round_past_end_face`])
+            let past_end_face = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::EndPassesOverEndFace),
+                        ..
+                    } | Error::BlendFailed { .. }
+                );
+            if past_end_face {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.round_past_end_face", || {
+                    past_end_face::round_past_end_face(body, order, edges, &each, options, split)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
