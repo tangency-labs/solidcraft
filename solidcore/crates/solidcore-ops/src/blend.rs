@@ -8496,6 +8496,9 @@ pub struct CarriedFace {
     /// The other face's outward unit normal along `across` and along the carried face's normal,
     /// where that face is a plane.
     pub other: Option<[f64; 2]>,
+    /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
+    /// edge's line, and how far back.
+    pub other_turns: Option<[f64; 2]>,
 }
 
 impl CarriedFace {
@@ -8520,7 +8523,7 @@ impl CarriedFace {
 
     /// The space behind the other face, as far as `room` from the edge's line, where that face
     /// is a plane (the kernel's [`solidcore::blend::carried_face::behind_other`]): a blend adds
-    /// no material there.
+    /// no material there. It leaves out the corner a round of that face's far edge took off.
     #[must_use]
     pub fn behind_other(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
         let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
@@ -8530,6 +8533,7 @@ impl CarriedFace {
                 v(self.across),
                 self.length,
                 other,
+                self.other_turns,
                 room,
             )
         })
@@ -8620,6 +8624,7 @@ fn carried_face_indices(
             reach: c.reach,
             other_side: c.other_side,
             other: c.other,
+            other_turns: c.other_turns,
         });
     }
     Ok(Ok(out))
@@ -8668,6 +8673,7 @@ pub fn raised_ordered(
             reach: c.reach,
             other_side: c.other_side,
             other: None,
+            other_turns: None,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         Ok(raised
