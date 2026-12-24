@@ -10447,6 +10447,109 @@ fn rail_from_the_rim(s: &mut Session) -> fn(f64) -> f64 {
     at
 }
 
+/// Two arches 100 wide, each a fit-point spline closed by a line: through (30, -50) at z = 0 and
+/// mirrored, through (70, -50), at z = 2; and a loft of them along a 3D spline from the one's
+/// point to the other's, its middle point at (`middle`, -50, 1).
+fn arches_lofted_along_a_rail(s: &mut Session, middle: f64) {
+    for (name, offset, x) in [("S0", "0", 30), ("S1", "2", 70)] {
+        run(s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+        run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [x, -50], [100, 0]]}));
+        run(s, "sketch.line", json!({"points": [[100, 0], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "sketch.create3d", json!({"name": "Rail0"}));
+    run(s, "sketch.spline3d", json!({"points": [[30, -50, 0], [middle, -50, 1], [70, -50, 2]]}));
+    run(s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "S0"}, {"sketch": "S1"}]);
+    run(s, "solid.loft", json!({"sections": sections, "rails": [{"sketch": "Rail0", "curves": ["w1"]}]}));
+}
+
+/// #38029: the arches' middles move sideways, so the loft's direction leans far from z, and
+/// stations turned about it were tipped through each other (z up to 4.21, or a body without a
+/// volume). Each stays in its plane z = 2f now: the arches' plain blend there, sized by k and
+/// turned by the move that takes its guided point, seen from its middle (the centroid of its
+/// outline by length), onto the rail's point at that height. The volume is 2 · ∫₀¹ k(f)² A(f) df,
+/// A the blend's area; Simpson's rule, with the sections natural cubics and the rail the
+/// centripetal Catmull–Rom spline through its points, gives 6236.7 (rail through x = 55) and
+/// 8569.8 (x = 80). The skin through the stations is held to 0.5 %.
+#[test]
+fn a_loft_along_a_curved_rail_keeps_its_stations_between_parallel_sections() {
+    for (middle, expected) in [(55.0, 6236.7), (80.0, 8569.8)] {
+        let mut s = Session::default();
+        arches_lofted_along_a_rail(&mut s, middle);
+        let m = measure(&mut s);
+        let bbox = &m["bodies"][0]["bbox"];
+        let z = |end: &str| bbox[end][2].as_f64().unwrap_or(f64::NAN);
+        assert!(z("min").abs() < 0.05 && (z("max") - 2.0).abs() < 0.05, "{middle}: {bbox}");
+        let v = volume(&mut s);
+        assert!(rel(v, expected) < 5e-3, "{middle}: {v}");
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{middle}: {:?}", body.validity());
+    }
+}
+
+/// Along the straight rail from the one point to the other the stations, tipped, still run on in
+/// order from the first section to the last, so the loft is as before. Its stations, the plain
+/// blends turned about the line of the arches' middles, enclose 6074.2 by the divergence theorem.
+#[test]
+fn a_loft_along_a_straight_rail_between_shifted_sections_is_unchanged() {
+    let mut s = Session::default();
+    arches_lofted_along_a_rail(&mut s, 50.0);
+    let v = volume(&mut s);
+    assert!(rel(v, 6074.2) < 2e-3, "{v}");
+}
+
+/// #38029: a line at z = 0 and the same line moved by -10 in x at z = 4, lofted as a surface along
+/// an arc between their ends. The sheet stays between the two, as before; with its stations turned
+/// about z it reached down to z = -1.13. The line at each height, sized and turned about its middle
+/// so that its end is on the arc, sweeps 125.845 mm² (the cross product of its two tangents,
+/// integrated).
+#[test]
+fn an_open_surface_loft_along_a_curved_rail_stays_between_its_sections() {
+    let mut s = Session::default();
+    for (name, z, x) in [("Low", 0, 0.0), ("High", 4, -10.0)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[x - 10.0, -5.2997], [x + 10.0, 5.2997]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    run(&mut s, "sketch.arc3d", json!({"start": [10, 5.2997, 0], "through": [5.0076, 2.3, 2.019], "end": [0, 5.2997, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "Low", "curves": ["l"]}, {"sketch": "High", "curves": ["l"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "rails": [{"sketch": "Rail", "curves": ["w1"]}], "body_name": "Sheet"}));
+    let m = measure(&mut s);
+    let bbox = &m["bodies"][0]["bbox"];
+    let z = |end: &str| bbox[end][2].as_f64().unwrap_or(f64::NAN);
+    assert!(z("min").abs() < 0.05 && (z("max") - 4.0).abs() < 0.05, "{bbox}");
+    let state = s.model.state();
+    let area = solidcraft_kernel::measure(&state.body("Sheet").unwrap().body).unwrap().area;
+    assert!(rel(area, 125.845) < 2e-3, "{area}");
+}
+
+/// `loft-rail-tipped-stations-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI from the
+/// rail through x = 55 above, its stations tipped through each other (6009.88 mm³, up to
+/// z = 4.21). Opened now, the rebuild says the body came out differently and keeps it as saved;
+/// Undo shows it rebuilt, as built here.
+#[test]
+fn a_rail_loft_with_tipped_stations_saved_by_0_70_0_says_it_came_out_differently() {
+    let saved = 6009.876770251342;
+    let mut fresh = Session::default();
+    arches_lofted_along_a_rail(&mut fresh, 55.0);
+    let now = volume(&mut fresh);
+    assert!(rel(now, 6236.7) < 5e-3, "{now}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rail-tipped-stations-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(volume(&mut opened), now) < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+}
+
 /// A loft along a guide rail whose end is above g0 (#7830): the end leaves its section square,
 /// meeting the extrusion below with the continuity asked across the rim (measured as in
 /// [`a_loft_meets_the_extrusion_below_its_face_with_the_continuity_asked`]), and the loft still
