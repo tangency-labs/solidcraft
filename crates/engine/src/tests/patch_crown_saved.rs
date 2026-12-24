@@ -157,3 +157,28 @@ fn a_wall_on_a_crowned_six_sided_patch_saved_by_0_70_0_opens_as_saved() {
     let flat = 0.4 * area(&s, "Cover");
     assert!((wall(&s) - flat).abs() < 0.02 * flat, "rebuilt: {} on {flat}", wall(&s));
 }
+
+/// `patch-crown-slot-wall-0.70.0.sc`: a slot of 40 x 8 cut across by a cylinder of radius 60, its
+/// curved rim patched with crown 0.1 and thickened by 0.6 mm, saved by 0.70.0. The smooth rise
+/// bends tighter beside the long edges than that wall is thick, so this build refuses it: the
+/// design opens as saved, the wall with it, and says why and what fits. Undo shows the rebuilt
+/// design, which has the new patch and no wall. The new patch takes a wall of 0.4 mm.
+#[test]
+fn a_wall_too_thick_for_the_smooth_crown_saved_by_0_70_0_opens_as_saved_and_says_why() {
+    let wall = |s: &Session| Some(solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall")?.body).unwrap().volume);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-crown-slot-wall-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (saved, cover) = (wall(&s).unwrap(), area(&s, "Cover"));
+    assert!((saved - 0.6 * cover).abs() < 0.05 * saved, "0.70.0's own wall: {saved} on {cover}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("can't be rebuilt in this version") && said.contains("the wall must be thinner than 0.45 mm"), "{said}");
+    assert!(said.contains("Wall came out differently"), "{said}");
+    assert!((wall(&s).unwrap() - saved).abs() < 1e-6 && (area(&s, "Cover") - cover).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(wall(&s), None, "the wall that can't be rebuilt");
+    let rebuilt = area(&s, "Cover");
+    assert!(rebuilt > 320.0 && rebuilt < cover, "the smooth rise over the 40 x 8 slot has less area than the lumpy one: {rebuilt} vs {cover}");
+    run(&mut s, "surface.thicken", json!({"bodies": ["Cover"], "thickness": 0.4, "operation": "new", "body_name": "Thin"}));
+    assert!(s.world_state().unwrap().body("Thin").is_some());
+}
