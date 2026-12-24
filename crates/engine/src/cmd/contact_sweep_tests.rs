@@ -1347,9 +1347,11 @@ fn gaps_on_driven_boxes_respect_the_cutoff_and_work_limit() {
             assert!(work > 0);
             assert_eq!(gaps.len(), expected.iter().filter(|(_, mm)| *mm <= cutoff).count(), "{travel}, cutoff {cutoff}");
             assert!(gaps.windows(2).all(|pair| pair[0].mm <= pair[1].mm));
+            let mut seen = std::collections::BTreeSet::new();
             for gap in gaps {
                 let mut names = [gap.a.1.as_str(), gap.b.1.as_str()];
                 names.sort_unstable();
+                assert!(seen.insert(names.map(str::to_owned)), "duplicate body pair {names:?}");
                 let (_, mm) = expected.iter().find(|(pair, _)| *pair == names).expect("known body pair");
                 assert!(*mm <= cutoff && (gap.mm - mm).abs() <= precision, "{travel}, cutoff {cutoff}, {names:?}: {} vs {mm}", gap.mm);
             }

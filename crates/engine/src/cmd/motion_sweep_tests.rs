@@ -65,6 +65,7 @@ fn a_door_swings_until_it_meets_the_block() {
     assert_eq!(r["gap_method"], "brep");
     // The reported error must bound the measured gap at the starting pose.
     let accuracy = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..=0.0012).contains(&accuracy), "{r}");
     let samples = r["samples"].as_array().cloned().unwrap_or_default();
     assert!(samples.len() > 2, "{r}");
     let start_error = (num(&samples[0]["min_gap_mm"]) - 26.0).abs();
@@ -914,6 +915,7 @@ fn clearance_sweep(s: &mut Session, report_gaps: bool) -> Value {
 
 fn check_clearance_samples(r: &Value, distance: impl Fn(f64) -> f64) {
     let accuracy = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..=2e-6).contains(&accuracy), "the analytic clearance must be certified within 2 nm: {r}");
     for sample in r["samples"].as_array().unwrap() {
         let expected = distance(num(&sample["value"]));
         let measured = num(&sample["min_gap_mm"]);
