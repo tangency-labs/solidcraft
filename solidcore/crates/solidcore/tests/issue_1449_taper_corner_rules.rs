@@ -998,14 +998,16 @@ fn a_round_whose_half_ends_at_a_whole_turn_builds() {
     parts += simpson(section, touch, c, 20_000);
     parts += simpson(section, c, lean, 1);
     let want = height * parts / lean;
-    assert_rel(want, 51_382.92, 1e-6);
+    // the same integral by adaptive quadrature, worked out on its own
+    assert_rel(want, 51_382.850_940, 1e-9);
     for (turn, dx, dy) in [
         (0.0_f64, 0.0, 0.0),
         (90.0, 0.0, 0.0),
         (180.0, 12.5, -40.25),
         (37.0, 3.0, 8.0),
     ] {
-        let (sin, cos) = turn.to_radians().sin_cos();
+        let turn = turn.to_radians();
+        let (sin, cos) = (det::sin(turn), det::cos(turn));
         let at = |x: f64, y: f64| p(x * cos - y * sin + dx, x * sin + y * cos + dy);
         let points = [
             at(0.0, 0.0),
