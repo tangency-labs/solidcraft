@@ -71,7 +71,7 @@
 //! **Rounding.** Every coefficient is computed in rounded interval arithmetic
 //! ([`Ivl`]): the surface's homogeneous control points and a non-rational trim's control
 //! points enter exactly (`Nurbs::of` and `NurbsCurve::of` copy them; a weight 1 multiplies
-//! exactly), the basis functions' derivatives are rounded intervals ([`ders_basis`]), and so
+//! exactly), the basis functions' derivatives are rounded intervals, and so
 //! is every sum and product after them. A NaN or an infinite bound clears nothing.
 //!
 //! Deviations: not upstream. No recursion: a queue of pieces, at most
@@ -88,7 +88,7 @@ use std::collections::VecDeque;
 
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
-use crate::blend::fillet_section::station::{as_b_spline, ders_basis, span, Nurbs};
+use crate::blend::fillet_section::station::{as_b_spline, span, Nurbs};
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -502,21 +502,54 @@ fn jacobian_over(net: &Nurbs, ur: Ivl, vr: Ivl) -> Option<f64> {
         Some(Ivl::checked(x.lo.max(a), x.hi.min(b)))
     };
     let mut worst = 0.0_f64;
+    let p_len = net.p + 1;
+    let q_len = net.q + 1;
+    let mut nu_stack = [Ivl::from(0.0); 2 * 8];
+    let mut nv_stack = [Ivl::from(0.0); 2 * 8];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let nu_buf: &mut [Ivl] = if net.p <= 7 {
+        nu_stack.get_mut(..2 * p_len)?
+    } else {
+        nu_heap.resize(2 * p_len, Ivl::from(0.0));
+        &mut nu_heap
+    };
+    let nv_buf: &mut [Ivl] = if net.q <= 7 {
+        nv_stack.get_mut(..2 * q_len)?
+    } else {
+        nv_heap.resize(2 * q_len, Ivl::from(0.0));
+        &mut nv_heap
+    };
     for &ku in &us {
         for &kv in &vs {
-            let nu = ders_basis(&net.u, ku, net.p, clamp(ur, &net.u, ku)?, 1);
-            let nv = ders_basis(&net.v, kv, net.q, clamp(vr, &net.v, kv)?, 1);
-            let basis =
-                |m: &Vec<Vec<Ivl>>, a: usize, i: usize| m.get(a).and_then(|r| r.get(i)).copied();
+            crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+                &net.u,
+                ku,
+                net.p,
+                clamp(ur, &net.u, ku)?,
+                1,
+                nu_buf,
+            );
+            crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+                &net.v,
+                kv,
+                net.q,
+                clamp(vr, &net.v, kv)?,
+                1,
+                nv_buf,
+            );
             let mut h = [[[Ivl::from(0.0); 4]; 2]; 2];
             for (a, row) in h.iter_mut().enumerate() {
+                let nu_row = a * p_len;
                 for (b, hab) in row.iter_mut().enumerate() {
+                    let nv_row = b * q_len;
                     for i in 0..=net.p {
+                        let nui = nu_buf.get(nu_row + i).copied()?;
                         for j in 0..=net.q {
                             let li = 4
                                 * ((ku + i).checked_sub(net.p)? * net.nv
                                     + (kv + j).checked_sub(net.q)?);
-                            let c = basis(&nu, a, i)? * basis(&nv, b, j)?;
+                            let c = nui * nv_buf.get(nv_row + j).copied()?;
                             for (e, he) in hab.iter_mut().enumerate() {
                                 *he = *he + c * Ivl::from(*net.pw.get(li + e)?);
                             }
@@ -737,14 +770,40 @@ fn patch_clears(
         return Verdict::Halve;
     };
     let (u0, v0) = (clamp(ur.mid(), u_a, u_b), clamp(vr.mid(), v_a, v_b));
-    let nu = ders_basis(&net.u, ku, net.p, Ivl::from(u0), net.p);
-    let nv = ders_basis(&net.v, kv, net.q, Ivl::from(v0), net.q);
-    let at = |m: &Vec<Vec<Ivl>>, i: usize, j: usize| {
-        m.get(i)
-            .and_then(|r| r.get(j))
-            .copied()
-            .unwrap_or_else(Ivl::whole)
+    let p_len = net.p + 1;
+    let q_len = net.q + 1;
+    let mut nu_stack = [Ivl::from(0.0); 8 * 8];
+    let mut nv_stack = [Ivl::from(0.0); 8 * 8];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let nu_buf: &mut [Ivl] = if net.p <= 7 {
+        nu_stack.get_mut(..p_len * p_len).unwrap_or(&mut [])
+    } else {
+        nu_heap.resize(p_len * p_len, Ivl::from(0.0));
+        &mut nu_heap
     };
+    let nv_buf: &mut [Ivl] = if net.q <= 7 {
+        nv_stack.get_mut(..q_len * q_len).unwrap_or(&mut [])
+    } else {
+        nv_heap.resize(q_len * q_len, Ivl::from(0.0));
+        &mut nv_heap
+    };
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.u,
+        ku,
+        net.p,
+        Ivl::from(u0),
+        net.p,
+        nu_buf,
+    );
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.v,
+        kv,
+        net.q,
+        Ivl::from(v0),
+        net.q,
+        nv_buf,
+    );
     // the homogeneous Taylor coefficients H[a][b] / (a! b!) at (u0, v0)
     let mut taylor = vec![vec![[Ivl::from(0.0); 4]; net.q + 1]; net.p + 1];
     let mut fa = 1.0_f64;
@@ -752,16 +811,19 @@ fn patch_clears(
         if a > 0 {
             fa *= a as f64;
         }
+        let nu_row = a * p_len;
         let mut fb = 1.0_f64;
         for (b, hab) in row.iter_mut().enumerate() {
             if b > 0 {
                 fb *= b as f64;
             }
+            let nv_row = b * q_len;
             let mut h = [Ivl::from(0.0); 4];
             for i in 0..=net.p {
+                let nui = nu_buf.get(nu_row + i).copied().unwrap_or_else(Ivl::whole);
                 for j in 0..=net.q {
                     let li = 4 * ((ku + i - net.p) * net.nv + (kv + j - net.q));
-                    let c = at(&nu, a, i) * at(&nv, b, j);
+                    let c = nui * nv_buf.get(nv_row + j).copied().unwrap_or_else(Ivl::whole);
                     for (e, he) in h.iter_mut().enumerate() {
                         let pw = net.pw.get(li + e).copied().unwrap_or(f64::NAN);
                         *he = *he + c * Ivl::from(pw);

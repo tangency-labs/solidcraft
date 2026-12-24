@@ -233,6 +233,26 @@ fn a_loft_whose_flat_floor_turns_round_saved_by_0_70_0_says_so_on_open() {
     assert!(matches!(volumes.as_slice(), [only] if (only - 101_625.02).abs() < 0.1), "the saved body is shown: {volumes:?}");
 }
 
+/// `loft-groove-floor-turned-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: the same
+/// plate turned 17 degrees about x, so that no wall of the groove lies along an axis. Its volume
+/// and the crossing are those of the plate above.
+#[test]
+fn a_turned_loft_whose_flat_floor_turns_round_saved_by_0_70_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-groove-floor-turned-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let names: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let volumes: Vec<f64> = names
+        .iter()
+        .map(|name| run(&mut opened, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap())
+        .collect();
+    assert!(matches!(volumes.as_slice(), [only] if (only - 101_625.02).abs() < 0.1), "the saved body is shown: {volumes:?}");
+}
+
 /// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
 /// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
 /// z = 1016). 0.69.0 spaced its sections by homogeneous control points, so lying at z = 1000 shrank
@@ -385,16 +405,31 @@ fn a_closed_surface_loft_kept_to_each_side_of_its_middle_section_is_halved() {
 /// through lines drawn in 3D sketches: the same closed form, 100 (√2 + asinh 1).
 #[test]
 fn a_surface_loft_of_3d_sketch_sections_is_kept_between_two_of_them() {
-    let mut s = crate::session();
-    for (name, y, z) in [("A", 0.0, 0.0), ("B", 5.0, 10.0), ("C", 0.0, 20.0)] {
-        run(&mut s, "sketch.create3d", json!({"name": name}));
-        run(&mut s, "sketch.line3d", json!({"points": [[-10.0, y, z], [10.0, y, z]]}));
-        run(&mut s, "sketch.finish", json!({}));
-    }
+    let drawn = || {
+        let mut s = crate::session();
+        for (name, y, z) in [("A", 0.0, 0.0), ("B", 5.0, 10.0), ("C", 0.0, 20.0)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            run(&mut s, "sketch.line3d", json!({"points": [[-10.0, y, z], [10.0, y, z]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        s
+    };
+    let mut s = drawn();
     let sections = json!([{"sketch": "A", "curves": ["w1"]}, {"sketch": "B", "curves": ["w1"]}, {"sketch": "C", "curves": ["w1"]}]);
     let [_, first, _] = kept_parts(&mut s, &sections, &json!({}), "3D sketches");
     let exact = 100.0 * (2f64.sqrt() + 1f64.det_asinh());
     assert!((first - exact).abs() < 1e-6 * exact, "{first} vs {exact}");
+    // A connector splits the sheet into two walls: with the sections' points in one mirror image
+    // about the middle section, on the same sheet. Points that are not still make up the whole.
+    for (at, same) in [([0.5, 0.5, 0.5], true), ([0.3, 0.5, 0.3], true), ([0.2, 0.6, 0.7], false)] {
+        let connector = json!([{"curve": "w1", "at": at[0]}, {"curve": "w1", "at": at[1]}, {"curve": "w1", "at": at[2]}]);
+        let mut s = drawn();
+        let [whole, first, _] = kept_parts(&mut s, &sections, &json!({"connectors": [connector]}), &format!("a connector at {at:?}"));
+        assert!(!same || (first - exact).abs() < 1e-6 * exact, "{at:?}: {first} vs {exact}");
+        assert!(first < 0.9 * whole, "{at:?}: {first} is a part of {whole}");
+        let faces = ["Whole", "First", "Second"].map(|b| face_types(&mut s, b).as_object().unwrap().values().filter_map(Value::as_u64).sum::<u64>());
+        assert_eq!(faces, [2, 2, 2], "{at:?}: a wall to each side of the connector");
+    }
 }
 
 /// With a guide rail through the sections' ends the parts still make up the whole. They are not
