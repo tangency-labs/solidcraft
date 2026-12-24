@@ -8528,3 +8528,46 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
 }
+
+/// #38838: a dimension can end at the centre of a slot, given by either of its round ends. A slot of
+/// radius 4 between (30, 20) and (30, 40) is 30 from both edges of the plate, whichever end names it;
+/// when the slot grows, its dimension follows the middle. The arc of a rounded corner, two arcs that
+/// bend the same way, and a straight edge name no slot, and nothing is added.
+#[test]
+fn a_dimension_measures_to_the_centre_of_a_slot_and_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "top", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 60, 2.5]], "radius": 6}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [30, 20], "p1": [30, "top"], "width": 8}));
+    // A band whose two round ends bend the same way.
+    run(&mut s, "sketch.arc.center_point", json!({"center": [60, 30], "start": [60, 25], "end": [60, 35]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [80, 30], "start": [80, 25], "end": [80, 35]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 25], [80, 25]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 35], [80, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let to = |end: [f64; 3], direction: &str| json!({"linear": {"a": [0, 0, 5], "b": {"slot_centre": end}, "direction": direction}});
+    reads(&add(&mut s, view, to([30.0, 44.0, 5.0], "horizontal")), 30.0, "30.00");
+    reads(&add(&mut s, view, to([30.0, 16.0, 5.0], "vertical")), 30.0, "30.00");
+    let up = add(&mut s, view, to([30.0, 44.0, 5.0], "vertical"));
+    reads(&up, 30.0, "30.00");
+    let b = &up["record"]["kind"]["linear"]["b"];
+    assert_eq!((b["end_of_first"].as_str(), b["edges"].as_array().map(Vec::len)), (Some("slot_centre"), Some(2)), "{up}");
+
+    let corner = 94.0 + 6.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for no_slot in [[corner, corner - 40.0, 5.0], [65.0, 30.0, 5.0], [26.0, 30.0, 5.0]] {
+        let e = refused(&mut s, json!({"view": ids::encode(view), "kind": to(no_slot, "vertical")}));
+        assert!(e.contains("isn't a round end of a slot"), "{no_slot:?}: {e}");
+    }
+    let both = json!({"slot_centre": [30, 44, 5], "centre": [30, 44, 5]});
+    refused(&mut s, json!({"view": ids::encode(view), "kind": {"linear": {"a": [0, 0, 5], "b": both}}}));
+
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "top", "expression": "46 mm"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    reads(&run(&mut s, "drawing.dimension.inspect", json!({"dimension": up["dimension"]})), 33.0, "33.00");
+}
