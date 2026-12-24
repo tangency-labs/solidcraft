@@ -14069,7 +14069,7 @@ Shape { geometry Box { size 2 2 2 } }",
     /// `sheet-slanted-cut-from-tear-0.70.0.sc`, saved by 0.70.0: a 500 x 78 x 2 plate with a flange of
     /// radius 3 beside a tear relief, and a four-sided cut of 555.9424 mm^2 drawn from the slit's corner.
     /// It came out 83.2302 mm^3 too small (#36777). It opens as saved and says that it came out
-    /// differently, and computed again it is the plate and its flange less the cut.
+    /// differently, and Undo shows it rebuilt: the plate and its flange less the cut.
     #[test]
     fn a_slanted_cut_from_a_tear_relief_saved_by_0_70_0_opens_as_saved() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-slanted-cut-from-tear-0.70.0.sc");
@@ -14079,8 +14079,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let saved = volume(&mut s);
         assert!((saved - 85345.27603581661).abs() < 1e-3, "as 0.70.0 saved it: {saved}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{said:?}");
-        s.execute("timeline.compute_all", &json!({})).unwrap();
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
         let rebuilt = volume(&mut s);
         // The plate to the bend's tangent line and beside the flange, a quarter ring and the wall.
         let (r, t, length) = (3.0, 2.0, 500.0 - 2.0 * 42.37);
