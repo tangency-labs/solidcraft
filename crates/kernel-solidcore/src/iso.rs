@@ -195,6 +195,12 @@ impl<'a> FaceTrims<'a> {
         self.eval.is_foot(uv, p, mm) == Some(true) && self.contains(uv, self.widths(mm))
     }
 
+    /// Whether this face's surface and `other`'s, which meet smoothly at `p`, have their normals on
+    /// the same side there ([`ExactSurface::normals_agree`]).
+    pub(crate) fn normals_agree(&self, other: &FaceTrims<'_>, p: Vec3, accept: f64) -> Option<bool> {
+        self.eval.normals_agree(&other.eval, p, accept)
+    }
+
     /// `uv` moved into the face's box by whole periods of a closed surface.
     fn wrapped(&self, uv: [f64; 2]) -> [f64; 2] {
         let [pu, pv] = self.eval.domain().period;

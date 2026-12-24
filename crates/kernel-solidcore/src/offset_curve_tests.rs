@@ -1302,7 +1302,9 @@ fn a_straight_offset_slanting_over_a_smooth_edge_is_square_and_as_far_on_both_fa
 /// (0, 0)-(20, 0), the quarter circle R10 about (20, 10), (30, 10)-(30, 30), (0, 30) cut through it. The
 /// front wall's bottom edge offset 8 up is the line z = 8 over it, 20 long, and runs on round the corner
 /// and along the right wall, 20 + 5 π + 20 in all. The line z = 10 on the front wall from x = 2 to 18
-/// offset 3 is z = 13 toward a point above it and z = 7 toward one below.
+/// offset 3 is z = 13 toward a point above it and z = 7 toward one below. The edge's own offset, over
+/// all three walls, offset 3 toward a point above it is as long at z = 11. So does it on the outside of
+/// what is cut out, mirrored in x = 0, whose walls are backward too: from z = -5, 8 up is z = 3.
 #[test]
 fn an_offset_on_a_pockets_walls_goes_to_the_side_picked() {
     let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
@@ -1326,11 +1328,79 @@ fn an_offset_on_a_pockets_walls_goes_to_the_side_picked() {
         let total: f64 = o.curves.iter().map(length).sum();
         assert!((total - (40.0 + 5.0 * PI)).abs() < 2e-3, "{measure:?} {total} {o:?}");
         assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{o:?}");
+        let from = OffsetFrom::Curves(&o.curves);
+        let o = offset_on_face_measured(&body, wall, from, 3.0, Vec3::new(10.0, 0.0, 15.0), TOL, false, measure).unwrap();
+        let total: f64 = o.curves.iter().map(length).sum();
+        assert!((total - (40.0 + 5.0 * PI)).abs() < 4e-3, "{measure:?} {total} {o:?}");
+        assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 11.0).abs() < 1e-3)), "{measure:?} {o:?}");
         for (toward, z) in [(15.0, 13.0), (5.0, 7.0)] {
             let from = OffsetFrom::Curves(&source);
             let o = offset_on_face_measured(&body, wall, from, 3.0, Vec3::new(10.0, 0.0, toward), TOL, false, measure).unwrap();
             assert_eq!(o.curves.len(), 1, "{o:?}");
             assert!(same_ends(ends(&o.curves[0]), Vec3::new(2.0, 0.0, z), Vec3::new(18.0, 0.0, z), 1e-3), "{measure:?} {o:?}");
+        }
+    }
+
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mirrored = transform_matrix(&tool, mirror).unwrap();
+    let on = Vec3::new(-4.0, 0.0, 2.0);
+    let o = offset_on_face(&mirrored, face_at(&mirrored, on), OffsetFrom::Edge(Vec3::new(-4.0, 0.0, -5.0)), 8.0, on, TOL).unwrap();
+    let total: f64 = o.curves.iter().map(length).sum();
+    assert!((total - (40.0 + 5.0 * PI)).abs() < 2e-3, "{total} {o:?}");
+    assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 3.0).abs() < 1e-3)), "{o:?}");
+}
+
+/// A curve that runs over several faces is offset to one side of it all along, the one the point picked
+/// is on where the curve passes it, whichever way round each face is.
+/// - The circle R10 about the middle of a sheet 60 x 40 of two halves that meet at x = 0, offset 2: from
+///   (15, 0) it is the circle R12, 24 π long, though the left half's part is nearer that point 2
+///   further in (its ends (0, ±8) are 17 from it, (0, ±12) 19.2); from (5, 0) the circle R8.
+/// - A sheet folded back over itself: the plane y = 0 up to x = 50, the half cylinder R5 about (50, 5)
+///   and the plane y = 10 back to x = 0. The line from (0, 0, 10) to (50, 0, 30), the half circle
+///   round the fold at z = 30 and the line on to (0, 10, 50), drawn toward the fold, climb 0.4 per mm
+///   of x, so 2 to the side is √(2² (1 + 0.4²)) = 2.154066 up or down. The point (10, 0, 40) is above
+///   the first line (14 there) and below the last (46): the offset is above both, or below with flip.
+#[test]
+fn an_offset_of_a_curve_over_several_faces_stays_on_one_side_of_it() {
+    let left = flat(&[[-30.0, -20.0], [0.0, -20.0], [0.0, 20.0], [-30.0, 20.0]]);
+    let right = flat(&[[0.0, -20.0], [30.0, -20.0], [30.0, 20.0], [0.0, 20.0]]);
+    let sheet = stitch(&[&left, &right], 1e-6).unwrap();
+    let turned = [-15.0, 15.0].map(|x| reverse_faces(&sheet, &[Vec3::new(x, 0.0, 0.0)]).unwrap());
+    let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let circle = [(brep::Curve::Circle { frame, radius: 10.0 }, [0.0, TAU])];
+    for body in [&sheet, &turned[0], &turned[1]] {
+        for (x, radius) in [(15.0, 12.0), (5.0, 8.0), (-15.0, 12.0), (-5.0, 8.0)] {
+            let toward = Vec3::new(x, 0.0, 0.0);
+            let o = offset_on_face(body, face_at(body, toward), OffsetFrom::Curves(&circle), 2.0, toward, TOL).unwrap();
+            assert!(!o.clipped && o.warnings.is_empty(), "{x}: {o:?}");
+            assert!(o.curves.iter().all(|c| points(c, 32).iter().all(|p| (p.dist(Vec3::ZERO) - radius).abs() < 1e-3)), "{x}: {o:?}");
+            let total: f64 = o.curves.iter().map(length).sum();
+            assert!((total - TAU * radius).abs() < 1e-2, "{x}: {total} {o:?}");
+        }
+    }
+
+    let profile = vec![
+        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(50.0, 0.0) },
+        Seg2::Arc { center: Vec2::new(50.0, 5.0), radius: 5.0, start: -PI / 2.0, sweep: PI },
+        Seg2::Line { a: Vec2::new(50.0, 10.0), b: Vec2::new(0.0, 10.0) },
+    ];
+    let body = extrude_sheet(&Plane::XY, &[profile], 0.0, 60.0).unwrap();
+    let frame = brep::Frame { origin: [50.0, 5.0, 30.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let source = [
+        (brep::Curve::Line { start: [0.0, 0.0, 10.0], end: [50.0, 0.0, 30.0] }, [0.0, 1.0]),
+        (brep::Curve::Circle { frame, radius: 5.0 }, [-PI / 2.0, PI / 2.0]),
+        (brep::Curve::Line { start: [0.0, 10.0, 50.0], end: [50.0, 10.0, 30.0] }, [0.0, 1.0]),
+    ];
+    let toward = Vec3::new(10.0, 0.0, 40.0);
+    for (flip, up) in [(false, 2.154066), (true, -2.154066)] {
+        let from = OffsetFrom::Curves(&source);
+        let o = offset_on_face_to(&body, face_at(&body, toward), from, 2.0, toward, 1e-3, flip).unwrap();
+        let on_planes: Vec<Vec3> = o.curves.iter().flat_map(|c| points(c, 32)).filter(|p| p.x < 49.0).collect();
+        for (y, z) in [(0.0, 10.0), (10.0, 50.0)] {
+            let climb = if y == 0.0 { 0.4 } else { -0.4 };
+            let on: Vec<&Vec3> = on_planes.iter().filter(|p| (p.y - y).abs() < 1.0).collect();
+            assert!(on.len() > 16, "{flip} {y}: {o:?}");
+            assert!(on.iter().all(|p| (p.z - z - climb * p.x - up).abs() < 5e-3), "{flip} {y}: {o:?}");
         }
     }
 }
