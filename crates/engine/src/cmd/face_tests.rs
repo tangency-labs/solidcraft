@@ -2377,3 +2377,206 @@ fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
         assert!((got - want).abs() < 1e-6, "{key}: {got} vs {want}");
     }
 }
+
+/// Every body's volume and the height of its centre of mass, after `s` is computed again without a
+/// failed feature.
+fn volumes_and_heights(s: &mut Session) -> std::collections::BTreeMap<String, [f64; 2]> {
+    run(s, "timeline.compute_all", json!({}));
+    let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
+    assert_eq!(failed, Vec::<String>::new());
+    let measured = run(s, "inspect.measure", json!({}));
+    let number = |v: &Value| v.as_f64().unwrap();
+    let bodies = measured["bodies"].as_array().unwrap().iter();
+    bodies.map(|b| (b["name"].as_str().unwrap().to_owned(), [number(&b["volume_mm3"]), number(&b["center_of_mass"][2])])).collect()
+}
+
+fn two_sided_caps_design() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-sided-caps-0.18.2.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// What `two-sided-caps-0.18.2.sc` holds: 20 x 20 posts, each a two-sided extrude with both caps on
+/// one side of its sketch. From the sketch plane a pin of radius 1 goes up to the cap at -33 of
+/// `Split` (a 4 wide slot cuts it in two) and of `Grooved` (the slot goes from -34.5 up). `Shelled`,
+/// 38 to 42, has 1 mm walls and is open at 38. `Rounded`, -36 to -33, has a round of 0.5 on an edge
+/// at -33.
+fn check_two_sided_caps(s: &mut Session) {
+    let found = volumes_and_heights(s);
+    let shelled = 1600.0 - 18.0 * 18.0 * 3.0;
+    let rounded = 1200.0 - (1.0 - PI / 4.0) * 0.25 * 20.0;
+    for (body, volume, height) in [
+        ("Pin to split", 33.0 * PI, Some(-16.5)),
+        ("Pin to grooved", 33.0 * PI, Some(-16.5)),
+        ("Shelled", shelled, Some((1600.0 * 40.0 - 18.0 * 18.0 * 3.0 * 39.5) / shelled)),
+        ("Rounded", rounded, None),
+    ] {
+        let [got, at] = found[body];
+        assert!((got - volume).abs() < 1e-6 * volume, "{body}: {got} mm³, not {volume}");
+        assert!(height.is_none_or(|height| (at - height).abs() < 1e-6), "{body}: its centre is at {at}, not {height:?}");
+    }
+    // the round takes material at -33, above the middle of the post
+    assert!(found["Rounded"][1] < -34.5, "{:?}", found["Rounded"]);
+}
+
+/// #37119: 0.18.2 gave both caps of such an extrude one name, `F2:bottom#1` and `F2:bottom#2`. They
+/// are `F2:bottom` and `F2:top` now. The shell and the round failed on open, and the pins went to
+/// the other cap, 3 mm longer, without a word.
+#[test]
+fn a_0_18_2_design_finds_the_cap_it_picked_of_two_with_one_name() {
+    check_two_sided_caps(&mut two_sided_caps_design());
+}
+
+/// The upper cap of `Grooved` told apart by the faces around it alone, as 0.18.2 named a cap where no
+/// piece of the other one has the same faces around it.
+#[test]
+fn two_caps_with_one_old_name_are_told_apart_by_the_point_picked() {
+    let mut s = two_sided_caps_design();
+    let old = "F13:bottom#[F13:side:l2,F14:+x]";
+    let mut doc = (*s.doc).clone();
+    let pin = doc.features.iter_mut().find(|f| f.name == "Pin to grooved").unwrap();
+    assert_eq!(pin.face_names.len(), 1);
+    pin.face_names = vec![old.into()];
+    pin.old_cap_names = vec![old.into()];
+    s.set_doc(doc);
+    s.refresh();
+    check_two_sided_caps(&mut s);
+}
+
+/// Opened, a 0.18.2 design has the caps' names of today, with nothing unsaved, and saves no other. So
+/// a post moved until its lower cap lies where the upper one was picked takes the pin along: from -36
+/// and -33 to -33 and -30.
+#[test]
+fn a_0_18_2_design_keeps_its_caps_when_an_edit_moves_them() {
+    let mut s = two_sided_caps_design();
+    assert!(!s.document_differs());
+    let saved = s.doc.to_json();
+    for old in ["F2:bottom#2", "F7:top#1", "F10:bottom#2", "F13:bottom#2", "old_cap_names"] {
+        assert!(!saved.contains(old), "{old}");
+    }
+    for (post, pin) in [("Split", "Pin to split"), ("Grooved", "Pin to grooved")] {
+        run(&mut s, "timeline.edit", json!({"feature": post, "set": {"extent.distance": -33, "extent.distance2": -30}}));
+        let [got, _] = volumes_and_heights(&mut s)[pin];
+        assert!((got - 30.0 * PI).abs() < 1e-6 * got, "{pin}: {got} mm³, not {}", 30.0 * PI);
+    }
+}
+
+/// A cap picked today keeps to its name when an edit moves the other cap to where it was picked:
+/// the post 38 to 42 becomes 42 to 46, and the pin up to its upper cap goes from 42 to 46.
+#[test]
+fn a_cap_picked_today_is_not_taken_for_the_other_one() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let post = json!({"sketch": "Outline", "distance": 42, "distance2": -38, "operation": "new", "name": "Post", "body_name": "Post"});
+    run(&mut s, "solid.extrude", post);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pin = json!({"sketch": "Circle", "distance": 10, "to": [5, 0, 42], "operation": "new", "name": "Pin", "body_name": "Pin"});
+    run(&mut s, "solid.extrude", pin);
+    for (distances, height) in [([42, -38], 42.0), ([46, -42], 46.0)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"extent.distance": distances[0], "extent.distance2": distances[1]}}));
+        let [got, _] = volumes_and_heights(&mut s)["Pin"];
+        assert!((got - height * PI).abs() < 1e-6 * got, "{got} mm³, not {}", height * PI);
+    }
+}
+
+/// The same for a cap a slot cuts, whose name says the faces around it: the slot goes through the
+/// upper end only, from 40 to 44, and through the lower one once the post is 42 to 46.
+#[test]
+fn a_slotted_cap_picked_today_is_not_taken_for_the_other_one() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let post = json!({"sketch": "Outline", "distance": 42, "distance2": -38, "operation": "new", "name": "Post", "body_name": "Post"});
+    run(&mut s, "solid.extrude", post);
+    let slot = json!({"corner": [-2, -20, 40], "length": 4, "width": 40, "height": 4, "operation": "cut", "targets": ["Post"], "name": "Slot"});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pin = json!({"sketch": "Circle", "distance": 10, "to": [5, 0, 42], "operation": "new", "name": "Pin", "body_name": "Pin"});
+    run(&mut s, "solid.extrude", pin);
+    assert!(s.doc.features.iter().any(|f| f.face_names.iter().any(|n| n.starts_with("F2:top#["))), "the slot is in the cap's name");
+    for (distances, height) in [([42, -38], 42.0), ([46, -42], 46.0)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"extent.distance": distances[0], "extent.distance2": distances[1]}}));
+        let [got, _] = volumes_and_heights(&mut s)["Pin"];
+        assert!((got - height * PI).abs() < 1e-6 * got, "{got} mm³, not {}", height * PI);
+    }
+}
+
+/// `two-sided-caps-pins-off-0.18.2.sc` has pins up to a cap of two posts, 38 to 42 above their sketch,
+/// and the pins are suppressed: `Split up` to 42 and `Split low` to 38 on a post a 4 mm slot cuts in
+/// two, `Grooved up` to 42 on one with that slot from 40 up. Each pin follows its cap when the posts
+/// are moved, whether it is switched on before that or after it. So does it where the post was
+/// suppressed too, and its caps can be told only once it is switched on, moved already.
+#[test]
+fn a_pin_switched_on_in_a_0_18_2_design_keeps_to_its_cap() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-sided-caps-pins-off-0.18.2.sc");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let mut design: Value = serde_json::from_reader(zip.by_name("document.json").unwrap()).unwrap();
+    for f in design["features"].as_array_mut().unwrap() {
+        if ["Split", "Split slot", "Grooved", "Grooved slot"].iter().any(|name| f["name"] == *name) {
+            f["suppressed"] = json!(true);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let posts_off = dir.path().join("posts-off.json");
+    std::fs::write(&posts_off, design.to_string()).unwrap();
+
+    let on = |s: &mut Session, names: &[&str]| {
+        names.iter().for_each(|name| {
+            run(s, "timeline.suppress", json!({"feature": name, "suppressed": false}));
+        });
+    };
+    let moved = |s: &mut Session, posts: &[&str], by: f64| {
+        for post in posts {
+            run(s, "timeline.edit", json!({"feature": post, "set": {"extent.distance": 42.0 + by, "extent.distance2": -38.0 - by}}));
+        }
+    };
+    let check = |s: &mut Session, pins: &[&str], by: f64, when: &str| {
+        let found = volumes_and_heights(s);
+        for pin in pins {
+            let length = by + if *pin == "Split low" { 38.0 } else { 42.0 };
+            let [got, _] = found[*pin];
+            assert!((got - length * PI).abs() < 1e-6 * got, "{when}, {pin}: {} long, not {length}", got / PI);
+        }
+        assert!(!s.doc.to_json().contains("old_cap_names"), "{when}: every name is settled");
+    };
+    let all: (&[&str], &[&str]) = (&["Split", "Grooved"], &["Split up", "Split low", "Grooved up"]);
+    // 4 lower, the slot from 40 up misses `Grooved`, and its cap has no faces of the slot around it.
+    let split: (&[&str], &[&str]) = (&["Split"], &["Split up", "Split low"]);
+    for (by, (posts, pins)) in [(4.0, all), (-4.0, split)] {
+        for (file, posts_on) in [(&path, false), (&posts_off, true)] {
+            for pins_first in [true, false] {
+                let when = format!("by {by}, posts off {posts_on}, pins first {pins_first}");
+                let mut s = Session::default();
+                run(&mut s, "doc.open", json!({"path": file}));
+                assert!(!s.document_differs() && s.undo.is_empty(), "{when}");
+                let switch_on = |s: &mut Session| {
+                    if posts_on {
+                        on(s, &["Split", "Split slot", "Grooved", "Grooved slot"]);
+                    }
+                    on(s, pins);
+                };
+                if pins_first {
+                    switch_on(&mut s);
+                    check(&mut s, pins, 0.0, &when);
+                    moved(&mut s, posts, by);
+                } else {
+                    moved(&mut s, posts, by);
+                    switch_on(&mut s);
+                }
+                check(&mut s, pins, by, &when);
+                // An undo step holds the names as they were: they are settled again.
+                run(&mut s, "edit.undo", json!({}));
+                run(&mut s, "edit.redo", json!({}));
+                check(&mut s, pins, by, &format!("{when}, redone"));
+            }
+        }
+    }
+}

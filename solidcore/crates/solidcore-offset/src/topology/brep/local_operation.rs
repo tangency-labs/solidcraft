@@ -86,6 +86,9 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
 use crate::offset::offset_executive::p2::OffsetNotifications;
+use crate::offset::offset_executive::reach::{
+    edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
+};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::{self, AnalyticSupport};
 use crate::surface::plane::Plane;
@@ -1913,6 +1916,7 @@ pub(crate) fn local_operation_for_thread(
         closed_a_recess: &closed_a_recess,
     };
     let before = surfaces.clone();
+    let last = surfaces.clone();
     let first = match attempted(k, b, faces, surfaces, notifications, how) {
         Err(e) if blunt_end.get() && !e.is_cancelled() => {
             let how = How {
@@ -1954,6 +1958,20 @@ pub(crate) fn local_operation_for_thread(
             Ok(None) | Err(_) => {}
         }
     }
+    // (not upstream, tangency-labs/solidcraft#38089) a torus's wall that an earlier move carried on
+    // round its tube is held as a net, whose reach on a part turn is not always certified: refused
+    // every other way, it is read as the torus it is.
+    if reach_uncertified(&refused) {
+        let how = How {
+            attempt: Attempt::NetsReadAsTori,
+            ..how
+        };
+        match attempted(k, b, faces, last, notifications, how) {
+            Ok(Some(swallowed)) => return Ok(swallowed),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     let Some(surfaces) = recess_open else {
         return Err(refused);
     };
@@ -1986,6 +2004,11 @@ enum Attempt<'a> {
     /// As given, a recess the move leaves behind not closed into a window of the side beside it
     /// ([`OffsetExecutive::set_close_recesses`]).
     RecessesLeftOpen,
+    /// As given, the reach of a face held as a net that is a torus read off that torus
+    /// ([`OffsetExecutive::read_tori`]); not tried where the move makes another net longer
+    /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
+    /// on their tori ([`moved_edge_points`]).
+    NetsReadAsTori,
 }
 
 /// An [`Attempt`] with what the caller of [`local_operation`] asked, and what it finds out.
@@ -2123,7 +2146,8 @@ fn away_from_axis(
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
-/// the executive if no seam was turned.
+/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried or its
+/// result not kept.
 #[allow(clippy::too_many_arguments)]
 fn local_operation_on(
     k: &mut Kernel,
@@ -2383,8 +2407,28 @@ fn local_operation_on(
     if drop_swallowed {
         executive.set_drop_swallowed();
     }
+    // (another wall may still run on straight, which the refusals before kept out)
+    let mut meets = Vec::new();
+    if how.attempt == Attempt::NetsReadAsTori {
+        let moves: Vec<(FaceId, &Surface)> = all_faces
+            .iter()
+            .copied()
+            .zip(&new_list)
+            .filter(|(face, _)| moved.contains(face))
+            .collect();
+        if lengthens_a_net(k, b, &moves)? {
+            return Ok(None);
+        }
+        let Some(points) = moved_edge_points(k, b, &moves)? else {
+            return Ok(None);
+        };
+        meets = points;
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
+    if how.attempt == Attempt::NetsReadAsTori {
+        executive.read_tori();
+    }
     executive.set_eliminated_bands(&bands);
     if matches!(how.attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();
@@ -2483,11 +2527,15 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
-    Ok(Some(if swallowed && !drop_swallowed {
-        Run::SkinsNested
-    } else {
-        Run::Built { swallowed }
-    }))
+    // (a run that is made again without the swallowed skins is judged then)
+    if swallowed && !drop_swallowed {
+        return Ok(Some(Run::SkinsNested));
+    }
+    // (a leaning wall's lip cut off, or a wall that left its torus, is no result)
+    if !edges_pass(k, b, &meets)? {
+        return Ok(None);
+    }
+    Ok(Some(Run::Built { swallowed }))
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it
