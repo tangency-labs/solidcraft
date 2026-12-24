@@ -840,7 +840,16 @@ pub(crate) fn wall_measured(
     let mut hollow = FaceSet::new();
     for f in brep_p1::faces(made, None)? {
         k.check_cancelled(OP)?;
-        let inside = match calculate_an_internal_point(k, &mut result, f) {
+        let mut inside = calculate_an_internal_point(k, &mut result, f);
+        if matches!(&inside, Err(e) if e.is_operation_failure()) {
+            // (the face's cache can name edges the shell joined after it was made: without it
+            // the point is found on the face as it is)
+            if let Some(surface) = result.face(f)?.surface.as_ref() {
+                surface.delete_trim_cache();
+            }
+            inside = calculate_an_internal_point(k, &mut result, f);
+        }
+        let inside = match inside {
             Ok(p) => p,
             Err(e) if e.is_operation_failure() => return Ok(Measured::Unknown),
             Err(e) => return Err(e),
