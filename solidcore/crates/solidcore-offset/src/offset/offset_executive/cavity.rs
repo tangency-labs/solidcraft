@@ -445,6 +445,10 @@ pub(super) fn points_under_openings(
     Ok(points)
 }
 
+/// A wall's nearest point to a point, and how far behind the wall's plane that point lies, where
+/// the wall is a plane.
+type Foot = (Point3, Option<f64>);
+
 /// The normal of the planar face `f` of `body`, out of the body; `None` for another surface or
 /// where it has none.
 fn plane_normal(kernel: &Kernel, body: &Brep, f: FaceId) -> Result<Option<Vec3>> {
@@ -476,8 +480,7 @@ fn clear_of_walls(
     margin: f64,
 ) -> Result<Vec<Point3>> {
     let id = BrepId::from_index(0);
-    let mut tried: Vec<(Point3, Vec<(Point3, Option<f64>)>)> =
-        points.into_iter().map(|p| (p, Vec::new())).collect();
+    let mut tried: Vec<(Point3, Vec<Foot>)> = points.into_iter().map(|p| (p, Vec::new())).collect();
     for &g in walls {
         kernel.check_cancelled(OP_SOLID)?;
         let normal = plane_normal(kernel, body, g)?;
@@ -493,7 +496,7 @@ fn clear_of_walls(
             };
             let foot = near.on_members;
             let depth = normal.map(|n| (foot - p).dot(n));
-            let apart = |&(other, other_depth): &(Point3, Option<f64>)| {
+            let apart = |&(other, other_depth): &Foot| {
                 other.distance(foot) > margin
                     || depth
                         .zip(other_depth)
