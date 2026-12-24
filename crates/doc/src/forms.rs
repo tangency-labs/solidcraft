@@ -4128,6 +4128,7 @@ mod tests {
     /// #23996: Finish's fit takes most of the kink out of the seams at star points, a Form saved
     /// without the mark keeps the body it was saved with, and a Form that fit does not reach
     /// finishes as it did.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_finished_form_is_smooth_at_star_points_and_one_saved_before_keeps_its_body() {
         let made = |kind: &str, segments: [usize; 3], smooth_star_points: bool| {
