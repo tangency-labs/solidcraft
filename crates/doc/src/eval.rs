@@ -18048,7 +18048,8 @@ pub fn through_all_distance(st: &ModelState, plane: &Plane, start: f64, targets:
 pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &[Vec3]) -> Result<usize> {
     if let Some(n) = body {
         let named = st.bodies.iter().position(|b| &b.name == n);
-        let on = |b: &ModelBody| points.iter().all(|p| matches!(b.body.face_at_point(*p), Ok(Some(_))));
+        // Every point asked in one pass: a pass copies the body and boxes each of its faces.
+        let on = |b: &ModelBody| b.body.points_within_faces(points, b.body.tolerance()).is_ok_and(|on| on.iter().all(|on| *on));
         // A saved face pick may now belong to a piece separated from its named body.
         // The named body keeps a pick that lies on its own faces (pieces touching along a face);
         // otherwise follow only exact hits on that body's descendants, never unrelated bodies.
@@ -42570,6 +42571,23 @@ mod named_face_lookup_tests {
                 assert_eq!(st.bodies[i].name, want, "pick at {at:?}, pin first: {pin_first}");
             }
         }
+    }
+
+    /// Picks that name a body stay on it while they all lie on its own faces, follow a piece
+    /// separated from it when they all lie on that piece, and stay on the named body when only
+    /// some do, when one is not finite, or when the other body is no piece of it.
+    #[test]
+    fn many_picks_follow_a_separated_piece_only_when_all_lie_on_it() {
+        let mut st = parts(3);
+        st.bodies[1].split_from = Some("Part0".to_string());
+        let named = Some(crate::BodyName("Part0".into()));
+        let on = |x: f64| [Vec3::new(x, 5.0, 10.0), Vec3::new(x + 1.0, 5.0, 0.0), Vec3::new(x, 0.0, 5.0)];
+        assert_eq!(body_at(&st, &named, &on(5.0)).unwrap(), 0);
+        assert_eq!(body_at(&st, &named, &on(25.0)).unwrap(), 1);
+        assert_eq!(body_at(&st, &named, &on(45.0)).unwrap(), 0);
+        let [a, b, _] = on(25.0);
+        assert_eq!(body_at(&st, &named, &[a, b, Vec3::new(25.0, 5.0, 5.0)]).unwrap(), 0);
+        assert_eq!(body_at(&st, &named, &[a, b, Vec3::new(f64::NAN, 5.0, 5.0)]).unwrap(), 0);
     }
 
     /// A pattern reads its source's pick on the model after the source ran, when a rounded edge
