@@ -3534,6 +3534,7 @@ mod tests {
         use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
         let mut k = Kernel::default();
         let (mut b, _, e) = chain(true, Vec3::new(2.0 * x, 0.0, 0.0), Vec3::Y);
+        b.set_editing_enabled(true); // a closed body's edge is not split
         let mut pc = PointClassification::new(ZONE_TOL_3D);
         pc.set_class_object(PointClassType::Edge, Some(Ent(EntityRef::Edge(e[0]))));
         pc.set_t_param(0.5, false);
