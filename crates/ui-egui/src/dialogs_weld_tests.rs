@@ -69,6 +69,40 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     assert!(h.app.session.doc.welds.is_empty());
 }
 
+/// The symbol editor is three cards wide. With the Weld dialog in its own window, one card wide
+/// and not to be resized, it is drawn in the main window (#34244 review): the window's UI runs in a
+/// frame of its own here, as the app's runner runs it, and egui keeps the areas of each window
+/// apart. Before, the editor was an area of the dialog's window and did not fit there.
+#[test]
+fn weld_symbol_editor_opens_in_the_main_window_while_the_dialog_is_in_its_own() {
+    egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+        let id = viewport.ids.this;
+        let raw = egui::RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, egui::ViewportInfo { native_pixels_per_point: Some(1.0), ..Default::default() })).collect(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+    });
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.app.start("weld.create");
+    h.frames(2);
+    let card = h.app.viewport.dialog_rect.expect("the docked card").width();
+    h.app.start("ui.dialog_pop_out");
+    h.frames(3);
+    let d = h.app.dialog.as_mut().expect("the Weld dialog");
+    assert!(crate::dialog_window::shows(&h.app.dialog_window, d), "in its own window");
+    let Kind::Weld(state) = &mut d.kind else { panic!("the Weld dialog") };
+    state.panel.symbol_open = true;
+    h.frames(3);
+    let editor = h.ctx.memory(|m| m.area_rect(egui::Id::unique("weld_symbol_editor"))).expect("an area of the main window");
+    assert!(editor.width() > 2.0 * card, "as wide as three cards: {editor:?}, a card is {card}");
+    assert!(h.ctx.content_rect().contains_rect(editor), "and wholly on the screen: {editor:?}");
+}
+
 #[test]
 fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     let mut app = app();

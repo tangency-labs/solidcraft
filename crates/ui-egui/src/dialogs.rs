@@ -8717,9 +8717,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 if symbol_clicked {
                     crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::SymbolPlaceReset);
                 }
-                if weld {
-                    crate::dialogs_weld::symbol_window(app, &mut d, &ui.ctx().clone());
-                }
                 if let Some(size) = &sized
                     && !collapsed
                 {
@@ -8773,6 +8770,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             app.dialog_window = state;
             app.blur = blur;
+        }
+        // The weld symbol's editor, in the window that shows the model also while the form is in
+        // its own: it is three cards wide, and that window is one card wide (#34244 review).
+        if weld {
+            crate::dialogs_weld::symbol_window(app, &mut d, ctx);
         }
         // A modal card such as "Save changes?" keeps the keyboard of the whole app: Enter, Escape and
         // a step pressed in the dialog's window then do nothing to the dialog, as the main window's
@@ -8879,7 +8881,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let was = (placed_around, plate_window(&d));
     if let Kind::EndPlate(k) = &mut d.kind {
-        crate::end_plate_canvas::show_window(app, ctx, k, ok_enabled);
+        crate::end_plate_canvas::show_window(app, ctx, k, ok_enabled, own_window);
         // Make EP-n… applies the type as edited first: its ends move once that is in.
         if crate::end_plate_canvas::split_asks_ok(k) && ok_enabled {
             ok = true;
@@ -8953,7 +8955,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // window or a design view's): the system's keyboard moves there once as it opens, or the name
     // typed and its Escape would reach the dialog's window instead (#34244 review). The Custom
     // Opacity card, drawn in the root window, takes the keyboard the same way.
-    let prompt_open = crate::hole_presets::name_prompt_open(Some(&d)) || crate::personal_sheet_rules::name_prompt_open(Some(&d)) || opacity_card;
+    let prompt_open = crate::hole_presets::name_prompt_open(Some(&d))
+        || crate::personal_sheet_rules::name_prompt_open(Some(&d))
+        || crate::thread_sizes::name_prompt_open(Some(&d))
+        || opacity_card;
     if own_window && prompt_open && !app.dialog_window.prompt_focused {
         // The card is always drawn in the root window; a name prompt in the one that shows it.
         let to = if opacity_card { egui::ViewportId::ROOT } else { ctx.viewport_id() };

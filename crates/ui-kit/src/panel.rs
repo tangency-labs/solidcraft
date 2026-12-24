@@ -145,9 +145,6 @@ impl DialogButtons {
     }
 }
 
-/// The header row of a feature panel whose actions sit at the top. It is laid out before the
-/// body, and its icon, title and buttons are drawn after it, once the compute status and whether
-/// OK is enabled are known. Same tokens as `header`, plus `HeaderActions`'.
 /// A dialog card's own-window button (#12266): its icon, its label's message id, and where a press
 /// is reported. The host decides what the press does (move the card into a window, or dock it).
 #[derive(Clone, Copy)]
@@ -166,6 +163,9 @@ fn window_button(ui: &mut Ui, rect: egui::Rect, toggle: WindowToggle<'_>) {
     }
 }
 
+/// The header row of a feature panel whose actions sit at the top. It is laid out before the
+/// body, and its icon, title and buttons are drawn after it, once the compute status and whether
+/// OK is enabled are known. Same tokens as `header`, plus `HeaderActions`'.
 pub struct TopHeader<'a> {
     icon: egui::Rect,
     title: egui::Rect,

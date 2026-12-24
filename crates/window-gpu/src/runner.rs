@@ -758,7 +758,21 @@ fn on_a_monitor(position: egui::Pos2, size: Option<egui::Vec2>, zoom: f32, event
             (rect, zoom * monitor.scale_factor() as f32)
         })
         .collect();
-    usable_at_every_scale(egui::Rect::from_min_size(position, size.unwrap_or(egui::vec2(GRAB, TITLE_BAR))), &monitors)
+    let window = egui::Rect::from_min_size(position, size.unwrap_or(egui::vec2(GRAB, TITLE_BAR)));
+    place_usable(window, &monitors, cfg!(target_os = "macos"))
+}
+
+/// Whether `window` (in points) is [`usable`] on `monitors` (in pixels, each with its scale).
+/// `in_points`: the system places windows in points that run across every screen, as macOS does.
+/// winit makes a monitor's rectangle there from those points times that monitor's own scale, so
+/// each is divided by its own scale and no other. Elsewhere see [`usable_at_every_scale`].
+fn place_usable(window: egui::Rect, monitors: &[(egui::Rect, f32)], in_points: bool) -> bool {
+    if in_points {
+        let own_scale: Vec<egui::Rect> = monitors.iter().map(|&(rect, scale)| rect / scale).collect();
+        usable(window, &own_scale)
+    } else {
+        usable_at_every_scale(window, monitors)
+    }
 }
 
 /// Whether `window` (in points) is [`usable`] on `monitors` (in pixels, each with its scale) at
@@ -1514,6 +1528,25 @@ mod tests {
         assert!(super::usable_at_every_scale(at(1000.0, 100.0), &[laptop, monitor]), "on the laptop at both scales");
         assert!(super::usable_at_every_scale(at(2000.0, 100.0), &[laptop, monitor]), "on the monitor at 2x, the laptop at 1x");
         assert!(super::usable_at_every_scale(at(3000.0, 100.0), &[]), "no monitor reported: the place keeps");
+    }
+
+    /// macOS places windows in points that run across every screen, and winit gives a monitor's
+    /// rectangle as those points times that monitor's own scale (#34244 review). A 1512 x 982 point
+    /// laptop at 2x with a 1920 x 1080 monitor at 1x to its right: a place on the monitor keeps,
+    /// though no screen shows it at the laptop's scale, and one past both screens does not.
+    #[test]
+    fn a_place_on_a_macs_second_screen_is_kept() {
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 300.0));
+        let laptop = (egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3024.0, 1964.0)), 2.0);
+        let monitor = (egui::Rect::from_min_size(egui::pos2(1512.0, 0.0), egui::vec2(1920.0, 1080.0)), 1.0);
+        let screens = [laptop, monitor];
+        assert!(super::place_usable(at(2000.0, 100.0), &screens, true), "on the monitor");
+        assert!(!super::place_usable(at(2000.0, 100.0), &screens, false), "elsewhere it must show at the laptop's scale too");
+        assert!(super::place_usable(at(3300.0, 1000.0), &screens, true), "the monitor's far corner still shows enough to grab");
+        assert!(super::place_usable(at(1000.0, 800.0), &screens, true), "on the laptop");
+        assert!(!super::place_usable(at(3500.0, 100.0), &screens, true), "past the monitor");
+        assert!(!super::place_usable(at(1000.0, 1100.0), &screens, true), "below the laptop: its pixels are no points");
+        assert!(super::place_usable(at(3500.0, 100.0), &[], true), "no monitor reported: the place keeps");
     }
 
     /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;

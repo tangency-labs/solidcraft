@@ -2109,6 +2109,32 @@ fn a_saved_size_changed_elsewhere_fills_untouched_rows_instead_of_being_overwrit
     assert_ne!(rows(&h).saved_as.as_deref(), Some("Custom 14x1.75x60"), "and is still an edit to offer to overwrite");
 }
 
+/// The name prompt of a custom thread size is drawn in the main window, also while its dialog is
+/// in its own window (#12266): the system's keyboard goes there with it, once, as it does for the
+/// hole presets' prompt, or the name would be typed into the dialog's window (#34244 review).
+#[test]
+fn naming_a_thread_size_takes_the_keyboard_from_the_dialogs_own_window() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.app.start("ui.dialog_pop_out");
+    h.frames(3);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d)), "in its own window");
+    assert!(!h.app.dialog_window.prompt_focused, "no prompt yet");
+    let prompt = |h: &mut Harness, name: Option<&str>| {
+        let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Hole dialog") };
+        let rows = opts.custom_rows.as_deref_mut().expect("the Custom series' rows");
+        rows.saved.prompt = name.map(|name| crate::tool_form::presets::NamePrompt { name: name.into(), renaming: false });
+    };
+    prompt(&mut h, Some("Twelve"));
+    h.frames(2);
+    assert!(crate::thread_sizes::name_prompt_open(h.app.dialog.as_ref()), "the prompt is open");
+    assert!(h.app.dialog_window.prompt_focused, "and the main window was given the keyboard for it");
+    prompt(&mut h, None);
+    h.frames(2);
+    assert!(!h.app.dialog_window.prompt_focused, "the next prompt asks again");
+}
+
 /// The three follow-ups of CodeRabbit's review of the stale-size fix (#6134 review). Each picks
 /// `Ten`, lets another tab save `Ten` as 12 x 1.75, and checks what the dialog does.
 fn ten_picked(stored: &str) -> Harness {
