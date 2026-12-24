@@ -40,6 +40,7 @@ mod periodic_boundary;
 pub mod reach;
 mod short_wall;
 mod spline_seams;
+mod split_rails;
 mod spurs;
 mod step_gaps;
 pub mod tube_pinch;

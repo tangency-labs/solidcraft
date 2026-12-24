@@ -36145,6 +36145,10 @@ fn eval_feature(
         FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
         _ => None,
     };
+    // A Surface Fillet joins the coplanar faces of a sheet that its round runs across: the edge
+    // between them is a seam of the sheet, not a line drawn on it, which every other round keeps
+    // (#37950).
+    let _seam_scope = matches!(&f.kind, FeatureKind::SurfaceFillet { .. }).then(kernel::split_lines_out_scope);
     // How a Chamfer's equal chamfers close a corner where every edge is chamfered (#14244); every
     // other feature's chamfers, and a Chamfer saved without the choice, are mitred.
     let _corner_scope = match &f.kind {

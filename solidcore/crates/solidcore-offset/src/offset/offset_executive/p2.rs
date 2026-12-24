@@ -6101,8 +6101,10 @@ fn shell_cutting_necks(
         notifications.original_key_of,
         notifications.attributes,
     )?;
+    let mut faces = faces.to_vec();
+    super::split_rails::join(kernel, &mut attributed, &mut faces, t)?;
     let Some((mut source, open)) =
-        super::consumed::regularize_with(kernel, &attributed, faces, t, true)?
+        super::consumed::regularize_with(kernel, &attributed, &faces, t, true)?
     else {
         return Ok(None);
     };
@@ -6134,16 +6136,20 @@ fn run_shell_offset(
             notifications.original_key_of,
             notifications.attributes,
         )?;
+        // (not upstream, solidcraft#37950) flat faces split along a line that ends on a round
+        // the wall closes: one face, as the round has one rail on each side to be mated
+        let mut faces = faces.to_vec();
+        let rails = super::split_rails::join(kernel, &mut attributed, &mut faces, t)?;
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
-            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
+            super::past_opening::cavity(kernel, &attributed, &faces, options, notifications)?
         {
             return Ok(cavity);
         }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        let clipped = super::consumed::regularize(kernel, &attributed, &faces, t)?;
         let was_clipped = clipped.is_some();
-        let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let (mut source, mut open) = clipped.unwrap_or((attributed, faces));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
         let joined = splits == OpenSplits::Joined
@@ -6153,7 +6159,7 @@ fn run_shell_offset(
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
+        (rails || was_clipped || joined || sharpened || seams || triangles)
             .then_some((source, open, triangles))
     } else {
         None

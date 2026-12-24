@@ -18,6 +18,9 @@
 //!   whatever is done, and left in it splits a face the blend takes whole (a rib's narrow top, a
 //!   disc under a full dome) in two, of which neither blend can take its half.
 //!
+//! A blend refused with a line kept is built once more with every split out, and a caller to whom
+//! the faces are one with a seam in it asks for that at once (`split_lines_out`, solidcore-ops).
+//!
 //! | Rust               | Upstream |
 //! |--------------------|----------|
 //! | [`flat_splits`]    | none     |

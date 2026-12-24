@@ -923,8 +923,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   as the corner step joins the two blends across it: a line drawn with Split Face, or one a
   file came with (`blend/split_lines.rs`, SolidCraft #37950). It comes out as before where
   three picks meet, where two lines meet the edge at one point from one side, where the
-  bands of the rounds cover the whole line, and in the second try after a refusal beside a
-  curved wall in two pieces. Chamfers take out no splits.
+  bands of the rounds cover the whole line, in the second try after any refusal with a line
+  kept, and for a caller that asks for it (`split_lines_out`: Surface Fillet, to which the
+  coplanar faces of a sheet are one face). Chamfers take out no splits.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an

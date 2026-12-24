@@ -37833,6 +37833,24 @@ fn a_line_across_a_flat_face_stays_beside_a_chord_round_and_a_curvature_round() 
     assert_eq!(halves, 2, "{areas:?}");
 }
 
+/// A caller to whom the halves of a split face are one face with a seam in it asks for the line to
+/// come out (Surface Fillet across a sheet of coplanar faces, solidcraft#37950): the round of
+/// [`a_line_across_a_flat_face_stays_beside_a_blend_along_the_edge`] is then the whole block's, 7
+/// faces with the top in one, 1170. The setting ends with its scope.
+#[test]
+fn a_line_across_a_flat_face_comes_out_for_a_caller_that_asks() {
+    all_fixes();
+    let s = 1.0 - PI / 4.0;
+    let ends = 800.0 - s;
+    let whole = [1170.0, 570.0, 1200.0, 600.0, ends, ends, 15.0 * PI];
+    let halves = [585.0, 585.0, 570.0, 1200.0, 600.0, ends, ends, 15.0 * PI];
+    {
+        let _scope = solidcore_ops::split_lines_out();
+        whole_edge_blended(Blend::Round, 1.0, &[15.0], &[], &whole, s);
+    }
+    whole_edge_blended(Blend::Round, 1.0, &[15.0], &[], &halves, s);
+}
+
 /// tangency-labs/solidcraft#38100: a round of a B-spline radius law on the straight edge at the
 /// foot of a slot boss, blended alone. The slot's end arcs carry the edge on smoothly. They were
 /// taken for curved rims that the round ends on. The law, run on past the edge's ends, grows to

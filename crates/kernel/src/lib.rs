@@ -346,6 +346,31 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+/// What [`split_lines_out_scope`] holds: this thread's rounds join split flat faces until it is
+/// dropped.
+#[cfg(feature = "solidcore")]
+pub type SplitLinesScope = solidcraft_kernel_solidcore::SplitLinesScope;
+/// What [`split_lines_out_scope`] holds (the stub build makes no round).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct SplitLinesScope;
+
+/// Every round this thread makes until the returned scope is dropped joins the flat faces of one
+/// plane beside a split that ends where two of its edges meet: for a feature to which they are
+/// one face with a seam in it, as the coplanar faces of a sheet. With none held such a line
+/// stays where it can, as one drawn with Split Face.
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn split_lines_out_scope() -> SplitLinesScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::split_lines_out_scope()
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        SplitLinesScope
+    }
+}
+
 /// What [`chamfer_corner_scope`] holds: this thread's chamfers close their corners as it says
 /// until it is dropped.
 #[cfg(feature = "solidcore")]

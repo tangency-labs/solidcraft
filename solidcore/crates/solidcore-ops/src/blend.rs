@@ -3734,19 +3734,21 @@ fn blend_impl_tried(
     }
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
-            blend_impl_in(
-                body,
-                order,
-                kind,
-                edges,
-                sizes,
-                edge_turns,
-                setbacks,
-                corners,
-                options,
-                InTurn::No,
-                SplitEnds::No,
-            )
+            or_with_split_lines_out(|| {
+                blend_impl_in(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    sizes,
+                    edge_turns,
+                    setbacks,
+                    corners,
+                    options,
+                    InTurn::No,
+                    SplitEnds::No,
+                )
+            })
         })
     };
     // a round over a hole or boss inside its band: refused where it would lose it
@@ -4021,6 +4023,33 @@ fn or_with_swept_walls<T>(
     }
 }
 
+/// What `build` makes of a blend, and where it is refused with a split line of a flat face kept
+/// ([`SplitLines::Stay`]), what it makes with every split at the picks taken out: a line that
+/// ends on a blend never costs the blend (#37950). That second result stands whatever it is.
+fn or_with_split_lines_out<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    if split_lines() == SplitLines::Out {
+        return build();
+    }
+    let made = {
+        let _scope = SplitLinesScope::of(SplitLines::Stay { kept: false });
+        let made = build();
+        match split_lines() {
+            SplitLines::Stay { kept: true } => made,
+            _ => return made,
+        }
+    };
+    match made {
+        Ok(_)
+        | Err(
+            Error::Argument | Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile,
+        ) => made,
+        Err(_) => {
+            let _scope = split_lines_out();
+            build()
+        }
+    }
+}
+
 /// Whether an edge at an end of one of `edges` splits a wall whose two faces each have their own
 /// part of the turn ([`swept_ruling_split`]). `false` where the question cannot be asked: asked
 /// only of a blend that has been refused, it decides whether that is built once more, and the
@@ -4135,6 +4164,58 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
     ChamfersAsBeforeScope {
         before: CHAMFERS_AS_BEFORE.with(|c| c.replace(as_before)),
     }
+}
+
+/// What this thread's rounds do with a split between two flat faces that ends where two picks
+/// meet ([`without_splits_at_picks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitLines {
+    /// One that lies clear of the round stays; `kept` once a round of this scope kept one.
+    Stay { kept: bool },
+    /// Every one is taken out, and the faces beside it are one ([`split_lines_out`]).
+    Out,
+}
+
+thread_local! {
+    /// What this thread's rounds do with split lines now.
+    static SPLIT_LINES: std::cell::Cell<SplitLines> =
+        const { std::cell::Cell::new(SplitLines::Stay { kept: false }) };
+}
+
+/// What this thread's rounds do with split lines now.
+fn split_lines() -> SplitLines {
+    SPLIT_LINES.with(std::cell::Cell::get)
+}
+
+/// What [`split_lines_out`] holds: this thread's rounds join split flat faces until it is
+/// dropped, when the setting before it comes back.
+#[derive(Debug)]
+#[must_use = "the setting holds only while the scope is kept"]
+pub struct SplitLinesScope {
+    before: SplitLines,
+}
+
+impl SplitLinesScope {
+    fn of(now: SplitLines) -> Self {
+        Self {
+            before: SPLIT_LINES.with(|c| c.replace(now)),
+        }
+    }
+}
+
+impl Drop for SplitLinesScope {
+    fn drop(&mut self) {
+        SPLIT_LINES.with(|c| c.set(self.before));
+    }
+}
+
+/// Every round this thread makes until the returned scope is dropped takes out the splits
+/// between flat faces of one plane that end where two of its picks meet, and the faces beside
+/// each are one in the result. With none held such a line stays where it can
+/// ([`without_splits_at_picks`]): a line drawn on a solid's face is the user's. For a caller to
+/// whom the pieces are one face with a seam in it, as those of a sheet made of coplanar faces.
+pub fn split_lines_out() -> SplitLinesScope {
+    SplitLinesScope::of(SplitLines::Out)
 }
 
 /// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
@@ -7868,7 +7949,9 @@ struct WithoutSplitsDetail {
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
 /// body and keeps its splits. A split between two flat faces stays where the corner step joins the
 /// two picks with it there and some of it lies clear of the blend
-/// ([`solidcore::blend::split_lines`]): a line the user drew with Split Face, say (#37950).
+/// ([`solidcore::blend::split_lines`]): a line the user drew with Split Face, say (#37950). It
+/// comes out like the others while [`split_lines_out`] is held, and where the blend is refused
+/// with it there.
 /// `None` when no two picks share a vertex with another edge, no vertex has only splits beside
 /// its picks, no pick is left, or a pick is gone into another (the
 /// removal joins two picks where it takes out the vertex between them) while the `sizes` asked
@@ -7936,9 +8019,10 @@ fn without_splits_with_ends(
     if only_splits.is_empty() {
         return Ok(None);
     }
-    // The split lines the blend may keep (#37950). A blend refused with a wall left in two is
-    // built once more with every split out ([`with_swept_walls`]).
-    let lines = if swept_walls() {
+    // The split lines the blend may keep (#37950). A blend refused with one kept is built once
+    // more with every split out ([`or_with_split_lines_out`]), and so is one of a caller to whom
+    // they are seams ([`split_lines_out`]).
+    let lines = if swept_walls() || split_lines() == SplitLines::Out {
         Vec::new()
     } else {
         let vertices: Vec<VertexId> = uses
@@ -8078,6 +8162,9 @@ fn splits_out_at(
         }
         _ => Vec::new(),
     };
+    if !lines.is_empty() {
+        SPLIT_LINES.with(|c| c.set(SplitLines::Stay { kept: true }));
+    }
     let mut seen: HashMap<VertexId, Vec<usize>> = HashMap::new();
     let mut pre_ends: PickEnds = Vec::new();
     for (i, &e) in picks.iter().enumerate() {

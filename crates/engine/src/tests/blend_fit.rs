@@ -2765,6 +2765,55 @@ fn a_fillet_wider_than_a_split_top_still_builds() {
     assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 6);
 }
 
+/// #37950: a shell whose wall is as thick as the round or thicker, on the block of the test above:
+/// the round has no inside then, and the line that ends on it stays on the outside.
+///
+/// The block with its round is `24000 - 30 (1 - pi/4)`, and the cavity, open at the bottom, is
+/// 38 x 28 x 19 for a wall of 1 and 36 x 26 x 18 for 2. 13 faces: the outside's 8 with the halves
+/// of the top, 39 x 15 each, and the cavity's 5.
+#[test]
+fn a_shell_as_thick_as_a_fillet_keeps_the_split_line_that_ends_on_it() {
+    for (wall, cavity) in [(1.0, 38.0 * 28.0 * 19.0), (2.0, 36.0 * 26.0 * 18.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "B"}));
+        let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
+        run(&mut s, "solid.split_face", json!({"faces": [[20, 3, 20]], "body": "B", "plane": line}));
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 3, 20]], "radius": 1}));
+        run(&mut s, "solid.shell", json!({"faces": [[20, 15, 0]], "thickness": wall}));
+        let want = 24000.0 - 30.0 * (1.0 - PI / 4.0) - cavity;
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "wall {wall}: {got} vs {want}");
+        let listed = run(&mut s, "model.faces", json!({"body": "B"}));
+        let areas: Vec<f64> = listed["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+        assert_eq!(areas.len(), 13, "wall {wall}: {areas:?}");
+        assert_eq!(areas.iter().filter(|a| (**a - 585.0).abs() < 1e-6).count(), 2, "wall {wall}: {areas:?}");
+    }
+}
+
+/// #37950: a fillet that has no room beside a split line still builds, without the line. The top
+/// of a 24 x 30 x 12 block is split by a line at 30 degrees through (24, 15), which ends at
+/// x = 0, y = 15 - 24 tan 30 = 1.14, and all four top edges are rounded at 4: there the line ends
+/// inside the round of the edge y = 0.
+///
+/// At the height `u` over the rounds' foot each side lies `4 - sqrt(16 - u^2)` further in, so the
+/// top 4 hold the integral of `(24 - 2d)(30 - 2d)`, and with the 8 below
+/// `V = 8640 - 108 (16 - 4 pi) + 4 (320/3 - 32 pi) = 22016/3 + 304 pi`, 8293.7108. 10 faces: the
+/// bottom, the top, 4 sides, and 4 rounds.
+#[test]
+fn a_fillet_refused_with_a_split_line_kept_builds_without_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 24, "width": 30, "height": 12, "body_name": "B"}));
+    let line = json!({"origin": [24, 15, 12], "normal": [-0.5, 0.75f64.sqrt(), 0]});
+    run(&mut s, "solid.split_face", json!({"faces": [[12, 25, 12]], "body": "B", "plane": line}));
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 7);
+    let edges = json!([[24, 5, 12], [24, 25, 12], [0, 0.5, 12], [0, 20, 12], [12, 0, 12], [12, 30, 12]]);
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 4}));
+    let want = 22016.0 / 3.0 + 304.0 * PI;
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 10);
+}
+
 /// #37950: with the tangent chain off, half of the split edge is rounded and the line stays, as
 /// before: 9 faces, the round's own end among them, and the section goes along 15 only.
 #[test]

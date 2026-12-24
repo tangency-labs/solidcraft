@@ -324,6 +324,13 @@ pub fn chamfers_as_before_scope(as_before: bool) -> solidcore_ops::ChamfersAsBef
     solidcore_ops::chamfers_as_before(as_before)
 }
 
+/// Every round this thread makes until the returned scope is dropped joins the flat faces of one
+/// plane beside a split that ends where two of its edges meet. With none held such a line stays
+/// where it can, as one drawn with Split Face.
+pub fn split_lines_out_scope() -> solidcore_ops::SplitLinesScope {
+    solidcore_ops::split_lines_out()
+}
+
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
 /// faces around the edges is refused with [`KernelError::TooLarge`] ([`fillet_max`] finds the
 /// largest that works).
