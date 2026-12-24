@@ -896,6 +896,34 @@ impl<'a> FeatureExecutive<'a> {
         self.marks = Marks::default();
     }
 
+    /// Whether the one feature is a ring, between two loops, whose removal must shrink a face
+    /// along it ([`trim_neighbours::ring_has_shrinking_neighbour`]): [`Self::do_defeature`] only
+    /// extends them, and [`Self::take_off_shrinking_ring`] is for these.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub fn ring_shrinks_a_neighbour(&self, k: &Kernel) -> Result<bool> {
+        match self.features.as_slice() {
+            [ring] => trim_neighbours::ring_has_shrinking_neighbour(k, self.base, ring),
+            _ => Ok(false),
+        }
+    }
+
+    /// Removes the one feature, a ring between two loops, by rebuilding the faces along it whole
+    /// ([`trim_neighbours::remove`]). `Ok(false)` where they do not close; the base is then as it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// Those of the kernel calls it makes, unported and cancelled ones among them.
+    pub fn take_off_shrinking_ring(&mut self, k: &mut Kernel) -> Result<bool> {
+        match self.features.as_mut_slice() {
+            [ring] => trim_neighbours::remove(k, self.base, ring, &mut []),
+            _ => Ok(false),
+        }
+    }
+
     /// [`Self::do_defeature`]'s work on the base, which the caller puts back on any error.
     fn take_off(&mut self, k: &mut Kernel) -> Result<Vec<KeptFeature>> {
         let mut kept: Vec<KeptFeature> = Vec::new();
@@ -2705,37 +2733,7 @@ fn ext_surface_rebuild(
             // Get an edge on this face that is part of crLoopEdges: `pe`, the first loop
             // edge the face was collected from
 
-            // Get the loops of the face to copy
-            let loops = crate::topology::face::p2::loops(source, face, false, None)?;
-
-            // For the face to copy, remove all loops except the inner loop that shares an
-            // edge w/ crLoopEdges. Make that one loop the outer loop by flipping it.
-            let mut this_loop: Option<LoopId> = None;
-            for &lp in &loops {
-                let l_edges = crate::topology::loopuse::loop_edges(source, lp)?;
-                if l_edges.contains(&Some(pe)) {
-                    crate::topology::loopuse::flip_loop_orientation(source, lp)?;
-                    this_loop = Some(lp);
-                } else {
-                    crate::topology::face::p1::remove_loop(source, face, lp)?;
-                }
-            }
-
-            // Place a copy of this face into pFaceBrep
-            keep_unported(copy_faces_carrying(k, source, &[face], &mut face_brep, true).map(drop))?;
-
-            // Put the face back together for subsequent testing
-            let this_loop = this_loop.ok_or_else(|| {
-                broken_link(
-                    "no loop of the face holds the loop edge it was collected from, though \
-                     that edge is one of the face's edges",
-                )
-            })?;
-            crate::topology::loopuse::flip_loop_orientation(source, this_loop)?;
-            crate::topology::face::p1::remove_loop(source, face, this_loop)?;
-            for &lp in &loops {
-                crate::topology::face::p1::insert_loop(source, face, lp)?;
-            }
+            keep_unported(copy_filled_loop(k, source, face, pe, &mut face_brep)?.map(drop))?;
         } else {
             // Extend the surface (status ignored; upstream dereferences the NULL result)
             let surface = source.face(face)?.surface.clone().ok_or_else(|| {
@@ -2807,6 +2805,50 @@ fn ext_surface_rebuild(
     // Extended surfaces are likely much larger than the faces, so fix this.
     ignore_status(crate::topology::brep::p4::shrink_geometry(k, patch))?;
     Ok(ext)
+}
+
+/// Copies into `into` the part of `face`'s surface inside the inner loop that uses `loop_edge`: the
+/// face with that loop, flipped, as its outer one and no other. `source` is put back as it was.
+/// The inner result is the copy's own, whether it is whole as [`copy_faces_carrying`] says.
+fn copy_filled_loop(
+    k: &mut Kernel,
+    source: &mut Brep,
+    face: FaceId,
+    loop_edge: EdgeId,
+    into: &mut Brep,
+) -> Result<Result<bool>> {
+    // Get the loops of the face to copy
+    let loops = crate::topology::face::p2::loops(source, face, false, None)?;
+
+    // For the face to copy, remove all loops except the inner loop that shares an
+    // edge w/ crLoopEdges. Make that one loop the outer loop by flipping it.
+    let mut this_loop: Option<LoopId> = None;
+    for &lp in &loops {
+        let l_edges = crate::topology::loopuse::loop_edges(source, lp)?;
+        if l_edges.contains(&Some(loop_edge)) {
+            crate::topology::loopuse::flip_loop_orientation(source, lp)?;
+            this_loop = Some(lp);
+        } else {
+            crate::topology::face::p1::remove_loop(source, face, lp)?;
+        }
+    }
+
+    // Place a copy of this face into pFaceBrep
+    let copied = copy_faces_carrying(k, source, &[face], into, true).map(|(_, whole)| whole);
+
+    // Put the face back together for subsequent testing
+    let this_loop = this_loop.ok_or_else(|| {
+        broken_link(
+            "no loop of the face holds the loop edge it was collected from, though \
+             that edge is one of the face's edges",
+        )
+    })?;
+    crate::topology::loopuse::flip_loop_orientation(source, this_loop)?;
+    crate::topology::face::p1::remove_loop(source, face, this_loop)?;
+    for &lp in &loops {
+        crate::topology::face::p1::insert_loop(source, face, lp)?;
+    }
+    Ok(copied)
 }
 
 /// `sm_TrimPatches`: removes the patch faces that use no loop curve and those whose

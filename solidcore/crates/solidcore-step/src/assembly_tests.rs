@@ -966,6 +966,33 @@ fn a_closed_patch_started_elsewhere_is_the_same_surface_a_period_on() {
     assert!(reseam::reseamed(&half_cylinder(), 0, 1.0).is_none());
 }
 
+/// A closed patch whose two ends a file writes a rounding apart, which the evaluator takes as
+/// closed, is started elsewhere too, its ends their mean; ends farther apart than that are no
+/// seam (#38249).
+#[test]
+fn a_patch_whose_ends_are_a_rounding_apart_is_started_elsewhere() {
+    let apart = |gap: f64| {
+        let mut s = whole_cylinder();
+        let BSurface::RationalSpline { homogeneous, .. } = &mut s else { panic!("a rational cylinder") };
+        for p in homogeneous.last_mut().unwrap() {
+            p[1] += gap;
+        }
+        s
+    };
+    let s = apart(1e-14);
+    assert!(SurfaceEval::new(&s).unwrap().domain().period[0].is_some());
+    let moved = reseam::reseamed(&s, 0, 1.5).expect("started elsewhere");
+    let (old, new) = (SurfaceEval::new(&whole_cylinder()).unwrap(), SurfaceEval::new(&moved).unwrap());
+    assert!(new.domain().period[0].is_some());
+    for i in 0..=40 {
+        let u = 1.5 + 4.0 * f64::from(i) / 40.0;
+        let back = if u > 4.0 { u - 4.0 } else { u };
+        let (p, q) = (new.point([u, 0.3]).unwrap(), old.point([back, 0.3]).unwrap());
+        assert!(crate::vec::Vec3Geom::len(p - q) < 1e-12, "{u}: {p:?} against {q:?}");
+    }
+    assert!(reseam::reseamed(&apart(1e-3), 0, 1.5).is_none());
+}
+
 /// A start a rounding off an interior knot is that knot: no second knot is raised beside it.
 #[test]
 fn a_patch_started_a_rounding_off_a_knot_starts_on_it() {
@@ -1817,8 +1844,13 @@ fn ball_with_pole_loop(pole: [f64; 3], rims: &[([f64; 3], bool)]) -> (Assembly<'
 /// where the rims miss it, and where one lies across it the frame is turned about its axis to
 /// angles no rim reaches (a rim of radius 3 on the ball of 10.5 reaches asin(3 / 10.5) either
 /// side of its centre). Every other mix is left as read, nothing refused: a rim running
-/// counter-clockwise (the face would be its patch), a rim round the axis (it gets a seam to
-/// the pole instead), and a vertex loop off the poles.
+/// counter-clockwise (the face would be its patch), and a rim round the axis (it gets a seam to
+/// the pole instead).
+///
+/// A vertex loop off the poles takes nothing from the face (#38243): it goes, and the two rims,
+/// each clockwise and outside the other's patch, bound the sphere less the holes by themselves. The
+/// sphere is turned to have its upper pole inside the first rim's patch, that rim is the outer
+/// bound, and both are kept as written.
 #[test]
 fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     let shells = vec![vec![(0, true)]];
@@ -1853,13 +1885,35 @@ fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     for (case, pole, rims) in [
         ("a rim running counter-clockwise", north, [(y, true), (down, false)]),
         ("a rim round the axis", north, [(y, true), ([0.0, 0.0, -1.0], true)]),
-        ("a vertex loop off the poles", [0.0, 6.3, 8.4], [(x, true), (down, true)]),
     ] {
         let (mut asm, bounds) = ball_with_pole_loop(pole, &rims);
         let before = asm.faces[0].surface.clone();
         assert_eq!(asm.complete_outsides(&shells), Ok(0), "{case}: nothing completed, nothing refused");
         assert_eq!((&asm.faces[0].surface, &asm.faces[0].loops, asm.faces[0].outer), (&before, &bounds, None), "{case}: the face is kept as read");
     }
+    let (mut asm, bounds) = ball_with_pole_loop([0.0, 6.3, 8.4], &[(x, true), (down, true)]);
+    assert_eq!(asm.complete_outsides(&shells), Ok(1), "a vertex loop off the poles");
+    let face = &asm.faces[0];
+    assert_eq!((&face.loops[..], face.outer), (&bounds[1..], Some(0)), "the rims stay as written, the point goes");
+    let BSurface::Sphere { frame, radius } = &face.surface else { panic!("{:?}", face.surface) };
+    assert_eq!((*radius, frame.origin), (10.5, [0.0; 3]), "the same sphere");
+    let up = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+    assert!(det::acos(up.dot(Vec3::from(x)).min(1.0)) < reach, "the pole is in the first rim's patch: {up:?}");
+}
+
+/// #38243: a vertex loop off the poles takes nothing from a sphere's face. Two holes' rims, each
+/// clockwise with the other on its left, bound the sphere less both patches with the point or
+/// without it: the face is completed the same way, and the point is gone.
+#[test]
+fn a_point_off_the_poles_changes_nothing_about_a_sphere_face_between_rims() {
+    let shells = vec![vec![(0, true)]];
+    let rims = [([1.0, 0.0, 0.0], true), ([0.0, -1.0, 0.0], true)];
+    let (mut with, _) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    let (mut without, _) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    without.faces[0].loops.remove(0);
+    assert_eq!((with.complete_outsides(&shells), without.complete_outsides(&shells)), (Ok(1), Ok(1)));
+    let (with, without) = (&with.faces[0], &without.faces[0]);
+    assert_eq!((&with.surface, &with.loops, with.outer), (&without.surface, &without.loops, without.outer));
 }
 
 /// #34295: a slit among the bounds of a sphere face, beside holes' rims. One that runs from pole to
