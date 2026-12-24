@@ -1303,22 +1303,39 @@ pub(crate) fn several_destinations(inputs: &[SelInput], extra: &Map<String, Valu
     !crate::sketch_move_ui::enabled(extra) && !items(inputs, 2).is_empty() && items(inputs, 3).len() > 1
 }
 
+/// Set in the Move window's `extra` while Create Copy is ticked only because To has several points.
+const COPY_FOR_POINTS: &str = "copy_for_points";
+
 /// Keep the Move window's X and Y on To minus From while both are picked, so the rows, the value
 /// box and the preview show the step OK will make.
 pub fn refresh_move(app: &mut SolveApp) {
+    if app.applying.is_some() {
+        return;
+    }
+    if let Some(d) = app.dialog.as_mut()
+        && let Kind::SketchModify(Mod::Move { copy, .. }) = &mut d.kind
+    {
+        // Several To points copy to each: Create Copy ticks itself, and is as the user left it
+        // again when one or none is left.
+        if several_destinations(&d.inputs, &d.extra) {
+            if !*copy {
+                *copy = true;
+                d.extra.insert(COPY_FOR_POINTS.into(), json!(true));
+            }
+        } else if d.extra.remove(COPY_FOR_POINTS).is_some() {
+            *copy = false;
+        }
+    }
     let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Move { .. }))) else { return };
-    if app.applying.is_some() || crate::sketch_move_ui::enabled(&d.extra) {
+    if crate::sketch_move_ui::enabled(&d.extra) {
         return;
     }
     let Some(step) = point_to_point(app, &d.inputs) else { return };
     // Whole nanometres: a step of 40 reads "40 mm", not "40.00000000000001 mm".
     let mm = |v: f64| format!("{} mm", (v * 1e6).round() / 1e6 + 0.0);
-    let several = several_destinations(&d.inputs, &d.extra);
-    if let Some(Kind::SketchModify(Mod::Move { x, y, copy, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
+    if let Some(Kind::SketchModify(Mod::Move { x, y, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
         *x = mm(step.x);
         *y = mm(step.y);
-        // Several To points copy to each: Create Copy ticks itself.
-        *copy |= several;
     }
 }
 
@@ -1654,11 +1671,20 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
         let one = Mod::Move { x: x.clone(), y: y.clone(), z: z.clone(), angle: angle.clone(), copy: true, three_d: *three_d };
         let mut each = inputs.to_vec();
         let mut out = Vec::new();
+        let turn = value(app, angle, ValueKind::Angle, "Angle")?;
+        let rise = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
         for to in items(inputs, 3) {
             if let Some(input) = each.get_mut(3) {
                 input.items = vec![to.clone()];
             }
+            // A To point where From is: the original stays there already, so it gets no copy.
+            if point_to_point(app, &each).is_some_and(|step| step.x.abs() < 1e-9 && step.y.abs() < 1e-9) && turn.abs() < 1e-9 && rise.abs() < 1e-9 {
+                continue;
+            }
             out.extend(commands(app, &one, &each, extra)?);
+        }
+        if out.is_empty() {
+            return Err("Type a distance or an angle to move by".into());
         }
         return Ok(out);
     }

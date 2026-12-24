@@ -1112,6 +1112,17 @@ fn the_move_window_copies_to_each_to_point() {
     let sent: Vec<_> =
         commands(&h.app, k, &d.inputs, &d.extra).unwrap().into_iter().map(|(cmd, p)| (cmd, p["translate"].clone(), p["copy"].clone())).collect();
     assert_eq!(sent, [("sketch.move".into(), json!([40.0, 40.0]), json!(true)), ("sketch.move".into(), json!([-50.0, 0.0]), json!(true))]);
+    // Back to one To point it is the plain move the user left, and a second one copies again.
+    h.app.dialog.as_mut().unwrap().inputs[3].toggle(vec![point("b")]);
+    h.frames(2);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::SketchModify(Mod::Move { copy: false, .. })), "Create Copy stayed ticked");
+    h.app.dialog.as_mut().unwrap().inputs[3].toggle(vec![point("b")]);
+    // From itself as a To point gets no copy, and doesn't stop the others.
+    h.app.dialog.as_mut().unwrap().inputs[3].toggle(vec![point("from")]);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::SketchModify(k) = &d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(commands(&h.app, k, &d.inputs, &d.extra).unwrap().len(), 2);
     h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 8}}})).unwrap();
 
     h.step(&json!({"key": "Enter"})).unwrap();
