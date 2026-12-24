@@ -770,9 +770,14 @@ jobs:
           # SolidCore checks: all of them wherever the batch, main or a hand-started run tests SolidCore.
           # A pull request's full run leaves the wasm compile, cargo-deny and the publish dry run (like
           # the doctests and the build on its own, below) to its batch; its pushes run the lint alone.
+          # Except cargo-deny when it changes SolidCore's dependencies or their rules: the workspace's
+          # check never sees those, and a licence or a source is for the review, not the batch.
           solidcore_checks=
           if [ "$solidcore" = true ] && [ "$EVENT_NAME" = pull_request ]; then
             solidcore_checks='["fmt and clippy", "kernel rig"]'
+            if grep -qzE '^solidcore/(Cargo\.lock|deny\.toml|(.*/)?Cargo\.toml)$' "$RUNNER_TEMP/ci-paths"; then
+              solidcore_checks='["fmt and clippy", "kernel rig", "deny"]'
+            fi
           elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
           elif [ "$solidcore_lint" = true ]; then
