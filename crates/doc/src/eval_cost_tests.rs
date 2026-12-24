@@ -15924,6 +15924,56 @@ fn an_edit_before_large_imports_does_not_read_them_again() {
     assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 2);
 }
 
+/// A design file that keeps every state keeps no times (#33202), and what opening takes from it
+/// is not the first thing the cache drops: past the budget, new results that took a millisecond
+/// each go first, so setting a value back evaluates nothing. With its zero time for a cost, the
+/// state (and the change) of a slow feature taken from the file went before all of them. The cost
+/// is only the cache's: the feature still has no time, shown or saved.
+#[test]
+fn quick_new_results_do_not_push_out_the_ones_taken_from_a_file_without_times() {
+    let mut doc = Document::new("opened without times");
+    doc.set_param("h", "6 mm", None, None).unwrap();
+    let kind = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "20".into(),
+        width: "20".into(),
+        height: "h".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // As a full cache is written (`solidcraft_io`, `write_records`).
+    let mut saved = model.saved(&doc).unwrap();
+    saved.records["features"][0]["ms"] = serde_json::json!(0.0);
+    let mut opened = Model::adopt(&doc, &saved).unwrap();
+    assert_eq!((opened.last_recomputed, opened.result(id).unwrap().time_ms()), (0, None));
+
+    doc.set_param("h", "8 mm", None, None).unwrap();
+    opened.evaluate(&doc);
+    assert_eq!(opened.last_recomputed, 1);
+    {
+        // Room for eight results as large as the largest here, then sixteen new ones of 1 ms.
+        let mut c = opened.cache.lock().unwrap();
+        let state = c.states.map.values().next().unwrap().value.clone();
+        let change = c.changes.map.values().next().unwrap().value.clone();
+        let size = c.states.map.values().map(|s| s.bytes).chain(c.changes.map.values().map(|s| s.bytes)).max().unwrap();
+        (c.states.budget, c.changes.budget) = (8 * size, 8 * size);
+        for k in 0..16 {
+            c.states.put(k, state.clone(), size, 1.0);
+            c.changes.put(k, change.clone(), size, 1.0);
+        }
+        assert!((0..16).any(|k| !c.states.map.contains_key(&k)) && (0..16).any(|k| !c.changes.map.contains_key(&k)), "both were full");
+    }
+    doc.set_param("h", "6 mm", None, None).unwrap();
+    opened.evaluate(&doc);
+    assert_eq!((opened.last_recomputed, opened.last_restored), (0, 1), "taken from the cache");
+    assert_eq!(opened.result(id).unwrap().time_ms(), None, "the cost is not shown as a time");
+    assert_eq!(opened.saved(&doc).unwrap().records, saved.records, "nor saved as one");
+}
+
 /// Inserting a part reads its own file and no other (#26726). An insert files the new bodies
 /// under their component (`body_components`), which every feature reads, so the parts inserted
 /// before are evaluated in a new context. Their imports are held for their features and reused
