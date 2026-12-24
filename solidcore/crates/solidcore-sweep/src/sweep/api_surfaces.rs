@@ -427,15 +427,16 @@ fn segments_cross([p0, p1]: [Vec3; 2], [q0, q1]: [Vec3; 2], near: f64) -> bool {
         return false;
     };
     let gap = p0 - q0;
-    let cosine = way_p.dot(way_q);
-    let (from_p, from_q) = (way_p.dot(gap), way_q.dot(gap));
-    let apart = 1.0 - cosine * cosine;
+    // The squared sine of their angle, from the cross product: `1 - cos²` rounds to 0 for segments
+    // nearly along each other.
+    let across = way_p.cross(way_q);
+    let apart = across.length_squared();
     if apart <= 0.0 {
         return false;
     }
     // How far along each segment the two lines are nearest.
-    let at_p = (cosine * from_q - from_p) / apart;
-    let at_q = (from_q - cosine * from_p) / apart;
+    let at_p = way_q.cross(gap).dot(across) / apart;
+    let at_q = way_p.cross(gap).dot(across) / apart;
     let inside = |at: f64, length: f64| at > near && at < length - near;
     inside(at_p, length_p)
         && inside(at_q, length_q)
@@ -1034,6 +1035,18 @@ mod tests {
             api_curves::create_circle(Point3::new(0.0, 0.0, z), 5.0 - z / 5.0).expect("c")
         });
         assert!(create_skin(k, &three).is_ok());
+    }
+
+    /// Two segments 1000 long that pass each other halfway, 5e-7 to either side at their ends: an
+    /// angle of 1e-9, whose cosine is 1 in double precision. Turned round to run apart from a
+    /// common corner, or side by side, they do not cross.
+    #[test]
+    fn segments_at_a_very_small_angle_cross_halfway() {
+        let line = |y0: f64, y1: f64| [Vec3::new(0.0, y0, 0.0), Vec3::new(1000.0, y1, 0.0)];
+        let along = line(0.0, 0.0);
+        assert!(segments_cross(along, line(5e-7, -5e-7), 1e-6));
+        assert!(!segments_cross(along, line(0.0, 1e-6), 1e-6));
+        assert!(!segments_cross(along, line(5e-7, 5e-7), 1e-6));
     }
 
     #[test]
