@@ -68,6 +68,39 @@ fn a_band_big_enough_to_share_solves_as_the_one_factored_alone() {
     );
 }
 
+/// The substitution by rows is the one by columns, bit for bit, and it solves the equations.
+#[test]
+fn a_substitution_takes_every_subtraction_in_column_order() {
+    for (n, bw) in [(1, 0), (5, 9), (40, 1), (203, 37)] {
+        let b: Vec<f64> = (0..n).map(|i| ((i * 37) % 101) as f64 - 50.0).collect();
+        let u = band(n, bw, 5).factor_alone().unwrap();
+        let at = |r: usize, s: usize| u.index(r, s).map_or(0.0, |i| u.a[i]);
+        let mut want = b.clone();
+        for r in 0..n {
+            for k in r.saturating_sub(bw)..r {
+                want[r] -= at(k, r) * want[k];
+            }
+            want[r] /= at(r, r);
+        }
+        for r in (0..n).rev() {
+            for s in r + 1..(r + bw + 1).min(n) {
+                want[r] -= at(r, s) * want[s];
+            }
+            want[r] /= at(r, r);
+        }
+        let x = u.substitute(b.clone()).unwrap();
+        let to_bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(to_bits(&x), to_bits(&want), "{n} rows, half-bandwidth {bw}");
+        let a = band(n, bw, 5);
+        for (r, b) in b.iter().enumerate() {
+            let sum: f64 = (0..n)
+                .map(|s| a.index(r, s).map_or(0.0, |i| a.a[i]) * x[s])
+                .sum();
+            assert!((sum - b).abs() < 1e-10, "row {r} of {n}: {sum} for {b}");
+        }
+    }
+}
+
 #[test]
 fn a_band_that_is_not_definite_is_refused_over_threads_as_alone() {
     for bad in [0, 5, 100, 202] {
