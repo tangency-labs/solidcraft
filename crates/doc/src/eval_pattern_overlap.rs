@@ -221,7 +221,7 @@ fn is_groove(instances: &[Instance], spacing: f64) -> bool {
     };
     // Each stretch once: the instances on it are turned and set apart the same way.
     let mut stretches: Vec<(&Instance, Vec3)> = Vec::new();
-    for (a, b, gap) in pairs().filter(|(a, b, _)| a.in_line_with(b, spacing)) {
+    for (a, _, gap) in pairs().filter(|(a, b, _)| a.in_line_with(b, spacing)) {
         let step = gap * (spacing / gap.len());
         let known = |(c, other): &(&Instance, Vec3)| {
             step.dist(*other) <= 1e-6 * spacing
