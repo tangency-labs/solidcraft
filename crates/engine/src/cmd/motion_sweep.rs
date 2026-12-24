@@ -382,7 +382,8 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         // turn, each side checked (a motion link can make the way down differ from the way up).
         let up = side(c + range)?;
         let up_stop = up.as_ref().and_then(Swept::limit_stop);
-        let down = side(if angle { up_stop.as_ref().map_or(c, |(u, _)| *u) - turn } else { c - range })?;
+        let upper_limit = up_stop.as_ref().filter(|(_, by)| *by != Stop::Other(Why::Budget)).map_or(c, |(u, _)| *u);
+        let down = side(if angle { upper_limit - turn } else { c - range })?;
         for sweep in up.iter().chain(&down) {
             accuracy.include(sweep.gap_accuracy);
         }
@@ -390,8 +391,14 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         let turned = |v: f64| (Some(v), Stop::Other(Why::Turn));
         let (min, max) = match (angle, up_stop, down) {
             (true, None, None) => (turned(c - turn / 2.0), turned(c + turn / 2.0)),
-            (true, None, Some((d, by))) if by != Stop::Other(Why::Budget) => ((Some(d), by), turned(d + turn)),
-            (true, Some((u, by)), None) if by != Stop::Other(Why::Budget) => (turned(u - turn), (Some(u), by)),
+            (true, None, Some((d, by))) => {
+                let upper = if by == Stop::Other(Why::Budget) { c + turn } else { d + turn };
+                ((Some(d), by), turned(upper))
+            }
+            (true, Some((u, by)), None) => {
+                let lower = if by == Stop::Other(Why::Budget) { c - turn } else { u - turn };
+                (turned(lower), (Some(u), by))
+            }
             (_, up, down) => {
                 let found = |stop: Option<(f64, Stop)>| stop.map_or((None, Stop::Other(Why::Range)), |(v, by)| (Some(v), by));
                 (found(down), found(up))
