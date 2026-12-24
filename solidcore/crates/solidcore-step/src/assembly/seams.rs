@@ -200,9 +200,11 @@ fn rims(face: &super::FaceB) -> Option<Vec<Vec<(u32, bool)>>> {
 }
 
 /// The closed rings a loop is made of where edges it uses once each way join them, seams across the
-/// face from ring to ring, and the edges that join them. What the loop runs between a seam's two
-/// uses is a ring, or several, and it goes on after them with the ring the seam left. `None` for a
-/// loop of one ring, and for one whose seams end inside the face or cross.
+/// face from ring to ring, and those edges. What the loop runs between a seam's two uses is a
+/// ring, or several, and it goes on after them with the ring the seam left. A seam can be several
+/// edges end to end, with no ring where they meet, and can go on from a ring to a dead end and
+/// back, as a sphere's own does to its pole. `None` for a loop of one ring, and for one whose
+/// seams cross.
 fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)> {
     let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
     let (mut rings, mut seams) = (Vec::new(), Vec::new());
@@ -221,7 +223,8 @@ fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)>
         }
     }
     rings.push(ring);
-    (left.is_empty() && rings.len() > 1 && rings.iter().all(|r| !r.is_empty())).then_some((rings, seams))
+    rings.retain(|r| !r.is_empty());
+    (left.is_empty() && rings.len() > 1).then_some((rings, seams))
 }
 
 /// The path a slit runs out along: a loop that runs out along a chain of edges and straight back
@@ -2380,6 +2383,10 @@ impl Assembly<'_> {
     /// pcurves (the measure the reader takes of every face's loops). The pcurves are those of the
     /// edges' NURBS forms ([`nurbs_form`]), whose control points the plane's affine parameters map
     /// exactly (a circle on a plane has no closed form of its own); a use with none settles nothing.
+    /// Where the edges lie further off the plane than an exact pcurve allows, they are measured
+    /// where they fall square on it ([`on_plane`]). Which way round a loop runs doesn't change by
+    /// that, and the reader keeps such a face, its gap taken as the edges' tolerance: a ring whose
+    /// flat was written 1e-5 mm off its edge came in as the piece ground off it (#39138).
     fn plane_areas(&self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>]) -> Option<Vec<Option<(f64, f64)>>> {
         let mut forms: Vec<Vec<(BCurve, [f64; 2], u32, bool, f64)>> = Vec::new();
         for l in edge_loops {
@@ -2391,6 +2398,41 @@ impl Assembly<'_> {
             }
             forms.push(loop_forms);
         }
+        if let Some(areas) = self.areas_on(surface, edge_loops, &forms) {
+            return Some(areas);
+        }
+        let (origin, normal) = super::plane_frame(surface)?;
+        // A millimetre squared in the plane's own (u, v).
+        let (_, u, v) = SurfaceEval::new(surface).ok()?.derivs(0.0, 0.0)?;
+        let scale = 1.0 / u.cross(v).len();
+        let mut strips = Vec::new();
+        for l in &mut forms {
+            let (mut gap, mut length) = (0.0_f64, 0.0);
+            for (curve, ..) in l.iter_mut() {
+                let (off, along) = on_plane(curve, origin, normal)?;
+                gap = gap.max(off);
+                length += along;
+            }
+            strips.push(gap * length * scale);
+        }
+        let mut areas = self.areas_on(surface, edge_loops, &forms)?;
+        // The loop could lie anywhere within its gap: a strip that wide along it is not known.
+        for (area, strip) in areas.iter_mut().zip(strips) {
+            if let Some((_, error)) = area {
+                *error += strip;
+            }
+        }
+        Some(areas)
+    }
+
+    /// [`Self::plane_areas`] of loops whose edges' NURBS forms are `forms` (the curve, its
+    /// interval, the edge, the way the loop runs it, and its pcurve's tolerance).
+    fn areas_on(
+        &self,
+        surface: &BSurface,
+        edge_loops: &[Vec<(u32, bool)>],
+        forms: &[Vec<(BCurve, [f64; 2], u32, bool, f64)>],
+    ) -> Option<Vec<Option<(f64, f64)>>> {
         let uses: Vec<Vec<pcurve::EdgeUse<'_>>> = forms
             .iter()
             .map(|l| {
@@ -2496,7 +2538,7 @@ impl Assembly<'_> {
     /// was taken for a patch the file has the wrong way round.
     ///
     /// Left as read where the seams are the sphere's own already: they run along its meridians,
-    /// and a ring goes round its axis. Returns whether the face was completed; it keeps its loops
+    /// and a ring goes round its axis, or the seams reach both its poles (#39255). Returns whether the face was completed; it keeps its loops
     /// as they were if not.
     fn complete_sphere_between_rings(
         &mut self,
@@ -2530,7 +2572,7 @@ impl Assembly<'_> {
         }
         let Some(ax) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
         let about = Perpendicular::new(&ax);
-        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0));
+        let mut own = rings.iter().any(|r| self.sweep(r, &about).is_some_and(|s| s.turns != 0)) || self.reach_both_poles(&seams, &ax)?;
         for &e in &seams {
             own = own && self.along_a_meridian(e, &ax)?;
         }
@@ -2546,6 +2588,24 @@ impl Assembly<'_> {
         let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
         (face.loops, face.outer) = (as_read, outer);
         Ok(false)
+    }
+
+    /// Whether `edges` have an end at each pole of `ax`: together, a seam from pole to pole.
+    fn reach_both_poles(&self, edges: &[u32], ax: &Axis) -> R<bool> {
+        let mut ends = Vec::new();
+        for &e in edges {
+            ends.extend(self.edges.get(e as usize).ok_or("edge reference")?.vertices);
+        }
+        for pole in ax.poles {
+            let mut reached = false;
+            for &v in &ends {
+                reached = reached || pole.map_or(Ok(false), |p| self.at(v, p))?;
+            }
+            if !reached {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Edge `e` runs along one meridian about `ax`, within the tolerance.
@@ -4473,6 +4533,36 @@ fn nurbs_form(curve: &BCurve, interval: [f64; 2]) -> Option<(BCurve, [f64; 2])> 
         BCurve::Spline { .. } | BCurve::RationalSpline { .. } => Some((curve.clone(), interval)),
         other => crate::kernel::form::curve(other, interval),
     }
+}
+
+/// Move a NURBS curve square onto the plane through `origin` with unit `normal`, control point by
+/// control point: the curve's own projection, since that is affine. Returns how far off the plane
+/// its control points were at most, so no point of the curve was further, and the length of their
+/// polygon, which the curve's is no longer than. `None` for a curve in no NURBS form.
+fn on_plane(curve: &mut BCurve, origin: Vec3, normal: Vec3) -> Option<(f64, f64)> {
+    let (mut gap, mut length, mut last) = (0.0_f64, 0.0, None::<Vec3>);
+    let mut place = |p: Vec3| {
+        let off = (p - origin).dot(normal);
+        let foot = p - normal * off;
+        gap = gap.max(off.abs());
+        length += last.replace(foot).map_or(0.0, |l| (foot - l).len());
+        foot
+    };
+    match curve {
+        BCurve::Spline { points, .. } => {
+            for p in points {
+                *p = arr(place(Vec3::from(*p)));
+            }
+        }
+        BCurve::RationalSpline { homogeneous, .. } => {
+            for h in homogeneous {
+                let [x, y, z] = arr(place(Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])));
+                *h = [x * h[3], y * h[3], z * h[3], h[3]];
+            }
+        }
+        _ => return None,
+    }
+    (gap.is_finite() && length.is_finite()).then_some((gap, length))
 }
 
 /// Directions square to an axis, to measure angles about it.
