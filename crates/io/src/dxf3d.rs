@@ -268,7 +268,7 @@ fn num(body: &[(i32, String)], code: i32) -> f64 {
 }
 
 fn groups(text: &str) -> Vec<(i32, String)> {
-    let mut lines = text.lines();
+    let mut lines = crate::dxf::without_byte_order_mark(text).lines();
     let mut out = Vec::new();
     while let (Some(c), Some(v)) = (lines.next(), lines.next()) {
         if let Ok(code) = c.trim().parse::<i32>() {
