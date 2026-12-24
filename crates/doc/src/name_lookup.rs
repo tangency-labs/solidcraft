@@ -2709,7 +2709,7 @@ pub(crate) fn doubtful_sheet(maker: &str, name: &str) -> String {
 /// The number stands as well where its sheet still holds `p`: the sheet may have been picked after
 /// an edit had moved the walls. Where the walls are another sheet's, that and a parallel sheet of the
 /// number both fit what was saved, and the boolean says so. The same goes where neither holds `p` and
-/// both reach across from it.
+/// both reach across from it, once a wall has moved.
 pub(crate) fn midsurface_sheet_by_walls(
     st: &ModelState,
     body: Option<&str>,
@@ -2772,9 +2772,19 @@ pub(crate) fn midsurface_sheet_by_walls(
     if let Some(f) = numbered.filter(|&f| on(f, p)) {
         return if own.is_some() || found.is_empty() { None } else { Some((hit(f)?, true)) };
     }
+    // Whether the walls of the sheet found, and all beside it, are where they were: then none can
+    // have stood where another was when the point was picked.
+    let unmoved = |face: usize| {
+        let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&b.body, face) else { return false };
+        saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).all(|([a, c], [a_now, c_now])| {
+            let along = |q: Vec3| q.dot(normal.vec()).abs();
+            let across = *a_now - *c_now;
+            along(across) < 0.5 * across.dot(across).sqrt() || along(*a_now - *a) <= tol && along(*c_now - *c) <= tol
+        })
+    };
     // The number's own sheet, where it is beside the one found and reaches across from the point: the
     // point may have been picked on that, after its walls had moved to where the others were. Unless
-    // the sheet found holds the point, that one stands.
+    // the sheet found holds the point, or no wall moved, that one stands.
     let beside = |face: usize| {
         numbered.filter(|&f| own.is_none() && !flat_and_not_parallel(b, f, face)).filter(|&f| {
             let plane = solidcraft_kernel::face_surface(&b.body, f);
@@ -2792,7 +2802,7 @@ pub(crate) fn midsurface_sheet_by_walls(
         }
         (Some((own, reaches, _)), ..) => (own, !reaches && first.is_some()),
         (None, [(face, ..)], ..) | (None, _, Some((face, ..)), None) => match beside(*face) {
-            Some(f) if !on(*face, p) => return Some((hit(f)?, true)),
+            Some(f) if !on(*face, p) && !unmoved(*face) => return Some((hit(f)?, true)),
             other => (face, other.is_some()),
         },
         _ => return None,
