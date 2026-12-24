@@ -549,7 +549,9 @@ A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, 
 relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
 bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
 is one, with the drawing open in Drawing. Saving the design then writes the drawing back to its
-`.scdwg`, not into the design's own file. In Drawing, **Save As** writes the drawing to a new
+`.scdwg`, not into the design's own file. Saving the design to another file (**Save As** outside
+Drawing, or **Save a Copy**) does not change the `.scdwg`, which still draws the original: the new
+file holds the drawing itself. In Drawing, **Save As** writes the drawing to a new
 `.scdwg`. `drawing.save_file` moves a drawing of a design into a `.scdwg` of its own; the design's
 file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
 its design.
