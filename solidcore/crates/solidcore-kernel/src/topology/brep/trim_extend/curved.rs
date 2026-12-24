@@ -1636,7 +1636,8 @@ mod tests {
     /// less ten tolerances (1e-5) within which the two edges are one. Both moved out together
     /// share it. The side at s = 10 pi goes out to the ruling the surface closes along, and
     /// builds a tolerance short of the limit; the side at s = 0 lies on that ruling and crosses
-    /// it at once: no distance is named. The top is no ruling: it has no such limit.
+    /// it at once: no distance is named, nor for the two together. The top is no ruling: it has no
+    /// such limit.
     #[test]
     fn a_half_tubes_side_has_the_other_half_turn() {
         let mut k = Kernel::default();
@@ -1652,6 +1653,7 @@ mod tests {
         assert_eq!(room.builds, None);
         let both = turn_room(&k, &b, f, &[far, near]).unwrap();
         assert!((both.limit - (5.0 * PI - 0.5e-5)).abs() < 1e-9, "{both:?}");
+        assert_eq!(both.builds, None);
         assert_eq!(turn_room(&k, &b, f, &[[0.0, 10.0, 20.0]]), None);
     }
 
@@ -1674,7 +1676,8 @@ mod tests {
     /// A step cut into the half tube's far side: 10 high it ends at s = 10 pi, above that at
     /// s = 5 pi. The lower side meets s = 0 half a turn on, 10 pi, the step beside it off its
     /// heights. The upper one's lower corner turns back over the face, so its heights change as
-    /// it moves out: its room is not told.
+    /// it moves out: its room is not told. The two picked together keep the lower one's limit, but
+    /// not the distance it builds at, which nothing says the upper one builds at too.
     #[test]
     fn a_stepped_side_has_room_only_where_it_is_certain() {
         let mut k = Kernel::default();
@@ -1689,7 +1692,46 @@ mod tests {
         let (b, f) = unrolled_face_on(&mut k, 360.0, 20.0, &stepped);
         let room = turn_room(&k, &b, f, &[[-10.0, 0.0, 5.0]]).unwrap();
         assert!((room.limit - (10.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
-        assert_eq!(turn_room(&k, &b, f, &[[0.0, 10.0, 15.0]]), None);
+        assert!(room.builds.is_some(), "{room:?}");
+        let (lower, upper) = ([-10.0, 0.0, 5.0], [0.0, 10.0, 15.0]);
+        assert_eq!(turn_room(&k, &b, f, &[upper]), None);
+        for (picks, pick) in [([lower, upper], 0), ([upper, lower], 1)] {
+            let both = turn_room(&k, &b, f, &picks).unwrap();
+            assert_eq!((both.pick, both.limit), (pick, room.limit));
+            assert_eq!(both.builds, None);
+        }
+    }
+
+    /// An arm of the face, heights 10 to 20, ends at s = 10, a slot of 11.5 or 12.5 tolerances
+    /// (1e-6) short of the column beside it. Less the ten within which the two are one, it may
+    /// move 1.5 or 2.5 tolerances; a tolerance less is 0.5, within the tolerance and so no
+    /// extension at all (none is named), or 1.5.
+    #[test]
+    fn a_distance_within_the_tolerance_is_not_named() {
+        for (slot, limit, builds) in [(1.15e-5, 1.5e-6, None), (1.25e-5, 2.5e-6, Some(1.5e-6_f64))]
+        {
+            let mut k = Kernel::default();
+            let far = 10.0 + slot;
+            let slotted = [
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 20.0),
+                (far, 20.0),
+                (far, 5.0),
+                (5.0, 5.0),
+                (5.0, 10.0),
+                (10.0, 10.0),
+                (10.0, 20.0),
+                (0.0, 20.0),
+            ];
+            let (b, f) = unrolled_face_on(&mut k, 360.0, 20.0, &slotted);
+            let room = turn_room(&k, &b, f, &[unrolled_point(10.0, 15.0)]).unwrap();
+            assert!((room.limit - limit).abs() < 1e-9, "{room:?}");
+            assert_eq!(room.builds.is_some(), builds.is_some(), "{room:?}");
+            if let (Some(got), Some(want)) = (room.builds, builds) {
+                assert!((got - want).abs() < 1e-9, "{room:?}");
+            }
+        }
     }
 
     /// The way face `f` of `b` faces at `p`: its surface's normal there, turned where its upward

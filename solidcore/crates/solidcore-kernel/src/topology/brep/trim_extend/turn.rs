@@ -58,9 +58,11 @@ pub struct TurnRoom {
     /// The farthest the picked edges may move out together: past it the sheet meets itself
     /// round a full turn.
     pub limit: f64,
-    /// The distance to name as building, a tolerance short of `limit`; none where the face's
-    /// surface may not reach that far: a face trimmed within less than a turn of the cylinder, or
-    /// one whose way out crosses the ruling its closed surface starts and ends at.
+    /// The distance to name as building for every picked edge, a tolerance short of the least of
+    /// their limits; none where one of them may not build there: its room is not certain; its
+    /// face's surface may not reach that far (a face trimmed within less than a turn of the
+    /// cylinder, or one whose way out crosses the ruling its closed surface starts and ends at);
+    /// or the distance is within the body's tolerance, which moves no edge.
     pub builds: Option<f64>,
 }
 
@@ -80,6 +82,8 @@ pub fn room_to_a_turn(
     picked: &[(FaceId, EdgeId)],
 ) -> Result<Option<TurnRoom>> {
     let mut least: Option<TurnRoom> = None;
+    // the distance every edge so far builds at; none once one has none to name
+    let mut all_build = Some(f64::INFINITY);
     for (pick, &(f, e)) in picked.iter().enumerate() {
         let room = match room_of(k, b, f, e, picked) {
             Ok(room) => room,
@@ -87,17 +91,23 @@ pub fn room_to_a_turn(
             Err(_) => None,
         };
         let Some((limit, builds)) = room else {
+            // nothing says how far this one goes: another's distance is not named for it
+            all_build = None;
             continue;
         };
+        all_build = all_build.zip(builds).map(|(all, own)| all.min(own));
         if least.is_none_or(|l| limit < l.limit) {
             least = Some(TurnRoom {
                 pick,
                 limit,
-                builds,
+                builds: None,
             });
         }
     }
-    Ok(least)
+    Ok(least.map(|l| TurnRoom {
+        builds: all_build,
+        ..l
+    }))
 }
 
 /// The cylinder face `f` lies on exactly, if it does.
@@ -310,5 +320,7 @@ fn room_of(
     };
     let limit = (way - near) * share;
     let builds = (way - near - CLEAR * tol) * share;
-    Ok(Some((limit, reaches.then_some(builds))))
+    // an edge moved no farther than the tolerance has not moved, which an extension refuses
+    let named = reaches && builds > tol;
+    Ok(Some((limit, named.then_some(builds))))
 }

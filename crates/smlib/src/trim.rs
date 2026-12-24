@@ -157,7 +157,8 @@ impl Brep {
     /// How far the edges of `self` nearest `points` (within `tolerance`) may be extended together
     /// naturally before the sheet meets itself again round the cylinder their faces lie on, read
     /// off the sheet's own boundary (solidcore's `trim_extend::turn`): the point whose edge has
-    /// the least room, the limit, and the distance to name as building where there is one. `None`
+    /// the least room, the limit, and the distance to name as building where every edge builds at
+    /// it. Each point picks the edge [`Brep::extend_sheet_measured`] extends there. `None`
     /// where no edge's room is certain. Bad picks are [`crate::Error::NoMatch`] or
     /// [`crate::Error::Argument`].
     pub fn extend_room_to_a_turn(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<TurnRoom>> {

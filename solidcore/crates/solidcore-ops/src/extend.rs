@@ -968,7 +968,8 @@ pub fn extend_distances_at_corners(
 /// together naturally before the sheet meets itself again round the cylinder their faces lie on:
 /// the kernel's [`room_to_a_turn`], read off the sheet's own boundary with nothing built. `None`
 /// where no edge's room is certain (another surface, an edge that is no ruling, an outline that
-/// slopes or bends in the way). [`extend_sheet_measured`] has that limit itself only for a face
+/// slopes or bends in the way); a distance is named as building only where every edge of `edges`
+/// builds at it. [`extend_sheet_measured`] has that limit itself only for a face
 /// that is all of a surface less than a turn round. It computes nothing.
 ///
 /// # Errors
