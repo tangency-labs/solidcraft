@@ -52,17 +52,24 @@ pub fn gap_ceiling(start: f64, end: f64, travel: f64) -> f64 {
 /// of an affine map's value is convex, so it is greatest at a corner. 0 for an empty box.
 #[must_use]
 pub fn moved_apart(b: &Aabb3, m: &Matrix, n: &Matrix) -> f64 {
-    let mut most = 0.0_f64;
-    b.image_bounds(|p| {
+    greatest_at_a_corner(b, |p| {
         let (at_m, at_n) = (
             apply_point(m, [p.x, p.y, p.z]),
             apply_point(n, [p.x, p.y, p.z]),
         );
-        let apart =
-            Vec3::new(at_m[0], at_m[1], at_m[2]).distance(Vec3::new(at_n[0], at_n[1], at_n[2]));
-        // A map with a number that is not finite is as far from any other as can be.
-        most = if apart.is_finite() {
-            most.max(apart)
+        Vec3::new(at_m[0], at_m[1], at_m[2]).distance(Vec3::new(at_n[0], at_n[1], at_n[2]))
+    })
+}
+
+/// The greatest of `of`, a length, at the corners of `b`: 0 for an empty box, infinite where one
+/// is not a number.
+fn greatest_at_a_corner(b: &Aabb3, of: impl Fn(Vec3) -> f64) -> f64 {
+    let mut most = 0.0_f64;
+    // The images are the corners themselves: only the calls count.
+    let _ = b.image_bounds(|p| {
+        let length = of(p);
+        most = if length.is_finite() {
+            most.max(length)
         } else {
             f64::INFINITY
         };
@@ -84,17 +91,7 @@ pub fn box_over_slide(b: &Aabb3, along: Vec3, from: f64, to: f64) -> Aabb3 {
 /// where a number given is not.
 #[must_use]
 pub fn reach_from_axis(b: &Aabb3, on_axis: Vec3, axis: Vec3) -> f64 {
-    let mut most = 0.0_f64;
-    b.image_bounds(|p| {
-        let reach = line_point_distance(on_axis, axis, p);
-        most = if reach.is_finite() {
-            most.max(reach)
-        } else {
-            f64::INFINITY
-        };
-        p
-    });
-    most
+    greatest_at_a_corner(b, |p| line_point_distance(on_axis, axis, p))
 }
 
 /// A box holding every point of `b` while it turns about the axis through `on_axis` along `axis`
@@ -255,7 +252,7 @@ mod tests {
             for k in 0..=500 {
                 let angle = from + (to - from) * f64::from(k) / 500.0;
                 let m = rotation([1.0, 1.0, 0.0], [1.0, 2.0, 2.0], angle).unwrap();
-                b.image_bounds(|p| {
+                let _ = b.image_bounds(|p| {
                     let [x, y, z] = apply_point(&m, [p.x, p.y, p.z]);
                     let held = |lo: f64, v: f64, hi: f64| lo - 1e-12 <= v && v <= hi + 1e-12;
                     assert!(
