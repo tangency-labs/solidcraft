@@ -4831,7 +4831,7 @@ impl Body {
                 .triangles
                 .iter()
                 .filter_map(|t| mesh.tri(t))
-                .any(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
+                .any(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
             return Ok(if near {
                 PointClass::OnBoundary
             } else if mesh.contains(p) {
