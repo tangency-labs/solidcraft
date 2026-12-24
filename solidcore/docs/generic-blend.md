@@ -1055,6 +1055,24 @@ The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
 end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
 end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
+Where the rail of a constant round of circular section leaves its face only partway, between
+the edge's ends, and comes back onto it across the same sharp edge, convex where the rail
+crosses it, whose face beyond carries on as no plane, cylinder or cone (so no wall carried on
+trims the round, the crease trim of this section), the ball can ride that edge between the two
+crossings. A round rides only where its caller asks for it (`EdgeOverflow::RideEdges`,
+`FilletSession::set_ride_edges`), and is refused otherwise with the ride left out noted
+(`edge_rides_left`): SolidCraft asks once every other way of building the round was refused, so a
+round that builds without it keeps its result. The run's piece of the round has the
+edge's pipe as its support on that side, the pieces before and after keep the face, and the rail
+meets the edge where the ball touches both (`fillet_solver/p5/edge_ride.rs`). There the contact
+lies on the bound of the faces' fan, so the pipe runs past each bound by a quarter of what the fan
+lacks to a half turn (`FanReach::PastNormals`), and the piece's end is solved inside its support.
+After the trace nine balls spread over the piece are checked against the closed
+fan of the two faces' normals where it touches the edge, its centre within the fit of the fan's
+bounding planes (at a crossing it lies in one: the ball touches the face too); a ride that does
+not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
+`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
+`a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
@@ -1237,6 +1255,15 @@ given.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
   default.** Common practice offers setback corners as an option the user sets up. The corners
   the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  Among them is a round on the edge between two flat walls that leans on a flat face, smaller than
+  the two equal rounds it meets there, all of one convexity: the two go first, and the smaller round
+  runs on along their mitre to where their rails cross. That is the corner the rolling ball leaves,
+  where the Setback takes off more. It keeps the Setback where the equal rounds use up the wall
+  edge, where the selection also holds a corner built the other way round, its odd round first, and
+  where a swept turn is asked. A round along the mitre that does not build is refused (from about
+  three quarters of the equal rounds' radius on at some drafts, where the check for a round that
+  breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
+  than the ball does, without a word.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
