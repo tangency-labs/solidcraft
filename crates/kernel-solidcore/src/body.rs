@@ -3709,10 +3709,9 @@ impl Body {
             slot.values.get_or_insert((volume, area, centroid));
             if let Some(cell) = &self.volume
                 && let Ok(mut vslot) = cell.lock()
+                && !matches!(*vslot, Some((0, _)))
             {
-                if !matches!(*vslot, Some((0, _))) {
-                    *vslot = Some((0, volume));
-                }
+                *vslot = Some((0, volume));
             }
         }
     }

@@ -350,6 +350,22 @@ mod tests {
         assert!(!super::line_meets_box(&b, Vec3::new(10.0, 10.0, 0.0), Vec3::ZERO) && !super::line_meets_box(&Aabb3::EMPTY, Vec3::ZERO, Vec3::Z));
     }
 
+    /// A rough volume is kept for the next rough question only: the exact one is still measured, is
+    /// what every later question gets, its copies' too.
+    #[test]
+    fn a_rough_volume_never_stands_in_for_the_exact_one() {
+        let exact = torus(Vec3::ZERO, Vec3::Z, 10.0, 3.0).unwrap().measured_volume().unwrap();
+        let ring = torus(Vec3::ZERO, Vec3::Z, 10.0, 3.0).unwrap();
+        let kept = |b: &Body| b.volume.as_ref().and_then(|c| *c.lock().unwrap());
+        let rough = ring.rough_volume().unwrap();
+        assert!((rough - exact).abs() <= 10.0 * crate::body::ROUGH * exact, "{rough} vs {exact}");
+        assert_eq!(kept(&ring), Some((crate::body::ROUGH.to_bits(), rough)));
+        let copy = ring.clone();
+        assert_eq!(copy.measured_volume().unwrap().to_bits(), exact.to_bits());
+        assert_eq!(kept(&ring), Some((0, exact)));
+        assert_eq!(ring.rough_volume(), Some(exact));
+    }
+
     #[test]
     fn selected_faces_skip_exact_conversion_for_either_mesh_operand() {
         let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
