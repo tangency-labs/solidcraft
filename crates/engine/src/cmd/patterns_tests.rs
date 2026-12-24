@@ -10698,6 +10698,40 @@ fn chamfers_on_copies_of_a_pattern_stay_when_a_count_changes() {
     }
 }
 
+/// #39109: a To Object pattern whose only source is suppressed makes no copies, so a mirror of it
+/// saves no places for them. With places saved for them, the mirrored row's copies got other numbers
+/// at the next change of a count, and the chamfer on one lost its edge.
+#[test]
+fn a_chamfer_on_a_mirrored_copy_stays_when_another_mirrored_pattern_has_no_source() {
+    let mut s = plate_with_a_pocket(2, 2);
+    run(&mut s, "solid.cylinder", json!({"base": [15, 215, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Off"}));
+    // Copies at x = 55 and 95: the last one is 145 mm from the edge at x = 240.
+    let to_object =
+        json!({"features": ["Off"], "dir1": [1, 0, 0], "count1": 3, "reference1": {"edge": [240, 120, 10]}, "offset1": 145, "name": "ToEdge"});
+    run(&mut s, "solid.pattern.rectangular", to_object);
+    // Before the mirror is made, or it saves the places of the two copies while they are there.
+    run(&mut s, "timeline.suppress", json!({"feature": "Off", "suppressed": true}));
+    let row = json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": "along", "spacing1": 40, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    let twin = json!({"features": ["Pocket", "ToEdge", "Row"], "plane": {"origin": [120, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"});
+    run(&mut s, "solid.mirror", twin);
+    chamfer_pocket(&mut s, "Rim", [185.0, 15.0]);
+    let check = |s: &mut Session, when: &str| {
+        assert_eq!(feature_errors(s), [""; 0], "{when}");
+        assert_eq!(faces_made_by(s, "Rim"), [[185.0, 15.0]], "{when}");
+    };
+    check(&mut s, "as made");
+    for suppressed in [true, false] {
+        run(&mut s, "timeline.suppress", json!({"feature": "Off", "suppressed": suppressed}));
+        for count in [3, 2] {
+            set_count(&mut s, "along", count);
+            check(&mut s, &format!("along = {count}, source suppressed: {suppressed}"));
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check(&mut reopened, &format!("along = {count}, source suppressed: {suppressed}, reopened"));
+        }
+    }
+}
+
 /// #39109: a copied component and pasted features number their copies as the originals do, so the
 /// chamfer on one copy is on that copy there too, after counts changed and when they change again.
 #[test]

@@ -87,7 +87,10 @@ fn keeping(kept: &[Vec<CopyLevel>], now: &[Vec<CopyLevel>]) -> Result<Vec<Vec<Co
         grids.push(grid.clone());
     }
     if counted(&grids).count() != grids.len() {
-        return Err(DocError::Invalid("pattern copy history exceeds the supported size or nesting depth".into()));
+        return Err(DocError::Invalid(format!(
+            "this pattern or mirror can't save the names of its copies: its layouts so far may have {MAX_KEPT_PLACES} places in total and nest {} deep. Go back to counts it had before, or delete it and make it again",
+            MAX_NESTING + 1
+        )));
     }
     Ok(grids)
 }
@@ -374,7 +377,8 @@ mod tests {
         for columns in 1..=32 {
             kept = keeping(&kept, &[grid(MAX_INSTANCES / columns, columns)]).unwrap();
         }
-        assert!(keeping(&kept, &[grid(MAX_INSTANCES / 33, 33)]).is_err());
+        let refused = keeping(&kept, &[grid(MAX_INSTANCES / 33, 33)]).unwrap_err().to_string();
+        assert!(refused.contains("Go back to counts it had before"), "{refused}");
         assert_eq!(keeping(&kept, &[grid(2, 2)]).unwrap(), kept);
 
         let mut deep = vec![CopyLevel(FeatureId(7), 1, 1); 10_001];
