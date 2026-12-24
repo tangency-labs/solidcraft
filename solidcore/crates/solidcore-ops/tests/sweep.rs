@@ -4332,21 +4332,22 @@ fn a_loft_between_circles_that_neither_folds_nor_pinches_is_as_it_was() {
 
 /// A square bore half as wide as the square block round it, both on the same three planes, the
 /// block's middle moving far sideways. The skin spaced by the sections' motion or by the planes
-/// passes an end plane or turns inside out. Made to lean at the middle plane as the sections
-/// beside it have it, each wall alone is sound, but they lean by different amounts, and between
-/// the planes the bore ran out of the block by up to a tenth of its size. Now both stand square
-/// to the middle plane: every slice is a mix `(1 - q) a + q b` of the two sections beside it,
-/// `q = t^2 (3 - 2 t)`, at the height that starts at 1 times the even rise at an outer plane
-/// and passes the inner one at 2.4 times (the root of the steepest slope there is more, for
-/// block and bore). The bore takes a quarter of the area of every slice, so the volume is 3/4
-/// of the integral of `(2 h)^2 dz`, `h` the block's half side.
+/// passes an end plane or turns inside out, so both walls are made again. Leaning each by its
+/// own steps, the bore ran out of the block between the planes by up to a tenth of its size.
+/// Leaning alike, every slice is one mix of the whole sections, so the bore takes a quarter of
+/// the area of each: the volume is 3/4 of the integral of `(2 h)^2 dz` over the block's half
+/// side `h` and the height `z`, both cubics between two planes. Their derivatives over the
+/// height are, at the middle plane, the mean of the steps' `d` on either side, each weighted by
+/// the other's speed (that of the block's farthest corner), and `(3 d - m) / 2` at an end, `m`
+/// the middle one. The middle one is taken longer by the root of the greater speed, to 2.4
+/// times and to 3 times the lesser speed over that of the middle derivative.
 #[test]
 fn a_loft_s_bore_stays_inside_its_block_between_sections() {
     rig_fixes();
     // Each plane's height, the block's middle along x there and its half side.
     for sections in [
         [[0.0, 0.0, 12.0], [1.0, -10.0, 3.0], [11.0, 3.0, 3.0]],
-        [[0.0, 0.0, 15.0], [1.0, -12.0, 6.0], [16.0, 6.0, 3.0]],
+        [[0.0, 0.0, 12.0], [1.0, 12.0, 3.0], [16.0, -1.0, 3.0]],
     ] {
         let loops: Vec<Vec<Curve>> = sections
             .iter()
@@ -4358,15 +4359,40 @@ fn a_loft_s_bore_stays_inside_its_block_between_sections() {
             .collect();
         let b = loft(&loops, 3, true).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
+
+        // Over the height: how fast the middle and the half side change, and the farthest corner.
+        let step = |i: usize| {
+            let ([z0, x0, h0], [z1, x1, h1]) = (sections[i], sections[i + 1]);
+            [(x1 - x0) / (z1 - z0), (h1 - h0) / (z1 - z0)]
+        };
+        let speed = |[x, h]: [f64; 2]| f64::hypot(x.abs() + h.abs(), h);
+        let (d, e) = (step(0), step(1));
+        let (g, l) = (speed(d), speed(e));
+        let middle = [0, 1].map(|c| (d[c] * l + e[c] * g) / (g + l));
+        let longer = g
+            .max(l)
+            .sqrt()
+            .min(2.4)
+            .min(3.0 * g.min(l) / speed(middle))
+            .max(1.0);
+        let slopes = [
+            1.5 * d[1] - 0.5 * middle[1],
+            middle[1] * longer,
+            1.5 * e[1] - 0.5 * middle[1],
+        ];
+        let rises = [1.0, longer, 1.0];
         let mut truth = 0.0;
-        for (i, lean) in [(0, [1.0, 2.4]), (1, [2.4, 1.0])] {
+        for i in [0, 1] {
             let ([z0, _, h0], [z1, _, h1]) = (sections[i], sections[i + 1]);
+            let gap = z1 - z0;
             let slab = |t: f64| {
                 let u = 1.0 - t;
-                let q = t * t * (3.0 - 2.0 * t);
-                let rise =
-                    6.0 * t * u + lean[0] * u * (1.0 - 3.0 * t) - lean[1] * t * (2.0 - 3.0 * t);
-                3.0 * (h0 + q * (h1 - h0)).powi(2) * rise * (z1 - z0)
+                let half = h0 * (1.0 + 2.0 * t) * u * u
+                    + h1 * (3.0 - 2.0 * t) * t * t
+                    + gap * t * u * (slopes[i] * u - slopes[i + 1] * t);
+                let rise = 6.0 * t * u + rises[i] * u * (1.0 - 3.0 * t)
+                    - rises[i + 1] * t * (2.0 - 3.0 * t);
+                3.0 * half * half * rise * gap
             };
             let steps = 1000;
             for j in 0..steps {

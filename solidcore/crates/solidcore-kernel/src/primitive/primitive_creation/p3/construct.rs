@@ -98,7 +98,7 @@ use crate::sweep::skin_ends::{
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::skin_through_stack::{
-    skinned_surface_through_stack, stack_skin_is_wrong, stack_skins_cross, Stack, WALLS_CROSS,
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, Stack, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -829,7 +829,7 @@ enum ThroughStack {
 }
 
 /// The skins through sections on parallel planes in order, made so that they neither fold back
-/// nor turn inside out ([`skinned_surface_through_stack`]), where one of `surfaces`, the skins
+/// nor turn inside out ([`skinned_surfaces_through_stack`]), where one of `surfaces`, the skins
 /// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is. The walls lean at
 /// the sections as their neighbours have them, or, where that is wrong too, stand square there.
 fn through_stack(
@@ -861,10 +861,7 @@ fn through_stack(
         return Ok(ThroughStack::AsTheyAre);
     }
     for ease in [1.0, 0.0] {
-        let again = layer_curves
-            .iter()
-            .map(|curves| skinned_surface_through_stack(curves, &stack, ease, want_maps))
-            .collect::<Result<Vec<_>>>()?;
+        let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, want_maps)?;
         if !wrong(&again)? {
             return Ok(ThroughStack::Again(again));
         }

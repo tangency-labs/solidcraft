@@ -8,7 +8,7 @@
 //! sections' sizes overshoot, past zero too: the wall pinches to a point and goes on inside out.
 //!
 //! [`stack_skin_is_wrong`] finds both on contours of the skin at heights of the stack.
-//! [`skinned_surface_through_stack`] makes the skin that has neither: cubic Hermite pieces
+//! [`skinned_surfaces_through_stack`] makes the skin that has neither: cubic Hermite pieces
 //! between neighbouring sections, whose derivative at a section is the harmonic mean of the steps
 //! to its neighbours, with one pair of weights for the whole section. A contour of it is
 //! then the same combination of whole sections at every point (circles stay circles where the
@@ -665,8 +665,34 @@ fn eased(a: f64, b: f64) -> f64 {
     }
 }
 
-/// The skin through the closed `cross_sections` of `stack`, spaced by their planes' distances
-/// (this module's documentation): a U-cubic with every inner section's parameter a double knot.
+/// Sections made compatible for [`skinned_surfaces_through_stack`]: one wall of the loft.
+struct Layer {
+    /// The parameter of each section, and the gaps between them.
+    ts: Vec<f64>,
+    gaps: Vec<f64>,
+    /// Along the sections.
+    degree: usize,
+    knots: Vec<f64>,
+    rational: bool,
+    /// Every section's control points and weights.
+    rows: Vec<Vec<(Vec3, f64)>>,
+    /// The steps between sections over their gaps.
+    steps: Vec<Vec<(Vec3, f64)>>,
+    maps: Option<Vec<Option<KnotMap>>>,
+}
+
+/// How far a whole section moves within its plane: its farthest control point.
+fn sideways(stack: &Stack<'_>, d: &[(Vec3, f64)]) -> f64 {
+    d.iter()
+        .map(|(d, _)| (*d - stack.unit * stack.unit.dot(*d)).length())
+        .fold(0.0, f64::max)
+}
+
+/// The skins through the closed sections of `stack`, one for each of `layers` (the outer wall's
+/// sections, and those of each inner one), spaced by their planes' distances (this module's
+/// documentation): U-cubics with every inner section's parameter a double knot. All the walls
+/// lean and are spaced alike, by the farthest any of them moves: a slice of the loft is then one
+/// mix of its whole sections, so a bore that is a smaller copy of its block stays inside it.
 /// `ease` from 1 down to 0 scales the wall's lean at the sections; at 0 it meets every
 /// section square to its plane. The maps say where each section's knots went, as
 /// `skinned_surface_with_chord_ends` gives them.
@@ -675,12 +701,67 @@ fn eased(a: f64, b: f64) -> f64 {
 ///
 /// `InvalidInput` for other heights than one per section, in order, and those of making the
 /// sections compatible and of the surface.
-pub(crate) fn skinned_surface_through_stack(
-    cross_sections: &[BSplineCurve],
+pub(crate) fn skinned_surfaces_through_stack(
+    layers: &[Vec<BSplineCurve>],
     stack: &Stack<'_>,
     ease: f64,
     want_maps: bool,
-) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+) -> Result<Vec<(BSplineSurface, Option<Vec<Option<KnotMap>>>)>> {
+    let layers = layers
+        .iter()
+        .map(|sections| layer_of(sections, stack, want_maps))
+        .collect::<Result<Vec<_>>>()?;
+    let mut moves = vec![0.0_f64; stack.heights.len().saturating_sub(1)];
+    for layer in &layers {
+        for (most, step) in moves.iter_mut().zip(&layer.steps) {
+            *most = most.max(sideways(stack, step));
+        }
+    }
+    // How each inner section's derivative leans over the steps on either side, and by how much
+    // it is the longer.
+    let shares: Vec<f64> = moves
+        .iter()
+        .zip(moves.iter().skip(1))
+        .map(|(g, h)| if g + h > 0.0 { h / (g + h) } else { 0.5 })
+        .collect();
+    let inner: Vec<Vec<Vec<(Vec3, f64)>>> = layers
+        .iter()
+        .map(|layer| inner_slopes(&layer.steps, &shares))
+        .collect();
+    let longer: Vec<f64> = moves
+        .iter()
+        .zip(moves.iter().skip(1))
+        .enumerate()
+        .map(|(i, (g, h))| {
+            // Where the wall runs far sideways in a small gap and turns back at the section, it
+            // turns on a radius of the derivative squared over that run: a longer one rounds the
+            // rim. Up to 3 times a step's own derivative, a cubic between two values stays
+            // between them.
+            let steep = (g.max(*h) / stack.last.abs()).sqrt();
+            let slope = inner
+                .iter()
+                .filter_map(|slopes| slopes.get(i))
+                .map(|slope| sideways(stack, slope))
+                .fold(0.0, f64::max);
+            let lean = ease * slope / g.min(*h);
+            let most = if lean > 0.0 { 3.0 / lean } else { 3.0 };
+            let by = steep.min(most).min(MOST_ROUNDING);
+            if by > 1.0 {
+                by
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    layers
+        .into_iter()
+        .zip(&inner)
+        .map(|(layer, inner)| skin_of(layer, inner, &longer, stack, ease))
+        .collect()
+}
+
+/// The sections of one wall, made compatible.
+fn layer_of(cross_sections: &[BSplineCurve], stack: &Stack<'_>, want_maps: bool) -> Result<Layer> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let mut curves: Vec<Curve> = cross_sections
         .iter()
@@ -740,27 +821,55 @@ pub(crate) fn skinned_surface_through_stack(
                 .collect()
         })
         .collect();
-    let up = stack.unit * stack.last;
-    // How far a whole section moves within its plane: its farthest control point.
-    let sideways = |d: &[(Vec3, f64)]| {
-        d.iter()
-            .map(|(d, _)| (*d - stack.unit * stack.unit.dot(*d)).length())
-            .fold(0.0, f64::max)
-    };
-    let moves: Vec<f64> = steps.iter().map(|s| sideways(s)).collect();
-    let inner: Vec<Vec<(Vec3, f64)>> = steps
+    Ok(Layer {
+        ts,
+        gaps,
+        degree,
+        knots,
+        rational,
+        rows,
+        steps,
+        maps,
+    })
+}
+
+/// The derivatives at the inner sections, `shares` of the step before each and the rest of the
+/// one after.
+fn inner_slopes(steps: &[Vec<(Vec3, f64)>], shares: &[f64]) -> Vec<Vec<(Vec3, f64)>> {
+    steps
         .iter()
         .zip(steps.iter().skip(1))
-        .zip(moves.iter().zip(moves.iter().skip(1)))
-        .map(|((before, after), (g, h))| {
-            let share = if g + h > 0.0 { h / (g + h) } else { 0.5 };
+        .zip(shares)
+        .map(|((before, after), share)| {
             before
                 .iter()
                 .zip(after)
-                .map(|((d, v), (e, w))| (*d * share + *e * (1.0 - share), eased(*v, *w)))
+                .map(|((d, v), (e, w))| (*d * *share + *e * (1.0 - share), eased(*v, *w)))
                 .collect()
         })
-        .collect();
+        .collect()
+}
+
+/// The skin of one wall: `inner` its derivatives at the inner sections, each taken `longer`
+/// times as long.
+fn skin_of(
+    layer: Layer,
+    inner: &[Vec<(Vec3, f64)>],
+    longer: &[f64],
+    stack: &Stack<'_>,
+    ease: f64,
+) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+    let Layer {
+        ts,
+        gaps,
+        degree,
+        knots,
+        rational,
+        rows,
+        steps,
+        maps,
+    } = layer;
+    let up = stack.unit * stack.last;
     // An end's derivative: its piece bends one way, from the inner section's on.
     let end = |step: Option<&Vec<(Vec3, f64)>>, next: Option<&Vec<(Vec3, f64)>>| {
         let step = step.map_or(&[][..], Vec::as_slice);
@@ -778,15 +887,8 @@ pub(crate) fn skinned_surface_through_stack(
             .collect()
     };
     let mut slopes = vec![leaning(&end(steps.first(), inner.first()), 1.0)];
-    for (slope, (g, h)) in inner.iter().zip(moves.iter().zip(moves.iter().skip(1))) {
-        // Where the wall runs far sideways in a small gap and turns back at the section, it turns
-        // on a radius of the derivative squared over that run: a longer one rounds the rim.
-        // Up to 3 times a step's own derivative, a cubic between two values stays between them.
-        let steep = (g.max(*h) / stack.last.abs()).sqrt();
-        let lean = ease * sideways(slope) / g.min(*h);
-        let most = if lean > 0.0 { 3.0 / lean } else { 3.0 };
-        let by = steep.min(most).min(MOST_ROUNDING);
-        slopes.push(leaning(slope, if by > 1.0 { by } else { 1.0 }));
+    for (slope, by) in inner.iter().zip(longer) {
+        slopes.push(leaning(slope, *by));
     }
     slopes.push(leaning(&end(steps.last(), inner.last()), 1.0));
 
@@ -837,4 +939,61 @@ pub(crate) fn skinned_surface_through_stack(
     // (on its own knots: moved apart, two close ones along the sections would leave the end
     // sections' edges off the caps')
     Ok((BSplineSurface::keeping_knots(&skin), maps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The closed square of half side `half` about `(x, 0)` at height `z`.
+    fn square(x: f64, half: f64, z: f64) -> BSplineCurve {
+        let corners = [
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, -1.0),
+        ];
+        let points = corners
+            .iter()
+            .map(|(a, b)| CPoint::new(x + a * half, b * half, z, NOW))
+            .collect();
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+        BSplineCurve::from_gw_nurb(3, &Curve::new(points, 1, knots).unwrap())
+    }
+
+    /// The walls of a block of half side 10 on the planes z = 0, 5 and 10, and of a bore of half
+    /// side 4 whose middle lies at `x` on the middle plane: past 6 the bore runs out through the
+    /// block's side there, though each wall alone is a wall of a solid.
+    fn cross(x: f64) -> [bool; 3] {
+        let k = Kernel::new();
+        let stack = Stack {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            unit: Vec3::new(0.0, 0.0, 1.0),
+            last: 10.0,
+            heights: &[0.0, 0.5, 1.0],
+        };
+        let block = [0.0, 5.0, 10.0].map(|z| square(0.0, 10.0, z)).to_vec();
+        let bore = vec![
+            square(0.0, 4.0, 0.0),
+            square(x, 4.0, 5.0),
+            square(0.0, 4.0, 10.0),
+        ];
+        let skins = skinned_surfaces_through_stack(&[block, bore], &stack, 1.0, false).unwrap();
+        let walls: Vec<&BSplineSurface> = skins.iter().map(|(s, _)| s).collect();
+        let [a, b] = walls.as_slice() else {
+            panic!("two walls");
+        };
+        [
+            stack_skin_is_wrong(&k, a, &stack).unwrap(),
+            stack_skin_is_wrong(&k, b, &stack).unwrap(),
+            stack_skins_cross(&k, &walls, &stack).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn a_bore_that_runs_out_of_its_block_between_two_sections_crosses_it() {
+        assert_eq!(cross(5.0), [false, false, false]);
+        assert_eq!(cross(8.0), [false, false, true]);
+    }
 }
