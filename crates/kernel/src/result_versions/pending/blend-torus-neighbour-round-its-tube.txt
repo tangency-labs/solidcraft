@@ -1,1 +1,0 @@
-blend: a fillet that runs out onto a face beside a ring (a torus) fills it with the ring carried on round its own tube, as Offset Face now does (#36429)
