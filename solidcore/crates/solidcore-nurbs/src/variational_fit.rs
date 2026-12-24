@@ -327,8 +327,10 @@ struct Span {
 impl Axis {
     fn new(space: &Space) -> Result<Self> {
         let live = space.degree() + 1;
+        // On `[0, 1]`, where a domain far from nought does not round the nodes.
         let [a, b] = space.domain();
-        let length = b - a;
+        let knots = space.knots().iter().map(|t| (t - a) / (b - a)).collect();
+        let space = Space::new(space.degree(), knots)?;
         let mut spans = Vec::new();
         for ends in space.knots().windows(2) {
             let &[lo, hi] = ends else { continue };
@@ -340,14 +342,13 @@ impl Axis {
             let mut nodes = Vec::with_capacity(GAUSS_8.len());
             let mut products = vec![[0.0; 4]; live * live];
             for (node, weight) in GAUSS_8 {
-                let mut scale = (weight * half / length).sqrt();
+                let root = (weight * half).sqrt();
                 let mut at = [const { Vec::new() }; 4];
                 for (order, values) in at.iter_mut().enumerate() {
                     (first, *values) = space.basis(mid + half * node, order)?;
                     for x in values.iter_mut() {
-                        *x *= scale;
+                        *x *= root;
                     }
-                    scale *= length;
                     let pairs = values
                         .iter()
                         .flat_map(|x| values.iter().map(move |y| x * y));

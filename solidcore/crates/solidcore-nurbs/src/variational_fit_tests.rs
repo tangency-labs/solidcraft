@@ -590,6 +590,60 @@ fn the_patch_does_not_depend_on_how_it_is_written_down() {
     }
 }
 
+/// The energies' nodes lie between the knots even where numbers an eighth apart are neighbours.
+#[test]
+fn a_domain_far_from_nought_gives_the_same_patch() {
+    let on = |start: f64| {
+        let s = space(3, 2, [start, start + 1.0]);
+        let rows: Vec<Row> = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.5, 0.25]]
+            .iter()
+            .flat_map(|&[x, y]| {
+                let z = if x == 0.5 { 1.0 } else { 0.0 };
+                Row::position([start + x, start + y], [x, y, z])
+            })
+            .collect();
+        fit(&problem([&s, &s], &rows, &[])).unwrap()
+    };
+    let (near, far) = (on(0.0), on(1e15));
+    close(far.bending / near.bending, 1.0, 1e-12);
+    close(far.variation / near.variation, 1.0, 1e-12);
+    for (near, far) in near.net.iter().flatten().zip(far.net.iter().flatten()) {
+        close(*near, *far, 1e-12);
+    }
+}
+
+/// A row says the same when all of it is scaled, even to where its squares are nought or no
+/// longer numbers.
+#[test]
+fn a_scaled_row_is_the_same_row() {
+    let s = space(3, 3, UNIT);
+    let on = |scale: f64| {
+        let rows: Vec<Row> = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.6, 0.7]]
+            .iter()
+            .flat_map(|&[x, y]| Row::position([x, y], [x, y, x * x + y]))
+            .map(|row| Row {
+                on: row.on.map(|on| on.map(|c| c * scale)),
+                value: row.value * scale,
+                ..row
+            })
+            .collect();
+        fit(&Problem {
+            tolerance: 1e-9 * scale,
+            ..problem([&s, &s], &rows, &[])
+        })
+        .unwrap()
+    };
+    let one = on(1.0);
+    assert_eq!(one.rank, 12);
+    for scale in [1e-170, 1e-9, 1e170] {
+        let other = on(scale);
+        assert_eq!(other.rank, 12, "{scale:e}");
+        for (one, other) in one.net.iter().flatten().zip(other.net.iter().flatten()) {
+            close(*one, *other, 1e-12);
+        }
+    }
+}
+
 /// A net of 43 × 43, where a dense solver stops at 24 × 24, and one past the limit, which is
 /// refused from its counts.
 #[test]
@@ -719,7 +773,7 @@ fn problems_that_make_no_sense_are_refused() {
             ..first
         },
         Row {
-            on: [[1e300; 3]; 6],
+            on: [[f64::MAX; 3]; 6],
             ..first
         },
         first.soft(0.0),

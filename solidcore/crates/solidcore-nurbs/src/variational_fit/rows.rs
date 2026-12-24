@@ -218,7 +218,7 @@ impl LocalRow {
             entries.extend((point..).zip(on).filter(|(_, c)| *c != 0.0));
         }
         entries.sort_unstable_by_key(|(unknown, _)| *unknown);
-        let length = entries.iter().map(|(_, c)| c * c).sum::<f64>().sqrt();
+        let length = length(entries.iter().map(|(_, c)| *c));
         if !length.is_finite() {
             return Err(Refusal::Invalid("a row's coefficients are too large"));
         }
@@ -245,6 +245,16 @@ impl LocalRow {
         let at_centre = |&(unknown, c): &(usize, f64)| c * centre.get(unknown % 3).unwrap_or(&0.0);
         let there: f64 = self.entries.iter().map(at_centre).sum();
         share * (self.value - there) - self.times(x)
+    }
+}
+
+/// The length of a vector, whose squares may be too small or too large to be numbers.
+fn length(v: impl Iterator<Item = f64> + Clone) -> f64 {
+    let most = v.clone().fold(0.0, |most: f64, x| most.max(x.abs()));
+    if most > 0.0 {
+        most * v.map(|x| (x / most) * (x / most)).sum::<f64>().sqrt()
+    } else {
+        0.0
     }
 }
 
@@ -276,24 +286,26 @@ pub(super) fn determined(
     let mut gram = vec![vec![0.0; size]; size];
     let mut see = |on: &[[f64; 3]; 6], uv: [f64; 2]| {
         let (x, y) = ((uv[0] - mid_u) / half_u, (uv[1] - mid_v) / half_v);
+        let mut on = *on;
+        for (on, [du, dv]) in on.iter_mut().zip(ORDERS) {
+            *on = on.map(|c| c / (crate::powi(half_u, du as i32) * crate::powi(half_v, dv as i32)));
+        }
+        let length = length(on.iter().flatten().copied());
+        if length <= 0.0 {
+            return;
+        }
         let mut felt = vec![0.0; size];
-        let mut length = 0.0;
         for (on, [du, dv]) in on.iter().zip(ORDERS) {
-            let on =
-                on.map(|c| c / (crate::powi(half_u, du as i32) * crate::powi(half_v, dv as i32)));
-            length += on.iter().map(|c| c * c).sum::<f64>();
             for (felt, [a, b]) in felt.chunks_exact_mut(3).zip(&powers) {
                 let value = power(x, *a, du) * power(y, *b, dv);
                 for (felt, c) in felt.iter_mut().zip(on) {
-                    *felt += c * value;
+                    *felt += c / length * value;
                 }
             }
         }
-        if length > 0.0 {
-            for (row, a) in gram.iter_mut().zip(&felt) {
-                for (entry, b) in row.iter_mut().zip(&felt) {
-                    *entry += a * b / length;
-                }
+        for (row, a) in gram.iter_mut().zip(&felt) {
+            for (entry, b) in row.iter_mut().zip(&felt) {
+                *entry += a * b;
             }
         }
     };
