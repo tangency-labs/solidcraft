@@ -9,6 +9,8 @@
 //!   (#31806); a frame on one points at the feature the dimension sizes (a hole's centre).
 //! - A leader on a face ends at the point of it nearest the picked one, so it stays on the face when
 //!   a change moves it, makes it smaller or cuts a hole there.
+//! - An annotation whose leader ends behind the model is drawn dimmed. That is looked up once for a
+//!   view at rest; while the view turns, each stays as it was.
 //! - A lost reference is drawn at its last good place in the warning colour, with a ✕ (D26: shape,
 //!   never colour alone), and is never moved to other geometry.
 //! - A plane that can't be worked out any more (its construction plane was deleted) stays where it
@@ -21,6 +23,7 @@
 
 use cad_geom::det::DetMath;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -79,8 +82,9 @@ pub(crate) enum Kind {
 /// What an annotation's leader ends on.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum End {
-    /// A face, at `at`, with its normal there when it is known.
-    Face { at: Vec3, normal: Option<Vec3> },
+    /// A face, at `at`, with its normal there when it is known, and which face it is (its body's name
+    /// and its index there) when the model has it.
+    Face { at: Vec3, normal: Option<Vec3>, on: Option<(String, usize)> },
     /// An edge.
     Edge(Vec3),
     /// The feature a frame's size dimension measures.
@@ -212,7 +216,9 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
                     .find(|c| c.id == *constraint)
                     .and_then(|c| sketch.constraint_points(&c.kind).first().and_then(|i| sketch.point(*i)))
                     .map(|p| End::Measured(to_world(p))),
-                (ModelControls::Face { .. }, _) => end.map(|end| End::Face { at: end.at, normal: end.normal }),
+                (ModelControls::Face { face, .. }, _) => {
+                    end.map(|end| End::Face { at: end.at, normal: end.normal, on: end.face.map(|index| (face.body.clone(), index)) })
+                }
                 (ModelControls::Edge { .. }, _) => end.map(|end| End::Edge(end.at)),
             };
             let shown = !plane.hidden && frame.is_some();
@@ -290,8 +296,61 @@ pub(crate) fn screen_rect(app: &SolveApp, p: &Placed, proj: &Proj) -> Option<Rec
     Some(box_rect(p.kind, proj.to_screen(p.at)?, p.layout.size_mm, view_pixels_per_mm(app, proj)))
 }
 
-/// Draws the shown annotations over the model.
-pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+/// The annotations whose leader ends behind the model, as a view tile last looked them up.
+pub(crate) struct HiddenEnds {
+    /// What it was looked up for: these annotations, the world the view drew, and
+    /// [`crate::viewport::body_cover_key`].
+    placed: Arc<Vec<Placed>>,
+    world: Arc<ModelState>,
+    key: u64,
+    hidden: Arc<BTreeSet<u64>>,
+}
+
+/// The annotations of `placed` whose leader ends behind the model: on a face or an edge a body is in
+/// front of. Looked up again only when the view, the model or what is shown changed, and not while
+/// the view is `navigating`, so turning it casts no rays; it is looked up when the view rests.
+fn hidden_ends(app: &SolveApp, ctx: &egui::Context, proj: &Proj, placed: &Arc<Vec<Placed>>, navigating: bool) -> Arc<BTreeSet<u64>> {
+    let world = crate::open_meshing::shown_world(app);
+    let key = crate::viewport::body_cover_key(app, proj);
+    if let Ok(last) = app.viewport.leader_ends.lock()
+        && let Some(last) = last.as_ref().filter(|last| Arc::ptr_eq(&last.placed, placed) && Arc::ptr_eq(&last.world, &world))
+        && (navigating || last.key == key)
+    {
+        return last.hidden.clone();
+    }
+    if navigating {
+        return Arc::default();
+    }
+    #[cfg(test)]
+    app.viewport.leader_end_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Half a datum triangle's height: about what every sign reaches round the point it ends on.
+    let reach = (TRIANGLE_MM / 2.0) as f32 * view_pixels_per_mm(app, proj);
+    let mut known = true;
+    let mut hidden = BTreeSet::new();
+    for p in placed.iter() {
+        let (at, on) = match &p.end {
+            Some(End::Face { at, on, .. }) => (*at, on.as_ref().map(|(body, face)| (body.as_str(), *face))),
+            Some(End::Edge(at)) => (*at, None),
+            _ => continue,
+        };
+        match crate::viewport::sign_covered(app, proj, at, reach, on, Some(ctx)) {
+            Some(true) => {
+                hidden.insert(p.id);
+            }
+            Some(false) => {}
+            // Not known while a large body is still being indexed: shown until it is.
+            None => known = false,
+        }
+    }
+    let hidden = Arc::new(hidden);
+    if known && let Ok(mut last) = app.viewport.leader_ends.lock() {
+        *last = Some(HiddenEnds { placed: placed.clone(), world, key, hidden: hidden.clone() });
+    }
+    hidden
+}
+
+/// Draws the shown annotations over the model. `navigating`: the view is being turned or moved.
+pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: bool) {
     if app.session.doc.annotations.planes.is_empty() || crate::sketch_view::active_sketch(app).is_some() {
         return;
     }
@@ -299,6 +358,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // This tile's boxes replace what it drew before; the other tiles keep theirs.
     let tile = painter.clip_rect();
     DRAWN.with(|d| d.borrow_mut().retain(|(other, ..)| !other.intersects(tile)));
+    let hidden = hidden_ends(app, painter.ctx(), proj, &placed(app), navigating);
     // The one the GD&T tool edits gives way to the tool's own preview.
     let editing = crate::model_gdt::editing(app);
     let scale = view_pixels_per_mm(app, proj);
@@ -309,6 +369,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             continue;
         }
         let Some(rect) = screen_rect(app, p, proj) else { continue };
+        let fade = if hidden.contains(&p.id) { fade * HIDDEN_FADE } else { fade };
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
         DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(pad(scale)).intersect(tile))));
         crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
@@ -424,6 +485,9 @@ fn off_edge_on(proj: &Proj, normal: Vec3) -> Option<f64> {
     Some(cos.abs().min(1.0).det_asin().to_degrees())
 }
 
+/// How much of an annotation shows whose leader ends behind the model: as much as of a highlighted
+/// edge the model hides.
+const HIDDEN_FADE: f32 = 0.45;
 /// Within this angle of edge-on, a plane's annotations are gone.
 const FADE_GONE_DEG: f64 = 10.0;
 /// From this angle off edge-on, they show fully.

@@ -468,7 +468,7 @@ fn leader_end(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<End> {
             // Only a flat face can be seen edge-on.
             let world = crate::open_meshing::shown_world(app);
             let plane = world.body(body).and_then(|b| crate::viewport::cover_plane(b, *index));
-            Some(End::Face { at: clicked.unwrap_or(*point), normal: plane.map(|p| p.normal()) })
+            Some(End::Face { at: clicked.unwrap_or(*point), normal: plane.map(|p| p.normal()), on: None })
         }
         Sel::Edge { point, .. } => Some(End::Edge(clicked.unwrap_or(*point))),
         _ => None,
