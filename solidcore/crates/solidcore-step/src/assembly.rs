@@ -25,7 +25,7 @@
 //! outer loop runs counter-clockwise), and whether the face's side is that normal.
 
 use crate::vec::Vec3Geom as _;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
@@ -45,6 +45,7 @@ use solidcore::math::det;
 mod extend;
 mod exterior_voids;
 mod frames;
+mod inward;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
@@ -1584,9 +1585,8 @@ impl<'t> Assembly<'t> {
             ));
         }
         let mut parted = 0;
-        let mut sharing = BTreeSet::new();
         if matches!(kind, Kind::Surface | Kind::Model) {
-            (parted, sharing) = self.part_stacked_faces(&shells, &pcs, &face_forms)?;
+            parted = self.part_stacked_faces(&shells, &pcs, &face_forms)?;
             if parted > 0 {
                 notes.push(format!(
                     "{parted} edges shared by faces that lie on each other copied, so that each such face, or each closed shell with such a wall, has its own there and is separate along it"
@@ -1920,12 +1920,6 @@ impl<'t> Assembly<'t> {
                     }
                 }
             }
-        } else if kind == Kind::Model && parted > 0 {
-            let solids = stacked::turn_solids_outward(&mut brep, &sharing)?;
-            if solids > 0 {
-                flipped_shells = true;
-                notes.push(format!("{solids} closed shells turned outward: their faces faced inward"));
-            }
         }
         if reoriented || flipped_shells {
             // Face order is unchanged; shell sides also determine the edge/vertex walk.
@@ -2008,6 +2002,24 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
+        if kind == Kind::Model && parted > 0 {
+            let (solids, left) = inward::turn_solids_outward(&mut brep)?;
+            if solids > 0 {
+                // Face order is unchanged; shell sides also determine the edge/vertex walk.
+                let part = brep.canonical().map_err(|e| e.to_string())?;
+                if !edge_origin.is_empty() {
+                    edge_origin =
+                        part.edges.iter().map(|&e| edge_origin.get(e as usize).copied().ok_or("edge reference")).collect::<Result<_, _>>()?;
+                }
+                brep = part.brep;
+                notes.push(format!("{solids} closed shells turned outward: their faces faced inward"));
+            }
+            if left > 0 {
+                notes.push(format!(
+                    "{left} closed shells whose faces face inward left as written: whether each is a cavity or a solid was not found, so the volume may be wrong"
+                ));
+            }
+        }
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }

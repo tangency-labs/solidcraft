@@ -15,8 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve2, Shell};
+use solidcore_record::brep::Curve2;
 
 use super::{Assembly, BSurface, Bound, index};
 use crate::read::R;
@@ -31,60 +30,14 @@ struct Use {
     at: usize,
 }
 
-/// Turns each solid of `brep`, a surface model whose closed shells each bound one, outward where
-/// its faces face inward: the file may write it either way round, and one facing inward would be
-/// taken from the rest. An inward shell inside another one's box is a cavity and is left, unless
-/// it is one of the shells `sharing` a wall. Returns how many were turned.
-pub(super) fn turn_solids_outward(brep: &mut Brep, sharing: &BTreeSet<usize>) -> R<usize> {
-    let solids: Vec<usize> = brep.regions.iter().skip(1).filter(|r| !r.void).flat_map(|r| &r.shells).map(|&s| s as usize).collect();
-    let mut inward: Vec<usize> =
-        solids.iter().copied().filter(|&s| matches!(crate::kernel::shell_volume_positive_at_its_place(brep, s, false), Ok(false))).collect();
-    if inward.iter().any(|s| !sharing.contains(s)) {
-        let boxes: BTreeMap<usize, [[f64; 2]; 3]> = solids.iter().filter_map(|&s| Some((s, edge_box(brep, s)?))).collect();
-        inward.retain(|s| sharing.contains(s) || !boxes.get(s).is_some_and(|own| boxes.values().any(|other| lies_in(own, other))));
-    }
-    for &shell in &inward {
-        let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
-        for side in faces {
-            side.forward = !side.forward;
-        }
-    }
-    Ok(inward.len())
-}
-
-/// The box round the edges of shell `shell` of `brep`, low and high along x, y and z; `None` where
-/// an edge has no certified range.
-fn edge_box(brep: &Brep, shell: usize) -> Option<[[f64; 2]; 3]> {
-    let Some(Shell::Faces { faces, .. }) = brep.shells.get(shell) else { return None };
-    let own: BTreeSet<u32> = faces.iter().map(|f| f.face).collect();
-    let mut out = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
-    for edge in brep.edges.iter().filter(|e| e.uses.iter().any(|u| own.contains(&u.face))) {
-        for (range, axis) in out.iter_mut().zip([Vec3::X, Vec3::Y, Vec3::Z]) {
-            let on = crate::kernel::curve_axis_range(edge.parameters(), edge.interval, Vec3::ZERO, axis)?;
-            *range = [range[0].min(on.lo), range[1].max(on.hi)];
-        }
-    }
-    Some(out)
-}
-
-/// Whether the box `own` lies inside `other`, clear of its sides.
-fn lies_in(own: &[[f64; 2]; 3], other: &[[f64; 2]; 3]) -> bool {
-    own.iter().zip(other).all(|(a, b)| b[0] < a[0] && a[1] < b[1])
-}
-
 impl Assembly<'_> {
     /// Gives each face that lies on another along an edge of three or more uses an edge of its
     /// own there, and each closed shell one for its two faces ([`self`]). `pcs` and `forms` are
-    /// the faces' pcurves and forms. Returns how many edges were added, and which closed shells
-    /// share a wall. An edge whose uses have an order is left as it is, and so is one that
-    /// has none for another reason, or one of a shell of `shells` that is closed without the faces
-    /// lying on it: the read then refuses it by that reason.
-    pub(super) fn part_stacked_faces(
-        &mut self,
-        shells: &[Vec<(u32, bool)>],
-        pcs: &[Vec<Vec<Curve2>>],
-        forms: &[Option<BSurface>],
-    ) -> R<(usize, BTreeSet<usize>)> {
+    /// the faces' pcurves and forms. Returns how many edges were added. An edge whose uses have an
+    /// order is left as it is, and so is one that has none for another reason, or one of a shell of
+    /// `shells` that is closed without the faces lying on it: the read then refuses it by that
+    /// reason.
+    pub(super) fn part_stacked_faces(&mut self, shells: &[Vec<(u32, bool)>], pcs: &[Vec<Vec<Curve2>>], forms: &[Option<BSurface>]) -> R<usize> {
         let mut uses: BTreeMap<u32, Vec<Use>> = BTreeMap::new();
         for (face, f) in self.faces.iter().enumerate() {
             let mut curves = 0;
@@ -103,7 +56,6 @@ impl Assembly<'_> {
         // the edges to copy, each with the two uses a closed shell has of it
         let mut whole = Vec::new();
         let mut parted = Vec::new();
-        let mut sharing = BTreeSet::new();
         for (e, mut uses) in uses {
             if uses.len() <= 2 || self.ordered(e, &uses, pcs, forms)? {
                 continue;
@@ -115,9 +67,6 @@ impl Assembly<'_> {
                 }
             }
             of.retain(|_, own| own.len() == 2);
-            if of.len() > 1 {
-                sharing.extend(of.keys().copied());
-            }
             if !of.is_empty() {
                 uses.retain(|u| !closed.get(&u.face).is_some_and(|k| of.contains_key(k)));
                 // where no other face has the edge, the first shell keeps it
@@ -161,7 +110,7 @@ impl Assembly<'_> {
                 es.get_mut(u.at).ok_or("edge reference")?.0 = own;
             }
         }
-        Ok((added, sharing))
+        Ok(added)
     }
 
     /// Whether the faces of `uses` have an order round the edge `e`.
