@@ -1,1 +1,1 @@
-blend: a smooth variable fillet is split at no knot of its fitted radius law, where rounding was taken for a corner (#39228)
+blend: a smooth variable fillet is built in one piece, and split at the knots of its fitted radius law only where it does not build whole (#39228)
