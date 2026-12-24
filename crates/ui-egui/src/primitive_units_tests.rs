@@ -1901,3 +1901,28 @@ fn a_coil_height_measure_switch_keeps_each_measures_own_height() {
     assert_eq!(height(&h), Some(json!("26 mm")), "and Overall's own again");
     assert_eq!(sent(&h)["height_measure"], "overall");
 }
+
+/// #38118: features saved by 0.70.0 with `1 100 mm` (100 mm) and the like open in their dialogs, and
+/// OK without a change keeps the text and the part, for a box, a hole and a Tab and Slot.
+#[test]
+fn ok_keeps_the_values_a_saved_design_has_with_a_thousands_separator() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/thousands-separator-0.70.0.sc");
+    let mut h = design("mm");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.frames(3);
+    let before = volume(&mut h.app.session);
+    for (name, texts) in [("Block", &["1 100 mm"][..]), ("Hole", &["1 050 mm"]), ("Joints", &["1 020 mm", "1 007"])] {
+        let id = h.app.session.doc.features.iter().find(|f| f.name == name).unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(3);
+        assert!(h.app.dialog.is_some(), "{name} opens in its dialog");
+        ok(&mut h);
+        assert!(h.app.dialog.is_none(), "{name}: OK closes the dialog");
+        let kept = serde_json::to_string(&h.app.session.doc.feature(id).unwrap().kind).unwrap();
+        for text in texts {
+            assert!(kept.contains(text), "{name} keeps `{text}`: {kept}");
+        }
+        let after = volume(&mut h.app.session);
+        assert!((after - before).abs() <= 1e-9 * before, "{name}: {after} mm³, was {before} mm³");
+    }
+}
