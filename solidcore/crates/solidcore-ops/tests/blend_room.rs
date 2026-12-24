@@ -3204,6 +3204,59 @@ fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
     }
 }
 
+/// A boss square on the strip whose chamfers swallow it (#36570): the strip's own constructions
+/// cut it loose too, and keep it standing instead of refusing the part. With the strip's end edge
+/// and without it, the boss adds what stands outside the strip, `pi r^2 4.963`, and the column
+/// under it down to the chamfers' planes, 0.078741 (from the disc's chords, each times the depth
+/// of the nearer chamfer there, `(d - e) tan(pi/8)` at `e` in from the strip's edge).
+#[test]
+fn a_boss_on_a_strip_its_chamfers_swallow_stays_joined() {
+    all_fixes();
+    let (c, d, r) = (0.8, 0.721, 0.4223);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let outline = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (c, 20.0),
+        (0.0, 20.0 - c),
+    ];
+    for ends in [0, 1] {
+        let [plain, with_boss] = [false, true].map(|boss| {
+            let mut b = prism(&outline, 30.0);
+            if boss {
+                let boss = placed(
+                    make_cylinder([0.0; 3], r, 5.363).unwrap(),
+                    [0.6431033113719351, 19.2774178864227, 6.889],
+                    [-s, s, 0.0],
+                );
+                b = with_tool(b, boss, BooleanOp::Union);
+            }
+            let edges = [
+                edge_at(&b, [c, 20.0, 28.5]),
+                edge_at(&b, [0.0, 20.0 - c, 28.5]),
+                edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 30.0]),
+            ];
+            let edges = &edges[..2 + ends];
+            let sizes = [d; 3];
+            blend(
+                &b,
+                Blend::Chamfer,
+                edges,
+                &sizes[..2 + ends],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(b.solid_count().unwrap(), 1, "ends {ends}, boss {boss}");
+            b.volume(1e-12).unwrap()
+        });
+        let added = with_boss - plain;
+        assert!((added - 2.859326).abs() < 2e-6, "ends {ends}: {added}");
+    }
+}
+
 /// The strip's end edges chamfered with its two long edges, the chamfers wider than the strip
 /// (#36478, found in review): the two long ones take the end edges away, so all are cut from the
 /// part as it was. The volume is the section's area summed over the height: the square less the
