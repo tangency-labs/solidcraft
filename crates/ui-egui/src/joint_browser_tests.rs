@@ -1648,6 +1648,7 @@ fn a_datum_stays_on_its_face_when_a_change_moves_it() {
 /// dimension keeps its arrow to the hole's centre.
 #[test]
 fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
+    use solidcraft_engine::geom::prelude::*;
     let (mut h, _) = plate_with_a_front_plane();
     let hole = json!({"base": [40, 20, 0], "axis": [0, 0, 1], "diameter": 20, "height": "height", "operation": "cut", "targets": ["Plate"]});
     h.app.run("solid.cylinder", hole).unwrap();
