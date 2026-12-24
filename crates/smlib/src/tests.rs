@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 26] = [
+const NO_KERNEL: &[&str] = &[
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -238,6 +238,7 @@ const ANSWERING: &[&str] = &[
     "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
+    "trim_faces_by_curves",
     "stitch",
     "stitch_at_requested_tolerance",
     "stitch_uncovered",
@@ -247,11 +248,13 @@ const ANSWERING: &[&str] = &[
     "turns_sharply",
     "classify_point",
     "classify_points",
+    "refuting_point",
     "mass_properties",
     "clearly_encloses_volume",
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
+    "curve_face_side_gap_bound",
     "area",
     "is_manifold_solid",
     "tagged",
@@ -439,6 +442,7 @@ fn every_entry_point_answers() {
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
+    says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
@@ -451,12 +455,17 @@ fn every_entry_point_answers() {
     assert!(sheet.turns_sharply(f64::NAN).is_err());
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
+    says(
+        "refuting_point",
+        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]]),
+    );
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());
     says("bounds", a.bounds());
     says("edge_face_distance", a.edge_face_distance(0, 0));
     let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
     says("curve_face_gap_bound", a.curve_face_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
+    says("curve_face_side_gap_bound", a.curve_face_side_gap_bound(&spline, [0.0, 1.0], 0, 1e-3));
     says("area", a.area(1e-6));
     says("is_manifold_solid", a.is_manifold_solid());
     says("history", says("tagged", a.tagged(0)).unwrap().history());
