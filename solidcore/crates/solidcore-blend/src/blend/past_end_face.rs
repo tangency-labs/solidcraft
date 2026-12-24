@@ -182,18 +182,15 @@ pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<Option<PastEnd
         let Some(plane @ Implicit::Plane { .. }) = exact_implicit_of(k, b, flat)? else {
             return Ok(None);
         };
-        match &level {
-            Some((other, _)) => {
-                if !same_implicit(other, &plane, (size * SQUARE).max(1e-9), size) {
-                    return Ok(None);
-                }
+        if let Some((other, _)) = &level {
+            if !same_implicit(other, &plane, (size * SQUARE).max(1e-9), size) {
+                return Ok(None);
             }
-            None => {
-                let Some(behind) = material(k, b, flat, foot, &corners, reach)? else {
-                    return Ok(None);
-                };
-                level = Some((plane, behind));
-            }
+        } else {
+            let Some(behind) = material(k, b, flat, foot, &corners, reach)? else {
+                return Ok(None);
+            };
+            level = Some((plane, behind));
         }
         let Some(material) = material(k, b, wall, foot, &corners, reach)? else {
             return Ok(None);
