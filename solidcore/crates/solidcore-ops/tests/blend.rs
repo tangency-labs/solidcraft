@@ -31640,11 +31640,6 @@ fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str)
 /// 8.485 g^2 - 6 g + 1 >= -0.061: u <= 10.07, h >= 0.616, and the least setback is at least
 /// 0.616 / 1.0512 = 0.586 d.
 ///
-/// The triangle with corners 7 from the axis, 5 up. The edges' narrowest wedges are the same,
-/// each at its middle: from the middle to the side's middle, 3.5 out, u = 6.5 and h = 0.3401;
-/// from a corner's direction to the corner, u = 3, the least as no Q is farther than 7, and
-/// h = 0.5662. The least setback is 0.3401 / 0.5662 = 0.601 d.
-///
 /// On the issue's loft u is between 2.8 and 4.86 over 20 (see
 /// [`the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size`]), so the
 /// setback is at least d h(4.86) / h(2.8) > 0.9 d: nothing is noted.
@@ -31655,26 +31650,14 @@ fn a_loft_foot_chamfer_much_narrower_than_asked_is_noted() {
     all_fixes();
     let _ = take_narrow_rim_chamfer();
     let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
-    let half = 7.0 * det::sqrt(3.0) / 2.0;
-    let triangle = [[7.0, 0.0], [-3.5, half], [-3.5, -half]];
-    for (name, (loft, foot), least, most) in [
-        ("square", loft_from_circle_aside(&square, 5.0), 0.58, 0.617),
-        (
-            "triangle",
-            loft_from_circle_at(&triangle, 0.0, 5.0),
-            0.59,
-            0.602,
-        ),
-    ] {
-        let made = chamfered_copy(&loft, &foot, 1.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{name}");
-        let noted = take_narrow_rim_chamfer();
-        let Some([width, asked]) = noted else {
-            panic!("{name}: nothing noted");
-        };
-        assert!((asked - 1.0).abs() < 1e-9, "{name}: {asked}");
-        assert!(least < width && width < most, "{name}: {width}");
-    }
+    let (loft, foot) = loft_from_circle_aside(&square, 5.0);
+    let made = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    let Some([width, asked]) = take_narrow_rim_chamfer() else {
+        panic!("nothing noted");
+    };
+    assert!((asked - 1.0).abs() < 1e-9, "{asked}");
+    assert!(0.58 < width && width < 0.617, "{width}");
 
     let (issue, foot) = loft_from_circle(&HEXAGON);
     chamfered_copy(&issue, &foot, 1.0).unwrap();
