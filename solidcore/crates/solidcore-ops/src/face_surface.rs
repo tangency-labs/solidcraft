@@ -493,6 +493,74 @@ pub fn analytic_on_written_form(
     }
 }
 
+/// Whether `surface` passes the kernel's own check of a surface and its base classes
+/// (`Surface::assert_valid`), the one a body's check makes of each of its faces: for a reader that
+/// can choose between two surfaces for a face, before it takes one the body's check would refuse.
+///
+/// # Errors
+/// The kernel's: those of the evaluations the check makes, a cancellation.
+pub fn passes_its_own_check(
+    k: &Kernel,
+    surface: &solidcore::surface::surface::Surface,
+) -> solidcore::Result<bool> {
+    surface.assert_valid(k, None, 0, solidcore::geom::assert_array::ObjectKey(1))
+}
+
+/// Whether face `f` of `b` passes the tests a body's check makes of it at a periodic surface's
+/// seam (`SmFace::Test` 29, 31 and 36): for a reader that can choose between two surfaces for a
+/// face that is already in its body.
+///
+/// # Errors
+/// The kernel's: those of the seam's classification that the check does not ignore, a cancellation.
+pub fn passes_its_seam_tests(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    Ok(solidcore::topology::face::p4::face_seam_problem(k, b, f)?.is_clear())
+}
+
+/// Whether every edge of face `f` of `b` lies on the face's surface within the edge's tolerance, by
+/// the gap a body's check measures (`SmBrep::Test` 4, "Edge/Surface gap"): for the same reader.
+///
+/// # Errors
+/// The kernel's: those of the face's edge uses and of the gap's calculation, a cancellation.
+pub fn its_edges_lie_on_it(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    use solidcore::topology::{edge, edgeuse::p1 as edgeuse, face::p2 as face};
+    let Some(faceuse) = face::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    for eu in edgeuse::faceuse_edgeuses(b, faceuse, false, None)? {
+        let Some(e) = edgeuse::edge(b, eu)? else {
+            continue;
+        };
+        let tolerance = edge::tolerance(b, e)?;
+        if edgeuse::max_edge_face_gap(k, b, eu, false)?.is_some_and(|gap| gap.gap_3d > tolerance) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
+/// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
+/// writes the same form again and the next read finds the same cone: the kernel's
+/// `found_cone_on_form`. `None` for another surface, or where the cone does not so evaluate.
+///
+/// # Errors
+/// The kernel's: those of the form's knots and of the evaluations, a cancellation.
+pub fn found_cone_on_form(
+    k: &Kernel,
+    found: &solidcore::surface::surface::Surface,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    solidcore::surface::implicit::found_cone_on_form(k, found, form)
+}
+
 /// A sphere, cone, torus, cylinder or plane given by its numbers, as a reader's label names it.
 pub use solidcore::surface::implicit::AnalyticSupport;
 

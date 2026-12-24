@@ -20,7 +20,7 @@ use crate::nurbs::math::NOW;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
-use crate::topology::brep::p2::{replace_surface, ArenaNotifyState, OldSurface};
+use crate::topology::brep::p2::{replace_surface, with_reused_arena_env, OldSurface};
 use crate::topology::{Brep, FaceId};
 
 /// How far the plane's domain reaches past the wall's control net, as a fraction of its size.
@@ -42,7 +42,7 @@ const FLAT_SHARE: f64 = 0.01;
 /// taking the plane moves it by no more. A skin's edges are its walls' boundary curves, on the
 /// B-spline, so they lie within that hundredth of the tolerance of the plane: far inside their
 /// tolerance (the skin is checked after, in the tests).
-fn wall_flatness(tol: f64) -> f64 {
+pub(crate) fn wall_flatness(tol: f64) -> f64 {
     let share = tol * FLAT_SHARE;
     if share.is_finite() && share > 0.0 {
         share
@@ -56,35 +56,81 @@ fn wall_flatness(tol: f64) -> f64 {
 /// no clear side, or whose replacement fails is left as it was (the replacement is rolled back):
 /// a skin that builds never fails here. Returns the faces made planes.
 ///
+/// The whole pass runs on one snapshot of `b` (not upstream, #32999): a snapshot copies the
+/// whole B-rep, so one taken for each face made a skin of `n` flat walls cost `n` copies of
+/// `n` faces (a loft through two zigzags of 800 lines spent 1.3 s here). When every flat face
+/// is replaced, that is the result, the same one face-by-face rollbacks keep, since each
+/// replacement then runs on the same B-rep. When one fails, the snapshot is put back and the
+/// faces are replaced again one at a time, each rolled back on its own failure
+/// ([`flat_walls_one_by_one`]), as before. Each replacement notifies through the kernel's
+/// reused records ([`with_reused_arena_env`]), not a record for every object of `b` made
+/// again for each face.
+///
 /// # Errors
 ///
-/// Those of [`Brep::with_rollback`]'s snapshot only.
-pub fn flat_walls_as_planes(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<Vec<FaceId>> {
+/// Those of [`Brep::snapshot`] only.
+pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<Vec<FaceId>> {
     let flat = wall_flatness(b.tolerance());
+    let planes: Vec<(FaceId, Surface)> = faces
+        .iter()
+        .filter_map(|&f| Some((f, wall_plane(k, b, f, flat)?)))
+        .collect();
+    if planes.is_empty() {
+        return Ok(Vec::new());
+    }
+    k.work_counters.add_flat_wall_snapshot();
+    let all = b.with_rollback(
+        |b| {
+            let mut made = Vec::new();
+            for (f, plane) in &planes {
+                replace_wall(k, b, *f, plane.clone())?;
+                made.push(*f);
+            }
+            Ok(made)
+        },
+        Result::is_ok,
+    );
+    match all {
+        Ok(made) => Ok(made),
+        Err(_) => Ok(flat_walls_one_by_one(k, b, planes)),
+    }
+}
+
+/// [`flat_walls_as_planes`] one face at a time: each replacement on its own snapshot, rolled
+/// back when it fails.
+fn flat_walls_one_by_one(
+    k: &mut Kernel,
+    b: &mut Brep,
+    planes: Vec<(FaceId, Surface)>,
+) -> Vec<FaceId> {
     let mut made = Vec::new();
-    for &f in faces {
-        let Some(plane) = b
-            .face(f)
-            .ok()
-            .and_then(|face| face.surface.as_ref())
-            .and_then(|s| flat_spline_plane_within(k, s, flat).or_else(|| flat_spline_plane(k, s)))
-        else {
-            continue;
-        };
-        let replaced = b.with_rollback(
-            |b| {
-                let mut state = ArenaNotifyState::new(b);
-                let mut env = state.env(None);
-                let face_ref = (env.key_of)(EntityRef::Face(f));
-                replace_surface(k, b, &mut env, f, plane, face_ref, OldSurface::Delete, true)
-            },
-            Result::is_ok,
-        );
-        if replaced.is_ok() {
+    for (f, plane) in planes {
+        k.work_counters.add_flat_wall_snapshot();
+        if b.with_rollback(|b| replace_wall(k, b, f, plane), Result::is_ok)
+            .is_ok()
+        {
             made.push(f);
         }
     }
-    Ok(made)
+    made
+}
+
+/// The plane face `f` of `b` lies in, when its surface is a flat B-spline within `flat`
+/// ([`flat_spline_plane_within`], else [`flat_spline_plane`]).
+fn wall_plane(k: &Kernel, b: &Brep, f: FaceId, flat: f64) -> Option<Surface> {
+    b.face(f)
+        .ok()
+        .and_then(|face| face.surface.as_ref())
+        .and_then(|s| flat_spline_plane_within(k, s, flat).or_else(|| flat_spline_plane(k, s)))
+}
+
+/// Face `f` of `b` given the surface `plane`, its old surface deleted and its UV trims made from
+/// its edges ([`replace_surface`]), notifying through the kernel's reused records.
+fn replace_wall(k: &mut Kernel, b: &mut Brep, f: FaceId, plane: Surface) -> Result<()> {
+    with_reused_arena_env(k, b, |k, b, env| {
+        let face_ref = (env.key_of)(EntityRef::Face(f));
+        replace_surface(k, b, env, f, plane, face_ref, OldSurface::Delete, true).map(|_| ())
+    })
 }
 
 /// The plane's axes in `frame` with its natural normal (x × y) the way `normal` points (the
@@ -168,7 +214,8 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
                 return Ok(true);
             }
             let next = loop_edges.get((idx + 1) % n.max(1));
-            if next.is_some_and(|nx| nx.edge == le.edge) {
+            // (a loop of one closed edge, a circle, has no next one: it is not a spike)
+            if n > 1 && next.is_some_and(|nx| nx.edge == le.edge) {
                 // Consecutive traversal of the same edge is a zero-area spike/fin
                 // (e.g. a folded lobe collapsed onto one edge by stitching).
                 return Ok(true);
@@ -285,64 +332,67 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
     Ok(false)
 }
 
-/// Refuses a skinned side face that is proved to fold or cross itself (a self-crossing
-/// planar boundary loop after flattening, or a B-spline face whose normal reverses over its
-/// parameter box) with [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`].
+/// Refuses a skinned side face that is proved to fold or cross itself ([`skin_face_folds`]) with
+/// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`]. A check that fails proves
+/// nothing, so the face is kept.
 ///
 /// # Errors
 ///
 /// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`] when a fold or
-/// self-crossing is proved; cancellation or topology/surface query errors.
+/// self-crossing is proved; cancellation.
 pub fn check_skin_face_unfolded(k: &Kernel, b: &Brep, face: FaceId) -> Result<()> {
     use solidcore_kernel::error::sweep::SweepFailure;
     use solidcore_kernel::error::SolidError;
+
+    match skin_face_folds(k, b, face) {
+        Ok(true) => Err(SolidError::sweep(
+            OP_UNFOLDED,
+            SweepFailure::LoftWallsFold { section: 0 },
+        )),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(false) | Err(_) => Ok(()),
+    }
+}
+
+/// Whether a skinned side face is proved to fold or cross itself: a self-crossing planar
+/// boundary loop after flattening, or a B-spline face whose normal reverses over its parameter
+/// box.
+///
+/// # Errors
+///
+/// Cancellation; topology or surface query errors.
+fn skin_face_folds(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
     use solidcore_kernel::offset::construction::sheets::surface_folds;
 
-    let Ok(f) = b.face(face) else {
-        return Ok(());
-    };
-    let Some(surface) = f.surface.as_ref() else {
-        return Ok(());
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(false);
     };
     match surface.kind() {
-        SurfaceKind::Plane(_) => {
-            if planar_face_edges_cross(k, b, face)? {
-                return Err(SolidError::sweep(
-                    OP_UNFOLDED,
-                    SweepFailure::LoftWallsFold { section: 0 },
-                ));
-            }
-        }
+        SurfaceKind::Plane(_) => planar_face_edges_cross(k, b, face),
         SurfaceKind::BSpline(bs) => {
             let Some(nurb) = bs.gw_nurb() else {
-                return Ok(());
+                return Ok(false);
             };
             let dom = solidcore_kernel::topology::face::p2::uv_domain(b, face)?;
             let (u0, u1, v0, v1) = (dom.u_min(), dom.u_max(), dom.v_min(), dom.v_max());
             let (du, dv) = (u1 - u0, v1 - v0);
             if !(du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0) {
-                return Ok(());
+                return Ok(false);
             }
             let plane_normal = surface
                 .is_planar(k, b.tolerance())
                 .ok()
                 .filter(|p| p.is_planar)
                 .and_then(|p| p.normal.unitize().ok());
-            if surface_folds(k, nurb, Some([u0, u1, v0, v1]), plane_normal)? {
-                return Err(SolidError::sweep(
-                    OP_UNFOLDED,
-                    SweepFailure::LoftWallsFold { section: 0 },
-                ));
-            }
+            surface_folds(k, nurb, Some([u0, u1, v0, v1]), plane_normal)
         }
-        _ => {}
+        _ => Ok(false),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::axes;
+    use super::{axes, check_skin_face_unfolded};
     use crate::blend::fillet_cliff_overflow::PlaneFrame;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
@@ -350,7 +400,8 @@ mod tests {
     use crate::math::det;
     use crate::math::Point3;
     use crate::math::Vec3;
-    use crate::primitive::api_curves::{create_arc, create_line_segment};
+    use crate::primitive::api_curves::{create_arc, create_circle, create_line_segment};
+    use crate::primitive::api_trim_ops::create_planar_faces;
     use crate::surface::surface::p2::SurfaceKind;
     use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
     use crate::topology::brep::validation::{check_brep, CheckLevel};
@@ -436,6 +487,58 @@ mod tests {
         ((v - want) / want).abs() < 1e-6
     }
 
+    /// A ruled skin between two open zigzags of `n` lines (pitch 0.5, height 1, 30 apart, as
+    /// the loft in #32999): every wall is flat, so every wall is a plane, and the pass making
+    /// them planes takes one snapshot of the B-rep for all of them. One for each wall made a
+    /// loft of 800 lines copy the whole B-rep 800 times (1.3 s of its 1.5 s).
+    #[test]
+    fn a_skin_of_many_flat_walls_makes_them_planes_on_one_snapshot() {
+        let n = 40;
+        let zigzag = |z: f64| -> Vec<Curve> {
+            (0..n)
+                .map(|i| {
+                    let x = |j: usize| 0.5 * j as f64;
+                    let y = |j: usize| (j % 2) as f64;
+                    line([x(i), y(i), z], [x(i + 1), y(i + 1), z])
+                })
+                .collect()
+        };
+        let sections = [zigzag(0.0), zigzag(30.0)];
+        let mut k = Kernel::default();
+        let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
+        let refs: Vec<Option<&Curve>> = sections.iter().flatten().map(Some).collect();
+        let before = k.work_counters.flat_wall_snapshots();
+        let SkinPrimitive {
+            mut brep,
+            side_faces,
+            ..
+        } = create_skin_primitive(&mut k, &counts, &refs, 1, false).expect("skin");
+        assert_eq!(
+            k.work_counters.flat_wall_snapshots() - before,
+            1,
+            "snapshots"
+        );
+        assert_eq!(side_faces.len(), n, "walls");
+        for f in side_faces {
+            let surface = brep
+                .face(f)
+                .expect("face")
+                .surface
+                .as_ref()
+                .expect("surface");
+            assert!(
+                matches!(surface.kind(), SurfaceKind::Plane(_)),
+                "wall {f:?}"
+            );
+        }
+        let check = check_brep(&mut k, &mut brep, CheckLevel::Level2).expect("check");
+        let failures: Vec<_> = check.failures().collect();
+        assert!(
+            failures.is_empty(),
+            "the skin fails the check: {failures:?}"
+        );
+    }
+
     /// Three squares whose corners line up (half sides 55, 77.5, 100 at z 0, 60, 120): the
     /// quadratic skin's four walls are flat, so they are planes; the solid is the frustum.
     #[test]
@@ -465,6 +568,26 @@ mod tests {
         let (planes, splines, volume) = skin(&sections, 1);
         assert_eq!((planes, splines), (3, 1));
         assert!(near(volume, want), "{volume} vs {want}");
+    }
+
+    /// A flat face bounded by one closed edge, a circle, does not cross itself: the edge has no next
+    /// one to run back along.
+    #[test]
+    fn a_flat_face_in_one_closed_edge_does_not_fold() {
+        let mut k = Kernel::default();
+        let circle = create_circle(Point3::new(0.0, 0.0, 0.0), 5.0).expect("circle");
+        let brep = create_planar_faces(&mut k, &[Curve::from(circle)]).expect("disc");
+        let faces = brep.face_list().to_vec();
+        assert_eq!(faces.len(), 1);
+        for f in faces {
+            let loops = &brep.face(f).expect("face").loops;
+            let edges: Vec<usize> = loops
+                .iter()
+                .map(|&l| brep.loop_(l).expect("loop").edges.len())
+                .collect();
+            assert_eq!(edges, [1], "one closed edge");
+            check_skin_face_unfolded(&k, &brep, f).expect("no fold");
+        }
     }
 
     /// The squares in line run clockwise: the walls' B-splines face the other way, and each is

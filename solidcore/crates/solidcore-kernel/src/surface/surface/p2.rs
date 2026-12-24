@@ -798,11 +798,36 @@ impl Surface {
         // These stored variants own no nested geometry when no definition is retained.
         // Preserve the depth-limit error
         // through the general walker, but avoid its stack allocation for leaves.
-        if initial_depth <= MAX_GEOMETRY_NESTING
-            && self.definition.is_none()
-            && matches!(&self.kind, SurfaceKind::BSpline(_) | SurfaceKind::Plane(_))
-        {
-            return Ok(());
+        if initial_depth <= MAX_GEOMETRY_NESTING && self.definition.is_none() {
+            use crate::curve::curve::CurveKind;
+            let is_leaf_curve = |c: &Curve| {
+                matches!(
+                    c.kind(),
+                    CurveKind::BSpline(_)
+                        | CurveKind::Hermite(_)
+                        | CurveKind::Hyperbola(_)
+                        | CurveKind::Conic(_)
+                        | CurveKind::Line(_)
+                        | CurveKind::Ellipse(_)
+                        | CurveKind::Parabola(_)
+                )
+            };
+            let gen_leaf = |gen: Option<&Curve>| match gen {
+                None => true,
+                Some(c) => initial_depth < MAX_GEOMETRY_NESTING && is_leaf_curve(c),
+            };
+            let is_shallow_leaf = match &self.kind {
+                SurfaceKind::BSpline(_) | SurfaceKind::BallPatch(_) | SurfaceKind::Plane(_) => true,
+                SurfaceKind::Cone(s) => gen_leaf(s.rev().gen_curve()),
+                SurfaceKind::Sphere(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::Torus(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::SurfOfRevolution(s) => gen_leaf(s.gen_curve()),
+                SurfaceKind::SurfOfExtrusion(s) => gen_leaf(s.gen_curve()),
+                _ => false,
+            };
+            if is_shallow_leaf {
+                return Ok(());
+            }
         }
         check_geometry_nesting(
             NestedGeometry::Surface(self),
@@ -1105,6 +1130,7 @@ impl Surface {
                 base: s.base().clone_for_evaluation(depth + 1)?,
                 radius: s.radius,
                 inside_out: s.inside_out,
+                latitude_from_axis: s.latitude_from_axis,
             })),
             SurfaceKind::Torus(s) => SurfaceKind::Torus(Box::new(Torus {
                 base: s.base().clone_for_evaluation(depth + 1)?,
@@ -2790,6 +2816,217 @@ impl Surface {
             SurfaceKind::Plane(s) => Some(s.first_partials(uv)),
             _ => None,
         })
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly on the stack and `Ok(false)` when the caller should fall back to
+    /// [`Surface::evaluate`].
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => {
+                *out = [[Vec3::ZERO; 4]; 4];
+                let [p, du, dv] = s.first_partials(uv);
+                out[0][0] = p;
+                if order >= 1 {
+                    out[1][0] = du;
+                    out[0][1] = dv;
+                }
+                Ok(true)
+            }
+            SurfaceKind::Cone(s) => {
+                s.evaluate_upper_into(k, uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?
+                    .evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Torus(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(false),
+        }
+    }
+
+    /// Stack-allocated fast path for [`Surface::evaluate`] at order `(1, 1)`
+    /// (`only_upper_half = true`, `non_zero_tangents = true`): returns `[P, S_u, S_v]`
+    /// without heap allocation for planes, B-splines, analytic forms backed by NURBs,
+    /// curve-bounded wrappers, and procedural blends answered by their net.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`].
+    pub fn first_partials_fast(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        self.check_evaluation_copy_depth(0)?;
+        let mut out = [Vec3::ZERO; 3];
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => Ok(Some(s.first_partials(uv))),
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::ProceduralBlend(s) => {
+                let Some(net) = s.net_if_answers(k) else {
+                    return Ok(None);
+                };
+                net.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base()
+                    .base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::Torus(s) => {
+                s.base()
+                    .base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::CurveBounded(s) => s.basis().first_partials_fast(k, uv, u_side, v_side),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(None),
+        }
+    }
+
+    /// Stack-allocated fast path for [`Surface::evaluate`] at order `(2, 2)`
+    /// (`only_upper_half = true`): writes the upper half into `out` and returns
+    /// `Ok(true)` without heap allocation for planes, B-splines, analytic forms backed
+    /// by NURBs, curve-bounded wrappers, and procedural blends answered by their net.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`].
+    pub fn second_partials_fast_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.check_evaluation_copy_depth(0)?;
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => {
+                let [p, du, dv] = s.first_partials(uv);
+                *out = [
+                    [p, dv, Vec3::ZERO],
+                    [du, Vec3::ZERO, Vec3::ZERO],
+                    [Vec3::ZERO; 3],
+                ];
+                Ok(true)
+            }
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::ProceduralBlend(s) => {
+                let Some(net) = s.net_if_answers(k) else {
+                    return Ok(false);
+                };
+                net.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?.evaluate_2nd_into(
+                    uv,
+                    u_side,
+                    v_side,
+                    non_zero_tangents,
+                    out,
+                )?;
+                Ok(true)
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base()
+                    .base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Torus(s) => {
+                s.base()
+                    .base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::CurveBounded(s) => {
+                s.basis()
+                    .second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
+            }
+            SurfaceKind::Cone(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(false),
+        }
     }
 
     /// The point at `uv` (`EvaluatePoint`).
@@ -4872,6 +5109,14 @@ impl Surface {
                 return Ok(());
             }
         }
+        // (not upstream, #36877) two walls read back from records, tangent
+        // along one ruling
+        if let Some(r) =
+            crate::surface::surf_of_extrusion::p2::tangent_ruling(k, self, other, approx_tol_3d)?
+        {
+            *out = SurfaceIntersection::from(r);
+            return Ok(());
+        }
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => crate::surface::plane::p2::global_surface_intersect_into(
                 k,
@@ -5353,17 +5598,12 @@ fn join_touching_loops(
         return Err(bad());
     }
 
-    // where a curve starts as its loop runs it
-    let start = |(index, orient): (usize, OrientType)| -> Result<Point3> {
-        let c = curves.get(index).ok_or_else(bad)?;
-        let ivl = c.natural_interval();
-        let t = if orient == OrientType::Same {
-            ivl.min()
-        } else {
-            ivl.max()
-        };
-        c.evaluate_point(k, t)
-    };
+    // where a curve starts as its loop runs it: evaluated once, on its first use by the
+    // search below (not upstream, which evaluates it again for every pair of loops)
+    let mut starts = JoinStarts::new(curves.len());
+    // (not upstream) loops whose starts lie farther apart than the tolerance cannot touch:
+    // their pairs are passed over without comparing their starts (see `JoinStarts`)
+    let skip_tol = join_skip_tolerance(tol_3d);
 
     let mut joined = false;
     // every join removes a loop, so a set joins at most its loop count less one times
@@ -5372,12 +5612,23 @@ fn join_touching_loops(
         while found {
             found = false;
             let mut join = None;
+            // each loop's box of starts, once all of them are known (reset after a join)
+            let mut boxes: Vec<Option<LoopStartBox>> = vec![None; set.len()];
             'search: for (aa, loop_a) in set.iter().enumerate() {
                 for (bb, loop_b) in set.iter().enumerate().skip(aa + 1) {
+                    if let Some(tol) = skip_tol {
+                        let box_a = starts.loop_box(&mut boxes, aa, loop_a);
+                        let box_b = starts.loop_box(&mut boxes, bb, loop_b);
+                        if let (Some(box_a), Some(box_b)) = (box_a, box_b) {
+                            if box_a.apart_from(&box_b, tol) {
+                                continue;
+                            }
+                        }
+                    }
                     for (ia, &curve_a) in loop_a.iter().enumerate() {
-                        let a = start(curve_a)?;
+                        let a = starts.start(k, curves, curve_a, bad)?;
                         for (ib, &curve_b) in loop_b.iter().enumerate() {
-                            if a.distance(start(curve_b)?) >= tol_3d {
+                            if a.distance(starts.start(k, curves, curve_b, bad)?) >= tol_3d {
                                 continue;
                             }
                             join = Some((aa, bb, ia, ib));
@@ -5419,6 +5670,132 @@ fn join_touching_loops(
         }
     }
     Ok(())
+}
+
+/// Not upstream: the starts [`join_touching_loops`] compares, each curve's start (as its
+/// loop runs it) evaluated once, on its first use. The search walks its pairs in upstream's
+/// order and evaluates a start where upstream first does, so it evaluates the same curves in
+/// the same order (the same first failing one) and compares the same values: a curve's
+/// start depends on the curve and its orientation only.
+///
+/// A pair of loops is passed over only when every start of both is already known, all
+/// finite, and their boxes are farther apart along some axis than the tolerance (with
+/// margin, [`join_skip_tolerance`]): then no start of one is within the tolerance of a
+/// start of the other, so upstream compares them all and joins nothing. Passing over a pair
+/// evaluates nothing (its starts are known), so the evaluations are not reordered.
+struct JoinStarts {
+    /// Each curve's start run forwards (`[0]`) and backwards (`[1]`), once evaluated.
+    known: Vec<[Option<Point3>; 2]>,
+}
+
+/// The box of the starts of one loop of [`join_touching_loops`], all finite.
+#[derive(Debug, Clone, Copy)]
+struct LoopStartBox {
+    lo: Point3,
+    hi: Point3,
+}
+
+impl LoopStartBox {
+    /// Whether every point of `self` is farther than `tol` from every point of `other`
+    /// along some axis. With `tol` above the tolerance by more than the rounding of a
+    /// distance ([`join_skip_tolerance`]), each pair of their starts is then at least the
+    /// tolerance apart as `Point3::distance` computes it: the rounded difference of two
+    /// coordinates is no smaller than the rounded gap between the boxes (rounding is
+    /// monotone), and its square neither underflows (the gap is above `1e-150`) nor rounds
+    /// the distance below it by more than a few units in the last place.
+    fn apart_from(&self, other: &Self, tol: f64) -> bool {
+        let gap =
+            |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| (lo_b - hi_a > tol) || (lo_a - hi_b > tol);
+        gap(self.lo.x, self.hi.x, other.lo.x, other.hi.x)
+            || gap(self.lo.y, self.hi.y, other.lo.y, other.hi.y)
+            || gap(self.lo.z, self.hi.z, other.lo.z, other.hi.z)
+    }
+}
+
+/// The gap past which [`LoopStartBox::apart_from`] passes a pair of loops over: the
+/// tolerance and a margin far above the rounding of a computed distance. `None` (nothing
+/// is passed over) for a tolerance that is not finite, is below `1e-150` (where squares
+/// of coordinate differences may underflow) or above `1e150`.
+fn join_skip_tolerance(tol_3d: f64) -> Option<f64> {
+    (tol_3d.is_finite() && (1e-150..=1e150).contains(&tol_3d)).then_some(tol_3d * (1.0 + 1e-6))
+}
+
+impl JoinStarts {
+    fn new(curve_count: usize) -> Self {
+        Self {
+            known: vec![[None, None]; curve_count],
+        }
+    }
+
+    fn slot((index, orient): (usize, OrientType)) -> (usize, usize) {
+        (index, usize::from(orient != OrientType::Same))
+    }
+
+    /// The start already evaluated for `member`, if any.
+    fn known(&self, member: (usize, OrientType)) -> Option<Point3> {
+        let (index, side) = Self::slot(member);
+        self.known.get(index)?.get(side).copied().flatten()
+    }
+
+    /// Where curve `member.0` starts as its loop runs it (its natural start, or its end
+    /// when run backwards), evaluated on first use.
+    fn start(
+        &mut self,
+        k: &Kernel,
+        curves: &[Curve],
+        member: (usize, OrientType),
+        bad: impl Fn() -> SolidError,
+    ) -> Result<Point3> {
+        if let Some(point) = self.known(member) {
+            return Ok(point);
+        }
+        let (index, orient) = member;
+        let c = curves.get(index).ok_or_else(&bad)?;
+        let ivl = c.natural_interval();
+        let t = if orient == OrientType::Same {
+            ivl.min()
+        } else {
+            ivl.max()
+        };
+        let point = c.evaluate_point(k, t)?;
+        let (index, side) = Self::slot(member);
+        if let Some(slot) = self.known.get_mut(index).and_then(|s| s.get_mut(side)) {
+            *slot = Some(point);
+        }
+        Ok(point)
+    }
+
+    /// The box of the starts of loop `at` (`members`), kept in `boxes` once known; `None`
+    /// while a start of the loop is not yet evaluated or when one is not finite (or the
+    /// loop is empty).
+    fn loop_box(
+        &self,
+        boxes: &mut [Option<LoopStartBox>],
+        at: usize,
+        members: &[(usize, OrientType)],
+    ) -> Option<LoopStartBox> {
+        if let Some(known) = boxes.get(at).copied().flatten() {
+            return Some(known);
+        }
+        let mut found: Option<LoopStartBox> = None;
+        for &member in members {
+            let p = self.known(member)?;
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return None;
+            }
+            found = Some(match found {
+                None => LoopStartBox { lo: p, hi: p },
+                Some(b) => LoopStartBox {
+                    lo: Point3::new(b.lo.x.min(p.x), b.lo.y.min(p.y), b.lo.z.min(p.z)),
+                    hi: Point3::new(b.hi.x.max(p.x), b.hi.y.max(p.y), b.hi.z.max(p.z)),
+                },
+            });
+        }
+        if let (Some(slot), Some(b)) = (boxes.get_mut(at), found) {
+            *slot = Some(b);
+        }
+        found
+    }
 }
 
 // ---- generic evaluation interface --------------------------------------------------------
@@ -5485,14 +5862,53 @@ pub trait SurfaceEvaluate {
     ) -> Result<Vec<Vec<Vec3>>>;
 
     /// Not upstream: the point, `S_u` and `S_v` of [`SurfaceEvaluate::evaluate`] to `(1, 1)`
-    /// when the surface gives them without its arrays ([`Surface::plane_first_partials`]);
-    /// `None` makes the caller evaluate.
+    /// (`only_upper_half = true`, `non_zero_tangents = true`) when the surface gives them
+    /// without its arrays; `None` makes the caller evaluate.
     ///
     /// # Errors
     ///
     /// Those of the evaluation.
-    fn first_partials(&self, _k: &Kernel, _uv: Point2) -> Result<Option<[Vec3; 3]>> {
+    fn first_partials(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _u_side: Side,
+        _v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
         Ok(None)
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly into `out`.
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _order: usize,
+        _flags: EvaluateFlags,
+        _out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Not upstream: the upper half of [`SurfaceEvaluate::evaluate`] to `(2, 2)`
+    /// (`only_upper_half = true`) written into `out` without heap allocation when
+    /// supported; returns `Ok(false)` to make the caller evaluate.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    fn second_partials_into(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _u_side: Side,
+        _v_side: Side,
+        _non_zero_tangents: bool,
+        _out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// `EvaluatePoint`.
@@ -5566,6 +5982,14 @@ pub trait SurfaceEvaluate {
         guess_uv: Point2,
         guess_t: f64,
     ) -> Result<Option<(f64, Point2)>>;
+
+    /// `GetSingularities()`: the `SS_*` sides of the natural domain that are poles, singular
+    /// or approximately singular ([`Surface::get_singularities`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::get_singularities`].
+    fn pole_sides(&self, k: &Kernel) -> Result<u32>;
 }
 
 impl SurfaceEvaluate for Surface {
@@ -5635,8 +6059,37 @@ impl SurfaceEvaluate for Surface {
         Self::evaluate(self, k, uv, highest_u_deriv, highest_v_deriv, flags)
     }
 
-    fn first_partials(&self, k: &Kernel, uv: Point2) -> Result<Option<[Vec3; 3]>> {
-        self.plane_first_partials(k, uv)
+    fn first_partials(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        self.first_partials_fast(k, uv, u_side, v_side)
+    }
+
+    fn second_partials_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
+    }
+
+    fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Self::evaluate_upper_into(self, k, uv, order, flags, out)
     }
 
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
@@ -5695,6 +6148,11 @@ impl SurfaceEvaluate for Surface {
                 guess_t,
             )?
             .map(|s| (s.t, s.uv)))
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        let found = self.get_singularities(k, false, false)?;
+        Ok(found.singular | found.approx_singular)
     }
 }
 
@@ -5767,6 +6225,46 @@ impl SurfaceEvaluate for BSplineSurface {
         Self::evaluate(self, uv, highest_u_deriv, highest_v_deriv, flags)
     }
 
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        Self::evaluate_upper_into(self, uv, order, flags, out)?;
+        Ok(true)
+    }
+
+    fn first_partials(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        let mut out = [Vec3::ZERO; 3];
+        self.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+        Ok(Some(out))
+    }
+
+    fn second_partials_into(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+        Ok(true)
+    }
+
     fn evaluate_point(&self, _k: &Kernel, uv: Point2) -> Result<Point3> {
         Self::evaluate_point(self, uv)
     }
@@ -5782,6 +6280,11 @@ impl SurfaceEvaluate for BSplineSurface {
 
     fn is_kind_of(&self, t: i64) -> Result<bool> {
         Self::is_kind_of(self, t)
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        // the SmSurface body, on a Surface holding a copy
+        Surface::from(self.clone_exact()).pole_sides(k)
     }
 }
 
@@ -6424,6 +6927,28 @@ impl<'s> SurfaceEval<'s> {
             only_upper_half: true,
             non_zero_tangents: self.non_zero_tangents,
         };
+        let mut fast = [[Vec3::ZERO; 3]; 3];
+        if matches!(
+            surface.second_partials_fast_into(
+                k,
+                self.uv,
+                flags.u_side,
+                flags.v_side,
+                flags.non_zero_tangents,
+                &mut fast,
+            ),
+            Ok(true)
+        ) {
+            for (i, (row, fast_row)) in self.pvv.iter_mut().zip(&fast).enumerate() {
+                for (j, (slot, value)) in row.iter_mut().zip(fast_row).enumerate() {
+                    if i + j <= 2 {
+                        *slot = *value;
+                    }
+                }
+            }
+            self.uv_set = true;
+            return Ok(());
+        }
         let (status, derivs) = eval_second_derivatives_with_output(k, surface, self.uv, flags);
         // Upstream Evaluate writes this array even when zero-tangent correction
         // ultimately fails. Its accessors still read the partially written values.
@@ -7140,6 +7665,7 @@ impl DerivSurfDefinition<'_> {
                 deriv_surfs: Some([None, None]),
                 degree,
                 section_params: None,
+                homogeneous_spacing: false,
             },
         )
     }
@@ -7808,7 +8334,12 @@ pub fn evaluate_geometric(eval: &mut [[Vec3; 3]; 3]) -> Result<GeometricProperti
 
     // compute principal curvature values
     let mut hhk = h * h - k;
-    if hhk < EFF_ZERO_SQ {
+    // Not upstream: also zero below the rounding of `h * h - k` itself (four ulps of the
+    // larger term). At an umbilic (a sphere: `h * h == k`) the difference is rounding, and
+    // its square root split the two curvatures by ~1e-8 relative, which side of zero the
+    // last bit fell on deciding whether a sphere read `1/r` twice.
+    let rounding = 4.0 * f64::EPSILON * (h * h).max(k.abs());
+    if hhk < EFF_ZERO_SQ || hhk <= rounding {
         // was SM_EFF_ZERO_SQRT, but it's a square
         hhk = 0.0; // [B16, 091015]
     }
@@ -9774,6 +10305,82 @@ mod tests {
         );
     }
 
+    /// The derivative array of the sphere `S(u, v) = r (cos v cos u, cos v sin u, sin v)`
+    /// at `(u, v)`, as [`evaluate_geometric`] reads it.
+    fn sphere_eval(r: f64, u: f64, v: f64) -> [[Vec3; 3]; 3] {
+        use crate::math::det::{cos, sin};
+        let (su, cu, sv, cv) = (sin(u), cos(u), sin(v), cos(v));
+        let mut e = [[Vec3::ZERO; 3]; 3];
+        e[0][0] = Vec3::new(r * cv * cu, r * cv * su, r * sv);
+        e[1][0] = Vec3::new(-r * cv * su, r * cv * cu, 0.0);
+        e[0][1] = Vec3::new(-r * sv * cu, -r * sv * su, r * cv);
+        e[2][0] = Vec3::new(-r * cv * cu, -r * cv * su, 0.0);
+        e[1][1] = Vec3::new(r * sv * su, -r * sv * cu, 0.0);
+        e[0][2] = Vec3::new(-r * cv * cu, -r * cv * su, -r * sv);
+        e
+    }
+
+    /// #35102: every point of a sphere is an umbilic, `h * h == k` exactly, so its two
+    /// principal curvatures are `1/r` (here `-1/r`: the second derivatives point against
+    /// the outward normal `Su x Sv`) twice. Computed, `h * h - k` is rounding, a few ulps of
+    /// `h * h` either side of zero; where it fell above zero its square root split the two
+    /// by up to `2 sqrt(4 eps) |h|`, 7.5e-9 for `r = 4` at `(-3, -1.4)` on main. Now both
+    /// read one value, the mean curvature `h`, within its own rounding of `-1/r` (a few
+    /// ulps, bounded here by `1e-12` relative).
+    #[test]
+    fn a_sphere_reads_one_principal_curvature_at_every_point() {
+        for r in [4.0_f64, 1.0, 0.3, 7.25, 250.0] {
+            for i in 0..24 {
+                for j in 0..24 {
+                    let u = -3.0 + 0.25 * f64::from(i);
+                    let v = -1.4 + 2.8 * f64::from(j) / 23.0;
+                    let mut e = sphere_eval(r, u, v);
+                    let g = evaluate_geometric(&mut e).unwrap();
+                    let (k1, k2) = (g.principle_curvature1, g.principle_curvature2);
+                    assert_eq!(k1, k2, "r {r} at ({u}, {v}): split {}", k1 - k2);
+                    assert!(
+                        (k1 * r + 1.0).abs() <= 1e-12,
+                        "r {r} at ({u}, {v}): {k1} against {}",
+                        -1.0 / r
+                    );
+                }
+            }
+        }
+    }
+
+    /// #35102 control: a genuine split well inside the old umbilic tolerance is kept. The
+    /// spheroid `S(u, v) = (cos v cos u, cos v sin u, c sin v)` at `(0, 0)` has `E = 1`,
+    /// `F = 0`, `G = c^2`, `L = N = -1`, `M = 0` against the normal `(1, 0, 0)`: principal
+    /// curvatures `-1/c^2` (the meridian) and `-1` (the equator), a split of `1 - 1/c^2`.
+    /// With `1/c^2 = 1 - s`, `s = 1e-6` and `s = 2e-7`, `h * h - k = (s/2)^2` (2.5e-13,
+    /// 1e-14) stands well above the new zeroing bound `4 eps max(h^2, |k|)` (about 8.9e-16):
+    /// the split stays, to the rounding of `h * h - k` (a few ulps of `h^2 ~ 1`, under 1e-15,
+    /// at most 5% of 1e-14 under the square root: a bound of 5% on the split).
+    #[test]
+    fn a_near_umbilic_keeps_its_two_principal_curvatures() {
+        for s in [1e-6_f64, 2e-7] {
+            let c = 1.0 / (1.0 - s).sqrt();
+            let mut e = [[Vec3::ZERO; 3]; 3];
+            e[0][0] = Vec3::new(1.0, 0.0, 0.0);
+            e[1][0] = Vec3::new(0.0, 1.0, 0.0);
+            e[0][1] = Vec3::new(0.0, 0.0, c);
+            e[2][0] = Vec3::new(-1.0, 0.0, 0.0);
+            e[1][1] = Vec3::ZERO;
+            e[0][2] = Vec3::new(-1.0, 0.0, 0.0);
+            let g = evaluate_geometric(&mut e).unwrap();
+            let split = g.principle_curvature1 - g.principle_curvature2;
+            assert!((split - s).abs() <= 0.05 * s, "{s}: split {split}");
+            assert!(
+                (g.principle_curvature2 + 1.0).abs() <= 0.05 * s,
+                "{s}: {g:?}"
+            );
+            assert!(
+                (g.principle_curvature1 + 1.0 - s).abs() <= 0.05 * s,
+                "{s}: {g:?}"
+            );
+        }
+    }
+
     /// `TestSmPrincipalDirectionPairing` (`SM_API_test`, `TestSmGeneral.cpp`): curvatures 1
     /// and 0 with directions (5,-12,0)/13 and (12,5,0)/13 on a skewed UV frame.
     #[test]
@@ -11177,5 +11784,384 @@ mod order_dependence_tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// `join_touching_loops` before its starts were memoized and its loops boxed: every pair
+    /// of loops compares every pair of starts, each evaluated again.
+    #[allow(clippy::too_many_arguments)]
+    fn join_touching_loops_reference(
+        k: &Kernel,
+        curves: &[Curve],
+        ordered: &mut Vec<usize>,
+        loop_counts: &mut Vec<usize>,
+        orients: &mut Vec<OrientType>,
+        outer_loop_counts: &mut Vec<usize>,
+        tol_3d: f64,
+    ) -> Result<()> {
+        let mut sets: Vec<Vec<Vec<(usize, OrientType)>>> = Vec::new();
+        let (mut curve, mut lp) = (0usize, 0usize);
+        for &loops in outer_loop_counts.iter() {
+            let mut set = Vec::new();
+            for _ in 0..loops {
+                let count = loop_counts[lp];
+                lp += 1;
+                let mut members = Vec::new();
+                for _ in 0..count {
+                    members.push((ordered[curve], orients[curve]));
+                    curve += 1;
+                }
+                set.push(members);
+            }
+            sets.push(set);
+        }
+        let start = |(index, orient): (usize, OrientType)| -> Result<Point3> {
+            let c = &curves[index];
+            let ivl = c.natural_interval();
+            let t = if orient == OrientType::Same {
+                ivl.min()
+            } else {
+                ivl.max()
+            };
+            c.evaluate_point(k, t)
+        };
+        let mut joined = false;
+        for set in &mut sets {
+            let mut found = true;
+            while found {
+                found = false;
+                let mut join = None;
+                'search: for (aa, loop_a) in set.iter().enumerate() {
+                    for (bb, loop_b) in set.iter().enumerate().skip(aa + 1) {
+                        for (ia, &curve_a) in loop_a.iter().enumerate() {
+                            let a = start(curve_a)?;
+                            for (ib, &curve_b) in loop_b.iter().enumerate() {
+                                if a.distance(start(curve_b)?) >= tol_3d {
+                                    continue;
+                                }
+                                join = Some((aa, bb, ia, ib));
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                if let Some((aa, bb, ia, ib)) = join {
+                    let loop_b = set.remove(bb);
+                    let loop_a = &mut set[aa];
+                    let rest = loop_a.split_off(ia);
+                    loop_a.extend(loop_b.iter().skip(ib).copied());
+                    loop_a.extend(loop_b.iter().take(ib).copied());
+                    loop_a.extend(rest);
+                    found = true;
+                    joined = true;
+                }
+            }
+        }
+        if !joined {
+            return Ok(());
+        }
+        ordered.clear();
+        orients.clear();
+        loop_counts.clear();
+        outer_loop_counts.clear();
+        for set in &sets {
+            outer_loop_counts.push(set.len());
+            for members in set {
+                loop_counts.push(members.len());
+                for &(index, orient) in members {
+                    ordered.push(index);
+                    orients.push(orient);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The memoized, boxed `join_touching_loops` joins exactly the loops (in the same order,
+    /// with the same outputs) its plain pairwise search joined: on a grid of separate square
+    /// holes (no join; the boxes pass most pairs over), on holes touching the outer loop or
+    /// each other at a corner (one or several joins, chained), on starts that are not
+    /// finite, and at tolerances where nothing may be passed over.
+    #[test]
+    fn join_touching_loops_matches_the_pairwise_search() {
+        type Case = (Vec<Curve>, Vec<Vec<Vec<(usize, OrientType)>>>);
+        let k = Kernel::default();
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                crate::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, 0.0),
+                    Point3::new(b.0, b.1, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        // a square loop's curves, counter-clockwise or clockwise (the orientations of a
+        // clockwise loop run every curve backwards)
+        let square = |curves: &mut Vec<Curve>, x: f64, y: f64, w: f64, cw: bool| {
+            let c = [(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+            let mut members = Vec::new();
+            for s in c.windows(2) {
+                members.push((
+                    curves.len(),
+                    if cw {
+                        OrientType::Opposite
+                    } else {
+                        OrientType::Same
+                    },
+                ));
+                curves.push(line(s[0], s[1]));
+            }
+            if cw {
+                members.reverse();
+            }
+            members
+        };
+        let mut cases: Vec<(&str, Case)> = Vec::new();
+        // 1. an outer square with a 12 x 12 grid of separate holes, and a second set
+        {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 100.0, false)];
+            for i in 0..12 {
+                for j in 0..12 {
+                    let (x, y) = (5.0 + 7.5 * f64::from(i), 5.0 + 7.5 * f64::from(j));
+                    set.push(square(&mut curves, x, y, 3.0, true));
+                }
+            }
+            let other = vec![
+                square(&mut curves, 200.0, 0.0, 10.0, false),
+                square(&mut curves, 202.0, 2.0, 2.0, true),
+            ];
+            cases.push(("grid", (curves, vec![set, other])));
+        }
+        // 2. holes touching the outer loop and each other at corners (chained joins)
+        {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 30.0, false)];
+            set.push(square(&mut curves, 0.0, 0.0, 5.0, true)); // touches the outer loop
+            set.push(square(&mut curves, 20.0, 20.0, 5.0, true));
+            set.push(square(&mut curves, 25.0, 25.0, 5.0, true)); // touches the one before
+            set.push(square(&mut curves, 10.0, 10.0, 2.0, true));
+            for i in 0..40 {
+                set.push(square(
+                    &mut curves,
+                    12.0 + 0.3 * f64::from(i),
+                    2.0,
+                    0.1,
+                    true,
+                ));
+            }
+            cases.push(("touching", (curves, vec![set])));
+        }
+        // 3. a hole whose curve does not evaluate to a finite start (when such a line can be
+        //    made at all)
+        let nan_line = |a: (f64, f64), b: (f64, f64)| {
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(a.0, a.1, 0.0),
+                Point3::new(b.0, b.1, 0.0),
+            )
+            .ok()
+            .map(Curve::from)
+        };
+        if let (Some(c0), Some(c1)) = (
+            nan_line((f64::NAN, 1.0), (2.0, 2.0)),
+            nan_line((2.0, 2.0), (f64::NAN, 1.0)),
+        ) {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 10.0, false)];
+            let i = curves.len();
+            curves.push(c0);
+            curves.push(c1);
+            set.push(vec![(i, OrientType::Same), (i + 1, OrientType::Same)]);
+            set.push(square(&mut curves, 4.0, 4.0, 1.0, true));
+            cases.push(("not finite", (curves, vec![set])));
+        }
+        for (name, (curves, sets)) in &cases {
+            for tol in [1e-6, 1e-3, 0.5, 0.0, -1.0, 1e-200, f64::NAN, f64::INFINITY] {
+                let mut outer: Vec<usize> = sets.iter().map(Vec::len).collect();
+                let mut counts: Vec<usize> = sets.iter().flatten().map(Vec::len).collect();
+                let mut ordered: Vec<usize> =
+                    sets.iter().flatten().flatten().map(|m| m.0).collect();
+                let mut orients: Vec<OrientType> =
+                    sets.iter().flatten().flatten().map(|m| m.1).collect();
+                let (mut o2, mut c2, mut d2, mut r2) = (
+                    outer.clone(),
+                    counts.clone(),
+                    ordered.clone(),
+                    orients.clone(),
+                );
+                let got = join_touching_loops(
+                    &k,
+                    curves,
+                    &mut ordered,
+                    &mut counts,
+                    &mut orients,
+                    &mut outer,
+                    tol,
+                );
+                let want = join_touching_loops_reference(
+                    &k, curves, &mut d2, &mut c2, &mut r2, &mut o2, tol,
+                );
+                assert_eq!(got.is_ok(), want.is_ok(), "{name} tol={tol}");
+                assert_eq!(
+                    (&ordered, &counts, &orients, &outer),
+                    (&d2, &c2, &r2, &o2),
+                    "{name} tol={tol}"
+                );
+            }
+        }
+        // the touching case does join (the test is not vacuous)
+        let (curves, sets) = &cases[1].1;
+        let mut outer: Vec<usize> = sets.iter().map(Vec::len).collect();
+        let mut counts: Vec<usize> = sets.iter().flatten().map(Vec::len).collect();
+        let mut ordered: Vec<usize> = sets.iter().flatten().flatten().map(|m| m.0).collect();
+        let mut orients: Vec<OrientType> = sets.iter().flatten().flatten().map(|m| m.1).collect();
+        join_touching_loops(
+            &k,
+            curves,
+            &mut ordered,
+            &mut counts,
+            &mut orients,
+            &mut outer,
+            1e-6,
+        )
+        .unwrap();
+        assert!(outer[0] < sets[0].len(), "{outer:?}");
+    }
+
+    #[test]
+    fn first_and_second_partials_fast_match_evaluate_bit_for_bit() {
+        use crate::surface::surface::p1::{evaluate_1st_derivatives, evaluate_2nd_derivatives};
+        use crate::surface::torus::TorusOptions;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::default();
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::Z));
+        let sphere = Surface::from(Sphere::create_canonical(&k, &frame, 2.0).unwrap());
+        let torus = Surface::from(
+            Torus::create_canonical(&k, &frame, 4.0, 1.5, TorusOptions::default(), None).unwrap(),
+        );
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(3.0, 0.0, 4.0),
+                None,
+            )
+            .unwrap(),
+        );
+        let rev = Surface::from(
+            SurfOfRevolution::create_canonical(&k, line, Point3::ZERO, Vec3::Z, false).unwrap(),
+        );
+        let bspline = match torus.kind() {
+            SurfaceKind::Torus(t) => Surface::from(t.base().base().clone()),
+            _ => panic!("torus kind"),
+        };
+        let surfaces = [
+            ("plane", plane),
+            ("sphere", sphere),
+            ("torus", torus),
+            ("rev", rev),
+            ("bspline", bspline),
+        ];
+        for (name, s) in &surfaces {
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            for &fu in &[0.1, 0.37, 0.72] {
+                for &fv in &[0.15, 0.48, 0.83] {
+                    let uv = dom.evaluate(fu, fv);
+                    let f1 = EvaluateFlags {
+                        u_side: Side::Left,
+                        v_side: Side::Right,
+                        only_upper_half: true,
+                        non_zero_tangents: true,
+                    };
+                    let e1 = s.evaluate(&k, uv, 1, 1, f1).unwrap();
+                    let (p, du, dv) =
+                        evaluate_1st_derivatives(&k, s, uv, Side::Left, Side::Right).unwrap();
+                    for (got, exp) in [(p, e1[0][0]), (du, e1[1][0]), (dv, e1[0][1])] {
+                        assert_eq!(
+                            [got.x.to_bits(), got.y.to_bits(), got.z.to_bits()],
+                            [exp.x.to_bits(), exp.y.to_bits(), exp.z.to_bits()],
+                            "{name} 1st mismatch at ({fu},{fv})"
+                        );
+                    }
+                    let e2 = s.evaluate(&k, uv, 2, 2, f1).unwrap();
+                    let d2 = evaluate_2nd_derivatives(&k, s, uv, Side::Left, Side::Right).unwrap();
+                    for (got, exp) in [
+                        (d2.point, e2[0][0]),
+                        (d2.du, e2[1][0]),
+                        (d2.dv, e2[0][1]),
+                        (d2.duv, e2[1][1]),
+                        (d2.duu, e2[2][0]),
+                        (d2.dvv, e2[0][2]),
+                    ] {
+                        assert_eq!(
+                            [got.x.to_bits(), got.y.to_bits(), got.z.to_bits()],
+                            [exp.x.to_bits(), exp.y.to_bits(), exp.z.to_bits()],
+                            "{name} 2nd mismatch at ({fu},{fv})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn bench_surface_eval_1st_2nd_stack_vs_vec() {
+        use crate::surface::surface::p1::{evaluate_1st_derivatives, evaluate_2nd_derivatives};
+        use crate::surface::torus::TorusOptions;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::default();
+        let torus = Surface::from(
+            Torus::create_canonical(&k, &frame, 4.0, 1.5, TorusOptions::default(), None).unwrap(),
+        );
+        let dom = torus.natural_uv_domain_with_nurb(&k).unwrap();
+        let uvs: Vec<Point2> = (0..1000)
+            .map(|i| dom.evaluate(f64::from(i) / 999.0, f64::from(i % 37) / 36.0))
+            .collect();
+        let flags = EvaluateFlags {
+            u_side: Side::Right,
+            v_side: Side::Right,
+            only_upper_half: true,
+            non_zero_tangents: true,
+        };
+        let run = |f: &dyn Fn(Point2) -> Vec3| {
+            let mut best = f64::INFINITY;
+            let mut acc = Vec3::ZERO;
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                let mut s = Vec3::ZERO;
+                for &uv in &uvs {
+                    s += std::hint::black_box(f(uv));
+                }
+                acc = s;
+                best = best.min(t.elapsed().as_secs_f64() * 1e6 / uvs.len() as f64);
+            }
+            (best, acc)
+        };
+        let (v1, a1) = run(&|uv| torus.evaluate(&k, uv, 1, 1, flags).unwrap()[0][0]);
+        let (s1, b1) = run(&|uv| {
+            evaluate_1st_derivatives(&k, &torus, uv, Side::Right, Side::Right)
+                .unwrap()
+                .0
+        });
+        assert_eq!(a1, b1);
+        println!(
+            "SURFACE_EVAL 1st (torus rational): evaluate(Vec) {v1:.4} us | stack {s1:.4} us ({:.1}%, {:.2}x)",
+            (s1 / v1 - 1.0) * 100.0,
+            v1 / s1
+        );
+        let (v2, a2) = run(&|uv| torus.evaluate(&k, uv, 2, 2, flags).unwrap()[2][0]);
+        let (s2, b2) = run(&|uv| {
+            evaluate_2nd_derivatives(&k, &torus, uv, Side::Right, Side::Right)
+                .unwrap()
+                .duu
+        });
+        assert_eq!(a2, b2);
+        println!(
+            "SURFACE_EVAL 2nd (torus rational): evaluate(Vec) {v2:.4} us | stack {s2:.4} us ({:.1}%, {:.2}x)",
+            (s2 / v2 - 1.0) * 100.0,
+            v2 / s2
+        );
     }
 }

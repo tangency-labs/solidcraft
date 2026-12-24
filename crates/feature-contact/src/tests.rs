@@ -346,6 +346,32 @@ fn layers_along_z(b: &Body) -> Vec<(f64, f64, f64)> {
     out
 }
 
+/// The area of the least there is of each layer read along z, from the top down: `None` where no hole
+/// passes it across.
+fn least_along_z(b: &Body) -> Vec<Option<f64>> {
+    let read = outlines(b);
+    let o = read.iter().find(|o| parallel(o.plane.normal(), Vec3::Z)).expect("flat along z");
+    let covered = |l: &Layer| l.regions.iter().flat_map(Region2::loops).map(area).sum::<f64>();
+    let up = o.plane.normal().z > 0.0;
+    let mut out: Vec<_> = o.layers.iter().map(|l| (if up { l.lo } else { -l.hi }, l.least.as_deref().map(covered))).collect();
+    out.sort_by(|x, y| y.0.total_cmp(&x.0));
+    out.into_iter().map(|(_, least)| least).collect()
+}
+
+fn assert_least(b: &Body, want: &[Option<f64>]) {
+    let got = least_along_z(b);
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!(g.is_some() == w.is_some() && g.zip(*w).is_none_or(|(g, w)| (g - w).abs() < 1e-6), "{got:?} {want:?}");
+    }
+}
+
+/// A rod of radius `r` along y, from y = -40 to 40, its axis at `x` and `z`: a hole across a part when
+/// cut from it.
+fn across_y(x: f64, z: f64, r: f64) -> Body {
+    solidcraft_kernel::cylinder(Vec3::new(x, -40.0, z), Vec3::Y, r, 80.0).unwrap()
+}
+
 fn assert_layers(b: &Body, want: &[(f64, f64, f64)]) {
     let got = layers_along_z(b);
     assert_eq!(got.len(), want.len(), "{got:?}");
@@ -379,15 +405,52 @@ fn a_stepped_part_is_read_as_layers() {
     // A shouldered pin.
     let pin = joined(&round(0.0, 0.0, 3.0, -5.0, 12.0), &round(0.0, 0.0, 6.0, 12.0, 18.0));
     assert_layers(&pin, &[(12.0, 18.0, 36.0 * PI), (-5.0, 12.0, 9.0 * PI)]);
-    // A hole across it is along no one direction with the rest.
-    let across = transform_matrix(&round(0.0, 0.0, 1.0, -10.0, 10.0), turned(Vec3::ZERO, FRAC_PI_2, 0.0)).unwrap();
-    assert!(outlines(&less(&pin, &across)).is_empty());
+    // A hole across it: the shank where it passes, as if it were not there, and less its band.
+    let across = less(&pin, &across_y(0.0, 0.0, 1.0));
+    assert_layers(&across, &[(12.0, 18.0, 36.0 * PI), (1.0, 12.0, 9.0 * PI), (-1.0, 1.0, 9.0 * PI), (-5.0, -1.0, 9.0 * PI)]);
+    let band = 2.0 * (8_f64.sqrt() + 9.0 * (1.0_f64 / 3.0).det_asin());
+    assert_least(&across, &[None, None, Some(9.0 * PI - band), None]);
     // A countersink: a cone is no wall.
     let plane = Plane { origin: Vec3::new(15.0, 10.0, 0.0), x: Vec3::X, y: Vec3::Z };
     let v = Vec2::new;
     let cone = Region2 { outer: Loop2::polygon(&[v(0.0, 7.0), v(5.0, 12.0), v(0.0, 12.0)]), holes: Vec::new() };
     let cone = solidcraft_kernel::revolve(&plane, &[cone], v(0.0, 0.0), v(0.0, 1.0), TAU).unwrap();
     assert!(outlines(&less(&block(), &cone[0])).is_empty());
+}
+
+/// A pin of radius 5 from z = 5.5 to 10.5 against the edge of a block 16 high, with blind holes of
+/// radius 2 and 7 drilled 10 deep into that edge, their axes at z = 8. Where the pin's caps are, 2.5
+/// from the axes, the small hole is not there and the large one is 2 sqrt(42.75) wide, wider than the
+/// pin: the pin goes into it as far as that, and the outlines tell how far it is from the rim, the
+/// walls and the bottom, for a move that keeps its levels.
+#[test]
+fn a_pin_goes_into_a_hole_across_an_edge_as_far_as_the_hole_is_wide_at_its_caps() {
+    let drill = |x: f64, r: f64| solidcraft_kernel::cylinder(Vec3::new(x, 64.0, 8.0), Vec3::Y, r, 11.0).unwrap();
+    let block = less(&less(&plate(rect(0.0, 65.0, 80.0, 20.0), Vec::new(), 0.0, 16.0), &drill(25.0, 2.0)), &drill(55.0, 7.0));
+    let pin = round(0.0, 0.0, 5.0, 5.5, 10.5);
+    let rim = 55.0 - 42.75_f64.sqrt();
+    let (ob, op) = (outlines(&block), outlines(&pin));
+    for (x, y, want) in [
+        // Beside the rim on the edge, and beside the small hole.
+        (48.0, 59.9, Some(0.1)),
+        (25.0, 59.9, Some(0.1)),
+        (25.0, 60.2, None),
+        // Into the large hole, clear of its rim, then into it.
+        (53.4, 62.0, Some((53.4 - rim).det_hypot(3.0) - 5.0)),
+        (52.0, 62.0, None),
+        // Down to its bottom, between its walls.
+        (55.0, 69.5, Some(0.5)),
+        (55.0, 70.2, None),
+    ] {
+        let at = shift(x, y, 0.0);
+        assert_eq!(both_say(&block, &pin, &at), want.is_none(), "{x} {y}");
+        let Some(want) = want else { continue };
+        for gap in
+            [FlatPair::new(&ob, &IDENTITY, &op, &at), FlatPair::new(&op, &at, &ob, &IDENTITY)].map(|p| p.unwrap().gap(&MetLayers::default(), true))
+        {
+            assert!(gap.is_some_and(|g| (g - want).abs() < 1e-9), "{x} {y}: {gap:?} {want}");
+        }
+    }
 }
 
 /// A pin with a head in a counterbored hole: 0.1 mm of room round the shank and 0.2 mm round the
@@ -428,13 +491,13 @@ fn a_shouldered_pin_in_a_counterbored_hole() {
     assert!(both_say(&plate, &fits, &over(12.01)));
     // How far it is from the shoulder, from the wall, and from the layer the move leads into.
     let (op, of) = (outlines(&plate), outlines(&fits));
-    let pair = |at: &Mat| FlatPair::new(&op, &IDENTITY, &of, at).unwrap().gap(&MetLayers::default());
+    let pair = |at: &Mat| FlatPair::new(&op, &IDENTITY, &of, at).unwrap().gap(&MetLayers::default(), false).unwrap();
     assert!((pair(&shift(0.0, 0.0, 0.03)) - 0.03).abs() < 1e-9);
     assert!((pair(&shift(0.0, 0.0, 2.0)) - 0.1).abs() < 1e-9);
     let resting = FlatPair::new(&op, &IDENTITY, &of, &IDENTITY).unwrap();
-    assert!(resting.gap(&MetLayers::default()) < 1e-9);
+    assert!(resting.gap(&MetLayers::default(), false).unwrap() < 1e-9);
     let aside = FlatPair::new(&op, &IDENTITY, &of, &shift(0.15, 0.0, 0.0)).unwrap().overlap(TOUCH).unwrap();
-    assert!(!aside.is_empty() && (resting.gap(&aside) - 0.1).abs() < 1e-9, "{aside:?}");
+    assert!(!aside.is_empty() && (resting.gap(&aside, false).unwrap() - 0.1).abs() < 1e-9, "{aside:?}");
 }
 
 /// A square boss, 10 wide, in a square pocket with 0.1 mm of room each side, turning: its corners
@@ -463,10 +526,10 @@ fn parts_resting_on_each_other_have_no_gap() {
         outlines(&plate(rect(40.0, 40.0, 20.0, 20.0), Vec::new(), 0.0, 10.0)),
     );
     for off in [-1e-9, -1e-13, 0.0, 1e-13, 1e-9] {
-        let gap = FlatPair::new(&a, &IDENTITY, &b, &shift(0.0, 0.0, 10.0 + off)).unwrap().gap(&MetLayers::default());
+        let gap = FlatPair::new(&a, &IDENTITY, &b, &shift(0.0, 0.0, 10.0 + off)).unwrap().gap(&MetLayers::default(), false).unwrap();
         assert!(gap <= 2e-9, "{off}: {gap}");
     }
-    let gap = |x: f64, z: f64| FlatPair::new(&a, &IDENTITY, &b, &shift(x, 0.0, z)).unwrap().gap(&MetLayers::default());
+    let gap = |x: f64, z: f64| FlatPair::new(&a, &IDENTITY, &b, &shift(x, 0.0, z)).unwrap().gap(&MetLayers::default(), false).unwrap();
     assert!((gap(0.0, 12.0) - 2.0).abs() < 1e-12);
     assert!((gap(63.0, 4.0) - 3.0).abs() < 1e-12);
     assert!((gap(63.0, 14.0) - 5.0).abs() < 1e-12);
@@ -544,7 +607,7 @@ fn a_section_without_one_of_its_loops_is_refused() {
     let body = joined(&joined(&holed, &round(38.0, 15.0, 5.0, 10.0, 16.0)), &plate(rect(48.0, 8.0, 9.0, 9.0), Vec::new(), 10.0, 16.0));
     assert_layers(&body, &[(10.0, 16.0, 25.0 * PI + 81.0), (0.0, 10.0, 1800.0 - 16.0 * PI - 64.0)]);
     let read = outlines(&body);
-    let surfaces: Vec<_> = (0..body.face_count()).map(|f| face_surface(&body, f).unwrap()).collect();
+    let surfaces: Vec<_> = (0..body.face_count()).map(|f| Some(face_surface(&body, f).unwrap())).collect();
     let traces = traces(&body, &surfaces, &read[0].plane).unwrap();
     for layer in &read[0].layers {
         let level = 0.5 * (layer.lo + layer.hi);
@@ -700,4 +763,274 @@ fn one_loop_does_not_stand_for_two_walls_a_hair_apart() {
     assert!(!is_whole(&section(vec![outer.clone()]), 5.0, &walls), "without the inner wall");
     assert!(!is_whole(&section(vec![inner]), 5.0, &walls), "without the outer wall");
     assert!(is_whole(&section(vec![outer]), 5.0, &[circle(5.0), circle(5.0)]), "one wall in two faces");
+}
+
+/// A plate 40 x 30 x 10 with a hole of radius 2 across it along y, its axis at x = 20, z = 5.
+fn cross_drilled() -> Body {
+    less(&plate(rect(0.0, 0.0, 40.0, 30.0), Vec::new(), 0.0, 10.0), &across_y(20.0, 5.0, 2.0))
+}
+
+/// The same plate with the hole countersunk where it enters the side at y = 0: a cone of 90 degrees, 4
+/// round there, the hole's 2 at y = 2, its apex at y = 4.
+fn countersunk() -> Body {
+    let v = Vec2::new;
+    let plane = Plane { origin: Vec3::new(20.0, 0.0, 5.0), x: Vec3::X, y: Vec3::Y };
+    let cone = Region2 { outer: Loop2::polygon(&[v(0.0, -1.0), v(5.0, -1.0), v(0.0, 4.0)]), holes: Vec::new() };
+    let cone = solidcraft_kernel::revolve(&plane, &[cone], v(0.0, 0.0), v(0.0, 1.0), TAU).unwrap();
+    less(&cross_drilled(), &cone[0])
+}
+
+/// On a plate 50 m long, levels up to 0.00005 apart are too near to tell apart, which is more than the
+/// depth of a touch. A hole that ends 0.00004 above where another starts leaves the plate unread along
+/// z, as caps that near do; holes that end at one level, or well apart, are read, and so are the same
+/// two holes in a short plate.
+#[test]
+fn holes_across_a_very_long_plate_ending_too_near_each_other_are_not_read() {
+    let drilled = |long: f64, above: f64| {
+        let body = plate(rect(0.0, 0.0, long, 30.0), Vec::new(), 0.0, 20.0);
+        less(&less(&body, &across_y(10.0, 8.0 + above, 5.0)), &across_y(30.0, 15.0, 2.0))
+    };
+    for (long, above, read) in [(50_000.0, 4e-5, false), (50_000.0, 0.0, true), (50_000.0, 0.5, true), (40.0, 4e-5, true)] {
+        assert_eq!(flat_along_z(&drilled(long, above)), read, "{long} {above}");
+    }
+}
+
+fn flat_along_z(b: &Body) -> bool {
+    outlines(b).iter().any(|o| parallel(o.plane.normal(), Vec3::Z))
+}
+
+/// The layer a hole across passes is cut at the hole's lowest and highest level, and keeps the plate's
+/// 1200 mm2 as the most there can be and less the hole's band from side to side as the least: 4 x 30
+/// of the hole, 8 x 30 of its countersink, which reaches from z = 1 to 9.
+#[test]
+fn a_hole_across_is_read_with_the_most_and_the_least_there_is() {
+    let drilled = cross_drilled();
+    assert_layers(&drilled, &[(7.0, 10.0, 1200.0), (3.0, 7.0, 1200.0), (0.0, 3.0, 1200.0)]);
+    assert_least(&drilled, &[None, Some(1080.0), None]);
+    // Along y the hole is a wall, and that reading comes first.
+    let read = outlines(&drilled);
+    assert_eq!(read.len(), 3);
+    assert!(parallel(read[0].plane.normal(), Vec3::Y) && read[0].layers.iter().all(|l| l.least.is_none()));
+    let sunk = countersunk();
+    let whole = [(9.0, 10.0), (7.0, 9.0), (3.0, 7.0), (1.0, 3.0), (0.0, 1.0)].map(|(lo, hi)| (lo, hi, 1200.0));
+    assert_layers(&sunk, &whole);
+    assert_least(&sunk, &[None, Some(960.0), Some(960.0), Some(960.0), None]);
+    // A cone along y is no wall: it is read along z and x alone.
+    assert!(outlines(&sunk).iter().all(|o| !parallel(o.plane.normal(), Vec3::Y)));
+}
+
+/// What the outlines make of `b`, placed by `at`, against `a` where it is, asked both ways round, and
+/// what the solids make of it, which has to be the same where the outlines decide. `None`: undecided.
+fn outlines_decide(a: &Body, b: &Body, at: &Mat) -> (Option<bool>, Option<bool>) {
+    let (oa, ob) = (outlines(a), outlines(b));
+    let found = [(&oa, &IDENTITY, &ob, at), (&ob, at, &oa, &IDENTITY)]
+        .map(|(x, fx, y, fy)| FlatPair::new(x, fx, y, fy).expect("both flat").overlap(TOUCH).map(|met| !met.is_empty()));
+    assert_eq!(found[0], found[1], "the other way round");
+    let solids = shared_volume(a, b, at).map(|v| v > 0.0);
+    if let (Some(hit), Some(solid)) = (found[0], solids) {
+        assert_eq!(hit, solid, "{at:?}");
+    }
+    (found[0], solids)
+}
+
+/// A pin 1.8 thick and 2 long, upright, against the countersunk plate, read along z alone: the two are
+/// clear where the most there can be of the plate is, and overlap where the least there is does; where
+/// the most overlaps and the least does not they are undecided, a pin in the hole as much as one in the
+/// material over it beside the countersink.
+#[test]
+fn a_part_against_a_hole_across_is_undecided_where_the_most_and_the_least_differ() {
+    let plate = countersunk();
+    let pin = round(0.0, 0.0, 0.9, -1.0, 1.0);
+    assert_eq!(outlines(&pin).len(), 1);
+    for (x, z, outlines_say, solids_say) in [
+        // Above, below and beside the plate, and in its material away from the hole.
+        (20.0, 15.0, Some(false), false),
+        (20.0, -1.5, Some(false), false),
+        (45.0, 5.0, Some(false), false),
+        (25.5, 5.0, Some(true), true),
+        (5.0, 8.0, Some(true), true),
+        // Into the layer over the countersink's band.
+        (20.0, 9.5, Some(true), true),
+        // In the hole, its corners 1.35 from the axis.
+        (20.0, 5.0, None, false),
+        // In the material over the hole, and beside it within the countersink's band.
+        (20.0, 8.0, None, true),
+        (22.5, 5.0, None, true),
+    ] {
+        let (found, solids) = outlines_decide(&plate, &pin, &shift(x, 15.0, z));
+        assert_eq!(found, outlines_say, "{x} {z}");
+        assert_eq!(solids, Some(solids_say), "{x} {z}");
+    }
+}
+
+/// The gap from a pin to the drilled plate is told beside the plate and over it, where the most there
+/// can be and the least there is are as far, and in the hole for a move that keeps its levels: from
+/// z = 4 to 6, 1 from the axis, the hole is sqrt 3 either side of it all through, so the pin is that
+/// less 0.9 off its walls in the plane, and a short move along the hole is known clear. In space its top
+/// corner is 2 - sqrt(0.9^2 + 1), about 0.655, from the wall, where the hole is narrower: for a move
+/// that changes its levels the gap in the hole is not told, and a short move up is not known clear.
+#[test]
+fn a_gap_to_a_part_with_a_hole_across_is_told_beside_it_over_it_and_in_it() {
+    let (plate, pin) = (outlines(&cross_drilled()), outlines(&round(0.0, 0.0, 0.9, -1.0, 1.0)));
+    let pair = |x: f64, y: f64, z: f64| FlatPair::new(&plate, &IDENTITY, &pin, &shift(x, y, z)).unwrap();
+    for kept in [true, false] {
+        let gap = |x: f64, z: f64| pair(x, 15.0, z).gap(&MetLayers::default(), kept);
+        assert!((gap(50.0, 5.0).unwrap() - 9.1).abs() < 1e-9);
+        assert!((gap(20.0, 12.0).unwrap() - 1.0).abs() < 1e-9);
+        let inside = gap(20.0, 5.0);
+        if kept {
+            assert!((inside.unwrap() - (3_f64.sqrt() - 0.9)).abs() < 1e-9);
+        } else {
+            assert_eq!(inside, None);
+        }
+    }
+    let none = MetLayers::default();
+    let (here, along, up) = (pair(20.0, 15.0, 5.0), pair(20.0, 15.1, 5.0), pair(20.0, 15.0, 5.1));
+    assert!(here.is_narrowed() && here.keeps_levels(&along) && !here.keeps_levels(&up));
+    assert!(here.apart_until(&along, &none, 0.1));
+    assert!(!here.apart_until(&up, &none, 0.1));
+    assert!(pair(20.0, 15.0, 12.0).apart_until(&pair(25.0, 15.0, 12.0), &none, 5.0));
+}
+
+/// Faces across z that are not the whole wall of a hole leave the plate unread along z: a hole a slot
+/// opens from the top, half a hole in its end, the same with a hole drilled into it from the top, a
+/// rounded edge, a boss out of its side and a pipe through it (the material inside their walls). (The
+/// kernel cuts the pierced half hole into two faces of one loop each; one face with the pierced loop
+/// inside would have two loops, neither of which goes round the axis.)
+#[test]
+fn what_is_not_the_whole_wall_of_a_hole_across_is_not_read() {
+    let base = || plate(rect(0.0, 0.0, 40.0, 30.0), Vec::new(), 0.0, 10.0);
+    assert!(flat_along_z(&cross_drilled()));
+    let slotted = less(&cross_drilled(), &plate(rect(19.0, -1.0, 2.0, 32.0), Vec::new(), 5.0, 11.0));
+    let half = less(&base(), &across_y(40.0, 5.0, 2.0));
+    let pierced = less(&half, &round(38.8, 15.0, 0.5, 5.0, 11.0));
+    let rounded = solidcraft_kernel::fillet(&base(), &[Vec3::new(40.0, 15.0, 10.0)], 1.0).unwrap();
+    let boss = joined(&base(), &solidcraft_kernel::cylinder(Vec3::new(20.0, -5.0, 5.0), Vec3::Y, 3.0, 5.0).unwrap());
+    let piped = joined(&base(), &solidcraft_kernel::cylinder(Vec3::new(20.0, -5.0, 5.0), Vec3::Y, 3.0, 40.0).unwrap());
+    let pipe = less(&piped, &across_y(20.0, 5.0, 2.0));
+    for (name, part) in [("slotted", slotted), ("half", half), ("pierced", pierced), ("rounded", rounded), ("boss", boss), ("pipe", pipe)] {
+        assert!(!flat_along_z(&part), "{name}");
+        // Each is still read along y, where its round faces are walls.
+        assert!(outlines(&part).iter().any(|o| parallel(o.plane.normal(), Vec3::Y)), "{name}");
+    }
+}
+
+/// Which side of a hole's wall its material is on is asked only of a part whose outline is read
+/// otherwise, as each answer takes a time that grows with the size of the part. A plate 200 x 200 x 5
+/// with round holes through it from top to bottom, each at its own x and y, has them across along x and
+/// along y: with 3 it is read both ways and asks it once for each hole and way, with 40 or 80 the holes
+/// end at more levels than are read and it asks it of none, so the count does not grow with the holes.
+#[test]
+fn a_part_with_many_holes_asks_the_side_of_their_walls_only_where_it_is_read() {
+    let drilled = |n: u32| {
+        let at = |k: u32| 10.0 + 180.0 * (f64::from(k) + 0.5) / f64::from(n);
+        let holes = (0..n).map(|k| Loop2::circle(Vec2::new(at(k), at((k * 7 + 3) % n)), 1.0)).collect();
+        plate(rect(0.0, 0.0, 200.0, 200.0), holes, 0.0, 5.0)
+    };
+    for (n, asked, read) in [(3, 6, 3), (40, 0, 1), (80, 0, 1)] {
+        let part = drilled(n);
+        SIDES_ASKED.with(|c| c.set(0));
+        let outlines = outlines(&part);
+        assert_eq!((SIDES_ASKED.with(std::cell::Cell::get), outlines.len()), (asked, read), "{n} holes");
+        assert!(flat_along_z(&part), "{n} holes");
+    }
+}
+
+/// Parts with holes across and plain ones against each other at scattered placements, either way up:
+/// wherever the outlines decide, the solids say the same, and they decide most.
+#[test]
+fn scattered_pairs_with_holes_across_are_decided_as_their_solids() {
+    let pin = joined(&round(0.0, 0.0, 3.0, -5.0, 12.0), &round(0.0, 0.0, 6.0, 12.0, 18.0));
+    let parts = [
+        countersunk(),
+        cross_drilled(),
+        less(&pin, &across_y(0.0, 0.0, 1.0)),
+        plate(rect(0.0, 0.0, 12.0, 6.0), Vec::new(), 0.0, 4.0),
+        round(0.0, 0.0, 2.5, -3.0, 3.0),
+    ];
+    let mut numbers = Numbers(0x0F1E_2D3C_4B5A_6978);
+    let mut seen = [0; 3];
+    for (i, a) in parts.iter().enumerate().take(3) {
+        for b in &parts[i..] {
+            for k in 0..12 {
+                let by = Vec3::new(50.0 * numbers.next() - 5.0, 40.0 * numbers.next() - 5.0, 24.0 * numbers.next() - 7.0);
+                let at = turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next());
+                let (found, _) = outlines_decide(a, b, &at);
+                seen[found.map_or(2, usize::from)] += 1;
+            }
+        }
+    }
+    assert!(seen[0] > 15 && seen[1] > 15 && seen[2] < seen[0] + seen[1], "{seen:?}");
+}
+
+/// A plate 5 thick whose nose is one cubic from (5, -5) to (5, 5), furthest out in its middle, at
+/// (8.75, 0); its wall is swept from a spline.
+fn nosed_plate() -> Body {
+    let v = Vec2::new;
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Line { a: v(0.0, -5.0), b: v(5.0, -5.0) },
+            Seg2::Cubic { p0: v(5.0, -5.0), p1: v(10.0, -3.0), p2: v(10.0, 3.0), p3: v(5.0, 5.0) },
+            Seg2::Line { a: v(5.0, 5.0), b: v(0.0, 5.0) },
+            Seg2::Line { a: v(0.0, 5.0), b: v(0.0, -5.0) },
+        ],
+    };
+    plate(outer, Vec::new(), 0.0, 5.0)
+}
+
+/// The furthest along x a layer's outline reaches.
+fn furthest_x(layer: &Layer) -> f64 {
+    layer.segs.iter().map(|(_, b)| b.max.x).fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// A plate with a spline nose is read along its thickness as one layer, held between an outline that
+/// reaches past the nose and one that stops short of it, by no more than the band.
+#[test]
+fn a_plate_with_a_spline_nose_is_held_between_two_outlines() {
+    let nose = nosed_plate();
+    let read = outlines(&nose);
+    assert_eq!(read.len(), 1);
+    let [layer] = read[0].layers.as_slice() else { panic!("one layer") };
+    assert!(layer.curved && layer.least.is_some() && !layer.holed());
+    let (most, least) = (furthest_x(layer), furthest_x(layer.least()));
+    let band = BAND * nose.size();
+    assert!(least <= 8.75 && 8.75 <= most && most - least <= band, "{least} {most} {band}");
+}
+
+/// The nose plate before a block, its face square to x: clear of it by a gap the outlines give within
+/// the band, and pushed into it further than a touch, overlapping it, as the solids say.
+#[test]
+fn a_spline_nose_before_a_block_is_as_far_from_it_as_the_band_allows() {
+    let (nose, block) = (nosed_plate(), plate(rect(0.0, -10.0, 10.0, 20.0), Vec::new(), 0.0, 5.0));
+    let (on_nose, on_block) = (outlines(&nose), outlines(&block));
+    let band = BAND * nose.size();
+    for gap in [1.0, 1e-2, 1e-3, 1e-4, 3.0 * band] {
+        let pair = FlatPair::new(&on_nose, &IDENTITY, &on_block, &shift(8.75 + gap, 0.0, 0.0)).unwrap();
+        let met = pair.overlap(TOUCH).expect("decided");
+        assert!(met.is_empty());
+        let told = pair.gap(&met, false).unwrap();
+        assert!(told <= gap + 1e-12 && told >= gap - band, "{gap}: {told}");
+    }
+    for depth in [1e-3, 0.1, 2.0] {
+        assert!(both_say(&nose, &block, &shift(8.75 - depth, 0.0, 0.0)), "{depth}");
+    }
+}
+
+/// A bar placed about the nose plate, turned every way and over: where the outlines decide, it is as
+/// the solids have it.
+#[test]
+fn bars_placed_about_a_spline_nose_are_decided_as_their_solids() {
+    let (nose, bar) = (nosed_plate(), plate(rect(0.0, -1.0, 3.0, 2.0), Vec::new(), -1.0, 6.0));
+    let (on_nose, on_bar) = (outlines(&nose), outlines(&bar));
+    let mut numbers = Numbers(0x0DDB_1A5E_5BAD_5EED);
+    let mut seen = [0, 0];
+    for k in 0..80 {
+        let by = Vec3::new(5.0 + 6.0 * numbers.next(), 12.0 * numbers.next() - 6.0, 0.0);
+        let at = turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next());
+        let Some(met) = FlatPair::new(&on_nose, &IDENTITY, &on_bar, &at).unwrap().overlap(TOUCH) else { continue };
+        let hit = !met.is_empty();
+        assert_eq!(shared_volume(&nose, &bar, &at).map(|v| v > 0.0), Some(hit), "{at:?}");
+        seen[usize::from(hit)] += 1;
+    }
+    assert!(seen[0] > 20 && seen[1] > 20, "{seen:?}");
 }

@@ -230,6 +230,44 @@ fn a_pack_round_trips_through_json_and_csv() {
     assert!(csv.lines().nth(1).is_some_and(|l| l.starts_with("\"'=1+1")), "{csv}");
 }
 
+/// The shape of the relief beside a bend's end is a rule's own setting; a pack exported from
+/// rules with an obround or tear relief gives them back with it, in JSON and in CSV. A row that
+/// gives no shape (a pack from before the column) is rectangular, and a shape that is not one of
+/// the three is refused naming the column.
+#[test]
+fn a_rules_bend_relief_shape_survives_a_pack_round_trip() {
+    let base = standard().rules[0].clone();
+    let rules = ["obround", "tear", "rectangular"]
+        .iter()
+        .enumerate()
+        .map(|(i, shape)| {
+            let mut r = base.clone();
+            r.sources.clear();
+            r.rule.name = format!("Relief {shape} {i}");
+            r.rule.bend_relief_shape = (*shape).into();
+            r
+        })
+        .collect::<Vec<_>>();
+    let pack = RulePack { rules, ..RulePack::default() };
+    for (kind, text) in [("JSON", write_json(&pack)), ("CSV", write_csv(&pack))] {
+        let back = read(text.as_bytes()).unwrap_or_else(|e| panic!("{kind}: {e}\n{text}"));
+        let shapes = back.pack.rules.iter().map(|r| r.rule.bend_relief_shape.as_str()).collect::<Vec<_>>();
+        assert_eq!(shapes, ["obround", "tear", "rectangular"], "{kind}");
+        assert!(back.skipped.is_empty(), "{kind}: {:?}", back.skipped);
+    }
+    // Without the column or key a rule keeps the default, as every pack written before it does.
+    let old = "name,thickness,k_factor,bend_radius\nOld,2 mm,0.4,2 mm\n";
+    assert_eq!(read(old.as_bytes()).map(|r| r.pack.rules[0].rule.bend_relief_shape.clone()), Ok("rectangular".into()));
+    // A shape the rule cannot have is refused, naming the column.
+    for bad in [
+        "name,thickness,k_factor,bend_radius,bend_relief_shape\nBad,2 mm,0.4,2 mm,round\n".to_string(),
+        r#"{"format":"solidcraft-sheet-rules","rules":[{"name":"Bad","thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","bend_relief_shape":"round"}]}"#.into(),
+    ] {
+        let error = read(bad.as_bytes()).expect_err("round is not a bend relief shape").to_string();
+        assert!(error.contains("bend_relief_shape") && error.contains("rectangular, obround or tear"), "{error}");
+    }
+}
+
 /// A pack row keeps a rule's 90° bend deduction or allowance (`unfold_method` and `unfold_value`)
 /// on export and import (#6794, #25852), alongside the K-factor it works out to (so older builds
 /// that skip those two fields still unfold the same way).
@@ -327,6 +365,15 @@ fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
 }
 
 #[test]
+fn a_semicolon_separated_csv_pack_is_read_with_its_decimal_commas() {
+    let csv = "Name;Thickness;K_Factor;Bend_Radius;Material\r\nShop CRS 16;1,52 mm;0,42;\"0,8 * Thickness\";CRS\r\n";
+    let read = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let rule = &read.pack.rules[0].rule;
+    assert_eq!((rule.name.as_str(), rule.material.as_str(), rule.bend_radius.as_str()), ("Shop CRS 16", "CRS", "0,8 * Thickness"));
+    assert_eq!(read.pack.rules.len(), 1);
+}
+
+#[test]
 fn a_newer_pack_is_read_for_what_this_version_knows_and_names_the_rest() {
     let text = r#"{"format":"solidcraft-sheet-rules","version":3,"shop":"x","rules":[
         {"name":"A","thickness":"2 mm","k_factor":0.4,"bend_radius":"2 mm","min_flange":"8 mm","tolerance":{"plus":"0.1 mm"}}]}"#;
@@ -412,4 +459,11 @@ fn hostile_packs_are_refused_with_what_to_change() {
     let many = format!("name,thickness,k_factor,bend_radius\n{}", (0..=MAX_RULES).map(|i| format!("R{i},2 mm,0.4,2 mm\n")).collect::<String>());
     assert!(refused(&many).contains("more than 1000"));
     assert!(read(&[0xff, 0xfe, 0x00]).is_err_and(|e| e == PackError::NotText));
+}
+
+/// #37974: a radius of `1 000 mm` in a pack would be kept as 0 mm.
+#[test]
+fn a_pack_with_a_thousands_separator_is_refused_naming_the_row() {
+    let why = refused("name,thickness,bend_radius\nThin,1 mm,2 mm\nRolled,20 mm,1\u{a0}000 mm\n");
+    assert!(why.contains("Rolled") && why.contains("`bend_radius`: `1 000` multiplies"), "{why}");
 }

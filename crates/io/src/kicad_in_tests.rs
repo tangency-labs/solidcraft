@@ -26,6 +26,57 @@ fn reads_the_board_thickness_without_building_the_board() {
     assert_eq!(kicad_board_thickness(b"not a board"), None);
 }
 
+/// A pad the import draws as a plain rectangle of its size (a skewed trapezoid, a custom pad, a
+/// shape it does not know) is counted in one warning per kind; exact shapes say nothing.
+#[test]
+fn pads_drawn_as_plain_rectangles_are_counted_in_the_warnings() {
+    let pad = |shape: &str, extra: &str| format!(r#"(pad "1" smd {shape} (at 0 0) (size 1 1) {extra} (layers "F.Cu"))"#);
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+      (footprint "test:pads" (layer "F.Cu") (at 5 5)
+        {} {} {} {} {} {} {}))"#,
+        pad("trapezoid", "(rect_delta 0 0.2)"),
+        pad("trapezoid", "(rect_delta 0.1 0)"),
+        pad("trapezoid", "(rect_delta 0 0)"),
+        pad("custom", ""),
+        pad("rect", ""),
+        pad("roundrect", "(roundrect_rratio 0.25)"),
+        pad("hexagon", ""),
+    );
+    let board = parse_kicad_board(source.as_bytes(), "pads.kicad_pcb").unwrap();
+    assert_eq!(
+        board.warnings,
+        [
+            "2 trapezoid pads are drawn as a plain rectangle of their size",
+            "1 custom pad is drawn as a plain rectangle of its size",
+            "1 other-shaped pad is drawn as a plain rectangle of its size",
+        ]
+    );
+}
+
+/// A board thickness outside what the import believes is replaced by 1.6 mm, and the warning
+/// names the value and the replacement; a thickness in range, or none, says nothing.
+#[test]
+fn a_board_thickness_that_is_replaced_is_named_in_the_warnings() {
+    // A caller who gives a thickness replaces the board's anyway: no word about 1.6 mm.
+    for source in ["(kicad_pcb (general (thickness 5000)))", "(kicad_pcb (general (thickness 0.001)))", "(kicad_pcb (general (thickness thick)))"] {
+        let options = KicadOptions { thickness: Some(0.8), ..KicadOptions::default() };
+        let board = parse_kicad_board_with(source.as_bytes(), "given.kicad_pcb", options).unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
+    let thin = parse_kicad_board(b"(kicad_pcb (general (thickness 0.001)))", "thin.kicad_pcb").unwrap();
+    assert_eq!(thin.thickness, 1.6);
+    assert_eq!(thin.warnings, ["the board's thickness 0.001 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let thick = parse_kicad_board(b"(kicad_pcb (general (thickness 5000)))", "thick.kicad_pcb").unwrap();
+    assert_eq!(thick.warnings, ["the board's thickness 5000 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let text = parse_kicad_board(b"(kicad_pcb (general (thickness thick)))", "text.kicad_pcb").unwrap();
+    assert_eq!(text.warnings, ["the board's thickness could not be read, so 1.6 mm is used"]);
+    for source in ["(kicad_pcb (general (thickness 0.8)))", "(kicad_pcb (general))", "(kicad_pcb)"] {
+        let board = parse_kicad_board(source.as_bytes(), "ok.kicad_pcb").unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
+}
+
 #[test]
 fn parses_thickness_footprint_properties_and_model_transform() {
     let board = parse_kicad_board(BOARD.as_bytes(), "test.kicad_pcb").unwrap();
@@ -309,6 +360,45 @@ fn curved_outlines_and_circular_cutouts_make_an_annular_board() {
     let measure = solidcraft_kernel::measure(&body).unwrap();
     let expected = std::f64::consts::PI * (100.0 - 9.0) * 1.6;
     assert!((measure.volume - expected).abs() < expected * 0.01, "{measure:?}");
+}
+
+/// KiCad 5 wrote an arc as `(start centre) (end first-point) (angle degrees)`, positive clockwise
+/// on the board as drawn. A 20 by 10 board with 2 mm round corners, drawn that way, is one closed
+/// outline of the area the corners leave: 200 less four corners of 2 * 2 * (1 - pi / 4).
+#[test]
+fn a_kicad_5_boards_rounded_corners_are_arcs_of_its_outline() {
+    let source = r#"(kicad_pcb (version 20171130) (general (thickness 1.6))
+      (gr_line (start 2 0) (end 18 0) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 18 2) (end 18 0) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 20 2) (end 20 8) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 18 8) (end 20 8) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 18 10) (end 2 10) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 2 8) (end 2 10) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 0 8) (end 0 2) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 2 2) (end 0 2) (angle 90) (layer Edge.Cuts) (width 0.1)))"#;
+    let board = parse_kicad_board(source.as_bytes(), "rounded.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, Vec::<String>::new());
+    let [outline] = board.outlines.as_slice() else { panic!("expected one closed outline, got {}", board.outlines.len()) };
+    let twice_area: f64 = outline.iter().zip(outline.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+    let expected = 200.0 - 4.0 * 4.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    // The outline is a polygon whose chords stay within CURVE_TOLERANCE of the arcs.
+    assert!((twice_area.abs() / 2.0 - expected).abs() < 0.2, "area {} not {expected}", twice_area.abs() / 2.0);
+    // A footprint's own arcs are written the same way, in its own frame.
+    let footprint = r#"(kicad_pcb (general (thickness 1.6))
+      (module "m" (layer F.Cu) (at 10 10 90)
+        (fp_arc (start 0 0) (end 2 0) (angle -90) (layer Edge.Cuts) (width 0.1))))"#;
+    let board = parse_kicad_board(footprint.as_bytes(), "arc.kicad_pcb").unwrap();
+    let [arc] = board.footprints[0].graphics.as_slice() else { panic!("expected the footprint's arc") };
+    // From (2, 0) a quarter turn anticlockwise on the board (negative angle), about (0, 0).
+    let [a, m, b] = arc.circular.clone().unwrap().try_into().unwrap();
+    let close = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9;
+    let half = std::f64::consts::FRAC_1_SQRT_2 * 2.0;
+    assert!(close(a, [2.0, 0.0]) && close(m, [half, -half]) && close(b, [0.0, -2.0]), "{:?}", arc.circular);
+    // An angle that is no turn at all is skipped with a word, not drawn as a point.
+    let flat = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_arc (start 2 2) (end 0 2) (angle 0) (layer Edge.Cuts)))"#;
+    let board = parse_kicad_board(flat.as_bytes(), "flat.kicad_pcb").unwrap();
+    assert!(board.warnings.iter().any(|w| w.contains("angle")), "{:?}", board.warnings);
 }
 
 #[test]
@@ -2495,6 +2585,107 @@ fn inner_copper_sits_inside_the_board_at_its_own_depth() {
     assert!(ys(body("Copper In2.Cu")).iter().any(|y| *y < -8.0), "the In2 pour is on In2");
 }
 
+/// Each copper layer is as thick as the board's stackup says (KiCad 10's demo boards have 18 µm
+/// outer and 15.2 µm inner foils); a layer the stackup gives no usable thickness keeps 35 µm.
+#[test]
+fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
+    let stackup = r#"(setup (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.018))
+      (layer "dielectric 1" (type "prepreg") (thickness 0.1))
+      (layer "In1.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 2" (type "core") (thickness 0.78))
+      (layer "In2.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 3" (type "prepreg") (thickness 0.1))
+      (layer "B.Cu" (type "copper") (thickness 0.07))))"#;
+    let source = FOUR_LAYERS.replacen("(gr_rect", &format!("{stackup}\n  (gr_rect"), 1);
+    let (meshes, warnings) = modelled_copper(&source);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let range = |name: &str| z_range(meshes.iter().find(|mesh| mesh.name == name).unwrap_or_else(|| panic!("no {name}")));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-4;
+    let front = range("Copper F.Cu");
+    assert!(near(front.0, 1.6) && near(front.1, 1.618), "{front:?}");
+    let back = range("Copper B.Cu");
+    assert!(near(back.0, -0.07) && near(back.1, 0.0), "{back:?}");
+    for name in ["Copper In1.Cu", "Copper In2.Cu"] {
+        let inner = range(name);
+        assert!(near(inner.1 - inner.0, 0.0152), "{name}: {inner:?}");
+    }
+
+    // A thickness that is missing, unreadable or past any real foil is not read.
+    let odd =
+        stackup.replace("(thickness 0.018)", "(thickness 5)").replace("(thickness 0.07)", "").replacen("(thickness 0.0152)", "(thickness nan)", 1);
+    let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
+    assert_eq!(board.copper_thicknesses, [("In2.Cu".to_string(), 0.0152)]);
+    let (meshes, _) = modelled_copper(&FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1));
+    let front = z_range(meshes.iter().find(|mesh| mesh.name == "Copper F.Cu").unwrap());
+    assert!(near(front.1 - front.0, COPPER_THICKNESS), "{front:?}");
+    // Two 15.2 µm inner foils do not fit in a 0.02 mm board: they are left out, as on a board
+    // thinner than one foil, rather than drawn inside each other.
+    let options = KicadOptions { copper: KicadCopper::Mesh, components: false, silkscreen: false, thickness: Some(0.02), ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "thin.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+
+    // Foils that fit together but would sit in each other where they are placed are left out too:
+    // with no dielectric thicknesses the layers are spaced evenly, and in a 0.12 mm board a 0.09 mm
+    // In1 reaches down into a 0.01 mm In2.
+    let uneven = r#"(setup (stackup
+      (layer "In1.Cu" (type "copper") (thickness 0.09))
+      (layer "dielectric 1" (type "core"))
+      (layer "In2.Cu" (type "copper") (thickness 0.01))))"#;
+    let source = FOUR_LAYERS.replacen("(gr_rect", &format!("{uneven}\n  (gr_rect"), 1);
+    let options = KicadOptions { thickness: Some(0.12), ..options };
+    let imported = read_kicad(source.as_bytes(), "uneven.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
+
+    // One layer written two ways (`In01.Cu`, `In1.Cu`) is one layer: its first usable row counts.
+    let twice = stackup.replacen(
+        r#"(layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        r#"(layer "In01.Cu" (type "copper") (thickness 0.02)) (layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        1,
+    );
+    let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{twice}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
+    assert_eq!(
+        board.copper_thicknesses.iter().filter(|(name, _)| name.contains("In0") || name == "In1.Cu").count(),
+        1,
+        "{:?}",
+        board.copper_thicknesses
+    );
+    assert!(board.copper_thicknesses.contains(&("In01.Cu".to_string(), 0.02)), "{:?}", board.copper_thicknesses);
+}
+
+/// A pad in a mask opening shows the board's surface finish (`copper_finish`): gold for the gold
+/// finishes, a silver grey for solder levelling, tin, silver and nickel, bare copper under OSP.
+/// KiCad's default `None`, no finish at all and a finish it does not know keep gold.
+#[test]
+fn bare_pads_take_the_colour_of_the_board_finish() {
+    let pads = |finish: &str| {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+      (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035)) {finish}))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "test:SMD" (layer "F.Cu") (at 15 5)
+        (property "Reference" "R1")
+        (pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu" "F.Paste" "F.Mask"))))"#
+        );
+        let (meshes, _) = modelled_copper(&source);
+        meshes.iter().find(|m| m.name == "Copper F.Cu pads").and_then(|m| m.color)
+    };
+    for finish in ["ENIG", "ENEPIG", "Hard gold", "Immersion gold", "None", "Some new finish"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(PAD_COLOR), "{finish}");
+    }
+    assert_eq!(pads(""), Some(PAD_COLOR), "no finish");
+    for finish in ["HAL SnPb", "HAL lead-free", "Immersion tin", "Immersion silver", "Immersion nickel"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(TIN_COLOR), "{finish}");
+    }
+    for finish in ["OSP", "HT_OSP"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(COPPER_COLOR), "{finish}");
+    }
+}
+
 #[test]
 fn an_overlay_leaves_the_inner_copper_out_and_says_so() {
     let mut load = |_: &str| Err("not used".to_string());
@@ -3017,4 +3208,602 @@ fn a_project_finds_its_board_through_a_link() {
         assert_eq!(found, dir.join("demo.KICAD_PCB"));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Inline stackups reproduce the CC0 export measurements, in mm, without board files.
+fn exact_stack_board(rows: &[(&str, f64)], general: f64) -> String {
+    let layers = rows.iter().map(|(name, t)| format!("(layer \"{name}\" (thickness {t}))")).collect::<String>();
+    let tracks = rows
+        .iter()
+        .filter(|(name, _)| name.ends_with(".Cu"))
+        .map(|(name, _)| format!("(segment (start 2 2) (end 8 2) (width 0.3) (layer \"{name}\"))"))
+        .collect::<String>();
+    format!(
+        "(kicad_pcb (version 20240108) (general (thickness {general})) (setup (stackup {layers}))
+        (gr_rect (start 0 0) (end 10 10) (layer \"Edge.Cuts\") (width 0.05)) {tracks})"
+    )
+}
+
+fn exact_stack_meshes(source: &str, exact: bool, thickness: Option<f64>) -> (Vec<solidcraft_doc::MeshData>, Vec<String>) {
+    let options = KicadOptions {
+        stackup_exact: exact,
+        thickness,
+        copper: KicadCopper::Mesh,
+        representation: KicadRepresentation::Mesh,
+        components: false,
+        silkscreen: false,
+        ..Default::default()
+    };
+    let imported = read_kicad(source.as_bytes(), "stack.kicad_pcb", &options, &mut |_| Err("unused".into())).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("mesh import") };
+    (meshes, imported.feature.warnings)
+}
+
+fn assert_stack_band(meshes: &[solidcraft_doc::MeshData], name: &str, expected: (f64, f64)) {
+    let got = z_range(meshes.iter().find(|m| m.name == name).unwrap());
+    assert!((got.0 - expected.0).abs() <= 0.001 && (got.1 - expected.1).abs() <= 0.001, "{name}: {got:?}, expected {expected:?}");
+}
+
+const EXACT_FOUR: &[(&str, f64)] =
+    &[("F.Cu", 0.035), ("dielectric 1", 0.15), ("In1.Cu", 0.035), ("dielectric 2", 1.0), ("In2.Cu", 0.0175), ("dielectric 3", 0.25), ("B.Cu", 0.035)];
+
+#[test]
+fn exact_stackup_substrate_and_outer_foil_follow_measured_dimensions() {
+    // D excludes outer foils and masks; a general 1.6 with a total 1.2 gives D=1.11.
+    for (rows, general, d, front) in [
+        (EXACT_FOUR, 1.5425, 1.4525, 0.035),
+        (&[("F.Cu", 0.07), ("dielectric 1", 1.5), ("B.Cu", 0.035)][..], 1.625, 1.5, 0.07),
+        (&[("F.Cu", 0.035), ("dielectric 1", 1.11), ("B.Cu", 0.035)][..], 1.6, 1.11, 0.035),
+    ] {
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(rows, general), true, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_stack_band(&meshes, "Copper F.Cu", (d, d + front));
+        assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+        assert!((z_range(&meshes[0]).1 - d).abs() < 0.001);
+    }
+    let (meshes, _) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(2.0));
+    assert!((z_range(&meshes[0]).1 - 2.0).abs() < 0.001);
+    assert_stack_band(&meshes, "Copper In2.Cu", (0.25, 0.2675));
+}
+
+#[test]
+fn exact_stackup_inner_bottoms_are_absolute_measured_bands() {
+    let six = &[
+        ("F.Cu", 0.035),
+        ("dielectric 1", 0.1),
+        ("In1.Cu", 0.0175),
+        ("dielectric 2", 0.3),
+        ("In2.Cu", 0.035),
+        ("dielectric 3", 0.15),
+        ("In3.Cu", 0.035),
+        ("dielectric 4", 0.5),
+        ("In4.Cu", 0.0175),
+        ("dielectric 5", 0.12),
+        ("B.Cu", 0.035),
+    ];
+    for (rows, general, d, bands) in [
+        (EXACT_FOUR, 1.5425, 1.4525, vec![(1, 1.2675, 1.3025), (2, 0.25, 0.2675)]),
+        (&six[..], 1.365, 1.275, vec![(1, 1.1575, 1.175), (2, 0.8225, 0.8575), (3, 0.6375, 0.6725), (4, 0.12, 0.1375)]),
+    ] {
+        // Sum bottom-up: each dielectric plus each inner foil below the chosen foil.
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(rows, general), true, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!((z_range(&meshes[0]).1 - d).abs() < 0.001);
+        assert_stack_band(&meshes, "Copper F.Cu", (d, d + 0.035));
+        assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+        for (n, lo, hi) in bands {
+            assert_stack_band(&meshes, &format!("Copper In{n}.Cu"), (lo, hi));
+        }
+    }
+}
+
+#[test]
+fn exact_stackup_invalid_input_falls_back_once_with_a_reason() {
+    for (stack, reason) in [
+        ("", "no setup stackup"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric) (layer B.Cu)))", "missing thickness"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness 1) addsublayer) (layer B.Cu)))", "sublayers"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness bad)) (layer B.Cu)))", "unreadable"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness -1)) (layer B.Cu)))", "out of range"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness 0)) (layer B.Cu)))", "zero"),
+    ] {
+        let source = format!("(kicad_pcb (general (thickness 1.6)) {stack})");
+        let off = parse_kicad_board(source.as_bytes(), "b.kicad_pcb").unwrap();
+        let on = parse_kicad_board_with(source.as_bytes(), "b.kicad_pcb", KicadOptions { stackup_exact: true, ..Default::default() }).unwrap();
+        assert_eq!(on.thickness, off.thickness);
+        assert_eq!(on.inner_layers, off.inner_layers);
+        assert_eq!(on.warnings.len(), off.warnings.len() + 1);
+        assert!(on.warnings.last().unwrap().contains(reason), "{:?}", on.warnings);
+    }
+}
+
+#[test]
+fn exact_stackup_caps_individual_values_and_the_total() {
+    for rows in [
+        vec![("F.Cu", 0.035), ("dielectric 1", 2000.0), ("B.Cu", 0.035)],
+        vec![("F.Cu", 0.035), ("dielectric 1", 600.0), ("dielectric 2", 600.0), ("B.Cu", 0.035)],
+        vec![("F.Cu", 0.035), ("dielectric 1", f64::INFINITY), ("B.Cu", 0.035)],
+    ] {
+        let source = exact_stack_board(&rows, 1.6);
+        let board = parse_kicad_board_with(source.as_bytes(), "b.kicad_pcb", KicadOptions { stackup_exact: true, ..Default::default() }).unwrap();
+        assert_eq!(board.thickness, 1.6);
+        assert!(board.warnings.iter().any(|w| w.contains("exact stackup ignored")));
+    }
+}
+
+#[test]
+fn exact_stackup_off_preserves_general_thickness_and_scaled_centres() {
+    let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), false, None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.5425).abs() < 0.001);
+    assert_stack_band(&meshes, "Copper F.Cu", (1.5425, 1.5775));
+    assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+    // Legacy centres use distance from the front divided by D, scaled by general T.
+    let centre = 1.5425 * (1.0 - (0.15 + 0.035 / 2.0) / 1.4525);
+    assert_stack_band(&meshes, "Copper In1.Cu", (centre - 0.0175, centre + 0.0175));
+}
+
+fn solder_mask_source(items: &str) -> String {
+    format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+        (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts")) {items})"#
+    )
+}
+
+fn solder_mask_import(items: &str, holes: KicadHoles) -> KicadImport {
+    let source = solder_mask_source(items);
+    let options = KicadOptions {
+        solder_mask: KicadSolderMask::Mesh,
+        copper: KicadCopper::None,
+        components: false,
+        silkscreen: false,
+        holes,
+        ..Default::default()
+    };
+    let mut load = |_: &str| Err("not used".to_string());
+    read_kicad(source.as_bytes(), "mask.kicad_pcb", &options, &mut load).unwrap()
+}
+
+// Preserve the strict geometric checks on analytic regions. Verify the displayed mesh
+// separately: each circular chord's lost area is bounded by arc length * chord tolerance.
+fn solder_mask_analytic_opening(items: &str, holes: KicadHoles, layer: &str, imported: &KicadImport) -> f64 {
+    let options = KicadOptions { solder_mask: KicadSolderMask::Mesh, holes, ..Default::default() };
+    let mut board = parse_kicad_board_with(solder_mask_source(items).as_bytes(), "mask.kicad_pcb", options).unwrap();
+    keep_holes(&mut board, holes);
+    let base = regions_from_loops_noted(outline_loops(&board).unwrap(), Some(&board.drills), &mut Vec::new());
+    let side = usize::from(layer == "B.Mask");
+    let (regions, skipped) = solder_mask_regions(&board, &base, side, layer).unwrap();
+    assert_eq!(skipped, 0);
+    let analytic = 1500.0 - regions.iter().map(|r| r.area()).sum::<f64>();
+    let sampling_bound: f64 = regions
+        .iter()
+        .flat_map(|r| std::iter::once(&r.outer).chain(r.holes.iter()))
+        .flat_map(|l| &l.segs)
+        .map(|segment| match segment {
+            Seg2::Arc { radius, sweep, .. } => radius.abs() * sweep.abs() * CURVE_TOLERANCE,
+            _ => 0.0,
+        })
+        .sum();
+    let mesh = 1500.0 - layer_area(imported, &format!("Solder mask {layer}"), 0.01);
+    assert!((mesh - analytic).abs() <= sampling_bound + 1e-6, "{layer}: mesh {mesh}, analytic {analytic}, sampling bound {sampling_bound}");
+    println!("{layer}: analytic opening {analytic:.12} mm², mesh {mesh:.12} mm², sampling bound {sampling_bound:.12} mm²");
+    analytic
+}
+
+#[test]
+fn solder_mask_shapes_match_the_cc0_k10_opening_measurements() {
+    // Our CC0 k10-mask-shapes README records KiCad 10.0.8 polygon areas in mm².
+    // Curves are faceted inside their analytic boundary. Straight fills also have exact
+    // hand-derived areas: L = 10*3 + 3*4 = 42; triangle = 5*6/2 = 15; rectangle = 4*3 = 12.
+    let cases = [
+        (
+            "L",
+            r#"(gr_poly (pts (xy 5 5) (xy 15 5) (xy 15 8) (xy 8 8) (xy 8 12) (xy 5 12)) (stroke (width 0)) (fill yes) (layer "F.Mask"))"#,
+            "F.Mask",
+            42.0,
+            Some(42.0),
+        ),
+        (
+            "rectangle",
+            r#"(gr_rect (start 20 5) (end 28 12) (stroke (width 0.2)) (fill yes) (layer "F.Mask"))"#,
+            "F.Mask",
+            59.0312,
+            Some(56.0 + 30.0 * 0.1 + std::f64::consts::PI * 0.01),
+        ),
+        ("disc", r#"(gr_circle (center 36 8.5) (end 39 8.5) (stroke (width 0.2)) (fill yes) (layer "F.Mask"))"#, "F.Mask", 30.1843, None),
+        (
+            "triangle",
+            r#"(gr_poly (pts (xy 42 4) (xy 47 4) (xy 44.5 10)) (stroke (width 0)) (fill yes) (layer "B.Mask"))"#,
+            "B.Mask",
+            15.0,
+            Some(15.0),
+        ),
+        ("line", r#"(gr_line (start 5 16) (end 15 16) (stroke (width 0.5)) (layer "F.Mask"))"#, "F.Mask", 5.1959, None),
+        ("arc", r#"(gr_arc (start 20 20) (mid 22 18) (end 24 20) (stroke (width 0.4)) (layer "F.Mask"))"#, "F.Mask", 2.6354, None),
+        ("ring", r#"(gr_circle (center 30 20) (end 32 20) (stroke (width 0.3)) (fill no) (layer "F.Mask"))"#, "F.Mask", 3.7639, None),
+        (
+            "flipped footprint",
+            r#"(footprint "test:Shapes" (layer "B.Cu") (at 40 22 150)
+          (fp_poly (pts (xy -2 1.5) (xy 2 1.5) (xy 2 -1.5) (xy -2 -1.5)) (stroke (width 0)) (fill yes) (layer "B.Mask")))"#,
+            "B.Mask",
+            12.0,
+            Some(12.0),
+        ),
+    ];
+    for (name, items, side, measured, exact) in cases {
+        let imported = solder_mask_import(items, KicadHoles::None);
+        let opening = solder_mask_analytic_opening(items, KicadHoles::None, side, &imported);
+        assert!((opening - measured).abs() <= measured * 0.001, "{name}: opening {opening}, measured {measured}");
+        if let Some(exact) = exact {
+            assert!((opening - exact).abs() < 0.001, "{name}: opening {opening}, exact {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_pad_margin_has_round_corners_and_preserves_precedence() {
+    // Expansion of a 1×2 rectangle by r: A = 2 + perimeter*r + pi*r².
+    // Erosion by 0.1 leaves a 0.8×1.8 rectangle. Explicit zero overrides inheritance.
+    for (footprint, pad, margin) in [
+        ("", "", 0.3),
+        ("(solder_mask_margin 0.2)", "", 0.2),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin 0.1)", 0.1),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin 0)", 0.0),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin -0.1)", -0.1),
+    ] {
+        let items = format!(
+            r#"(setup (pad_to_mask_clearance 0.3))
+          (footprint "test:Pad" (layer "F.Cu") (at 10 10) {footprint}
+            (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "*.Mask") {pad}))"#
+        );
+        let imported = solder_mask_import(&items, KicadHoles::None);
+        let exact = if margin < 0.0 { 0.8 * 1.8 } else { 2.0 + 6.0 * margin + std::f64::consts::PI * margin * margin };
+        for side in ["F.Mask", "B.Mask"] {
+            let opening = solder_mask_analytic_opening(&items, KicadHoles::None, side, &imported);
+            assert!((opening - exact).abs() < 0.001, "{side}, margin {margin}: {opening} vs {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_vias_use_the_setup_and_each_sides_override() {
+    // With holes off, front opens two discs and back one, all radius 0.6 mm.
+    // With holes on, tented vias additionally lose only their radius 0.3 mm drill.
+    let items = r#"(setup (tenting (front no) (back yes)))
+      (via (at 4 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu"))
+      (via (at 10 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (tenting (front yes) (back no)))
+      (via (at 16 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu"))"#;
+    for holes in [KicadHoles::None, KicadHoles::All] {
+        let imported = solder_mask_import(items, holes);
+        for (side, open, tented) in [("F.Mask", 2.0, 1.0), ("B.Mask", 1.0, 2.0)] {
+            let exact = std::f64::consts::PI * (open * 0.36 + if holes == KicadHoles::All { tented * 0.09 } else { 0.0 });
+            let opening = solder_mask_analytic_opening(items, holes, side, &imported);
+            assert!((opening - exact).abs() < 0.005, "{holes:?} {side}: {opening} vs {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_is_closed_on_both_sides_and_uses_the_board_colour() {
+    let imported = solder_mask_import(r#"(gr_rect (start 20 10) (end 25 15) (layer "Edge.Cuts"))"#, KicadHoles::None);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    for side in ["F.Mask", "B.Mask"] {
+        let mesh = meshes.iter().find(|mesh| mesh.name == format!("Solder mask {side}")).unwrap();
+        let positions: Vec<Vec3> = mesh.positions.as_chunks::<3>().0.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        let triangles = mesh.triangles.as_chunks::<3>().0.to_vec();
+        let body = solidcraft_kernel::mesh_body(&positions, &triangles).unwrap();
+        assert_eq!(mesh.color, Some(DEFAULT_BOARD_COLOR));
+        assert!(body.is_closed_mesh(), "{side}");
+        // Both coats lose the 5×5 mm board cutout and are 0.01 mm thick.
+        assert!((solidcraft_kernel::measure(&body).unwrap().volume - 14.75).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn solder_mask_default_is_identical_to_explicit_none() {
+    assert_eq!(KicadOptions::default().solder_mask, KicadSolderMask::None);
+    let source = BOARD.replace(
+        "(general (thickness 1.6))",
+        r#"(general (thickness 1.6))
+      (gr_rect (start 2 2) (end 4 4) (layer "F.Mask") (fill yes) (stroke (width 0)))"#,
+    );
+    let mut load = |_: &str| Err("not used".to_string());
+    let default = read_kicad(source.as_bytes(), "default.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+    let none = KicadOptions { solder_mask: KicadSolderMask::None, ..Default::default() };
+    let explicit = read_kicad(source.as_bytes(), "default.kicad_pcb", &none, &mut load).unwrap();
+    let baseline = read_kicad(BOARD.as_bytes(), "default.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+    assert_eq!(default.feature.kind, baseline.feature.kind, "ignored mask graphics leave all existing bodies unchanged");
+    assert_eq!(default.feature.kind, explicit.feature.kind);
+    assert_eq!(default.feature.body_names, explicit.feature.body_names);
+    assert_eq!(default.feature.warnings, explicit.feature.warnings);
+    assert_eq!(default.board_step, explicit.board_step);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &default.feature.kind else { panic!("expected a mesh import") };
+    assert!(meshes.iter().all(|mesh| !mesh.name.starts_with("Solder mask")));
+}
+
+#[test]
+fn solder_mask_minimum_web_width_is_reported_once_without_changing_openings() {
+    // The two 1×2 mm openings stay separate. The setup's minimum web rule is unmeasured,
+    // so it must not fill their 0.1 mm gap or change their combined 4 mm² area.
+    let items = r#"(setup (solder_mask_min_width 0.5))
+      (footprint "test:Pads" (layer "F.Cu") (at 10 10)
+        (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "F.Mask"))
+        (pad "2" smd rect (at 1.1 0) (size 1 2) (layers "F.Cu" "F.Mask")))"#;
+    let imported = solder_mask_import(items, KicadHoles::None);
+    assert_eq!(imported.feature.warnings.iter().filter(|warning| warning.contains("solder_mask_min_width")).count(), 1);
+    assert!((solder_mask_analytic_opening(items, KicadHoles::None, "F.Mask", &imported) - 4.0).abs() < 0.001);
+}
+
+#[test]
+fn solder_mask_stackup_depth_and_measured_outer_faces_do_not_share_copper_planes() {
+    for depth in [0.01, 0.015, 0.02] {
+        let items = format!(
+            r#"(setup (stackup
+          (layer "F.Mask" (type "Top Solder Mask") (thickness {depth}))
+          (layer "B.Mask" (type "Bottom Solder Mask") (thickness {depth}))))"#
+        );
+        let imported = solder_mask_import(&items, KicadHoles::None);
+        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+        for side in ["F.Mask", "B.Mask"] {
+            let mesh = meshes.iter().find(|mesh| mesh.name == format!("Solder mask {side}")).unwrap();
+            let (low, high) = z_range(mesh);
+            assert!((high - low - depth).abs() < 1e-12, "{side}: {low}..{high}, thickness {depth}");
+            // Our measured STEP face is 0.015 mm beyond the 0.035 mm foil.
+            // The importer keeps its existing 1.6 mm substrate; a one-nanometre separation avoids
+            // coplanar faces when the inward coat face reaches foil or proud pad height.
+            let outer = if side == "F.Mask" { high } else { low };
+            let measured = if side == "F.Mask" { 1.6 + 0.035 + 0.015 } else { -0.035 - 0.015 };
+            assert!((outer - measured).abs() < 2e-6, "{side}: outer {outer} vs measured {measured}");
+            for copper in if side == "F.Mask" { [1.6 + 0.035, 1.6 + 0.04] } else { [-0.035, -0.04] } {
+                assert!((low - copper).abs() > 1e-9 && (high - copper).abs() > 1e-9, "{side}: {low}..{high} shares copper plane {copper}");
+            }
+        }
+    }
+}
+
+#[test]
+fn solder_mask_keeps_three_thousand_round_pad_openings_on_both_faces() {
+    let mut source = String::from(
+        r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 61 51) (layer "Edge.Cuts"))
+      (footprint "test:Grid" (layer "F.Cu") (at 0 0)"#,
+    );
+    for row in 0..50 {
+        for column in 0..60 {
+            source.push_str(&format!(
+                r#"(pad "{}" smd circle (at {} {}) (size 0.5 0.5) (layers "F.Cu" "*.Mask"))"#,
+                row * 60 + column,
+                column + 1,
+                row + 1
+            ));
+        }
+    }
+    source.push_str("))");
+    let options = KicadOptions {
+        solder_mask: KicadSolderMask::Mesh,
+        copper: KicadCopper::None,
+        components: false,
+        silkscreen: false,
+        holes: KicadHoles::None,
+        ..Default::default()
+    };
+    // Check the analytic arrangement too: every isolated pad remains a distinct hole.
+    let board = parse_kicad_board_with(source.as_bytes(), "grid.kicad_pcb", options.clone()).unwrap();
+    let base = regions_from_loops_noted(outline_loops(&board).unwrap(), None, &mut Vec::new());
+    for (side, layer) in ["F.Mask", "B.Mask"].into_iter().enumerate() {
+        let (regions, skipped) = solder_mask_regions(&board, &base, side, layer).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.iter().map(|r| r.holes.len()).sum::<usize>(), 3000);
+        let opening = 61.0 * 51.0 - regions.iter().map(|r| r.area()).sum::<f64>();
+        assert!((opening - 3000.0 * std::f64::consts::PI / 16.0).abs() < 1e-7, "{layer}: {opening}");
+        println!("3000 pads {layer}: analytic opening {opening:.12} mm², expected {:.12} mm², holes 3000", 3000.0 * std::f64::consts::PI / 16.0);
+    }
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "grid.kicad_pcb", &options, &mut load).unwrap();
+    assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+    // 60*50 disjoint discs, radius 0.25: exact opening = 3000*pi/16 mm².
+    // Inscribed chords within tolerance t can lose at most the radial band's area:
+    // 3000*pi*(r²-(r-t)²). This bound comes from geometry, not the measured mesh.
+    let exact = 3000.0 * std::f64::consts::PI * 0.25_f64.det_powi(2);
+    let sampling_bound = 3000.0 * std::f64::consts::PI * (0.25_f64.det_powi(2) - (0.25 - CURVE_TOLERANCE).det_powi(2));
+    for side in ["F.Mask", "B.Mask"] {
+        let opening = 61.0 * 51.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+        assert!(opening <= exact + 1e-6 && exact - opening <= sampling_bound, "{side}: opening {opening}, exact {exact}, bound {sampling_bound}");
+        println!("3000 pads {side}: mesh opening {opening:.12} mm², exact {exact:.12} mm², sampling bound {sampling_bound:.12} mm²");
+    }
+}
+
+#[test]
+fn solder_mask_unions_a_row_of_touching_openings_and_clips_an_edge_opening() {
+    // Three 2*2 squares at x=10,11,12 unite to a 4*2 rectangle (8 mm²).
+    // The 2*2 square centred on x=0 loses its outside half, opening another 2 mm².
+    let items = r#"(footprint "test:Row" (layer "F.Cu") (at 0 10)
+      (pad "1" smd rect (at 10 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "2" smd rect (at 11 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "3" smd rect (at 12 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "4" smd rect (at 0 0) (size 2 2) (layers "F.Cu" "*.Mask")))"#;
+    let imported = solder_mask_import(items, KicadHoles::None);
+    assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+    for side in ["F.Mask", "B.Mask"] {
+        let opening = 1500.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+        assert!((opening - 10.0).abs() < 1e-6, "{side}: {opening}");
+        println!("overlap row and edge {side}: opening {opening:.12} mm², expected 10 mm²");
+    }
+}
+
+#[test]
+fn solder_mask_accepts_solid_and_yes_fills_on_board_and_footprint_graphics() {
+    // Every filled 2*3 rectangle opens exactly 6 mm²; zero stroke contributes no area.
+    for fill in ["solid", "yes"] {
+        for footprint in [false, true] {
+            let shape = if footprint { "fp_rect" } else { "gr_rect" };
+            let graphic = format!(r#"({shape} (start 5 5) (end 7 8) (stroke (width 0)) (fill {fill}) (layer "F.Mask"))"#);
+            let items = if footprint { format!(r#"(footprint "test:Fill" (layer "F.Cu") (at 0 0) {graphic})"#) } else { graphic };
+            let imported = solder_mask_import(&items, KicadHoles::None);
+            assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+            let opening = 1500.0 - layer_area(&imported, "Solder mask F.Mask", 0.01);
+            assert!((opening - 6.0).abs() < 1e-6, "{fill}, footprint {footprint}: {opening}");
+            println!("fill {fill}, footprint {footprint}: opening {opening:.12} mm², expected 6 mm²");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_omits_disabled_drills_but_keeps_their_pad_openings() {
+    // A tented plated pad has no mask opening unless its drill is kept.
+    // An explicitly open 2*2 pad opens 4 mm² even when its 1 mm drill is omitted.
+    for open in [false, true] {
+        let layers = if open { r#""*.Cu" "*.Mask""# } else { r#""*.Cu""# };
+        let items = format!(
+            r#"(footprint "test:Plated" (layer "F.Cu") (at 10 10)
+          (pad "1" thru_hole rect (at 0 0) (size 2 2) (drill 1) (layers {layers})))"#
+        );
+        for holes in [KicadHoles::None, KicadHoles::Mounting, KicadHoles::Pads, KicadHoles::All] {
+            let imported = solder_mask_import(&items, holes);
+            assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+            let expected = if open {
+                4.0
+            } else if matches!(holes, KicadHoles::Pads | KicadHoles::All) {
+                std::f64::consts::PI * 0.25
+            } else {
+                0.0
+            };
+            for side in ["F.Mask", "B.Mask"] {
+                let opening = 1500.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+                // The circular drill's chords stay within CURVE_TOLERANCE of radius 0.5.
+                let tolerance = if expected > 0.0 && !open { std::f64::consts::PI * (0.25 - (0.5 - CURVE_TOLERANCE).det_powi(2)) } else { 1e-6 };
+                assert!((opening - expected).abs() <= tolerance, "{side}, {holes:?}, open {open}: {opening} vs {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn solder_mask_kernel_offset_and_path_buffer_preserve_analytic_areas() {
+    let region =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 2.0), Vec2::new(0.0, 2.0)]), holes: Vec::new() };
+    let grown = solidcraft_kernel::offset_planar_regions(std::slice::from_ref(&region), 0.1).unwrap();
+    // Steiner's formula: area + perimeter*r + pi*r² = 2 + 0.6 + pi*0.01.
+    let area: f64 = grown.iter().map(|r| r.area()).sum();
+    let exact = 2.6 + std::f64::consts::PI * 0.01;
+    assert!((area - exact).abs() < 1e-8, "offset: {area} vs {exact}");
+    let shrunk = solidcraft_kernel::offset_planar_regions(&[region], -0.1).unwrap();
+    assert!((shrunk.iter().map(|r| r.area()).sum::<f64>() - 0.8 * 1.8).abs() < 1e-8);
+    let line = [Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(2.0, 0.0) }];
+    let buffered = solidcraft_kernel::buffer_planar_path(&line, 0.1).unwrap();
+    // A 2*0.2 strip and two half-discs of radius 0.1.
+    let area: f64 = buffered.iter().map(|r| r.area()).sum();
+    let exact = 0.4 + std::f64::consts::PI * 0.01;
+    assert!((area - exact).abs() < 1e-8, "buffer: {area} vs {exact}");
+    assert!(solidcraft_kernel::buffer_planar_path(&line, f64::NAN).is_err());
+}
+
+#[test]
+fn exact_component_models_share_whole_coloured_bodies_and_mesh_placement() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {
+        opacity: 1.0,
+        faces: vec![solidcraft_kernel::FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 1.0, name: None }],
+        name: None,
+        layer: None,
+    }));
+    let step = solidcraft_kernel::step_export_bodies(
+        &[solidcraft_kernel::ExportBody { name: "box".into(), body: &body, color: Some([1.0, 0.0, 0.0]) }],
+        &Default::default(),
+    )
+    .unwrap();
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5 90) (property "Reference" "U1")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90))))
+      (footprint "part" (layer "B.Cu") (at 15 10 90) (property "Reference" "U2")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90)))))"#;
+    let read = |mode| {
+        let options = KicadOptions { component_bodies: mode, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+        read_kicad(source, "board.kicad_pcb", &options, &mut |path| Ok(KicadModelFile { path: path.into(), bytes: step.as_bytes().to_vec() }))
+            .unwrap()
+    };
+    let exact = read(KicadComponentBodies::Solid);
+    let mesh = read(KicadOptions::default().component_bodies);
+    assert!(mesh.component_steps.is_empty(), "the default still builds meshes");
+    assert_eq!(exact.component_steps.len(), 1);
+    assert_eq!(exact.plan.slots.len(), 1);
+    assert_eq!(exact.plan.places.len(), 2);
+    let imp = solidcraft_kernel::step_import_shared(exact.component_steps.values().next().unwrap()).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "face colours do not split the solid");
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_mesh());
+    assert!(imp.bodies[0].body.paint().unwrap().faces.iter().any(|f| f.color == [0.0, 0.0, 1.0]));
+    // A 4 × 2 × 1 box has volume 8 mm³; a uniform factor 2 gives 64 mm³.
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 8.0).abs() < 1e-6);
+    let scaled = component_solid_step(&step, [2.0; 3]).unwrap();
+    let scaled = solidcraft_kernel::step_import_shared(&scaled).unwrap();
+    assert!((solidcraft_kernel::measure(&scaled.bodies[0].body).unwrap().volume - 64.0).abs() < 1e-6);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &mesh.feature.kind else { panic!("mesh path") };
+    for place in &exact.plan.places {
+        let moved = solidcraft_kernel::transform_matrix(&imp.bodies[0].body, place.transform).unwrap();
+        let bbox = solidcraft_kernel::measure(&moved).unwrap().bbox;
+        let mesh_place = mesh.plan.places.iter().find(|p| p.name == place.name).unwrap();
+        let points: Vec<_> = meshes
+            .iter()
+            .zip(&mesh.plan.bodies)
+            .filter(|(_, slot)| **slot == Some(mesh_place.slot))
+            .flat_map(|(m, _)| m.positions.as_chunks::<3>().0)
+            .map(|p| solidcraft_doc::apply_point(&mesh_place.transform, Vec3::new(p[0], p[1], p[2])))
+            .collect();
+        for axis in 0..3 {
+            let coord = |p: Vec3| [p.x, p.y, p.z][axis];
+            let low = points.iter().copied().map(coord).fold(f64::INFINITY, f64::min);
+            let high = points.iter().copied().map(coord).fold(f64::NEG_INFINITY, f64::max);
+            assert!((coord(bbox.min) - low).abs() < 1e-6 && (coord(bbox.max) - high).abs() < 1e-6, "{bbox:?}, {low}..{high}");
+        }
+    }
+}
+
+#[test]
+fn solid_component_option_keeps_vrml_and_nonuniform_step_as_meshes() {
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5)
+        (model "part.wrl") (model "part.step" (scale (xyz 1 2 3)))))"#;
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&body], "").unwrap();
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source, "board.kicad_pcb", &options, &mut |path| {
+        Ok(KicadModelFile {
+            path: path.into(),
+            bytes: if path.ends_with("wrl") { b"#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }".to_vec() } else { step.as_bytes().to_vec() },
+        })
+    })
+    .unwrap();
+    assert!(imported.component_steps.is_empty());
+    assert_eq!(imported.plan.slots.len(), 2);
+    assert_eq!(imported.feature.warnings.len(), 1, "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings[0].contains("non-uniform scale"));
+}
+
+#[test]
+fn zipped_step_components_keep_their_exact_body() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&body], "").unwrap();
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "part" (at 5 5) (layer "F.Cu") (model "part.stpZ")))"#;
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source, "board.kicad_pcb", &options, &mut |path| Ok(KicadModelFile { path: path.into(), bytes: stpz(&step) })).unwrap();
+    assert_eq!(imported.component_steps.len(), 1);
+    let imp = solidcraft_kernel::step_import_shared(imported.component_steps.values().next().unwrap()).unwrap();
+    // 4 × 2 × 1 mm, independent of the zip wrapper.
+    assert!(imp.bodies[0].closed);
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn embedded_step_components_keep_their_exact_body() {
+    let source = embedded_board(&base64_wrapped(&packed_box_step()), "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdef");
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source.as_bytes(), "board.kicad_pcb", &options, &mut |_| Err("embedded models need no disk lookup".into())).unwrap();
+    assert_eq!(imported.component_steps.len(), 1);
+    let imp = solidcraft_kernel::step_import_shared(imported.component_steps.values().next().unwrap()).unwrap();
+    // The generated embedded box measures 10 × 20 × 30 mm: 6000 mm³.
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_mesh());
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6);
 }
