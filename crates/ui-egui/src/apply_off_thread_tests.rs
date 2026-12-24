@@ -1732,6 +1732,44 @@ fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
     h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
 }
 
+/// A 40 × 30 × 20 block with its bottom face picked, and Parting Draft started on it: the bottom
+/// is its plane (a flat-back pattern), so every side is a wall to draft.
+fn parting_draft_on_a_block() -> Harness {
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, 0], "body_name": "Part"})).unwrap();
+    let state = h.app.session.model.state();
+    let part = state.body("Part").unwrap();
+    let point = cad_values::Vec3::new(0.0, 0.0, 0.0);
+    let name = naming::face_name_at_body(part, point).unwrap();
+    let (index, _) = naming::face_on_body(part, &name, point).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Part".into(), index, point }];
+    h.app.start("solid.parting_draft");
+    h
+}
+
+/// C56: OK pressed on a Parting Draft while its preview is still computing does what OK does on
+/// every dialog with a preview: it computes the feature itself, as one transaction beside the
+/// window, and applies it once it is in. It doesn't wait for the preview, and it doesn't apply a
+/// half-done one.
+#[test]
+fn ok_on_a_parting_draft_while_its_preview_computes_computes_and_applies_it() {
+    let mut h = parting_draft_on_a_block();
+    h.frames(1);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::PartingDraft { .. })));
+    let features = h.app.session.doc.features.len();
+    // the preview still computing, as on a slow body
+    h.app.preview.busy = true;
+    h.step(&json!({"key": "Enter"})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "OK applied the feature and closed the dialog");
+    assert_eq!(h.app.session.doc.features.len(), features + 1);
+    assert!(matches!(h.app.session.doc.features.last().map(|f| &f.kind), Some(solidcraft_engine::doc::FeatureKind::PartingDraft { .. })));
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+}
+
 /// An Undo offered by an earlier notice is dropped when OK adopts a computed result: left up, its
 /// button would undo what the dialog just made.
 #[test]

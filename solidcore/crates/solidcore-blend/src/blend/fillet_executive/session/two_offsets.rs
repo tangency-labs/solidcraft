@@ -143,9 +143,9 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
 }
 
 /// One edge's chamfer for [`FilletSession::prepare_chamfers_along`]: on straight sections, and
-/// where its faces bend in an exact section ([`exact_section`]) on their curves, with those
-/// offsets in the order first size, second ([`crate::blend::chamfer_section`]); and whether it
-/// is solved at every station.
+/// where its faces bend in an exact section ([`exact_section`]) on their curves, or beside a cone
+/// on its section at the edge's middle ([`beside_a_cone`]), with those offsets in the order first
+/// size, second ([`crate::blend::chamfer_section`]); and whether it is solved at every station.
 #[derive(Clone, Copy)]
 struct Prepared {
     straight: ChamferDefinition,
@@ -333,6 +333,77 @@ fn section_is_exact(
         .max((at - start).length())
         .max((end - at).length());
     Ok(exact_section([a, b], at, span, tol))
+}
+
+/// The offsets, in the order of the edge uses `u0`, `u1`, of the chamfer of distances `distances`
+/// (in that order too) on edge `id` between a flat and a cone, on the cone's own section square to
+/// the edge at its middle ([`chamfer_section::beside_a_cone`]). That section changes along the
+/// edge, so the distances are as asked at the middle and drift towards the ends. `None` for faces
+/// of other kinds, a cylinder among them ([`exact_section`] has its circle), where the wedge at the
+/// middle is not `wedge`, the one the chamfer is measured at (a closed edge's narrowest), and where
+/// the section has no such chamfer.
+fn beside_a_cone(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    [u0, u1]: [EdgeuseId; 2],
+    distances: [f64; 2],
+    wedge: f64,
+) -> Result<Option<[f64; 2]>> {
+    let mut on = [None; 2];
+    for (slot, u) in on.iter_mut().zip([u0, u1]) {
+        let Some(face) = eu1::face(b, u)? else {
+            return Ok(None);
+        };
+        *slot = crate::topology::face::p2::surface(b, face)?
+            .and_then(AnalyticSupport::of)
+            .map(|a| a.implicit());
+    }
+    let (
+        cone_first,
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        },
+    ) = (match on {
+        [Some(Implicit::Plane { .. }), Some(cone)] => (false, cone),
+        [Some(cone), Some(Implicit::Plane { .. })] => (true, cone),
+        _ => return Ok(None),
+    })
+    else {
+        return Ok(None);
+    };
+    if tan_angle == 0.0 {
+        return Ok(None);
+    }
+    let cone = chamfer_section::ConeAbout {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    };
+    // the flat's first
+    let order = |[x, y]: [f64; 2]| if cone_first { [y, x] } else { [x, y] };
+    let (flat, wall) = if cone_first { (u1, u0) } else { (u0, u1) };
+    let middle = b.edge(id)?.interval.evaluate(0.5);
+    if (wedge_at(k, b, u0, u1, middle)? - wedge).abs() > 1e-5 {
+        return Ok(None);
+    }
+    let o = BinormalOptions::default();
+    let on_flat = evaluate_binormal(k, b, flat, middle, false, &o)?;
+    let into_cone = evaluate_binormal(k, b, wall, middle, false, &o)?
+        .binormal
+        .unitize()?;
+    let made = chamfer_section::beside_a_cone(
+        on_flat.point,
+        on_flat.binormal.unitize()?,
+        into_cone,
+        &cone,
+        order(distances),
+    );
+    Ok(made.map(order))
 }
 
 /// A face's surface by the motions that carry it onto itself, which decide whether its section
@@ -2049,7 +2120,26 @@ impl FilletSession<'_> {
                 // wedge. Elsewhere (a face of another kind, a section that is no circle or that
                 // varies along the edge, an edge measured at its chain's wedge) the sizes are
                 // read on the straight section at the measured wedge, as before.
-                let exact = (own - wedge).abs() <= 1e-5 && section_is_exact(k, target, id, u0, u1)?;
+                let own_wedge = (own - wedge).abs() <= 1e-5;
+                let exact = own_wedge && section_is_exact(k, target, id, u0, u1)?;
+                // Beside a cone, along a flat that is not square to its axis, the section is no
+                // circle and changes along the edge (#38176). Two distances kept as one pair of
+                // offsets are measured on the cone's own section at the edge's middle, where
+                // the wedge was. (A chamfer held at every station has its distances held there
+                // already, and a two-distance round's conic is built only on an exact section.)
+                let on_cone = match size {
+                    ChamferSize::Distances(_) if own_wedge && !exact && !stationwise && !conic => {
+                        beside_a_cone(k, target, id, [u0, u1], chamfer.setbacks(), wedge)?.and_then(
+                            |r| {
+                                let along_first = if on_second { [r[1], r[0]] } else { r };
+                                // offsets that no chamfer at this wedge holds: the straight section's
+                                let c = ChamferDefinition::of_offsets(r, wedge).ok()?;
+                                Some((c, along_first))
+                            },
+                        )
+                    }
+                    _ => None,
+                };
                 let bends = if exact {
                     section_bends(k, target, u0, u1, middle)?
                 } else {
@@ -2119,7 +2209,7 @@ impl FilletSession<'_> {
                             }
                         }
                     }
-                    _ => None,
+                    _ => on_cone,
                 }
             };
             built.push(Some(Prepared {
