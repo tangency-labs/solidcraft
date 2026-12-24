@@ -1,5 +1,6 @@
 //! The measures that tell two bands of facets round one axis (cylinders or cones) from one sphere
-//! or torus through the three circles bounding them.
+//! or torus through the three circles bounding them: which facets are in which row, how far each row
+//! turns, and how far the steps of the mesh round the axis would have it turn.
 
 use crate::analytic::Analytic;
 use crate::det;
@@ -46,6 +47,50 @@ pub fn two_circles(
         }
     }
     found.try_into().ok()
+}
+
+/// The positions in `facets` of the facets of each of two rows round the line through `origin` along
+/// the unit `axis`: their corners are on three circles round it within `tol`, and each facet runs
+/// from one row's circle to its other. `None` when they are not two such rows. Unlike the sharpest
+/// edge between them, this finds the rows of a mesh whose steps round the axis bend more than the
+/// rim the rows share.
+#[must_use]
+pub fn two_rows(
+    facets: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> Option<[Vec<usize>; 2]> {
+    let mut circles: Vec<(f64, f64)> = Vec::new();
+    let mut rows: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (i, facet) in facets.into_iter().enumerate() {
+        let mut on = [0; 3];
+        for (circle, corner) in on.iter_mut().zip(facet) {
+            let (h, r) = meridian(corner, origin, axis);
+            let known = circles
+                .iter()
+                .position(|&(a, b)| (a - h).abs() <= tol && (b - r).abs() <= tol);
+            *circle = match known {
+                Some(k) => k,
+                None if circles.len() < 3 => {
+                    circles.push((h, r));
+                    circles.len() - 1
+                }
+                None => return None,
+            };
+        }
+        let [a, b, c] = on;
+        let between = (a.min(b).min(c), a.max(b).max(c));
+        if between.0 == between.1 || on.iter().any(|&k| k != between.0 && k != between.1) {
+            return None;
+        }
+        match rows.iter_mut().find(|(circles, _)| *circles == between) {
+            Some((_, row)) => row.push(i),
+            None => rows.push((between, vec![i])),
+        }
+    }
+    let [(_, first), (_, second)] = <[_; 2]>::try_from(rows).ok()?;
+    Some([first, second])
 }
 
 /// Whether a facet of `past`, on the far side of one of a band's two `circles` ([`two_circles`]),
@@ -126,6 +171,29 @@ pub fn half_turn([(h0, r0), (h1, r1)]: [(f64, f64); 2], radius: f64) -> f64 {
     det::asin((chord / (2.0 * radius)).min(1.0))
 }
 
+/// The chord of an arc of `radius` that turns twice `half_turn`.
+#[must_use]
+pub fn chord(half_turn: f64, radius: f64) -> f64 {
+    2.0 * radius * det::sin(half_turn)
+}
+
+/// How far an arc of `radius` that turns twice `half_turn` stands off the middle of its chord.
+#[must_use]
+pub fn rise(half_turn: f64, radius: f64) -> f64 {
+    // 1 - cos, without the cancellation for a small turn
+    let s = det::sin(0.5 * half_turn);
+    2.0 * radius * s * s
+}
+
+/// Half the turn of an arc of `radius` that stands off its chord as far as an arc of radius `at`
+/// turning twice `half_turn` does ([`rise`]): the row a mesher holding one chord height makes along
+/// an arc of `radius`, where its step round a circle of radius `at` is twice `half_turn`.
+#[must_use]
+pub fn turn_rising_alike(half_turn: f64, at: f64, radius: f64) -> f64 {
+    let s = det::sin(0.5 * half_turn) * (at / radius).sqrt();
+    2.0 * det::asin(s.min(1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +261,43 @@ mod tests {
         assert!((step - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
         let slant = [[5.0, 0.0, 0.0], [0.0, 4.0, 1.0], [3.0, 0.0, 2.0]];
         assert!(half_step([slant], origin, axis, 1e-9).is_none());
+    }
+
+    /// Two rows of four facets round z between circles of radius 3, 2, and 1 at heights 0, 1, and 3. The
+    /// steps round, a quarter turn each, bend far more than the rim between the rows. A facet
+    /// across both rows, a fourth circle, or one row alone is no two rows.
+    #[test]
+    fn two_rows_are_told_by_their_circles() {
+        let (origin, axis) = ([0.0; 3], [0.0, 0.0, 1.0]);
+        let quarter = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        let at = |(h, r): (f64, f64), k: usize| [r * quarter[k % 4][0], r * quarter[k % 4][1], h];
+        let circles = [(0.0, 3.0), (1.0, 2.0), (3.0, 1.0), (4.0, 3.0)];
+        let mut facets = Vec::new();
+        for k in 0..4 {
+            facets.push([at(circles[0], k), at(circles[0], k + 1), at(circles[1], k)]);
+            facets.push([at(circles[1], k), at(circles[1], k + 1), at(circles[2], k)]);
+        }
+        let rows = |facets: &[[[f64; 3]; 3]]| two_rows(facets.iter().copied(), origin, axis, 1e-9);
+        assert_eq!(rows(&facets), Some([vec![0, 2, 4, 6], vec![1, 3, 5, 7]]));
+        assert_eq!(rows(&facets[..1]), None);
+        for third in [circles[2], circles[3]] {
+            let mut more = facets.clone();
+            more.push([at(circles[0], 0), at(circles[1], 0), at(third, 0)]);
+            assert_eq!(rows(&more), None);
+        }
+    }
+
+    /// An arc of radius 5 turning 2 asin(3/5) has the chord 6 and stands 5 - 4 off its middle. One of
+    /// radius 10 standing 1 off as well has half its turn at acos(9/10), and one of radius 0.4 can
+    /// not stand that far off: its turn is taken as whole.
+    #[test]
+    fn the_chord_and_the_rise_of_an_arc() {
+        let half = det::asin(0.6);
+        assert!((chord(half, 5.0) - 6.0).abs() < 1e-12);
+        assert!((rise(half, 5.0) - 1.0).abs() < 1e-12);
+        let alike = turn_rising_alike(half, 5.0, 10.0);
+        assert!((alike - det::acos(0.9)).abs() < 1e-12);
+        assert!((rise(alike, 10.0) - 1.0).abs() < 1e-12);
+        assert!((turn_rising_alike(half, 5.0, 0.4) - std::f64::consts::PI).abs() < 1e-12);
     }
 }

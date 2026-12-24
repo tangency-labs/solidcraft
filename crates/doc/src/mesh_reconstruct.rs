@@ -22,6 +22,10 @@ pub(crate) struct Reconstructed {
     pub tolerance: f64,
     /// Places read as two bands of cylinders or cones that could also be one round face.
     pub also_round: usize,
+    /// Round faces that could also be two bands of cylinders or cones.
+    pub also_bands: usize,
+    /// How far those faces are from the middles of the sides of the mesh's facets, at most (mm).
+    pub also_bands_off: f64,
 }
 
 /// `triangles` over `positions` rebuilt as a solid on fitted primitives within `tolerance` (mm).
@@ -56,6 +60,8 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         facet_faces: fitted.brep.facet_faces(),
         tolerance: fitted.tolerance,
         also_round: fitted.also_round,
+        also_bands: fitted.also_bands,
+        also_bands_off: fitted.also_bands_off,
     })
 }
 

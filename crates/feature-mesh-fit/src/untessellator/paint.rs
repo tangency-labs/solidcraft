@@ -658,7 +658,7 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     // cylinder or cone they lie along
     super::refine::ruled_bands(mesh, &mut out_groups);
     // the arc through the three circles of two bands holds their vertices as the two cones do: unevenly turning
-    // bands are the cones
+    // bands are the cones, and a torus that may as well be two is marked for the conversion to say so
     super::refine::part_uneven_bands(mesh, &mut out_groups, &mut owner);
     pass(21)?;
     let unpainted = owner.iter().filter(|o| **o < 0).count();

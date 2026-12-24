@@ -2520,3 +2520,80 @@ fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
         assert!(notes.is_empty(), "{notes:?}");
     }
 }
+
+/// Two stacks of three cones whose lower two bands lie on one torus through their three circles as exactly as on
+/// their cones. Read as that torus, they came out at 2461.92 and 3697.72 mm³ with nothing said; main refused both.
+/// The first is meshed 72 round and its bands turn nearly alike on the torus, the second only 12 round.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 461.64, 673.88, and 1354.82, together 2490.34 mm³, and 939.73, 612.86,
+/// and 2104.36, together 3656.95 mm³. The mesh's corners are on the cones exactly, so the cones through them are
+/// those cones to rounding. The tolerance of 0.05 mm would allow far more, 0.05 mm over the bands' 800 mm² or so, but
+/// 0.05 mm³ is still far under the 28 and 41 mm³ the torus is off.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
+    let stacks: [(u32, [(f64, f64); 4], f64); 2] = [
+        (72, [(0.0, 4.192), (6.3562, 5.399), (11.726, 7.1988), (18.8552, 8.3424)], 2_490.342),
+        (12, [(0.0, 8.8231), (3.5838, 9.4453), (5.9055, 8.8848), (12.2072, 11.6722)], 3_656.951),
+    ];
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    for (n, rings, stated) in stacks {
+        let exact: f64 = rings.windows(2).map(|w| frustum(w[1].0 - w[0].0, w[0].1, w[1].1)).sum();
+        assert!((exact - stated).abs() < 0.001, "{exact}");
+        for upside_down in [false, true] {
+            let height = |z: f64| if upside_down { rings[3].0 - z } else { z };
+            let mut positions = Vec::new();
+            for (z, r) in rings {
+                for i in 0..n {
+                    let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+                    positions.extend([r * cos, r * sin, height(z)]);
+                }
+            }
+            positions.extend([0.0, 0.0, height(rings[0].0), 0.0, 0.0, height(rings[3].0)]);
+            let (bottom, top) = (4 * n, 4 * n + 1);
+            let mut triangles = Vec::new();
+            for i in 0..n {
+                let k = (i + 1) % n;
+                for band in [0, n, 2 * n] {
+                    let (a, b) = (band, band + n);
+                    triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+                }
+                triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+            }
+            if upside_down {
+                // mirrored, each facet faces in until two of its corners change places
+                for facet in triangles.as_chunks_mut::<3>().0 {
+                    facet.swap(1, 2);
+                }
+            }
+            let mesh = MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            };
+            let mut doc = Document::default();
+            doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+            let mut s = Session::new(doc);
+            run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+            assert_no_errors(&s);
+            {
+                let state = s.model.state();
+                let solid = &state.body("Mesh").unwrap().body;
+                assert!(!solid.is_mesh());
+                assert!(solid.validity().is_empty());
+                let measurement = solidcraft_kernel::measure(solid).unwrap();
+                let faces = &measurement.merged.face_types;
+                let found = (faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>());
+                assert_eq!(found, (Some(&2), Some(&3), 5), "{n} round, upside down {upside_down}: {faces:?}");
+            }
+            let got = volume(&mut s);
+            assert!((got - exact).abs() < 0.05, "{n} round, upside down {upside_down}: {got} against {exact}");
+            // the torus holds the two bands' corners too, and the conversion says so
+            let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+            assert!(notes.len() == 1 && notes[0].contains("in 1 place(s) could also be one round face"), "{notes:?}");
+        }
+    }
+}

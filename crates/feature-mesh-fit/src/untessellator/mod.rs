@@ -48,6 +48,10 @@ pub struct Reconstruction {
     pub tolerance: f64,
     /// Places read as two bands of cylinders or cones whose corners are on one sphere or torus too.
     pub also_round: usize,
+    /// Tori read as one round face whose two rows of facets may as well be two bands of cylinders or cones.
+    pub also_bands: usize,
+    /// How far the middles of the sides of those tori's facets are from them, at most (mm).
+    pub also_bands_off: f64,
 }
 
 /// `triangles` over `positions` (mm) painted into face groups, each fitted a plane, cylinder,
@@ -108,7 +112,19 @@ pub fn reconstruct_watched(
     }
     // two groups a place
     let also_round = painted.groups.iter().filter(|g| g.typed_by == refine::ALSO_ROUND).count() / 2;
-    Ok(Reconstruction { brep, tolerance: mesh.exact(), also_round })
+    let also_bands: Vec<f64> = painted
+        .groups
+        .iter()
+        .filter(|g| g.typed_by == refine::ALSO_BANDS)
+        .filter_map(|g| g.fit.map(|f| refine::middle_off(&g.tris, &mesh, &f.surface)))
+        .collect();
+    Ok(Reconstruction {
+        brep,
+        tolerance: mesh.exact(),
+        also_round,
+        also_bands: also_bands.len(),
+        also_bands_off: also_bands.into_iter().fold(0.0, f64::max),
+    })
 }
 
 #[cfg(test)]
