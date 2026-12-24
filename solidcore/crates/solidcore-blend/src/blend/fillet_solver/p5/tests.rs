@@ -568,6 +568,54 @@ fn tangent_split_solves_a_mated_rail_end_once() {
         ]
     );
 }
+/// #16948: a piece that rides an edge has the edge's pipe as its support. Where the ride is
+/// refused partway the solver is on its own faces again, for the search of the radius that fits:
+/// dropping points on the pipe moved in onto the edge took it minutes.
+#[test]
+fn a_ride_refused_partway_leaves_the_solver_on_its_own_faces() {
+    /// A ride refused before its edge is noted as rolled onto, or after.
+    struct Riding {
+        noted: bool,
+    }
+    impl RecoveryOps for Riding {
+        fn convex(
+            &mut self,
+            _: &mut Recovery<'_>,
+            _: EdgeuseId,
+            _: u64,
+            _: bool,
+            _: f64,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+        fn find_side(&mut self, c: &mut Recovery<'_>, _: SideSearch<'_>) -> Result<SideHit> {
+            let solver = c.solver.solver_mut();
+            let mut pipe = solver.surfaces[0].clone().unwrap();
+            pipe.key = 99;
+            solver.surfaces[0] = Some(pipe);
+            solver.orientations[0] = -1.0;
+            if self.noted {
+                solver.rolled_edges[0] = Some(RolledEdge {
+                    edge: EdgeId::from_index(0),
+                    fan: crate::blend::edge_support::FanParameter::V,
+                });
+            }
+            Err(ride_refused())
+        }
+    }
+    for noted in [false, true] {
+        let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+        let id = f.geom;
+        f.solver.ridden_edges[0] = vec![EdgeId::from_index(0)];
+        assert!(f
+            .context()
+            .process(id, &mut vec![], &mut Riding { noted })
+            .is_err());
+        assert_eq!(f.solver.surfaces[0].as_ref().unwrap().key, 20);
+        assert_eq!(f.solver.orientations, [1.0, 1.0]);
+        assert_eq!(f.solver.rolled_edges, [None, None]);
+    }
+}
 #[test]
 fn failure_before_trim_keeps_partial_surface_removal_corner_and_changed_offsets() {
     let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
@@ -942,11 +990,11 @@ fn offset_copy_uses_the_real_port_and_preserves_base_identity_and_options() {
     assert_eq!(copy.surface.singularities(), source.surface.singularities());
     assert_eq!(
         copy.surface
-            .evaluate_point(&f.k, crate::math::Point2::new(0.2, 0.3))
+            .evaluate_point(&f.k, Point2::new(0.2, 0.3))
             .unwrap(),
         source
             .surface
-            .evaluate_point(&f.k, crate::math::Point2::new(0.2, 0.3))
+            .evaluate_point(&f.k, Point2::new(0.2, 0.3))
             .unwrap()
     );
 }
@@ -1103,7 +1151,7 @@ fn rollover_trim_uses_the_live_solver_at_its_nonzero_id() {
             Vec3::X,
             Vec3::Y,
             crate::math::Vec2::new(1.0, 1.0),
-            &crate::geom::extent2d::Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
         )
         .into(),
     ));
