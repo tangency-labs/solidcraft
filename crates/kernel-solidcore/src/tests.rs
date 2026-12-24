@@ -3295,6 +3295,41 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// A coil of an elliptic wire inside a rod, 2e-5 past its wall, joins to the rod: the volume is
+/// the rod's and at most a skin 2e-5 thick more. Outside the rod, 1.1e-5 into its wall, the coil
+/// is never lost: the join is refused, or its volume is the rod's and the coil's, less a skin.
+/// 0.70.0 returned the rod alone.
+#[test]
+fn a_coil_a_hair_through_a_rods_wall_joins_to_it_and_one_outside_is_never_lost() {
+    let ellipse = |x: f64, y: f64, long: f64, short: f64| {
+        let quarter = |a: [f64; 2], b: [f64; 2]| {
+            let at = |p: [f64; 2]| Vec2::new(x + long * p[0], y + short * p[1]);
+            Seg2::Conic { a: at(a), apex: at([a[0] + b[0], a[1] + b[1]]), b: at(b), w: 0.5f64.sqrt() }
+        };
+        let ends = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        Region2 { outer: Loop2 { segs: (0..4).map(|i| quarter(ends[i], ends[(i + 1) % 4])).collect() }, holes: Vec::new() }
+    };
+    let (radius, height) = (11.895, 5.542386803200897);
+    let (at, long, short) = (11.061222403534615, 0.833797596465384, 1.0456456850492175);
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, radius, height).unwrap();
+    let inside = sweep_helix(&xz, &ellipse(at, 1.0 + short, long, short), Vec3::ZERO, Vec3::Z, 2.902190866204925, 0.5).unwrap();
+    let joined = boolean(&rod, &inside, BoolOp::Union).unwrap().unwrap();
+    let whole = PI * radius * radius * height;
+    let skin = 2e-5 * 2.0 * PI * radius * height;
+    let got = measure(&joined).unwrap().volume;
+    assert!((got - whole).abs() <= skin, "{got}, not {whole}");
+
+    let (radius, height, long) = (5.512, 4.2, 0.8);
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, radius, height).unwrap();
+    let outside = sweep_helix(&xz, &ellipse(radius + long - 1.1e-5, 2.0, long, 1.0), Vec3::ZERO, Vec3::Z, 3.93, 0.128).unwrap();
+    let whole = PI * radius * radius * height + measure(&outside).unwrap().volume;
+    if let Ok(joined) = boolean(&rod, &outside, BoolOp::Union) {
+        let got = measure(&joined.unwrap()).unwrap().volume;
+        assert!((got - whole).abs() <= 1.1e-5 * 2.0 * PI * radius * height, "{got}, not {whole}");
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
