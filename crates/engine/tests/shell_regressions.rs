@@ -1025,6 +1025,12 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
 /// and its corner (3.5 mm, both ends), a closed part that ends in a sliver (2.999 mm, narrow end),
 /// one branch traced twice (2.9999 mm, wide end; 2.999 and 4 mm, bottom).
 ///
+/// With the wide end open the strip closes from both its ends as the wall grows, and is open in the
+/// middle alone from 3.4 mm to about 3.65: a lens on each side, 0.23 mm high at 3.4 mm. The shell has
+/// 15 faces with the two and 13 without (3.75 mm). Leaving them out filled a corner of 0.2 by 0.1 mm
+/// along the foot, 1.18 mm^3 at 3.4 mm and 0.39 at 3.5 mm: too thick, which no check of the wall tells
+/// (#39522), so the faces are counted.
+///
 /// Each volume was checked against the area of the inner walls: from one wall to the next it grows
 /// by that area times the step, to 0.3 mm^3 over a step of 0.25 mm.
 ///
@@ -1078,15 +1084,16 @@ fn shell_the_dome_at_every_wall() {
     assert!((whole - 512_638.887).abs() < 0.001, "the dome holds {whole}");
     let (wide, narrow, bottom) = ([182.0, 0.0, -7.87], [0.0, 0.0, -8.3], [168.27, 8.17, -20.0]);
     let walls = [
-        (wide, 2.9999, 119_206.575),
-        (wide, 3.5, 137_643.329),
-        (narrow, 2.999, 120_940.448),
-        (narrow, 3.5, 139_618.578),
-        (bottom, 2.999, 82_459.756),
-        (bottom, 4.0, 107_989.483),
+        (wide, 2.9999, 119_206.575, 15),
+        (wide, 3.5, 137_643.329, 15),
+        (wide, 3.75, 146_710.083, 13),
+        (narrow, 2.999, 120_940.448, 15),
+        (narrow, 3.5, 139_618.578, 15),
+        (bottom, 2.999, 82_459.756, 15),
+        (bottom, 4.0, 107_989.483, 15),
     ];
     let mut failures = Vec::new();
-    for (open, t, want) in walls {
+    for (open, t, want, faces) in walls {
         let shell = json!({"body": "Dome", "faces": [open], "thickness": format!("{t} mm"), "direction": "inside", "tangent_chain": true});
         if let Err(e) = s.execute("solid.shell", &shell) {
             failures.push(format!("{t} mm open at {open:?}: refused: {e}"));
@@ -1099,7 +1106,65 @@ fn shell_the_dome_at_every_wall() {
         if !same {
             failures.push(format!("{t} mm open at {open:?}: {got:.3} mm^3, want {want:.3}"));
         }
+        let made = s.model.state().bodies[0].body.face_count();
+        if made != faces {
+            failures.push(format!("{t} mm open at {open:?}: {made} faces, want {faces}"));
+        }
         run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// #39522: a foot 3 mm high under a cone that leans out by 45 degrees, its cylinder of radius 20 parted
+/// in two halves, hollowed from the top. The hollow's floor is the wall `t` above the bottom, and its
+/// cylinder, of radius `20 - t`, goes on up to the cone's inset, at `3 + t tan(22.5)`: the foot has a
+/// face in the hollow up to `t = 3 / (1 - tan(22.5)) = 5.121` mm. Each half was taken for the last piece
+/// of a round inside the bottom's wall (#38694), as all of it is within 3 mm of the bottom, and left
+/// out from 3 mm on. The cone then ran down to the floor, and the wall was too thick there without a word:
+/// 21.39 mm^3 at 4 mm. The volumes are worked out by hand, and the last wall is past the limit.
+#[test]
+fn a_parted_foot_under_a_wall_that_leans_out_keeps_its_inset() {
+    let pi = std::f64::consts::PI;
+    let (radius, foot, high) = (20.0, 3.0, 20.0);
+    let frustum = |a: f64, b: f64, h: f64| pi * h * (a * a + a * b + b * b) / 3.0;
+    let solid = pi * radius * radius * foot + frustum(radius, radius + high, high);
+    let mut failures = Vec::new();
+    // the wall, whether the top is closed, and how many faces the shell has
+    for (t, closed, faces) in [(4.0, false, 9), (4.0, true, 10), (5.1, false, 9), (5.2, false, 7)] {
+        let case = format!("{t} mm, {}", if closed { "closed" } else { "open at the top" });
+        let mut s = crate::session();
+        for (z, name) in [(0.0, "Foot"), (foot, "Up")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "distance": foot, "body_name": "Cup"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Up", "distance": high, "taper": "45 deg", "operation": "join"}));
+        run(&mut s, "solid.split_face", json!({"faces": [[0, radius, 1.5]], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+        let halves = s.model.state().bodies[0].body.face_count();
+        assert_eq!(halves, 5, "the bottom, two halves of the foot, the cone and the top");
+        let top = foot + high;
+        let open = if closed { json!([]) } else { json!([[0, 0, top]]) };
+        if let Err(e) = s.execute("solid.shell", &json!({"faces": open, "thickness": t, "direction": "inside"})) {
+            failures.push(format!("{case}: refused: {e}"));
+            continue;
+        }
+        // the cone's inset has the radius `z + lean` at `z`; it meets the foot's at `corner`, or the floor
+        let lean = radius - foot - t * 2.0_f64.sqrt();
+        let corner = (radius - t - lean).max(t);
+        let lid = if closed { top - t } else { top };
+        let hollow = pi * (radius - t) * (radius - t) * (corner - t) + frustum(corner + lean, lid + lean, lid - corner);
+        let (got, want) = (volume(&s), solid - hollow);
+        // (a volume that cannot be measured is not a number, and is no match)
+        let same = (got - want).abs() <= 1e-4;
+        if !same {
+            failures.push(format!("{case}: {got} mm^3, want {want}"));
+        }
+        let st = s.model.state();
+        let body = &st.bodies[0].body;
+        if body.face_count() != faces || !body.validity().is_empty() {
+            failures.push(format!("{case}: {} faces, want {faces}; {:?}", body.face_count(), body.validity()));
+        }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }

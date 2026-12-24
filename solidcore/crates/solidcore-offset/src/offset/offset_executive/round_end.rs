@@ -19,6 +19,14 @@
 //! and so holds between the zone's edges where it holds on both. It is read at points of all the
 //! edges of S and of the zone, with a margin of [`CLEAR`] tolerances.
 //!
+//! **At a crease** (solidcraft#39522) the two offsets run on to the corner between them, or end
+//! there: a point of the edge where S has the normal `n` and the face across it `m` moves by
+//! `d (n + m) / (1 + n·m)`, and that is what has to lie beyond E'. Where the two go on smoothly it
+//! is `d n` again. So a foot under a wall that leans out keeps its inset, though every point of it
+//! is within the wall of E: one 3 mm high, under a wall that leans out by 45 degrees, inset by 4 mm
+//! still reaches 0.66 mm above E'. It is read as a last piece where it is parted in two or more
+//! faces with one face above them all, as a strip is once `closing_strips` has split it.
+//!
 //! **What is built.** S and the zone join the executive's collapsed faces and get no offset. R'
 //! and E' are mated across them, and the edges of the two walls along S, which close to the points
 //! where those meet R' and E', are squeezed out as the ends of an eliminated strip are.
@@ -31,6 +39,7 @@ use super::consumed::{plane, Plane};
 use super::eliminated_strip::neighbour;
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::math::{Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
@@ -44,6 +53,10 @@ const CLEAR: f64 = 10.0;
 
 /// How far a face's normal as evaluated may be from unit length to be one.
 const UNIT: f64 = 1.0e-6;
+
+/// One plus the cosine between the normals of two faces that meet at an edge: down to here they
+/// fold back on each other, and their offsets have no corner to read.
+const FOLDED: f64 = 1.0e-6;
 
 /// The ends of rounds an inset passes, and what lies across them.
 #[derive(Clone, Debug, Default)]
@@ -209,8 +222,40 @@ fn last_piece(
     Ok(None)
 }
 
-/// Whether the plane's offset by `wall` passes the offsets of the whole piece and of its zone (see
-/// the module's documentation). `false` where a point cannot be read.
+/// The point at `t` of the edge that `u` uses, and how far from it the offsets by 1 of the faces of
+/// `u` and of `across` meet; that of the face of `u` alone without `across`. `None` where a normal
+/// cannot be read, or the two faces fold back on each other.
+fn corner(
+    k: &Kernel,
+    b: &mut Brep,
+    [u, across]: [Option<EdgeuseId>; 2],
+    t: f64,
+) -> Result<Option<(Point3, Vec3)>> {
+    let mut read = |u: Option<EdgeuseId>| -> Result<Option<(Point3, Vec3)>> {
+        let Some(u) = u else {
+            return Ok(None);
+        };
+        let at = eu2::binormal_ignoring_status(k, b, u, t, false)?;
+        // (where the evaluation fails, its values are out of all bounds)
+        let unit = (at.face_normal.length() - 1.0).abs() <= UNIT;
+        Ok(unit.then_some((at.point, at.face_normal)))
+    };
+    let Some((at, n)) = read(u)? else {
+        return Ok(None);
+    };
+    if across.is_none() {
+        return Ok(Some((at, n)));
+    }
+    let Some((_, m)) = read(across)? else {
+        return Ok(None);
+    };
+    let both = 1.0 + n.dot(m);
+    Ok((both > FOLDED).then(|| (at, (n + m) * (1.0 / both))))
+}
+
+/// Whether the plane's offset by `wall` passes the offsets of the whole piece and of its zone, up
+/// to their corners with the faces beside them (see the module's documentation). `false` where a
+/// point cannot be read.
 fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> Result<bool> {
     let margin = CLEAR * b.tolerance();
     for f in [Some(last.piece), last.zone].into_iter().flatten() {
@@ -225,17 +270,21 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
             let Some(e) = eu::edge(b, u)? else {
                 return Ok(false);
             };
+            // at its edge on the plane the piece has no corner of its own: the plane's offset,
+            // which is to pass it, cuts it off there
+            let across = if e == last.outer {
+                None
+            } else {
+                eu::radial(b, u)?
+            };
             let span = edge::interval(b, e)?;
             for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                let at = eu2::binormal_ignoring_status(k, b, u, span.evaluate(part), false)?;
-                let n = at.face_normal;
-                // (where the evaluation fails, its values are out of all bounds)
-                let unit = (at.face_normal.length() - 1.0).abs() <= UNIT;
-                if !unit {
+                let Some((at, moved)) = corner(k, b, [Some(u), across], span.evaluate(part))?
+                else {
                     return Ok(false);
-                }
-                let depth = (end.origin - at.point).dot(end.normal);
-                if depth + wall * n.dot(end.normal) > wall - margin {
+                };
+                let depth = (end.origin - at).dot(end.normal);
+                if depth + wall * moved.dot(end.normal) > wall - margin {
                     return Ok(false);
                 }
             }
