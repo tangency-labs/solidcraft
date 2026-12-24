@@ -691,7 +691,7 @@ pub fn read(s: &str) -> Result<Document> {
         };
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
-        d.pieces_named_before = DESIGN.predates_change(header.version, header.applied.as_deref(), PIECES_NAMED);
+        d.pieces_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), PIECES_NAMED);
         let [renumbered, kept] = marked(s);
         Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
@@ -703,7 +703,7 @@ pub fn read(s: &str) -> Result<Document> {
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
-    d.pieces_named_before = DESIGN.predates_change(version, applied.as_deref(), PIECES_NAMED);
+    d.pieces_named_before |= DESIGN.predates_change(version, applied.as_deref(), PIECES_NAMED);
     Ok(d)
 }
 
@@ -1006,9 +1006,9 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
     legacy
 }
 
-/// The change since which a join saves which piece keeps the body's name: see
+/// The change since which every open settles which piece of a join keeps the body's name: see
 /// [`Document::pieces_named_before`].
-const PIECES_NAMED: &str = "join-largest-piece-keeps-name";
+const PIECES_NAMED: &str = "join-piece-names-settled";
 
 /// Told by an upgrade step as the first field of the design it rewrote, never saved: see
 /// [`Document::faces_renumbered`].
@@ -4323,8 +4323,16 @@ mod tests {
         assert!(named_before("22\""), "a design held whole to be upgraded");
         assert!(named_before("98\""), "0.69.0");
         assert!(named_before("99\""), "0.70.0");
+        let first = r#"100","format_pending":["join-largest-piece-keeps-name"]"#;
+        assert!(named_before(first), "a build that stored the names but not at every open");
         let d = Document::from_json(&Document::default().to_json()).unwrap();
         assert!(!d.pieces_named_before, "saved by this build");
+        // Saved by this build while the open was still to settle them.
+        let mut d = Document { pieces_named_before: true, ..Document::default() };
+        d = Document::from_json(&d.to_json()).unwrap();
+        assert!(d.pieces_named_before, "saved unsettled");
+        d.pieces_named_before = false;
+        assert!(!d.to_json().contains("pieces_named_before"));
     }
 
     /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that

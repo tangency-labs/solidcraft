@@ -235,6 +235,22 @@ impl Vec3Geom for Vec3 {
 /// The squared length under which a line's direction is taken as no direction.
 const NO_DIRECTION_SQ: f64 = 1.0e-24;
 
+/// The two points at distance `offset` from `point` along each coordinate axis.
+#[must_use]
+pub fn axis_offset_points(point: Vec3, offset: f64) -> [Vec3; 6] {
+    let x = Vec3::X * offset;
+    let y = Vec3::Y * offset;
+    let z = Vec3::Z * offset;
+    [
+        point - x,
+        point + x,
+        point - y,
+        point + y,
+        point - z,
+        point + z,
+    ]
+}
+
 /// A point's distance to a polyline: the nearest of its segments' own distances.
 #[must_use]
 pub fn polyline_distance(point: Vec3, points: &[Vec3]) -> f64 {
