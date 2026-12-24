@@ -508,6 +508,19 @@ impl Normal {
         b.iter().map(|col| factor.substitute(col)).collect()
     }
 
+    /// [`Normal::solve`]'s solution, and how far rounding moved it, against its greatest entry:
+    /// what the solution leaves of `b` is solved for in turn, and that moves it so far (infinite
+    /// where that has no solution).
+    pub fn solve_measured(self, b: Vec<f64>) -> Result<(Vec<f64>, f64)> {
+        let matrix = self.clone();
+        let factor = self.factor()?;
+        let x = factor.substitute(&b)?;
+        let moved = factor
+            .correction(&matrix, &b, &x)
+            .map_or(f64::INFINITY, |(_, moved)| moved);
+        Ok((x, moved))
+    }
+
     /// [`Normal::solve`] for equations that rounding may decide. What the solution leaves of `b`
     /// is solved for in turn: how far that moves it, against its greatest entry, is how far
     /// rounding moved it. Up to [`ACCURATE`] the solution is [`Normal::solve`]'s, bit for bit;
@@ -517,16 +530,9 @@ impl Normal {
         let matrix = self.clone();
         let factor = self.factor()?;
         let mut x = factor.substitute(&b)?;
-        let greatest = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         let mut moved = f64::INFINITY;
         for step in 0..MAX_CORRECTIONS {
-            let size = greatest(&x);
-            if size == 0.0 {
-                return Ok(x);
-            }
-            let left: Vec<f64> = b.iter().zip(matrix.times(&x)).map(|(b, y)| b - y).collect();
-            let change = factor.substitute(&left)?;
-            let next = greatest(&change) / size;
+            let (change, next) = factor.correction(&matrix, &b, &x)?;
             if step == 0 && next <= ACCURATE {
                 return Ok(x);
             }
@@ -621,6 +627,21 @@ impl Factor {
             Factor::Dense(a, n) => cholesky_substitute(a, b.to_vec(), *n),
             Factor::Blocks(m) => m.substitute(b),
         }
+    }
+
+    /// What `x` still has to change to solve `matrix·x = b` (this is the matrix's factor), and
+    /// the greatest entry of that against the greatest of `x`.
+    fn correction(&self, matrix: &Normal, b: &[f64], x: &[f64]) -> Result<(Vec<f64>, f64)> {
+        let greatest = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let left: Vec<f64> = b.iter().zip(matrix.times(x)).map(|(b, y)| b - y).collect();
+        let change = self.substitute(&left)?;
+        let size = greatest(x);
+        let moved = if size > 0.0 {
+            greatest(&change) / size
+        } else {
+            0.0
+        };
+        Ok((change, moved))
     }
 }
 

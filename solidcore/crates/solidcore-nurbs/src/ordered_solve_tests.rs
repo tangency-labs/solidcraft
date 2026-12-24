@@ -266,6 +266,8 @@ fn a_well_conditioned_refined_solve_is_the_plain_solve_bit_for_bit() {
         fill(Normal::blocks(owner).unwrap()),
     ] {
         let x = m.clone().solve(b.clone()).unwrap();
+        let (measured, moved) = m.clone().solve_measured(b.clone()).unwrap();
+        assert!(measured == x && moved < 1e-12, "{moved}");
         let left = m.times(&x);
         for (y, b) in left.iter().zip(&b) {
             assert!((y - b).abs() < 1e-12, "{y} for {b}");
@@ -287,6 +289,8 @@ fn a_solution_moved_by_rounding_is_refined_and_an_undecided_one_is_refused() {
     let refined = far(&springs(3e13).solve_refined(load.clone()).unwrap());
     assert!(plain > 1e-3, "{plain}");
     assert!(refined < 1e-4, "{refined}");
+    let (_, moved) = springs(3e13).solve_measured(load.clone()).unwrap();
+    assert!(moved > 1e-3, "{moved}");
     // Stiffer still, the plain solve says nothing and is 3 % off; no correction settles it.
     assert!(far(&springs(1e14).solve(load.clone()).unwrap()) > 0.01);
     assert_eq!(

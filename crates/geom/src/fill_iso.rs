@@ -150,13 +150,21 @@ const HEAVIER_FAIRING: [f64; 2] = [1e4, 1e6];
 /// 5 % too large (#38491).
 const TYPICAL_FAIRING: f64 = 10.0;
 
-/// What the fairing of a fill is weighed by.
+/// How far rounding may move a fill's free points, against the farthest of them, before the fill
+/// is solved again more exactly ([`Weigh::Refined`]).
+const ROUNDED: f64 = 1e-2;
+
+/// What the fairing of a fill is weighed by, and how exactly its points are solved for.
 #[derive(Clone, Copy, PartialEq)]
 enum Weigh {
     /// The sum of its control points' energies.
     Sum,
+    /// The same, the points refined until rounding no longer moves them
+    /// ([`solidcore_nurbs::ordered_solve::Normal::solve_refined`]).
+    Refined,
     /// The same sum with all of them as the middle one, for a fill where a few narrow spans make up
     /// most of the sum ([`solidcore_nurbs::form_fill::typical_energy`]); other fills are refused.
+    /// Refined too.
     Typical,
 }
 /// Rounds of relinearising the rows of order two and up and relocating the points, per order
@@ -1647,6 +1655,7 @@ pub fn iso_fill(
     // The fill, its spaces refined until it holds what it must; `align` as in [`Quilt::laid`],
     // `heavier` as in [`solve`]: above one, the spaces are not refined.
     let only_folds = std::cell::Cell::new(false);
+    let rounding = std::cell::Cell::new(0.0);
     let mut attempt = |align: bool, heavier: f64, weigh: Weigh| -> SplineResult<IsoFill> {
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
@@ -1666,7 +1675,7 @@ pub fn iso_fill(
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
             }
-            let (quilt, report, along) = solve(quilt, &stations, spec, heavier, weigh)?;
+            let (quilt, report, along) = solve(quilt, &stations, spec, heavier, (weigh, &rounding))?;
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1689,6 +1698,10 @@ pub fn iso_fill(
                     }
                     report
                 };
+                // (a net that doubles back stitches to a body that is refused: another weight's may not)
+                if weigh != Weigh::Sum && quilt.patches.iter().any(doubles_back) {
+                    return invalid("the fill's control points double back");
+                }
                 return finished(quilt, report);
             }
             if !refine || heavier > 1.0 {
@@ -1715,11 +1728,19 @@ pub fn iso_fill(
         return Ok(made);
     }
     // Near breaks are kept while the fit works with them: making them one changes the fill.
-    let first = match attempt(false, 1.0, Weigh::Sum) {
+    let first = attempt(false, 1.0, Weigh::Sum);
+    let folds_only = only_folds.get();
+    // Rounding can decide a fill without narrow spans too: solved more exactly, where that works.
+    if order <= 2
+        && rounding.get() > ROUNDED
+        && let Ok(made) = attempt(false, 1.0, Weigh::Refined)
+    {
+        return Ok(made);
+    }
+    let first = match first {
         Err(first) => first,
         made => return made,
     };
-    let folds_only = only_folds.get();
     if cornered
         && sides.len() <= 4
         && let Ok(made) = attempt(true, 1.0, Weigh::Sum)
@@ -1909,8 +1930,15 @@ fn stations(
 }
 
 /// The fill's free control points by least squares (module docs), the fairing
-/// `heavier` times its least weight (more where that is singular), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64, weigh: Weigh) -> SplineResult<(Quilt, Achieved, Along)> {
+/// `heavier` times its least weight (more where that is singular), and what they achieve; how far
+/// rounding moved them goes to the cell beside `weigh`.
+fn solve(
+    mut quilt: Quilt,
+    stations: &[Station],
+    spec: &IsoSpec,
+    heavier: f64,
+    weigh: (Weigh, &std::cell::Cell<f64>),
+) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
@@ -1930,8 +1958,8 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64, w
         .filter(|(p, x, _)| quilt.terms(*p, *x).is_some())
         .map(|(_, _, e)| 3.0 * e);
     // The energy the fairing's weight is a share of, over the three coordinates.
-    let energy_scale = match weigh {
-        Weigh::Sum => own.sum::<f64>(),
+    let energy_scale = match weigh.0 {
+        Weigh::Sum | Weigh::Refined => own.sum::<f64>(),
         Weigh::Typical => match solidcore_nurbs::form_fill::typical_energy(own.collect()) {
             Some(typical) => typical / TYPICAL_FAIRING,
             None => return invalid("no narrow spans to weigh apart"),
@@ -1992,7 +2020,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64, w
             on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let weighted = |k: f64| least_squares(&quilt, &rows, &energy, energy_scale, regularization * k, origin);
+        let weighted = |k: f64| least_squares(&quilt, &rows, &energy, energy_scale, regularization * k, origin, weigh);
         // Only a solve that fails is weighted again: every other fill keeps its points.
         let solved = match weighted(heavier) {
             Ok(solved) => solved,
@@ -2204,6 +2232,7 @@ fn least_squares(
     energy_scale: f64,
     regularization: f64,
     origin: Vec3,
+    (weigh, rounding): (Weigh, &std::cell::Cell<f64>),
 ) -> SplineResult<Vec<Vec3>> {
     let dim = 3 * quilt.unknowns;
     let mut a = if quilt.spokes.is_empty() { Normal::new(dim, bandwidth(quilt, rows, energy))? } else { Normal::blocks(block_owners(quilt))? };
@@ -2265,7 +2294,13 @@ fn least_squares(
             }
         }
     }
-    let x = a.solve_refined(b)?;
+    let x = if weigh == Weigh::Sum {
+        let (x, moved) = a.solve_measured(b)?;
+        rounding.set(moved);
+        x
+    } else {
+        a.solve_refined(b)?
+    };
     Ok((0..quilt.unknowns)
         .map(|i| {
             origin
@@ -2470,6 +2505,12 @@ fn folds(patch: &Patch) -> bool {
         }
     }
     false
+}
+
+/// Whether a patch's control net doubles back on itself, which a stitched body is refused for.
+fn doubles_back(patch: &Patch) -> bool {
+    let net: Vec<[f64; 3]> = patch.net.iter().map(|p| [p.x, p.y, p.z]).collect();
+    solidcore_nurbs::form_fill::net_doubles_back(&net, patch.spaces[0].count())
 }
 
 /// The fill with its middle filled out by `crown` times the loop's `size` along the normals (to
