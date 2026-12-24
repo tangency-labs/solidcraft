@@ -11301,17 +11301,15 @@ Shape { geometry Box { size 2 2 2 } }",
         drop(waiting);
         let mut before: Value = serde_json::from_str(&unsettled).unwrap();
         assert_eq!(before.as_object_mut().unwrap().remove("pieces_named_before"), Some(json!(true)));
-        if let Some(pending) = before["format_pending"].as_array_mut() {
-            pending.retain(|name| name != "join-piece-names-settled");
-            for (file, text) in [("this-build.json", unsettled), ("the-build-before.json", before.to_string())] {
-                let file = dir.path().join(file);
-                std::fs::write(&file, text).unwrap();
-                let mut s = Session::default();
-                let reply = s.execute("doc.open", &json!({"path": file})).unwrap();
-                assert_eq!(reply["warnings"].to_string().matches("check that Mv, made on one of them").count(), 1, "{reply}");
-                stored(&s);
-                assert!(!s.is_dirty() && s.undo.is_empty());
-            }
+        crate::format_test_util::saved_without(&mut before, "join-piece-names-settled");
+        for (file, text) in [("this-build.json", unsettled), ("the-build-before.json", before.to_string())] {
+            let file = dir.path().join(file);
+            std::fs::write(&file, text).unwrap();
+            let mut s = Session::default();
+            let reply = s.execute("doc.open", &json!({"path": file})).unwrap();
+            assert_eq!(reply["warnings"].to_string().matches("check that Mv, made on one of them").count(), 1, "{reply}");
+            stored(&s);
+            assert!(!s.is_dirty() && s.undo.is_empty());
         }
         let hub = on_the_hub(&opened);
         let again = dir.path().join("again.json");
