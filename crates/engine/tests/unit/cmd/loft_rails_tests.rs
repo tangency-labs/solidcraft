@@ -803,48 +803,62 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
     }
 }
 
-/// A distant taper must not pinch the straight span between equal airfoils.
-/// These are two cubic Bezier sides of our own profile, not imported geometry.
-#[test]
-fn a_single_rail_airfoil_loft_keeps_the_equal_sections_span() {
+/// Our own airfoil, two cubic Bezier sides with the front edge at x = 0 and 40 long, at each height
+/// of `equal`, and 0.8 as large, 20 aside, at z 120, lofted along one rail: straight up the front
+/// edges to z 100, then the cubic Bezier `turn` to the tip's.
+fn wing(equal: &[f64], turn: [[f64; 2]; 4]) -> f64 {
     let mut s = crate::session();
     let upper = [[0.0, 0.0], [0.0, 6.0], [15.0, 6.0], [40.0, 0.0]];
     let lower = [[40.0, 0.0], [15.0, -2.0], [0.0, -2.0], [0.0, 0.0]];
-    for (name, z, scale, shift) in [("Root", 0.0, 1.0, 0.0), ("Middle", 100.0, 1.0, 0.0), ("Tip", 120.0, 0.8, 20.0)] {
+    let sections = equal.iter().map(|&z| (z, 1.0, 0.0)).chain([(120.0, 0.8, 20.0)]);
+    let mut names = Vec::new();
+    for (z, scale, shift) in sections {
+        let name = format!("Z{z}");
         run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
         for side in [upper, lower] {
             let points: Vec<_> = side.iter().map(|[x, y]| [shift + scale * x, scale * y]).collect();
             run(&mut s, "sketch.spline.control_point", json!({"points": points}));
         }
         run(&mut s, "sketch.finish", json!({}));
+        names.push(json!({"sketch": name}));
     }
     run(&mut s, "sketch.create", json!({"name": "Guide", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 100]]}));
-    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 100], [12, 100.0 + 20.0 / 3.0], [20, 100.0 + 40.0 / 3.0], [20, 120]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": turn}));
     run(&mut s, "sketch.finish", json!({}));
     run(
         &mut s,
         "solid.loft",
         json!({
-            "sections": [{"sketch": "Root"}, {"sketch": "Middle"}, {"sketch": "Tip"}],
+            "sections": names,
             "rails": [{"sketch": "Guide", "curves": ["l1", "s1"]}],
             "exact_regions": true, "operation": "new", "body_name": "Wing"
         }),
     );
-    let wing = measure(&s, "Wing");
-    // Green's theorem on the two cubic Beziers gives area 162 mm²:
-    // |1/2 integral(x y' - y x') dt| = 162. The tip's area is 0.8² times this.
-    // The rail length lies between its endpoint chords and its control polygon.
-    // Requiring the volume inside the *inner* interval below implies it is also
-    // between minimum area * actual length and maximum area * actual length.
-    let chord_length = 100.0 + (20.0_f64 * 20.0 + 20.0 * 20.0).sqrt();
-    let polygon_length =
-        100.0 + (12.0_f64 * 12.0 + (20.0 / 3.0_f64).det_powi(2)).sqrt() + (8.0_f64 * 8.0 + (20.0 / 3.0_f64).det_powi(2)).sqrt() + 20.0 / 3.0;
-    let minimum = 0.8 * 0.8 * 162.0 * polygon_length;
-    let maximum = 162.0 * chord_length;
-    assert!(wing.volume >= minimum && wing.volume <= maximum, "volume {} outside [{minimum}, {maximum}]", wing.volume);
-    // The unchanged straight span alone contributes 100 * 162 mm³.
-    assert!(wing.volume >= 100.0 * 162.0, "the equal sections' span pinched: {}", wing.volume);
+    measure(&s, "Wing").volume
+}
+
+/// A distant taper must not pinch the straight span between equal airfoils: with a rail that turns
+/// a corner at the last of them, with one that leaves it smoothly, and with three equal airfoils
+/// before the taper.
+///
+/// Green's theorem on the two cubic Beziers gives area 162 mm²: `|1/2 integral(x y' - y x') dt|`.
+/// The tip's area is 0.8² times this. The rail's length lies between its endpoint chords and its
+/// control polygon, so a volume inside the *inner* interval below is also between the least area
+/// and the largest, each times the rail's own length.
+#[test]
+fn a_single_rail_airfoil_loft_keeps_the_equal_sections_span() {
+    let corner = [[0.0, 100.0], [12.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
+    let smooth = [[0.0, 100.0], [0.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
+    let maximum = 162.0 * (100.0 + 800.0_f64.sqrt());
+    for (equal, turn) in [(&[0.0, 100.0][..], corner), (&[0.0, 100.0], smooth), (&[0.0, 50.0, 100.0], corner)] {
+        let polygon: f64 = turn.windows(2).map(|w| ((w[1][0] - w[0][0]).det_powi(2) + (w[1][1] - w[0][1]).det_powi(2)).sqrt()).sum();
+        let minimum = 0.8 * 0.8 * 162.0 * (100.0 + polygon);
+        let volume = wing(equal, turn);
+        assert!(volume >= minimum && volume <= maximum, "{equal:?} {turn:?}: volume {volume} outside [{minimum}, {maximum}]");
+        // The unchanged straight span alone contributes 100 * 162 mm³.
+        assert!(volume >= 100.0 * 162.0, "{equal:?} {turn:?}: the equal sections' span pinched: {volume}");
+    }
 }
 
 /// A pipe of radius 5 round a quarter bend of radius 30: four circles, each square to the bend,

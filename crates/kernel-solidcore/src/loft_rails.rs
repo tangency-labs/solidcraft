@@ -398,9 +398,9 @@ fn railed_ending(
     along.iter_mut().for_each(|u| *u /= total);
     // The plain loft between the sections: each control point (and its weight) straight between
     // two sections, the curve (quadratic, or cubic from four) through them across more. Where
-    // some neighbouring sections are equal and only shifted, solidcore cuts that curve there, so
-    // the loft keeps their shape between them. A loft that keeps its old spacing keeps the one
-    // curve it was made with.
+    // some neighbouring sections are equal and only shifted, solidcore takes each point from
+    // section to section instead, so the loft keeps their shape between them. A loft that keeps
+    // its old spacing keeps the one curve it was made with.
     let held =
         if homogeneous_spacing { None } else { solidcore_ops::sweep::railed::HeldSections::of(&pctrl, &along).map_err(|e| fail(&e.to_string()))? };
     let degree = (count - 1).min(3);

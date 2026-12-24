@@ -23,9 +23,10 @@
 //! parameters in proportion to the mean distance between their curves' starts. The plain loft
 //! at a parameter `v` moves each control point of each section curve along the curve through
 //! its counterparts in every section (a line between two sections; the kernel's interpolation
-//! of degree `min(3, sections - 1)` at the sections' parameters across more, cut where
-//! neighbouring sections are equal and only shifted, so the loft keeps their shape between them:
-//! [`HeldSections`]). A rail meets each
+//! of degree `min(3, sections - 1)` at the sections' parameters across more). Where
+//! some neighbouring sections are equal and only shifted, each control point goes from section to
+//! section on its own cubic instead, so the loft keeps their shape between them
+//! ([`HeldSections`]). A rail meets each
 //! section where it crosses the section's plane, at a point of the section's curves within the
 //! loft's tolerance ([`RailLoftOptions::tolerance`]); that point, as a wire parameter
 //! (the curve's index plus the fraction of its parameter range), is the point the rail guides.
