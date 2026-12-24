@@ -46,7 +46,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHANGE_CONTRACT)
         .output(output_schema_for::<ParamChanged>)
         .params(
-        "name, expression (number or text), unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
+        "name, expression (number or text), value?: another name for expression (read when expression is not given as a number or text), \
+         unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
@@ -73,7 +74,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("new")
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<ParamAdded>)
-        .params("name, expression, unit?: as parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool"),
+        .params(
+            "name, expression, value?: another name for expression (read when expression is not given as a number or text), unit?: as \
+             parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool",
+        ),
     CommandSpec::new("parameters.rename", "Rename Parameter", crate::checked!("parameters.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -346,6 +350,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(cmd, "`expression` must be a number or text"));
     };
+    if let Some(e) = e.as_deref().filter(|_| !is_text(s, &name, str_(p, "unit"))) {
+        crate::cmd::features::typed(e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     // `name = expression` names the value being changed (#4071): the parameter (a dimension's
     // `d7`, a feature input's) is renamed, references following, and takes the expression. A
     // text parameter's text is only text.
@@ -636,6 +643,9 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         if let Some((new, _)) = expr::definition(&e).filter(|_| !is_text(s, name.trim(), None)) {
             return Err(bad(cmd, format!("`changes.{name}`: `{new} = …` would rename `{name}`; change it on its own to rename it")));
         }
+        if !is_text(s, name.trim(), None) {
+            crate::cmd::features::typed(&e).map_err(|why| bad(cmd, format!("`changes.{name}`: {why}")))?;
+        }
         list.push((name.trim().to_string(), e));
     }
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
@@ -723,7 +733,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+    crate::schema::read(cmd, p)
 }
 
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
@@ -773,6 +783,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.add";
     let name = param_name(cmd, p)?.to_string();
     let e = expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?;
+    if !str_(p, "unit").is_some_and(solidcraft_doc::text_params::is_text_unit) {
+        crate::cmd::features::typed(&e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     let solved = s.solved_sketches();
     s.doc_mut().add_user_param(&name, &e, str_(p, "unit"), str_(p, "comment"))?;
     s.settle_value_edit(&solved)?;
@@ -940,13 +953,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
     };
-    // Without `include_model` the feature inputs and sketch dimensions are left out; the reply
+    // Without `include_model` the feature inputs and sketch dimensions, driven ones included, are left out; the reply
     // counts them, and says why when nothing was written (#28815).
     let (users, not_exported) = if include_model {
         (None, 0)
     } else {
         let listed = s.doc.param_rows();
-        (Some(listed.iter().filter(|r| r.source == "user").count()), listed.iter().filter(|r| matches!(r.source, "feature" | "sketch")).count())
+        (
+            Some(listed.iter().filter(|r| r.source == "user").count()),
+            listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven")).count(),
+        )
     };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
@@ -1065,7 +1081,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let defaults = expr::Defaults::for_unit(unit.unwrap_or(""), doc_len);
     let refs = expr::references(&e);
     let lookup = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
-    let r = expr::eval_with_defaults(&e, &lookup, defaults).and_then(|v| match kind {
+    let r = crate::cmd::features::typed(&e).and_then(|()| expr::eval_with_defaults(&e, &lookup, defaults)).and_then(|v| match kind {
         Some(k) => v.to_kind_in(k, defaults).map(|x| (x, k)),
         None => v.kind().map(|k| (v.v, k)).ok_or_else(|| solidcraft_doc::DocError::Expr(format!("the result is {}", v.describe()))),
     });

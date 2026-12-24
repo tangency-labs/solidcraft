@@ -1,0 +1,1 @@
+blend: a chamfer of unequal sizes on a cone with one wedge all round keeps a small setback or angle instead of measuring it at a wider wedge (#37260)

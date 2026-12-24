@@ -335,8 +335,10 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
-            // A pasted cut chooses anew which piece keeps a body's name (#29302).
-            added.name_kept_by = solidcraft_doc::names_pieces_by_size(added).then(Vec::new);
+            // A copied Import keeps its original's closed-surface-model reading (#35269).
+            added.closed_surface_models = feature.closed_surface_models;
+            // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
+            added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;
