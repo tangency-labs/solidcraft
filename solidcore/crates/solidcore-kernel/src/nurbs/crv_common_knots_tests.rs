@@ -208,6 +208,83 @@ fn a_row_with_a_crease_gives_no_result() {
     assert_eq!(common_knots_within(&given, 1e-6).unwrap(), None);
 }
 
+/// A cubic of seven points on `0⁴, knots, 1⁴` with the heights `y`, at `z`, whose points stand at
+/// 100 times their knots' averages: x(t) = 100 t, so it runs at 100 along x whatever its heights.
+fn along_x(knots: [f64; 3], y: [f64; 7], z: f64) -> Curve {
+    let mut u = vec![0.0; 4];
+    u.extend(knots);
+    u.extend([1.0; 4]);
+    let points: Vec<[f64; 3]> = y
+        .iter()
+        .zip(u.windows(5))
+        .map(|(&y, w)| [100.0 * (w[1] + w[2] + w[3]) / 3.0, y, z])
+        .collect();
+    curve(&points, 3, &u)
+}
+
+/// `c` with each interior knot full, its Bezier pieces, and the knot `from` then moved to `to`:
+/// the same curve, the two pieces beside that knot on new widths.
+fn joint_moved(c: &Curve, from: f64, to: f64) -> Curve {
+    let full = c.knots()[4..7]
+        .iter()
+        .fold(c.clone(), |c, &t| c.insert_knot(t, 2).unwrap());
+    let knots = full.knots().iter().map(|&u| if u == from { to } else { u });
+    Curve::new(full.cpts().to_vec(), 3, knots.collect()).unwrap()
+}
+
+/// Two rows whose joints nearly agree, moved onto one knot as a loft moves them
+/// (tangency-labs/solidcraft#34057, two dense waves whose lighter loft came back on the full
+/// union, in eight faces): C2 cubics with x = 100 t on the inner knots 0.2, 0.5, 0.8 and 0.3,
+/// 0.5 + 8e-7, 0.7, given as Bezier pieces with the middle joint of both at 0.5 + 4e-7. The two
+/// pieces beside it (0.3 wide in the first row, 0.2 in the second, d = 4e-7 longer and shorter)
+/// keep their points, so the speed jumps there by 100 · 2d / 0.3 and 100 · 2d / 0.2. Between
+/// the union's knots 0.3 and 0.7, h = 0.2 to either side, the joint's point is off where one speed
+/// has it by the jump times h / 6: 8.9e-6 and 1.33e-5. Both are past the 5e-6 allowed (and within
+/// 2e-5): the knot stays full in place. On their own knots both rows are the C2 cubics again. Of the
+/// union 0.2, 0.3, 0.5, 0.5 + 8e-7, 0.7, 0.8 one of the near pair goes and the others stay (each
+/// is a knot a row needs, by more than 0.1 in y): nine points a row on simple knots, each row
+/// within 5e-6 of its cubic (its knots back within the rounding of the widths' ratios, 1e-12 at
+/// the most: 1e-10 at a speed of 100).
+#[test]
+fn rows_moved_onto_a_shared_knot_come_out_on_simple_knots() {
+    let (one, other, shared) = (0.5, 0.5 + 8e-7, 0.5 + 4e-7);
+    let low = along_x([0.2, one, 0.8], [0.0, 1.0, -1.0, 1.0, -1.0, 1.0, 0.0], 0.0);
+    let high = along_x([0.3, other, 0.7], [1.0, 0.0, 2.0, -1.0, 1.0, 0.0, 1.0], 5.0);
+    let mut given = [
+        joint_moved(&low, one, shared),
+        joint_moved(&high, other, shared),
+    ];
+    make_compatible_exact(&mut given).unwrap();
+    for c in &given {
+        assert_eq!(c.remove_knot(shared, 1, 5e-6).unwrap().removed, 0);
+        assert_eq!(c.remove_knot(shared, 1, 2e-5).unwrap().removed, 1);
+    }
+    let made = common_knots_within(&given, 5e-6).unwrap().unwrap();
+    assert!(made.bound <= 5e-6, "{}", made.bound);
+    for (c, own) in made.curves.iter().zip([&low, &high]) {
+        assert_eq!(c.cpts().len(), 9);
+        let inner = &c.knots()[4..9];
+        for (k, want) in inner.iter().zip([0.2, 0.3, shared, 0.7, 0.8]) {
+            let within = if want == shared { 4e-7 + 1e-12 } else { 1e-12 };
+            assert!((k - want).abs() <= within, "{inner:?}");
+        }
+        let off = certified_distance(own, c).unwrap();
+        assert!(off <= 5e-6 + 1e-10, "{off:e}");
+    }
+}
+
+/// A jump of speed of a row's own gives no result: a cubic with x = 100 t in two pieces, whose
+/// joint at 0.5 is moved to 0.6. The pieces still meet without a corner, but the knot that
+/// carries the speed across is 0.5, a tenth of the row from the given one: pairing the rows by
+/// that one would make another surface.
+#[test]
+fn a_row_whose_speed_jumps_gives_no_result() {
+    let flat = [0.0, 1.0, -1.0, 1.0, -1.0, 1.0, 0.0];
+    let jumps = joint_moved(&along_x([0.2, 0.5, 0.8], flat, 0.0), 0.5, 0.6);
+    let given = [jumps, inserted(&arc(), &[0.25, 0.5, 0.75])];
+    assert_eq!(common_knots_within(&given, 5e-6).unwrap(), None);
+}
+
 /// Two knots left closer than a surface keeps apart give no result: one cubic arc cut at 0.5,
 /// at 0.5 + 4e-9 and at 0.5 + 8e-9, beside another cut at 0.5. The one between goes, the first
 /// and the last stay, 8e-9 apart, under the 1.2e-8 a B-spline surface's knot fix-up spreads
