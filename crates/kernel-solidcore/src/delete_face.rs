@@ -762,11 +762,13 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     apart_or(body, faces, refused)
 }
 
-/// [`heal_apart`], or the refusal of the whole pick (`refused`) where that does not take it off.
+/// [`heal_apart`], or the refusal of the whole pick (`refused`) where that does not take it off. A
+/// stop is passed on as the stop, also where the stopped work only looked like no such pick.
 fn apart_or(body: &Body, faces: &[usize], refused: KernelError) -> Result<Body> {
     match guard("delete face", || heal_apart(body, faces)) {
         Ok(Some(healed)) => Ok(healed),
         Err(e) if stopped() => Err(e),
+        Ok(None) if stopped() => Err(crate::watch::cancelled_error("Delete Face")),
         Ok(None) | Err(_) => Err(refused),
     }
 }
@@ -831,9 +833,13 @@ fn parts_apart(rec: &Brep, faces: &[usize]) -> Vec<Vec<usize>> {
 fn heal_apart(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let rec = crate::native::brep_record(body)?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
+    // asked first: it looks at each picked face once, the parts walk the body's edges for each
+    if !round_chain(&rec, &del) {
+        return Ok(None);
+    }
     let parts = parts_apart(&rec, faces);
     let [first, rest @ ..] = &parts[..] else { return Ok(None) };
-    if rest.is_empty() || !round_chain(&rec, &del) {
+    if rest.is_empty() {
         return Ok(None);
     }
     let gap = Gap::new(&rec, &del, body.size().max(1e-9), body);
@@ -3338,6 +3344,23 @@ mod tests {
         let pick = [chamfers[0], top];
         let (whole, refused) = (super::delete_together(&shaft, &pick).unwrap_err(), delete_faces(&shaft, &pick).unwrap_err());
         assert_eq!(whole.to_string(), refused.to_string());
+    }
+
+    /// A Delete Face stopped while its parts are looked at gives the stop back, not the refusal of
+    /// the whole pick: a stopped look finds no pick to take apart, as a pick of one part does.
+    #[test]
+    fn a_stop_while_the_parts_are_tried_gives_the_stop_back() {
+        let shaft = toothed(6, 1.0);
+        let chamfers = tooth_chamfers(&shaft, |z| z < 1.5);
+        let refused = || crate::KernelError::Invalid("the whole pick".into());
+        // not stopped, a pick of one part keeps its refusal
+        assert_eq!(super::apart_or(&shaft, &chamfers[..1], refused()).unwrap_err(), refused());
+        for pick in [&chamfers[..1], &chamfers[..]] {
+            let stop = solidcraft_smlib::stop::Stop::new();
+            stop.stop();
+            let err = stop.within(|| super::apart_or(&shaft, pick, refused())).unwrap_err();
+            assert!(matches!(&err, crate::KernelError::Failed(why) if why.contains("cancelled")), "{err}");
+        }
     }
 
     /// Faces that share an edge are one part, each part in the body's face order.
