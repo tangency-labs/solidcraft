@@ -527,6 +527,8 @@ fn stacked_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<(V3, V3
 enum Beside {
     /// The faces that the facets of these groups are, its own first.
     Faces(Vec<usize>, Vec<Band>),
+    /// It is three rows or more turning unevenly on it, each a face, though it holds their corners too.
+    Uneven(Vec<Band>),
     /// A round goes on past it, and no surfaces hold the rows.
     Undecided,
 }
@@ -550,9 +552,12 @@ fn rounds_beside(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, line: 
     if exact && !whole && !closed && holds_round {
         return None;
     }
-    let long = own.circles.windows(2).map(|w| half_turn([w[0], w[1]], radius)).fold(0.0, f64::max);
+    let turns = || own.circles.windows(2).map(|w| half_turn([w[0], w[1]], radius));
+    let long = turns().fold(0.0, f64::max);
     let fine = half_step(facets(&g.tris, mesh), origin, axis, tol).is_some_and(|step| long <= STEPS_ROUND * step);
     let settled = exact && whole;
+    // a shaft with a row at each end alike has its four circles on one torus, as any two bands have their three
+    let uneven = exact && !closed && !fine && alone.len() > 2 && long > UNEVEN * turns().fold(f64::INFINITY, f64::min);
 
     // the facets with those of group h, when a run of rows goes on from one into the other
     let with = |tris: &[usize], h: usize| -> Option<Vec<usize>> {
@@ -598,7 +603,7 @@ fn rounds_beside(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, line: 
         tris = all;
     }
     // nothing beside it goes on: a flat end is still a face of its own, and so is what a round it does not hold runs into
-    if members.len() == 1 && !closed && (exact || !holds_round) {
+    if members.len() == 1 && !closed && !uneven && (exact || !holds_round) {
         return None;
     }
 
@@ -625,6 +630,7 @@ fn rounds_beside(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, line: 
         })
         .collect();
     match faces {
+        Some(faces) if uneven && members.len() == 1 => Some(Beside::Uneven(faces)),
         Some(faces) => Some(Beside::Faces(members, faces)),
         None if members.len() > 1 && !settled => Some(Beside::Undecided),
         None => None,
@@ -639,7 +645,9 @@ fn rounds_beside(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, line: 
 /// torus whose sides stand off it is read again with the groups its rows go on in: each round becomes one group on the
 /// sphere or torus through its circles, every other row its own cylinder, cone or plane, all holding their corners
 /// within the tolerance. Whole groups join a round, or a sphere or torus that is itself taken apart; where the rows go
-/// on but no surfaces hold them, the group's facets are left as they are. Groups in a supergroup keep its surface.
+/// on but no surfaces hold them, the group's facets are left as they are. Three rows or more that turn unevenly on the
+/// surface holding them (a shaft with one row at each end) are faces of their own as two are (part_uneven_bands), and
+/// two of them are typed ALSO_ROUND. Groups in a supergroup keep its surface.
 /// Groups given away are left empty, for the caller to drop. Returns how many groups were read again. `owner` follows.
 pub fn round_beside_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
     let lines = par_map(groups.len(), |i| {
@@ -654,8 +662,9 @@ pub fn round_beside_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64
         if changed.contains(&gi) {
             continue;
         }
-        let (members, faces) = match rounds_beside(mesh, groups, owner, gi, line) {
-            Some(Beside::Faces(members, faces)) => (members, faces),
+        let (members, faces, uneven) = match rounds_beside(mesh, groups, owner, gi, line) {
+            Some(Beside::Faces(members, faces)) => (members, faces, false),
+            Some(Beside::Uneven(faces)) => (vec![gi], faces, true),
             Some(Beside::Undecided) => {
                 leave_as_facets(&mut groups[gi]);
                 read += 1;
@@ -670,6 +679,8 @@ pub fn round_beside_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64
         for (k, band) in faces.into_iter().enumerate() {
             let id = members.get(k).copied().unwrap_or(groups.len());
             let typed_by = match band.1 {
+                // two of them, as part_uneven_bands types: the conversion counts pairs
+                _ if uneven && k < 2 => ALSO_ROUND,
                 Surface::Sphere { .. } | Surface::Torus { .. } => "round: its rows turn alike about one centre",
                 _ => "beside a round: a face of its own",
             };
@@ -2742,6 +2753,23 @@ mod tests {
         assert!(groups[0].fit.is_none() && groups[0].kind.is_none());
         assert_eq!(groups[1].kind, Some(Kind::Cone));
         assert!(owned(&groups, &owner));
+    }
+
+    /// A shaft of radius 20 and length 20 with one row of 45°, 7 by 7, at each end. The four circles are on the torus of
+    /// radii 3 and √(17² + 10²) = 19.72 at height 17, on which the rows turn 29°, 61° and 29°: they are a cylinder
+    /// between two cones, said once to be on one torus too.
+    #[test]
+    fn a_shaft_with_one_row_at_each_end_is_no_torus() {
+        let rings = [(0.0, 13.0), (7.0, 20.0), (27.0, 20.0), (34.0, 13.0)];
+        let mesh = turned(&rings, false);
+        let (mut groups, mut owner) = painted_on(&mesh, vec![(0..384, torus_through(&rings[..3]))]);
+        assert!(groups[0].max_deviation < 1e-9, "the torus holds the corners");
+        assert_eq!(round_beside_bands(&mesh, &mut groups, &mut owner), 1);
+        assert!(owned(&groups, &owner));
+        let kinds: Vec<_> = [0, 128, 256].map(|t: usize| groups[owner[t] as usize].kind).to_vec();
+        assert_eq!(kinds, [Some(Kind::Cone), Some(Kind::Cylinder), Some(Kind::Cone)]);
+        assert!(groups.iter().all(|g| g.tris.len() == 128 && g.max_deviation < 1e-9));
+        assert_eq!(groups.iter().filter(|g| g.typed_by == ALSO_ROUND).count(), 2);
     }
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
