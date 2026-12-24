@@ -1713,6 +1713,53 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     Some(EdgeHit { edge: i, point, verified: false, on_point: false })
 }
 
+/// The faces sharing an edge with a wall that a later feature made and that the qualifier of face
+/// name `x` leads to: a listed face and the faces of its feature joined to it (a slot's other wall,
+/// through its floor, but not another slot of the same feature).
+fn beside_listed_walls(faces: &Names, edge_faces: &[Vec<u32>], x: &str) -> std::collections::HashSet<usize> {
+    use crate::history_names::instance_suffix;
+    use crate::persistent_name::{made_by, written_now};
+    let mut beside = std::collections::HashSet::new();
+    let written = written_now(x);
+    let (core, at) = instance_suffix(&written);
+    let Some((_, listed)) = crate::piece_names::piece_parts(core) else { return beside };
+    let mut next_to: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for fs in edge_faces {
+        if let [a, b] = fs.as_slice() {
+            next_to.entry(*a as usize).or_default().push(*b as usize);
+            next_to.entry(*b as usize).or_default().push(*a as usize);
+        }
+    }
+    let own = made_by(x);
+    for entry in listed {
+        let (entry_core, entry_at) = instance_suffix(entry);
+        let maker = made_by(entry_core);
+        // The split face's own feature is not a cut across it: every piece borders its sides.
+        if maker == own {
+            continue;
+        }
+        let mut todo: Vec<usize> = (0..faces.faces.len())
+            .filter(|&f| {
+                faces.faces.get(f).is_some_and(|n| {
+                    let today = written_now(n);
+                    let (face_core, face_at) = instance_suffix(&today);
+                    strip_piece(face_core) == strip_piece(entry_core) && (face_at == entry_at || face_at == at)
+                })
+            })
+            .collect();
+        let mut joined: std::collections::HashSet<usize> = todo.iter().copied().collect();
+        while let Some(wall) = todo.pop() {
+            for &g in next_to.get(&wall).into_iter().flatten() {
+                beside.insert(g);
+                if faces.faces.get(g).is_some_and(|n| made_by(n) == maker) && joined.insert(g) {
+                    todo.push(g);
+                }
+            }
+        }
+    }
+    beside
+}
+
 /// The edge a stored edge name `wanted` (without its number) meant when one of its faces is named
 /// with the faces around it (`F44:top#[F43:side:l7]`) and those are now others: the face is still
 /// there under its stem, but its qualifier changed, dropped off (became bare stem, numbered tie,
@@ -1756,8 +1803,9 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
         *stem_counts.entry((strip_piece(core).to_string(), at.to_string())).or_default() += 1;
     }
     // The (face name, other face name) pairs whose listed neighbours all still border faces
-    // that answer to the name: what told the piece apart is all accounted for.
-    let mut bordered: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    // that answer to the name (what told the piece apart is all accounted for), each with the
+    // faces beside the listed cuts' walls.
+    let mut bordered: std::collections::HashMap<(&str, &str), std::collections::HashSet<usize>> = std::collections::HashMap::new();
     for (k, _) in wanted.match_indices('|') {
         let (Some(x), Some(y)) = (wanted.get(..k), wanted.get(k + 1..)) else { continue };
         for (part, other) in [(x, y), (y, x)] {
@@ -1771,7 +1819,7 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
                         unmet
                     });
                 if unmet.is_some_and(|unmet| unmet.is_empty()) {
-                    bordered.insert((part, other));
+                    bordered.insert((part, other), beside_listed_walls(faces, edge_faces, part));
                 }
             }
         }
@@ -1814,9 +1862,12 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
         let has_overlap = status.as_ref().is_some_and(|s| s.matched > 0 && !s.missing.iter().any(|m| crate::history_names::is_piece_role(m)));
         let unqualified_piece = || told_apart_by_index_only(x) && beside_index.get(f).copied().unwrap_or(false);
         if is_split {
-            // A piece beside none of the listed neighbours is not the named one while the
-            // others are beside all of them: the pick alone would cross to the far side of a cut.
-            let elsewhere = status.as_ref().is_some_and(|s| s.matched == 0) && bordered.contains(&(x, other_face));
+            // A piece beside none of the listed neighbours, while the others are beside all of
+            // them, is across a cut when it borders another wall of that cut: the pick alone
+            // would cross to the far side. One that borders no such wall is a middle piece
+            // that later cuts left on the picked side.
+            let across = bordered.get(&(x, other_face)).is_some_and(|beside| beside.contains(&f));
+            let elsewhere = status.as_ref().is_some_and(|s| s.matched == 0) && across;
             return (!elsewhere).then_some((true, has_overlap));
         }
         if qualified(own) || resuffixed_cache.get(x).copied().flatten() == Some(f) {

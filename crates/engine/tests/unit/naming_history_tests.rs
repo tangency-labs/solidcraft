@@ -3653,3 +3653,57 @@ fn a_blend_on_one_side_of_a_slot_does_not_cross_to_the_other_when_its_side_is_sp
         assert!((sharp - (12_000.0 - 360.0 - 180.0)).abs() < 1e-6, "{command}: {sharp}");
     }
 }
+
+/// Later cuts can leave the picked piece in the middle, beside neither the slot nor the plate's
+/// end. It is still on the picked side, so it is still blended.
+#[test]
+fn a_blend_stays_on_a_middle_piece_that_later_cuts_leave_on_its_side() {
+    let round = 4.0 * (1.0 - std::f64::consts::PI / 4.0);
+    // Plate length, the slot's start, the picked x, the later cuts' starts, the picked piece's length.
+    let plates: [(f64, f64, f64, &[f64], f64); 2] = [(40.0, 18.0, 30.0, &[25.0, 35.0], 8.0), (60.0, 28.0, 8.53, &[2.0, 13.0, 34.0], 9.0)];
+    for (command, size, per_mm) in [("solid.chamfer", "distance", 2.0), ("solid.fillet", "radius", round)] {
+        for (length, slot_x, pick, later, piece) in plates {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": length, "width": 30, "height": 10, "name": "Plate"}));
+            let cut = |s: &mut Session, x: f64, width: f64| {
+                run(s, "solid.box", json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut"}));
+            };
+            cut(&mut s, slot_x, 4.0);
+            run(&mut s, command, json!({"edges": [[pick, 30, 10]], size: 2, "name": "Blend"}));
+            assert_eq!(error(&s, "Blend"), None, "{command}");
+            run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            for &x in later {
+                cut(&mut s, x, 2.0);
+            }
+            run(&mut s, "timeline.roll_to", json!({}));
+            assert_eq!(error(&s, "Blend"), None, "{command} {length}");
+            let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let sharp = 300.0 * length - 360.0 - 180.0 * later.len() as f64;
+            assert!((v - (sharp - piece * per_mm)).abs() < 1e-3, "{command} {length}: {v}");
+        }
+    }
+}
+
+/// The same when one cut feature makes every slot: the other slots' walls are not the picked
+/// slot's, so a middle piece between them is still on its side.
+#[test]
+fn a_blend_stays_on_a_middle_piece_between_slots_of_the_same_cut() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
+    let rectangle = |s: &mut Session, x: f64, width: f64| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, -5], "p1": [x + width, 35]}));
+    };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slots"}));
+    rectangle(&mut s, 18.0, 4.0);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slots", "distance": 5, "start_offset": 7, "operation": "cut", "name": "Cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[30, 30, 10]], "distance": 2, "name": "Blend"}));
+    assert_eq!(error(&s, "Blend"), None);
+    run(&mut s, "sketch.edit", json!({"sketch": "Slots"}));
+    rectangle(&mut s, 25.0, 2.0);
+    rectangle(&mut s, 35.0, 2.0);
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(error(&s, "Blend"), None);
+    let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((v - (12_000.0 - 360.0 - 360.0 - 16.0)).abs() < 1e-3, "{v}");
+}
