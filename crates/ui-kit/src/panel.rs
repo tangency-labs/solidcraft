@@ -1077,11 +1077,12 @@ impl<'a> Panel<'a> {
         self.feature_contents(ui, heading, state.0, state.1, None, (body, Self::NO_NOTICE, None::<fn(&mut Ui)>, Some(diagram)))
     }
 
-    const NO_NOTICE: Option<(egui::IdSalt, fn(&mut Ui))> = None;
+    const NO_NOTICE: Option<(egui::IdSalt, fn(&mut Ui, bool))> = None;
 
     /// Standard feature chrome with a message between the scrolling form and the actions: what
     /// the notice draws stays in view however long the form is, and takes no room while it draws
-    /// nothing. Key the notice by its message so its scroll areas start at the top for a new message.
+    /// nothing. Key the notice by its message: another one starts at its top, and what draws it is
+    /// told so, to start a scroll area of its own there too.
     /// An optional fixed-height diagram comes below it. `state`: (disabled, valid).
     pub fn feature_with_notice(
         &self,
@@ -1090,7 +1091,7 @@ impl<'a> Panel<'a> {
         state: (bool, bool),
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
-        notice: (egui::IdSalt, impl FnOnce(&mut Ui)),
+        notice: (egui::IdSalt, impl FnOnce(&mut Ui, bool)),
         diagram: Option<(f32, impl FnOnce(&mut Ui))>,
     ) -> (bool, super::Action) {
         self.feature_contents(ui, heading, state.0, state.1, collapsed, (body, Some(notice), None::<fn(&mut Ui)>, diagram))
@@ -1098,7 +1099,7 @@ impl<'a> Panel<'a> {
 
     /// Draw the message under the fields in at most `room`, scrolling past that. Returns the
     /// height it took: 0 when `notice` drew nothing.
-    fn notice(&self, ui: &mut Ui, room: f32, disabled: bool, (key, notice): (egui::IdSalt, impl FnOnce(&mut Ui))) -> f32 {
+    fn notice(&self, ui: &mut Ui, room: f32, disabled: bool, (key, notice): (egui::IdSalt, impl FnOnce(&mut Ui, bool))) -> f32 {
         let t = Tokens::get();
         let min = ui.cursor().min;
         let inner = egui::Rect::from_min_size(
@@ -1107,26 +1108,26 @@ impl<'a> Panel<'a> {
         );
         // A refusal can return after another one. Start both scroll areas afresh even then.
         let last = self.id.with("last_notice");
-        let pass = ui.ctx().cumulative_pass_nr();
-        let start = ui.data_mut(|data| {
-            if let Some((previous, start)) = data.get_temp::<(egui::IdSalt, u64)>(last)
-                && previous == key
-            {
-                return start;
-            }
-            data.insert_temp(last, (key, pass));
-            pass
+        let new = ui.data_mut(|data| {
+            let new = data.get_temp::<egui::IdSalt>(last) != Some(key);
+            data.insert_temp(last, key);
+            new
         });
         // A child of its own: an empty message must not leave the card's spacing behind.
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("feature_notice", start)).max_rect(inner));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("feature_notice").max_rect(inner));
         if disabled {
             child.disable();
+        }
+        if new {
+            // Cleared rather than given a new ID: egui saves scroll states with its memory, where
+            // one for each message would pile up.
+            egui::scroll_area::State::default().store(child.ctx(), child.make_persistent_id(egui::IdSalt::new("feature_notice_scroll")));
         }
         let shown = egui::ScrollArea::vertical()
             .id_salt("feature_notice_scroll")
             .min_scrolled_height(0.0)
             .max_height(inner.height())
-            .show(&mut child, notice);
+            .show(&mut child, |ui| notice(ui, new));
         let height = shown.content_size.y.min(shown.inner_rect.height());
         if height <= 0.0 {
             return 0.0;
@@ -1146,7 +1147,7 @@ impl<'a> Panel<'a> {
         mut collapsed: Option<&mut bool>,
         contents: (
             impl FnOnce(&mut Ui) -> ComputeStatus,
-            Option<(egui::IdSalt, impl FnOnce(&mut Ui))>,
+            Option<(egui::IdSalt, impl FnOnce(&mut Ui, bool))>,
             Option<impl FnOnce(&mut Ui)>,
             Option<(f32, impl FnOnce(&mut Ui))>,
         ),

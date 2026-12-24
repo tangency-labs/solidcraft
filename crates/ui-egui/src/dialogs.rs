@@ -7091,8 +7091,8 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 
 /// Why the dialog refuses, with what helps, held in view between its form and its buttons: under
 /// the fields it was below the fold (#8454), and a preview's stayed there while a field had the
-/// keyboard (#39149).
-pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
+/// keyboard (#39149). `new`: it is another refusal than the last one drawn.
+pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui, new: bool) {
     use crate::tool_form::{Accessory, Content, Field, render, render_refusal};
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
@@ -7120,7 +7120,7 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
             if part.face.is_some() {
                 actions.push(Field::action("show_face", tr!("refused.show_face"), true, &mut show).target("dialog:show_face"));
             }
-            render_refusal(ui, Some(Field::content("error", Content::Error(&message))), actions);
+            render_refusal(ui, Some(Field::content("error", Content::Error(&message))), actions, new);
             if repair {
                 crate::refused_part::repair(app, &part.body);
             }
@@ -7142,12 +7142,11 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
             let count = d.missing_edges.len().to_string();
             let message = tr!("ui.fillet_missing_edges", count = &count);
             let mut drop = false;
-            render(
+            render_refusal(
                 ui,
-                [
-                    Field::hint("missing_edges", &message).target("dialog:missing_edges"),
-                    Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
-                ],
+                Some(Field::hint("missing_edges", &message).target("dialog:missing_edges")),
+                vec![Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges")],
+                new,
             );
             if drop {
                 d.missing_edges.clear();
@@ -7241,7 +7240,7 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
                 }
                 actions.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
             }
-            render_refusal(ui, message, actions);
+            render_refusal(ui, message, actions, new);
             render(ui, rows);
             if let Some(list) = &listed {
                 for (group, hover) in list.groups.iter().zip(&hovered) {
@@ -8779,9 +8778,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let (app, d) = &mut *shared.borrow_mut();
                 body(ui, app, d)
             };
-            let refusal = |ui: &mut egui::Ui| {
+            let refusal = |ui: &mut egui::Ui, new: bool| {
                 let (app, d) = &mut *shared.borrow_mut();
-                refusal_rows(app, ctx, d, ui);
+                refusal_rows(app, ctx, d, ui, new);
             };
             let symbol = |ui: &mut egui::Ui| {
                 if let Kind::Weld(state) = &shared.borrow().1.kind {
@@ -19075,12 +19074,33 @@ mod awaiting_selection_tests {
             ui.set_max_size(egui::vec2(280.0, room));
             let mut clicked = false;
             let issue = Field::action("issue", "Create Issue…", true, &mut clicked).target("dialog:create_issue");
-            render_refusal(ui, Some(Field::content("error", Content::Error(&text))), vec![issue]);
+            render_refusal(ui, Some(Field::content("error", Content::Error(&text))), vec![issue], true);
         });
         let error = crate::scenario::rect_of("dialog:report:error").expect("the long refusal");
         let issue = crate::scenario::rect_of("dialog:create_issue").expect("Create Issue");
         assert!(error.height() > room, "{error:?} needs to scroll");
         assert!(issue.top() > error.top() && issue.bottom() <= room + 0.5, "{issue:?} in the first {room} points");
+    }
+
+    /// OK on a fillet whose saved edges are gone says so with the button that drops them: the
+    /// button has its room before the text too.
+    #[test]
+    fn missing_edges_keep_their_button_in_a_short_notice() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&serde_json::json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        let mut d = h.app.dialog.take().unwrap();
+        d.error = Some(super::MISSING_EDGES.into());
+        let ctx = crate::fonts::test_context();
+        let room = 72.0;
+        let _ = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_max_size(egui::vec2(200.0, room));
+            crate::ui_kit::scope(ui, |ui| super::refusal_rows(&mut h.app, &ctx, &mut d, ui, true));
+        });
+        let text = crate::scenario::rect_of("dialog:missing_edges").expect("what is missing");
+        let button = crate::scenario::rect_of("dialog:drop_missing_edges").expect("the button that drops them");
+        assert!(text.height() + button.height() > room, "{text:?} and {button:?} need more than {room} points");
+        assert!(button.top() > text.top() && button.bottom() <= room + 0.5, "{button:?} in the first {room} points");
     }
 
     #[test]

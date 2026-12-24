@@ -38,13 +38,17 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
 }
 
 /// Reserve the buttons' actual height, including wrapped rows, before sizing the scrolling text.
-pub(crate) fn render_refusal(ui: &mut egui::Ui, message: Option<Field<'_>>, actions: Vec<Field<'_>>) {
+/// A `new` message starts at its top, the same one stays where it was scrolled to.
+pub(crate) fn render_refusal(ui: &mut egui::Ui, message: Option<Field<'_>>, actions: Vec<Field<'_>>, new: bool) {
     let row = kit::row_height();
     let key = ui.make_persistent_id("refusal_actions_height");
     let previous = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(row);
     if let Some(message) = message {
         let reserved = if actions.is_empty() { 0.0 } else { previous + ui.spacing().item_spacing.y };
         let height = (ui.available_height() - reserved).clamp(row, 3.0 * row);
+        if new {
+            egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new("error_text")));
+        }
         let scroll = egui::ScrollArea::vertical().id_salt("error_text").min_scrolled_height(0.0).max_height(height);
         scroll.show(ui, |ui| render(ui, [message]));
     }

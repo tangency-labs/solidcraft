@@ -66,7 +66,7 @@ impl<'a> ToolHost<'a> {
         ui: &mut egui::Ui,
         folded: Option<&mut bool>,
         body: impl FnOnce(&mut egui::Ui) -> ui_kit::ComputeStatus,
-        notice: (egui::IdSalt, impl FnOnce(&mut egui::Ui)),
+        notice: (egui::IdSalt, impl FnOnce(&mut egui::Ui, bool)),
         diagram: Option<(f32, impl FnOnce(&mut egui::Ui))>,
     ) -> (bool, ui_kit::Action) {
         self.panel.feature_with_notice(ui, self.heading(), (self.actions.applying, self.actions.valid), folded, body, notice, diagram)
