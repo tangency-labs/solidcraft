@@ -82,15 +82,16 @@ fn a_midsurface_of_a_filleted_rib_saved_by_0_69_0_keeps_its_sheets_until_asked()
     near(&areas(&mut s), &areas(&mut fresh), "asked for");
 }
 
-/// A rib that stops 20 short of the plate's back edge would end inside the plate's sheet, where the two
-/// cannot be sewn: it is built as 0.69.0 built it, the plate's sheet less the `7 x 40` under the rib and
-/// its fillets, the rib's `18 x 40` above them, and a saved one opens unchanged.
+/// A rib that stops 20 short of the plate's back edge ends inside the plate's sheet. One made now stands
+/// on that sheet, whole under it, as with sharp roots: the plate's `100 x 60`, the rib's `22 x 40`. One
+/// saved by 0.69.0 opens and rebuilds unchanged: the plate's sheet less the `7 x 40` under the rib and
+/// its fillets, the rib's `18 x 40` above them.
 #[test]
 fn a_midsurface_of_a_rib_that_stops_short_saved_by_0_69_0_keeps_its_sheets() {
     let want = [18.0 * 40.0, 6000.0 - 7.0 * 40.0];
     let mut fresh = Session::default();
     filleted_rib_midsurface(&mut fresh, 40.0);
-    near(&areas(&mut fresh), &want, "built here");
+    near(&areas(&mut fresh), &[22.0 * 40.0, 6000.0], "built here");
 
     let mut s = opened("midsurface-filleted-rib-short-0.69.0.sc");
     let said = s.settle_recheck(true).join(" ");

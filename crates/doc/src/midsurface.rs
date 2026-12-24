@@ -5747,8 +5747,8 @@ pub struct Built {
 /// ([`surface_bodies`]).
 ///
 /// With `bridge`, walls joined by a root fillet are carried to the sharp corner behind it, where their
-/// sheets meet. Some of those joints cannot be sewn (a rib that stops short of its plate's edge ends
-/// inside the plate's sheet): sheets that cannot be made or joined with the root fillets bridged are
+/// sheets meet. Some of those joints cannot be sewn (a rib from a hole in its plate to the plate's edge
+/// splits what is one outline with a hole): sheets that cannot be made or joined with the root fillets bridged are
 /// built without bridging, each wall ending at its fillet, and the words say so. Either way the sheets
 /// of one body are numbered by their walls ([`by_wall`]), as an edit can change which of the two is
 /// built. Work that was stopped ([`stopped`]) is passed on, never built again. Without `bridge`, as a
@@ -10403,30 +10403,34 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("4 root fillet faces") && n.contains("bridged")), "{notes:?}");
     }
 
-    /// A 100 x 60 x 4 plate with a rib 3 thick and 20 high standing on it from its front edge for
-    /// `length`, both long roots rounded 2.
-    fn plate_with_a_filleted_rib(length: f64) -> Body {
-        let sharp = union(&cuboid([0.0, 0.0, 0.0], [100.0, 60.0, 4.0]), &cuboid([48.5, 0.0, 4.0], [51.5, length, 24.0]));
-        let y = length / 2.0;
-        solidcraft_kernel::fillet(&sharp, &[Vec3::new(48.5, y, 4.0), Vec3::new(51.5, y, 4.0)], 2.0).unwrap()
+    /// `plate` (4 thick, its top at z = 4) with a rib 3 thick and 20 high standing on it at x = 50 over
+    /// `y`, sharp and with both long roots rounded 2.
+    fn plate_with_a_rib(plate: &Body, y: [f64; 2]) -> [Body; 2] {
+        let sharp = union(plate, &cuboid([48.5, y[0], 4.0], [51.5, y[1], 24.0]));
+        let mid = (y[0] + y[1]) / 2.0;
+        let round = solidcraft_kernel::fillet(&sharp, &[Vec3::new(48.5, mid, 4.0), Vec3::new(51.5, mid, 4.0)], 2.0).unwrap();
+        [sharp, round]
     }
 
-    /// A rib right across the plate joins its sheet in the sharp corner: `100 x 60` and `60` by the
-    /// `22` from the plate's middle to the rib's top. One that stops 20 short ends inside the plate's
-    /// sheet, a joint that cannot be sewn: its sheets are built as without bridging, the plate's less
-    /// the `7 x 40` under the rib and its fillets and the rib's `18 x 40` above them, and the build
-    /// says so. Stopped work is an error, never the second build.
+    /// A rib right across a 100 x 60 plate joins its sheet in the sharp corner: `100 x 60` and `60` by the
+    /// `22` from the plate's middle to the rib's top. One that stops 20 short comes out as with sharp
+    /// roots: the plate's sheet whole under it and the rib's `22 x 40` standing on it, and the build says
+    /// that the two are not sewn. One from a 20 x 10 hole to the back edge would split the plate's
+    /// outline, a joint that cannot be sewn: its sheets are built as without bridging, the plate's less
+    /// the hole and the `7 x 40` under the rib and its fillets and the rib's `18 x 40` above them, and the
+    /// build says so. Stopped work is an error, never the second build.
     #[test]
-    fn a_rib_that_stops_short_is_built_without_bridging_its_root_fillets() {
-        let build = |length: f64| {
-            let part = plate_with_a_filleted_rib(length);
-            let a = analyze(&part, &opts(7.0)).unwrap();
+    fn a_rib_whose_joint_cannot_be_sewn_is_built_without_bridging_its_root_fillets() {
+        let plate = cuboid([0.0, 0.0, 0.0], [100.0, 60.0, 4.0]);
+        let make = |part: &Body| {
+            let a = analyze(part, &opts(7.0)).unwrap();
             let picks: Vec<[[f64; 3]; 2]> = confident(&a).iter().map(|p| p.points).collect();
-            let made = build_at(&part, &opts(7.0), &picks, &Build::default(), true, true);
-            (part, picks, made)
+            let made = build_at(part, &opts(7.0), &picks, &Build::default(), true, true);
+            (picks, made)
         };
         let area = |bodies: &[Body]| bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum::<f64>();
-        let (_, _, made) = build(60.0);
+        let [_, through] = plate_with_a_rib(&plate, [0.0, 60.0]);
+        let (_, made) = make(&through);
         let Built { bodies, notes, numbers } = made.unwrap();
         // Each face keeps the number its wall has without bridging: the plate's left and right, the rib.
         let mids: Vec<f64> = (0..3)
@@ -10440,9 +10444,20 @@ mod tests {
         assert!((area(&bodies) - (6000.0 + 60.0 * 22.0)).abs() < 1e-6, "{notes:?}");
         assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), "{notes:?}");
 
-        let (part, picks, made) = build(40.0);
+        for (rounded, part) in plate_with_a_rib(&plate, [0.0, 40.0]).iter().enumerate() {
+            let Built { bodies, notes, .. } = make(part).1.unwrap();
+            let shape = solidcraft_kernel::measure(&bodies[0]).unwrap();
+            assert!(bodies.len() == 1 && (shape.faces, shape.shells) == (2, 1), "{shape:?} {notes:?}");
+            assert!((shape.area - (6000.0 + 22.0 * 40.0)).abs() < 1e-6, "{shape:?} {notes:?}");
+            assert_eq!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), rounded == 1, "{notes:?}");
+            assert!(notes.iter().any(|n| n.contains("runs on under a wall") && n.contains("are not sewn")), "{notes:?}");
+        }
+
+        let holed = cut(&plate, &cuboid([40.0, 10.0, -1.0], [60.0, 20.0, 5.0]));
+        let [_, part] = plate_with_a_rib(&holed, [20.0, 60.0]);
+        let (picks, made) = make(&part);
         let Built { bodies, notes, .. } = made.unwrap();
-        assert!((area(&bodies) - (6000.0 - 7.0 * 40.0 + 18.0 * 40.0)).abs() < 1e-6, "{notes:?}");
+        assert!((area(&bodies) - (6000.0 - 200.0 - 7.0 * 40.0 + 18.0 * 40.0)).abs() < 1e-6, "{notes:?}");
         assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were not bridged")), "{notes:?}");
         assert!(!notes.iter().any(|n| n.contains("were bridged")), "{notes:?}");
 
