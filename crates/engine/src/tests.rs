@@ -2567,6 +2567,7 @@ mod thin_lens_saved;
 mod thin_lofts_join_refused_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
+mod torus_seam_touched_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
