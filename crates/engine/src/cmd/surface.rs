@@ -11295,21 +11295,20 @@ mod tests {
         }
     }
 
-    /// #38961: a tolerance too small for the seams leaves them open, as asked; whatever Thicken
-    /// then says it made has a volume.
+    /// #38961: a typed tolerance of 0.0000155 mm, about what Stitch picks by itself at this size,
+    /// joins one seam and leaves the other open: 3 * 4 - 1 = 11 edges, all but the joined one open.
+    /// The walls Thicken then makes enclose no volume, and it refuses them, naming the seam.
+    /// SolidCraft 0.71.0 kept both.
     #[test]
     fn a_thicken_across_an_open_seam_never_leaves_a_body_without_a_volume() {
-        for (k, mirrored) in [(1.0, false), (1.5, true)] {
-            let mut s = walls_joined_by_a_tangent_surface(k, mirrored, Some("0.000001"));
-            for t in [1.0, -1.0, 2.0] {
-                let params = json!({"bodies": ["WB"], "thickness": t, "operation": "new", "body_name": "Wall"});
-                if s.execute("surface.thicken", &params).is_ok() {
-                    let st = s.world_state().unwrap();
-                    let measured = solidcraft_kernel::measure(&st.body("Wall").unwrap().body);
-                    assert!(measured.is_ok_and(|m| m.volume > 0.0), "size {k}, thickness {t}");
-                    run(&mut s, "edit.undo", json!({}));
-                }
-            }
+        let mut s = walls_joined_by_a_tangent_surface(1.0, false, Some("0.0000155"));
+        let st = s.world_state().unwrap();
+        let sheet = &st.body("WB").unwrap().body;
+        assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.open_edge_count().unwrap()], [3, 11, 10]);
+        for t in [-1.0, 2.0] {
+            let params = json!({"bodies": ["WB"], "thickness": t, "operation": "new", "body_name": "Wall"});
+            let error = s.execute("surface.thicken", &params).unwrap_err().to_string();
+            assert!(error.contains("the walls do not enclose a volume") && error.contains("a seam may still be open"), "thickness {t}: {error}");
         }
     }
 
