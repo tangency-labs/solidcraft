@@ -10,6 +10,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
+use cad_geom::opposite_rounds;
 use solidcore_ops::attempts;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -21,7 +22,8 @@ use crate::{KernelError, Result};
 
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
-    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+    BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
+    without_fit_note,
 };
 
 pub(crate) fn unsupported(msg: &str) -> KernelError {
@@ -301,6 +303,7 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::Over
     solidcraft_smlib::overflow_scope(match overflow {
         FilletOverflow::KeepEdges => solidcraft_smlib::Overflow::KeepEdges,
         FilletOverflow::RollPast => solidcraft_smlib::Overflow::RollPast,
+        FilletOverflow::RideEdges => solidcraft_smlib::Overflow::RideEdges,
     })
 }
 
@@ -335,7 +338,8 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
-    crate::blend_smlib::fillet(body, edges, radius, turn).and_then(|b| closed(body, b))
+    let out = crate::blend_smlib::fillet(body, edges, radius, turn).and_then(|b| closed(body, b));
+    unless_overlapping(body, edges, radius, out)
 }
 
 /// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
@@ -354,6 +358,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
+    let counted = solidcore_ops::square_wall_refusals();
     let out = match fillet_carrying(body, edges, radius, turn) {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => {
@@ -365,10 +370,14 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         out => out,
     };
     // last, the rounds cut off by an open run of walls square to their face, after every other
-    // answer above (solidcore#3466)
+    // answer above (solidcore#3466); not where nothing above was refused for such walls: the
+    // same blend would only be refused again ([`solidcore_ops::square_wall_refusals`])
     let out = match out {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
+            if solidcore_ops::square_wall_refusals() == counted {
+                return Ok(None);
+            }
             attempts::run_opt("app.fillet.into_square_walls", || {
                 last_try(
                     crate::blend_smlib::fillet_removing_into_square_walls(body, edges, radius, turn)
@@ -378,6 +387,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         }),
         out => out,
     };
+    let out = unless_overlapping(body, edges, radius, out);
     op.end(&out);
     out
 }
@@ -414,6 +424,72 @@ fn last_try<T>(built: Result<T>) -> Result<Option<T>> {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// `out`, what the blend of `edges` at `radius` gave, unless [`rounds_overlap`] proves the blend
+/// cannot be built: then a refusal as too large, whether the blend gave a body or failed some
+/// other way, so that the search for the largest radius that fits goes below it. A refusal the
+/// blend already made as too large stays. Work cancelled before or during the proof is the cancel.
+fn unless_overlapping<T>(body: &Body, edges: &[Vec3], radius: f64, out: Result<T>) -> Result<T> {
+    let out = match out {
+        Err(e @ KernelError::TooLarge(_)) => return Err(e),
+        out => out,
+    };
+    let overlap = !cancelled() && rounds_overlap(body, edges, radius);
+    let stopped = cancelled();
+    match out {
+        Err(e) if stopped && e.to_string().contains("cancelled") => Err(e),
+        // a stop here is passed on too: the proof may have been cut short
+        _ if stopped => Err(crate::watch::cancelled_error("fillet")),
+        _ if overlap => Err(too_large("the rounds are too large for the body: they would run into each other")),
+        out => out,
+    }
+}
+
+/// Whether two of the edges picked at `edges` are parallel, share neither of their faces, and
+/// have rounds of `radius` that remove a common part of the body, a convex solid with flat faces
+/// ([`opposite_rounds`]). `false` for any other body, where nothing is proved. Rounds of several
+/// edges roll past the far edge of a face they are bigger than whatever the overflow asked for
+/// (only a lone round may keep it), so their shape is the one proved on.
+fn rounds_overlap(body: &Body, edges: &[Vec3], radius: f64) -> bool {
+    if edges.len() < 2 || body.is_mesh() || body.is_surface() {
+        return false;
+    }
+    if !radius.is_finite() || radius <= 0.0 {
+        return false;
+    }
+    let Ok((picked, _)) = crate::blend_smlib::picked_middles(body, edges) else { return false };
+    let Ok(f) = Faces::of(body) else { return false };
+    let xyz = |p: Vec3| [p.x, p.y, p.z];
+    let rounded: Vec<(BTreeSet<u32>, opposite_rounds::RoundedEdge)> = picked
+        .iter()
+        .filter(|&&e| f.straight(e))
+        .filter_map(|&e| {
+            let faces = f.faces_of(e);
+            let normals: Vec<[f64; 3]> = faces.iter().filter_map(|&x| f.plane_normal(x as usize)).map(xyz).collect();
+            let (a, b) = f.ends(e)?;
+            Some((faces, opposite_rounds::RoundedEdge { ends: [xyz(a), xyz(b)], normals: normals.try_into().ok()? }))
+        })
+        .collect();
+    let mut pairs = rounded
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| rounded.iter().skip(i + 1).map(move |b| (a, b)))
+        .filter(|(a, b)| a.0.is_disjoint(&b.0))
+        .peekable();
+    if pairs.peek().is_none() || f.rec.shells.len() != 1 {
+        return false;
+    }
+    let side = |x: usize| {
+        let start = f.uses(x).next()?;
+        let (at, _) = f.ends(start.edge as usize)?;
+        Some(opposite_rounds::Side { normal: xyz(f.plane_normal(x)?), at: xyz(at) })
+    };
+    let Some(sides) = (0..f.rec.faces.len()).map(side).collect::<Option<Vec<_>>>() else { return false };
+    let vertices: Vec<[f64; 3]> = f.rec.vertices.iter().map(|v| v.point).collect();
+    let tol = (body.size() * 1e-6).max(1e-9);
+    opposite_rounds::is_convex(&sides, &vertices, tol)
+        && pairs.any(|(a, b)| opposite_rounds::rounds_overlap(&sides, &vertices, &a.1, &b.1, radius, tol))
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
@@ -808,10 +884,38 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::boolean(a, b, op)
     }
 
-    fn face_sheet(&self, face: usize) -> Result<Body> {
-        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
-        // the face itself, by its index, for its sheet
-        crate::surfaces::taken(self.body, &rec.rec, &[(face, false)])
+    fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
+        let (rec, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        let raised = match self.body.ops_body() {
+            Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked),
+            None => Ok(solidcore_ops::Raised::default()),
+        };
+        let raised = match raised {
+            Ok(raised) => raised,
+            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("blend")),
+            Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
+                return Err(crate::body::ops_failure("taking the flat face's sheet", e));
+            }
+            // Deliberate: where what stands on the face cannot be read, the face's own outline, as
+            // it is.
+            Err(_) => solidcore_ops::Raised::default(),
+        };
+        if raised.rims.is_empty() {
+            // the face itself, by its index, for its sheet
+            return Ok((crate::surfaces::taken(self.body, &rec.rec, &[(c.face, false)])?, raised));
+        }
+        let mut whole = Brep::clone(&rec.rec);
+        if let Some(f) = whole.faces.get_mut(c.face) {
+            f.loops.retain(|l| match l {
+                solidcore_record::brep::Loop::Edges { edges } => !edges.iter().any(|u| raised.rims.contains(&(u.edge as usize))),
+                solidcore_record::brep::Loop::Vertex { .. } => true,
+            });
+        }
+        Ok((crate::surfaces::taken(self.body, &whole, &[(c.face, false)])?, raised))
+    }
+
+    fn pieces(&self, b: &Body) -> Result<Vec<Body>> {
+        b.lumps()
     }
 
     fn faces_sheet(&self, faces: &[usize]) -> Result<Body> {
@@ -1196,7 +1300,25 @@ pub fn chamfer_max(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<
 /// for [`fillet_max_why`].
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_max");
-    attempts::run("app.fit.chamfer_max", || largest_that_fits(distance, hint, |d| chamfer(body, edges, d)))
+    let blend = |d| chamfer(body, edges, d);
+    // no size named: where the faces say about where the largest lies, the search starts there (#38239)
+    let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
+    attempts::run("app.fit.chamfer_max", || match near {
+        Some(near) => largest_that_fits_near(distance, near, blend),
+        None => largest_that_fits(distance, hint, blend),
+    })
+}
+
+/// About where the largest equal chamfer of these edges lies, where solidcore works it out from
+/// their faces ([`solidcore_ops::chamfer_size_estimate`]).
+fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
+    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    // several picks along one edge are that edge once
+    picked.sort_unstable();
+    picked.dedup();
+    let form = body.ops_body()?;
+    let (ops, order) = &*form;
+    solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -1205,7 +1327,8 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// chamfer of the edges, as for [`chamfer_max_why`]: where SMLib fails a chamfer too large for
 /// the faces beside its edges inside the blend (status 1001) instead of refusing it as too large,
 /// a candidate that builds says it was its size (#18545).
-pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<FitSearch> {
+pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<FitSearch> {
+    let first = first.into();
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
     let a = attempts::begin("app.fit.chamfer_sides_max");
     let out = largest_that_fits(1.0, None, |scale| {
@@ -1213,7 +1336,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
-        chamfer_sides_carrying_face(body, edges, d1 * scale, side, flip)
+        chamfer_sides_carrying_face(body, edges, d1 * scale, side, first)
     });
     a.end(&out);
     out
@@ -1237,11 +1360,34 @@ fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result
     solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
+/// The same search started at `near`, where the faces say the largest size lies about
+/// ([`solidcore_ops::largest_that_fits_near`]).
+fn largest_that_fits_near(size: f64, near: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| {
+        searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits_near(size, Some(near), FIT_CANDIDATES, candidate, refusal))
+    })
+}
+
 /// The most candidates [`largest_that_fits`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
 const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 
 /// The same search with a budget of `budget` candidates (blends built or refused).
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
+    searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal))
+}
+
+/// One size built and checked, as [`searched`] gives it to the kernel's search.
+type Candidate<'a> = &'a dyn Fn(f64) -> Result<Body>;
+
+/// What a candidate's failure says of its size, as [`searched`] gives it to the kernel's search.
+type Refusal<'a> = &'a dyn Fn(&KernelError) -> solidcore_ops::FitRefusal;
+
+/// What `search` finds with `blend` as its candidates, each checked as it is built, and with what
+/// their failures say of the size.
+fn searched(
+    blend: impl Fn(f64) -> Result<Body>,
+    search: impl FnOnce(Candidate<'_>, Refusal<'_>) -> Result<solidcore_ops::FitSearch<Body, KernelError>>,
+) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
     let cancelled = || {
@@ -1273,7 +1419,7 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
-    let s = solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)?;
+    let s = search(&candidate, &refusal)?;
     Ok(FitSearch { found: s.found, smallest_refused: s.smallest_refused, tried: s.tried })
 }
 
@@ -1282,8 +1428,8 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// reduced for a tight edge elsewhere. The radius per edge (in `edges`' order) and the result,
 /// `Ok(None)` when no radius fits. One radius for all (as [`fillet_max`]) when the groups,
 /// each reduced to fit, are too large together, or there are too many to search (each search is
-/// up to 22 fillets, and this runs in the live preview). Any failure other than a refusal as too
-/// large is the error. `hint`: the largest radius the refusal of `radius` for all the edges named
+/// up to 22 fillets, and this runs in the live preview). A group that fails as an operation at
+/// `radius` is searched as one refused as too large is; any other failure is the error. `hint`: the largest radius the refusal of `radius` for all the edges named
 /// ([`named_fit`]), tried first when they are searched together, as [`fillet_max_why`] takes it
 /// (T-5606: without it the search bisects from half the radius, each size refused above the
 /// largest that fits costing a whole blend).
@@ -1306,14 +1452,15 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
         let pts: Vec<Vec3> = g.iter().filter_map(|i| edges.get(*i).copied()).collect();
         let r = match attempts::run("app.fit.group_probe", || fillet_turning(body, &pts, radius, turn)) {
             Ok(_) => continue,
-            Err(KernelError::TooLarge(why)) if searches < MAX_SEARCHES => {
+            Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if searches < MAX_SEARCHES => {
                 searches += 1;
-                match fillet_max_why(body, &pts, radius, turn, named_fit(&why))?.found {
+                let named = if let KernelError::TooLarge(why) = &e { named_fit(why) } else { None };
+                match fillet_max_why(body, &pts, radius, turn, named)?.found {
                     Some((r, _)) => r,
                     None => return one(),
                 }
             }
-            Err(KernelError::TooLarge(_)) => return one(),
+            Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => return one(),
             Err(e) => return Err(e),
         };
         for i in g {
@@ -1324,7 +1471,7 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
     }
     match fillet_each(body, edges, &radii, turn) {
         Ok(b) => Ok(Some((radii, b))),
-        Err(KernelError::TooLarge(_)) => one(),
+        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => one(),
         Err(e) => Err(e),
     }
 }
@@ -1410,15 +1557,19 @@ pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
 }
 
 pub use solidcraft_kernel_api::ChamferSide;
+use solidcraft_kernel_api::FirstFace;
 
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
-/// (the one facing up most, the other with `flip`), the second side by distance or angle.
+/// (the one facing up most, the other with `flip`; facing most along `first`'s own direction
+/// where it gives one), the second side by distance or angle.
 ///
 /// Where an edge's two faces face up alike, its first face is the one SMLib gives it on `body`
 /// itself with the other edges, the other with `flip`, decided once on `body` and kept through
 /// every turn the edges are built in, each turn on the body the one before it made, whose faces
-/// may be listed in another order ([`first_directions`]).
-pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+/// may be listed in another order ([`first_directions`]). Along a direction `first` gives, every
+/// edge's face is decided so.
+pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+    let first = first.into();
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
     body.require_brep("chamfer")?;
     // Each refusal names the size that is wrong: a second distance of 0 is not an angle.
@@ -1437,10 +1588,80 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     if edges.is_empty() || edges.len() > 1000 {
         return Err(KernelError::Invalid("select 1…1000 edges".into()));
     }
-    match first_directions(body, edges, flip, false) {
-        Some(firsts) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
-        None => crate::blend_smlib::chamfer_sides(body, edges, d1, side, flip),
+    match (first_directions(body, edges, first, first.along.is_some()), first.along) {
+        (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
+        (None, None) => crate::blend_smlib::chamfer_sides(body, edges, d1, side, first.flip),
+        (None, Some(_)) => crate::blend_smlib::chamfer_sides_along(body, edges, d1, side, looking(first)),
     }
+}
+
+/// The direction the face `first` names looks along most: up, (0, 0, 1), or the one it gives,
+/// turned round with `flip`.
+fn looking(first: FirstFace) -> Vec3 {
+    let way = if first.flip { -1.0 } else { 1.0 };
+    first.along.map_or(Vec3::new(0.0, 0.0, way), |d| Vec3::new(way * d.x, way * d.y, way * d.z))
+}
+
+/// The face of each of `once` (distinct edges, by index in `order`) that looks most along
+/// `first` ([`looking`]), by index in `order`'s faces, and whether a tie set it. Along a direction
+/// `first` gives, faces that lean alike but for rounding are a tie
+/// ([`solidcore_ops::chamfer_first_faces_steady_ordered`]), which the surfaces set
+/// ([`ties_by_surface`]); along up, only what is compared equal is taken by the faces' order, as
+/// every chamfer without a direction of its own was built. `None` where the kernel cannot tell.
+fn first_faces(body: &Body, ops: &solidcore_ops::Body, order: &solidcore_ops::Order, once: &[usize], first: FirstFace) -> Option<Vec<(usize, bool)>> {
+    let d = looking(first);
+    let facing = [d.x, d.y, d.z];
+    match first.along {
+        Some(_) => ties_by_surface(body, ops, order, once, solidcore_ops::chamfer_first_faces_steady_ordered(ops, order, once, facing).ok()?),
+        None => solidcore_ops::chamfer_first_faces_ordered(ops, order, once, facing).ok(),
+    }
+}
+
+/// The body `face` was sewn from (the stitch's operand) and its face there, by `body`'s history.
+pub(crate) fn sewn_from(body: &Body, face: usize) -> Option<(usize, usize)> {
+    body.history()?.faces.get(face)?.origins.iter().find_map(|o| match o {
+        crate::history::FaceOrigin::Face { operand, face } => Some((*operand, *face)),
+        _ => None,
+    })
+}
+
+/// `firsts` ([`first_faces`] of `once`, edges of `body`, two surfaces sewn) with every tie set by
+/// the surfaces: the kernel's own choice goes with the way the seam's edge runs, and so with how
+/// the surfaces were drawn (#38421). The surface sewn first takes it, but where every edge of the
+/// same seam that is no tie has the other, that one does, so a tie never makes a seam change
+/// sides.
+///
+/// The surface a face is of is the operand the stitch had it as ([`sewn_from`]), also on a sewn body
+/// with its seams' ends set apart ([`crate::seam_ends_set_apart`]). With no history to say it, the
+/// faces' order on `body` sets a tie.
+fn ties_by_surface(
+    body: &Body,
+    ops: &solidcore_ops::Body,
+    order: &solidcore_ops::Order,
+    once: &[usize],
+    mut firsts: Vec<(usize, bool)>,
+) -> Option<Vec<(usize, bool)>> {
+    if !firsts.iter().any(|&(_, tied)| tied) {
+        return Some(firsts);
+    }
+    let from = |face: usize| sewn_from(body, face).unwrap_or((0, face));
+    // Each edge's two faces, the first surface's first.
+    let mut sides = Vec::with_capacity(once.len());
+    for &e in once {
+        let [(f, _), (g, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, e, [0.0, 0.0, 1.0]).ok()?;
+        sides.push(if from(g) < from(f) { (g, f) } else { (f, g) });
+    }
+    for seam in crate::surfaces::joined_at_vertices(body.record(), once) {
+        let mut on_seam: Vec<_> =
+            once.iter().zip(&sides).zip(&mut firsts).filter(|((e, _), _)| seam.contains(e)).map(|((_, side), first)| (side, first)).collect();
+        // Which surface each edge that is no tie has: whether it is the second.
+        let led: BTreeSet<bool> = on_seam.iter().filter(|(_, first)| !first.1).map(|(side, first)| first.0 == side.1).collect();
+        let second = led.iter().eq([&true]);
+        for (side, first) in on_seam.iter_mut().filter(|(_, first)| first.1) {
+            first.0 = if second { side.1 } else { side.0 };
+        }
+    }
+    Some(firsts)
 }
 
 /// The direction each of `edges` is chamfered along by [`chamfer_sides`] on `body`, so that each
@@ -1448,19 +1669,20 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
 /// body: one built in turns, each turn on the body the one before made, or one with faces
 /// carried on, whose faces may be listed in another order.
 ///
-/// An edge whose face an edge leaning clearly apart sets (along up, down with `flip`) keeps up
-/// (down): SMLib finds that face again on any body. An edge whose face a tie sets (the faces'
-/// order on `body`, kept across the faces tied edges share:
-/// [`solidcore_ops::chamfer_first_faces_ordered`]) is asked along that face's own normal, which
-/// only that face leans along ([`face_singled_out`]); with `flip` its other face, so `flip` swaps
-/// the two distances there too. With `normals`, every edge is asked along its face's normal.
+/// An edge whose face an edge leaning clearly apart sets (along up, down with `flip`; or along
+/// `first`'s own direction, [`looking`]) keeps up (down): SMLib finds that face again on any body.
+/// An edge whose face a tie sets (the faces' order on `body`, kept across the faces tied edges
+/// share: [`solidcore_ops::chamfer_first_faces_ordered`]; along `first`'s own direction the
+/// surfaces: [`ties_by_surface`]) is asked along that face's own normal, which only that face
+/// leans along ([`face_singled_out`]); with `flip` its other face, so `flip` swaps the two
+/// distances there too. With `normals`, every edge is asked along its face's normal.
 ///
 /// `None` where no tie sets a face and `normals` is off (up, down with `flip`, for all, as
 /// SMLib takes it), and where the faces cannot be told (a mesh body, picks that do not each
 /// take their own edge, a face its normal does not single out with `normals`). A tie's face its
 /// normal does not single out keeps up (down) without `normals`.
-fn first_directions(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> Option<Vec<Vec3>> {
-    let up = Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 });
+fn first_directions(body: &Body, edges: &[Vec3], first: FirstFace, normals: bool) -> Option<Vec<Vec3>> {
+    let up = looking(first);
     let (picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
     if picked.len() != edges.len() {
         return None;
@@ -1475,11 +1697,11 @@ fn first_directions(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> O
     }
     let form = body.ops_body()?;
     let (ops, order) = &*form;
-    let unflipped = solidcore_ops::chamfer_first_faces_ordered(ops, order, &once, [0.0, 0.0, 1.0]).ok()?;
+    let unflipped = first_faces(body, ops, order, &once, FirstFace { flip: false, ..first })?;
     if !normals && !unflipped.iter().any(|&(_, tied)| tied) {
         return None;
     }
-    let chosen = if flip { flipped_first_faces(ops, order, &once, &unflipped)? } else { unflipped };
+    let chosen = if first.flip { flipped_first_faces(body, ops, order, &once, &unflipped, first)? } else { unflipped };
     let mut firsts = Vec::with_capacity(once.len());
     for (&e, &(face, tied)) in once.iter().zip(&chosen) {
         if !(tied || normals) {
@@ -1497,17 +1719,19 @@ fn first_directions(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> O
 
 /// The face each of `once` (distinct edges, by index in `order`) takes a two-sided chamfer's first
 /// distance along with `flip`, by index in `order`'s faces, and whether a tie set it, from
-/// `unflipped` (each edge's face and tie without `flip`,
-/// [`solidcore_ops::chamfer_first_faces_ordered`] along up): where a tie set the face (the faces'
-/// order, kept across the faces tied edges share), the edge's other face; elsewhere the face
-/// leaning clearly more along down, as SMLib takes it. `None` where the kernel cannot tell.
+/// `unflipped` (each edge's face and tie without `flip`, [`first_faces`]): where a tie set the
+/// face (the faces' order, kept across the faces tied edges share, or the surfaces), the edge's
+/// other face; elsewhere the face leaning clearly more the other way, down, as SMLib takes it.
+/// `None` where the kernel cannot tell.
 fn flipped_first_faces(
+    body: &Body,
     ops: &solidcore_ops::Body,
     order: &solidcore_ops::Order,
     once: &[usize],
     unflipped: &[(usize, bool)],
+    first: FirstFace,
 ) -> Option<Vec<(usize, bool)>> {
-    let down = solidcore_ops::chamfer_first_faces_ordered(ops, order, once, [0.0, 0.0, -1.0]).ok()?;
+    let down = first_faces(body, ops, order, once, FirstFace { flip: true, ..first })?;
     once.iter()
         .zip(unflipped)
         .zip(&down)
@@ -1524,17 +1748,18 @@ fn flipped_first_faces(
 
 /// For a two-sided chamfer of `seams` (each its edges, by a point on each) of a surface body
 /// sewn from two (by [`crate::stitch`], whose history it carries), all chamfered together with
-/// `flip` as [`chamfer_sides`] builds them: the first seam across more than one face of either
+/// `first` as [`chamfer_sides`] builds them: the first seam across more than one face of either
 /// body whose first distance would run along one body at some of its edges and along the other
 /// at the rest, by its index in `seams`; `None` when each such seam keeps one. A seam between one
 /// face of each body is never asked: it keeps the side each of its edges takes, as before
 /// surfaces of several faces were taken, so a body of two faces (one surface each) is `None`
 /// before anything else is read. The face each edge takes its first distance along is the one
-/// the chamfer takes ([`solidcore_ops::chamfer_first_faces_ordered`], [`flipped_first_faces`]),
+/// the chamfer takes ([`first_faces`], [`flipped_first_faces`]),
 /// and its body the stitch operand the history gives it. Refused, only where a seam crosses more
 /// than two faces, when its points do not each take their own edge, the kernel cannot tell the
 /// faces or the history does not say which body a face was sewn from.
-pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], flip: bool) -> Result<Option<usize>> {
+pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], first: impl Into<FirstFace>) -> Result<Option<usize>> {
+    let first = first.into();
     sewn.require_brep("chamfer sides")?;
     // One face of each surface, as before #32028: nothing to ask, the old result kept.
     if sewn.face_count() <= 2 {
@@ -1562,7 +1787,6 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], flip: b
     if asked.is_empty() {
         return Ok(None);
     }
-    let history = sewn.history().ok_or_else(untold)?;
     let mut once: Vec<usize> = Vec::with_capacity(picked.len());
     for (_, these) in &asked {
         for &e in *these {
@@ -1573,17 +1797,11 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], flip: b
     }
     let form = sewn.ops_body().ok_or_else(untold)?;
     let (ops, order) = &*form;
-    let unflipped = solidcore_ops::chamfer_first_faces_ordered(ops, order, &once, [0.0, 0.0, 1.0]).map_err(|_| untold())?;
-    let chosen = if flip { flipped_first_faces(ops, order, &once, &unflipped).ok_or_else(untold)? } else { unflipped };
-    let operand = |face: usize| {
-        history.faces.get(face).and_then(|f| {
-            f.origins.iter().find_map(|o| match o {
-                crate::history::FaceOrigin::Face { operand, .. } => Some(*operand),
-                _ => None,
-            })
-        })
+    let unflipped = first_faces(sewn, ops, order, &once, FirstFace { flip: false, ..first }).ok_or_else(untold)?;
+    let chosen = if first.flip { flipped_first_faces(sewn, ops, order, &once, &unflipped, first).ok_or_else(untold)? } else { unflipped };
+    let side = |e: &usize| {
+        once.iter().position(|g| g == e).and_then(|i| chosen.get(i)).and_then(|&(face, _)| sewn_from(sewn, face)).map(|(operand, _)| operand)
     };
-    let side = |e: &usize| once.iter().position(|g| g == e).and_then(|i| chosen.get(i)).and_then(|&(face, _)| operand(face));
     for (k, these) in asked {
         let sides = these.iter().map(|e| side(e).ok_or_else(untold)).collect::<Result<Vec<usize>>>()?;
         if sides.iter().any(|s| Some(s) != sides.first()) {
@@ -1622,6 +1840,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 
 /// [`chamfer_carrying_face`], each path it tries recorded ([`attempts`]).
 fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    let counted = solidcore_ops::square_wall_refusals();
     match attempts::run("app.chamfer.smlib", || chamfer(body, edges, distance)) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
@@ -1641,7 +1860,10 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
                 return Ok(Some(b));
             }
             // last, the chamfer cut off by an open run of walls square to its face
-            // (solidcore#3466)
+            // (solidcore#3466), as for a round ([`fillet_removing`])
+            if solidcore_ops::square_wall_refusals() == counted {
+                return Ok(None);
+            }
             attempts::run_opt("app.chamfer.into_square_walls", || last_try(crate::blend_smlib::chamfer_into_square_walls(body, edges, distance)))
         }),
         plain => plain,
@@ -1658,19 +1880,19 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
 /// ([`first_face_normal`]), and the angle is from that face: the body with the face carried on
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
-pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let mut op = attempts::begin("app.chamfer_sides");
     op.note("picks", &edges.len());
     op.note("d1", &d1);
     op.note("side", &format_args!("{side:?}"));
-    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, flip);
+    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, first.into());
     op.end(&out);
     out
 }
 
 /// [`chamfer_sides_carrying_face`], each path it tries recorded ([`attempts`]).
-fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    match attempts::run("app.chamfer_sides.smlib", || chamfer_sides(body, edges, d1, side, flip)) {
+fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
+    match attempts::run("app.chamfer_sides.smlib", || chamfer_sides(body, edges, d1, side, first)) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
@@ -1686,10 +1908,10 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
             or_refused(e, || {
                 if let [pick] = edges {
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
-                    let Some(first) = first_face_normal(body, *pick, flip) else { return Ok(None) };
+                    let Some(normal) = first_face_normal(body, *pick, first) else { return Ok(None) };
                     if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
                         concave_overflow_round(body, *pick, reach, |carried| {
-                            crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first)
+                            crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)
                         })
                     })? {
                         return Ok(Some(b));
@@ -1699,7 +1921,7 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
                 // the walls' rims, clipped there. The walls and the floor carried on lie on the
                 // same surfaces, so each edge's first face on `body` is found there by its own
                 // normal ([`first_directions`]); where it cannot be told, SMLib's refusal stands.
-                let Some(firsts) = first_directions(body, edges, flip, true) else { return Ok(None) };
+                let Some(firsts) = first_directions(body, edges, first, true) else { return Ok(None) };
                 attempts::run_opt("app.chamfer_sides.filled_past_rim", || {
                     filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))
                 })
@@ -1730,13 +1952,15 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 /// face leaning clearly more along up takes it (the other with `flip`), as SMLib decides it
 /// ([`second_face_first`]). Where they lean exactly alike the first of them in the body's order
 /// takes it, as SMLib gives it on `body` itself, and with `flip` the second: `flip` swaps the
-/// two distances there too. The face is [`first_directions`]'s, as for edges filled past the
-/// rim.
+/// two distances there too. Along a direction `first` gives, faces that lean alike but for
+/// rounding are taken by their surfaces ([`ties_by_surface`]). The face is
+/// [`first_directions`]'s, as for edges filled past the rim.
 ///
 /// `None` where the edge, its faces or the choice cannot be told (a mesh body, an edge not
 /// between two faces, leans that rounding decides), and where its normal does not single the
 /// face out ([`face_singled_out`]).
-fn first_face_normal(body: &Body, pick: Vec3, flip: bool) -> Option<Vec3> {
+fn first_face_normal(body: &Body, pick: Vec3, first: impl Into<FirstFace>) -> Option<Vec3> {
+    let first = first.into();
     let (picked, _) = crate::blend_smlib::picked_edges(body, &[pick]).ok()?;
     let [e] = picked.as_slice() else { return None };
     let form = body.ops_body()?;
@@ -1745,9 +1969,11 @@ fn first_face_normal(body: &Body, pick: Vec3, flip: bool) -> Option<Vec3> {
     if f0 == f1 {
         return None;
     }
-    second_face_first(l0, l1)?;
+    if first.along.is_none() {
+        second_face_first(l0, l1)?;
+    }
     // the same rule as the edges filled past the rim
-    match first_directions(body, &[pick], flip, true)?.as_slice() {
+    match first_directions(body, &[pick], first, true)?.as_slice() {
         [n] => Some(*n),
         _ => None,
     }
@@ -2181,14 +2407,7 @@ pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Opti
     let (record, _) = split.to_record().map_err(|e| crate::body::ops_failure("cutting edges where their crease turns over", e))?;
     let history = crate::record::from_ops_edit(&record, history, &BTreeSet::new());
     // each face is one of `body`'s, unchecked as it was: a cut proves nothing
-    let fast = body.unchecked_faces();
-    let unchecked: Vec<usize> = history
-        .faces
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { operand: 0, face } if fast.contains(face))))
-        .map(|(i, _)| i)
-        .collect();
+    let unchecked = crate::rigor::unchecked_from(&history, &[body]);
     let cut = Body::from_record(record)?.with_unchecked_faces(unchecked).with_history_counts(history, &crate::record::counts(&[body]))?;
     let Some(over) = body.history() else { return Ok(Some(cut.without_history())) };
     let composed = cut.history().and_then(|h| h.clone().substituted(0, over).ok());
@@ -2859,6 +3078,59 @@ mod tests {
         assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
     }
 
+    /// #37903: a wall 4 thick on a plate, its top dipping from 14 at its ends to a point in the
+    /// middle or beside it, its sides leaning out by a hair, chamfered 7 along its foot. The
+    /// chamfer's top, at 7, is below the whole of the wall's, so it adds its triangle over the
+    /// wall's length, 7 x 7 / 2 = 24.5 for each mm, whatever the lean. Each side leans out by
+    /// less than the hair, so what that adds is within 24.5 of the hair at each end. Built with
+    /// the wall's foot carried on, it lost what stands past the plane of each slope of the top
+    /// beside the other slope: at a dip to 8 in the middle of 20, two corners 5 x 5 x 8.3333 / 6.
+    #[test]
+    fn a_chamfer_at_the_foot_of_a_v_topped_wall_is_whole_at_every_lean() {
+        let across = Plane { origin: Vec3::new(-4.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        // the wall's length, where its top dips and to what height, and the hair; that of
+        // 0.00015 beside 0.0001 is the last before the wall itself is refused, and from 0.0003
+        // on the wall and the plate have sides apart
+        let cases = [
+            (20.0, 0.0, 8.0, 0.0),
+            (20.0, 0.0, 8.0, 0.00003),
+            (20.0, 0.0, 8.0, 0.00008),
+            (20.0, 0.0, 8.0, 0.0001),
+            (20.0, 0.0, 8.0, 0.00015),
+            (20.0, 0.0, 8.0, 0.0003),
+            (20.0, 0.0, 7.5, 0.0001),
+            (20.0, 3.0, 8.0, 0.0001),
+            (40.0, 0.0, 8.0, 0.0001),
+            (40.0, 5.0, 8.0, 0.0001),
+            (40.0, -6.0, 8.0, 0.00015),
+        ];
+        let mut wrong = Vec::new();
+        for (length, at, dip, hair) in cases {
+            let h = length / 2.0;
+            let plate = crate::box_solid(Vec3::new(-4.0, -h, -2.0), Vec3::new(16.0, h, 0.0)).unwrap();
+            let corners = [[-h, -1.0], [h, -1.0], [h + hair, 14.0], [at, dip], [-h - hair, 14.0]].map(|[y, z]| Vec2::new(y, z));
+            let sides = corners.iter().zip(corners.iter().cycle().skip(1));
+            let outer = Loop2 { segs: sides.map(|(&a, &b)| Seg2::Line { a, b }).collect() };
+            let wall = crate::build::extrude(&across, &[Region2 { outer, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+            let body = crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap();
+            let out = match chamfer_carrying_face(&body, &[Vec3::new(0.0, 0.0, 0.0)], 7.0) {
+                Ok(out) => out,
+                Err(e) => {
+                    wrong.push(format!("{length} long, dip to {dip} at {at}, lean {hair}: {e}"));
+                    continue;
+                }
+            };
+            assert!(out.validity().is_empty(), "{:?}", out.validity());
+            let m = crate::measure(&out).unwrap();
+            let added = m.volume - crate::measure(&body).unwrap().volume;
+            let want = 24.5 * length;
+            if m.shells != 1 || !(want - 1e-6..=want + 2.0 * 24.5 * hair + 1e-6).contains(&added) {
+                wrong.push(format!("{length} long, dip to {dip} at {at}, lean {hair}: added {added}, want {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// [`a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder`]'s slot, and
     /// the same slot cut into the other side of the rod (its floor facing −x), their floor edges
     /// chamfered by two distances, each edge alone and both together. The floor and the walls run
@@ -3456,6 +3728,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A direction of its own says which face a chamfer's first distance is along (#38421). The
+    /// top right edge of a box of 10, 2 and 1: with the 2 along the top it ends at x = 8 and z = 9,
+    /// along the right side at x = 9 and z = 8. +Z is what no direction means. Between the two
+    /// normals the faces lean alike, and the last digits of the direction, which it gets on its way
+    /// from another frame, do not say which has the 2; `flip` gives it the other face at a tie too.
+    #[test]
+    fn a_chamfers_first_face_leans_most_along_its_own_direction() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edge = [Vec3::new(10.0, 5.0, 10.0)];
+        let on_top = |along: Option<Vec3>, flip: bool| {
+            let first = FirstFace { along, flip };
+            let out = chamfer_sides_carrying_face(&body, &edge, 2.0, ChamferSide::Distance(1.0), first).unwrap_or_else(|e| panic!("{first:?}: {e}"));
+            let ends = |x: f64, z: f64| has_vertex(&out, Vec3::new(x, 0.0, 10.0), 1e-9) && has_vertex(&out, Vec3::new(10.0, 0.0, z), 1e-9);
+            assert!(ends(8.0, 9.0) != ends(9.0, 8.0), "{first:?}");
+            ends(8.0, 9.0)
+        };
+        for (along, top) in [
+            (None, true),
+            (Some(Vec3::Z), true),
+            (Some(Vec3::new(0.0, 0.0, 1e300)), true),
+            (Some(Vec3::new(1.0, 0.0, 0.0)), false),
+            (Some(Vec3::new(1.0, 1.0, 1.001)), true),
+            (Some(Vec3::new(1.001, 1.0, 1.0)), false),
+        ] {
+            assert_eq!([on_top(along, false), on_top(along, true)], [top, !top], "{along:?}");
+        }
+        let half = 0.5f64.sqrt();
+        let tie = on_top(Some(Vec3::new(half, 0.0, half)), false);
+        for off in [0.0, 2e-16, -2e-16, 1e-12, -1e-12] {
+            let along = Some(Vec3::new(half + off, 0.0, half));
+            assert_eq!([on_top(along, false), on_top(along, true)], [tie, !tie], "{off:e} off a tie");
         }
     }
 
@@ -4532,6 +4838,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #38239: a ball of radius 25 with a bore of radius 15 along y, its axis 8 above the centre, both
+    /// rims chamfered 5. The wall between the rims is `2 sqrt(625 - 23^2) = 2 sqrt 96` where it is
+    /// narrowest, and the chamfer's estimate a quarter of that, 4.89898.
+    /// The search names the size it named before (4.896, the first row of the issue with #37488),
+    /// in a few chamfers where halving from 5 takes 12.
+    #[test]
+    fn the_largest_chamfer_of_a_bored_ball_s_rims_is_found_in_a_few_chamfers() {
+        let ball = crate::sphere(Vec3::ZERO, 25.0).unwrap();
+        let bore = crate::cylinder(Vec3::new(0.0, -50.0, 8.0), Vec3::Y, 15.0, 100.0).unwrap();
+        let body = crate::boolean(&ball, &bore, crate::BoolOp::Cut).unwrap().unwrap();
+        let mut rims = Vec::new();
+        for turn in 0..18 {
+            let angle = (f64::from(turn) * 20.0).to_radians();
+            let (x, z) = (15.0 * angle.det_cos(), 8.0 + 15.0 * angle.det_sin());
+            let y = (625.0 - x * x - z * z).sqrt();
+            rims.extend([Vec3::new(x, y, z), Vec3::new(x, -y, z)]);
+        }
+        let estimate = chamfer_estimate(&body, &rims).expect("a rim between a ball and a bore");
+        assert!((estimate - 0.5 * 96.0_f64.sqrt()).abs() < 1e-6, "{estimate}");
+        let search = chamfer_max_why(&body, &rims, 5.0, None).unwrap();
+        assert_eq!(search.found.map(|f| f.0), Some(4896.0 * 0.001));
+        assert!(search.tried <= 5, "{} chamfers", search.tried);
+        // no estimate for an edge between other faces
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        assert_eq!(chamfer_estimate(&block, &[Vec3::new(0.5, 0.0, 1.0)]), None);
     }
 
     /// A refusal names its estimate as the largest size that fits, and only then.
