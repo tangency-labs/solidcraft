@@ -692,6 +692,9 @@ pub fn read(s: &str) -> Result<Document> {
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
+            crate::old_cap_names::mark(&mut d);
+        }
         let [renumbered, kept] = marked(s);
         Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
@@ -704,6 +707,9 @@ pub fn read(s: &str) -> Result<Document> {
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_piece_names(&mut d, version, applied.as_deref());
+    if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
+        crate::old_cap_names::mark(&mut d);
+    }
     Ok(d)
 }
 
@@ -1021,6 +1027,10 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
         d.pieces_never_asked = !before(PIECES_STORED);
     }
 }
+
+/// The change since which a two-sided extrude's caps are named by the end they close: see
+/// [`crate::old_cap_names`].
+const CAPS_NAMED_BY_END: &str = "two-sided-cut-cap-names";
 
 /// Told by an upgrade step as the first field of the design it rewrote, never saved: see
 /// [`Document::faces_renumbered`].
