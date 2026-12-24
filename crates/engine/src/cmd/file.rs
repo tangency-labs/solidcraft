@@ -11629,8 +11629,9 @@ Shape { geometry Box { size 2 2 2 } }",
         let block_id = s.doc.find_feature("Block").unwrap().id;
         let round_id = s.doc.find_feature("Round").unwrap().id;
         let extra_id = s.doc.find_feature("Extra").unwrap().id;
-        assert_eq!(reopened.model.result(block_id).unwrap().ms, s.model.result(block_id).unwrap().ms);
-        assert_eq!(reopened.model.result(extra_id).unwrap().ms, s.model.result(extra_id).unwrap().ms);
+        // Taken from the file, which keeps no times here (#33202): an evaluation would have one.
+        assert_eq!(reopened.model.result(block_id).unwrap().time_ms(), None);
+        assert_eq!(reopened.model.result(extra_id).unwrap().time_ms(), None);
         assert_eq!(reopened.model.result(round_id).unwrap().error, s.model.result(round_id).unwrap().error);
 
         let disabled = s.execute("file.save", &json!({"cache":false})).unwrap();
@@ -12080,7 +12081,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
         assert_eq!(reopened.doc, session.doc);
-        assert!(reopened.model.results.iter().all(|r| r.ms == session.model.results[0].ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         let measured = reopened.execute("inspect.measure", &json!({})).unwrap();
         assert!((measured["bodies"][0]["volume_mm3"].as_f64().unwrap() - 6000.).abs() < 1e-6);
         // The model of another document (a value edited in the file) is not taken: the design is
@@ -12096,6 +12097,36 @@ Shape { geometry Box { size 2 2 2 } }",
         let measured = reopened.execute("inspect.measure", &json!({})).unwrap();
         assert!((measured["bodies"][0]["volume_mm3"].as_f64().unwrap() - 12000.).abs() < 1e-6);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A design file whose model cache holds every state keeps no evaluation times, so that its
+    /// bytes do not follow how fast the features ran (#33202). A feature taken from it has no
+    /// time, in the model and in the replies, where a zero would claim a measurement nobody made,
+    /// until it is evaluated again. A suppressed feature took none, as in the session that saved it.
+    #[test]
+    fn a_reopened_design_has_no_feature_times_until_its_features_are_evaluated_again() {
+        let mut s = Session::new(Document::new("Times"));
+        s.execute("solid.box", &json!({"length": 20, "width": 40, "height": 10, "name": "Block"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new", "name": "Extra"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "name": "Off"})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature": "Off", "suppressed": true})).unwrap();
+        let times = |s: &mut Session| {
+            let reply = s.execute("document.inspect", &json!({})).unwrap();
+            reply["timeline"].as_array().unwrap().iter().map(|row| row["ms"].as_f64()).collect::<Vec<_>>()
+        };
+        let live = times(&mut s);
+        assert!(matches!(live[..], [Some(block), Some(extra), Some(0.0)] if block > 0.0 && extra > 0.0), "evaluated here: {live:?}");
+        let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+        let kept = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        let mut reopened = Session::opened(solidcraft_io::read_design(&bytes).unwrap(), Some(&kept));
+        assert_eq!(reopened.model.recomputed, 0, "taken from the file, not evaluated");
+        assert_eq!(times(&mut reopened), [None, None, Some(0.0)], "no time is known for a feature taken from the file");
+        assert!(reopened.model.results.iter().all(|r| r.ms == 0.0), "the file keeps no times");
+        let again = reopened.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+        assert!(again == bytes, "saved again as opened: the same bytes");
+        reopened.execute("timeline.edit", &json!({"feature": "Extra", "set": {"height": "6"}})).unwrap();
+        let edited = times(&mut reopened);
+        assert!(matches!(edited[..], [None, Some(extra), Some(0.0)] if extra > 0.0), "Extra is evaluated again and timed: {edited:?}");
     }
 
     #[test]
@@ -12288,7 +12319,7 @@ Shape { geometry Box { size 2 2 2 } }",
         reopened.execute("doc.open", &json!({"path": path})).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(reopened.model.results.len(), session.model.results.len());
-        assert!(reopened.model.results.iter().zip(&session.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         assert_eq!(triangles(&reopened), [4]);
         let volume = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
         let (saved, opened) = (volume(&mut session), volume(&mut reopened));
@@ -12333,7 +12364,7 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::write(&path, many.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
-        assert!(reopened.model.results.iter().zip(&many.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         assert_eq!(serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(), serde_json::to_value(&sheets).unwrap());
         std::fs::remove_file(path).unwrap();
     }
@@ -12360,7 +12391,7 @@ Shape { geometry Box { size 2 2 2 } }",
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(reopened.model.results.len(), s.model.results.len());
-        assert!(reopened.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         assert_eq!(serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(), serde_json::to_value(&sheets).unwrap());
     }
 
@@ -12408,7 +12439,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path": path})).unwrap();
         assert_eq!(reopened.model.last_recomputed, 0, "taken from the file, not evaluated");
-        assert!(reopened.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms));
+        assert!(reopened.model.results.iter().all(|r| r.time_ms().is_none()));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -12461,7 +12492,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(reopened.model.last_recomputed, 0, "taken from the file, not evaluated");
         assert_eq!(reopened.model.results.len(), s.model.results.len());
         for (a, b) in reopened.model.results.iter().zip(&s.model.results) {
-            assert_eq!(a.ms, b.ms, "{}: taken from the file", b.name);
+            assert_eq!(a.time_ms(), None, "{}: taken from the file", b.name);
             assert_eq!(serde_json::to_string(&a.state.threads).unwrap(), serde_json::to_string(&b.state.threads).unwrap(), "{}", b.name);
             let names = |r: &solidcraft_doc::FeatureResult| r.state.bodies.iter().map(|b| (b.name.clone(), b.feature)).collect::<Vec<_>>();
             assert_eq!(names(a), names(b), "{}", b.name);
@@ -13649,5 +13680,115 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(body["kernel"]["shells"], 1, "{measured}");
         let vol = body["volume_mm3"].as_f64().unwrap();
         assert!((vol - 28984.071852553825).abs() < 1e-3, "volume {vol}: {measured}");
+    }
+
+    /// #33496 / PR #33586 review: `tear-relief-overhanging-cut-0.69.0.sc`, saved by the 0.69.0
+    /// release with its model: a 500 x 78 x 2 sheet-metal plate with a tear-relieved edge flange
+    /// and an overhanging 20 mm cut ending on the slit at x = -200 (y in [-45, -29]). Opening and
+    /// rebuilding it must keep the same single solid (85913.27412 mm^3) with nothing reported as
+    /// coming out differently, and overhanging/partial cuts on the slit must all build.
+    #[test]
+    fn a_tear_relief_overhanging_cut_saved_by_0_69_0_rebuilds_to_the_same_volume() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tear-relief-overhanging-cut-0.69.0.sc");
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
+        assert!(opened.undo.is_empty(), "nothing to undo");
+        let measured = opened.execute("inspect.measure", &json!({})).unwrap();
+        assert_eq!(measured["body_count"], 1, "{measured}");
+        let body = &measured["bodies"][0];
+        assert_eq!(body["closed"], true, "{measured}");
+        assert_eq!(body["kernel"]["shells"], 1, "{measured}");
+        let vol = body["volume_mm3"].as_f64().unwrap();
+        assert!((vol - 85913.27412257234).abs() < 1e-4, "volume {vol}: {measured}");
+
+        // Also verify Case B (y in [-40, -20], d = 10 -> 85013.27412) and 1 mm deep cut
+        // (y in [-39, -29], d = 1 -> 86413.27412) on the same sheet-metal tear relief.
+        for &(label, y0, y1, depth, want_vol) in &[
+            ("case_a_y45_d20", -45.0, -29.0, 20.0, 85913.27412257234),
+            ("case_b_y40_y20_d10", -40.0, -20.0, 10.0, 85013.27412257234),
+            ("partial_d1", -39.0, -29.0, 1.0, 86413.27412257234),
+        ] {
+            let mut s = Session::default();
+            s.execute("sheet.manage_rules", &json!({"name":"Sheet","thickness":2,"bend_radius":1,"k_factor":0.44,"active":true})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+            s.execute("sketch.line", &json!({"points":[[-250,-39],[250,-39],[250,39],[-250,39],[-250,-39]]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"base","sketch":"Plate","flip":true,"name":"Base"})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"edge","edges":[[0,-39,-2]],"height":12,"position":"material_outside","start_setback":50,"end_setback":50,"bend_relief_shape":"tear","name":"Flange"})).unwrap();
+            s.execute("sketch.create", &json!({"plane":{"face":[0,0,0]},"name":"Notch"})).unwrap();
+            s.execute("sketch.line", &json!({"points":[[-250,y1],[-200,y1],[-200,y0],[-250,y0],[-250,y1]]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch":"Notch","operation":"cut","distance":depth,"direction":"negative","name":"Cut"}))
+                .unwrap_or_else(|e| panic!("{label}: extrude failed: {e:?}"));
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            assert_eq!(m["body_count"], 1, "{label}: {m}");
+            let v = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            assert!((v - want_vol).abs() < 1e-4, "{label}: vol {v} vs {want_vol}: {m}");
+        }
+
+        // Slanted cuts starting at the slit corner (200, -39) must keep the bend (1 shell,
+        // 2 bend cylinders, bend volume ~2513.27 mm^3 intact rather than dropped into 2 shells).
+        let slanted_cases: &[(&str, &[[f64; 2]], bool, f64)] = &[
+            ("slanted_1_extrude", &[[200.0, -39.0], [200.0, -20.5], [230.0, -20.5], [210.0, -37.0], [200.0, -39.0]], false, 86233.27),
+            ("slanted_2_extrude", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], false, 86347.27),
+            ("slanted_2_combine", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], true, 86347.27),
+            ("slanted_3_combine", &[[200.0, -39.0], [200.0, -25.0], [209.5, -27.0], [200.0, -39.0]], true, 86780.27),
+        ];
+        for &(label, pts, use_combine, exact_vol) in slanted_cases {
+            let mut s = Session::default();
+            s.execute("sheet.manage_rules", &json!({"name":"Sheet","thickness":2,"bend_radius":1,"k_factor":0.44,"active":true})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+            s.execute("sketch.line", &json!({"points":[[-250,-39],[250,-39],[250,39],[-250,39],[-250,-39]]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"base","sketch":"Plate","flip":true,"name":"Base"})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"edge","edges":[[0,-39,-2]],"height":12,"position":"material_outside","start_setback":50,"end_setback":50,"bend_relief_shape":"tear","name":"Flange"})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XY","name":"C"})).unwrap();
+            s.execute("sketch.line", &json!({"points": pts})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            if use_combine {
+                s.execute("solid.extrude", &json!({"sketch":"C","operation":"new","distance":1,"two_sided":true,"distance2":3,"name":"Tool"}))
+                    .unwrap();
+                s.execute("solid.combine", &json!({"target":"Body1","tools":["Body2"],"operation":"cut"}))
+                    .unwrap_or_else(|e| panic!("{label}: combine failed: {e:?}"));
+            } else {
+                s.execute("solid.extrude", &json!({"sketch":"C","operation":"cut","distance":5,"direction":"negative","name":"Cut"}))
+                    .unwrap_or_else(|e| panic!("{label}: extrude failed: {e:?}"));
+            }
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            assert_eq!(m["body_count"], 1, "{label}: {m}");
+            let body = &m["bodies"][0];
+            assert_eq!(body["closed"], true, "{label}: {m}");
+            assert_eq!(body["kernel"]["shells"], 1, "{label}: {m}");
+            assert_eq!(body["face_types"]["cylinder"].as_u64(), Some(2), "{label}: bend cylinders lost: {m}");
+            let v = body["volume_mm3"].as_f64().unwrap();
+            assert!((v - exact_vol).abs() < 10.0, "{label}: vol {v} vs {exact_vol} (bend lost?): {m}");
+        }
+
+        // PR #33586 review (`piece.json`): triangular cut [[200,-39],[200,-30],[258.195,-30]]
+        // of thickness 2 (z in [-2, 0]) cuts off the bottom-right corner of the plate (386.63 mm^3),
+        // leaving 2 pieces with total volume 86399.91 mm^3 (must not silently drop the corner piece).
+        {
+            let mut s = Session::default();
+            s.execute("sheet.manage_rules", &json!({"name":"Sheet","thickness":2,"bend_radius":1,"k_factor":0.44,"active":true})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+            s.execute("sketch.line", &json!({"points":[[-250,-39],[250,-39],[250,39],[-250,39],[-250,-39]]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"base","sketch":"Plate","flip":true,"name":"Base"})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"edge","edges":[[0,-39,-2]],"height":12,"position":"material_outside","start_setback":50,"end_setback":50,"bend_relief_shape":"tear","name":"Flange"})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XY","name":"C"})).unwrap();
+            s.execute("sketch.line", &json!({"points":[[200,-39],[200,-30],[258.195,-30],[200,-39]]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch":"C","distance":2,"start_offset":-2,"operation":"new_body"})).unwrap();
+            s.execute("solid.combine", &json!({"target":"Body1","tools":["Body2"],"operation":"cut"}))
+                .unwrap_or_else(|e| panic!("piece_corner_cut: combine failed: {e:?}"));
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            let bodies = m["bodies"].as_array().unwrap();
+            let total_shells: u64 = bodies.iter().map(|b| b["kernel"]["shells"].as_u64().unwrap_or(0)).sum();
+            let total_vol: f64 = bodies.iter().map(|b| b["volume_mm3"].as_f64().unwrap_or(0.0)).sum();
+            assert_eq!(total_shells, 2, "piece_corner_cut: expected 2 pieces, got {m}");
+            assert!((total_vol - 86399.905276).abs() < 1e-3, "piece_corner_cut: vol {total_vol} != 86399.905276: {m}");
+        }
     }
 }
