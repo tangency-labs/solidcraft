@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg};
-use cad_geom::loop_lines::parallel;
+use cad_geom::loop_lines::{foot, parallel};
 use solidcraft_doc::Mat;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
@@ -72,7 +72,8 @@ pub(crate) struct Element {
 pub(crate) enum Shape {
     /// A face or an edge.
     Model(ReferenceShape),
-    /// A diameter or radius, with the axis it is round about when the model gives it.
+    /// A diameter or radius, with the axis it is round about when the model gives one: a sphere's
+    /// outline has none.
     Diameter(Option<Vec3>),
     /// The distance between two flat faces, with the way it runs.
     Width(Vec3),
@@ -210,9 +211,9 @@ impl Element {
     fn has_axis(&self) -> Option<bool> {
         use ReferenceShape as R;
         match self.shape {
-            Shape::Model(R::CylinderFace(_) | R::ConeFace(_) | R::TorusFace | R::RoundEdge) | Shape::Diameter(_) => Some(true),
+            Shape::Model(R::CylinderFace(_) | R::ConeFace(_) | R::TorusFace | R::RoundEdge) | Shape::Diameter(Some(_)) => Some(true),
             Shape::Model(R::FlatFace(_)) | Shape::Width(_) => Some(false),
-            Shape::Model(R::SphereFace | R::FreeformFace | R::StraightEdge(_) | R::Unknown) | Shape::Unknown => None,
+            Shape::Model(R::SphereFace | R::FreeformFace | R::StraightEdge(_) | R::Unknown) | Shape::Diameter(None) | Shape::Unknown => None,
         }
     }
 
@@ -455,14 +456,8 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
     let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
     let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok()?;
     match *kind {
-        ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => {
-            let curve = sketch.curves.get(c)?;
-            // A model circle projects as a circle only where the plane is square to its axis.
-            let round = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. })
-                && matches!(curve.link.as_deref().and_then(|id| source(sketch, id)), Some(LinkSource::Edge { .. }));
-            Some(Shape::Diameter(round.then(|| placed(s, plane, frame.normal()))))
-        }
-        ConstraintKind::LinearDiameter { .. } => Some(Shape::Diameter(None)),
+        ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => Some(Shape::Diameter(round_axis(s, plane, sketch, &frame, c))),
+        ConstraintKind::LinearDiameter { p, l, .. } => Some(Shape::Diameter(centre_line_axis(s, plane, sketch, &frame, p, l))),
         _ => {
             let (along, ends) = width(s, plane, sketch, kind, &frame)?;
             ends.iter().all(|(_, faces)| !faces.is_empty()).then_some(Shape::Width(along))
@@ -477,6 +472,50 @@ fn placed(s: &Session, plane: &AnnotationPlane, direction: Vec3) -> Vec3 {
         PlaneSource::Plane { .. } => solidcraft_doc::apply_vector(&s.doc.component_transform(plane.component), direction),
         PlaneSource::Face { .. } => direction,
     }
+}
+
+/// The axis, in the design's frame, of the round edge of the model that curve `c` of `plane`'s sketch
+/// shows. `None` where the model gives none: a sphere's outline is a circle and no edge.
+fn round_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, c: usize) -> Option<Vec3> {
+    let curve = sketch.curves.get(c)?;
+    let link = sketch.link(curve.link.as_deref()?)?;
+    let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
+    // The outline of a flat face is its edges, and a cylinder's or a cone's has only straight sides
+    // besides: what is round there is an edge, though the link can have no name for it.
+    let an_edge = || match model_face(s, link, body) {
+        None => matches!(link.source, LinkSource::Edge { .. }),
+        Some(face) => matches!(
+            s.doc.reference_shape(&s.model, Reference::Face(&face)),
+            Some((_, ReferenceShape::FlatFace(_) | ReferenceShape::CylinderFace(_) | ReferenceShape::ConeFace(_)))
+        ),
+    };
+    // A model circle projects as a circle only where the plane is square to its axis.
+    if matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. }) && an_edge() {
+        return Some(placed(s, plane, frame.normal()));
+    }
+    let edge = model_edge(s, sketch, link, body, c)?;
+    s.doc.exact_axis(&s.model, Reference::Edge(&edge)).map(|(_, axis)| axis)
+}
+
+/// The axis, in the design's frame, of the round face or edge that point `p` of `plane`'s sketch is
+/// projected from, where line `l` there shows that axis: what a diameter from `p` about `l` is round
+/// about. `None` where the line lies elsewhere, or nothing round is at the point.
+fn centre_line_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, p: usize, l: usize) -> Option<Vec3> {
+    let (a, b) = super::sketch::line_pts(sketch, l)?;
+    let link = sketch.link(sketch.points.get(p)?.link.as_deref()?)?;
+    let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
+    let own = own_place(s, link, body)?;
+    let seen = into_plane(s, plane, link, &own)?;
+    let reach = reach(&s.model.state().body(body)?.body);
+    let shown = |(at, axis): &(Vec3, Vec3)| {
+        let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, *at)));
+        let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, *axis));
+        directions_parallel(axis.into(), frame.dir_to_world(b - a).into(), PARALLEL_ANGLE)
+            && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
+    };
+    let of_face = model_face(s, link, body).and_then(|face| s.doc.exact_axis(&s.model, Reference::Face(&face)));
+    let of_edge = |curve: usize| s.doc.exact_axis(&s.model, Reference::Edge(&model_edge(s, sketch, link, body, curve)?));
+    of_face.into_iter().chain(ending_at(sketch, link, p).filter_map(of_edge)).find(shown).map(|(_, axis)| axis)
 }
 
 /// One end of a distance: a point of a body in the body's own place, where the kernel reads it, and
@@ -495,7 +534,7 @@ pub(super) struct Span<'a> {
     /// Square to that: through the plane, and in it.
     pub through: Vec3,
     pub beside: Vec3,
-    /// It runs from one end of an edge to its other end.
+    /// It runs from one end of an edge of the model, or of a projected face's outline, to its other end.
     pub one_edge: bool,
     pub ends: [End<'a>; 2],
 }
@@ -543,10 +582,6 @@ pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow
     out
 }
 
-fn source<'a>(sketch: &'a Sketch, link: &str) -> Option<&'a LinkSource> {
-    sketch.links.iter().find(|l| l.id == link).map(|l| &l.source)
-}
-
 /// The way from the design's frame into the own place of `body`, on the placement `link` reads.
 fn own_place(s: &Session, link: &Link, body: &str) -> Option<Mat> {
     let state = s.model.state();
@@ -579,10 +614,14 @@ pub(super) fn span<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch,
         _ => return None,
     };
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
+    // A line drawn between two corners, a section or another sketch's curve is no edge of the model.
+    let projected = |link: &str| {
+        sketch.link(link).is_some_and(|l| l.kind != LinkKind::Intersect && matches!(l.source, LinkSource::Edge { .. } | LinkSource::Face { .. }))
+    };
     let one_edge = match taken {
-        [Taken::Point(p), Taken::Point(q)] => {
-            sketch.curves.iter().any(|curve| curve.kind.ends().is_some_and(|(a, b)| (a, b) == (p, q) || (a, b) == (q, p)))
-        }
+        [Taken::Point(p), Taken::Point(q)] => sketch.curves.iter().any(|curve| {
+            curve.kind.ends().is_some_and(|(a, b)| (a, b) == (p, q) || (a, b) == (q, p)) && curve.link.as_deref().is_some_and(projected)
+        }),
         _ => false,
     };
     let [a, b] = taken.map(|taken| end(s, plane, sketch, frame, dir, taken));
@@ -615,10 +654,7 @@ fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Pla
     let square = |curve: &usize| super::sketch::line_pts(sketch, *curve).is_some_and(|(a, b)| parallel([a, b], [Vec2::default(), dir.perp()]));
     let (across, others): (Vec<usize>, Vec<usize>) = match taken {
         Taken::Line(l) => (vec![l], Vec::new()),
-        Taken::Point(p) => {
-            let ends_here = |curve: &usize| sketch.curves.get(*curve).and_then(|c| c.kind.ends()).is_some_and(|(a, b)| a == p || b == p);
-            sketch.link_curves(&link.id).into_iter().filter(ends_here).partition(square)
-        }
+        Taken::Point(p) => ending_at(sketch, link, p).partition(square),
     };
     let at = match taken {
         Taken::Point(p) if across.is_empty() && !others.is_empty() => {
@@ -638,10 +674,28 @@ fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Pla
     Some(End { link, body, own, at })
 }
 
-/// The exact points of the edge of `body` that curve `curve` of `link` was projected from. The edge
-/// is the one the link names: the point it was picked at may be a corner by now, or lie elsewhere on
-/// a part that was moved. `None` when the link has no name for it, or the name finds no one edge.
+/// The curves of `link` in `sketch` with an end at point `p`.
+fn ending_at(sketch: &Sketch, link: &Link, p: usize) -> impl Iterator<Item = usize> {
+    let ends_here = move |curve: &usize| sketch.curves.get(*curve).and_then(|c| c.kind.ends()).is_some_and(|(a, b)| a == p || b == p);
+    sketch.link_curves(&link.id).into_iter().filter(ends_here)
+}
+
+/// The face of `body` that `link` projects, by the name the link has for it.
+fn model_face(s: &Session, link: &Link, body: &str) -> Option<ModelFace> {
+    let (LinkSource::Face { .. }, Some(name)) = (&link.source, &link.face_name) else { return None };
+    let origin_feature = s.model.state().body(body)?.feature;
+    Some(ModelFace { body: body.to_owned(), origin_feature, name: name.clone(), path: link_path(link).to_vec() })
+}
+
+/// The exact points of the edge of `body` that curve `curve` of `link` was projected from. `None`
+/// when the link has no name for it, or the name finds no one edge.
 fn edge_points(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usize) -> Option<EdgePoints> {
+    s.doc.exact_edge_points(&s.model, &model_edge(s, sketch, link, body, curve)?)
+}
+
+/// The edge of `body` that curve `curve` of `link` was projected from, by the name the link has for
+/// it: the point it was picked at may be a corner by now, or lie elsewhere on a part that was moved.
+fn model_edge(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usize) -> Option<ModelEdge> {
     // An intersection's curves are named by the faces they lie on.
     if link.kind == LinkKind::Intersect {
         return None;
@@ -654,8 +708,7 @@ fn edge_points(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usi
         return None;
     }
     let origin_feature = s.model.state().body(body)?.feature;
-    let edge = ModelEdge { body: body.to_owned(), origin_feature, name: name.clone(), path: link_path(link).to_vec() };
-    s.doc.exact_edge_points(&s.model, &edge)
+    Some(ModelEdge { body: body.to_owned(), origin_feature, name: name.clone(), path: link_path(link).to_vec() })
 }
 
 /// How near a point of `body` is on it: a billionth of its size, but at least 1e-6 mm.

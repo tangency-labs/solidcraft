@@ -876,6 +876,47 @@ fn annotation_check_lists_a_frame_on_a_dimension_that_measures_no_feature_of_siz
     assert!(findings.iter().all(|f| f["fix"].as_str().unwrap().contains("annotation.frame.edit")), "{checked}");
 }
 
+/// #36558: a line drawn between two projected corners is no edge of the model, so the step between them
+/// stays no size. The model's own edge between the same two faces is one, and its length is a size.
+#[test]
+fn a_line_drawn_between_two_corners_leaves_a_step_no_size_and_an_edge_there_is_one() {
+    // The plate with a notch cut from its top right: its top (z 30) and the notch's floor (z 20) both
+    // face up, 10 apart. The notch's upright edge at x 60 runs from one to the other.
+    let notch = json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut"});
+    let corners = json!([{"vertex": [0, 0, 30], "body": "Box"}, {"vertex": [80, 0, 20], "body": "Box"}]);
+    let edge = json!([{"edge": [60, 0, 25], "body": "Box"}]);
+    for (entities, drawn, shape, found) in
+        [(&corners, false, "unknown", "not_a_size"), (&corners, true, "unknown", "not_a_size"), (&edge, false, "width", "zone_shape")]
+    {
+        let row = format!("{entities}, with a line drawn: {drawn}");
+        let mut s = model_fixture();
+        run(&mut s, "solid.box", notch.clone());
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let step = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]}));
+        assert!((step["measured"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{row}: {step}");
+        if drawn {
+            let sketch = &s.doc.annotations.planes[0].sketch;
+            let (ends, _) = sketch.constraints.iter().find(|c| c.id == "k1").unwrap().kind.indices();
+            let points: Vec<String> = ends.iter().map(|p| sketch.points[*p].id.clone()).collect();
+            run(&mut s, "sketch.line", json!({"sketch": plane, "points": points, "construction": true}));
+            let line = s.doc.annotations.planes[0].sketch.curves.last().unwrap();
+            assert_eq!((line.kind.ends(), line.link.as_deref()), (Some((ends[0], ends[1])), None), "{row}: it runs between the same two points");
+        }
+        let on = json!({"dimension": "k1"});
+        let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
+        assert_eq!(choices["shape"], shape, "{row}: {choices}");
+        // A diameter zone fits no distance between two faces, and nothing is asked of a step's.
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": on, "at": [-60, 15], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true}),
+        );
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!(checked["counts"], json!([{"kind": found, "count": 1}]), "{row}: {checked}");
+        assert!(checked.get("unchecked").is_none(), "{row}: {checked}");
+    }
+}
+
 /// [`model_fixture`]'s box with its hole along Y, and one more of each shape a tolerance can be on:
 /// a counterbore on the hole's axis, a countersink in the top, a face at 45° and, on a second body,
 /// a free-form wall. On a front plane, datum A is the bottom (square to Z) and B the hole's wall (its
@@ -1644,6 +1685,66 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
     assert_eq!(own["why_not"], "parallelism is for 0° to the first datum with a direction, and A is at 90°");
 }
 
+/// #36558: a diameter gives a datum axis where the model has that axis: a round edge, taken by itself
+/// or with the whole face it bounds, and a cylinder about its own centre line. A ball's outline is a
+/// circle and no edge, and a line beside a cylinder's axis isn't that axis: whether those give one
+/// can't be told, and neither can an angle to them.
+#[test]
+fn a_diameter_gives_a_datum_axis_only_where_the_model_has_one() {
+    use solidcraft_sketch::CurveKind;
+    // On a front plane: the rim of the box's hole (⌀ 12, along Y), and of a pin (⌀ 20, along Z, its
+    // axis at x 120) what is at x 110, about a line at its axis or 5 beside it. The box's top is square
+    // to Z: a runout there needs an axis, and it lies along the hole and square to the pin.
+    let (hole, front) = (json!({"edge": [46, 0, 15], "body": "Box"}), json!({"face": [10, 0, 10], "body": "Box"}));
+    let (wall, rim) = (json!({"face": [120, 10, 15], "body": "Pin"}), json!({"edge": [120, 10, 30], "body": "Pin"}));
+    let ball = json!({"face": [60, 10, 60], "body": "Ball"});
+    let untold = ("unchecked no_datum_axis", "unchecked angle_mismatch");
+    for (picked, about, measured, (runout, parallelism)) in [
+        (&hole, None, 12.0, ("", "")),
+        (&front, None, 12.0, ("", "")),
+        (&wall, Some(120), 20.0, ("", "angle_mismatch")),
+        (&rim, Some(120), 20.0, ("", "angle_mismatch")),
+        (&wall, Some(125), 30.0, untold),
+        (&ball, None, 20.0, untold),
+    ] {
+        let row = format!("{picked} about {about:?}");
+        let mut s = model_fixture();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [120, 20, 0], "axis": "Z", "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "solid.sphere", json!({"diameter": 20, "center": [60, 20, 60], "operation": "new", "body_name": "Ball"}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [picked]}));
+        let sketch = &s.doc.annotations.planes[0].sketch;
+        let entities = match about {
+            None => {
+                let round = sketch.curves.iter().find(|c| matches!(c.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+                json!([round.unwrap_or_else(|| panic!("{row}: {:?}", sketch.curves)).id.clone()])
+            }
+            Some(x) => {
+                let left = sketch.points.iter().find(|p| p.link.is_some() && (p.pos.x - 110.0).abs() < 1e-6);
+                let left = left.unwrap_or_else(|| panic!("{row}: {:?}", sketch.points)).id.clone();
+                let line = run(&mut s, "sketch.line", json!({"sketch": plane, "points": [[x, -5], [x, 35]], "construction": true}));
+                json!([left, line["curves"][0]])
+            }
+        };
+        let size = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [150, 40]}));
+        assert!((size["measured"].as_f64().unwrap() - measured).abs() < 1e-6, "{row}: {size}");
+        let on = json!({"dimension": s.doc.annotations.planes[0].sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id});
+        let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
+        assert_eq!(choices["shape"], "diameter", "{row}: {choices}");
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": on, "at": [150, 60]}));
+        for (characteristic, expected) in [("circular_runout", runout), ("parallelism", parallelism)] {
+            let params = json!({"plane": plane, "controls": {"face": [60, 20, 30]}, "at": [90, 10], "characteristic": characteristic, "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+            let frame = run(&mut s, "annotation.frame.add", params)["id"].clone();
+            let checked = run(&mut s, "annotation.check", json!({}));
+            let listed = |list: &str| checked.get(list).and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut told: Vec<String> = listed("findings").iter().map(|f| f["kind"].as_str().unwrap().to_owned()).collect();
+            told.extend(listed("unchecked").iter().map(|u| format!("unchecked {}", u["rule"].as_str().unwrap())));
+            assert_eq!(told.join(", "), expected, "{row}, {characteristic}: {checked}");
+            run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
+        }
+    }
+}
+
 /// #36558: without the pick itself `annotation.choices` answers as it did, for a kind of pick only.
 /// With it, and no datums, a type fits when a datum feature of the component does.
 #[test]
@@ -1855,7 +1956,7 @@ fn a_height_between_two_upright_edges_is_told_from_the_ends_it_is_measured_to() 
             let height = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "vertical", "text_at": [moved - 20, 15]}));
             assert!((height["measured"].as_f64().unwrap() - (right - left).abs()).abs() < 1e-6, "{row}: {height}");
             let on = json!({"dimension": "k1"});
-            let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on}));
+            let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
             assert_eq!(choices["shape"], shape, "{row}: {choices}");
             // A diameter zone fits no distance between two faces, and nothing is asked of a step's.
             run(
