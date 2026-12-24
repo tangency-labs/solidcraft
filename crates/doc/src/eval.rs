@@ -37423,9 +37423,10 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
-            // a wall left thicker than asked: never silently (#36479)
-            for wall in thick {
-                append_warning(warning, wall.to_string());
+            // a wall left thicker than asked (#36479), walls ending square at an opening (#36737):
+            // never silently
+            for note in thick {
+                append_warning(warning, note.to_string());
             }
             Ok(())
         }

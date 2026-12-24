@@ -22,7 +22,9 @@
 //! and the open face's other boundary edges are clear of that crossing ([`holds`]) or the walls
 //! beyond the edge's ends cut it off there ([`super::opening_sides`]). Anything else, and
 //! anything undecided, keeps the bridge. The case is decided from the input's
-//! geometry before anything is built: nothing is built, found refused and built again.
+//! geometry before anything is built. The one exception is a shell refused because an edge
+//! of its wall closes to nothing, as where two such walls meet before they reach the open
+//! face: it is made again with every one bridged (`shell_brep_simple_reporting`).
 //!
 //! The certificate is a line's meeting with a quadric ([`along_line`], [`plan_of`]), in
 //! rounded interval arithmetic over pieces of the edge's parameters, never at samples. The

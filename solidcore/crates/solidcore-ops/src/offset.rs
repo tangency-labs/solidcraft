@@ -566,30 +566,47 @@ fn shell_brep_full(
     shell_brep_full_with_walls(k, b, distance, open).map(|(made, _)| made)
 }
 
-/// [`shell_brep_full`], with the walls it left thicker than asked ([`ThickWall`]).
+/// [`shell_brep_full`], with what it has to say of the shell ([`ShellNote`]).
 fn shell_brep_full_with_walls(
     k: &mut Kernel,
     b: &Brep,
     distance: f64,
     open: &[FaceId],
-) -> solidcore::Result<(Brep, Vec<ThickWall>)> {
+) -> solidcore::Result<(Brep, Vec<ShellNote>)> {
     let options = ShellOptions {
         offset: offset_options(distance),
         create_offset_solid: true,
         merge_sheet_side_walls: true,
     };
     // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
-    let (made, walls) = match shell_by_shell(k, b, options, open)? {
+    let (made, walls, square_ends) = match shell_by_shell(k, b, options, open)? {
         Some(made) => made,
         // (a feature narrower than twice an inward wall stays solid: `thin_features`)
         None => shell_brep_with_walls(k, b, options, open)?,
     };
-    let walls = walls.into_iter().map(|w| ThickWall {
-        at: [w.at.x, w.at.y, w.at.z],
-        outside: [w.outside.x, w.outside.y, w.outside.z],
-        thickness: w.thickness,
+    let walls = walls.into_iter().map(|w| {
+        ShellNote::ThickWall(ThickWall {
+            at: [w.at.x, w.at.y, w.at.z],
+            outside: [w.outside.x, w.outside.y, w.outside.z],
+            thickness: w.thickness,
+        })
     });
-    Ok((made, walls.collect()))
+    let mut notes: Vec<ShellNote> = walls.collect();
+    if square_ends {
+        notes.push(ShellNote::SquareEnds);
+    }
+    Ok((made, notes))
+}
+
+/// Something a shell says of a result made as asked in all but one respect
+/// ([`shell_with_walls`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShellNote {
+    /// A wall left thicker than asked.
+    ThickWall(ThickWall),
+    /// Walls that run smoothly into an open face end square at its edges, because they meet each
+    /// other before they reach it (solidcraft#36737).
+    SquareEnds,
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid because the feature's
@@ -735,8 +752,8 @@ pub fn shell_with(
     shell_with_walls(body, order, open, thickness, contract).map(|_| ())
 }
 
-/// [`shell_with`], with each place where a feature it left solid leaves the wall thicker than
-/// asked: none for most shells.
+/// [`shell_with`], with what it has to say of the result ([`ShellNote`]): nothing for most
+/// shells.
 ///
 /// # Errors
 /// Those of [`shell_with`].
@@ -746,11 +763,11 @@ pub fn shell_with_walls(
     open: &[usize],
     thickness: f64,
     contract: Contract,
-) -> Result<Vec<ThickWall>> {
+) -> Result<Vec<ShellNote>> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    let mut thick = Vec::new();
+    let mut notes = Vec::new();
     with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         let open = match faces_of(b, order, open) {
             Ok(f) => f,
@@ -800,8 +817,8 @@ pub fn shell_with_walls(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok((made, walls)) => {
-                thick = walls;
+            Ok((made, said)) => {
+                notes = said;
                 match contract {
                     Contract::Proved => replace_keeping(k, b, made, expect, kept),
                     Contract::Closed => replace_closed(k, b, made, expect),
@@ -810,7 +827,7 @@ pub fn shell_with_walls(
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
     })??;
-    Ok(thick)
+    Ok(notes)
 }
 
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's

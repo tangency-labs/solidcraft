@@ -1096,6 +1096,113 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+/// #36737: a shell open at a round of radius 5, the wall too thick for the two walls beside it to
+/// reach the round (past 5 (1 - 1 / sqrt 2) = 1.4645), builds with them ending square at the
+/// round's edges and says so. The part is 20 (2400 - 25 + 25 pi / 4) less a cavity 20 - 2t high of
+/// section (60 - 2t)(40 - 2t) + 25 pi / 4 - (5 - t)^2: 11694.49 mm3 for t = 1.47.
+#[test]
+fn a_shell_open_at_a_round_its_walls_cannot_reach_ends_them_square_and_says_so() {
+    for t in [1.47, 1.48, 1.6] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
+        run(&mut s, "solid.shell", json!({"faces": [[1.4645, 1.4645, 10]], "thickness": t}));
+        let quarter = 25.0 * std::f64::consts::PI / 4.0;
+        let section = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) + quarter - (5.0 - t) * (5.0 - t);
+        let want = 20.0 * (2400.0 - 25.0 + quarter) - (20.0 - 2.0 * t) * section;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-9, "wall {t}: {got} {want}");
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(said.contains("end square at its edges"), "wall {t}: {said}");
+    }
+}
+
+/// #36737: blocks with an upright edge rounded and two slots cut into them, shelled open at the
+/// round, whose walls end square at it. A slot behind such a wall was once left filled up (10218.8
+/// mm3 where 3888.0 is right), the wall beside a slot 0.04 past the round came out 0.036 thick
+/// instead of 2.871, or half of the opening stayed closed (53.4 mm3 too much).
+///
+/// The right part is made without a shell: the block less the box a wall in from its sides, less
+/// the square prism over the round's corner, both without the slots grown by a wall on every
+/// side. The first block builds and is that part; the other two are that part or refused.
+#[test]
+fn a_shell_open_at_a_round_beside_slots_keeps_its_walls_and_its_hollow() {
+    // a slot: its floor, its height, its corners, and those of the slot grown by a wall
+    type Slot = (f64, f64, [[f64; 2]; 4], [[f64; 2]; 4]);
+    fn slab(s: &mut Session, name: &str, z: f64, height: f64, corners: [[f64; 2]; 4], into: Value) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name, "offset": z}));
+        run(s, "sketch.line", json!({"points": corners, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        let mut params = into;
+        params["sketch"] = json!(name);
+        params["distance"] = json!(height);
+        run(s, "solid.extrude", params);
+    }
+    let square = |[x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let straight = |t: f64, z: f64, height: f64, [x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| -> Slot {
+        (z, height, square([x0, y0], [x1, y1]), square([x0 - t, y0 - t], [x1 + t, y1 + t]))
+    };
+    let turned: [Slot; 2] = [
+        (
+            9.711,
+            2.0,
+            [[12.637808185, 2.093776446], [25.197318827, 4.413836023], [24.044191815, 10.656223554], [11.484681173, 8.336163977]],
+            [[11.361484501, 0.239072735], [27.052022537, 3.137512338], [25.320515499, 12.510927265], [9.629977463, 9.612487662]],
+        ),
+        (
+            9.711,
+            2.0,
+            [[17.011690472, 6.976534081], [33.155403753, 12.092660205], [30.212309528, 21.379465919], [14.068596247, 16.263339795]],
+            [[15.975025651, 4.977971085], [35.153966748, 11.055995383], [31.248974349, 23.378028915], [12.070033252, 17.300004617]],
+        ),
+    ];
+    let past_the_round =
+        [straight(2.871, 7.033, 2.562, [5.814, -3.95], [14.902, 4.69]), straight(2.871, 8.71, 2.604, [6.7625, 12.2675], [28.3675, 23.2045])];
+    let across_the_opening =
+        [straight(3.186, 5.723, 3.458, [5.783, -2.96], [14.993, 8.436]), straight(3.186, 6.924, 1.669, [16.0365, 16.952], [32.0955, 26.634])];
+    for ([l, w, h], r, t, open_top, slots, builds) in [
+        ([25.854, 23.607, 17.498], 4.904, 1.592, true, turned, true),
+        ([28.917, 28.83, 18.579], 5.774, 2.871, true, past_the_round, false),
+        ([31.073, 25.584, 13.167], 4.759, 3.186, false, across_the_opening, false),
+    ] {
+        let block = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "operation": "new", "body_name": "P"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 0, h / 2.0]], "radius": r}));
+            for (i, &(z, height, corners, _)) in slots.iter().enumerate() {
+                slab(&mut s, &format!("S{i}"), z, height, corners, json!({"operation": "cut", "targets": ["P"]}));
+            }
+            s
+        };
+        let mut s = block();
+        let on = r * (1.0 - 0.5f64.sqrt());
+        let mut faces = vec![json!([on, on, 0.05 * h])];
+        if open_top {
+            faces.push(json!([0.3 * r + on, w - 0.2, h]));
+        }
+        let shelled = s.execute("solid.shell", &json!({"faces": faces, "thickness": t}));
+        if let Err(e) = shelled {
+            assert!(!builds, "wall {t}: {e}");
+            continue;
+        }
+        let got = volume(&mut s);
+        let mut s = block();
+        let top = if open_top { h + 1.0 } else { h - t };
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [t, t, t], "length": l - 2.0 * t, "width": w - 2.0 * t, "height": top - t, "operation": "new", "body_name": "I"}),
+        );
+        slab(&mut s, "K", t, top - t, square([0.0, 0.0], [r, r]), json!({"operation": "new", "body_name": "K"}));
+        for (i, &(z, height, _, grown)) in slots.iter().enumerate() {
+            slab(&mut s, &format!("T{i}"), z - t, height + 2.0 * t, grown, json!({"operation": "cut", "targets": ["I", "K"]}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["I", "K"], "operation": "cut"}));
+        let want = volume(&mut s);
+        assert!(rel(got, want) < 1e-6, "wall {t}: {got} {want}");
+    }
+}
+
 #[test]
 fn round_as_tall_as_a_disc_uses_up_its_wall() {
     // #190: a disc 13 in radius and 2 high, its top edge rounded by 2.

@@ -1096,6 +1096,21 @@ opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
 `solidcore-ops/src/offset/tests.rs`).
 
+Where all of these are refused because an edge of the inset closes to nothing, and walls were to
+end on an open face they run smoothly into, the shell is made once more with those walls ending
+square at the face's edges (`OpenSplits::Square`, SolidCraft #36737): a block open at a round
+whose two walls meet before they reach it. It is made with the insets cut where they cross again,
+then without. Besides the full check, such a shell has to pass
+`offset/wall_room/square_ends.rs`, which reads it against the body it was made from:
+
+- every made face keeps the wall's thickness from every closed face, but from a wall that ends
+  at it;
+- a point of the open face farther than the wall from the other closed faces is open;
+- a point inside the body two walls or more from every closed face is hollow.
+
+The last two leave out what a sharp corner of the wall may hold. A shell that fails one of them is
+refused as before.
+
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps

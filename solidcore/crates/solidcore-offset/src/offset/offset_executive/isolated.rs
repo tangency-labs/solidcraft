@@ -25,6 +25,7 @@ pub(super) fn shell_offset(
     options: ShellOptions,
     open: &[FaceId],
     recharted_shell_triangles: bool,
+    square_openings: bool,
     loop_gaps: LoopGaps,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
@@ -34,6 +35,7 @@ pub(super) fn shell_offset(
         options,
         open,
         recharted_shell_triangles,
+        square_openings,
         loop_gaps,
     )?;
     adopt(cavity, caller)
@@ -52,6 +54,7 @@ pub(super) fn private_cavity(
     options: ShellOptions,
     open: &[FaceId],
     recharted_shell_triangles: bool,
+    square_openings: bool,
     loop_gaps: LoopGaps,
 ) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
@@ -95,6 +98,7 @@ pub(super) fn private_cavity(
         executive.recharted_shell_triangles = recharted_shell_triangles;
         executive.loop_gaps = loop_gaps;
         executive.use_creator_tangency_tol(kernel);
+        executive.set_square_openings(square_openings);
         executive.do_solid_offset(
             kernel,
             Some(&mut *source),

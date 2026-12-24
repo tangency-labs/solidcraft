@@ -300,6 +300,33 @@ impl std::fmt::Display for ThickWall {
     }
 }
 
+/// Something Shell says of a result made as asked in all but one respect. Said with the result,
+/// never silently.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShellNote {
+    /// A wall left thicker than asked.
+    ThickWall(ThickWall),
+    /// Walls that run smoothly into an open face end square at its edges, because they meet each
+    /// other before they reach it (tangency-labs/solidcraft#36737).
+    SquareEnds {
+        /// The wall asked for.
+        asked: f64,
+    },
+}
+
+impl std::fmt::Display for ShellNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ThickWall(wall) => wall.fmt(f),
+            Self::SquareEnds { asked } => write!(
+                f,
+                "the walls beside the open face end square at its edges: at {} mm thick they meet each other before they reach it",
+                crate::fit::trimmed_mm(*asked)
+            ),
+        }
+    }
+}
+
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
 /// joined (tangency-labs/solidcraft#32027): the joined offset could not be made of them (it
 /// could not be closed, would leave a face out, or the faces cannot be joined as they are: they
@@ -653,7 +680,7 @@ pub trait Modelling: Backend {
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::shell`], with each place where it left the wall thicker than asked. A kernel
     /// that does not say gives none.
-    fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ThickWall>), Self::Error> {
+    fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ShellNote>), Self::Error> {
         self.shell(body, open, thickness).map(|made| (made, Vec::new()))
     }
     /// A sheet thickened to `thickness`, to both sides when `symmetric`.

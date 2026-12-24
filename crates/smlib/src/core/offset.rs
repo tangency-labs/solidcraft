@@ -128,7 +128,7 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
 
 /// Open faces identified in the operand's own order, carrying that order through the copy. With
 /// the shell, the walls it left thicker than asked.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<(Body, Vec<solidcore_ops::offset::ShellNote>)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }

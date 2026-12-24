@@ -89,7 +89,8 @@ use crate::boolean::merge::p4::{
 use crate::error::boolean::BooleanFailure;
 use crate::error::offset::OffsetFailure;
 use crate::error::{
-    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
+    EntityRef, Failure, Reason, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT,
+    SM_ERR_NULL_POINTER,
 };
 use crate::geom::a_object::BooleanOperation;
 use crate::geom::attribute::AttributeStore;
@@ -2155,9 +2156,14 @@ impl OffsetExecutive {
                 && bp1::num_faces(&shell) > 0
                 && !brep_is_manifold_solid(&shell)?
             {
-                if let Some(again) =
-                    shell_cutting_necks(kernel, source, options, faces, notifications)?
-                {
+                if let Some(again) = shell_cutting_necks(
+                    kernel,
+                    source,
+                    options,
+                    faces,
+                    splits == OpenSplits::Square,
+                    notifications,
+                )? {
                     shell = again;
                 }
             }
@@ -4337,7 +4343,7 @@ impl OffsetExecutive {
         extended: bool,
         refused: SolidError,
     ) -> Result<SolidError> {
-        let Some(crate::error::Reason::Offset(OffsetFailure::Folds {
+        let Some(Reason::Offset(OffsetFailure::Folds {
             distance, largest, ..
         })) = refused.failure().map(|f| &f.reason)
         else {
@@ -5630,6 +5636,9 @@ pub struct SimpleShell {
     /// The faces whose seam was not turned clear of their holes before the shell, or not
     /// turned back after it, each with its cause ([`SeamReport`]).
     pub seams: SeamReport,
+    /// Whether walls that run smoothly into an open face end square at its edges because they
+    /// meet each other before they reach it ([`shell_brep_simple_reporting`]).
+    pub square_ends: bool,
 }
 
 /// (not upstream) [`api_shell_brep_full`] with notification identities of its own,
@@ -5669,6 +5678,13 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// Where an edge of the wall still closes to nothing without those cuts and walls were to end on
+/// an open face they run smoothly into, the shell is made once more, last, with those walls ending
+/// square at the face's edges ([`OpenSplits::Square`]), kept only where it passes the full check,
+/// lost no hollow and its walls are nowhere thinner than asked but where they end
+/// ([`crate::offset::wall_room::square_ends_hold`]), and reported so ([`SimpleShell::square_ends`]): a block open at a round along its edge, the
+/// wall too thick for the two walls beside it to reach the round (solidcraft#36737).
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5683,36 +5699,55 @@ pub fn shell_brep_simple_reporting(
         return shell_trying_splits(kernel, original, options, faces);
     }
     kernel.short_walls.leave_alone(false);
-    let first = shell_cutting_again(kernel, original, options, faces);
+    let mut edge_vanishes = false;
+    let first = shell_cutting_again(kernel, original, options, faces, &mut edge_vanishes);
     let met = kernel.short_walls.leave_alone(false);
     let refused = match first {
-        Err(e) if met && !e.is_cancelled() => e,
+        Err(e) if !e.is_cancelled() => e,
         r => return r,
     };
-    kernel.short_walls.leave_alone(true);
-    let again = shell_trying_splits(kernel, original, options, faces);
-    kernel.short_walls.leave_alone(false);
-    let wall = -options.offset.distance;
-    let kept = again.and_then(|made| {
-        let shell = &made.shell;
-        let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
-        Ok(whole.then_some(made))
-    });
-    match kept {
-        Ok(Some(made)) => Ok(made),
-        Err(e) if e.is_cancelled() => Err(e),
-        _ => Err(refused),
+    if met {
+        kernel.short_walls.leave_alone(true);
+        let again = shell_trying_splits(kernel, original, options, faces);
+        kernel.short_walls.leave_alone(false);
+        let wall = -options.offset.distance;
+        // this try ran last: its own refusal says whether square ends can help
+        edge_vanishes = again.as_ref().err().is_some_and(is_edge_vanishes);
+        let kept = again.and_then(|made| {
+            let shell = &made.shell;
+            let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+                && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+            Ok(whole.then_some(made))
+        });
+        match kept {
+            Ok(Some(made)) => return Ok(made),
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => {}
+        }
     }
+    if edge_vanishes {
+        // with the short walls as the last try took them
+        kernel.short_walls.leave_alone(met);
+        let square = shell_with_square_ends(kernel, original, options, faces, met);
+        kernel.short_walls.leave_alone(false);
+        match square {
+            Ok(Some(made)) => return Ok(made),
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => {}
+        }
+    }
+    Err(refused)
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the short walls of its inset taken as the
-/// kernel says: with the insets cut where they cross again, then without.
+/// kernel says: with the insets cut where they cross again, then without. `edge_vanishes` is set
+/// where the last of these is refused because an edge of the wall closes to nothing.
 fn shell_cutting_again(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
+    edge_vanishes: &mut bool,
 ) -> Result<SimpleShell> {
     let wall = -options.offset.distance;
     kernel.inset_crossings.set_cut(true);
@@ -5734,9 +5769,9 @@ fn shell_cutting_again(
         Ok(_) => None,
         Err(e) => Some(e),
     };
+    let mut refused_uncut = None;
     if cut {
-        let again = shell_trying_splits(kernel, original, options, faces);
-        match again {
+        match shell_trying_splits(kernel, original, options, faces) {
             Ok(made)
                 if !crate::offset::wall_room::opening_lost(
                     kernel,
@@ -5748,14 +5783,74 @@ fn shell_cutting_again(
             {
                 return Ok(made)
             }
-            Err(e) if e.is_cancelled() || refused.is_none() => return Err(e),
-            _ => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) => {}
+            Err(e) => refused_uncut = Some(e),
         }
     }
-    Err(refused.unwrap_or_else(|| {
+    let last = if cut { &refused_uncut } else { &refused };
+    *edge_vanishes = last.as_ref().is_some_and(is_edge_vanishes);
+    Err(refused.or(refused_uncut).unwrap_or_else(|| {
         let what = crate::error::offset::Unsoundness::NotManifoldSolid;
         SolidError::offset(OP_EXTENDED, OffsetFailure::Unsound { what })
     }))
+}
+
+/// Whether an offset was refused because an edge of it closes to nothing.
+fn is_edge_vanishes(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
+    )
+}
+
+/// [`shell_brep_simple_reporting`]'s last try: the walls that run smoothly into an open face end
+/// square at its edges, the insets cut where they cross again, then without those cuts. `None` where
+/// no wall does, or both shells are refused, fail the full check, lost the hollow behind an open
+/// face, or have an end that does not hold ([`crate::offset::wall_room::square_ends_hold`]), or,
+/// with the short walls left to the merge (`short_walls_left`), a wall somewhere thinner than
+/// asked.
+fn shell_with_square_ends(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    short_walls_left: bool,
+) -> Result<Option<SimpleShell>> {
+    use crate::offset::wall_room;
+    let wall = -options.offset.distance;
+    match super::open_splits::any_wall_ends_on_an_opening(kernel, original, faces, wall) {
+        Ok(true) => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(None),
+    }
+    // with the insets cut where they cross again, as the tries before; then, where one was, without
+    for cutting in [true, false] {
+        kernel.inset_crossings.set_cut(cutting);
+        let tried = shell_trying_clearances(kernel, original, options, faces, OpenSplits::Square);
+        let cut = kernel.inset_crossings.set_cut(false);
+        let kept = tried.and_then(|made| {
+            let shell = &made.shell;
+            let mut copy = shell.clone_standing_for_self()?;
+            let checked = crate::error::ignored(standing(kernel, &mut copy))?;
+            let whole = checked.is_some_and(|s| s.check.failures().next().is_none())
+                && !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+                && wall_room::square_ends_hold(kernel, original, shell, faces, wall)?
+                && (!short_walls_left
+                    || wall_room::wall_kept(kernel, original, shell, faces, wall)?);
+            Ok(whole.then_some(made))
+        });
+        match kept {
+            Ok(Some(mut made)) => {
+                made.square_ends = true;
+                return Ok(Some(made));
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ if !cut => break,
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// [`shell_brep_simple_reporting`]'s shell, with an inset's crossings taken as the kernel says.
@@ -5952,6 +6047,7 @@ fn shell_of_cleared(
             not_cleared: core::mem::take(&mut cleared.not_cleared),
             not_restored,
         },
+        square_ends: false,
     })
 }
 
@@ -6122,6 +6218,7 @@ fn shell_cutting_necks(
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
+    square_openings: bool,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     let t = -options.offset.distance;
@@ -6142,6 +6239,7 @@ fn shell_cutting_necks(
         options,
         &open,
         false,
+        square_openings,
         LoopGaps::default(),
         notifications,
     ) {
@@ -6267,6 +6365,7 @@ fn run_shell_offset_closing(
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
+        executive.set_square_openings(splits == OpenSplits::Square);
         return executive.do_solid_offset(
             kernel,
             Some(original),
@@ -6280,6 +6379,7 @@ fn run_shell_offset_closing(
         options,
         &open,
         triangles,
+        splits == OpenSplits::Square,
         gaps,
         notifications,
     )
