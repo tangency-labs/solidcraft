@@ -219,8 +219,6 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     let mut planes: BTreeMap<u64, u64> = BTreeMap::new();
     // The file's datums that came in, each with its component.
     let mut came_in: BTreeSet<(u64, u64)> = BTreeSet::new();
-    // Those a datum feature of the file establishes.
-    let tied: BTreeSet<u64> = datums.iter().filter_map(|(id, ..)| *id).collect();
     for (id, letters, on_body) in new_datums {
         let component = on_body.component;
         let added = plane_for(s, &mut planes, component, on).and_then(|plane| add_datum(s, plane, component, letters, on_body));
@@ -237,9 +235,14 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         let datums: Vec<DatumReference> =
             t.datums.iter().map(|d| DatumReference { identifier: d.label.clone(), material: material(d.material) }).collect();
         // By the file's datum, not its letters: its own component may have another datum so lettered.
-        // A `DATUM` that no datum feature of the file is tied to has only its letters to go by.
+        // A `DATUM` that no datum feature of the file is tied to has only its letters to go by; one
+        // whose feature did not come in is missing, whatever else has its letters.
         let here = |label: &str, id: u64| {
-            if tied.contains(&id) { came_in.contains(&(id, component)) } else { s.doc.annotations.datum_lettered(component, label).is_some() }
+            if ids.established.contains(&id) {
+                came_in.contains(&(id, component))
+            } else {
+                s.doc.annotations.datum_lettered(component, label).is_some()
+            }
         };
         if let Some((missing, id)) = t.datums.iter().zip(named).find(|(d, id)| !here(&d.label, **id)) {
             let why = match came_in.iter().find(|(datum, _)| datum == id) {

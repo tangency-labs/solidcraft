@@ -1207,6 +1207,35 @@ fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
     }
 }
 
+/// A tolerance whose datum's feature can't be read is listed, not put on another datum that has the
+/// same letter on its component. The sample's tolerances F2, F3 and F4 name a second A here, #9216,
+/// whose datum feature #9214 names no face; the sample's own A comes in, and no tolerance names it.
+/// Without the fix F2 and F4 named it.
+#[test]
+fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let text = std::fs::read_to_string(sample).unwrap();
+    let own = "#216=DATUM('A','',#17,.F.,'A');";
+    assert!(text.contains(own) && !text.contains("#921"));
+    let unread = "#9214=DATUM_FEATURE('A','',#17,.T.);\n#9216=DATUM('A','',#17,.F.,'A');\n#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
+    let text = text.replace(".F.,#216,", ".F.,#9216,").replace(own, &format!("{own}\n{unread}"));
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-unread-datum-{}.step", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    let reply = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_file(&path).unwrap();
+    // Datums A and B and the flatness F1, which names no datum.
+    assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(1)), "{reply}");
+    let not_read = [
+        "datum A: #9214 names no face, edge or vertex",
+        "tolerance `F2`: its datum A did not come in",
+        "tolerance `F3`: its datum A did not come in",
+        "tolerance `F4`: its datum A did not come in",
+    ];
+    assert_eq!(reply["pmi"]["not_read"], json!(not_read), "{reply}");
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+}
+
 /// `text`, a STEP assembly of a part `Base` and a part `Lid`, with semantic PMI on both, which the
 /// flat export can't write: Base has datums A and B and Lid a datum A, and four perpendicularity
 /// tolerances name one each: `on base` Base's A, `on lid` Lid's A, and on Lid `lid to base A` and

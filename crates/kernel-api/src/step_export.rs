@@ -275,6 +275,9 @@ pub struct PmiDatumIds {
     pub dimensions: Vec<Option<u64>>,
     /// The datums each of [`StepPmi::tolerances`] names, in their order and that of its `datums`.
     pub tolerances: Vec<Vec<u64>>,
+    /// Every datum a datum feature or a size of the file establishes, also one that was left out
+    /// of [`StepPmi`]; a tolerance may name a datum that is not here, by its letters alone.
+    pub established: Vec<u64>,
 }
 
 /// The semantic PMI read from a STEP file, over the bodies it was imported with.

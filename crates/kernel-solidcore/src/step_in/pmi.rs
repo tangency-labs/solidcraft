@@ -38,7 +38,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
     let (by_id, ids, mut not_read) = read_ids(&ex);
     let found = Found::new(&ex, bodies);
     let mut pmi = StepPmi::default();
-    let mut datum_ids = PmiDatumIds::default();
+    let mut datum_ids = PmiDatumIds { established: ids.established, ..PmiDatumIds::default() };
     let map = |items: &[PmiItem], what: &str, not_read: &mut Vec<String>| -> Option<Vec<PmiItem>> {
         let mut out = Vec::new();
         for item in items {
@@ -300,6 +300,11 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
     let datum_of = |feature: u64| -> Option<(u64, String)> {
         related.get(&feature)?.iter().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM").map(|e| (*d, str_at(e, 4))))
     };
+    // Before any is left out below: a tolerance that names one of those must not go by its letters.
+    ids.established = named("DATUM_FEATURE")
+        .chain(named("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE"))
+        .filter_map(|(id, _)| datum_of(id).map(|(datum, _)| datum))
+        .collect();
     for (id, f) in named("DATUM_FEATURE") {
         let (datum, label) = datum_of(id).map_or_else(|| (None, str_at(f, 0)), |(datum, label)| (Some(datum), label));
         match items(id) {
