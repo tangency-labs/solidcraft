@@ -765,6 +765,7 @@ pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
+pub use step_out::Ap242Edition;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
