@@ -1,0 +1,320 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b10": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b12": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "make_sphere",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 17.4
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                20.0,
+                -20.0,
+                7.0
+              ],
+              "start": [
+                -20.0,
+                -20.0,
+                7.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                20.0,
+                20.0,
+                7.0
+              ],
+              "start": [
+                20.0,
+                -20.0,
+                7.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                20.0,
+                7.0
+              ],
+              "start": [
+                20.0,
+                20.0,
+                7.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                -20.0,
+                7.0
+              ],
+              "start": [
+                -20.0,
+                20.0,
+                7.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b9"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 12.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                30.0,
+                -6.0,
+                -6.0
+              ],
+              "start": [
+                10.0,
+                -6.0,
+                -6.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                30.0,
+                6.0,
+                -6.0
+              ],
+              "start": [
+                30.0,
+                -6.0,
+                -6.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                10.0,
+                6.0,
+                -6.0
+              ],
+              "start": [
+                30.0,
+                6.0,
+                -6.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                10.0,
+                -6.0,
+                -6.0
+              ],
+              "start": [
+                10.0,
+                6.0,
+                -6.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b7",
+        "b10"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b12"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b14"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b14"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b17"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 5
+            },
+            {
+              "at": [],
+              "index": 6
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          2.0,
+          2.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "36231-round-on-ball-rim-stops-on-leg-standing-on-ball",
+  "expected": {
+    "body_count": 1,
+    "method": "Ball R = 17.4 about the origin, cut flat at z = 7: V_ball = 4/3 pi R^3 = 22066.6473298, less the cap of height h = R - 7 = 10.4, pi h^2 (3R - h)/3 = 4734.4722823. The leg is the box x in [10, 30], y and z in [-6, 6], volume 2880, less its part inside the ball: the ball's surface over the leg's section lies at x = sqrt(R^2 - y^2 - z^2) >= sqrt(R^2 - 72) = 15.19 > 10, so that part is the integral of sqrt(R^2 - y^2 - z^2) - 10 over the square, 963.3351898 (Simpson's rule on 400 x 400, 1.6e-8 from 200 x 200). V0 = 22066.6473298 - 4734.4722823 + 2880 - 963.3351898 = 19248.8398577. The rim is the circle of radius rho = sqrt(R^2 - 49) = 15.9295 at z = 7. The rolling ball of r = 2 touches the sphere from inside and the flat from below: its centre lies at z = 5 and at distance R - r = 15.4 from the origin, so at radius c = sqrt(15.4^2 - 25) from the axis. At height z in [z1, 7], z1 = 5 R/(R - r) the height of the contact with the sphere, the round takes the ring between c + sqrt(r^2 - (z - 5)^2) and sqrt(R^2 - z^2). The leg's walls y = -6 and y = 6 and its top z = 6 keep what lies inside the leg: for z < 6 the ring's part with |y| < 6 and x > 0 stays. With A(z) the ring's area and S(z) its part in that strip (two circle segments' difference, in closed form), the round takes the integral of A over [z1, 7] less the integral of S over [z1, 6] = 34.3406676 mm3 (the whole ring is 34.3897940). V = V0 - 34.3406676 = 19214.4991901 mm3.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#36231"
+    ],
+    "volume_mm3": 19214.4991901,
+    "what": "an R2 round on the rim of a ball cut flat, beside a box leg that stands on the ball and reaches above the rim's height: the round stops on the leg's walls"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 23,
+      "faces": 9,
+      "vertices": 16
+    }
+  },
+  "records": "36231-round-on-ball-rim-stops-on-leg-standing-on-ball.bodies.json.gz",
+  "result": [
+    {
+      "body": "Ball",
+      "made": "b17"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 4098.472587534773,
+      "body_count": 1,
+      "edges": 22,
+      "faces": 9,
+      "vertices": 15,
+      "volume_mm3": 19214.49919011953
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#36231"
+  ],
+  "traced_ops": [
+    "make_sphere",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "an R2 round on the rim of a ball cut flat, beside a box leg that stands on the ball and reaches above the rim's height: the round stops on the leg's walls",
+  "why_not": []
+}

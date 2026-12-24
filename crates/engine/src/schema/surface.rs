@@ -633,8 +633,34 @@ fn trim_keep<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error>
     keep_points(d, "keep")
 }
 
+/// `keep_with`: as `keep`, or with a list in `with`, a list with a point or a list of points for
+/// each surface.
 fn trim_keep_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    keep_points(d, "keep_with")
+    let v = Value::deserialize(d)?;
+    let points = |v: &Value| {
+        params::vec3(v).is_some()
+            || v.as_array().is_some_and(|a| !a.is_empty() && a.len() <= MAX_PICKS && a.iter().all(|p| params::vec3(p).is_some()))
+    };
+    let fits = match &v {
+        Value::Null => return Ok(None),
+        v if points(v) => true,
+        Value::Array(a) => !a.is_empty() && a.len() <= MAX_PICKS && a.iter().all(points),
+        _ => false,
+    };
+    if fits {
+        Ok(Some(v))
+    } else {
+        Err(D::Error::custom(whole("`keep_with` must be [x, y, z] or a list of them, or with a list in `with`, one of those per surface")))
+    }
+}
+
+fn keep_with_schema(generator: &mut SchemaGenerator) -> Schema {
+    let point = point_schema(generator);
+    let points = json!({"anyOf": [point.clone(), {"type": "array", "items": point.clone(), "minItems": 1, "maxItems": MAX_PICKS}]});
+    json_schema!({
+        "description": "What to keep of the other surface, as `keep` says of `body`: a point on the side to keep, or points on the regions to keep. With a list of surfaces in `with`, a list with one such entry (a point, or a list of points) per surface, in order.",
+        "anyOf": [point, {"type": "array", "items": points, "minItems": 1, "maxItems": MAX_PICKS}]
+    })
 }
 
 fn keep_points_schema(generator: &mut SchemaGenerator) -> Schema {
@@ -645,19 +671,20 @@ fn keep_points_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// A mutual trim's other surface, with the handler's message.
-fn trim_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+/// A mutual trim's other surface, or a list of them, with the handler's message.
+fn trim_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        Value::String(name) => Ok(Some(name)),
-        _ => Err(D::Error::custom(whole("`with` must name a surface body"))),
+        v @ Value::String(_) => Ok(Some(v)),
+        Value::Array(a) if !a.is_empty() && a.len() <= 64 && a.iter().all(Value::is_string) => Ok(Some(Value::Array(a))),
+        _ => Err(D::Error::custom(whole("`with` must name a surface body, or list 1 to 64 of them"))),
     }
 }
 
 fn trim_with_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Mutual trim: another surface body; either or both may have several faces. Each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused). A surface whose edge or corner lies on the other ends on it and is kept whole; one that touches it only at a corner has no edge to sew, so `stitch` refuses it. `keep_with` says what to keep of it. Leave out `plane`, `tool` and `curves`.",
-        "type": "string"
+        "description": "Mutual trim: another surface body; either or both may have several faces. Each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused). A surface whose edge or corner lies on the other ends on it and is kept whole; one that touches it only at a corner has no edge to sew, so `stitch` refuses it. `keep_with` says what to keep of it. Leave out `plane`, `tool` and `curves`. A list of surface bodies trims every surface, `body` included, by each of the others as two are (three sheets closing a corner, say), with `keep_with` one entry per surface.",
+        "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 64}]
     })
 }
 
@@ -712,9 +739,9 @@ pub struct SurfaceTrimParams {
     pub curves: Option<Value>,
     #[serde(default, deserialize_with = "trim_with", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "trim_with_schema")]
-    pub with: Option<String>,
+    pub with: Option<Value>,
     #[serde(default, deserialize_with = "trim_keep_with", skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "keep_points_schema")]
+    #[schemars(schema_with = "keep_with_schema")]
     pub keep_with: Option<Value>,
     /// Mutual trim only (with `with`), default false: the side of a surface that stops short of
     /// the other, nearest the other, is continued naturally up to the other's surface, or up to
@@ -884,13 +911,6 @@ fn loft_crown_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// One sketch curve chain that defines the centerline of a loft.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-pub struct LoftCenterline {
-    pub sketch: SketchRef,
-    pub curves: super::types::StringList,
-}
-
 /// A loft's guide `rails`, as `features::guide_rails` reads them before it looks the sketches up,
 /// with its messages: a list of `{sketch, curves}`. Kept as given, for the handler, which also
 /// checks how many rails a loft takes.
@@ -957,7 +977,7 @@ fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
         "additionalProperties": false
     });
     json_schema!({
-        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0.",
+        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0; a surface loft without rails also takes them on open sections drawn in 3D sketches (not yet on closed ones, or on a body's edges).",
         "type": ["array", "null"],
         "maxItems": crate::cmd::MAX_LOFT_CONNECTORS,
         "items": {"type": "array", "items": point, "minItems": 2, "maxItems": 50}
@@ -1040,9 +1060,12 @@ pub struct SurfaceLoftParams {
     /// Align the guide at [first, last] in section order. Overrides legacy planar adaptation.
     #[serde(default)]
     pub guide_alignment: Option<[bool; 2]>,
-    /// One sketch chain of lines and arcs the loft follows. Requires closed planar sketch sections at G0 and no guide rails.
-    #[serde(default)]
-    pub centerline: Option<LoftCenterline>,
+    /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s
+    /// centerline: the walls of that solid loft without its two ends. Omit for rails, open or 3D
+    /// sections, body edges, connectors or ends above g0.
+    #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_centerline_schema")]
+    pub centerline: Option<Value>,
     /// Join tangent edges made by separately drawn planar section curves. Requires G0 ends and no guide.
     #[serde(default)]
     pub merge_tangent: Option<bool>,
@@ -1096,6 +1119,21 @@ fn loft_profile_ids_valid(pick: &Value) -> bool {
 /// The three ways to give a solid section. The handler still looks up the sketch, profiles,
 /// point or body, and checks whether those sections can make a loft together.
 fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
+    // A flat 3D sketch loop (#32026) is a section of its own: a face or an apex point beside it
+    // would drop it.
+    let loop_3d = section.get("profiles_3d").filter(|v| !v.is_null());
+    if loop_3d.is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())) {
+        for other in ["face", "point"] {
+            if section.get(other).is_some_and(|v| !v.is_null()) {
+                return Err(whole(format!("a section takes `{other}` or `profiles_3d`, not both")));
+            }
+        }
+    }
+    if let Some(v) = loop_3d
+        && !v.as_array().is_some_and(|a| a.iter().all(|i| i.as_u64().is_some()))
+    {
+        return Err(whole(format!("`sections[{index}].profiles_3d` must be a list of indices")));
+    }
     let face = crate::cmd::loft_face_form(section).map_err(|e| whole(message(e)))?.is_some();
     let tip = section.get("tip").filter(|v| !v.is_null());
     let keys: &[&str] = if face {
@@ -1119,13 +1157,18 @@ fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
             if tip.is_some() {
                 return Err(whole("`tip` goes with a section's `point`"));
             }
-            if let Some(profiles) = section.get("profiles") {
+            // Beside a 3D loop, `profiles` null says nothing, and beside a loop picked, an empty
+            // list says nothing either (the handler refuses any profile there). Alone, an empty
+            // list picks nothing and is refused.
+            let picked = loop_3d.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            let says_nothing = |v: &Value| (v.is_null() && loop_3d.is_some()) || (picked && v.as_array().is_some_and(Vec::is_empty));
+            if let Some(profiles) = section.get("profiles").filter(|v| !says_nothing(v)) {
                 ProfilesParam::deserialize(profiles.clone()).map_err(|e| e.to_string())?;
                 if let Some(i) = profiles.as_array().and_then(|picks| picks.iter().position(|pick| !loft_profile_ids_valid(pick))) {
                     return Err(whole(format!("`sections[{index}].profiles[{i}]` must list curve ids as text")));
                 }
             }
-            &["sketch", "profiles", "face", "point", "tip"]
+            &["sketch", "profiles", "profiles_3d", "face", "point", "tip"]
         }
     };
     if let Some(key) = section.as_object().and_then(|o| o.keys().find(|k| !keys.contains(&k.as_str()))) {
@@ -1161,6 +1204,18 @@ fn solid_loft_sections_schema(generator: &mut SchemaGenerator) -> Schema {
                     "type": "object",
                     "properties": {"sketch": sketch, "profiles": profiles, "face": absent, "point": absent, "tip": absent},
                     "required": ["sketch"],
+                    "additionalProperties": false
+                },
+                {
+                    "description": "One flat loop of a 3D sketch, as `sketch.inspect` lists them under `profiles_3d`: the loop's own curves in its own plane, with the loops inside it as holes. A section on a sketch with no profile in its own plane and one flat 3D loop takes that loop without this. Not with connectors, end angles or an apex.",
+                    "type": "object",
+                    "properties": {
+                        "sketch": sketch,
+                        "profiles_3d": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1},
+                        "profiles": {"anyOf": [{"type": "null"}, {"type": "array", "maxItems": 0}]},
+                        "face": absent, "point": absent, "tip": absent
+                    },
+                    "required": ["sketch", "profiles_3d"],
                     "additionalProperties": false
                 },
                 {
