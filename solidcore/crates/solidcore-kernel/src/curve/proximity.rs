@@ -106,6 +106,18 @@ pub const DEPTH: usize = 32;
 /// How many windows, each four times the last, [`Curve::crossing_reach`] tries.
 pub const CROSSING_WINDOWS: usize = 8;
 
+/// How many 1.5x steps [`Curve::crossing_reach`] tries on each one-sided exit search.
+const EXIT_WIDTH_STEPS: usize = 24;
+
+/// How many bisections [`Curve::crossing_reach`] runs when bracketing a parallel turn.
+const EXIT_BISECT_STEPS: usize = 8;
+
+/// Maximum tube-subdivision depth for [`point_past_curve`].
+const EXIT_SUBDIV_DEPTH: usize = 6;
+
+/// Maximum tube evaluations per [`point_past_curve`] check.
+const EXIT_MAX_PIECES: usize = 64;
+
 /// The most pieces tried for one bound.
 pub const MAX_PIECES: usize = 4096;
 
@@ -375,7 +387,9 @@ fn spline_breaks_observed(
         });
         charge_optional(Some(work), cost)?;
     }
-    let (unique, _) = c.knots(None)?;
+    let nurb = c.nurb_ref()?;
+    let knt = nurb.knot_vector()?;
+    let raw = knt.knots();
     let mut logical = 0;
     let mut out = if work.is_some() {
         let mut values = Vec::new();
@@ -385,15 +399,46 @@ fn spline_breaks_observed(
     } else {
         vec![a]
     };
-    // Iterator order and cut values remain the existing ones.
-    let inside = unique.into_iter().filter(|&t| t > a && t < b);
-    if work.is_some() {
-        for t in inside {
-            crate::curve::curve::p2::proof_vec_capacity(work, &mut out, &mut logical, 1, 8, OP)?;
-            out.push(t);
+    if crate::curve::length_bound::raw_knots_exact(raw) {
+        let mut prev: Option<f64> = None;
+        for &t in raw {
+            if prev == Some(t) {
+                continue;
+            }
+            prev = Some(t);
+            if t > a && t < b {
+                if work.is_some() {
+                    crate::curve::curve::p2::proof_vec_capacity(
+                        work,
+                        &mut out,
+                        &mut logical,
+                        1,
+                        8,
+                        OP,
+                    )?;
+                }
+                out.push(t);
+            }
         }
     } else {
-        out.extend(inside);
+        let (unique, _) = c.knots(None)?;
+        // Iterator order and cut values remain the existing ones.
+        let inside = unique.into_iter().filter(|&t| t > a && t < b);
+        if work.is_some() {
+            for t in inside {
+                crate::curve::curve::p2::proof_vec_capacity(
+                    work,
+                    &mut out,
+                    &mut logical,
+                    1,
+                    8,
+                    OP,
+                )?;
+                out.push(t);
+            }
+        } else {
+            out.extend(inside);
+        }
     }
     crate::curve::curve::p2::proof_vec_capacity(work, &mut out, &mut logical, 1, 8, OP)?;
     out.push(b);
@@ -429,6 +474,32 @@ fn spline_piece_connected(c: &BSplineCurve, a: f64, b: f64) -> Result<bool> {
         start += run.len();
     }
     Ok(true)
+}
+
+/// Builds a [`Tube`] from its hull control points and rounding bound.
+fn tube_from_hull(pts: &[Vec3], rounding: f64) -> Option<Tube> {
+    let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+        return None;
+    };
+    let reach = pts
+        .iter()
+        .fold(0.0_f64, |m, &p| m.max(segment_distance(p, first, last)));
+    let rho = reach + 2.0 * 3.0_f64.sqrt() * rounding;
+    rho.is_finite().then_some(Tube {
+        a: first,
+        b: last,
+        rho,
+    })
+}
+
+/// Converts a [`Tube`] into its enclosing ball `(centre, radius)` (bit-identical to
+/// [`Curve::piece_ball`]).
+fn ball_from_tube(tube: Tube) -> Option<(Vec3, f64)> {
+    let centre = (tube.a + tube.b) * 0.5;
+    let half = 0.5 * (tube.b - tube.a).length();
+    let size = tube.a.length() + tube.b.length();
+    let radius = (half + tube.rho + gamma(4) * size) * (1.0 + gamma(4));
+    radius.is_finite().then_some((centre, radius))
 }
 
 impl Form<'_> {
@@ -468,6 +539,24 @@ impl Form<'_> {
                 }))
             }
             Form::Spline(c) => {
+                if work.is_none() && a < b {
+                    if let Ok(nurb) = c.nurb_ref() {
+                        if let Ok(knt) = nurb.knot_vector() {
+                            let raw = knt.knots();
+                            if crate::curve::length_bound::raw_knots_exact(raw)
+                                && !raw.iter().any(|&t| t > a && t < b)
+                            {
+                                if !spline_piece_connected(c, a, b)? {
+                                    return Ok(None);
+                                }
+                                let Some(span) = soft(Span::of(c, 0.5 * (a + b)))? else {
+                                    return Ok(None);
+                                };
+                                return Ok(span.hull_with(a, b, tube_from_hull).flatten());
+                            }
+                        }
+                    }
+                }
                 if let Some(work) = work {
                     let cost = proof_spline_counts(c)
                         .and_then(|(k, _, _)| k.checked_mul(4)?.checked_add(1));
@@ -511,19 +600,169 @@ impl Form<'_> {
                     points.extend(pts);
                     rounding = rounding.max(e);
                 }
-                let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+                if points.is_empty() {
+                    return Ok(None);
+                }
+                charge_optional(work, u64::try_from(points.len()).ok())?;
+                Ok(tube_from_hull(&points, rounding))
+            }
+        }
+    }
+}
+
+/// Compact per-span load state for [`PieceBallPrep`]; loaded [`Span`] evaluators live in a
+/// separate pool so unloaded spans do not reserve inline evaluator arrays.
+#[derive(Clone, Copy)]
+enum SpanState {
+    Unloaded,
+    Invalid,
+    Ready(usize),
+}
+
+enum PieceBallPrepInner<'c> {
+    Line {
+        line: &'c crate::curve::line::Line,
+        bounds: Option<(f64, f64)>,
+    },
+    Spline {
+        curve: &'c BSplineCurve,
+        intervals: Vec<(f64, f64)>,
+        states: Vec<SpanState>,
+        loaded: Vec<Span>,
+    },
+}
+
+/// Pre-hoisted per-knot-span evaluator for repeated [`Curve::piece_ball`] queries over
+/// sub-intervals of a single curve (such as `surface::normal_cone::least_crossing_sine`).
+///
+/// Builds each knot span's [`Span`] and runs [`spline_piece_connected`] lazily at most once
+/// per span instead of re-extracting knots and control points on every bisected sub-piece,
+/// while returning bit-for-bit identical `(centre, radius)` balls to [`Curve::piece_ball`].
+pub(crate) struct PieceBallPrep<'c>(PieceBallPrepInner<'c>);
+
+impl<'c> PieceBallPrep<'c> {
+    /// Prepares `curve` over `[a, b]`, returning `None` wherever [`Curve::hull_breaks`] would.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub(crate) fn of(curve: &'c Curve, a: f64, b: f64) -> Result<Option<Self>> {
+        if !(a.is_finite() && b.is_finite() && a <= b) {
+            return Ok(None);
+        }
+        let Some(f) = form(curve) else {
+            return Ok(None);
+        };
+        match f {
+            Form::Line(line) => Ok(Some(Self(PieceBallPrepInner::Line {
+                line,
+                bounds: (a < b).then_some((a, b)),
+            }))),
+            Form::Spline(c) => {
+                let Some(cuts) = soft(spline_breaks_observed(c, a, b, None))? else {
                     return Ok(None);
                 };
-                charge_optional(work, u64::try_from(points.len()).ok())?;
-                let reach = points
-                    .iter()
-                    .fold(0.0_f64, |m, &p| m.max(segment_distance(p, first, last)));
-                let rho = reach + 2.0 * sqrt3 * rounding;
-                Ok(rho.is_finite().then_some(Tube {
-                    a: first,
-                    b: last,
-                    rho,
-                }))
+                let mut intervals = Vec::new();
+                let mut states = Vec::new();
+                for w in cuts.windows(2) {
+                    if let [x, y] = *w {
+                        if x < y {
+                            intervals.push((x, y));
+                            states.push(SpanState::Unloaded);
+                        }
+                    }
+                }
+                Ok(Some(Self(PieceBallPrepInner::Spline {
+                    curve: c,
+                    intervals,
+                    states,
+                    loaded: Vec::new(),
+                })))
+            }
+        }
+    }
+
+    /// Initial non-empty knot-span pieces `(x, y, span_idx)` in the exact order of
+    /// [`Curve::hull_breaks`].
+    pub(crate) fn initial_pieces(&self) -> Vec<(f64, f64, usize)> {
+        match &self.0 {
+            PieceBallPrepInner::Line { bounds, .. } => {
+                bounds.iter().map(|&(x, y)| (x, y, 0)).collect()
+            }
+            PieceBallPrepInner::Spline { intervals, .. } => intervals
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| (x, y, i))
+                .collect(),
+        }
+    }
+
+    /// Evaluates [`Curve::piece_ball`] on `[x, y]` within knot span `span_idx` (zero heap
+    /// allocations for `p <= 7` once the span is loaded).
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub(crate) fn piece_ball(
+        &mut self,
+        span_idx: usize,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<(Vec3, f64)>> {
+        if !(x.is_finite() && y.is_finite() && x <= y) {
+            return Ok(None);
+        }
+        match &mut self.0 {
+            PieceBallPrepInner::Line { line, .. } => {
+                let Some(tube) = soft(Form::Line(line).tube(x, y))?.flatten() else {
+                    return Ok(None);
+                };
+                Ok(ball_from_tube(tube))
+            }
+            PieceBallPrepInner::Spline {
+                curve,
+                intervals,
+                states,
+                loaded,
+            } => {
+                if x >= y {
+                    let Some(tube) = soft(Form::Spline(curve).tube(x, y))?.flatten() else {
+                        return Ok(None);
+                    };
+                    return Ok(ball_from_tube(tube));
+                }
+                let Some(&(span_a, span_b)) = intervals.get(span_idx) else {
+                    return Ok(None);
+                };
+                let Some(state) = states.get_mut(span_idx) else {
+                    return Ok(None);
+                };
+                let loaded_idx = match *state {
+                    SpanState::Unloaded => {
+                        if !spline_piece_connected(curve, span_a, span_b)? {
+                            *state = SpanState::Invalid;
+                            return Ok(None);
+                        }
+                        if let Some(span) = soft(Span::of(curve, 0.5 * (span_a + span_b)))? {
+                            let idx = loaded.len();
+                            loaded.push(span);
+                            *state = SpanState::Ready(idx);
+                            idx
+                        } else {
+                            *state = SpanState::Invalid;
+                            return Ok(None);
+                        }
+                    }
+                    SpanState::Invalid => return Ok(None),
+                    SpanState::Ready(idx) => idx,
+                };
+                let Some(span) = loaded.get(loaded_idx) else {
+                    return Ok(None);
+                };
+                Ok(span
+                    .hull_with(x, y, tube_from_hull)
+                    .flatten()
+                    .and_then(ball_from_tube))
             }
         }
     }
@@ -545,6 +784,60 @@ pub(crate) struct TangentCone {
 /// The angle between `a` and `b`, by `atan2` of the cross and the dot products.
 fn angle(a: Vec3, b: Vec3) -> f64 {
     det::atan2(a.cross(b).length(), a.dot(b))
+}
+
+/// A cone of the directions in which a curve's points beside one of them are seen from it
+/// ([`Curve::chord_cone`]).
+#[derive(Debug, Clone, Copy)]
+struct ChordCone {
+    axis: Vec3,
+    /// In radians, rounding included.
+    half_angle: f64,
+    /// The curve's point the directions are taken from.
+    start: Vec3,
+    /// The curve's point at the window's other end.
+    end: Vec3,
+    /// How far the points' rounding may move them.
+    rounding: f64,
+}
+
+/// A Bezier piece of a curve: its control points and the rounding of their coordinates.
+type Piece = (Vec<Vec3>, f64);
+
+/// The control points of `form` over `[a, b]` (`a < b`), one hull for each piece within a knot
+/// span, in the curve's order, each with the rounding of its points' coordinates. `None` where a
+/// piece has no hull.
+///
+/// # Errors
+///
+/// The kernel's cancellation.
+fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    match form {
+        Form::Line(l) => {
+            let Some([(p, ep), (q, eq)]) = l.segment_over(&Extent1d::from_min_max(a, b)) else {
+                return Ok(None);
+            };
+            pieces.push((vec![p, q], ep.max(eq)));
+        }
+        Form::Spline(c) => {
+            let Some(cuts) = soft(spline_breaks(c, a, b))? else {
+                return Ok(None);
+            };
+            for w in cuts.windows(2) {
+                let [x, y] = *w else { continue };
+                if y <= x {
+                    continue;
+                }
+                let Some(hull) = soft(Span::of(c, 0.5 * (x + y)))?.and_then(|span| span.hull(x, y))
+                else {
+                    return Ok(None);
+                };
+                pieces.push(hull);
+            }
+        }
+    }
+    Ok(Some(pieces))
 }
 
 impl Curve {
@@ -574,7 +867,7 @@ impl Curve {
     ///
     /// # Errors
     /// The kernel's cancellation.
-    pub(crate) fn proved_apart(
+    pub fn proved_apart(
         &self,
         k: &Kernel,
         interval: Extent1d,
@@ -671,41 +964,16 @@ impl Curve {
         let Some(form) = form(self) else {
             return Ok(None);
         };
-        let sqrt3 = 3.0_f64.sqrt();
-        // the pieces' control points, each piece with the rounding of its points
-        let mut pieces: Vec<(Vec<Vec3>, f64)> = Vec::new();
-        match &form {
-            Form::Line(l) => {
-                let Some([(p, ep), (q, eq)]) = l.segment_over(&Extent1d::from_min_max(a, b)) else {
-                    return Ok(None);
-                };
-                pieces.push((vec![p, q], ep.max(eq)));
-            }
-            Form::Spline(c) => {
-                let Some(cuts) = soft(spline_breaks(c, a, b))? else {
-                    return Ok(None);
-                };
-                for w in cuts.windows(2) {
-                    let [x, y] = *w else { continue };
-                    if y <= x {
-                        continue;
-                    }
-                    let Some(hull) =
-                        soft(Span::of(c, 0.5 * (x + y)))?.and_then(|span| span.hull(x, y))
-                    else {
-                        return Ok(None);
-                    };
-                    pieces.push(hull);
-                }
-            }
-        }
+        let Some(pieces) = control_pieces(&form, a, b)? else {
+            return Ok(None);
+        };
         let (Some(first), Some(last)) = (
             pieces.first().and_then(|(p, _)| p.first().copied()),
             pieces.last().and_then(|(p, _)| p.last().copied()),
         ) else {
             return Ok(None);
         };
-        let rounding = pieces.iter().fold(0.0_f64, |m, (_, e)| m.max(*e)) * sqrt3;
+        let rounding = pieces.iter().fold(0.0_f64, |m, (_, e)| m.max(*e)) * 3.0_f64.sqrt();
         let chord = last - first;
         let length = chord.length();
         if length.is_nan() || length <= 2.0 * rounding {
@@ -774,11 +1042,7 @@ impl Curve {
         let Some(tube) = soft(form.tube(a, b))?.flatten() else {
             return Ok(None);
         };
-        let centre = (tube.a + tube.b) * 0.5;
-        let half = 0.5 * (tube.b - tube.a).length();
-        let size = tube.a.length() + tube.b.length();
-        let radius = (half + tube.rho + gamma(4) * size) * (1.0 + gamma(4));
-        Ok(radius.is_finite().then_some((centre, radius)))
+        Ok(ball_from_tube(tube))
     }
 
     /// Not upstream (#19680): a segment and a radius that enclose the piece of this curve
@@ -801,6 +1065,139 @@ impl Curve {
             .filter(|t| t.rho.is_finite())
             .map(|t| ([t.a, t.b], t.rho)))
     }
+}
+
+/// Certified lower bound on the Euclidean distance from `q` to any point on the segment
+/// `[a, b]`, accounting for floating-point rounding (`0.0` when degenerate or unproved).
+///
+/// For any nonzero direction `w`, the affine function `y -> (q - y) . w` attains its minimum
+/// over `[a, b]` at an endpoint, so `||q - y|| >= min((q - a).w, (q - b).w) / ||w||` holds
+/// unconditionally even if `w` is not the exact shortest vector.
+fn point_segment_lower_bound(q: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let along = b - a;
+    let r0 = q - a;
+    let len2 = along.dot(along);
+    let lam = if len2 > 0.0 {
+        (r0.dot(along) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let foot = a + along * lam;
+    let w = q - foot;
+    let w_len = w.length();
+    if !(w_len.is_finite() && w_len > 0.0) {
+        return 0.0;
+    }
+    let r1 = q - b;
+    let min_dot = r0.dot(w).min(r1.dot(w));
+    let scale = q.length() + a.length().max(b.length());
+    let rel = r0.length().max(r1.length());
+    let rounding = (gamma(2) * scale + gamma(4) * rel) * w_len;
+    let gap = min_dot * (1.0 - gamma(1)) - rounding;
+    if gap > 0.0 {
+        (gap / w_len) * (1.0 - gamma(4))
+    } else {
+        0.0
+    }
+}
+
+/// Proves that every point on `curve` over `[a, b]` (`a < b`) lies strictly farther than
+/// `tol` from every point within `q_err` of `q`, using certified tube enclosures
+/// ([`Curve::piece_tube`]) and [`point_segment_lower_bound`].
+fn point_past_curve(
+    k: &Kernel,
+    q: Vec3,
+    q_err: f64,
+    curve: &Curve,
+    a: f64,
+    b: f64,
+    tol: f64,
+) -> Result<bool> {
+    if !(a.is_finite() && b.is_finite() && a < b && q_err.is_finite() && q_err >= 0.0) {
+        return Ok(false);
+    }
+    let Some(breaks) = curve.hull_breaks(a, b)? else {
+        return Ok(false);
+    };
+    let mut work: Vec<(f64, f64, usize)> = Vec::new();
+    for i in 0..breaks.len().saturating_sub(1) {
+        let (Some(&x), Some(&y)) = (breaks.get(i), breaks.get(i + 1)) else {
+            return Ok(false);
+        };
+        if y > x {
+            work.push((x, y, 0));
+        }
+    }
+    if work.is_empty() {
+        return Ok(false);
+    }
+    let mut visits = 0usize;
+    while let Some((lo, hi, depth)) = work.pop() {
+        k.check_cancelled(OP)?;
+        visits += 1;
+        if visits > EXIT_MAX_PIECES {
+            return Ok(false);
+        }
+        let Some(([u0, u1], rho)) = curve.piece_tube(lo, hi)? else {
+            return Ok(false);
+        };
+        let lower = point_segment_lower_bound(q, u0, u1);
+        let clear = (lower - rho - q_err) * (1.0 - gamma(2));
+        if clear > tol {
+            continue;
+        }
+        let near0 = (q - u0).length() + q_err + rho;
+        let near1 = (q - u1).length() + q_err + rho;
+        if near0 <= tol || near1 <= tol || depth >= EXIT_SUBDIV_DEPTH {
+            return Ok(false);
+        }
+        let mid = 0.5 * (lo + hi);
+        if !(lo < mid && mid < hi) {
+            return Ok(false);
+        }
+        work.push((lo, mid, depth + 1));
+        work.push((mid, hi, depth + 1));
+    }
+    Ok(true)
+}
+
+/// One side of a crossing's certified exit rectangle ([`Curve::crossing_reach_by_exit`]).
+#[derive(Clone, Copy)]
+struct SideExit {
+    t_end: f64,
+    q_c: Vec3,
+    err_c: f64,
+    c_open_end: bool,
+    s_end: f64,
+    q_e: Vec3,
+    err_e: f64,
+    e_open_end: bool,
+}
+
+/// Result of testing one candidate arc-length width on one side of a crossing.
+enum SideProbe {
+    /// Both curves stayed strictly transverse and both far ends exited the `tol`-tube.
+    Exited(SideExit),
+    /// Both curves stayed strictly transverse, but at least one end is still within `tol`.
+    Transverse,
+    /// Tangent cones overlapped (curve turned parallel to edge) or lacked a cone.
+    NotTransverse,
+}
+
+impl Curve {
+    /// Whether `self`'s endpoints at `dom.min()` and `dom.max()` are farther than `2 * tol`
+    /// apart (so hitting a domain bound truly terminates the curve rather than reaching a
+    /// periodic seam).
+    fn has_open_domain(&self, k: &Kernel, dom: Extent1d, tol: f64) -> Result<bool> {
+        let (Some(p0), Some(p1)) = (
+            soft(self.evaluate_point(k, dom.min()))?,
+            soft(self.evaluate_point(k, dom.max()))?,
+        ) else {
+            return Ok(false);
+        };
+        let d = (p1 - p0).length();
+        Ok(d.is_finite() && d > 2.0 * tol)
+    }
 
     /// How far along `edge` the crossing of this curve with it is known, enclosed: this
     /// curve at parameter `t` and `edge` at `s` meet at `p`, each known to `tolerance`
@@ -812,9 +1209,18 @@ impl Curve {
     /// stay in a cone of half angle `alpha` about an axis leaves its window no nearer `p`
     /// than its window's end times `cos alpha`; an end of the curve's own domain covers
     /// everything). `theta` is the angle between the two cones' axes (as lines) less both
-    /// half angles ([`Curve::tangent_cone`]). Returns the reach; `None` where no window
-    /// proves one: the curves may run along each other, or have no hull. How far `edge`
-    /// strays from its tangent line within the reach is [`Curve::stray_from_line`].
+    /// half angles ([`Curve::tangent_cone`]).
+    ///
+    /// When the symmetric tangent-cone window does not prove a reach (for instance a curved
+    /// arc crossing a line at a shallow angle whose bite past the line exceeds `tolerance`
+    /// but is near `2 * tolerance`, where a symmetric cone's worst tangent angle drops by
+    /// twice the chord's angle drop), [`Curve::crossing_reach_by_exit`] proves a reach
+    /// independently on each side of `(t, s)` by bracketing a strictly transverse
+    /// `[t0, t1] x [s0, s1]` rectangle whose non-open boundary ends are certified strictly
+    /// farther than `tolerance` from the opposite curve interval. Returns the reach; `None`
+    /// where no window proves one: the curves may run along or graze each other within
+    /// `tolerance`, or have no hull. How far `edge` strays from its tangent line within the
+    /// reach is [`Curve::stray_from_line`].
     ///
     /// # Errors
     ///
@@ -828,28 +1234,69 @@ impl Curve {
         p: Vec3,
         tolerance: f64,
     ) -> Result<Option<f64>> {
+        self.crossing_reach_within(k, t, edge, s, p, tolerance, None)
+    }
+
+    /// [`Curve::crossing_reach`] restricted to `self_domain` on `self` when given (intersected
+    /// with `self`'s natural interval): used when an intersection curve continues past a face's
+    /// boundary edge only because that face's padded UV domain extends outside its trim loop.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn crossing_reach_within(
+        &self,
+        k: &Kernel,
+        t: f64,
+        edge: &Self,
+        s: f64,
+        p: Vec3,
+        tolerance: f64,
+        self_domain: Option<Extent1d>,
+    ) -> Result<Option<f64>> {
         if !(tolerance > 0.0 && tolerance.is_finite() && t.is_finite() && s.is_finite()) {
             return Ok(None);
         }
-        let domains = [self.natural_interval(), edge.natural_interval()];
-        // the window's first half width on each curve: a few tolerances of length
-        let speed = |c: &Self, at: f64| -> Result<Option<f64>> {
-            Ok(soft(c.evaluate(k, at, 1, true, false))?
-                .and_then(|d| d.get(1).map(|v| v.length()))
-                .filter(|v| v.is_finite() && *v > 0.0))
+        if form(self).is_none() || form(edge).is_none() {
+            return Ok(None);
+        }
+        let natural_self = self.natural_interval();
+        let dom_self = match self_domain {
+            Some(bound) => {
+                let lo = natural_self.min().max(bound.min());
+                let hi = natural_self.max().min(bound.max());
+                if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+                    return Ok(None);
+                }
+                Extent1d::from_min_max(lo, hi)
+            }
+            None => natural_self,
         };
-        let (Some(v_c), Some(v_e)) = (speed(self, t)?, speed(edge, s)?) else {
+        let domains = [dom_self, edge.natural_interval()];
+        // the window's first half width on each curve: a few tolerances of length
+        let deriv = |c: &Self, at: f64, dom: Extent1d| -> Result<Option<(Vec3, f64)>> {
+            Ok(soft(c.evaluate(k, at, 1, at < dom.max(), false))?
+                .and_then(|d| d.get(1).copied())
+                .and_then(|v| {
+                    let len = v.length();
+                    (len.is_finite() && len > 0.0).then_some((v / len, len))
+                }))
+        };
+        let (Some((dir_c, v_c)), Some((dir_e, v_e))) =
+            (deriv(self, t, domains[0])?, deriv(edge, s, domains[1])?)
+        else {
             return Ok(None);
         };
         let mut width = 4.0 * tolerance;
-        for _ in 0..CROSSING_WINDOWS {
+        'symmetric: for _ in 0..CROSSING_WINDOWS {
             k.check_cancelled(OP)?;
             let mut cones = Vec::new();
             for (c, at, v, domain) in [(self, t, v_c, domains[0]), (edge, s, v_e, domains[1])] {
                 let h = width / v;
                 let (lo, hi) = ((at - h).max(domain.min()), (at + h).min(domain.max()));
                 let Some(cone) = c.tangent_cone(lo, hi)? else {
-                    return Ok(None);
+                    break 'symmetric;
                 };
                 // how far from `p` the window is sure to hold the curve
                 let cos = det::cos(cone.half_angle);
@@ -866,7 +1313,7 @@ impl Curve {
                 cones.push((cone, covered));
             }
             let [(cone_c, covered_c), (cone_e, covered_e)] = cones.as_slice() else {
-                return Ok(None);
+                break;
             };
             // the angle between the two axes as lines, less both cones
             let between = angle(cone_c.axis, cone_e.axis);
@@ -880,7 +1327,455 @@ impl Curve {
             }
             width *= 4.0;
         }
+        self.crossing_reach_by_exit(
+            k,
+            t,
+            edge,
+            s,
+            p,
+            tolerance,
+            domains,
+            [v_c, v_e],
+            [dir_c, dir_e],
+        )
+    }
+
+    /// One-sided certified rectangle-exit fallback for [`Curve::crossing_reach`]: finds
+    /// `[t0, t1]` about `t` and `[s0, s1]` about `s` such that each side stays strictly
+    /// transverse (never reaching a parallel turn) and every non-open boundary of
+    /// `[t0, t1] x [s0, s1]` is certified strictly farther than `2 * tolerance` (the combined
+    /// band of two curves each known to `tolerance`, matching `xsect_tol_3d_from_zones`) from
+    /// the opposing curve interval. By connectedness, the local crossing component
+    /// `||self(u) - edge(v)|| <= 2 * tolerance` stays inside `[t0, t1] x [s0, s1]`, so
+    /// `max_{v in [s0, s1]} ||edge(v) - p||` (enclosed by [`Curve::piece_tube`]) bounds the
+    /// reach along `edge`.
+    #[allow(clippy::too_many_arguments)]
+    fn crossing_reach_by_exit(
+        &self,
+        k: &Kernel,
+        t: f64,
+        edge: &Self,
+        s: f64,
+        p: Vec3,
+        tolerance: f64,
+        domains: [Extent1d; 2],
+        speeds: [f64; 2],
+        dirs: [Vec3; 2],
+    ) -> Result<Option<f64>> {
+        let [dom_c, dom_e] = domains;
+        let [v_c, v_e] = speeds;
+        if !(dom_c.min() <= t && t <= dom_c.max() && dom_e.min() <= s && s <= dom_e.max()) {
+            return Ok(None);
+        }
+        let exit_tol = 2.0 * tolerance;
+        let c_open = self.has_open_domain(k, dom_c, tolerance)?;
+        let e_open = edge.has_open_domain(k, dom_e, tolerance)?;
+        let same_dir = dirs[0].dot(dirs[1]) >= 0.0;
+
+        let probe_side = |upper: bool, edge_upper: bool, w: f64| -> Result<SideProbe> {
+            let h_c = w / v_c;
+            let h_e = w / v_e;
+            let (t_lo, t_hi) = if upper {
+                (t, (t + h_c).min(dom_c.max()))
+            } else {
+                ((t - h_c).max(dom_c.min()), t)
+            };
+            let (s_lo, s_hi) = if edge_upper {
+                (s, (s + h_e).min(dom_e.max()))
+            } else {
+                ((s - h_e).max(dom_e.min()), s)
+            };
+            let c_open_end =
+                c_open && ((upper && t_hi >= dom_c.max()) || (!upper && t_lo <= dom_c.min()));
+            let e_open_end = e_open
+                && ((edge_upper && s_hi >= dom_e.max()) || (!edge_upper && s_lo <= dom_e.min()));
+
+            if t_lo >= t_hi {
+                if !c_open_end {
+                    return Ok(SideProbe::NotTransverse);
+                }
+                if s_lo >= s_hi {
+                    if !e_open_end {
+                        return Ok(SideProbe::NotTransverse);
+                    }
+                    return Ok(SideProbe::Exited(SideExit {
+                        t_end: t,
+                        q_c: p,
+                        err_c: 0.0,
+                        c_open_end: true,
+                        s_end: s,
+                        q_e: p,
+                        err_e: 0.0,
+                        e_open_end: true,
+                    }));
+                }
+                let Some(cone_e) = edge.tangent_cone(s_lo, s_hi)? else {
+                    return Ok(SideProbe::NotTransverse);
+                };
+                let (s_end, q_e) = if edge_upper {
+                    (s_hi, cone_e.ends[1])
+                } else {
+                    (s_lo, cone_e.ends[0])
+                };
+                return Ok(SideProbe::Exited(SideExit {
+                    t_end: t,
+                    q_c: p,
+                    err_c: 0.0,
+                    c_open_end: true,
+                    s_end,
+                    q_e,
+                    err_e: cone_e.rounding,
+                    e_open_end,
+                }));
+            }
+            if s_lo >= s_hi {
+                if !e_open_end {
+                    return Ok(SideProbe::NotTransverse);
+                }
+                let Some(cone_c) = self.tangent_cone(t_lo, t_hi)? else {
+                    return Ok(SideProbe::NotTransverse);
+                };
+                let (t_end, q_c) = if upper {
+                    (t_hi, cone_c.ends[1])
+                } else {
+                    (t_lo, cone_c.ends[0])
+                };
+                return Ok(SideProbe::Exited(SideExit {
+                    t_end,
+                    q_c,
+                    err_c: cone_c.rounding,
+                    c_open_end,
+                    s_end: s,
+                    q_e: p,
+                    err_e: 0.0,
+                    e_open_end: true,
+                }));
+            }
+
+            let (Some(cone_c), Some(cone_e)) = (
+                self.tangent_cone(t_lo, t_hi)?,
+                edge.tangent_cone(s_lo, s_hi)?,
+            ) else {
+                return Ok(SideProbe::NotTransverse);
+            };
+            let between = angle(cone_c.axis, cone_e.axis);
+            let acute = between.min(std::f64::consts::PI - between);
+            let theta = acute * (1.0 - gamma(8)) - cone_c.half_angle - cone_e.half_angle;
+            if !(theta.is_finite() && theta > 0.0) {
+                return Ok(SideProbe::NotTransverse);
+            }
+            let (t_end, q_c) = if upper {
+                (t_hi, cone_c.ends[1])
+            } else {
+                (t_lo, cone_c.ends[0])
+            };
+            let (s_end, q_e) = if edge_upper {
+                (s_hi, cone_e.ends[1])
+            } else {
+                (s_lo, cone_e.ends[0])
+            };
+            let c_exited = c_open_end
+                || point_past_curve(k, q_c, cone_c.rounding, edge, s_lo, s_hi, exit_tol)?;
+            if !c_exited {
+                return Ok(SideProbe::Transverse);
+            }
+            let e_exited = e_open_end
+                || point_past_curve(k, q_e, cone_e.rounding, self, t_lo, t_hi, exit_tol)?;
+            if !e_exited {
+                return Ok(SideProbe::Transverse);
+            }
+            Ok(SideProbe::Exited(SideExit {
+                t_end,
+                q_c,
+                err_c: cone_c.rounding,
+                c_open_end,
+                s_end,
+                q_e,
+                err_e: cone_e.rounding,
+                e_open_end,
+            }))
+        };
+
+        let find_side = |upper: bool| -> Result<Option<SideExit>> {
+            let edge_upper = if same_dir { upper } else { !upper };
+            let mut w = 2.0 * tolerance;
+            let mut last_transverse: Option<f64> = None;
+            for _ in 0..EXIT_WIDTH_STEPS {
+                k.check_cancelled(OP)?;
+                match probe_side(upper, edge_upper, w)? {
+                    SideProbe::Exited(exit) => return Ok(Some(exit)),
+                    SideProbe::Transverse => {
+                        last_transverse = Some(w);
+                        w *= 1.5;
+                    }
+                    SideProbe::NotTransverse => {
+                        if let Some(mut lo_w) = last_transverse {
+                            let mut hi_w = w;
+                            for _ in 0..EXIT_BISECT_STEPS {
+                                k.check_cancelled(OP)?;
+                                let mid_w = 0.5 * (lo_w + hi_w);
+                                match probe_side(upper, edge_upper, mid_w)? {
+                                    SideProbe::Exited(exit) => return Ok(Some(exit)),
+                                    SideProbe::Transverse => lo_w = mid_w,
+                                    SideProbe::NotTransverse => hi_w = mid_w,
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(None)
+        };
+
+        let (Some(lo_side), Some(hi_side)) = (find_side(false)?, find_side(true)?) else {
+            return Ok(None);
+        };
+        let (t0, t1) = (lo_side.t_end, hi_side.t_end);
+        let (s0, q_s0, err_s0, s0_open, s1, q_s1, err_s1, s1_open) = if same_dir {
+            (
+                lo_side.s_end,
+                lo_side.q_e,
+                lo_side.err_e,
+                lo_side.e_open_end,
+                hi_side.s_end,
+                hi_side.q_e,
+                hi_side.err_e,
+                hi_side.e_open_end,
+            )
+        } else {
+            (
+                hi_side.s_end,
+                hi_side.q_e,
+                hi_side.err_e,
+                hi_side.e_open_end,
+                lo_side.s_end,
+                lo_side.q_e,
+                lo_side.err_e,
+                lo_side.e_open_end,
+            )
+        };
+        if !(t0 < t1 && s0 < s1) {
+            return Ok(None);
+        }
+
+        // Certify all four non-open rectangle boundaries against the full opposing intervals.
+        if !lo_side.c_open_end
+            && !point_past_curve(k, lo_side.q_c, lo_side.err_c, edge, s0, s1, exit_tol)?
+        {
+            return Ok(None);
+        }
+        if !hi_side.c_open_end
+            && !point_past_curve(k, hi_side.q_c, hi_side.err_c, edge, s0, s1, exit_tol)?
+        {
+            return Ok(None);
+        }
+        if !s0_open && !point_past_curve(k, q_s0, err_s0, self, t0, t1, exit_tol)? {
+            return Ok(None);
+        }
+        if !s1_open && !point_past_curve(k, q_s1, err_s1, self, t0, t1, exit_tol)? {
+            return Ok(None);
+        }
+
+        // Every point of the crossing component on `edge` lies in `[s0, s1]`.
+        let mut reach = 0.0_f64;
+        for (a, b) in [(s0, s), (s, s1)] {
+            if a < b {
+                let Some(([u0, u1], rho)) = edge.piece_tube(a, b)? else {
+                    return Ok(None);
+                };
+                let d = (u0 - p).length().max((u1 - p).length());
+                let bound = (d + rho) * (1.0 + gamma(4));
+                if !bound.is_finite() {
+                    return Ok(None);
+                }
+                reach = reach.max(bound);
+            }
+        }
+        Ok((reach > 0.0 && reach.is_finite()).then_some(reach))
+    }
+
+    /// The reach of [`Curve::crossing_reach`] where the tangents prove none, from the chords
+    /// that run from the crossing to the points beside it (not upstream,
+    /// tangency-labs/solidcraft#32231); the arguments are the same.
+    ///
+    /// Proof. Take a parameter window about the crossing on each curve, and let every chord
+    /// from the crossing to a point of this curve's window make at least the angle `theta`, as
+    /// a line, with every chord to a point of `edge`'s window. Let a point `e` of the one be
+    /// within `tolerance` of a point `c` of the other, both in their windows. The distance
+    /// from `e` to the line through the crossing and `c` is `|e - p| sin phi` for the angle
+    /// `phi` between the two chords, `theta <= phi <= pi - theta`, and no more than
+    /// `|e - c|`: so `|e - p| <= tolerance / sin theta`, and the same holds of `|c - p|`. Now
+    /// follow the pairs `(c, e)` within `tolerance` of each other from the crossing without a
+    /// jump. To leave the windows they pass a window's end, which lies farther than
+    /// `tolerance / sin theta` from `p` by the check on `covered`: they never do, and that is
+    /// the reach. Where the two curves' points at `t` and `s` are themselves apart by `gap`, the
+    /// chords start `gap` apart, which adds to the tolerance; where they are off `p`, that
+    /// adds to the reach.
+    ///
+    /// `tolerance` is one distance between the two curves, not one for each: what the tangents'
+    /// bound proves too, where one curve moves by `tolerance` and the other stays. The caller
+    /// passes the larger of the two operands' tolerances, not their sum
+    /// (`proto_vertex_tolerance_of_pcs`), as the coincidence rule has it for two points
+    /// (docs/booleans.md, "One point or two").
+    ///
+    /// The chords tell curves apart that the tangents do not: along a steady bend of radius
+    /// `R` the chord over a length `w` turns by `w / 2R` and the tangent by `w / R`. A line
+    /// that cuts a cap of depth `d` off a circle crosses it at about `sqrt(2 d / R)`, and
+    /// `w sin(theta)` with the chord's turn taken off is at most `d`: a cap clearly deeper than
+    /// the tolerance is proved, by the tangents one of over twice the tolerance. It is
+    /// proved only over a short range of windows, so these double.
+    ///
+    /// Each side of the crossing has its own cone ([`Curve::chord_cone`]), and `theta` is the
+    /// least over a side of one curve and a side of the other. A side where the curve ends at
+    /// the crossing has no points. An end of the curve's own domain ends the window with
+    /// nothing past it, except on a closed curve, which runs on there: that proves nothing.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub(crate) fn crossing_reach_by_chords(
+        &self,
+        k: &Kernel,
+        t: f64,
+        edge: &Self,
+        s: f64,
+        p: Vec3,
+        tolerance: f64,
+    ) -> Result<Option<f64>> {
+        if !(tolerance > 0.0 && tolerance.is_finite() && t.is_finite() && s.is_finite()) {
+            return Ok(None);
+        }
+        // the first window's half width on each curve: a few tolerances of length
+        let speed = |c: &Self, at: f64| -> Result<Option<f64>> {
+            Ok(soft(c.evaluate(k, at, 1, true, false))?
+                .and_then(|d| d.get(1).map(|v| v.length()))
+                .filter(|v| v.is_finite() && *v > 0.0))
+        };
+        let (Some(v_c), Some(v_e)) = (speed(self, t)?, speed(edge, s)?) else {
+            return Ok(None);
+        };
+        let mut width = 4.0 * tolerance;
+        for _ in 0..2 * CROSSING_WINDOWS {
+            k.check_cancelled(OP)?;
+            let mut covered = f64::INFINITY;
+            let mut sides: [Vec<ChordCone>; 2] = [Vec::new(), Vec::new()];
+            for (((curve, at), speed), cones) in [self, edge]
+                .into_iter()
+                .zip([t, s])
+                .zip([v_c, v_e])
+                .zip(&mut sides)
+            {
+                let domain = curve.natural_interval();
+                let h = width / speed;
+                for (to, bound) in [
+                    ((at - h).max(domain.min()), domain.min()),
+                    ((at + h).min(domain.max()), domain.max()),
+                ] {
+                    let at_end = (to - bound).abs() <= 0.0;
+                    if at_end && soft(curve.is_closed(k, &domain, tolerance))? != Some(false) {
+                        return Ok(None);
+                    }
+                    if (to - at).abs() <= 0.0 {
+                        continue;
+                    }
+                    let Some(cone) = curve.chord_cone(at, to)? else {
+                        return Ok(None);
+                    };
+                    if !at_end {
+                        covered = covered
+                            .min(((cone.end - p).length() - cone.rounding) * (1.0 - gamma(8)));
+                    }
+                    cones.push(cone);
+                }
+            }
+            let [of_curve, of_edge] = &sides;
+            let mut theta = f64::INFINITY;
+            let (mut gap, mut off) = (0.0_f64, 0.0_f64);
+            for c in of_curve {
+                for e in of_edge {
+                    let between = angle(c.axis, e.axis);
+                    let acute = between.min(std::f64::consts::PI - between);
+                    theta = theta.min(acute * (1.0 - gamma(8)) - c.half_angle - e.half_angle);
+                    let rounding = c.rounding + e.rounding;
+                    gap = gap.max((c.start - e.start).length() + rounding);
+                    off = off.max((c.start - p).length().max((e.start - p).length()) + rounding);
+                }
+            }
+            if theta.is_finite() && theta > 0.0 {
+                let reach = ((tolerance + gap) / det::sin(theta) + off) * (1.0 + gamma(8));
+                if reach < covered {
+                    return Ok(Some(reach));
+                }
+            }
+            width *= 2.0;
+        }
         Ok(None)
+    }
+
+    /// A cone holding the direction from this curve's point at `from` to each of its other
+    /// points as far as `to`, on either side of `from`. Every point of a Bezier piece with
+    /// positive weights is a convex combination of its control points, so its direction from
+    /// any point is a combination with non-negative coefficients of theirs, and lies in every
+    /// cone of less than a quarter turn that holds them. The first control point is the
+    /// curve's point at `from` itself and has no direction. The axis halves the angle between
+    /// the directions to the nearest and the farthest control point, the two extremes of a
+    /// steady bend. `None` as [`Curve::tangent_cone`].
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    fn chord_cone(&self, from: f64, to: f64) -> Result<Option<ChordCone>> {
+        let (a, b) = (from.min(to), from.max(to));
+        if !(a.is_finite() && b.is_finite() && a < b) {
+            return Ok(None);
+        }
+        let Some(form) = form(self) else {
+            return Ok(None);
+        };
+        let Some(pieces) = control_pieces(&form, a, b)? else {
+            return Ok(None);
+        };
+        let rounding = pieces.iter().fold(0.0_f64, |m, (_, e)| m.max(*e)) * 3.0_f64.sqrt();
+        let mut points: Vec<Vec3> = pieces.into_iter().flat_map(|(points, _)| points).collect();
+        if to < from {
+            points.reverse();
+        }
+        let (Some((&start, rest)), Some(&end)) = (points.split_first(), points.last()) else {
+            return Ok(None);
+        };
+        // each direction with the angle its points' rounding may turn it by
+        let mut directions = Vec::new();
+        for &q in rest {
+            let d = q - start;
+            let len = d.length();
+            if len.is_nan() || len <= 2.0 * rounding {
+                return Ok(None);
+            }
+            directions.push((d / len, det::asin((2.0 * rounding / len).min(1.0))));
+        }
+        let (Some((near, _)), Some((far, _))) = (directions.first(), directions.last()) else {
+            return Ok(None);
+        };
+        let sum = *near + *far;
+        let length = sum.length();
+        // (two directions a third of a turn apart or more)
+        if length.is_nan() || length <= 1.0 {
+            return Ok(None);
+        }
+        let axis = sum / length;
+        let half_angle = directions.iter().fold(0.0_f64, |m, (d, own)| {
+            m.max((angle(axis, *d) + own) * (1.0 + gamma(8)) + gamma(8))
+        });
+        Ok(
+            (half_angle < 0.5 * std::f64::consts::PI).then_some(ChordCone {
+                axis,
+                half_angle,
+                start,
+                end,
+                rounding,
+            }),
+        )
     }
 
     /// How far this curve strays from the line through `p` along `along` (a tangent of the
@@ -1886,6 +2781,119 @@ mod tests {
         assert_eq!(reach(0.0), None);
     }
 
+    /// A line that cuts a shallow cap of depth `d` off a circle of radius 0.08 crosses it twice,
+    /// `2 h` apart, `h = sqrt(2 r d - d^2)` (tangency-labs/solidcraft#32231). Going from a
+    /// crossing towards the other, the circle is `sqrt(r^2 - (h - x)^2) - (r - d)` off the line
+    /// at `x`: with the tolerance for that distance, `x` is how far the crossing is truly known, so
+    /// the reach is at least that; and it is short of `h` by more than the tolerance, so that the
+    /// regions of the two crossings, `2 h` apart, are proved apart, either curve the edge. A cap no
+    /// deeper than the tolerance leaves the line within it from one crossing to the other: no
+    /// reach. Nor is there one where the crossing is at the circle's seam, past which the
+    /// chords do not look.
+    #[test]
+    fn a_line_cutting_a_shallow_cap_off_a_circle_has_a_reach_short_of_the_other_crossing() {
+        let k = Kernel::default();
+        let (r, tol) = (0.08_f64, 1e-5_f64);
+        // `turn`: from the circle's seam to the cap's middle
+        let reach = |d: f64, turn: f64| {
+            let h = (2.0 * r * d - d * d).sqrt();
+            let (sin, cos) = det::sin_cos(turn);
+            let (out, along) = (Vec3::new(cos, sin, 0.0), Vec3::new(-sin, cos, 0.0));
+            let circle = ellipse(&k, Point3::new(0.0, 0.0, 0.0), r, r);
+            let foot = out * (r - d);
+            let line = Curve::from(Line::from_points(
+                foot - along * 0.17,
+                foot + along * 0.17,
+                3,
+            ));
+            [h, -h].map(|x| {
+                let p = foot + along * x;
+                let (t, s) = (at(&k, &circle, p), at(&k, &line, p));
+                [
+                    circle
+                        .crossing_reach_by_chords(&k, t, &line, s, p, tol)
+                        .unwrap(),
+                    line.crossing_reach_by_chords(&k, s, &circle, t, p, tol)
+                        .unwrap(),
+                ]
+            })
+        };
+        for d in [1.8e-5, 2e-5, 2.2e-5, 3e-5, 5e-5, 1e-4, 5e-4] {
+            let h = (2.0 * r * d - d * d).sqrt();
+            let known = h - (r * r - (r - d + tol) * (r - d + tol)).sqrt();
+            for turn in [2.0, 2.7, 4.0] {
+                for found in reach(d, turn).into_iter().flatten() {
+                    let found = found.unwrap_or_else(|| panic!("cap {d}, turn {turn}: none"));
+                    assert!(
+                        (known..h - tol).contains(&found),
+                        "cap {d}, turn {turn}: {found} not in {known} to {h}"
+                    );
+                }
+            }
+        }
+        for d in [2e-6, 0.99e-5] {
+            assert_eq!(reach(d, 2.0), [[None; 2]; 2], "cap {d}");
+        }
+        // the crossing at the seam
+        let d = 2e-5;
+        let turn = det::atan2((2.0 * r * d - d * d).sqrt(), r - d);
+        assert_eq!(reach(d, turn)[1], [None; 2]);
+    }
+
+    /// A circle biting past a line by more than `2 * tol` (where the symmetric `4^n`
+    /// tangent-cone window still has a dead zone up to ~`2.67 * tol`) gets a certified reach
+    /// strictly less than half the chord in both directions, while a bite at or below
+    /// `2 * tol` (`xsect_tol`) returns `None` on the full circle so grazing contacts stay
+    /// merged. When the circle's domain is restricted to the inside-face side of the crossing
+    /// (`crossing_reach_within`), even `bite = 2 * tol` certifies its tight one-sided reach.
+    #[test]
+    fn a_shallow_arc_biting_past_tolerance_has_a_certified_crossing_reach() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let r = 0.05;
+        for (bite, expect_some) in [
+            (0.5e-5, false),
+            (1.5e-5, false),
+            (2.0e-5, false),
+            (2.05e-5, true),
+            (2.2e-5, true),
+            (2.5e-5, true),
+        ] {
+            let cx = 0.03 + r - bite;
+            let circle = ellipse(&k, Point3::new(cx, 0.2, 0.03), r, r);
+            let line = Curve::from(Line::from_points(
+                Point3::new(0.03, 0.03, 0.03),
+                Point3::new(0.03, 0.37, 0.03),
+                3,
+            ));
+            let dy = (r * r - (r - bite) * (r - bite)).sqrt();
+            let p = Point3::new(0.03, 0.2 + dy, 0.03);
+            let t = at(&k, &circle, p);
+            let s = at(&k, &line, p);
+            let reach_cl = circle.crossing_reach(&k, t, &line, s, p, tol).unwrap();
+            let reach_lc = line.crossing_reach(&k, s, &circle, t, p, tol).unwrap();
+            if expect_some {
+                let r_cl = reach_cl.unwrap_or_else(|| panic!("bite={bite:e}: circle->line None"));
+                let r_lc = reach_lc.unwrap_or_else(|| panic!("bite={bite:e}: line->circle None"));
+                assert!(r_cl < dy, "bite={bite:e}: r_cl={r_cl:e} >= dy={dy:e}");
+                assert!(r_lc < dy, "bite={bite:e}: r_lc={r_lc:e} >= dy={dy:e}");
+            } else {
+                assert_eq!(reach_cl, None, "bite={bite:e}: circle->line must be None");
+                assert_eq!(reach_lc, None, "bite={bite:e}: line->circle must be None");
+            }
+            if (bite - 2.0e-5).abs() < 1e-12 {
+                // Restricted to the inside-face side `[0, t]`: proves tight reach `< dy`.
+                let dom = circle.natural_interval();
+                let inside = Extent1d::from_min_max(dom.min(), t);
+                let r_in = circle
+                    .crossing_reach_within(&k, t, &line, s, p, tol, Some(inside))
+                    .unwrap()
+                    .expect("inside-face domain should certify reach at bite=2e-5");
+                assert!(r_in < dy, "r_in={r_in:e} >= dy={dy:e}");
+            }
+        }
+    }
+
     /// A unit circle strays from its tangent line at its top by `1 - cos a` at the angle
     /// `a` from it: over a reach of 1e-3 the stray enclosed is at least the 5e-7 of the
     /// circle's points there (the point at 5e-4 rad is 1.25e-7 off, which a stray of zero
@@ -2559,5 +3567,111 @@ mod tests {
                 "observing a real flag spends no geometry fuel"
             );
         }
+    }
+
+    #[test]
+    fn piece_ball_prep_matches_curve_piece_ball_bit_for_bit() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::nurbs::math::CPoint;
+
+        // 1. Rational circle (Ellipse): 4 quadratic spans, subdivide 4 levels deep.
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Point3::new(1.5, -2.5, 3.0),
+                Vec3::new(3.0, 4.0, 0.0).unitize().unwrap(),
+                Vec3::new(-4.0, 3.0, 0.0).unitize().unwrap(),
+                Extent1d::from_min_max(0.0, 360.0),
+                2.5,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        // 2. Cubic polynomial B-spline with multiple spans.
+        let cubic = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                3,
+                8,
+                5,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 2.0, 0.5, 1.0),
+                    CPoint::new(2.0, -1.0, 1.0, 1.0),
+                    CPoint::new(3.0, 1.5, -0.5, 1.0),
+                    CPoint::new(4.0, 0.0, 0.25, 1.0),
+                    CPoint::new(5.0, 2.0, 1.5, 1.0),
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        // 3. Bounded Line.
+        let line = Curve::from(Line::from_points(
+            Point3::new(-1.0, 2.0, 3.0),
+            Point3::new(4.0, -5.0, 6.0),
+            3,
+        ));
+
+        for curve in [&circle, &cubic, &line] {
+            let ivl = curve.natural_interval();
+            let mut prep = PieceBallPrep::of(curve, ivl.min(), ivl.max())
+                .unwrap()
+                .expect("prep succeeds");
+            let mut stack = prep.initial_pieces();
+            assert!(!stack.is_empty());
+            let mut checked = 0usize;
+            while let Some((x, y, idx)) = stack.pop() {
+                let fast = prep.piece_ball(idx, x, y).unwrap();
+                let ref_ball = curve.piece_ball(x, y).unwrap();
+                match (fast, ref_ball) {
+                    (Some((fc, fr)), Some((rc, rr))) => {
+                        assert_eq!(fc.x.to_bits(), rc.x.to_bits());
+                        assert_eq!(fc.y.to_bits(), rc.y.to_bits());
+                        assert_eq!(fc.z.to_bits(), rc.z.to_bits());
+                        assert_eq!(fr.to_bits(), rr.to_bits());
+                    }
+                    (None, None) => {}
+                    other => panic!("mismatch on [{x}, {y}]: {other:?}"),
+                }
+                checked += 1;
+                if y - x > 0.125 * (ivl.max() - ivl.min()) {
+                    let mid = 0.5 * (x + y);
+                    stack.push((mid, y, idx));
+                    stack.push((x, mid, idx));
+                }
+            }
+            assert!(checked >= 4);
+        }
+
+        // 4. Disconnected C^{-1} spline (full-multiplicity interior knot with jump): both return None.
+        let jump = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                1,
+                5,
+                3,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                    CPoint::new(2.0, 1.0, 0.0, 1.0),
+                    CPoint::new(3.0, 1.0, 0.0, 1.0),
+                ],
+                &[0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let mut prep = PieceBallPrep::of(&jump, 0.0, 1.0).unwrap().unwrap();
+        for (x, y, idx) in prep.initial_pieces() {
+            assert_eq!(
+                prep.piece_ball(idx, x, y).unwrap(),
+                jump.piece_ball(x, y).unwrap()
+            );
+            assert_eq!(prep.piece_ball(idx, x, y).unwrap(), None);
+        }
+
+        // 5. Unloaded span entries stay compact (no inline `Span` array reserved per span).
+        assert!(size_of::<SpanState>() <= 16);
     }
 }

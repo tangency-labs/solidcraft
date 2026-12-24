@@ -522,6 +522,56 @@ pub struct Release {
     pub assets: Vec<Asset>,
     /// Answered by the organization's update feed (policy `UpdateFeedUrl`), not by GitHub.
     pub from_feed: bool,
+    /// The notes in the interface language, from the release's `release-notes.<lang>.md` asset
+    /// (#7575). None when the release has no such asset for the language the check ran in.
+    pub translated_notes: Option<TranslatedNotes>,
+    /// The translated notes' download met GitHub's rate limit, which asked to wait this many
+    /// seconds. The release itself came, and the window shows its English notes.
+    pub notes_retry_after_s: Option<u64>,
+}
+
+/// Release notes in one interface language.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranslatedNotes {
+    /// The interface language the notes were fetched for (a catalog id such as `pt-BR`).
+    pub language: String,
+    /// The notes (Markdown).
+    pub notes: String,
+}
+
+/// English needs no translated notes: the release's own notes are English.
+fn is_english(language: &str) -> bool {
+    language == "en" || language.starts_with("en-")
+}
+
+/// The release assets that may hold the notes in `language`, most specific first: `pt-BR` looks
+/// for `release-notes.pt-BR.md`, then `release-notes.pt.md`. English, and anything that isn't a
+/// language tag, looks for none.
+pub fn translated_notes_assets(language: &str) -> Vec<String> {
+    let tag = !language.is_empty()
+        && language.len() <= 35
+        && language.split('-').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()));
+    if !tag || is_english(language) {
+        return Vec::new();
+    }
+    let mut names = vec![format!("release-notes.{language}.md")];
+    if let Some((base, _)) = language.split_once('-') {
+        names.push(format!("release-notes.{base}.md"));
+    }
+    names
+}
+
+/// Cut notes longer than [`MAX_NOTES`] at a character boundary and mark the cut.
+fn bound_notes(mut notes: String) -> String {
+    if notes.len() > MAX_NOTES {
+        let mut cut = MAX_NOTES;
+        while !notes.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        notes.truncate(cut);
+        notes.push_str("\n\n…");
+    }
+    notes
 }
 
 impl Release {
@@ -557,15 +607,7 @@ impl Release {
         if parse_version(&tag).is_none() {
             return Err(FetchError::Failed(format!("the latest release's tag `{}` isn't a version", tag.chars().take(40).collect::<String>())));
         }
-        let mut notes = s("body");
-        if notes.len() > MAX_NOTES {
-            let mut cut = MAX_NOTES;
-            while !notes.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            notes.truncate(cut);
-            notes.push_str("\n\n…");
-        }
+        let notes = bound_notes(s("body"));
         let page = Some(s("html_url")).filter(|u| ours(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
         let assets = v
             .get("assets")
@@ -586,7 +628,46 @@ impl Release {
             page,
             assets,
             from_feed: false,
+            translated_notes: None,
+            notes_retry_after_s: None,
         })
+    }
+
+    /// Fetch the notes in `language` when the release lists an asset for it
+    /// ([`translated_notes_assets`]). English, and a release without such an asset, ask nothing
+    /// more. A failed or unusable download leaves the English notes: the check itself succeeded.
+    pub fn fetch_translated_notes(&mut self, language: &str, get: &HttpGet) {
+        let names = translated_notes_assets(language);
+        let Some(asset) = names.iter().find_map(|name| self.assets.iter().find(|a| &a.name == name)) else { return };
+        if asset.size > MAX_RELEASE_BYTES as u64 {
+            log::info!("update check: {} is too large; the notes stay in English", asset.name);
+            return;
+        }
+        let bytes = match get(&asset.url) {
+            Err(FetchError::RateLimited { retry_after_s }) => {
+                log::info!("update check: {} met GitHub's rate limit; the notes stay in English", asset.name);
+                self.notes_retry_after_s = Some(retry_after_s);
+                return;
+            }
+            other => other,
+        };
+        let notes = bytes.map_err(|e| e.to_string()).and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()));
+        match notes {
+            Ok(notes) if !notes.trim().is_empty() => {
+                self.translated_notes = Some(TranslatedNotes { language: language.to_string(), notes: bound_notes(notes) })
+            }
+            Ok(_) => log::info!("update check: {} is empty; the notes stay in English", asset.name),
+            Err(e) => log::info!("update check: {} failed ({e}); the notes stay in English", asset.name),
+        }
+    }
+
+    /// The notes to show in `language`, and whether to say that they are English only: the
+    /// translated notes when they were fetched for `language`, else the release's own notes.
+    pub fn notes_in(&self, language: &str) -> (&str, bool) {
+        match &self.translated_notes {
+            Some(t) if t.language == language => (&t.notes, false),
+            _ => (&self.notes, !is_english(language) && !self.notes.trim().is_empty()),
+        }
     }
 
     /// The version without the `v`.
@@ -669,15 +750,19 @@ impl Memo {
 
     /// [`Memo::checked`] with `interval_s` after a success; a failure and a rate limit wait as before.
     pub fn checked_every(&mut self, now: f64, result: &Result<Release, FetchError>, interval_s: f64) {
+        let wait = |retry_after_s: u64| (retry_after_s as f64).clamp(60.0, CHECK_INTERVAL_S);
         self.last_check = now;
         self.next_check = now
             + match result {
-                Ok(_) => interval_s,
+                Ok(release) => release.notes_retry_after_s.map_or(interval_s, |s| interval_s.max(wait(s))),
                 Err(FetchError::Failed(_)) => RETRY_AFTER_FAILURE_S,
-                Err(FetchError::RateLimited { retry_after_s }) => (*retry_after_s as f64).clamp(60.0, CHECK_INTERVAL_S),
+                Err(FetchError::RateLimited { retry_after_s }) => wait(*retry_after_s),
             };
-        if let Err(FetchError::RateLimited { .. }) = result {
-            self.rate_limited_until = self.next_check;
+        match result {
+            Err(FetchError::RateLimited { retry_after_s }) => self.rate_limited_until = now + wait(*retry_after_s),
+            // The release came, but its translated notes met the rate limit: honour it too.
+            Ok(Release { notes_retry_after_s: Some(s), .. }) => self.rate_limited_until = now + wait(*s),
+            _ => {}
         }
     }
 }
@@ -733,6 +818,12 @@ pub struct Updater {
     launch: Option<(PathBuf, Vec<String>)>,
     /// The host should drop process-local graphics fallback overrides for this restart.
     graphics_restart: bool,
+    /// The program to start once the other SolidCraft programs are closed ([`hand_off`]).
+    pending: Option<(PathBuf, Vec<String>)>,
+    /// Closing them, in the background: what still runs afterwards.
+    closing: Option<Receiver<Vec<others::Other>>>,
+    /// Still running after closing: the update waits for them, and the Update window says so.
+    pub blocked: Vec<others::Other>,
 }
 
 impl Updater {
@@ -754,7 +845,7 @@ impl Updater {
 /// The Update button shows.
 pub fn offered(app: &SolveApp) -> Option<&Release> {
     let r = app.updater.release.as_ref()?;
-    app.preferences.update.offers(r, current_version(), unix_now()).then_some(r)
+    (approved(r, app.policy.update_max_version()) && app.preferences.update.offers(r, current_version(), unix_now())).then_some(r)
 }
 
 /// Checks may run here: a release build with the host's HTTP client, or a test feed, unless the
@@ -773,6 +864,10 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     poll_install(app);
+    poll_closing(app);
+    if app.updater.closing.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     // Quitting to restart or install was cancelled (a "save changes?" answered Cancel).
     if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
         app.updater.launch = None;
@@ -783,6 +878,20 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             install::clean_up_after_update(std::env::current_exe().ok().as_deref());
+            // Only the Windows relaunch writes the installer's exit code; elsewhere the shared
+            // temporary folder is not read at all (another user could put a FIFO there).
+            #[cfg(windows)]
+            if let Some(why) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| install::take_install_result(&install::install_result_file(&exe), &exe))
+                .and_then(install::not_installed)
+            {
+                let message = match why {
+                    install::NotInstalled::InstallerBusy => tr!("update.not_installed_busy").to_string(),
+                    install::NotInstalled::Failed(code) => tr!("update.not_installed", code = &code.to_string()).to_string(),
+                };
+                app.set_status(message, true);
+            }
             if std::env::var("SOLIDCRAFT_UPDATE_CHECK").is_ok_and(|v| v == "0") {
                 app.updater.off = true;
                 return;
@@ -857,6 +966,42 @@ fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&s
     Release::parse(&body)
 }
 
+/// An absent policy preserves the existing offer rules.
+fn approved(release: &Release, cap: Option<&semver::Version>) -> bool {
+    cap.is_none_or(|cap| parse_version(&release.tag).is_some_and(|v| v.cmp_precedence(cap).is_le()))
+}
+
+fn fetch_approved(feed: Option<&Path>, http: Option<&HttpGet>, url: Option<&str>, cap: Option<&semver::Version>) -> Result<Release, FetchError> {
+    let latest = fetch_latest(feed, http, url)?;
+    if !approved(&latest, cap)
+        && feed.is_none()
+        && url.is_none()
+        && let (Some(get), Some(cap)) = (http, cap)
+    {
+        let tag_url = format!("https://api.github.com/repos/tangency-labs/solidcraft/releases/tags/v{cap}");
+        match get(&tag_url).and_then(|body| Release::parse(&body)) {
+            Ok(release) if approved(&release, Some(cap)) => return Ok(release),
+            Err(e @ FetchError::RateLimited { .. }) => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(latest)
+}
+
+fn approval_notice(app: &SolveApp) -> Option<String> {
+    let cap = app.policy.update_max_version()?;
+    let release = app.updater.release.as_ref()?;
+    if approved(release, Some(cap)) {
+        return None;
+    }
+    Some(tr!("update.approved_up_to", version = &cap.to_string()))
+}
+
+/// Shared by the bar's measurement and renderer.
+pub(crate) fn pill_text(app: &SolveApp) -> Option<String> {
+    approval_notice(app).or_else(|| offered(app).map(|release| tr!("update.button_version", version = release.version())))
+}
+
 fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     let (tx, rx) = std::sync::mpsc::channel();
     app.updater.status = Status::Checking;
@@ -864,7 +1009,16 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     let feed = app.updater.feed.clone();
     let http = app.services.http_get.clone();
     let feed_url = app.policy.update_feed_url().map(str::to_string);
-    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref());
+    let cap = app.policy.update_max_version().cloned();
+    // The worker has no language scope: carry the interface language to it.
+    let language = solidcraft_ui_text::effective_language(&app.preferences.language);
+    let fetch = move || -> Result<Release, FetchError> {
+        let mut release = fetch_approved(feed.as_deref(), http.as_ref(), feed_url.as_deref(), cap.as_ref())?;
+        if let Some(get) = &http {
+            release.fetch_translated_notes(language, get);
+        }
+        Ok(release)
+    };
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -911,7 +1065,10 @@ fn poll(app: &mut SolveApp) {
             // Quit and update action still opens that older prepared image (#18844).
             if app.updater.job.is_none()
                 && !matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(_))))
-                && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag))
+                && app.updater.release.as_ref().is_none_or(|known| {
+                    !is_newer(&known.tag, &release.tag)
+                        || (!approved(known, app.policy.update_max_version()) && approved(&release, app.policy.update_max_version()))
+                })
             {
                 app.updater.release = Some(release);
             }
@@ -958,6 +1115,10 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     if app.updater.job.is_some() {
         return;
     }
+    if !approved(&release, app.policy.update_max_version()) || !is_newer(&release.tag, current_version()) {
+        return;
+    }
+    let cap = app.policy.update_max_version().cloned();
     let kind = app.updater.kind().clone();
     let feed = app.updater.feed.clone();
     let feed_url = app.policy.update_feed_url().map(str::to_string);
@@ -969,7 +1130,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     {
         let ctx = ctx.clone();
         let staging = std::env::temp_dir().join("solidcraft-update");
-        let net = install::Net { get, download, feed, feed_url };
+        let net = install::Net { get, download, feed, feed_url, cap };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
             let _ = tx.send(result);
@@ -982,7 +1143,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (ctx, tx, release, method, get, download, kind, feed, feed_url);
+        let _ = (ctx, tx, release, method, get, download, kind, feed, feed_url, cap);
         app.updater.job = None;
     }
 }
@@ -1009,13 +1170,12 @@ fn poll_install(app: &mut SolveApp) {
         Ok(install::Outcome::Installer(program, args)) => {
             // The installer replaces this program: start it once SolidCraft has closed. On
             // Windows the installer is followed by the new version (see install::relaunch_after).
-            app.updater.launch = Some(match std::env::current_exe() {
+            let launch = match std::env::current_exe() {
                 #[cfg(windows)]
-                Ok(exe) => install::relaunch_after(program, args, &exe),
+                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file(&exe)),
                 _ => (program.clone(), args.clone()),
-            });
-            app.updater.graphics_restart = false;
-            crate::documents::request_quit(app);
+            };
+            hand_off(app, launch);
         }
         // A verified macOS disk image waits for an explicit Quit and update action.
         // Starting Finder while the old app is running makes dragging the new bundle fail.
@@ -1037,10 +1197,78 @@ pub fn quit_and_open_dmg(app: &mut SolveApp) {
             app.updater.installed = None;
             return;
         }
-        app.updater.launch = Some(install::open_dmg_after_exit(dmg, std::process::id()));
+        let launch = install::open_dmg_after_exit(dmg, std::process::id());
+        hand_off(app, launch);
+    }
+}
+
+/// Hand over to the installer or the disk image (`launch`, started as SolidCraft exits), once no
+/// other SolidCraft program runs from the installation it replaces (#33082, #30745, #22835): MCP
+/// servers that AI apps keep running are closed first, in the background; another SolidCraft
+/// window stops the update until the user closes it or chooses Close them and update.
+fn hand_off(app: &mut SolveApp, launch: (PathBuf, Vec<String>)) {
+    app.updater.pending = Some(launch);
+    close_others(app, false);
+}
+
+/// Close the other programs (the windows too when `windows`), then go on with the hand-off.
+fn close_others(app: &mut SolveApp, windows: bool) {
+    if app.updater.closing.is_some() || app.updater.pending.is_none() {
+        return;
+    }
+    app.updater.blocked.clear();
+    let exe = std::env::current_exe().ok();
+    let root = exe.as_deref().and_then(|exe| others::installation(&install::method(app.updater.kind(), Some(exe))?, exe));
+    let Some(root) = root else {
+        // Nothing here holds the installation's files (an AppImage, a portable folder, a test).
+        finish_hand_off(app);
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("update-close-others".into()).spawn(move || {
+        let found = others::find(&solidcraft_engine::io::processes::list(), std::process::id(), &root);
+        let still = if found.is_empty() { found } else { others::close(&found, windows, &others::system()) };
+        let _ = tx.send(still);
+    });
+    match spawned {
+        Ok(_) => app.updater.closing = Some(rx),
+        Err(e) => {
+            // Without the check, the update goes on as before: the installer closes what it can.
+            log::warn!("update: cannot look for other SolidCraft programs: {e}");
+            finish_hand_off(app);
+        }
+    }
+}
+
+fn poll_closing(app: &mut SolveApp) {
+    let Some(rx) = &app.updater.closing else { return };
+    let still = match rx.try_recv() {
+        Ok(still) => still,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Vec::new(),
+    };
+    app.updater.closing = None;
+    if still.is_empty() {
+        finish_hand_off(app);
+    } else {
+        log::info!("update: waiting for other SolidCraft programs: {}", others::describe(&still));
+        app.updater.blocked = still;
+        app.updater.open = true;
+    }
+}
+
+/// Quit (asking about unsaved designs) and start the pending installer or disk image.
+fn finish_hand_off(app: &mut SolveApp) {
+    if let Some(launch) = app.updater.pending.take() {
+        app.updater.launch = Some(launch);
         app.updater.graphics_restart = false;
         crate::documents::request_quit(app);
     }
+}
+
+/// Close them and update: ask the other SolidCraft windows to close too, then go on.
+pub fn close_others_and_update(app: &mut SolveApp) {
+    close_others(app, true);
 }
 
 /// Restart now: close (asking about unsaved designs), then start the new version.
@@ -1117,6 +1345,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let managed = app.updater.managed_by().map(str::to_string);
     let arch = std::env::consts::ARCH;
     let t = Tokens::get();
+    let language = solidcraft_ui_text::effective_language(&app.preferences.language);
     let one_click = install.is_some() && !matches!(app.updater.installed, Some(Err(_)));
     let downloading = app.updater.job.is_some();
     let state = match &app.updater.installed {
@@ -1134,7 +1363,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         _ => tr!("update.download"),
     };
     let download = if kind.system_managed() { tr!("update.release_page") } else { tr!("update.download") };
+    // Other SolidCraft programs from this installation being closed, or still open (#33082).
+    let closing = app.updater.closing.is_some();
+    let blocked = (!app.updater.blocked.is_empty()).then(|| others::describe(&app.updater.blocked));
+    // Where windows are not asked to close (macOS, Linux), the user closes them: the card says
+    // so, and its button waits for them.
+    let user_closes = !others::ASKS_WINDOWS && app.updater.blocked.iter().any(|o| o.role == others::Role::Window);
+    let handing_off = matches!(state, State::Started | State::ReadyDmg);
     let (ok, cancel, apply) = match state {
+        _ if handing_off && closing => ("", tr!("ui.close"), None),
+        _ if handing_off && blocked.is_some() && user_closes => (tr!("update.update_when_closed"), tr!("ui.close"), None),
+        _ if handing_off && blocked.is_some() => (tr!("update.close_others_and_update"), tr!("ui.close"), None),
         State::Downloading => ("", tr!("ui.cancel"), None),
         State::Restart => (tr!("update.restart"), tr!("update.restart_later"), None),
         State::ReadyDmg => (tr!("update.quit_and_update"), tr!("ui.close"), None),
@@ -1149,13 +1388,20 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Window::new(id, "update", tr!("update.title")).cards(1.7).actions(ok, cancel, apply).wrap_actions().show(ctx, true, |ui| {
             ui_kit::text(ui, &tr!("update.available", version = release.version()), ui_kit::Text::Report("available", false));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
+            if let Some(message) = approval_notice(app) {
+                ui_kit::text(ui, &message, ui_kit::Text::Note("approval"));
+            }
+            let (notes, english_only) = release.notes_in(language);
+            if english_only {
+                ui_kit::text(ui, tr!("update.notes_english_only"), ui_kit::Text::Note("notes_english_only"));
+            }
             ui_kit::list_frame(ui, "release_notes", |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-                    if release.notes.trim().is_empty() {
+                    if notes.trim().is_empty() {
                         ui_kit::text(ui, tr!("update.no_notes"), ui_kit::Text::Note("no_notes"));
                     } else {
-                        markdown(ui, &release.notes, &t);
+                        markdown(ui, notes, &t);
                     }
                 });
             });
@@ -1209,6 +1455,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 _ => {}
             }
+            if handing_off && closing {
+                ui_kit::text(ui, tr!("update.closing_others"), ui_kit::Text::Note("closing_others"));
+            } else if let Some(what) = blocked.as_deref().filter(|_| handing_off) {
+                let said =
+                    if user_closes { tr!("update.others_running_close_yourself", what = what) } else { tr!("update.others_running", what = what) };
+                ui_kit::text(ui, &said, ui_kit::Text::Report("others_running", true));
+            }
             // With a one-click install the footer's main action installs; the download stays one click away.
             if state == State::Offer && one_click {
                 also_download = ui_kit::button(ui, download, ui_kit::Button::Normal).clicked();
@@ -1223,6 +1476,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         (State::Offer, ui_kit::Action::Apply) => Some("skip"),
         (State::Offer, ui_kit::Action::Cancel) => Some("later"),
         (State::Offer, _) if also_download => Some("download"),
+        (State::Started | State::ReadyDmg, ui_kit::Action::Ok) if blocked.is_some() => Some("close_others"),
         (State::Restart, ui_kit::Action::Ok) => Some("restart"),
         (State::ReadyDmg, ui_kit::Action::Ok) => Some("quit_dmg"),
         (State::Restart | State::ReadyDmg | State::Started, ui_kit::Action::Cancel) => Some("close"),
@@ -1247,6 +1501,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Some("install") => start_install(app, ctx),
         Some("restart") => restart(app),
         Some("quit_dmg") => quit_and_open_dmg(app),
+        Some("close_others") => close_others_and_update(app),
         Some("close") => app.updater.open = false,
         Some("cancel_download") => {
             // Drop the job from the UI at once so Cancel leaves "Downloading" immediately; the
@@ -1262,8 +1517,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Manual checks also have a visible result when no update can be offered.
-fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
-    let (message, warning) = if app.policy.mandatory.check_for_updates() == Some(false) {
+fn check_status_message(app: &mut SolveApp) -> (String, bool) {
+    if app.policy.mandatory.check_for_updates() == Some(false) {
         (tr!("policy.updates_off").to_string(), false)
     } else if !available(app) {
         (tr!("update.check_unavailable").to_string(), false)
@@ -1274,11 +1529,18 @@ fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
             Status::Failed(error) => (tr!("update.failed", error = error), true),
             Status::Idle => (tr!("update.check_unavailable").to_string(), false),
         }
-    };
+    }
+}
+
+fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
+    let (message, warning) = check_status_message(app);
     let id = egui::Id::unique("sc_update");
     let (closed, action) =
         ui_kit::Window::new(id, "update", tr!("update.check_for_updates")).cards(1.7).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
             ui_kit::text(ui, &message, ui_kit::Text::Report("check_status", warning));
+            if let Some(notice) = approval_notice(app) {
+                ui_kit::text(ui, &notice, ui_kit::Text::Note("approval"));
+            }
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
         });
     if let Some(area) = ctx.memory(|m| m.area_rect(id)) {
@@ -1359,7 +1621,10 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(mut set) => {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(false, |ui| {
-                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set);
+                    // Switched off by the organization nothing is looked for, asked or not: the tip
+                    // says that, not what the setting would do.
+                    let tip = if set { tr!("update.check_automatically_tip") } else { solidcraft_ui_text::tr_by_id("policy.updates_off") };
+                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set).backing_on_disabled_hover_text(tip);
                     crate::scenario::publish_target("prefs:check_updates", check.rect);
                 });
                 ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
@@ -1367,7 +1632,10 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         None => {
             ui.add_enabled_ui(can, |ui| {
-                let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates);
+                // Disabled where this build cannot look for updates: the help shows then too.
+                let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates)
+                    .backing_on_hover_text(tr!("update.check_automatically_tip"))
+                    .backing_on_disabled_hover_text(tr!("update.check_automatically_tip"));
                 crate::scenario::publish_target("prefs:check_updates", check.rect);
             });
         }
@@ -1382,7 +1650,11 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// The newer version found, if any (offered or skipped).
 fn offered_or_newer(app: &SolveApp) -> Option<String> {
-    app.updater.release.as_ref().filter(|r| is_newer(&r.tag, current_version())).map(|r| r.version().to_string())
+    app.updater
+        .release
+        .as_ref()
+        .filter(|r| approved(r, app.policy.update_max_version()) && is_newer(&r.tag, current_version()))
+        .map(|r| r.version().to_string())
 }
 
 // ---- release notes ----------------------------------------------------------------------------
@@ -1672,6 +1944,7 @@ fn show_markdown_blocks(ui: &mut egui::Ui, blocks: &[Block], t: &Tokens, inline_
 }
 
 pub mod install;
+pub mod others;
 
 #[cfg(test)]
 mod install_tests;

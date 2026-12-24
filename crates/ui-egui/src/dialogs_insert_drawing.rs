@@ -59,6 +59,8 @@ pub struct Place {
     pub(crate) destination: Destination,
     pub x: f64,
     pub y: f64,
+    /// How far the 3D import's heights are moved up (mm), as X and Y move it across.
+    pub z: f64,
     pub scale: f64,
     /// Degrees, counter-clockwise.
     pub angle: f64,
@@ -90,6 +92,9 @@ pub struct Place {
     /// The drawing comes in as one group (`sketch.insert_svg`'s `group`): its curves keep their
     /// shape about an origin at the placed point, its axis along the angle.
     pub group: bool,
+    /// The file was dropped on the window, not picked: while it is placed, another drop is refused
+    /// (`SolveApp::drop_paths`). It stays with the window when the design's work is put aside.
+    pub(crate) dropped: bool,
 }
 
 impl Place {
@@ -120,6 +125,8 @@ pub struct InsertRead {
     /// The sketch being edited and the design the picker ran in: the window opens only for them.
     sketch: Option<u64>,
     session: u64,
+    /// The file was dropped on the window (see [`Place::dropped`]).
+    pub(crate) dropped: bool,
 }
 
 impl InsertRead {
@@ -128,6 +135,19 @@ impl InsertRead {
     pub fn cancel(&mut self) {
         self.cancelled = true;
         self.progress.cancel();
+    }
+}
+
+/// The file a drop is placing, while it is read for its placement window or placed in the window
+/// shown: another drop is refused meanwhile (`SolveApp::drop_paths`). A read cancelled from the
+/// operations panel opens no window, so it refuses nothing while its worker finishes.
+pub(crate) fn dropped_placing(app: &SolveApp) -> Option<&str> {
+    if let Some(read) = app.insert_read.as_ref().filter(|read| read.dropped && !read.cancelled) {
+        return Some(&read.path);
+    }
+    match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::InsertDrawing(p)) if p.dropped => Some(&p.path),
+        _ => None,
     }
 }
 
@@ -152,6 +172,7 @@ pub(crate) fn start_open(app: &mut SolveApp, path: String) {
 }
 
 fn start_read(app: &mut SolveApp, command: &str, path: String, destination: Destination) {
+    let dropped = app.starting_drop;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut copy = app.session.scratch();
@@ -188,11 +209,12 @@ fn start_read(app: &mut SolveApp, command: &str, path: String, destination: Dest
                 progress,
                 sketch,
                 session,
+                dropped,
             });
             return;
         }
     }
-    read_here(app, command, path, destination);
+    read_here(app, command, path, destination, dropped);
 }
 
 /// Takes up a read that finished: opens the window on the file's size, or drops the answer when
@@ -232,26 +254,26 @@ pub fn tick(app: &mut SolveApp) {
         }
     }
     let bounds = job.ok();
-    open_with_bounds(app, &read.command, read.path, read.destination, bounds.as_ref());
+    open_with_bounds(app, &read.command, read.path, read.destination, bounds.as_ref(), read.dropped);
 }
 
 #[cfg(test)]
 fn open(app: &mut SolveApp, command: &str, path: String) {
-    read_here(app, command, path, Destination::Insert);
+    read_here(app, command, path, Destination::Insert, false);
 }
 
 /// Open the placement for `path` after reading it synchronously when no worker is available.
-fn read_here(app: &mut SolveApp, command: &str, path: String, destination: Destination) {
+fn read_here(app: &mut SolveApp, command: &str, path: String, destination: Destination, dropped: bool) {
     let bounds = app
         .session
         .execute("sketch.drawing_bounds", &json!({"path": path, "format": if command.ends_with("dxf") { "dxf" } else { "svg" }, "fit": true}))
         .ok();
-    open_with_bounds(app, command, path, destination, bounds.as_ref());
+    open_with_bounds(app, command, path, destination, bounds.as_ref(), dropped);
 }
 
 /// The placement window for `path`, with what `sketch.drawing_bounds` answered (`None`: the file
 /// could not be read, and the window opens without a size).
-fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination: Destination, bounds: Option<&Value>) {
+fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination: Destination, bounds: Option<&Value>, dropped: bool) {
     let (natural, middle, _edges, auto_value) = measured(bounds);
     // Auto is on when the drawing needs simplifying to fit: the engine's smallest distance that
     // does (measured on the drawing, so it means the same at any scale).
@@ -263,6 +285,7 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination
         destination,
         x: 0.0,
         y: 0.0,
+        z: 0.0,
         scale: 1.0,
         angle: 0.0,
         natural,
@@ -278,6 +301,7 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination
         },
         group: false,
         three_d: false,
+        dropped,
     };
     if matches!(destination, Destination::Open { .. }) {
         app.home.open = false;
@@ -381,6 +405,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
         number("dialog:insert:x", "X", &mut p.x, -1e9..=1e9, 0.5, " mm", true),
         number("dialog:insert:y", "Y", &mut p.y, -1e9..=1e9, 0.5, " mm", true),
     ];
+    if p.three_d {
+        fields.push(number("dialog:insert:z", "Z", &mut p.z, -1e9..=1e9, 0.5, " mm", true));
+    }
     let measured = p.dpi == p.measured_dpi;
     let svg = !p.command.ends_with("dxf");
     if svg {
@@ -499,6 +526,8 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         if let Some(map) = params.as_object_mut() {
             map.remove("group");
             map.remove("three_d");
+            // Only a 3D import reads it, and the preview is flat: Z alone must not start another run.
+            map.remove("at_z");
         }
     }
 }
@@ -522,7 +551,7 @@ pub(crate) fn apply_open(app: &mut SolveApp, p: &Place) -> Result<(), String> {
 }
 
 fn params(p: &Place) -> Result<serde_json::Map<String, Value>, String> {
-    if !(p.x.is_finite() && p.y.is_finite()) {
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return Err("the position must be a number".into());
     }
     if !(p.scale.is_finite() && p.scale > 1e-9 && p.scale <= MAX_SCALE) {
@@ -541,6 +570,7 @@ fn params(p: &Place) -> Result<serde_json::Map<String, Value>, String> {
     if p.three_d && p.command.ends_with("dxf") {
         // The 3D lines come in as drawn and ungrouped: neither option applies.
         params.insert("three_d".into(), json!(true));
+        params.insert("at_z".into(), json!(p.z));
         params.remove("simplify");
     }
     if !p.command.ends_with("dxf") && p.dpi != DEFAULT_DPI {
@@ -701,6 +731,7 @@ mod tests {
             path: "x.svg".into(),
             x: 5.0,
             y: -3.0,
+            z: 0.0,
             scale: 2.0,
             angle: 90.0,
             natural: Some((20.0, 10.0)),
@@ -711,6 +742,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         };
@@ -749,6 +781,7 @@ mod tests {
             path: "x.svg".into(),
             x: 5.0,
             y: -3.0,
+            z: 0.0,
             scale: 2.0,
             angle: 90.0,
             natural: None,
@@ -759,6 +792,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         };
@@ -1076,14 +1110,20 @@ mod tests {
         let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the placement is open") };
         assert!(!p.three_d, "it opens off");
         assert!(commands(p).unwrap()[0].1.get("three_d").is_none(), "and asks for no 3D import");
+        assert!(handle_at("dialog:insert:z").is_none(), "a flat import has no Z field");
         h.step(&json!({"click": {"handle": "dialog:insert:three_d"}})).unwrap();
         h.frames(2);
         let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("still open") };
         assert!(p.three_d, "the box is ticked");
+        assert!(handle_at("dialog:insert:z").is_some(), "Keep Z offers a Z field");
+        let mut with_z = p.clone();
+        with_z.z = -1978.0;
+        assert_eq!(commands(&with_z).unwrap()[0].1["at_z"], json!(-1978.0));
         let mut shown = commands(&p).unwrap();
         assert_eq!(shown[0].1["three_d"], json!(true));
         preview_placement(&p, &mut shown);
         assert!(shown[0].1.get("three_d").is_none(), "the preview is a flat view: {}", shown[0].1);
+        assert!(shown[0].1.get("at_z").is_none(), "and Z alone does not change it: {}", shown[0].1);
         // An SVG has no Z: no box.
         h.step(&json!({"key": "Escape"})).unwrap();
         open(&mut h.app, "sketch.insert_svg", svg_file("no-keep-z.svg"));
@@ -1224,6 +1264,7 @@ mod tests {
             path: "a.svg".into(),
             x: 0.0,
             y: 0.0,
+            z: 0.0,
             scale: 1.0,
             angle: 0.0,
             natural: None,
@@ -1236,6 +1277,7 @@ mod tests {
             align: Align::Middle,
             group: false,
             three_d: false,
+            dropped: false,
         };
         assert!(commands(&svg).unwrap()[0].1.get("dpi").is_none(), "96 dpi is what the command does without one");
         assert_eq!(commands(&Place { dpi: 72.0, ..svg.clone() }).unwrap()[0].1["dpi"], json!(72.0));
@@ -1291,6 +1333,7 @@ mod tests {
             path: "x.svg".into(),
             x: 0.0,
             y: 0.0,
+            z: 0.0,
             scale: 0.0,
             angle: 0.0,
             natural: None,
@@ -1303,6 +1346,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
         };
         assert!(commands(&bad).is_err());
         h.step(&json!({"key": "Escape"})).unwrap();
