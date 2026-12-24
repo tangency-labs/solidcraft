@@ -1206,6 +1206,8 @@ fn edge_picks_at_a_corner_are_refused() {
     }
 }
 
+mod web_cut_from_arch_saved;
+
 /// Edge picks on bodies apart: one pick keeps its body on the feature (the model has two), and
 /// picks on both keep none, each found where it lies.
 #[test]
@@ -2466,6 +2468,7 @@ mod drafted_off_xy_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
@@ -2474,6 +2477,7 @@ mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
+mod foot_round_second_try;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_corner_intersect_saved;
@@ -2499,6 +2503,7 @@ mod leaning_loft_shell_saved;
 mod leg_foot_cut_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_ring;
+mod loft_round_rims_import_saved;
 mod loft_spacing;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
@@ -2513,9 +2518,11 @@ mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
 mod offset_flanged_plate;
+mod offset_flat_past_round_saved;
 mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
@@ -2541,9 +2548,11 @@ mod robustness;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
+mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
+mod rounds_in_turns_left_sharp_saved;
 mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_beside_a_slight_turn;
@@ -8260,6 +8269,40 @@ fn split_body_by_a_plane_that_does_not_cut_the_body_says_the_body_is_on_one_side
     assert_eq!(s.world_state().unwrap().bodies.len(), 2);
     run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}));
     assert_eq!(s.world_state().unwrap().bodies.len(), 3);
+}
+
+/// #36418: the corner of a bore lies on a chamfer's cone, so the part has no thickness along
+/// that arc. A plane through it away from the axis pinches the cut face to a point, which the
+/// kernel's check refuses; the refusal names the point. The plane through the axis builds.
+#[test]
+fn split_body_through_a_wall_of_no_thickness_says_where() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 78, "height": 78, "center": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[78, 0, 78]], "distance": 22, "body": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 75, "height": 59, "center": [0, 0, 0], "operation": "new", "body_name": "T"}));
+    let keep = json!({"length": 200, "width": 200, "height": 100, "corner": [-100, -140, -1], "operation": "new", "body_name": "K"});
+    run(&mut s, "solid.box", keep);
+    run(&mut s, "solid.combine", json!({"target": "T", "tools": ["K"], "operation": "cut"}));
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+    // The chamfer cone has radius 78 - (z - 56) = 134 - z, so 75 at z = 59: the bore's top
+    // corner. The plane x = 7 meets that arc at y = sqrt(75^2 - 7^2) = sqrt(5576) = 74.6726.
+    let split = |x: f64| json!({"body": "P", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+    let e = s.execute("solid.split_body", &split(7.0)).unwrap_err().to_string();
+    assert!(e.contains("`P` has no thickness, at (7, 74.673, 59) mm"), "{e}");
+    assert_eq!(s.world_state().unwrap().bodies.len(), 1);
+    // The cylinder (78, 78 tall), less the chamfer's ring (a right triangle of legs 22 turned
+    // about the axis at its centroid, 78 - 22/3), less the bore: the part of the 75 circle past
+    // y = 60 (75^2 acos(60/75) - 60 * 45), 59 tall. The plane x = 0 halves it.
+    let ring = 2.0 * std::f64::consts::PI * (78.0 - 22.0 / 3.0) * (22.0 * 22.0 / 2.0);
+    let bore = (75.0 * 75.0 * 0.8_f64.det_acos() - 60.0 * 45.0) * 59.0;
+    let whole = std::f64::consts::PI * 78.0 * 78.0 * 78.0 - ring - bore;
+    run(&mut s, "solid.split_body", split(0.0));
+    let st = s.world_state().unwrap();
+    assert_eq!(st.bodies.len(), 2);
+    for b in &st.bodies {
+        let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+        assert!(rel(v, whole / 2.0) < 1e-6, "{}: {v}", b.name);
+    }
 }
 
 /// A cap: a plate, a skirt round its edge and a tube through a hole in the plate.

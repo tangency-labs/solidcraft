@@ -669,7 +669,7 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// Those of [`super::reach::carries_round`].
-    pub fn find_carries_round(&mut self, kernel: &Kernel, original: &Brep) -> Result<()> {
+    pub fn find_carries_round(&mut self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
         Ok(())
     }

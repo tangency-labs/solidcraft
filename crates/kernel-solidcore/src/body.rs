@@ -357,6 +357,9 @@ pub struct Body {
     pub(crate) face_sources: Option<std::sync::Arc<Vec<Option<FaceSource>>>>,
     /// Sticky transient veto: authored face boundaries must survive later rebuilds.
     pub(crate) regularization_protected: bool,
+    /// The axes of the cylinders, cones, spheres and tori Offset Face extended beside the faces it
+    /// moved to make this body ([`crate::extended_rounds`]); any other operation drops it, and it is not saved.
+    pub(crate) rounds_extended: Option<std::sync::Arc<Vec<([f64; 3], [f64; 3])>>>,
     /// Exact history of the operation that made this body, relative to that operation's
     /// operands; `None` when the operation does not report one.
     pub(crate) history: Option<std::sync::Arc<crate::history::History>>,
@@ -1146,6 +1149,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: false,
+            rounds_extended: None,
             history: None,
             display_of: None,
             meshes: None,
@@ -2502,9 +2506,17 @@ impl Body {
         }
         solidcraft_smlib::start();
         let fast = self.unchecked_faces();
-        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
-            .map(|form| Some(std::sync::Arc::new(form)))
-            .map_err(|e| log::debug!("no form for this look: {e}"))
+        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
+            Ok(form) => Ok(Some(std::sync::Arc::new(form))),
+            Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
+                log::debug!("no form for this look: {e}");
+                Err(())
+            }
+            Err(e) => {
+                log::debug!("no form for this look: {e}");
+                if self.ops.refuse(OpsRefusal::of(&e)).is_some() { Ok(None) } else { Err(()) }
+            }
+        }
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -3388,6 +3400,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: None,
             // A move keeps every face and edge where it was: one history for every placement.
             history: Some(self.kept_identity()),
             display_of,
@@ -3438,6 +3451,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: None,
             history: Some(self.kept_identity()),
             display_of,
             meshes: None,
@@ -6360,8 +6374,14 @@ impl Body {
         out
     }
 
-    /// [`Body::validity`]'s fault of volume: one that is not positive, or not measured.
+    /// [`Body::validity`]'s fault of volume: one that is not positive, or not measured. A body
+    /// whose face shells all close round nothing (a closed surface: no material region) has none:
+    /// it holds no volume by what it is, which a curved one's measure says, 0, and a flat one's
+    /// faceted sum would not.
     fn volume_fault(&self) -> Option<String> {
+        if self.material_region_count() == 0 && self.shell_count() > 0 && self.topology().open_face_shells().is_empty() {
+            return None;
+        }
         match self.validated_volume() {
             Ok(volume) if volume.is_finite() && volume > 0.0 => None,
             Ok(volume) => Some(format!("volume {volume}")),
