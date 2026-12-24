@@ -571,6 +571,10 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter
         hovered = Some(markers.len());
         markers.push(m);
     }
+    // The same for one held already: it stays shown until it is let go.
+    if let Some(g) = k.drag.filter(|g| !markers.contains(&g.from)) {
+        markers.push(g.from);
+    }
     let id = egui::Id::unique("sc_tspline_fill_rim_drag");
     let (drag, moved, escaped) = tspline_rim::drag(ui, proj, id, &markers, &rim, k.drag, hovered);
     // Where a plain click would mark the rim: the rim point under the pointer, off the markers.
