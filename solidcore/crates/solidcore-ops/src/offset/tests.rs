@@ -9400,7 +9400,7 @@ fn every_other_offset_refusal_says_why_and_where() {
         (
             O::LoopGapOpen {
                 face: None,
-                beside: Some(solidcore::FaceId::from_index(9)),
+                beside: Some(FaceId::from_index(9)),
                 off: 2e-3,
                 tolerance: 3e-4,
             },
