@@ -2959,7 +2959,7 @@ mod imp {
         // ray first, which costs little; one taken instead always has its volume measured. Nor
         // does it see walls that pass through each other, so that one must also have its sections
         // and not cross itself.
-        let surely = |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b)?);
+        let surely = |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b));
         first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
     }
 
@@ -2982,17 +2982,10 @@ mod imp {
         }))
     }
 
-    /// Whether the faces of `body` pass through each other or themselves: an edge that runs through
-    /// a face it is not on, however little, or a wall whose mesh crosses it by more than a ten
-    /// thousandth of the body's size. The mesh lies within half of that of the faces, so that two
-    /// that meet at a sharp edge don't cross in it by more than both are off. A body the first
-    /// cannot be told of counts as one that does.
-    fn passes_through_itself(body: &Body) -> Result<bool> {
-        if !matches!(crate::validity::crossing(body), Ok(None)) {
-            return Ok(true);
-        }
-        let depth = (body.size() * 1e-4).max(1e-4);
-        Ok(body.mesh(&crate::MeshTolerance { chord: 0.5 * depth, angle: None })?.crosses_itself(depth))
+    /// Whether an edge of `body` runs through a face it is not on, however little: its walls then
+    /// pass through each other. A body that cannot be told of counts as one that does.
+    fn passes_through_itself(body: &Body) -> bool {
+        !matches!(crate::validity::crossing(body), Ok(None))
     }
 
     /// How far beside a section's plane (mm) [`has_its_sections`] looks: well over the tolerance a

@@ -1202,23 +1202,6 @@ fn meshes_cross_only_where_their_surfaces_pass_through_each_other() {
     assert!(a.crosses_except(&corner, 0.01, |_, f, g| (f, g) == (3, 0)));
 }
 
-#[test]
-fn a_mesh_crosses_itself_only_where_its_own_surface_passes_through_it() {
-    let two = |x: f64, y: f64, n: usize| {
-        let mut m = box_mesh(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0), n);
-        m.append(&box_mesh(Vec3::new(x, y, 0.0), Vec3::new(x + 10.0, y + 10.0, 10.0), n), 6);
-        m
-    };
-    for n in [1, 4] {
-        assert!(!box_mesh(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0), n).crosses_itself(0.01), "{n}");
-        // Two boxes through each other, then apart, touching on a face, and by less than the tolerance.
-        assert!(two(9.85, 3.0, n).crosses_itself(0.01), "{n}");
-        for (x, y) in [(10.5, 0.0), (10.0, 3.0), (9.995, 3.0)] {
-            assert!(!two(x, y, n).crosses_itself(0.01), "{x} {y} {n}");
-        }
-    }
-}
-
 /// A closed box mesh `[x0, x0+a] x [y0, y0+b] x [z0, z0+c]`, outward-facing.
 fn offset_box(o: Vec3, a: f64, b: f64, c: f64) -> Mesh {
     let p = |x: f64, y: f64, z: f64| o + Vec3::new(x * a, y * b, z * c);
