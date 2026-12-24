@@ -648,6 +648,15 @@ impl crate::Feature {
         self.remap_references(ids, names, bodies, parameters, PlacementRemap::Clone(placements), frozen_body_imports, frozen_faces)
     }
 
+    /// [`Feature::copy_places`] for a copy of this feature whose sources have the ids `ids` gives them.
+    pub fn copy_places_with(&self, ids: &BTreeMap<u64, u64>) -> Vec<Vec<crate::CopyLevel>> {
+        let mut places = self.copy_places.clone();
+        for level in places.iter_mut().flatten() {
+            level.0 = crate::FeatureId(ids.get(&level.0.0).copied().unwrap_or(level.0.0));
+        }
+        places
+    }
+
     /// Remap references within the current design. Occurrence paths keep
     /// naming the same placements because no component is copied.
     pub fn remap_references_in_place(
@@ -765,6 +774,7 @@ impl crate::Feature {
         // Typed feature references are remapped once here. The geometry pass handles
         // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
+        self.copy_places = self.copy_places_with(ids);
         for n in &mut self.body_names {
             mapped_name(n, bodies);
         }

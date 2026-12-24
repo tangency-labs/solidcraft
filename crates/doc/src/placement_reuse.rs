@@ -1500,6 +1500,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         closed_surface_models,
         pattern_names_in_order,
         pattern_names_by_place,
+        copy_places,
         made_component,
         link_faces,
         link_threads,
@@ -1533,6 +1534,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads

@@ -23,7 +23,8 @@ Every other flat face is attached by its exact history name (a `lineage` certifi
 has one: the persistent name the kernel's face history gives it, which says what made the face
 and follows it through every later feature. That covers a Cut's walls and floor
 (`F5:side:l1`, `F5:top`), a chamfer face (`F7:blend(…)`), each copy a pattern or mirror makes
-(`F4:top@F6.2`: the seed's face and the copy's instance), a side wall a Join merged from two
+(`F4:top@F6.2`: the seed's face and the copy's number, which its place in the pattern keeps
+when a count changes), a side wall a Join merged from two
 features (named after the first, answering to the other), the pieces a later feature split
 a face into (all pieces of one name on one oriented plane are that face), the face Split Body
 cuts with a plane (`F4:section` on each part: a construction plane, a sketch line or a plane given
