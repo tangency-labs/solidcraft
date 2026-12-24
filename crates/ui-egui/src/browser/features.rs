@@ -671,7 +671,7 @@ fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: ObjectId, keyed: bool)
         }
         return;
     }
-    app.tree.picked_joints.clear();
+    crate::browser::let_go_of_picks(app);
     app.tree.picked_timeline_groups.clear();
     app.tree.picked_timeline_groups.push(folder);
     let _ = app.run("select.clear", json!({}));
