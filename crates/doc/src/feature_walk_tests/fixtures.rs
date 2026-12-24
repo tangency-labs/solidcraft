@@ -204,6 +204,15 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             h["hardware"] = json!({"kind": "stud", "thread": "M3", "length": "hole.hardware_length", "part": "stud.m3"});
             h
         }),
+        // A thread clearance (#32585) is walked after the inputs a build before it knew.
+        ("hole_thread_clearance", {
+            let mut h = hole(json!({"type": "simple"}));
+            h["thread"] = json!("M6");
+            h["modeled"] = json!(true);
+            h["thread_depth"] = json!("hole.thread_depth");
+            h["thread_clearance"] = json!("hole.thread_clearance");
+            h
+        }),
         ("thread", json!({"type": "thread", "face": o, "length": "thread.length"})),
         // A clearance (#4087) is walked after the chamfer inputs: names and `dN` parameters go by
         // position, so the inputs a build before it knew keep theirs.

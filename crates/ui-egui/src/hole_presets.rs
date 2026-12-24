@@ -369,6 +369,8 @@ impl Preset {
         };
         opts.thread_depth = self.thread_options.depth.clone().unwrap_or_else(|| crate::dialogs::HoleOpts::default().thread_depth);
         opts.modeled = self.thread_options.modeled;
+        // A preset holds no thread clearance: one typed before it is not the preset's.
+        opts.thread_clearance.clear();
         opts.drill.clone_from(&self.thread_options.drill);
         opts.ease_out = match self.thread_options.ease_out.as_deref() {
             None => crate::dialogs_thread::Ease::default(),

@@ -7750,3 +7750,107 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     assert_eq!(reply["thread"]["designation"], "M20");
     assert_eq!(s.model.state().threads.len(), 1);
 }
+
+/// A 20 x 20 x 10 plate with a through hole at its middle from the top, as `solid.hole` reads
+/// `extra` besides the position and direction.
+fn plate_with_hole(extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Part"}));
+    let mut hole = json!({"position": [10, 10, 10], "direction": [0, 0, -1]});
+    for (key, value) in extra.as_object().unwrap() {
+        hole[key.as_str()] = value.clone();
+    }
+    run(&mut s, "solid.hole", hole);
+    s
+}
+
+/// The errors and warnings of a design's features.
+fn problems(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).cloned()).collect()
+}
+
+/// #32585: a modelled tapped hole takes the Thread command's clearance (#4087) as
+/// `thread_clearance` (`clearance` is a bolt size there). An M6 hole's crests, D1 = 6 - 1.082532
+/// (ISO 724), and its roots at the major diameter both move out by it, so a 0.2 mm clearance
+/// leaves a wall of 5.317 and a root of 6.4 mm: the same solid as a 5 mm hole threaded by
+/// `solid.thread` with that clearance. `inspect.holes` and a drawing's callout still read M6.
+#[test]
+fn a_modelled_tapped_holes_thread_clearance_moves_its_whole_profile() {
+    let c = 0.2;
+    let mut s = plate_with_hole(json!({"thread": "M6", "modeled": true, "thread_clearance": c}));
+    assert!(problems(&s).is_empty(), "{:?}", problems(&s));
+    assert!(s.model.state().body("Part").unwrap().body.validity().is_empty());
+    let crest = 6.0 - 1.082532 + 2.0 * c;
+    let (wall, root) = (across_crests(&s, "Part"), over_crests(&s, "Part"));
+    assert!((wall - crest).abs() < 1e-3, "the wall is {wall} mm across, not {crest}");
+    assert!((root - 6.4).abs() < 1e-3, "the root is {root} mm across, not 6.4");
+
+    let mut by_thread = plate_with_hole(json!({"diameter": 5}));
+    run(&mut by_thread, "solid.thread", json!({"face": [12.5, 10, 5], "from": [10, 10, 10], "designation": "M6", "modeled": true, "clearance": c}));
+    let (hole, thread) = (exact_volume(&s, "Part"), exact_volume(&by_thread, "Part"));
+    assert!((hole - thread).abs() < 1e-6 * thread, "the hole leaves {hole} mm3, the Thread command {thread}");
+
+    let holes = run(&mut s, "inspect.holes", json!({}));
+    let read = &holes["holes"][0];
+    assert!(read["thread"]["designation"] == "M6" && read["thread"]["modeled"] == true, "{holes}");
+    assert!((read["diameter"].as_f64().unwrap() - crest).abs() < 1e-3, "{holes}");
+    let id = s.doc.features.last().unwrap().id;
+    let callout = run(&mut s, "drawing.hole_callout", json!({"feature": id}));
+    assert_eq!(callout["status"], "resolved", "{callout}");
+    assert_eq!(callout["callout"]["thread"], "M6", "{callout}");
+    // Class 6H alone also sets the wall wider than the 5 mm drill: its callout resolves too.
+    let mut classed = plate_with_hole(json!({"thread": "M6", "modeled": true, "thread_class": "6H"}));
+    let id = classed.doc.features.last().unwrap().id;
+    let callout = run(&mut classed, "drawing.hole_callout", json!({"feature": id}));
+    assert_eq!(callout["status"], "resolved", "{callout}");
+}
+
+/// #32585: the clearance is refused where `solid.thread` refuses it: as deep as the teeth,
+/// negative, on a cosmetic thread and on a taper pipe thread, the design left as it was.
+#[test]
+fn a_tapped_holes_thread_clearance_is_refused_as_a_threads_is() {
+    for (hole, says) in [
+        (json!({"thread": "M6", "modeled": true, "thread_clearance": 0.6}), "as deep as"),
+        (json!({"thread": "M6", "modeled": true, "thread_clearance": -0.1}), solidcraft_doc::THREAD_CLEARANCE_NEGATIVE),
+        (json!({"thread": "M6", "thread_clearance": 0.2}), solidcraft_doc::THREAD_CLEARANCE_COSMETIC),
+        (json!({"thread": "Rc 1/2", "modeled": true, "thread_clearance": 0.2}), solidcraft_doc::THREAD_CLEARANCE_TAPER),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Part"}));
+        let saved = s.doc.to_json();
+        let mut ask = hole.clone();
+        ask["position"] = json!([20, 20, 20]);
+        ask["direction"] = json!([0, 0, -1]);
+        let e = s.execute("solid.hole", &ask).map(|r| r.to_string()).expect_err(&hole.to_string()).to_string();
+        assert!(e.contains(says), "{hole}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{hole}");
+    }
+}
+
+/// #32585 and #28931: two M6 holes whose axes cross, both with a 0.2 mm thread clearance, are
+/// both drilled at the moved crest and threaded.
+#[test]
+fn crossing_tapped_holes_with_a_thread_clearance_are_both_threaded() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+    for (position, direction, depth, thread_depth) in
+        [([40.0, 10.0, 11.5], [-1.0, 0.0, 0.0], 25.0, 22.0), ([30.0, 10.0, 20.0], [0.0, 0.0, -1.0], 11.5, 8.0)]
+    {
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": position, "direction": direction, "thread": "M6", "depth": depth, "thread_depth": thread_depth,
+                "modeled": true, "type": "drilled", "thread_clearance": 0.2}),
+        );
+    }
+    assert!(problems(&s).is_empty(), "{:?}", problems(&s));
+    let state = s.model.state();
+    assert!(state.body("Block").unwrap().body.validity().is_empty());
+    let threaded: Vec<usize> = state.modelled_threads.values().map(Vec::len).collect();
+    assert!(threaded.len() == 2 && threaded.iter().all(|&n| n > 0), "{threaded:?}");
+    drop(state);
+    let holes = run(&mut s, "inspect.holes", json!({}));
+    let crest = 6.0 - 1.082532 + 0.4;
+    let across: Vec<f64> = holes["holes"].as_array().unwrap().iter().filter_map(|h| h["diameter"].as_f64()).collect();
+    assert!(!across.is_empty() && across.iter().all(|d| (d - crest).abs() < 1e-3), "{holes}");
+}

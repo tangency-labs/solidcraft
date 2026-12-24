@@ -21612,12 +21612,22 @@ fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, sa
 /// to the radius of a hole it crosses, as a second tapped hole across the first one does: the two
 /// walls' crossing curve pinches there, and the move would change their faces (#28931). The
 /// thread is then planned on the wall at size, which meets a drill point a little lower than the
-/// drilled wall did when it is narrower, higher when it is wider. `None`, and the hole drilled at its drill, for a cosmetic
+/// drilled wall did when it is narrower, higher when it is wider. A thread clearance (#32585) widens
+/// the bore by it, radially, where its thread sets the wall. `None`, and the hole drilled at its drill, for a cosmetic
 /// thread, one kept as drawn, one of an older design (`drilled_then_sized`), a taper or pipe
 /// thread (its hole keeps its drill), and a drill the thread does not fit or whose size the thread
 /// service does not give: the thread refuses those, as before.
 fn tapped_bore(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, diameter: &crate::Expr) -> Option<f64> {
-    let FeatureKind::Hole { thread: Some(source), modeled: true, face_as_drawn: false, drilled_then_sized: false, thread_class, .. } = &f.kind else {
+    let FeatureKind::Hole {
+        thread: Some(source),
+        modeled: true,
+        face_as_drawn: false,
+        drilled_then_sized: false,
+        thread_class,
+        thread_clearance,
+        ..
+    } = &f.kind
+    else {
         return None;
     };
     let thread = crate::tapped_thread(&doc.eval_thread_designation(source, vals)).ok()?;
@@ -21632,7 +21642,26 @@ fn tapped_bore(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, diam
         return None;
     }
     let crest = thread.modelled_crest_diameter(true, thread_class.as_deref()).ok()?;
-    (crest.is_finite() && crest > 0.0).then_some(crest / 2.0)
+    let clearance = thread::clearance_of(vals, thread_clearance.as_deref(), true).ok()?;
+    (crest.is_finite() && crest > 0.0).then_some(crest / 2.0 + clearance)
+}
+
+/// A tapped hole's thread clearance (#32585), refused where a Thread's is ([`thread::check_clearance`]).
+/// It is checked for the whole feature, before anything is cut or threaded, so that no pattern copy
+/// is left unthreaded for it.
+fn hole_clearance(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature) -> Result<f64> {
+    let FeatureKind::Hole { thread: source, thread_clearance, thread_class, modeled, face_as_drawn, .. } = &f.kind else {
+        return Ok(0.0);
+    };
+    let clearance = thread::clearance_of(vals, thread_clearance.as_deref(), *modeled)?;
+    if clearance > 0.0
+        && let Some(source) = source
+    {
+        let tapped = crate::tapped_thread(&doc.eval_thread_designation(source, vals)).map_err(DocError::Invalid)?;
+        let groove = if *face_as_drawn { tapped.groove(true) } else { tapped.modelled_groove(true, thread_class.as_deref()) };
+        thread::check_clearance(&tapped, &groove.map_err(DocError::Invalid)?, clearance)?;
+    }
+    Ok(clearance)
 }
 
 /// The cutting tools of a hole feature at every spot, each with its exact geometry when it is a
@@ -34067,6 +34096,7 @@ fn hole_threads(
         return Ok(0);
     };
     let continuous_flanks = !*half_turn_flanks;
+    let clearance = hole_clearance(doc, vals, src)?;
     // The size the thread comes to now: a text parameter or expression evaluated, a designation
     // as written.
     let evaluated = doc.eval_thread_designation(d, vals);
@@ -34121,6 +34151,7 @@ fn hole_threads(
             tapped: true,
             hand: *hand,
             face_as_drawn,
+            clearance,
             ..Default::default()
         };
         if *modeled {
@@ -37032,6 +37063,7 @@ fn eval_feature_kind(
             if thread_depth.is_some_and(|d| !d.is_finite() || d <= 0.0) {
                 return Err(DocError::Invalid("thread depth must be finite and positive".into()));
             }
+            hole_clearance(doc, vals, f)?;
             if *position_in_component && thread.is_some() && hole_targets(st, f).iter().any(|b| tool_frame(&b.name).is_some()) {
                 return Err(DocError::Invalid("a free-position tapped hole needs its targets in the hole's component frame".into()));
             }

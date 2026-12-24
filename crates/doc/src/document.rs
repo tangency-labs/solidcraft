@@ -2078,6 +2078,13 @@ pub enum FeatureKind {
         /// hole of an older design).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clearance: Option<HoleClearance>,
+        /// A modelled tapped thread's clearance, radial (#32585): the hole is drilled and its
+        /// groove cut this much further into the material, as `solid.thread`'s `clearance` moves a
+        /// Thread's (#4087), so a printed bolt fits. None or 0: none. Named apart from
+        /// `clearance`, which is a bolt size here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Thread clearance")]
+        thread_clearance: Option<Expr>,
     },
     /// A thread on a cylindrical face. Cosmetic by default (no geometry change; drawn and
     /// exported as an annotation); `modeled` cuts the groove between its teeth into the face,

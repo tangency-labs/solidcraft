@@ -1,0 +1,13 @@
+{
+  "en": { "ui.hole_thread_clearance": "Thread clearance" },
+  "ar": { "ui.hole_thread_clearance": "خلوص السن اللولبي" },
+  "he": { "ui.hole_thread_clearance": "מרווח תבריג" },
+  "ja": { "ui.hole_thread_clearance": "ねじのすきま" },
+  "zh": { "ui.hole_thread_clearance": "螺纹间隙" },
+  "de": { "ui.hole_thread_clearance": "Gewindespiel" },
+  "ko": { "ui.hole_thread_clearance": "나사 여유 간격" },
+  "es": { "ui.hole_thread_clearance": "Holgura de la rosca" },
+  "fr": { "ui.hole_thread_clearance": "Jeu du filetage" },
+  "it": { "ui.hole_thread_clearance": "Gioco del filetto" },
+  "vi": { "ui.hole_thread_clearance": "Khe hở ren" }
+}

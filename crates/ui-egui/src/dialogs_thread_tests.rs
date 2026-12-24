@@ -2056,6 +2056,71 @@ fn the_thread_and_hole_dialogs_offer_camera_filter() {
     assert!(hole.widget("51.2 mm").is_some(), "ISO 2306 drill 51.2 mm for M52x0.75");
 }
 
+/// A tapped hole's dialog on the top of a 20 mm plate, an M6 size chosen.
+fn tapped_hole_dialog() -> Harness {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index: 5, point: Vec3::new(10.0, 10.0, 10.0) }];
+    h.app.dialog = crate::dialogs::Dialog::for_command(&h.app, "solid.hole");
+    h.frames(3);
+    choose(&mut h, "Hole Tap Type", "Tapped");
+    choose_listed(&mut h, "Size", "M6");
+    h
+}
+
+/// #32585: a modelled tapped hole has a Thread clearance row, sent as `thread_clearance`, saved
+/// with the hole and shown again when it is edited; a hole made without it saves no such field.
+#[test]
+fn a_modelled_tapped_holes_dialog_takes_a_thread_clearance() {
+    let row = "dialog:row:ui.hole_thread_clearance";
+    let mut h = tapped_hole_dialog();
+    assert!(scenario::rect_of(row).is_none(), "a cosmetic thread cuts nothing a clearance could move");
+    click(&mut h, &["dialog:Modeled"]);
+    assert!(shown("ui.hole_thread_clearance"), "a modelled tapped hole takes a clearance");
+    assert!(params(&h).get("thread_clearance").is_none(), "an empty row is left out");
+    choose(&mut h, "Hole Tap Type", "Simple");
+    assert!(scenario::rect_of(row).is_none(), "a simple hole has no thread");
+    choose(&mut h, "Hole Tap Type", "Tapped");
+
+    type_in(&mut h, "ui.hole_thread_clearance", "0.2");
+    assert_eq!(params(&h)["thread_clearance"], "0.2", "a bare number is in the design's unit");
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let saved: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    assert_eq!(saved["features"].as_array().unwrap().last().unwrap()["thread_clearance"], "0.2");
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert_eq!(params(&h)["params"]["thread_clearance"], "0.2", "the saved clearance comes back");
+
+    let mut plain = tapped_hole_dialog();
+    click(&mut plain, &["dialog:Modeled"]);
+    let d = plain.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut plain.app, &d).unwrap();
+    let saved = plain.app.session.doc.to_json();
+    assert!(!saved.contains("thread_clearance"), "{saved}");
+    let id = plain.app.session.doc.features.last().unwrap().id;
+    plain.app.edit_feature(id);
+    plain.frames(3);
+    let d = plain.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut plain.app, &d).unwrap();
+    assert_eq!(plain.app.session.doc.to_json(), saved, "OK on an edit without a clearance changes nothing");
+}
+
+/// #32585: the Hole dialog's thread clearance is a length, so a bare number in an inch design is
+/// inches.
+#[test]
+fn a_tapped_holes_thread_clearance_typed_in_an_inch_design_is_inches() {
+    let mut h = tapped_hole_dialog();
+    h.app.run("document.units", json!({ "units": "in" })).unwrap();
+    h.frames(2);
+    click(&mut h, &["dialog:Modeled"]);
+    type_in(&mut h, "ui.hole_thread_clearance", "0.01");
+    assert_eq!(params(&h)["thread_clearance"], "0.01 in");
+}
+
 /// Picking the saved thread size already picked brings its rows back after a failed row edit
 /// (#6134 review): with `Ten` picked, the Diameter row is given an unknown parameter, which leaves
 /// the designation as it was; picking `Ten` again must put `10 mm` back in the row. Before the fix

@@ -302,6 +302,13 @@ hole_hardware
     Depth = hole.depth (Length)
     Hardware length = hole.hardware_length (Length)
   expressions: hole.diameter, hole.depth, hole.hardware_length, 0, 0, 1
+hole_thread_clearance
+  inputs:
+    Diameter = hole.diameter (Length)
+    Depth = hole.depth (Length)
+    Thread depth = hole.thread_depth (Length)
+    Thread clearance = hole.thread_clearance (Length)
+  expressions: hole.diameter, hole.depth, hole.thread_depth, hole.thread_clearance, 0, 0, 1
 thread
   inputs:
     Length = thread.length (Length)

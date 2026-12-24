@@ -407,6 +407,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
             "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a thread the service gives no class (G, Rp, Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; a depth past the wall it reaches threads that whole wall, with a warning); ",
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the hole drilled at the thread's minor diameter (the middle of thread_class's limits, else the basic one), its drill point where the tap drill's is (a taper thread's hole stays at its drill), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
+            "thread_clearance?: length expr (modelled tapped holes, default 0: as solid.thread's `clearance`, the thread's whole profile moves this far into the material, radially, the hole drilled that much wider, so a printed bolt fits; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread; `clearance` is a bolt size here); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
             "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets` or `participants` it is the only body drilled; a list of them that leaves it out is refused); ",
@@ -8531,6 +8532,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if ease_out.is_some() && !modeled {
         return Err(bad(cmd, "`ease_out` is cut only on a modelled thread (`modeled: true`)"));
     }
+    let thread_clearance = thread_clearance_param(s, p, cmd, "thread_clearance", modeled)?;
     if let Some(d) = &thread_depth {
         if thread.is_none() {
             return Err(bad(cmd, "`thread_depth` requires `thread` (a tapped hole)"));
@@ -8956,12 +8958,34 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             hardware,
             far,
             clearance,
+            thread_clearance,
         },
     )?;
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
     Ok(reply)
+}
+
+/// A modelled thread's clearance under `key`: `solid.thread`'s `clearance`, a tapped hole's
+/// `thread_clearance` (#32585).
+fn thread_clearance_param(s: &Session, p: &Value, cmd: &str, key: &str, modeled: bool) -> Result<Option<Expr>> {
+    // A value that is no length is refused, as the strict schema check refuses it; left out or
+    // null, there is no clearance.
+    let clearance = p.get(key).filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, key)).transpose()?;
+    if let Some(c) = &clearance {
+        check_expr(s, c, Kind::Length, cmd, key)?;
+        // as the thread evaluates it: a bare number beside a parameter in the design's unit
+        let value = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), c, Kind::Length)
+            .map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+        if !(value >= 0.0 && value.is_finite()) {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_NEGATIVE));
+        }
+        if value > 0.0 && !modeled {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_COSMETIC));
+        }
+    }
+    Ok(clearance)
 }
 
 const MIN_TIP_ANGLE_DEG: f64 = 0.115;
@@ -10418,21 +10442,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
-    // A value that is no length is refused, as the strict schema check refuses it; left out or
-    // null, there is no clearance.
-    let clearance = p.get("clearance").filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, "clearance")).transpose()?;
-    if let Some(c) = &clearance {
-        check_expr(s, c, Kind::Length, cmd, "clearance")?;
-        // as the thread evaluates it: a bare number beside a parameter in the design's unit
-        let value = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), c, Kind::Length)
-            .map_err(|err| bad(cmd, format!("clearance: {err}")))?;
-        if !(value >= 0.0 && value.is_finite()) {
-            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_NEGATIVE));
-        }
-        if value > 0.0 && !modeled {
-            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_COSMETIC));
-        }
-    }
+    let clearance = thread_clearance_param(s, p, cmd, "clearance", modeled)?;
     let designation_is_none = designation.is_none();
     let continuous_flanks = match p.get("continuous_flanks") {
         None => true,

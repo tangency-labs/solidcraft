@@ -1632,6 +1632,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 // A modelled thread's inner end, towards the bottom, as the thread dialog's.
                 if opts.modeled {
                     enter |= crate::dialogs_thread::end_rows(host, &mut opts.ease_out);
+                    // As the thread dialog's Clearance, so a printed bolt fits (#32585).
+                    enter |= render(host, [Field::expr("thread_clearance", "ui.hole_thread_clearance", &mut opts.thread_clearance, "")]);
                 }
                 crate::dialogs_thread::hole_data_section(host, &app.session.doc, opts);
             }

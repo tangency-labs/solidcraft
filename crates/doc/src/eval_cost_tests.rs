@@ -4893,6 +4893,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         face_as_drawn: false,
         half_turn_flanks: false,
         drilled_then_sized: false,
+        thread_clearance: None,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4991,6 +4992,24 @@ fn a_pattern_of_modelled_tapped_holes_matches_separate_holes() {
     let (patterned_volume, separate_volume) = (volume(&patterned, "Plate"), volume(&separate, "Plate"));
     let scale = patterned_volume.abs().max(separate_volume.abs());
     assert!((patterned_volume - separate_volume).abs() < 1e-6 * scale, "{patterned_volume} vs {separate_volume}");
+}
+
+/// #32585: a modelled tapped hole with a thread clearance is drilled at its moved crest, so its
+/// thread needs no face move (#28931), for one hole and its pattern copies alike.
+#[test]
+fn a_pattern_of_tapped_holes_with_a_thread_clearance_moves_no_face() {
+    let mut doc = tapped_plate();
+    let mut kind = m8_hole(Vec3::new(10.0, 10.0, 10.0), true);
+    if let FeatureKind::Hole { thread_clearance, .. } = &mut kind {
+        *thread_clearance = Some("0.2 mm".into());
+    }
+    let hole = doc.add_feature(kind, None).unwrap();
+    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(model.result(hole).unwrap().error, None);
+    assert_eq!(model.result(pattern).unwrap().error, None);
+    assert_eq!(work.thread_face_moves, 0, "drilled at size, {} face moves", work.thread_face_moves);
 }
 
 /// The tapped plate with a plain 4 mm hole through it at each of [`tapped_spots`].
@@ -5516,6 +5535,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         face_as_drawn: false,
         half_turn_flanks: false,
         drilled_then_sized: false,
+        thread_clearance: None,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -5673,6 +5693,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         face_as_drawn: false,
         half_turn_flanks: false,
         drilled_then_sized: false,
+        thread_clearance: None,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -12262,6 +12283,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 face_as_drawn: false,
                 half_turn_flanks: false,
                 drilled_then_sized: false,
+                thread_clearance: None,
                 far: None,
             },
             Some("ArmHole"),
@@ -15004,6 +15026,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     face_as_drawn: false,
                     half_turn_flanks: false,
                     drilled_then_sized: false,
+                    thread_clearance: None,
                     far: None,
                 },
                 Some("Hole1"),

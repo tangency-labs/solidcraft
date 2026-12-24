@@ -13513,6 +13513,42 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
     }
 }
 
+/// #32585: a pattern of a tapped hole with a thread clearance drills and threads every copy at
+/// the moved crest, M6's D1 = 6 - 1.082532 mm plus twice 0.2 mm; a clearance that comes to as
+/// deep as the thread's teeth fails the design, never leaving copies silently unthreaded.
+#[test]
+fn a_pattern_of_a_tapped_hole_keeps_its_thread_clearance() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.2 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 15, "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 15, 15], "direction": [0, 0, -1], "thread": "M6", "depth": 10, "modeled": true,
+            "thread_clearance": "gap", "name": "Tapped"}),
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Tapped"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "dir2": [0, 1, 0], "count2": 2, "spacing2": 30}),
+    );
+    let problems = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).cloned()).collect::<Vec<_>>();
+    assert!(problems(&s).is_empty(), "{:?}", problems(&s));
+    let crest = 6.0 - 1.082532 + 0.4;
+    let holes = run(&mut s, "inspect.holes", json!({}));
+    let across: Vec<f64> = holes["holes"].as_array().unwrap().iter().filter_map(|h| h["diameter"].as_f64()).collect();
+    assert!(across.len() == 4 && across.iter().all(|d| (d - crest).abs() < 1e-3), "{holes}");
+    let records: Vec<(f64, f64)> =
+        s.model.state().modelled_threads.values().flatten().map(|t| (t.axis_point.x.round(), t.axis_point.y.round())).collect();
+    let mut at = records.clone();
+    at.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    assert_eq!(at, [(15.0, 15.0), (15.0, 45.0), (45.0, 15.0), (45.0, 45.0)], "{records:?}");
+
+    let changed = s.execute("parameters.change", &json!({"name": "gap", "expression": "0.6 mm"}));
+    let failed = problems(&s);
+    assert!(failed.iter().any(|e| e.contains("as deep as")), "{changed:?}: {failed:?}");
+}
+
 /// A 120 x 120 x 10 plate (144000 mm³, 6 faces), the start of the face pattern tests (#32080).
 fn a_face_pattern_plate() -> Session {
     let mut s = Session::default();

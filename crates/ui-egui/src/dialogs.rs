@@ -903,6 +903,9 @@ pub struct HoleOpts {
     pub modeled: bool,
     /// A modelled tapped thread's inner end, towards the bottom: square or a fade.
     pub ease_out: crate::dialogs_thread::Ease,
+    /// A modelled tapped thread's radial clearance, as typed (the command's `thread_clearance`,
+    /// #32585; empty: none).
+    pub thread_clearance: String,
     /// A tapped hole's drill when it is not the thread service's for the size (the command's
     /// `diameter`); none: the service's.
     pub drill: Option<String>,
@@ -955,6 +958,7 @@ impl Default for HoleOpts {
             hand: solidcraft_engine::doc::thread_forms::ThreadHand::Right,
             modeled: false,
             ease_out: crate::dialogs_thread::Ease::default(),
+            thread_clearance: String::new(),
             drill: None,
             thread_class: None,
             drill_overrides: Default::default(),
@@ -13111,6 +13115,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         if let Some(e) = opts.ease_out.param() {
                             params["ease_out"] = e;
                         }
+                        put(&mut params, &[("thread_clearance", opts.thread_clearance.as_str())]);
                     }
                 }
                 match *kind {
@@ -15727,6 +15732,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             hand,
             modeled,
             ease_out,
+            thread_clearance,
             to,
             to_ref,
             references,
@@ -15786,6 +15792,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     opts.hand = *hand;
                     opts.modeled = *modeled;
                     opts.ease_out = crate::dialogs_thread::Ease::of(ease_out);
+                    opts.thread_clearance = thread_clearance.as_ref().map(ToString::to_string).unwrap_or_default();
                     // A drill left to a thread given as a text parameter or expression follows the
                     // size it comes to on rebuild; any other saved drill is the hole's own, even one
                     // equal to the thread service's drill for the size (an older design's d - P
