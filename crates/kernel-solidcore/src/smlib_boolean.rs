@@ -96,17 +96,24 @@ mod smlib {
     }
 
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
-    /// ([`solidcraft_smlib::Brep::refuting_point`], #36862). `None` where none does, or where that
-    /// cannot be told.
+    /// ([`solidcraft_smlib::Brep::refuting_point`], #36862), or the stop where the work was stopped.
+    /// `None` where none does, or where that cannot be told.
     fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]]) -> Option<KernelError> {
         if dips.is_empty() {
             return None;
         }
-        let whole = result.map(Body::smlib).transpose().ok()?;
-        let [x, y, z] = a.smlib().ok()?.refuting_point(&*b.smlib().ok()?, kind(op), whole.as_deref(), dips).ok()??;
-        Some(KernelError::Failed(format!(
-            "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
-        )))
+        let at = || -> Result<Option<[f64; 3]>> {
+            let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
+            sa.refuting_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
+        };
+        match at() {
+            Ok(at) => at.map(|[x, y, z]| {
+                KernelError::Failed(format!(
+                    "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
+                ))
+            }),
+            Err(e) => stopped(&e).then_some(e),
+        }
     }
 
     /// `op` as SMLib names it.
