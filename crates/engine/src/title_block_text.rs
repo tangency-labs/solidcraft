@@ -22,8 +22,8 @@
 use cad_values::Vec2;
 use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree, Unmade};
+use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
-use solidcraft_doc::drawing::{Drawing, Units};
 use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, right_to_left};
 use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
@@ -96,11 +96,11 @@ pub fn shown(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> Vec<Ce
 pub fn shown_with(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, mut each: impl FnMut(CellText, &Content, &Values)) {
     let Some(sheet) = d.sheets.get(at) else { return };
     let Some(block) = &sheet.title_block else { return };
-    let texts: Vec<(&String, &Content, Option<MassUnit>)> = block
+    let texts: Vec<(&String, &Content, MassUnit)> = block
         .cells
         .iter()
         .filter_map(|cell| match &cell.kind {
-            CellKind::Text(text) if text.image.is_none() => Some((&cell.name, &text.content, text.mass_unit)),
+            CellKind::Text(text) if text.image.is_none() => Some((&cell.name, &text.content, text.mass_unit())),
             _ => None,
         })
         .collect();
@@ -144,7 +144,7 @@ pub fn with_values<'c, R>(
     contents: impl Iterator<Item = &'c Content>,
     answer: impl FnOnce(&Values) -> R,
 ) -> R {
-    SheetValues::new(s, tree, d, at, contents).with(None, answer)
+    SheetValues::new(s, tree, d, at, contents).with(MassUnit::default(), answer)
 }
 
 /// The name of the file drawing `d` is in, without its extension, for its `drawing.file_name` field: its
@@ -202,11 +202,9 @@ impl<'a> SheetValues<'a> {
         Self { drawing: d, at, model_units: &s.doc.units, design, id, grams, material, sheet, file_name: file_name(s, d) }
     }
 
-    /// `answer` given the values, a mass in `unit`: in the drawing's own ([`own_mass`]) when a cell saves none.
-    fn with<R>(&self, unit: Option<MassUnit>, answer: impl FnOnce(&Values) -> R) -> R {
+    fn with<R>(&self, unit: MassUnit, answer: impl FnOnce(&Values) -> R) -> R {
         let marker = self.drawing.decimal_marker();
-        let written = |grams| unit.map_or_else(|| own_mass(grams, self.drawing, self.model_units), |unit| format_mass(grams, unit));
-        let mass = self.grams.map(|grams| marker.written(&written(grams)).into_owned());
+        let mass = self.grams.map(|grams| marker.written(&format_mass(grams, unit)).into_owned());
         let component = match (self.design, self.id) {
             (Some(Some(design)), Some(id)) => documented(&design.doc, id, self.material.as_deref(), mass.as_deref(), self.sheet.as_ref())
                 .map_or(Documented::Gone, Documented::Present),
@@ -306,21 +304,6 @@ fn sheet_body(sheet: &solidcraft_doc::SurfaceSheet) -> SheetBody<'_> {
         [size.x, size.y]
     });
     SheetBody { rule: &sheet.rule, thickness: sheet.thickness, k_factor: sheet.k_factor, bend_radius, flat }
-}
-
-/// A mass in grams as drawing `d` writes it by itself (#22084): in pounds when its lengths are in inches or another
-/// inch unit, else in kilograms. `model_units` are the lengths' of a drawing that follows its model. A drawing that
-/// prints as it was saved keeps the kilograms it always had.
-fn own_mass(grams: f64, d: &Drawing, model_units: &str) -> String {
-    let lengths = match &d.units {
-        Units::Fixed { unit } => unit.as_str(),
-        Units::FollowModel => model_units,
-    };
-    if d.prints_as_saved || !matches!(lengths, "in" | "inch" | "ft" | "yd" | "mil") {
-        return format_mass(grams, MassUnit::Kg);
-    }
-    let grams = if grams.is_finite() && grams > 0.0 { grams } else { 0.0 };
-    format!("{:.2} lb", grams / 453.592_37)
 }
 
 /// A mass in grams as a cell shows it in `unit` .
