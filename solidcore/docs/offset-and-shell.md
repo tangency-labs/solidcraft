@@ -710,11 +710,12 @@ line) keep the one vertex: their offsets meet in one point. Parallel walls that 
 each other meet the moved face in no point; where their axes differ by a rounding, the reach
 proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
 What stands on the face past its moved edge keeps an underside on the face's surface, as a boss
-over a drafted side does. Not so a round whose rail the moved edge crosses: it is tangent to the
+over a drafted side does. Not so a round whose rail the face's moved outer edge crosses: it is tangent to the
 face there, so over such an underside it would thin to nothing along the rail. The moved face would
 have to run on and cut it, which the unmerged operation does not do, and the move is refused
 (`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A round on a boss whose
-sharp sides the edge crosses stays with the boss.
+sharp sides the edge crosses stays with the boss, and a hole widened under a round keeps the round
+whole.
 
 **A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
 the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,

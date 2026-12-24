@@ -43,9 +43,9 @@
 //! where at every crossing the walls of the two loops leave it on opposite sides
 //! (solidcraft#18374: a boss whose foot the drafted side now runs inside): they meet only
 //! at the crossing, and each is split there before the stitch. A round tangent to the face
-//! where the moved edge meets it is on neither side (solidcraft#38858): kept as a boss is, it
-//! would thin to nothing along its rail, so it is refused unless its wall can be cut
-//! (`round_at_crossing`). Where they leave it on one
+//! where the face's moved outer edge meets it is on neither side (solidcraft#38858): kept as
+//! a boss is, it would thin to nothing along its rail, so it is refused unless its wall can be
+//! cut (`round_at_crossing`). Where they leave it on one
 //! side (solidcraft#18301: a hole's wall carried up with a moved top, out through the side
 //! that narrows as it goes up), the two walls pass through each other between two
 //! crossings, round a lens the loops wind the other way: each wall is cut along the curve
@@ -1589,22 +1589,6 @@ fn wall_rise(
     Ok(Some(into))
 }
 
-/// (not in the fork, solidcraft#38858) `e`, a refusal to cut walls ([`LoopCrossing::Unmerged`]),
-/// as that of a round the moved edge would pass; any other error as it is.
-fn past_a_round(e: SolidError) -> SolidError {
-    let SolidError::Failed(mut failure) = e else {
-        return e;
-    };
-    if let crate::error::Reason::Offset(OffsetFailure::LoopsCross { crossing, .. }) =
-        &mut failure.reason
-    {
-        if matches!(crossing, LoopCrossing::Unmerged) {
-            *crossing = LoopCrossing::RoundPastEdge;
-        }
-    }
-    SolidError::Failed(failure)
-}
-
 /// (not in the fork, solidcraft#18301) A curve where two walls meet, over `ivl`, from
 /// `ends[0]` to `ends[1]`.
 struct Meeting {
@@ -2319,11 +2303,10 @@ impl OffsetExecutive {
                 f,
                 &stretches,
                 &floor_loops,
-                crossings,
+                (crossings, past_round),
                 tol_3d,
                 notifications,
-            )
-            .map_err(|e| if past_round { past_a_round(e) } else { e })?;
+            )?;
             floor_loops.clear();
         }
 
@@ -2968,7 +2951,7 @@ impl OffsetExecutive {
     /// rounding only. What it bounds past the outer loop, kept with an underside on `f`'s surface
     /// as a boss is, would thin to nothing along the rail. A tangent wall across the outer loop
     /// (a hole's wall moved out under the round at the foot of a wall) is not asked about, nor a
-    /// round the outer loop passes only between crossings with walls that rise from `f` (a square
+    /// crossing of two inner loops (a hole's wall under the foot round of a boss), nor a round the outer loop passes only between crossings with walls that rise from `f` (a square
     /// boss's rounded top edge, the outer loop crossing its sides).
     ///
     /// # Errors
@@ -3222,12 +3205,13 @@ impl OffsetExecutive {
     /// them beyond the other wall goes, and the region of the face where the two end, whose
     /// walls are these, is left as cut (`walls_cut_through`). A region that
     /// is the cavity's floor ([`Self::floor_is_cavity`]), or any other shape, is not this
-    /// case and is refused as before ([`LoopCrossing::Unmerged`]).
+    /// case and is refused as before ([`LoopCrossing::Unmerged`]), a floor under a round the
+    /// moved edge crosses (`past_round`, [`Self::round_at_crossing`]) by its own reason.
     ///
     /// # Errors
     ///
-    /// [`LoopCrossing::Unmerged`] where the regions or the walls are not as above; those
-    /// of the intersection, the splits and the deletions.
+    /// [`LoopCrossing::Unmerged`] or [`LoopCrossing::RoundPastEdge`] where the regions or the
+    /// walls are not as above; those of the intersection, the splits and the deletions.
     #[allow(clippy::too_many_arguments)] // the crossing routine's state
     fn cut_passing_walls(
         &mut self,
@@ -3237,7 +3221,7 @@ impl OffsetExecutive {
         f: FaceId,
         stretches: &[LoopStretch],
         floor_loops: &[Vec<usize>],
-        crossings: &[Crossing],
+        (crossings, past_round): (&[Crossing], bool),
         tol_3d: f64,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
@@ -3309,7 +3293,11 @@ impl OffsetExecutive {
                 return Err(unresolved(LoopCrossing::Unmerged));
             }
             if self.floor_is_cavity(kernel, original, b, f, stretches, chain)? {
-                return Err(unresolved(LoopCrossing::Unmerged));
+                return Err(unresolved(if past_round {
+                    LoopCrossing::RoundPastEdge
+                } else {
+                    LoopCrossing::Unmerged
+                }));
             }
             let (from, to) = (crossing_at(s.start)?.point, crossing_at(s_last.end)?.point);
             // the curves where the walls meet, joined from crossing to crossing (more than
