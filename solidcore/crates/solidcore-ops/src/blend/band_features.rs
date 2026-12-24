@@ -295,9 +295,14 @@ struct Watched {
     /// filled with the mouth clear of the blend.
     mouth: Option<solidcore::math::Point3>,
     /// On a hole's run out along its own axis ([`BandIsland::below`]): the hole is lost too where it
-    /// stays empty with material there, shut in or let out at another angle.
+    /// stays empty with material at more than one in [`RUN_SHARE`] of them, shut in or let out at
+    /// another angle.
     run: bool,
 }
+
+/// One in how many of the probes on a hole's run may meet material: a sliver along its wall, beside a
+/// boss that stands partly under it, is no other way out.
+const RUN_SHARE: usize = 6;
 
 /// The probes of the islands in the bands, and what stands out of each in a fill.
 struct Watch {
@@ -503,13 +508,28 @@ fn first_lost<'a>(made: &Body, watch: &'a Watch, closed: &[bool]) -> Result<Opti
     let mut over = sides(made, &mouths)?.into_iter();
     // whether the island's own first probe, which comes before its others, is still in void
     let mut empty = (usize::MAX, false);
+    // how many of the probes on that island's run are in material
+    let mut met = 0_usize;
     for (w, now) in watch.probes.iter().zip(sides(made, &probes)?) {
         if empty.0 != w.island {
             empty = (w.island, now == Some(PointClass::Outside));
+            met = 0;
+        }
+        let shut = closed.get(w.island).copied().unwrap_or(false);
+        if w.run {
+            met += usize::from(now == Some(PointClass::Inside));
+            let all = watch
+                .probes
+                .iter()
+                .filter(|o| o.run && o.island == w.island);
+            if met * RUN_SHARE > all.count() && (empty.1 || !shut) {
+                return Ok(Some(w));
+            }
+            continue;
         }
         let clear = match w.mouth {
             Some(_) => over.next().flatten() == Some(PointClass::Outside),
-            None => !closed.get(w.island).copied().unwrap_or(false) || (w.run && empty.1),
+            None => !shut,
         };
         let lost = match w.kind {
             BandFeatureKind::Hole => now == Some(PointClass::Inside) && clear,
