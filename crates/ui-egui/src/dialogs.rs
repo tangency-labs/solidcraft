@@ -1285,7 +1285,7 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         && crate::sketch_modify_ui::several_destinations(&d.inputs, &d.extra)
     {
         // One command for each To point (#36933), one Undo for all the copies.
-        prepared.coalesce_undo("Move Sketch Entities");
+        prepared.coalesce_undo("Move/Copy Sketch Entities");
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
