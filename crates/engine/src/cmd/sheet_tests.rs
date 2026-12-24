@@ -3167,7 +3167,7 @@ fn a_sketch_on_a_flange_face_of_a_reopened_design_is_in_the_flat_patterns_frame(
     let opened = t.execute("doc.open", &json!({"path": path}));
     std::fs::remove_file(&path).unwrap();
     opened.unwrap();
-    assert!(t.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+    assert!(t.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
     let made = circle_sketch(&mut t, "Holes", json!({"face": [50, 2.5, 12]}), [30.0, 5.0 - ba - 7.0], 3.6);
     assert_eq!(made["attachment"], "exact_face");
     run(&mut t, "solid.extrude", json!({"sketch": "Holes", "distance": 2.5, "direction": "negative", "operation": "cut"}));

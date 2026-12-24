@@ -5850,7 +5850,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         opened.unwrap();
         assert_eq!(t.model.results.len(), s.model.results.len());
-        assert!(t.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        assert!(t.model.results.iter().all(|r| r.time_ms().is_none()), "taken from the file, not evaluated");
         let kind = |s: &Session| {
             let st = s.world_state().unwrap();
             let b = st.body("R").unwrap();
