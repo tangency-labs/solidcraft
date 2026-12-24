@@ -5115,7 +5115,8 @@ mod tests {
     /// sweep that starts at 193 degrees on the far side; its offset was flipped to the near
     /// side and the solid refused. The volumes are the integral over z of the slice `x, y >= g`,
     /// `b(z) <= r <= R` (`g` from 0.5, `R` from 5, the height from 6, each moved by the offset,
-    /// `b` the bore's profile moved along its normal), by Simpson's rule.
+    /// `b` the bore's profile moved along its normal), by Simpson's rule. At each step the bore
+    /// alone also offsets by 0.1 as a valid sheet.
     #[test]
     fn a_ring_piece_offsets_alike_on_either_side_of_the_axis() {
         let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
@@ -5155,6 +5156,25 @@ mod tests {
                 assert!(
                     (made - volume).abs() <= 1.0e-5,
                     "side {side}, offset {offsets}: {made}"
+                );
+                // the bore alone offset as a sheet (case 1, row 4: refused after the first offset
+                // on the -x -y side); at mid height the bore lies at radius 2.2125, the middle of
+                // its profile, moved outwards by each offset
+                let order = piece.to_record().unwrap().1;
+                let r = (2.2125 + 0.1 * f64::from(offsets)) * std::f64::consts::FRAC_1_SQRT_2;
+                let bore = piece
+                    .face_at(&order, [side * r, side * r, 0.0], 0.3)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("side {side}, offset {offsets}: no bore"));
+                let (sheet, _) =
+                    crate::offset::offset_surface(&piece, &order, &[bore], 0.1, 1.0e-5)
+                        .unwrap_or_else(|e| {
+                            panic!("side {side}, offset {offsets}, the bore's sheet: {e}")
+                        });
+                let report = sheet.check(crate::CheckLevel::All).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "side {side}, offset {offsets}, the bore's sheet: {report}"
                 );
             }
         }
