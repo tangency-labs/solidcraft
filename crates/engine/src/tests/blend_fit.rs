@@ -2438,9 +2438,14 @@ fn a_strip_chamfer_beside_a_slot_saved_by_0_70_0_is_kept_and_says_so() {
 }
 
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
-/// rounds of 1.722, which the strip is too narrow for). Taking the strip out takes its end edge
-/// with it, and the corner's round alone (8000 - 20 (1 - pi/4) 1.722^2 = 7987.273) left that pick
-/// out without a word: the round is refused, as in 0.69.0, the part as it was.
+/// strip width `sqrt(2) = 1.4142`). For `r > 2 + sqrt(2) = 3.4142` (e.g. `3.5`), each side round's
+/// reach `r (sqrt(2) - 1)` exceeds the strip width so the chain construction cannot keep its bands
+/// on the strip; taking the strip out takes its end edge with it, and the corner's round alone
+/// (`8000 - 20 (1 - pi/4) 3.5^2 = 7947.420`) would leave that pick out without a word, so the
+/// round is refused, the part as it was. For `r = 1.722` (`1 + sqrt(2)/2 < r <= 2 + sqrt(2)`), the
+/// chain construction builds all three rounds (the two upright cylinders cross `1.105e-5` behind
+/// the chamfer, #37090), matching the exact 3-prism volume `7986.211538` rather than the
+/// single-round `7987.273` that dropped the end edge.
 #[test]
 fn a_strip_s_end_edge_rounded_with_its_sides_is_not_left_out() {
     let mut s = Session::default();
@@ -2448,10 +2453,15 @@ fn a_strip_s_end_edge_rounded_with_its_sides_is_not_left_out() {
     run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
     let before = volume(&mut s);
     assert!((before - 7990.0).abs() < 1e-6, "{before}");
-    let picks = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 1.722});
-    let e = s.execute("solid.fillet", &picks).unwrap_err().to_string();
-    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
+    let too_wide = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 3.5});
+    let e = s.execute("solid.fillet", &too_wide).unwrap_err().to_string();
+    assert!(e.contains("a blend past its faces"), "{e}");
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part stays as it was");
+
+    let fits_chain = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 1.722});
+    run(&mut s, "solid.fillet", fits_chain);
+    let got = volume(&mut s);
+    assert!((got - 7986.211538257752).abs() < 1e-6, "all three rounds built, not 7987.273: {got}");
 }
 
 /// Designs saved by the 0.69.0 release (#36478): a 20 cube's upright edge chamfered 3, the strip's

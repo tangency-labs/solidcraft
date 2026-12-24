@@ -2313,7 +2313,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let mut hop_depth: [Vec<usize>; 2] =
                 [vec![usize::MAX; num_vds], vec![usize::MAX; num_vds]];
             for (side_idx, which) in [1_i32, 2_i32].into_iter().enumerate() {
-                let mut snaps: Vec<Option<(O, Point3)>> = Vec::with_capacity(num_vds);
+                let mut snaps: Vec<Option<(O, Point3)>> = Vec::new();
                 for slot in &vds {
                     let entry = match slot
                         .and_then(|vd| self.vertex_def(vd).and_then(|d| d.final_vertex(which)))
@@ -4357,7 +4357,8 @@ fn unsnap_apart_vertex_crossing<O: ClassObject>(
         edge: O,
         t_curve: f64,
         s_edge: f64,
-        point: Point3,
+        curve_point: Point3,
+        edge_point: Point3,
         gap: f64,
         edge_tol: f64,
     }
@@ -4448,7 +4449,8 @@ fn unsnap_apart_vertex_crossing<O: ClassObject>(
                         edge: edge_h,
                         t_curve: t_c,
                         s_edge: s_e,
-                        point: p_c,
+                        curve_point: p_c,
+                        edge_point: p_e,
                         gap,
                         edge_tol: ed.tolerance,
                     });
@@ -4481,21 +4483,27 @@ fn unsnap_apart_vertex_crossing<O: ClassObject>(
         return Ok(None);
     }
 
+    let end_t = if at_end { ivl.max() } else { ivl.min() };
+    let end_pt = src_curve.evaluate_point(k, end_t)?;
     let mut best: Option<(f64, &EdgeHit<O>, &EdgeHit<O>, f64)> = None;
     for h1 in &hits1 {
         for h2 in &hits2 {
-            let pair_dist = h1.point.distance(h2.point);
+            let curve_dist = h1.curve_point.distance(h2.curve_point);
+            let edge_dist = h1.edge_point.distance(h2.edge_point);
+            let pair_dist = max2(curve_dist, edge_dist);
             let pair_tol = xsect_tol_3d_from_zones(k, h1.edge_tol, h2.edge_tol);
             if pair_dist > pair_tol {
                 continue;
             }
             let t_m = 0.5 * (h1.t_curve + h2.t_curve);
-            let valid_trim = if at_end {
-                t_m > ivl.min() + EFF_ZERO && t_m <= ivl.max()
-            } else {
-                t_m >= ivl.min() && t_m < ivl.max() - EFF_ZERO
-            };
-            if !valid_trim {
+            // Only trim strictly inward from the apart-vertex endpoint: if `t_m` stays at
+            // `end_t`, the curve did not overshoot the boundary and reclassifying the same
+            // endpoint from `(Vertex, Vertex)` to `(Edge, Edge)` would bypass `#33616`.
+            if !(t_m > ivl.min() + EFF_ZERO && t_m < ivl.max() - EFF_ZERO) {
+                continue;
+            }
+            let p_m = src_curve.evaluate_point(k, t_m)?;
+            if p_m.distance(end_pt) <= EFF_ZERO * (1.0 + end_pt.length()) {
                 continue;
             }
             if best.is_none_or(|(d, _, _, _)| pair_dist < d) {
