@@ -45,6 +45,10 @@ const STATIONS: u32 = 17;
 /// The halvings of the way across the chamfer: as many as leave a chamfer 1 mm wide a tenth of
 /// a nanometre.
 const HALVINGS: u32 = 34;
+/// The most, in degrees, that two strips of one chain turn where they meet. A chamfer held at an
+/// angle turns a little where the angle between its faces starts to change (0.2 mm along a round of
+/// 1.5 mm: under a degree), which the tangency tolerance takes for a corner.
+const CHAIN_TURN_DEG: f64 = 10.0;
 /// The samples a side of the grid that starts the first closest point on a face.
 const GRID: u32 = 8;
 
@@ -148,7 +152,7 @@ pub(super) fn closes(
 
 /// Whether every strip that `p` runs on into, both ways along its chain, closes at `d` as well.
 /// `uses` are the four edge uses of `p` and `rail` one of its rails. The chain goes on where the
-/// strip's end is tangent, and ends at a sharp corner or back at `p`. A strip it runs on into that
+/// strip's end turns no more than [`CHAIN_TURN_DEG`], and ends at a corner or back at `p`. A strip it runs on into that
 /// has not four edges is not known to close, and a search that fails shows nothing.
 ///
 /// # Errors
@@ -181,7 +185,7 @@ fn chain_closes(
     let mut passed = vec![p];
     for end in ends {
         let (mut at, mut out) = (p, end);
-        while eu2::is_tangent_sector(k, b, out, tan_tol_deg, false, true)? {
+        while eu2::is_tangent_sector(k, b, out, CHAIN_TURN_DEG, false, true)? {
             k.check_cancelled(OP)?;
             let Some((edge, next)) = neighbour(b, at, out)? else {
                 return Ok(false);

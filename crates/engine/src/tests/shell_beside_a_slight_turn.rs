@@ -99,6 +99,35 @@ fn a_wall_that_uses_up_a_chamfer_on_one_part_of_its_edge_still_builds() {
     });
 }
 
+/// #38322: the wall has used up a chamfer along the straight edge but not down the leaning end,
+/// where the faces are 90 + `lean` degrees apart. What is left of it there cuts a sliver off the
+/// plain bar's hollow: a triangle on the inset's strip, as wide as the strip less what each corner
+/// takes off it (`wall` times the tangent of half its turn). It runs down the end's flat part and
+/// somewhat into the round. Taken out along the straight edge only, the shell was refused.
+#[test]
+fn a_chamfer_used_up_but_for_the_leaning_end_keeps_its_strip_there() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let shell = |wall: f64| json!({"faces": [[-20, 0, 4]], "thickness": wall});
+        for (lean, round, distance, flip, wall) in [(3.0_f64, 3.0, 0.4, false, 1.0), (5.0, 1.5, 0.2, true, 0.5)] {
+            let what = format!("{distance}, flipped {flip}, the end {lean} off square, a wall of {wall}");
+            let mut plain = leaning_bar(true, lean, round);
+            let before = volume(&mut plain);
+            run(&mut plain, "solid.shell", shell(wall));
+            let mut s = leaning_bar(true, lean, round);
+            run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": distance, "angle": "60 deg", "flip": flip}));
+            let taken = before - volume(&mut s);
+            s.execute("solid.shell", &shell(wall)).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let more = volume(&mut s) - (volume(&mut plain) - taken);
+            let (a, b) = (60.0_f64.to_radians(), (30.0 - lean).to_radians());
+            let strip = distance * (a + b).det_sin() / b.det_sin() - wall * ((0.5 * a).det_tan() + (0.5 * b).det_tan());
+            let section = 0.5 * strip * strip * a.det_sin() * b.det_sin() / (a + b).det_sin();
+            let flat = 8.0 - round - wall;
+            let longest = flat + round * std::f64::consts::FRAC_PI_2;
+            assert!(section * flat < more && more < section * longest, "{what}: {more}, not {section} along {flat} to {longest}");
+        }
+    });
+}
+
 /// `shell-after-a-distance-angle-chamfer-0.70.0.sc` was saved by SolidCraft 0.70.0 (#38322): the
 /// bar 2 degrees off square and rounded 1.5, chamfered 0.21 at 60 degrees, shelled to 0.5. Its
 /// chamfer was the wrong size (#37076), and at the right one the shell is still refused. The design
