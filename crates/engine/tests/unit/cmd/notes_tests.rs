@@ -188,7 +188,8 @@ fn a_note_can_be_part_of_the_requirements() {
     let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
     assert_eq!(ids(&mut reopened, json!({"requirement": true})), [required]);
 
-    // Only true or false: nothing else is taken for either.
+    // Only true or false: a caller that has its parameters checked is refused anything else.
+    s.param_check = crate::schema::ParamCheck::Strict;
     for (id, params) in [
         ("note.add", json!({"text": "x", "requirement": "yes"})),
         ("note.update", json!({"note": required, "requirement": 1})),
