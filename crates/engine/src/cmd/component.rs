@@ -470,7 +470,8 @@ fn expressed_point(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(Vec3
         *slot = match entry {
             Value::Number(n) => n.as_f64().ok_or_else(|| bad(cmd, format!("{key} entries must be numbers or length expressions")))?,
             Value::String(e) => {
-                let x = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+                let x = solidcraft_doc::joints::eval_typed(&s.doc, e, solidcraft_doc::expr::Kind::Length)
+                    .map_err(|err| bad(cmd, format!("{key}: {err}")))?;
                 if !solidcraft_doc::expr::references(e).is_empty() {
                     *keep = Some(e.trim().to_string());
                 }
@@ -1523,7 +1524,11 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(k) = ["translate", "axis", "angle", "origin"].into_iter().find(|k| p.get(*k).is_some()) {
             return Err(bad(cmd, format!("give either matrix or {k}, not both")));
         }
-        let (numbers, kept) = matrix::with_exprs(m, |e| s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()), cmd)?;
+        let (numbers, kept) = matrix::with_exprs(
+            m,
+            |e| solidcraft_doc::joints::eval_typed(&s.doc, e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()),
+            cmd,
+        )?;
         let delta = matrix::rigid(&numbers, matrix::tolerance(p, cmd)?, cmd)?;
         if kept.iter().any(Option::is_some) {
             expressed = Some(kept_move(kept, [delta[3][0], delta[3][1], delta[3][2]], Default::default(), [0.0; 3], solidcraft_doc::IDENTITY));

@@ -1552,9 +1552,19 @@ fn design_length_scale(doc: &Document) -> Option<f64> {
     }
 }
 
+/// One value typed for a joint, a motion key or a move, read as the refresh will read it
+/// ([`Params::eval`]): a length beside a parameter in the design's unit. Anything else is read by
+/// [`Document::eval`], which works out only the parameters `e` names.
+pub fn eval_typed(doc: &Document, e: &str, kind: crate::expr::Kind) -> Result<f64> {
+    if kind == crate::expr::Kind::Length && !crate::expr::is_literal(e) && design_length_scale(doc).is_some() {
+        return Params::new(doc).eval(e, kind);
+    }
+    doc.eval(e, kind)
+}
+
 /// Whether what places the design's parts reads a length like `1 - w` whose bare number is in the
 /// design's unit, where it read millimetres before: a design in other units with such a joint
-/// offset, value or limit, coupling size, or move shift written as an expression.
+/// offset, value or limit, link offset, coupling size, or move shift written as an expression.
 pub fn reads_length_in_design_unit(doc: &Document) -> bool {
     if design_length_scale(doc).is_none() {
         return false;
@@ -1570,12 +1580,18 @@ pub fn reads_length_in_design_unit(doc: &Document) -> bool {
             || x.limits.iter().enumerate().any(|(i, ends)| length(i) && ends.iter().any(expression))
     });
     let size = |s: &Size| matches!(s, Size::Expr(e) if !crate::expr::is_literal(e));
-    let links = doc.assembly.links.iter().filter_map(|l| l.coupling.as_ref()).any(|c| match c {
-        Coupling::Gear { ra, rb, .. } => size(ra) || size(rb),
-        Coupling::RackPinion { radius, .. } => size(radius),
-        Coupling::Screw { pitch, .. } => size(pitch),
-        Coupling::Cam(cam) => matches!(&cam.follower, cam::Follower::Roller { radius } if size(radius)),
+    // A plain link's offset is in its follower's units: a length unless that value is an angle.
+    let offsets = doc.assembly.links.iter().any(|l| {
+        let angle = doc.assembly.joints.iter().find(|j| j.id == l.b).is_some_and(|j| j.kind.is_angle(l.ib));
+        !angle && expression(&l.offset_expr)
     });
+    let links = offsets
+        || doc.assembly.links.iter().filter_map(|l| l.coupling.as_ref()).any(|c| match c {
+            Coupling::Gear { ra, rb, .. } => size(ra) || size(rb),
+            Coupling::RackPinion { radius, .. } => size(radius),
+            Coupling::Screw { pitch, .. } => size(pitch),
+            Coupling::Cam(cam) => matches!(&cam.follower, cam::Follower::Roller { radius } if size(radius)),
+        });
     let moves = doc.occurrences.iter().flat_map(|o| &o.expressed_moves).any(|m| m.translate.iter().chain(m.origin.iter()).any(expression));
     joints || links || moves
 }

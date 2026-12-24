@@ -383,9 +383,9 @@ fn reexpressed(doc: &Document, st: &ModelState) -> Reexpressed {
 
 /// What an open says of the parts the refresh that ends it moves because a joint length like
 /// `1 - w` now reads its bare number in the design's unit ([`joints::moving_after_open`]). The
-/// refresh's own steps on a copy: the expressed moves, the joints' expressions and couplings
-/// worked out again, then the placement solve. A design in millimetres, or without such a length,
-/// is not copied or solved.
+/// refresh's own steps on a copy: the expressed moves, the joints' expressions, couplings and
+/// link offsets worked out again, the placement solve, then the mirrored parts. A design in
+/// millimetres, or without such a length, is not copied or solved.
 pub(crate) fn moving_after_open(doc: &Document, st: &ModelState) -> Vec<String> {
     if !joints::reads_length_in_design_unit(doc) {
         return Vec::new();
@@ -397,8 +397,13 @@ pub(crate) fn moving_after_open(doc: &Document, st: &ModelState) -> Vec<String> 
     set_reexpressed(&mut trial, changed);
     let changed = recoupled(&trial, st);
     set_recoupled(&mut trial, changed);
+    let offsets = relinked_offsets(&trial);
+    set_relinked_offsets(&mut trial, offsets);
     let solved = joints::solve_holding_with_analysis(&trial, st, &BTreeMap::new(), joints::Analysis::Placement);
     trial.apply_joint_solution(&solved);
+    // Mirrored parts follow where the joints left their sources, as the refresh's own
+    // `follow_mirrors` moves them after the solve.
+    follow_mirrors_in_pose(&mut trial, st);
     joints::moving_after_open(doc, &trial)
 }
 
@@ -421,11 +426,15 @@ fn recouple(s: &mut Session) {
     }
     let offsets = relinked_offsets(&s.doc);
     if !offsets.is_empty() {
-        let doc = s.doc_mut();
-        for (i, o) in offsets {
-            if let Some(l) = doc.assembly.links.get_mut(i) {
-                l.offset = o;
-            }
+        set_relinked_offsets(s.doc_mut(), offsets);
+    }
+}
+
+/// Store the offsets [`relinked_offsets`] worked out.
+fn set_relinked_offsets(doc: &mut Document, offsets: Vec<(usize, f64)>) {
+    for (i, o) in offsets {
+        if let Some(l) = doc.assembly.links.get_mut(i) {
+            l.offset = o;
         }
     }
 }
@@ -2384,7 +2393,7 @@ pub(crate) fn value(s: &Session, v: &Value, angle: bool, cmd: &str) -> Result<f6
         _ => None,
     }
     .ok_or_else(|| bad(cmd, format!("a joint value {}", crate::params::expr_problem(Some(v)))))?;
-    let x = s.doc.eval(&e, kind).map_err(|e| bad(cmd, e.to_string()))?;
+    let x = joints::eval_typed(&s.doc, &e, kind).map_err(|e| bad(cmd, e.to_string()))?;
     // An expression gets the bound a number has, or the design would save and not open again.
     if x.abs() >= solidcraft_doc::format::MAX_REAL {
         return Err(bad(cmd, "values must be within ±1e9"));

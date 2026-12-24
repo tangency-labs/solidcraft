@@ -5492,6 +5492,34 @@ fn opening_a_part_placed_at_the_millimetre_reading_says_it_moved() {
     assert!(near(at, Vec3::new(25.0, 5.0, 20.32)), "{at:?}");
 }
 
+/// A part mirrored across XZ from the jointed PartA stays level with it. Saved when the joint read
+/// `1 - w` in millimetres, both sit 24.4 mm lower; the open moves both and names both, the mirror
+/// copy too, though its plane is a plain one and the mirror's own notice says nothing.
+#[test]
+fn opening_a_mirror_of_a_part_placed_at_the_millimetre_reading_names_the_copy_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = joint_offset_beside_a_parameter();
+    let part_a = occ(&s, "PartA");
+    let r = run(&mut s, "component.mirror", json!({"components": ["PartA"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    let copy = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().name.clone();
+    let height = |s: &Session, id: u64| solidcraft_doc::joints::occurrence_world(&s.doc, id)[3][2];
+    let (source_z, copy_z) = (height(&s, part_a), height(&s, copy));
+    let mut before = (*s.doc).clone();
+    for o in before.occurrences.iter_mut().filter(|o| o.id == part_a || o.id == copy) {
+        o.transform[3][2] -= 24.4;
+    }
+    let path = dir.path().join("before.sc");
+    std::fs::write(&path, solidcraft_io::write_design_container(&before).unwrap()).unwrap();
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": path.to_str().unwrap(), "reuse_import": false}));
+    let said = reply["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    for id in [part_a, copy] {
+        assert!(said.contains(&format!("{} is placed elsewhere than where the design was saved", name(&s, id))), "{said}");
+    }
+    assert!((height(&opened, part_a) - source_z).abs() < 1e-6 && (height(&opened, copy) - copy_z).abs() < 1e-6, "{said}");
+}
+
 /// `joint-offset-beside-parameter-0.68.0.sc` was saved by the SolidCraft 0.68.0 release CLI from
 /// [`joint_offset_beside_a_parameter`]: that release read the joint's `1 - w` in millimetres and
 /// saved PartA's bottom at -4.08 mm. Opened now, the part goes to 20.32 mm (0.8 in) and the open

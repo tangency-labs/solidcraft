@@ -244,6 +244,27 @@ fn in_an_inch_design_a_slider_value_and_limit_read_bare_numbers_in_inches() {
     assert!(limits(&s).is_some_and(|(_, hi)| close(hi, 20.32)), "{:?}", limits(&s));
 }
 
+/// The commands read a joint length as the refresh after them does. In an inch design with `w` at
+/// 0.2 in, limits of `1 - w` to `2 - w` are 20.32 to 45.72 mm, so a slider at 30 mm stays there:
+/// read in millimetres (-4.08 to -3.08 mm), the command held it at -3.08 mm and the refresh then
+/// at 20.32 mm. Driven to `1 - w`, it goes to 20.32 mm.
+#[test]
+fn in_an_inch_design_joint_commands_read_a_length_beside_a_parameter_as_the_refresh_does() {
+    let mut s = cubes();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": [30], "name": "Rail"}));
+    let z = |s: &Session| place(s, "B", Vec3::new(25.0, 5.0, 0.0)).z;
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(close(z(&s), 40.0), "{}", z(&s));
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": "1 - w", "max": "2 - w"}));
+    let limits = s.doc.assembly.joints.first().and_then(|j| j.limits.first().copied().flatten());
+    assert!(limits.is_some_and(|(lo, hi)| close(lo, 20.32) && close(hi, 45.72)), "{limits:?}");
+    assert!(close(z(&s), 40.0), "the slider stays at 30 mm: {}", z(&s));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": "1 - w"}));
+    assert!(close(z(&s), 10.0 + 20.32), "{}", z(&s));
+}
+
 /// limits (#20242).
 #[test]
 fn a_limit_typed_as_an_expression_follows_its_parameter() {
