@@ -1,7 +1,10 @@
 //! Context-menu actions for the selection, model geometry, sketches, notes and drawings.
 
 use crate::SolveApp;
-use crate::context_menu::{COPY_TO_SHEET, MOVE_TO_SHEET, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs, title_logo, to_sheet};
+use crate::context_menu::{
+    COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs, title_logo,
+    to_sheet,
+};
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -122,6 +125,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 && let Err(error) = crate::drawing_workspace::hide_body_in_view(app, view, body)
             {
                 app.set_status(error, true);
+            }
+        }
+        HIDE_AUTO_MARK => {
+            if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_sheet_page::auto_marks::hide(app, view, p["reference"].clone());
+            }
+        }
+        SHOW_HIDDEN_AUTO_MARKS => {
+            if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_sheet_page::auto_marks::show_hidden(app, view);
             }
         }
         TITLE_LOGO | TITLE_LOGO_REMOVE => title_logo(app, item.id == TITLE_LOGO_REMOVE, p.clone()),
