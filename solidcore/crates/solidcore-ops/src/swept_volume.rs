@@ -431,28 +431,25 @@ fn named(e: Error) -> Error {
     }
 }
 
-/// The swept volume of `body` under a slide whose parts did not join, by the other ways round to
-/// the same solid: its halves' ([`in_halves`]), then the slide taken back from where it ends,
-/// whole and in halves. A tool sweeps the same points either way, and going back it is the faces
-/// behind that are swept: a torus with its seam on the one side has none on the other.
+/// The swept volume of `body` under a motion whose parts did not join, by the other ways round to
+/// the same solid: the halves a slide's body is cut into ([`in_halves`]), then the motion taken
+/// back from where it ends ([`Motion::back`]), whole and in halves. A tool sweeps the same points
+/// either way, and going back it is the faces behind that are swept: a torus with its seam on the
+/// one side has none on the other, and a wall that leaves a turned box's side at so small an angle
+/// that the union loses the sliver between them is not one of the walls the way back unites.
 ///
 /// `cut` is `body` cut at its characteristics.
 ///
 /// # Errors
-/// [`Error::Unsupported`] for a turn or a screw; those of the last way tried.
+/// Those of the last way tried.
 fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
-    let &Motion::Slide { by } = motion else {
-        return Err(Error::Unsupported(NOT_JOINED));
-    };
     match in_halves(body, cut, motion) {
         Err(e) if !stops(&e) => {}
         swept => return swept,
     }
     let ended = body.copy()?;
-    ended.transform(&crate::affine::translation(by)?)?;
-    let back = Motion::Slide {
-        by: kernel::slide_onto(by, [0.0; 3]),
-    };
+    carry(&ended, motion)?;
+    let back = motion.back();
     let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
     match swept_from_cut(&ended, &ended_cut, &back, false) {
         Err(e) if !stops(&e) => in_halves(&ended, &ended_cut, &back),

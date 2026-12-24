@@ -356,6 +356,31 @@ impl Motion {
                 <= SMALL * (pitch * angle).abs()
     }
 
+    /// The motion taken back: from where this one ends to where it starts, along the same paths.
+    #[must_use]
+    pub fn back(&self) -> Motion {
+        let against = |v: V| mul(v, -1.0);
+        match *self {
+            Motion::Slide { by } => Motion::Slide { by: against(by) },
+            Motion::Turn { point, axis, angle } => Motion::Turn {
+                point,
+                axis: against(axis),
+                angle,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => Motion::Screw {
+                point,
+                axis: against(axis),
+                angle,
+                rise,
+            },
+        }
+    }
+
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
     ///
