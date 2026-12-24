@@ -1515,10 +1515,7 @@ pub fn iso_fill(
     // are constrained tangent below. A tangent-continuous piecewise-linear field is
     // still globally bilinear, so it cannot follow any off-surface guide. Quadratics
     // allow a smooth interior without changing the exact boundary rows.
-    // A crown climbs along the spokes, and the join it must keep there ([`joined`]) takes a
-    // quadratic patch four times the control points a cubic one needs.
-    let crowned_degree = if spec.crown != 0.0 && order > 0 { 3 } else { 1 };
-    let degree = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 }).max(crowned_degree).min(MAX_SPLINE_DEGREE);
+    let least = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 });
     if !(spec.corner_turn.is_finite() && spec.corner_turn >= 0.0) {
         return invalid("the corner turn must be a finite angle");
     }
@@ -1530,70 +1527,84 @@ pub fn iso_fill(
         )));
     }
     let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
-    let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-    let mut spans = [1usize; 2];
-    loop {
-        let quilt = Quilt::new(edges, &sides, !cornered, &extra, degree)?;
-        let stations = stations(edges, &quilt, &mut *across, &corners)?;
-        let spaces = quilt.patches.first().map(|p| p.spaces.clone()).ok_or_else(|| SplineError::Invalid("no patch".into()))?;
-        let shared = !quilt.spokes.is_empty();
-        // Rows enough for the conditions from opposite sides not to share control points, in
-        // every patch.
-        let fewest = |d: usize| quilt.patches.iter().filter_map(|p| p.spaces.get(d).map(Space::count)).min().unwrap_or(0);
-        let cramped = [fewest(0), fewest(1)].map(|c| c < 2 * (order + 1));
-        if cramped.iter().any(|c| *c) && refinable(&spans, cramped, shared, quilt.unknowns) {
-            halve(&mut extra, &mut spans, &spaces, cramped, shared);
-            continue;
+    // A crown climbs along the spokes, and the join it must keep there ([`joined`]) takes a
+    // quadratic patch four times the control points a cubic one needs, so a crowned fill is made
+    // cubic and with spans enough for the crown (`smooth`). Where that finer fill can't be made
+    // (it folds on some large openings), the crown goes on the fill as it is made without one.
+    let mut attempt = |smooth: bool| -> SplineResult<IsoFill> {
+        let degree = least.max(if smooth { 3 } else { 1 }).min(MAX_SPLINE_DEGREE);
+        let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut spans = [1usize; 2];
+        loop {
+            let quilt = Quilt::new(edges, &sides, !cornered, &extra, degree)?;
+            let stations = stations(edges, &quilt, &mut *across, &corners)?;
+            let spaces = quilt.patches.first().map(|p| p.spaces.clone()).ok_or_else(|| SplineError::Invalid("no patch".into()))?;
+            let shared = !quilt.spokes.is_empty();
+            // Rows enough for the conditions from opposite sides not to share control points, in
+            // every patch.
+            let fewest = |d: usize| quilt.patches.iter().filter_map(|p| p.spaces.get(d).map(Space::count)).min().unwrap_or(0);
+            let cramped = [fewest(0), fewest(1)].map(|c| c < 2 * (order + 1));
+            if cramped.iter().any(|c| *c) && refinable(&spans, cramped, shared, quilt.unknowns) {
+                halve(&mut extra, &mut spans, &spaces, cramped, shared);
+                continue;
+            }
+            // Spans enough for a crown to bend evenly over them.
+            let coarse = spans.map(|s| smooth && s < crown_spans(order, shared));
+            if coarse.iter().any(|c| *c) && refinable(&spans, coarse, shared, quilt.unknowns) {
+                halve(&mut extra, &mut spans, &spaces, coarse, shared);
+                continue;
+            }
+            let (quilt, report, along) = solve(quilt, &stations, spec)?;
+            let folded = quilt.patches.iter().any(folds);
+            let mut wanted = along.missing(order, size, spec.angle_tol);
+            if folded || report.point_deviation > spec.tol {
+                wanted = [true; 2];
+            }
+            // The tangent plane, the points and an unfolded fill are what a patch must have; the
+            // orders above G1 are held as tightly as the finest space allows, and reported.
+            let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
+            let refine = refinable(&spans, wanted, shared, quilt.unknowns);
+            if !wanted.iter().any(|w| *w) || (must && !refine) {
+                let quilt = crowned(quilt, &stations, spec.crown, size, spec.angle_tol)?;
+                let refine = refinable(&spans, [true; 2], shared, quilt.unknowns);
+                let report = if spec.crown == 0.0 {
+                    report
+                } else {
+                    let located: Vec<_> = spec.points.iter().map(|point| nearest(&quilt, *point)).collect();
+                    let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
+                    let (report, along) = measure(&quilt, &stations, spec.points, &located, count)?;
+                    // The crown keeps the joins as closely as the fill must, where the spans allow.
+                    if smooth && refine && along.angle.iter().any(|a| *a > spec.angle_tol) {
+                        halve(&mut extra, &mut spans, &spaces, [true; 2], shared);
+                        continue;
+                    }
+                    if report.point_deviation > spec.tol {
+                        return invalid("the crowned fill does not meet the guide tolerance");
+                    }
+                    report
+                };
+                return finished(quilt, report);
+            }
+            if !refine {
+                let jumps =
+                    report.jumps.get(2..=order).filter(|_| order >= 2).map(|j| format!(", jumps of orders 2 to {order} {j:?}")).unwrap_or_default();
+                let folded = if folded { ", and it folds" } else { "" };
+                return Err(SplineError::Unsupported(format!(
+                    "a patch on these edges within the tolerances: normals within {:.4}° of the neighbours' beyond the edges' own lean{jumps}, points within {:.2e}{folded}",
+                    report.normal_excess.to_degrees(),
+                    report.point_deviation
+                )));
+            }
+            halve(&mut extra, &mut spans, &spaces, wanted, shared);
         }
-        // Spans enough for a crown to bend evenly over them.
-        let coarse = spans.map(|s| spec.crown != 0.0 && s < crown_spans(order, shared));
-        if coarse.iter().any(|c| *c) && refinable(&spans, coarse, shared, quilt.unknowns) {
-            halve(&mut extra, &mut spans, &spaces, coarse, shared);
-            continue;
-        }
-        let (quilt, report, along) = solve(quilt, &stations, spec)?;
-        let folded = quilt.patches.iter().any(folds);
-        let mut wanted = along.missing(order, size, spec.angle_tol);
-        if folded || report.point_deviation > spec.tol {
-            wanted = [true; 2];
-        }
-        // The tangent plane, the points and an unfolded fill are what a patch must have; the
-        // orders above G1 are held as tightly as the finest space allows, and reported.
-        let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
-        let refine = refinable(&spans, wanted, shared, quilt.unknowns);
-        if !wanted.iter().any(|w| *w) || (must && !refine) {
-            let quilt = crowned(quilt, &stations, spec.crown, size, spec.angle_tol)?;
-            let refine = refinable(&spans, [true; 2], shared, quilt.unknowns);
-            let report = if spec.crown == 0.0 {
-                report
-            } else {
-                let located: Vec<_> = spec.points.iter().map(|point| nearest(&quilt, *point)).collect();
-                let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
-                let (report, along) = measure(&quilt, &stations, spec.points, &located, count)?;
-                // The crown keeps the joins as closely as the fill must, where the spans allow.
-                if refine && along.angle.iter().any(|a| *a > spec.angle_tol) {
-                    halve(&mut extra, &mut spans, &spaces, [true; 2], shared);
-                    continue;
-                }
-                if report.point_deviation > spec.tol {
-                    return invalid("the crowned fill does not meet the guide tolerance");
-                }
-                report
-            };
-            return finished(quilt, report);
-        }
-        if !refine {
-            let jumps =
-                report.jumps.get(2..=order).filter(|_| order >= 2).map(|j| format!(", jumps of orders 2 to {order} {j:?}")).unwrap_or_default();
-            let folded = if folded { ", and it folds" } else { "" };
-            return Err(SplineError::Unsupported(format!(
-                "a patch on these edges within the tolerances: normals within {:.4}° of the neighbours' beyond the edges' own lean{jumps}, points within {:.2e}{folded}",
-                report.normal_excess.to_degrees(),
-                report.point_deviation
-            )));
-        }
-        halve(&mut extra, &mut spans, &spaces, wanted, shared);
+    };
+    if spec.crown != 0.0
+        && order > 0
+        && let Ok(fill) = attempt(true)
+    {
+        return Ok(fill);
     }
+    attempt(false)
 }
 
 /// The spans a crown's rise takes from the loop to its top: its bend is then within half again of
