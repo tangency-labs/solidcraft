@@ -1229,6 +1229,22 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     out
 }
 
+/// Whether the chamfer of `distance` and `angle`, a distance a refusal named, builds: the kernel
+/// names its estimate there, not a size it built. One held station by station is tried sampled
+/// first, and 1% larger too: named closer than that to the largest that fits, it takes a minute
+/// and more to prove or to fail, so it does not count as building and
+/// [`chamfer_sides_max_why`] looks for one that does.
+pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f64, flip: bool) -> bool {
+    use solidcore_ops::session::{chamfers_held_stationwise, trying_sizes};
+    let builds = |d: f64| chamfer_sides_carrying_face(body, edges, d, ChamferSide::Angle(angle), flip).is_ok();
+    let held = chamfers_held_stationwise();
+    if !trying_sizes(|| builds(distance)) {
+        return false;
+    }
+    // any other chamfer is built in full either way
+    chamfers_held_stationwise() == held || (trying_sizes(|| builds(1.01 * distance)) && builds(distance))
+}
+
 /// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the one found proved.
 fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     let tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;

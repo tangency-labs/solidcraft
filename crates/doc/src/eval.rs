@@ -35608,7 +35608,9 @@ fn chamfer_with(
                 if EVAL_VALIDATION.get() != kernel::Validation::Off
                     && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
             {
-                if kernel::named_fit(&why).is_some_and(|fits| kernel::chamfer_sides_carrying_face(b, edges, fits, s, flip).is_ok()) {
+                if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
+                    && kernel::chamfer_angle_builds(b, edges, fits, a, flip)
+                {
                     return Err(kernel::KernelError::TooLarge(why).into());
                 }
                 let why = if kernel::names_largest_fit(&why) { kernel::without_fit_note(&why).to_string() } else { why };

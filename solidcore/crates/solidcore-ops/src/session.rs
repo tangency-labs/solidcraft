@@ -226,6 +226,15 @@ pub fn trying_sizes<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// How many chamfers this thread has held station by station so far
+/// (`solidcore::blend::fillet_executive::session::open_chains_held_stationwise`): the only ones
+/// [`trying_sizes`] builds otherwise. Compared before and after a call, it says whether that call
+/// was one.
+#[must_use]
+pub fn chamfers_held_stationwise() -> u64 {
+    solidcore::blend::fillet_executive::session::open_chains_held_stationwise()
+}
+
 /// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
 /// giving the setting before, for the caller to put back.
 pub fn set_thread_certify(on: bool) -> bool {

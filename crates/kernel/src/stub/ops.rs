@@ -2169,6 +2169,11 @@ pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Opt
     refused("chamfer max why")
 }
 
+/// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
+pub const fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _flip: bool) -> bool {
+    false
+}
+
 /// `chamfer_sides_max`, with what the search found when nothing builds.
 ///
 /// # Errors
