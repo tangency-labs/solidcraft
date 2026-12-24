@@ -1953,7 +1953,9 @@ fn set_stations_at_corner(
             continue;
         };
         let ivl = target.edge(edge)?.interval;
-        let t = if crate::topology::edge::vertex(target, edge)? == Some(vertex) {
+        // (`edge::vertex` is the primary edge use's, which can run against the edge: the station
+        // was then the one at the edge's far end)
+        let t = if crate::topology::edge::start_vertex(target, edge)? == Some(vertex) {
             ivl.min()
         } else {
             ivl.max()
