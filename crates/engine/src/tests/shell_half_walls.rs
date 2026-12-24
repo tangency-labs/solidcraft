@@ -68,3 +68,23 @@ fn a_shell_keeps_the_walls_of_a_closed_hollow_that_touches_a_slot() {
         }
     }
 }
+
+/// A 33 x 27 x 9 block with a closed hollow of 3 x 4 x 1 whose corner (7, 4, 5) is also a corner of
+/// a pocket from the top, shelled with the top open (#38713). The walls round the closed hollow
+/// were lost without a word, at 2 only once such a wall built at all: 3474 left. The shell is right
+/// or refused.
+///
+/// The volumes left are by hand, as above. For 2 that is 7911 - 4229 = 3682.
+#[test]
+fn a_shell_keeps_the_walls_of_a_closed_hollow_that_touches_a_pocket_at_a_corner() {
+    for (wall, right) in [(1.99, 3665.5808), (2.0, 3682.0), (2.01, 3696.0964)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 33, "width": 27, "height": 9}));
+        run(&mut s, "solid.box", json!({"corner": [4, 4, 4], "length": 3, "width": 4, "height": 1, "operation": "cut"}));
+        run(&mut s, "solid.box", json!({"corner": [7, 0, 5], "length": 4, "width": 4, "height": 6, "operation": "cut"}));
+        if s.execute("solid.shell", &json!({"faces": [[22, 17.5, 9]], "thickness": wall})).is_ok() {
+            let got = volume(&mut s);
+            assert!((got - right).abs() < 1e-3, "{wall}: {got}, right {right}");
+        }
+    }
+}

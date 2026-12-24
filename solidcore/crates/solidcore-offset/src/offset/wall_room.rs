@@ -816,6 +816,47 @@ pub(crate) fn wall_kept(
     Ok(true)
 }
 
+/// (not upstream, solidcraft#38713) Whether the inward shell `made` of the solid `b` has lost a wall:
+/// a point inside one of the faces of `b` that are not `open` lies on no face of `made`, though a
+/// shell takes nothing off them. The walls round a closed hollow of `b` that touches another cut at
+/// one corner go this way.
+///
+/// `false` is no claim that every wall is whole ([`walls_stand`]): one point of each face is tried,
+/// and a face that gives none, or cannot be measured, is left out.
+///
+/// # Errors
+/// Those of the evaluations and closest-point solves but operation failures.
+pub(crate) fn wall_lost(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId]) -> Result<bool> {
+    let mut left = FaceSet::new();
+    for f in brep_p1::faces(made, None)? {
+        if !left.add(k, made, f)? {
+            return Ok(false);
+        }
+    }
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    let mut read = made.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    for f in brep_p1::faces(b, None)? {
+        if open.contains(&f) {
+            continue;
+        }
+        k.check_cancelled(OP)?;
+        let inside = match calculate_an_internal_point(k, &mut probe, f) {
+            Ok(p) => p,
+            Err(e) if e.is_operation_failure() => continue,
+            Err(e) => return Err(e),
+        };
+        let within = on.max(RESOLUTION * b.face(f)?.tolerance);
+        if left.clear_of(k, &objects, inside, within, usize::MAX)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// (not upstream, solidcraft#36836) Whether the inward shell `made` of the solid `b` still has every
 /// face of `b` that is not `open`: a shell takes nothing off them. A hollow that swallows a wall,
 /// such as those round a closed hollow of `b`, takes the wall's own faces along, and then nothing
