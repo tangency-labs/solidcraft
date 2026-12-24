@@ -7307,17 +7307,24 @@ impl SolveApp {
         true
     }
 
-    fn dispatch_control_request(&mut self, ctx: &egui::Context, req: ControlRequest, target: control_job::JobTarget) {
+    fn dispatch_control_request(&mut self, ctx: &egui::Context, req: ControlRequest, target: control_job::JobTarget, check_linked_reservation: bool) {
         let was = frame_watch::request_begins(self, &req);
-        self.dispatch_control_request_now(ctx, req, target);
+        self.dispatch_control_request_now(ctx, req, target, check_linked_reservation);
         frame_watch::request_ends(self, was);
     }
 
-    fn dispatch_control_request_now(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
+    fn dispatch_control_request_now(
+        &mut self,
+        ctx: &egui::Context,
+        mut req: ControlRequest,
+        target: control_job::JobTarget,
+        check_linked_reservation: bool,
+    ) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
-        if Self::is_mutating_existing_tab(&req)
+        if check_linked_reservation
+            && Self::is_mutating_existing_tab(&req)
             && let Some(reason) = documents::linked_hierarchy_reserved(self, self.docs.current_tab(), req.chat_turn.as_ref())
         {
             let _ = req.reply.send(json!({"ok": false, "error": reason}));
@@ -7456,7 +7463,7 @@ impl SolveApp {
         match documents::resolve_request_tab(self, &req) {
             Ok(documents::RequestTab::Active) => {
                 documents::strip_document_param(&req.method, &mut req.params);
-                self.dispatch_control_request(ctx, req, target);
+                self.dispatch_control_request(ctx, req, target, true);
             }
             Ok(documents::RequestTab::Background(tab_id)) => {
                 self.route_background_tab_request(ctx, tab_id, req, max_held);
@@ -7468,6 +7475,14 @@ impl SolveApp {
     }
 
     fn drain_control(&mut self, ctx: &egui::Context) {
+        // Headless callers and tests (`apply_off_thread` unset) run requests synchronously and
+        // expect up to `PER_FRAME` requests to drain per call; the desktop app sets
+        // `apply_off_thread` and caps per-frame drain time to keep rendering responsive.
+        let budget = self.apply_off_thread.map_or(std::time::Duration::MAX, |_| control_job::CONTROL_DRAIN_BUDGET);
+        self.drain_control_with_budget(ctx, budget);
+    }
+
+    pub(crate) fn drain_control_with_budget(&mut self, ctx: &egui::Context, budget: std::time::Duration) {
         /// Requests run on this thread, so a flood would starve rendering. The rest stay
         /// queued for the next frame.
         const PER_FRAME: usize = 64;
@@ -7486,8 +7501,28 @@ impl SolveApp {
         if self.control_rx.is_none() && self.control_held.is_empty() && self.chat_jobs.held.is_empty() && !has_background_chat {
             return;
         }
+        let drain_started = web_time::Instant::now();
+        let mut rx_elapsed = std::time::Duration::ZERO;
+        let mut prev_rx: Option<(web_time::Instant, bool, bool, usize)> = None;
         let rx = self.control_rx.take();
-        for _ in 0..PER_FRAME {
+        for (rx_processed, _) in (0..PER_FRAME).enumerate() {
+            if let Some((iter_started, was_waiting, was_checks_waiting, was_answering)) = prev_rx.take() {
+                // Starting an off-thread job, copy-read worker, or feature-check barrier can spend
+                // up to `APPLY_AT_ONCE` (or clone a large session) on that request; do not charge
+                // that one-time transition against the budget for answering `ui.*` and
+                // queuing follow-up requests behind it.
+                let started_wait = (!was_waiting && self.control_waits())
+                    || (!was_checks_waiting && self.control_checks_waiting)
+                    || self.control_answering.len() > was_answering;
+                if !started_wait {
+                    rx_elapsed = rx_elapsed.saturating_add(iter_started.elapsed());
+                }
+            }
+            if rx_processed > 0 && rx_elapsed >= budget {
+                ctx.request_repaint();
+                break;
+            }
+            prev_rx = Some((web_time::Instant::now(), self.control_waits(), self.control_checks_waiting, self.control_answering.len()));
             // Requests held for the checks run first, in the order they came: newer ones on the
             // active design wait held behind them, and stay on the channel once the queue is full.
             if self.control_checks_waiting && self.control_held.len() >= MAX_HELD {
@@ -7555,13 +7590,22 @@ impl SolveApp {
                 continue;
             }
             documents::strip_document_param(&req.method, &mut req.params);
-            self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
+            self.dispatch_control_request(ctx, req, control_job::JobTarget::App, false);
         }
         self.control_rx = rx;
         // Drain held external MCP requests (`control_held`) and foreground per-tab Assistant
         // requests (`chat_jobs.held`) fairly in FIFO `serial` order while nothing holds them.
         let mut hit_held_budget = true;
+        let mut held_processed = 0usize;
         for _ in 0..PER_FRAME {
+            if self.control_held.is_empty() && self.chat_jobs.held.is_empty() {
+                hit_held_budget = false;
+                break;
+            }
+            if held_processed > 0 && drain_started.elapsed() >= budget {
+                ctx.request_repaint();
+                break;
+            }
             while self.control_held.front().is_some_and(|r| control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                 if let Some(req) = self.control_held.pop_front() {
                     req.refuse_cancelled_chat();
@@ -7616,11 +7660,13 @@ impl SolveApp {
             match next {
                 Some(control_job::JobTarget::App) => {
                     if let Some(req) = self.control_held.pop_front() {
+                        held_processed += 1;
                         self.dispatch_held_request(ctx, req, control_job::JobTarget::App, MAX_HELD);
                     }
                 }
                 Some(control_job::JobTarget::Chat) => {
                     if let Some(req) = self.chat_jobs.held.pop_front() {
+                        held_processed += 1;
                         self.dispatch_held_request(ctx, req, control_job::JobTarget::Chat, MAX_HELD);
                     }
                 }
@@ -7635,7 +7681,8 @@ impl SolveApp {
         if (!hit_held_budget || (self.control_held.is_empty() && self.chat_jobs.held.is_empty())) && !self.control_checks_wait() {
             self.control_checks_waiting = false;
         }
-        self.drain_background_chat_jobs(ctx);
+        let remaining = budget.saturating_sub(drain_started.elapsed());
+        self.drain_background_chat_jobs_with_budget(ctx, remaining);
     }
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
