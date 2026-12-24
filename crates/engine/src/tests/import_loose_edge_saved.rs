@@ -95,3 +95,30 @@ fn a_join_to_an_import_0_70_0_refused_for_its_loose_edges_builds_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, 1, 4375.0, 2.3, "rebuilt");
 }
+
+/// #38418: `loose-cylinder.step` is a cylinder of radius 5 and height 10 whose wall (radius 5.02) and
+/// top (z = 10.02) each stand 0.02 mm off the rim, in a file stating 0.0001 mm. The kernel's check takes
+/// it at that accuracy, and every release cuts it in half; read at a coarser one the cut was refused.
+///
+/// By hand the whole is `pi 5.02^2 10.02 = 793.28` at most (wall and top met) and `pi 5^2 10 = 785.40` at
+/// least (both at the rim). The box takes the half with x > 0, up to the axis, so half of it is left.
+#[test]
+fn a_loose_cylinder_the_check_takes_at_its_files_accuracy_is_cut_in_half() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loose-cylinder.step");
+    let (most, least) = (PI * 5.02 * 5.02 * 10.02, PI * 250.0);
+    solidcraft_kernel::rigor::following_designs(|| {
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        let whole = volume(&mut s);
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, -10, -1], "length": 15, "width": 20, "height": 12, "operation": "cut", "targets": ["box"]}),
+        );
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let half = volume(&mut s);
+        assert!(whole > least && whole < most + 1e-6, "{whole}");
+        assert!((half - 0.5 * whole).abs() < 1e-2, "{half} of {whole}");
+    });
+}

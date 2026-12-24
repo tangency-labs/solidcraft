@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/loose-cylinder.step | SolidCraft contributors | a cylinder whose wall and top stand 0.02 mm off its rim, posted in the review of #38516; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
