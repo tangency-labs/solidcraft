@@ -8,7 +8,8 @@
 //! corners slide along its own straight edges to the plane, and its stretch along the gap gives
 //! way to the plane's section of it (a circle, an exact conic where the plane leans, a line on a
 //! flat wall). A wall that cannot reach the plane that way, or that would end before it, leaves
-//! the selection refused. The geometry is the kernel's ([`solidcore_ops::rim_cut`]); this chooses
+//! the selection refused, and so does a face that is not beside the gap and passes through the
+//! part of the plane that closes it: a hole from below that ends inside the boss. The geometry is the kernel's ([`solidcore_ops::rim_cut`]); this chooses
 //! the plane and rebuilds the loops.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,12 +26,19 @@ use solidcraft_kernel_services::brep::form;
 use super::{arr, checked_locally, fail, hold_end_vertices, on_plane, stopped, surface_kind};
 use crate::assemble::{AFace, AUse, Assembly, Finish};
 use crate::body::Body;
-use crate::history::{Change, FaceProv, faces_of};
+use crate::history::{Change, FaceOrigin, FaceProv, faces_of};
 use crate::offset::{Surf, surf_of};
 use crate::{KernelError, Result};
 
 /// The points taken along each edge: steps of a turn at most a fifth of a radian.
 const SAMPLES: u32 = 32;
+
+/// Every how many of those points a face is followed from to the closing plane.
+const FOLLOWED: usize = 8;
+
+/// The most halvings on the way there: each takes about half the distance, so these are far more
+/// than it takes to come from a body's size to its tolerance.
+const HALVINGS: usize = 64;
 
 /// What closing the gap by one plane came to.
 pub(super) enum Closed {
@@ -79,6 +87,7 @@ enum Side {
 
 /// How one plane closes the gap.
 struct Plan {
+    plane: Plane,
     /// The faces on the plane, the first of which takes the others in.
     members: Vec<usize>,
     /// Where each corner that leaves the gap goes.
@@ -137,7 +146,10 @@ pub(super) fn heal(body: &Body, faces: &[usize]) -> Result<Closed> {
     };
     let healed = gap.build(&plan)?;
     match checked_locally(body, &healed) {
-        Ok(None) => Ok(Closed::Healed(Box::new(healed))),
+        Ok(None) => Ok(match gap.passes_through(&plan, &healed)? {
+            Some(why) => Closed::Refused(why),
+            None => Closed::Healed(Box::new(healed)),
+        }),
         Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => Err(e),
         Ok(Some(_)) | Err(_) => Ok(Closed::Not),
     }
@@ -308,7 +320,7 @@ impl<'a> Gap<'a> {
         if !(cuts.iter().any(|c| c.rim.is_some()) || loops.iter().any(through)) {
             return Err(Miss::Shape);
         }
-        Ok(Plan { members, moved, walls: longer, cuts, loops })
+        Ok(Plan { plane, members, moved, walls: longer, cuts, loops })
     }
 
     /// Whether a shell with no deleted face has a corner among the deleted faces: a cavity inside
@@ -325,6 +337,85 @@ impl<'a> Gap<'a> {
             height * side > self.tol && bounds.contains(*p)
         };
         (0..self.rec.faces.len()).filter(|f| !gone.contains(&shell(*f))).any(|f| self.corners(f).iter().any(among))
+    }
+
+    /// Why `healed` is refused where a kept face that is not beside the gap passes through the new
+    /// part of the closing face, or lies on it: a hole from below that ends inside the boss, or
+    /// just at the plate's top. The face would stand out of the plate, with no opening for it.
+    /// (A cavity that lies wholly in the boss is refused by [`Self::encloses_another_shell`].)
+    fn passes_through(&self, plan: &Plan, healed: &Body) -> Result<Option<KernelError>> {
+        let first = plan.members.first().copied().ok_or_else(|| fail("face"))?;
+        let from = FaceOrigin::Face { operand: 0, face: first };
+        let closing = healed.history().and_then(|h| h.faces.iter().position(|f| f.origins.contains(&from))).ok_or_else(|| fail("face"))?;
+        let rim: Vec<usize> = healed.record().edges.iter().enumerate().filter(|(_, e)| faces_of(e).contains(&closing)).map(|(i, _)| i).collect();
+        // The new part of the closing face lies among the deleted faces.
+        let mut gap = Aabb3::EMPTY;
+        for p in &self.deleted {
+            gap.add(*p);
+        }
+        let gap = gap.inflated(self.tol);
+        for f in 0..self.rec.faces.len() {
+            if self.gone(f) || plan.members.contains(&f) || plan.walls.contains_key(&f) {
+                continue;
+            }
+            let Some(points) = self.rim_points(f) else { continue };
+            let mut held = Aabb3::EMPTY;
+            for p in &points {
+                held.add(*p);
+            }
+            if !held.meets(&gap) {
+                continue;
+            }
+            for x in self.on_the_plane(f, &points, &plan.plane)? {
+                let near = |faces: &[usize], edges: &[usize]| healed.closest_to_point(faces, edges, arr(x)).map(|c| c.map(|c| c.distance));
+                // Clear of the closing face's rim, where the faces beside it end.
+                if near(&[closing], &[])?.is_some_and(|d| d <= self.tol) && near(&[], &rim)?.is_none_or(|d| d > 10.0 * self.tol) {
+                    return Ok(Some(fail(format!(
+                        "face {f} ({}) ends among the faces taken off, past the plane of face {first}, which would close the gap. Delete it first, with the faces it leads to",
+                        surface_kind(self.rec, f)
+                    ))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The points along the edges of face `f`; `None` where one cannot be read.
+    fn rim_points(&self, f: usize) -> Option<Vec<Vec3>> {
+        let mut out = Vec::new();
+        for e in crate::offset::face_edges(self.rec, f) {
+            out.extend(samples(&self.asm, e)?);
+        }
+        Some(out)
+    }
+
+    /// Points of face `f`, with `points` along its edges, on `plane`: one inside it where it lies
+    /// on the plane, and where its edges are on both sides, points where it passes through. Each
+    /// is found from a point over the plane and the nearest one under it by halving: the middle
+    /// of the two is dropped on the face, and takes the place of the one on its side.
+    fn on_the_plane(&self, f: usize, points: &[Vec3], plane: &Plane) -> Result<Vec<Vec3>> {
+        let height = |p: Vec3| reach(&[p], plane).map_or(0.0, |(h, _)| h);
+        let over: Vec<Vec3> = points.iter().copied().filter(|p| height(*p) > self.tol).collect();
+        let under: Vec<Vec3> = points.iter().copied().filter(|p| height(*p) < -self.tol).collect();
+        if over.is_empty() && under.is_empty() && !points.is_empty() {
+            return Ok(vec![crate::surface_untrim::face_point(self.body, f)?]);
+        }
+        let mut out = Vec::new();
+        for start in over.iter().step_by(FOLLOWED) {
+            let Some(end) = under.iter().min_by(|a, b| a.dist(*start).total_cmp(&b.dist(*start))) else { break };
+            let (mut above, mut below) = (*start, *end);
+            for _ in 0..HALVINGS {
+                let Some(on) = self.body.closest_to_point(&[f], &[], arr((above + below) * 0.5))? else { break };
+                let x = Vec3::from(on.to);
+                let h = height(x);
+                if h.abs() <= 0.5 * self.tol {
+                    out.push(x);
+                    break;
+                }
+                if h > 0.0 { above = x } else { below = x }
+            }
+        }
+        Ok(out)
     }
 
     /// Whether, along round wall `f`, a deleted face is flat or has no edge on the closing plane.

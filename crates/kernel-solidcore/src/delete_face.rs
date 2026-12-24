@@ -5240,6 +5240,31 @@ mod tests {
         closed_by_a_plane("shallow, picked whole", &shallow, &whole, 80000.0, 4);
     }
 
+    /// #38543, review: beside the through hole a second one comes up from below. Where it ends
+    /// inside the boss, at z = 10, the plate's top would close over it, so that is refused, for a
+    /// square pocket too, and the hole's face is named. Where it ends at z = 6, in the plate, the
+    /// boss comes off: 80000 less 8 of the radius 4 hole, 128π, and 6 of the radius 2 one, 24π. A
+    /// post beside the boss, inside the square round it, is no such face: radius 2, 12 high, 48π.
+    #[test]
+    fn a_hole_from_below_that_ends_in_the_boss_is_refused() {
+        use std::f64::consts::PI;
+        let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
+        let picks = [Vec3::new(34.0, 50.0, 10.0), Vec3::new(50.0, 65.5, 12.0)];
+        let through = (44.0, 50.0, -1.0, 4.0, 20.0);
+        let round = plate_100(1.0, std::slice::from_ref(&boss), &[through, (57.0, 50.0, -1.0, 2.0, 11.0)]);
+        let pocket = box_solid(Vec3::new(55.0, 48.0, -1.0), Vec3::new(59.0, 52.0, 10.0)).unwrap();
+        let square = boolean(&plate_100(1.0, std::slice::from_ref(&boss), &[through]), &pocket, BoolOp::Cut).unwrap().unwrap();
+        for (name, body) in [("round", &round), ("square", &square)] {
+            let e = delete_faces(body, &picked_faces(body, &picks)).map(|b| b.volume_at(1e-8)).unwrap_err().to_string();
+            assert!(e.contains("ends among the faces taken off"), "{name}: {e}");
+        }
+        let short = plate_100(1.0, std::slice::from_ref(&boss), &[through, (57.0, 50.0, -1.0, 2.0, 7.0)]);
+        closed_by_a_plane("ends in the plate", &short, &picks, 80000.0 - 152.0 * PI, 2);
+        let post = cylinder(Vec3::new(63.5, 63.5, 8.0), Vec3::Z, 2.0, 12.0).unwrap();
+        let beside = plate_100(1.0, &[boss, post], &[through]);
+        closed_by_a_plane("post beside the boss", &beside, &picks, 80000.0 - 128.0 * PI + 48.0 * PI, 2);
+    }
+
     /// Both chamfers of a tube picked (every blend face there is): the refusal does not ask for
     /// "all the round faces" (#31702).
     #[test]
