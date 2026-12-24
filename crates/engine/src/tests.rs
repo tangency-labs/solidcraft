@@ -2463,6 +2463,7 @@ mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
 mod round_under_taller_wall_saved;
+mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_blind_beside_through_hole_saved;
