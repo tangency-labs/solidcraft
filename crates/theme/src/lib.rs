@@ -51,6 +51,8 @@ thread_local! {
     /// The 3D view's background when Preferences give it one (#7688, #9230), per thread like the
     /// rest. `None`: the theme's gradient.
     static VIEWPORT_BACKGROUND: Cell<Option<ViewBackground>> = const { Cell::new(None) };
+    /// The 3D view is in its classic look ([`set_classic_view`]).
+    static CLASSIC_VIEW: Cell<bool> = const { Cell::new(false) };
     /// The last published frame, guarded by every palette input so another app/context cannot
     /// reuse it after changing the thread's theme. Resolution/fade state lives in that context.
     static PUBLISHED: Cell<Option<PublishedTab>> = const { Cell::new(None) };
@@ -65,6 +67,7 @@ pub struct Environment {
     pub logo: bool,
     pub viewport: Option<bool>,
     pub background: Option<ViewBackground>,
+    pub classic: bool,
 }
 
 impl Environment {
@@ -77,6 +80,7 @@ impl Environment {
             logo: LOGO_ACCENT.get(),
             viewport: VIEWPORT_DARK.get(),
             background: viewport_background(),
+            classic: CLASSIC_VIEW.get(),
         }
     }
 
@@ -1206,6 +1210,8 @@ pub struct Tokens {
     pub sketch_mode_tint: f32,
     /// Footer navigation icon size.
     pub sketch_footer_icon_size: f32,
+    /// A T-spline cage point's weight ring radius at weight 1, on screen: weight 8 doubles it.
+    pub weight_ring_radius: f32,
     /// Extra section heading letter spacing as a fraction of font size.
     pub font_section_tracking: f32,
     pub app_bar: Color32,
@@ -1788,17 +1794,36 @@ impl Tokens {
     /// the built-in Dark view. `None`: the view is drawn with the window's own tokens.
     pub fn viewport_own(mode: ColorVision) -> Option<Tokens> {
         VIEWPORT_DARK.get().map(|dark| {
-            let t = if dark { Tokens::dark() } else { Tokens::light() };
+            let t = if dark { Tokens::dark() } else { Tokens::light() }.with_classic_view(dark);
             let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
             t.with_vision(dark, mode)
         })
+    }
+
+    /// The body and sketch colours the dark theme had before the clean studio look, where the view is
+    /// in its classic look ([`set_classic_view`]). A theme file's own colours stay.
+    fn with_classic_view(mut self, dark: bool) -> Tokens {
+        if dark && CLASSIC_VIEW.get() {
+            let now = Tokens::dark();
+            let sketch = Color32::from_rgb(92, 150, 255);
+            for (colour, own, classic) in [
+                (&mut self.body, now.body, Color32::from_rgb(152, 156, 162)),
+                (&mut self.sketch, now.sketch, sketch),
+                (&mut self.sketch_point_free, now.sketch_point_free, sketch),
+            ] {
+                if *colour == own {
+                    *colour = classic;
+                }
+            }
+        }
+        self
     }
 
     /// The tokens of a theme and colour vision mode: a theme file's palette when one is on for
     /// that base ([`set_custom`]), else the built-in one; the colour vision mode on top.
     pub fn themed(dark: bool, mode: ColorVision) -> Tokens {
         let custom = CUSTOM.get().filter(|c| c.dark == dark).map(|c| c.tokens);
-        let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() });
+        let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() }).with_classic_view(dark);
         let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
         t.with_vision(dark, mode)
     }
@@ -1934,6 +1959,11 @@ pub fn set_viewport_background(background: Option<ViewBackground>) {
     VIEWPORT_BACKGROUND.set(background);
 }
 
+/// Give the 3D view the dark theme's body and sketch colours of its classic look.
+pub fn set_classic_view(classic: bool) {
+    CLASSIC_VIEW.set(classic);
+}
+
 fn visuals(dark: bool) -> egui::Visuals {
     let t = Tokens::themed(dark, vision());
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -2004,6 +2034,23 @@ pub fn panel_motion_ease(progress: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_classic_view_has_the_dark_themes_earlier_colours_only() {
+        use super::{ColorVision, Tokens, set_classic_view};
+        let (dark, light) = (Tokens::themed(true, ColorVision::Off), Tokens::themed(false, ColorVision::Off));
+        set_classic_view(true);
+        let classic = Tokens::themed(true, ColorVision::Off);
+        assert_eq!(classic.body, egui::Color32::from_rgb(152, 156, 162));
+        assert_eq!([classic.sketch, classic.sketch_point_free], [egui::Color32::from_rgb(92, 150, 255); 2]);
+        let back = Tokens { body: dark.body, sketch: dark.sketch, sketch_point_free: dark.sketch_point_free, ..classic };
+        assert_eq!(back, dark, "nothing else differs");
+        assert_eq!(Tokens::themed(false, ColorVision::Off), light, "the light theme never changed");
+        let own = Tokens { body: egui::Color32::RED, ..Tokens::dark() }.with_classic_view(true);
+        assert_eq!(own.body, egui::Color32::RED, "a theme's own colour stays");
+        set_classic_view(false);
+        assert_eq!(Tokens::themed(true, ColorVision::Off), dark);
+    }
 
     /// A surface's isoparms show on its faces less than its edges do, and stay visible against the
     /// view's background (seen at the sheet's silhouette), on both bases.

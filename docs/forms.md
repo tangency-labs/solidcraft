@@ -671,6 +671,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.prototype.merge_edge` | Merge two open rims into one, on one Form or with another Form |
+| `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
 | `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |

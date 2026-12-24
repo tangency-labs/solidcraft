@@ -18,7 +18,7 @@
 //! |------------------------------------------|----------|
 //! | `FilletSession::roll_over_tangent_edges`, `round_apart`, `rounds_ends`, `face_vertices` (private) | none |
 //! | `rails_wholly_past`, `sides_wholly_off`, `carried` (private) | none (the tangent case `ProcessFullRollOver` refuses as "Unimplemented Tangent Rollover Case") |
-//! | `is_ball_at`, `contact_at`, `offset_proved_regular`, `nurb_offset_unfolded` (private) | none |
+//! | `is_ball_at`, `contact_at`, `offset_proved_regular`, `offset_proved_on_meridian`, `nurb_offset_unfolded` (private) | none |
 //! | `SessionObjects::rolled_rails_on_their_faces`, `rail_within_face`, `rail_clear_of` (private) | none |
 //!
 //! The sections only propose such a rollover: it is accepted after the trace, once each rolled
@@ -38,8 +38,10 @@ use std::collections::BTreeMap;
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
-    edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
+    edge_pipe_between, outward_normal_near, EdgeSupport, FanParameter, FanReach, CURVE_TOL,
+    LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
@@ -59,7 +61,6 @@ use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
-use crate::query::api_queries::face_normal_at_uv;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -1980,38 +1981,11 @@ fn onto_edge_roll(
     )))
 }
 
-/// The outward unit normal of `face` at the point of its surface nearest `point`, on the side of
-/// its void region; `None` where the face has no surface, the drop fails or no use of it faces
-/// a void.
+/// The pipe about `rollover.edge` as `rail`'s support, rolled off `inputs.faces[rail]` onto
+/// `rollover.face` ([`edge_pipe_between`]).
 ///
 /// # Errors
-/// Those of the drop, the topology queries and the normal's evaluation.
-fn outward_normal_near(
-    k: &Kernel,
-    target: &Brep,
-    face: FaceId,
-    point: Point3,
-) -> Result<Option<Vec3>> {
-    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
-        return Ok(None);
-    };
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let dropped =
-        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
-    if !dropped.success {
-        return Ok(None);
-    }
-    let Some(away) = crate::blend::contact_crossings::void_faceuse(target, face)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value,
-    ))
-}
-
-/// The pipe about `rollover.edge` as `rail`'s support: its fan runs from the faces' outward
-/// normals at the edge's middle, the rolled-off face `inputs.faces[rail]` and `rollover.face`
-/// (`None` where a face has no surface or the drop fails), with those normals.
+/// Those of [`edge_pipe_between`].
 fn edge_pipe_support(
     k: &Kernel,
     target: &Brep,
@@ -2019,59 +1993,26 @@ fn edge_pipe_support(
     rail: usize,
     rollover: Rollover,
 ) -> Result<Option<EdgeSupport>> {
-    let Some(curve) = edge::evaluation_curve(target, rollover.edge)? else {
-        return Ok(None);
-    };
-    let ivl = edge::interval(target, rollover.edge)?;
-    let at = ivl.evaluate(0.5);
-    let middle = curve.evaluate_point(k, at)?;
     let (Some(&offset), Some(&rolled_off)) = (inputs.offsets.get(rail), inputs.faces.get(rail))
     else {
         return Ok(None);
     };
-    let mut normals = [Vec3::UNDEF; 2];
-    for (normal, face) in normals.iter_mut().zip([rolled_off, rollover.face]) {
-        let Some(n) = outward_normal_near(k, target, face, middle)? else {
-            return Ok(None);
-        };
-        *normal = n;
-    }
-    // a pipe swept about a curve that is neither a line nor a circle is asked to lie within a
-    // hundredth of the body's tolerance of the exact one ([`PIPE_FIT`])
-    let fit = target.tolerance() * PIPE_FIT;
-    let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs(), fit)? else {
+    // proved at the edge's first use, whichever side that lies on, as before rides (#16948) had
+    // the proof at the void's side: this roll and what it leaves to other constructions stay
+    let Some(proved_at) = crate::topology::edgeuse::p1::primary_edgeuse(target, rollover.edge)?
+    else {
         return Ok(None);
     };
-    // a swept pipe is not clipped where it folds, as a torus is: the tube of the ball's radius
-    // over the faces' outward fan is proved regular all along the edge, or it is no support.
-    // The proof runs on a standing copy, as the trial that first builds this support does, so
-    // the trial and the roll it decides take the same answer.
-    if support.swept() {
-        let mut copy = target.clone_standing_for_self()?;
-        let Some(eu) = crate::topology::edgeuse::p1::primary_edgeuse(&copy, rollover.edge)? else {
-            return Ok(None);
-        };
-        let regular = probe(crate::query::tangent_edge::tube_regularity(
-            k,
-            &mut copy,
-            eu,
-            offset.abs(),
-            true,
-        ))?;
-        if regular != Some(crate::query::tangent_edge::TubeRegularity::Regular) {
-            return Ok(None);
-        }
-    }
-    Ok(Some(support))
+    edge_pipe_between(
+        k,
+        target,
+        rollover.edge,
+        [rolled_off, rollover.face],
+        offset.abs(),
+        proved_at,
+        FanReach::Normals,
+    )
 }
-
-/// The share of the body's tolerance the sweep is asked to keep a pipe about a sharp edge's
-/// curve within the exact pipe ([`edge_support`]): a hundredth, so the rail traced on it is
-/// left nearly all of the bound [`rail_on_edge`] checks it on the edge by (the solver's fit and
-/// twice the edge's zone, each at least the body's tolerance). It is the sweep's asked fit, not
-/// a proved one: the rail is checked on the edge after the trace, and each section's ball in
-/// the faces' own fan ([`carried_rolled`]).
-const PIPE_FIT: f64 = 0.01;
 
 /// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
 /// at least `tol` radians from it.
@@ -2301,6 +2242,11 @@ const FOLD_DEPTH: u32 = 32;
 /// reverse over the whole surface, read at `at`, a point of the face, where the two must agree
 /// to within 60 degrees. Anything else is not proved.
 ///
+/// A surface of revolution, a torus among them, is proved on one meridian first
+/// ([`offset_proved_on_meridian`]): the boxes over the whole of a thin ring's rational net, as
+/// an earlier round leaves on a boss, are proved so slowly that they used up [`FOLD_BOXES`] of
+/// them and stayed unproved.
+///
 /// # Errors
 /// Those of the evaluations, the NURB and the bound; a cancellation.
 fn offset_proved_regular(
@@ -2348,7 +2294,274 @@ fn offset_proved_regular(
     let d = if facing > 0.0 { offset } else { -offset };
     let domain = crate::topology::face::p2::uv_domain(target, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    if offset_proved_on_meridian(k, surface, nurb, d, uv_box)? {
+        return Ok(true);
+    }
     nurb_offset_unfolded_once(k, nurb, d, uv_box)
+}
+
+/// How far past the offset asked [`offset_proved_on_meridian`] proves it, as a share of it.
+const MERIDIAN_MARGIN: f64 = 1.0 / 1024.0;
+
+/// How far a control point of a net may lie from the surface of revolution the net is read as
+/// ([`net_is_revolved`]), as a share of the net's reach from the point on its axis.
+const REVOLVED: f64 = 1.0e-11;
+
+/// The least size of the generator [`net_is_revolved`] takes, as a share of the net's reach: on
+/// a smaller one a net within [`REVOLVED`] could differ in curvature by more than the margin.
+const REVOLVED_GENERATOR: f64 = 1.0e-4;
+
+/// Whether the offset by `d` of `surface`, a surface of revolution (a torus, such as a round on a
+/// circular edge leaves), is proved regular and not inside out over `uv_box` of its net `nurb` by
+/// one meridian of it. `false` says nothing about the offset.
+///
+/// Where the net is a surface of revolution ([`net_is_revolved`]), its principal curvatures do
+/// not vary along the sweep, so [`unfolded_on`]'s test on a narrow strip of one sweep span, over
+/// the whole of the generator's side of `uv_box`, speaks for every meridian. The net is such a
+/// surface only to within [`REVOLVED`] of its reach, in its control points, and so in its first
+/// and second partials, which are bounded sums of their differences. The strip is therefore
+/// proved at `d (1 + m)`, `m` = [`MERIDIAN_MARGIN`]: where both factors `1 - k_i d (1 + m)` are
+/// positive, both `1 - k_i d` are at least `m / (1 + m)`, which is far more than a curvature
+/// read off a net that near can differ by.
+///
+/// # Errors
+/// Those of reading the net; a cancellation.
+fn offset_proved_on_meridian(
+    k: &Kernel,
+    surface: &Surface,
+    nurb: &crate::nurbs::srf_basic::Surface,
+    d: f64,
+    uv_box: [f64; 4],
+) -> Result<bool> {
+    let recognised;
+    let surface = match surface.kind() {
+        SurfaceKind::BSpline(net) => {
+            recognised = probe(net.recognised_analytic(k))?.flatten();
+            match &recognised {
+                Some(found) => found,
+                None => return Ok(false),
+            }
+        }
+        _ => surface,
+    };
+    let place = match surface.kind() {
+        SurfaceKind::SurfOfRevolution(revolved) => revolved.position,
+        SurfaceKind::Torus(torus) => torus.base().position,
+        _ => return Ok(false),
+    };
+    let Ok(axis) = place.z_axis().unitize() else {
+        return Ok(false);
+    };
+    let far = d * (1.0 + MERIDIAN_MARGIN);
+    for sweep_u in [true, false] {
+        if net_is_revolved(nurb, place.origin(), axis, sweep_u)? {
+            return meridian_unfolded(k, nurb, far, uv_box, sweep_u);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the net `nurb`, swept along `u` (`sweep_u`) or `v`, is a surface of revolution about
+/// the line through `origin` along the unit `axis`, to within [`REVOLVED`] of its reach.
+///
+/// With `q_ij` a control point's part across the axis, `z_ij` its height along it and `w_ij` its
+/// weight (`i` across the sweep, `j` along the generator), that is: `z_ij = z_0j`; `q_ij =
+/// (r_j / r_k) q_ik` with `r_j = |q_0j|` and `k` the widest column; `w_ij w_0k = w_0j w_ik`; and
+/// column `k` a circle. The surface is then `z(v) axis + r(v) c(u)`, `c` the unit circle. The
+/// sweep must be rational quadratic arcs (knots clamped, each inner one double), and an arc with
+/// ends `A`, `C`, middle point `B` and weights `w0`, `w1`, `w2` lies on the circle of radius `r`
+/// where `A.A = C.C = B.A = B.C = r^2` and `2 w1^2 (B.B - r^2) + w0 w2 (A.C - r^2) = 0`.
+///
+/// # Errors
+/// Those of reading the control points.
+fn net_is_revolved(
+    nurb: &crate::nurbs::srf_basic::Surface,
+    origin: Point3,
+    axis: Vec3,
+    sweep_u: bool,
+) -> Result<bool> {
+    let (p, q) = nurb.degrees();
+    let (degree, knots, sweep, generator) = if sweep_u {
+        (p, nurb.u_knots(), nurb.n(), nurb.m())
+    } else {
+        (q, nurb.v_knots(), nurb.m(), nurb.n())
+    };
+    let count = sweep + 1;
+    if degree != 2 || count < 3 || count % 2 == 0 || knots.len() != count + 3 {
+        return Ok(false);
+    }
+    let same = |ks: &[f64]| ks.windows(2).all(|w| w.first() == w.last());
+    let clamped = knots.get(..3).is_some_and(same) && knots.get(count..).is_some_and(same);
+    let doubled = knots.get(3..count).is_some_and(|ks| ks.chunks(2).all(same));
+    if !clamped || !doubled {
+        return Ok(false);
+    }
+    // each control point: across the axis, along it, its weight
+    let mut net: Vec<Vec<(Vec3, f64, f64)>> = Vec::new();
+    let mut reach = 0.0_f64;
+    for i in 0..count {
+        let mut row = Vec::new();
+        for j in 0..=generator {
+            let c = if sweep_u {
+                nurb.cpt(i, j)?
+            } else {
+                nurb.cpt(j, i)?
+            };
+            let from = c.to_euclid() - origin;
+            let finite = from.x.is_finite() && from.y.is_finite() && from.z.is_finite();
+            if !(finite && c.w != crate::nurbs::math::NOW && c.w > 0.0 && c.w.is_finite()) {
+                return Ok(false);
+            }
+            reach = reach.max(from.length());
+            let height = from.dot(axis);
+            row.push((from - axis * height, height, c.w));
+        }
+        net.push(row);
+    }
+    let Some(first) = net.first() else {
+        return Ok(false);
+    };
+    let mut widest: Option<(usize, f64)> = None;
+    for (j, &(across, _, _)) in first.iter().enumerate() {
+        let r = across.length();
+        if widest.is_none_or(|(_, most)| r > most) {
+            widest = Some((j, r));
+        }
+    }
+    let near = REVOLVED * reach;
+    let Some((column, radius)) = widest.filter(|&(_, r)| r > near) else {
+        return Ok(false);
+    };
+    // a generator too small beside the reach: its curvatures could differ by too much
+    let generator_spans = first.first().is_some_and(|&(across0, height0, _)| {
+        first.iter().any(|&(across, height, _)| {
+            (across - across0).length() + (height - height0).abs() > REVOLVED_GENERATOR * reach
+        })
+    });
+    if !generator_spans {
+        return Ok(false);
+    }
+    let Some(&(_, _, first_weight)) = first.get(column) else {
+        return Ok(false);
+    };
+    for row in &net {
+        let Some(&(widest_across, _, row_weight)) = row.get(column) else {
+            return Ok(false);
+        };
+        for (&(across, height, weight), &(across0, height0, weight0)) in row.iter().zip(first) {
+            let off = across * radius - widest_across * across0.length();
+            let product = weight0 * row_weight;
+            if !((height - height0).abs() <= near
+                && off.length() <= near * radius
+                && (weight * first_weight - product).abs() <= REVOLVED * product)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    let circle: Vec<(Vec3, f64)> = net
+        .iter()
+        .filter_map(|row| row.get(column).map(|&(across, _, w)| (across, w)))
+        .collect();
+    let square = radius * radius;
+    let within = near * radius;
+    let on = |x: f64| (x - square).abs() <= within;
+    for start in (0..sweep).step_by(2) {
+        let Some(&[(a, w0), (b, w1), (c, w2)]) = circle.get(start..start + 3) else {
+            return Ok(false);
+        };
+        let middle = 2.0 * w1 * w1 * (b.dot(b) - square) + w0 * w2 * (a.dot(c) - square);
+        if !(on(a.dot(a))
+            && on(c.dot(c))
+            && on(b.dot(a))
+            && on(b.dot(c))
+            && middle.abs() <= 4.0 * within * w0 * w2)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`unfolded_on`]'s test of `d` over a strip 2^-19 of the first sweep span wide, at its middle,
+/// and the whole generator side of `uv_box` (the sweep along `u` where `sweep_u`), halved along
+/// the generator until each box is proved: at most [`FOLD_BOXES`] boxes, each halved at most
+/// [`FOLD_DEPTH`] times.
+///
+/// # Errors
+/// A cancellation.
+fn meridian_unfolded(
+    k: &Kernel,
+    nurb: &crate::nurbs::srf_basic::Surface,
+    d: f64,
+    [u0, u1, v0, v1]: [f64; 4],
+    sweep_u: bool,
+) -> Result<bool> {
+    let (sweep, along, lo, hi) = if sweep_u {
+        (nurb.u_knots(), nurb.v_knots(), v0, v1)
+    } else {
+        (nurb.v_knots(), nurb.u_knots(), u0, u1)
+    };
+    let finite = sweep.iter().chain(along).all(|x| x.is_finite());
+    let within = along.first().is_some_and(|&x| x <= lo)
+        && along.last().is_some_and(|&x| hi <= x)
+        && lo < hi;
+    let Some(&start) = sweep.first() else {
+        return Ok(false);
+    };
+    let Some(&end) = sweep.iter().find(|&&x| x > start) else {
+        return Ok(false);
+    };
+    if !d.is_finite() || !finite || !within {
+        return Ok(false);
+    }
+    let Ok(net) = crate::offset::construction::sheets::witness_net(nurb) else {
+        return Ok(false);
+    };
+    let (middle, half) = (0.5 * (start + end), (end - start) / 1_048_576.0);
+    let at = knots_within(along, lo, hi);
+    let mut stack: Vec<([f64; 2], u32)> = at
+        .iter()
+        .zip(at.iter().skip(1))
+        .map(|(&a, &b)| ([a, b], 0))
+        .collect();
+    let mut examined = 0usize;
+    while let Some(([a, b], depth)) = stack.pop() {
+        k.check_cancelled(OP)?;
+        examined += 1;
+        if examined > FOLD_BOXES {
+            return Ok(false);
+        }
+        let (s0, s1) = (middle - half, middle + half);
+        let cell = if sweep_u {
+            [s0, s1, a, b]
+        } else {
+            [a, b, s0, s1]
+        };
+        match unfolded_on(&net, d, cell) {
+            Unfolded::Proved => {}
+            Unfolded::Refused => return Ok(false),
+            Unfolded::Open(_) if depth >= FOLD_DEPTH => return Ok(false),
+            Unfolded::Open(_) => {
+                let m = 0.5 * (a + b);
+                stack.push(([a, m], depth + 1));
+                stack.push(([m, b], depth + 1));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `lo`, the knots strictly between it and `hi`, each once, and `hi`.
+fn knots_within(knots: &[f64], lo: f64, hi: f64) -> Vec<f64> {
+    let mut at = vec![lo];
+    for &x in knots {
+        if x > lo && x < hi && at.last() != Some(&x) {
+            at.push(x);
+        }
+    }
+    at.push(hi);
+    at
 }
 
 /// [`nurb_offset_unfolded`], answered from the kernel's certificates where it was asked of the
@@ -2449,17 +2662,8 @@ fn nurb_offset_unfolded_counted(
         return Ok(None);
     };
     // the box cut at the knot lines inside it: each cell on one polynomial piece
-    let cuts = |knots: &[f64], lo: f64, hi: f64| {
-        let mut at = vec![lo];
-        for &x in knots {
-            if x > lo && x < hi && at.last() != Some(&x) {
-                at.push(x);
-            }
-        }
-        at.push(hi);
-        at
-    };
-    let (us, vs) = (cuts(nurb.u_knots(), u0, u1), cuts(nurb.v_knots(), v0, v1));
+    let us = knots_within(nurb.u_knots(), u0, u1);
+    let vs = knots_within(nurb.v_knots(), v0, v1);
     let mut examined = 0usize;
     let mut stack: Vec<OpenBox> = Vec::new();
     for (&a, &b) in us.iter().zip(us.iter().skip(1)) {
@@ -3084,7 +3288,13 @@ fn rail_end_touches_face(
 /// Finds a small parameter inset from `ctx.lo` (`at_start`) or `ctx.hi` where `ctx.curve` has
 /// moved strictly clear of `other` (certified lower bound `> 1.5 * ctx.gap`) while staying
 /// strictly inside `ctx.face` along the departure stub. Returns `None` if no inset up to 5% of
-/// the rail's parameter span clears `other` cleanly inside `ctx.face`.
+/// the rail's parameter span clears `other` cleanly inside `ctx.face`; in a seam split session
+/// (`ctx.seam_split`), up to nine tenths of it. A piece of an edge split where its ball's
+/// contact crosses a tangent seam ([`crate::blend::contact_crossings`]) may be short, its rail
+/// running from near the seam to the seam itself: a twentieth of its span does not leave the
+/// seam's gap, while the rail lies on `ctx.face` there (each stub point is checked on it), so it
+/// cannot cross into `other`, whose boundary with `ctx.face` the seam is. The stub is then checked
+/// at sixteen points, not three.
 ///
 /// # Errors
 /// Those of the evaluations, distance bounds, drops and classifications.
@@ -3096,14 +3306,17 @@ fn end_inset_clear_of(
     at_start: bool,
 ) -> Result<Option<f64>> {
     const FRACTIONS: [f64; 7] = [1e-5, 1e-4, 1e-3, 5e-3, 1e-2, 2.5e-2, 5e-2];
+    const SEAM_FRACTIONS: [f64; 5] = [0.1, 0.25, 0.5, 0.75, END_STUB];
     const STUB_STEPS: [f64; 3] = [0.25, 0.5, 0.75];
+    const SEAM_STUB_STEPS: u32 = 16;
     let span = ctx.hi - ctx.lo;
     if !span.is_finite() || span <= 0.0 {
         return Ok(None);
     }
-    let clear_want = 1.5 * ctx.gap;
+    let clear_want = END_CLEARANCE * ctx.gap;
     let bound_want = 2.0 * ctx.gap;
-    for frac in FRACTIONS {
+    let seam: &[f64] = if ctx.seam_split { &SEAM_FRACTIONS } else { &[] };
+    for &frac in FRACTIONS.iter().chain(seam) {
         let delta = frac * span;
         let t_in = if at_start {
             ctx.lo + delta
@@ -3181,7 +3394,14 @@ fn end_inset_clear_of(
                 return Ok(None);
             }
         }
-        for step in STUB_STEPS {
+        let steps: Vec<f64> = if frac > 5e-2 {
+            (1..SEAM_STUB_STEPS)
+                .map(|i| f64::from(i) / f64::from(SEAM_STUB_STEPS))
+                .collect()
+        } else {
+            STUB_STEPS.to_vec()
+        };
+        for step in steps {
             let t = if at_start {
                 ctx.lo + step * delta
             } else {
@@ -3952,25 +4172,33 @@ fn crossed_contacts(
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let drop =
             surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
-        if !drop.success || !offset_proved_regular(k, b, face, signed, drop.result_uv)? {
+        if !drop.success {
             return Ok(None);
         }
-        *slot = Some(Rollover {
+        let rollover = Rollover {
             edge: seam,
             face,
             opposite_normals,
             prismatic_beyond: false,
             onto_edge: false,
-        });
+        };
+        *slot = Some((rollover, signed, drop.result_uv));
     }
     let [Some(left), Some(right)] = plan else {
         return Ok(None);
     };
     let along = (section.ends[1] - section.ends[0]).dot(section.d).signum();
-    if left.face != right.face && (stations[0] - stations[1]) * along > b.tolerance() {
-        return Ok(Some([left, right]));
+    let reversed = (stations[0] - stations[1]) * along > b.tolerance();
+    if left.0.face == right.0.face || !reversed {
+        return Ok(None);
     }
-    Ok(None)
+    // Last, since it bounds the whole surface: most links keep the usual order and never need it.
+    for (rollover, signed, at) in [&left, &right] {
+        if !offset_proved_regular(k, b, rollover.face, *signed, *at)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some([left.0, right.0]))
 }
 
 /// Bound the distance to the actual trim, since the unbounded tangent
@@ -4149,6 +4377,119 @@ mod tests {
             assert_eq!(proofs(&k), (hits + 2, proved + 1), "{d}");
         }
         assert!(most > 4 * FOLD_BATCH, "{most} boxes: no batch was full");
+    }
+
+    /// A torus of ring radius 10 and tube radius 1 offset by `t` out of its tube is the torus of
+    /// tube `1 + t`, which folds at the tube's centre line (`t = -1`) and at the axis (`t = 9`)
+    /// only. Neither one meridian nor the boxes prove those two or an offset past them.
+    #[test]
+    fn a_torus_s_offset_is_proved_regular_by_its_radii() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_torus(
+            &mut k,
+            Point3::new(3.0, -4.0, 5.0),
+            10.0,
+            1.0,
+        )
+        .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    SurfaceKind::Torus(_)
+                )
+            })
+            .unwrap();
+        let domain = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+        let at = Point2::new(
+            0.4 * domain.min.x + 0.6 * domain.max.x,
+            0.4 * domain.min.y + 0.6 * domain.max.y,
+        );
+        let surface = crate::topology::face::p2::surface(&b, face)
+            .unwrap()
+            .unwrap();
+        // the way out of the tube at that point, against the surface's normal
+        let p = surface.evaluate_point(&k, at).unwrap() - Point3::new(3.0, -4.0, 5.0);
+        let radial = (p.x * p.x + p.y * p.y).sqrt();
+        let n = surface
+            .evaluate_normal(&k, at, KnotSide::Left, KnotSide::Left)
+            .unwrap();
+        let away = (p.x * n.x + p.y * n.y) * (1.0 - 10.0 / radial) + p.z * n.z;
+        let out = away.signum();
+        for t in [-0.99, -0.5, 1.0, 5.0, 8.99] {
+            assert!(
+                offset_proved_regular(&k, &b, face, t * out, at).unwrap(),
+                "{t}"
+            );
+        }
+        for t in [-3.0, -1.0, 9.0, 12.0, f64::NAN] {
+            assert!(
+                !offset_proved_regular(&k, &b, face, t * out, at).unwrap(),
+                "{t}"
+            );
+        }
+    }
+
+    /// The round of radius 0.6 on the top edge of a 1 high cylinder of radius 10 is a torus of
+    /// ring 9.4 and tube 0.6, kept as a surface of revolution. One meridian proves its offset by
+    /// 0.3 either way, and by 0.6 out of the tube only: 0.6 into it folds at the tube's centre
+    /// line. Asked of the meridian itself, so that the boxes over the whole cannot answer for it.
+    #[test]
+    fn a_round_s_torus_is_proved_on_one_meridian() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            1.0,
+        )
+        .unwrap();
+        let rim = b
+            .edges()
+            .ids()
+            .find(|&e| {
+                edge::evaluation_curve(&b, e)
+                    .unwrap()
+                    .and_then(|curve| {
+                        crate::blend::fillet_executive::session::fit_size::circle_of(&curve)
+                    })
+                    .is_some_and(|(centre, _, _)| (centre.z - 1.0).abs() < 1e-9)
+            })
+            .unwrap();
+        crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut b, &[rim], 0.6, 1, 1, 1.0)
+            .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    SurfaceKind::SurfOfRevolution(_)
+                        | SurfaceKind::Torus(_)
+                        | SurfaceKind::BSpline(_)
+                )
+            })
+            .unwrap();
+        let surface = crate::topology::face::p2::surface(&b, face)
+            .unwrap()
+            .unwrap();
+        let with = crate::topology::brep::p3::with_nurb(&k, surface)
+            .unwrap()
+            .unwrap();
+        let nurb = with.gw_nurb().unwrap();
+        let domain = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+        let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+        let proved = |d: f64| offset_proved_on_meridian(&k, surface, nurb, d, uv_box).unwrap();
+        assert!(proved(0.3) && proved(-0.3));
+        assert_ne!(proved(0.6), proved(-0.6));
     }
 
     /// A non-finite offset, control point or knot is not proved (the enclosures' folds would
