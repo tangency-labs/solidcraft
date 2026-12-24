@@ -5653,10 +5653,109 @@ pub struct SimpleShell {
 /// meet each other before they reach the opening (a block open at a round along its edge) build
 /// with the round in two pieces and are refused with it in one (solidcraft#33991).
 ///
+/// (not upstream, solidcraft#37129) An inward shell that cut two insets where they cross again
+/// further along their edge's line, and is refused or lost the hollow behind an open face
+/// ([`crate::offset::wall_room::opening_lost`]), is made again without those cuts, as it was made before them. One that lost
+/// that hollow either way is refused.
+///
+/// (not upstream) An inward shell refused after a short wall was taken out of its inset
+/// (`short_wall`, solidcraft#37233) is made again with those walls left to the merge, as it was
+/// before them: beside another wall that closes up too, the two walls next to the short one are
+/// not those that meet. That shell is kept only where it lost no hollow and its wall is nowhere
+/// thinner than asked
+/// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
 pub fn shell_brep_simple_reporting(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
+    if options.offset.distance >= 0.0 {
+        return shell_trying_splits(kernel, original, options, faces);
+    }
+    kernel.short_walls.leave_alone(false);
+    let first = shell_cutting_again(kernel, original, options, faces);
+    let met = kernel.short_walls.leave_alone(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.short_walls.leave_alone(true);
+    let again = shell_trying_splits(kernel, original, options, faces);
+    kernel.short_walls.leave_alone(false);
+    let wall = -options.offset.distance;
+    let kept = again.and_then(|made| {
+        let shell = &made.shell;
+        let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+        Ok(whole.then_some(made))
+    });
+    match kept {
+        Ok(Some(made)) => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the short walls of its inset taken as the
+/// kernel says: with the insets cut where they cross again, then without.
+fn shell_cutting_again(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    let wall = -options.offset.distance;
+    kernel.inset_crossings.set_cut(true);
+    let first = shell_trying_splits(kernel, original, options, faces);
+    let cut = kernel.inset_crossings.set_cut(false);
+    let refused = match first {
+        Ok(made)
+            if !crate::offset::wall_room::opening_lost(
+                kernel,
+                original,
+                &made.shell,
+                faces,
+                wall,
+            )? =>
+        {
+            return Ok(made)
+        }
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) => None,
+        Err(e) => Some(e),
+    };
+    if cut {
+        let again = shell_trying_splits(kernel, original, options, faces);
+        match again {
+            Ok(made)
+                if !crate::offset::wall_room::opening_lost(
+                    kernel,
+                    original,
+                    &made.shell,
+                    faces,
+                    wall,
+                )? =>
+            {
+                return Ok(made)
+            }
+            Err(e) if e.is_cancelled() || refused.is_none() => return Err(e),
+            _ => {}
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        SolidError::offset(OP_EXTENDED, OffsetFailure::Unsound { what })
+    }))
+}
+
+/// [`shell_brep_simple_reporting`]'s shell, with an inset's crossings taken as the kernel says.
+fn shell_trying_splits(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
