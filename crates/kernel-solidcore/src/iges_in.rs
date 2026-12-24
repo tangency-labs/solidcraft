@@ -1286,6 +1286,23 @@ impl<'a> Tr<'a> {
             110 => Ok(Curve::Line { start: cx.point(self.pt(c, 1)?), end: cx.point(self.pt(c, 4)?) }),
             126 => {
                 let nb = self.nurbs_curve(c, &cx)?;
+                // The curve is V(0)..V(1) of its knot range (§4.23); a part of it is not cut
+                // here, so it is refused rather than read whole.
+                let (k, m) = (self.i(c, 1)?, self.i(c, 2)?);
+                let ends = (|| {
+                    let (k, m) = (usize::try_from(k).ok()?, usize::try_from(m).ok()?);
+                    let at = 7usize.checked_add(k.checked_add(m)?.checked_add(2)?)?.checked_add(k.checked_add(1)?.checked_mul(4)?)?;
+                    let (lo, hi) = (self.n(c, 7 + m).ok()?, self.n(c, 7 + k + 1).ok()?);
+                    Some(((lo, hi), (self.n(c, at).ok()?, self.n(c, at + 1).ok()?)))
+                })();
+                if let Some(((lo, hi), (v0, v1))) = ends {
+                    let tol = 1e-9 * (hi - lo).abs().max(f64::MIN_POSITIVE);
+                    if !((v0 - lo).abs() <= tol && (v1 - hi).abs() <= tol) {
+                        return Err(format!(
+                            "entity {seq}: a ruled surface's curve that is part of its B-spline (V(0), V(1) inside its knots) is not read yet"
+                        ));
+                    }
+                }
                 Ok(if nb.pts.iter().all(|h| (h[3] - 1.0).abs() <= 1e-12) {
                     Curve::Spline { knots: nb.knots, points: nb.pts.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).collect() }
                 } else {

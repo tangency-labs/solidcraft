@@ -831,6 +831,29 @@ fn a_ruled_surface_with_bad_curves_is_refused() {
     }
 }
 
+/// A ruled surface whose B-spline curve is only part of its knot range (V(0) = 0.25, V(1) =
+/// 0.75 of a line from (0, 0, 0) to (20, 0, 0)) is refused with a warning that names it, not
+/// read over the whole curve: read right it is 10 mm by 10 mm, 100 mm², and read whole 150 mm².
+#[test]
+fn a_ruled_surface_over_part_of_a_b_spline_is_refused() {
+    let part = (126, 0, "1,1,0,0,1,0,0.,0.,1.,1.,1.,1.,0.,0.,0.,20.,0.,0.,0.25,0.75,0.,0.,1.".to_string());
+    let ents = vec![part, line_entity([5.0, 10.0, 0.0], [15.0, 10.0, 0.0]), (118, 1, "1,3,0,0".into())];
+    let warnings = match iges_import(&iges_file(&ents)) {
+        Ok(imp) => {
+            assert!(imp.bodies.is_empty(), "{:?}", imp.warnings);
+            imp.warnings
+        }
+        Err(e) => vec![e.to_string()],
+    };
+    assert!(warnings.iter().any(|w| w.contains("DE 5 (type 118 form 1)") && w.contains("V(0)")), "{warnings:?}");
+    // Over the whole curve it is read: V(0) = 0, V(1) = 1.
+    let whole = (126, 0, "1,1,0,0,1,0,0.,0.,1.,1.,1.,1.,0.,0.,0.,20.,0.,0.,0.,1.,0.,0.,1.".to_string());
+    let ents = vec![whole, line_entity([0.0, 10.0, 0.0], [20.0, 10.0, 0.0]), (118, 1, "1,3,0,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, ..) = area_and_z(&imp);
+    assert!(rel(area, 200.0) < 1e-9, "area {area}");
+}
+
 /// Between rational curves of unequal weights, the net solidcore makes is the ruled surface,
 /// but its v is not the file's: a point given by the file's (u, v) (as a 142 curve's start is)
 /// is `(1 - v) C1(u) + v C2(u)` (IGES §4.17). C1 is a rational quadratic with middle weight 2,
