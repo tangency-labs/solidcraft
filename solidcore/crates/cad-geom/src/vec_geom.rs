@@ -331,20 +331,20 @@ pub fn polyline_length_3d(points: &[Vec3]) -> f64 {
         .sum()
 }
 
-/// The points [`length_along_polyline`] reads a polyline at.
+/// The points [`distances_along`] reads a polyline at.
 const ALONG_SAMPLES: usize = 64;
 
-/// How much of the 3D polyline `points`, by length, runs along the polyline `other`: within `near`
-/// of it. Read at the middles of 64 equal parts of its length, so to about a 64th of that. Zero for
-/// a polyline with no length, or whose length is not finite.
-#[must_use]
-pub fn length_along_polyline(points: &[Vec3], other: &[Vec3], near: f64) -> f64 {
+/// How far the 3D polyline `points` is from the polyline `other` at the middles of 64 equal parts of
+/// its length, in their order: infinite from one with no piece. None of a polyline with no length, or
+/// whose length is not finite.
+fn distances_along(points: &[Vec3], other: &[Vec3]) -> Vec<f64> {
     let whole = polyline_length_3d(points);
+    let mut found = Vec::with_capacity(ALONG_SAMPLES);
     if !(whole.is_finite() && whole > 0.0) {
-        return 0.0;
+        return found;
     }
-    let close = |p: Vec3| {
-        other.iter().zip(other.iter().skip(1)).any(|(a, b)| {
+    let away = |p: Vec3| {
+        let pieces = other.iter().zip(other.iter().skip(1)).map(|(a, b)| {
             let run = *b - *a;
             let along = run.dot(run);
             let part = if along < NO_DIRECTION_SQ {
@@ -352,21 +352,44 @@ pub fn length_along_polyline(points: &[Vec3], other: &[Vec3], near: f64) -> f64 
             } else {
                 ((p - *a).dot(run) / along).clamp(0.0, 1.0)
             };
-            (*a + run * part).dist(p) <= near
-        })
+            (*a + run * part).dist(p)
+        });
+        pieces.fold(f64::INFINITY, f64::min)
     };
     let part = whole / ALONG_SAMPLES as f64;
-    let (mut held, mut read, mut before) = (0usize, 0usize, 0.0);
+    let mut before = 0.0;
     for (a, b) in points.iter().zip(points.iter().skip(1)) {
         let run = a.dist(*b);
-        while read < ALONG_SAMPLES && (read as f64 + 0.5) * part <= before + run {
-            let at = ((read as f64 + 0.5) * part - before) / run;
-            held += usize::from(close(*a + (*b - *a) * at));
-            read += 1;
+        while found.len() < ALONG_SAMPLES && (found.len() as f64 + 0.5) * part <= before + run {
+            let at = ((found.len() as f64 + 0.5) * part - before) / run;
+            found.push(away(*a + (*b - *a) * at));
         }
         before += run;
     }
-    part * held as f64
+    found
+}
+
+/// How much of the 3D polyline `points`, by length, runs along the polyline `other`: within `near`
+/// of it. Read at the middles of 64 equal parts of its length, so to about a 64th of that. Zero for
+/// a polyline with no length, or whose length is not finite.
+#[must_use]
+pub fn length_along_polyline(points: &[Vec3], other: &[Vec3], near: f64) -> f64 {
+    let found = distances_along(points, other);
+    let held = found.iter().filter(|away| **away <= near).count();
+    if held == 0 {
+        return 0.0;
+    }
+    polyline_length_3d(points) / ALONG_SAMPLES as f64 * held as f64
+}
+
+/// How near the 3D polyline `points` runs to the polyline `other`: the distance that half of it, by
+/// length, lies within, read as [`length_along_polyline`] reads it. Infinite for a polyline with no
+/// length, or whose length is not finite, and from one with no piece.
+#[must_use]
+pub fn distance_along_polyline(points: &[Vec3], other: &[Vec3]) -> f64 {
+    let mut found = distances_along(points, other);
+    found.sort_by(f64::total_cmp);
+    found.get(found.len() / 2).copied().unwrap_or(f64::INFINITY)
 }
 
 /// How far apart the ends of two polylines are, summed, whichever way each runs. Infinite where one
@@ -629,6 +652,24 @@ mod tests {
         for none in [&[] as &[Vec3], &[p(1.0, 0.0, 0.0)]] {
             assert_eq!(length_along_polyline(none, &bent, 0.1), 0.0);
             assert_eq!(length_along_polyline(&bent, none, 0.1), 0.0);
+        }
+    }
+
+    /// From the line y = 0, x = 0 to 10: a line 2 above it is 2 away; one over it from x = 4 to 14
+    /// lies on it for 6 of its 10; one from x = 6 to 16 does for only 4, and half of it is within 1 of
+    /// the line's end, at x = 11, to a 64th of its length. A polyline with no length, or none to be
+    /// near, says nothing.
+    #[test]
+    fn distance_along_a_polyline_is_what_half_of_it_lies_within() {
+        let line = |a: f64, b: f64, y: f64| [Vec3::new(a, y, 0.0), Vec3::new(b, y, 0.0)];
+        let on = line(0.0, 10.0, 0.0);
+        assert_eq!(distance_along_polyline(&line(0.0, 10.0, 2.0), &on), 2.0);
+        assert!(distance_along_polyline(&line(4.0, 14.0, 0.0), &on) < 1e-12);
+        let past = distance_along_polyline(&line(6.0, 16.0, 0.0), &on);
+        assert!((past - 1.0).abs() < 10.0 / 64.0, "{past}");
+        for none in [&[] as &[Vec3], &[Vec3::ZERO]] {
+            assert_eq!(distance_along_polyline(none, &on), f64::INFINITY);
+            assert_eq!(distance_along_polyline(&on, none), f64::INFINITY);
         }
     }
 

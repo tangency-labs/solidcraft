@@ -1623,6 +1623,30 @@ fn an_offset_curve_picked_anew_along_its_chain_keeps_its_curves_ids() {
     assert!((area(&mut s, "Two") - 2.0 * on).abs() < 1e-2, "{}", area(&mut s, "Two"));
 }
 
+/// An edit names the curves that went with a change of the model since the sketch was stored, not only
+/// those that go with the edit. The front's offsets of [`notched_front`] are x from 0 to 8 (w1, w3) and
+/// from 12 on (w2, w4). With the notch widened to the front's left end the first of each is gone, which
+/// the sketch says. At 7 instead of 8 the first offset is the curve from 12 on, w2, and the edit says
+/// that w1 is gone; at 7.5 it has w2 as before and says nothing.
+#[test]
+fn an_edit_of_an_offset_curve_names_those_the_model_has_lost_since() {
+    let mut s = crate::session();
+    notched_front(&mut s, 8, 12);
+    change(&mut s, "n0", -1);
+    let said = sketch_warning(&s, "C");
+    assert!(said.contains("no longer gives the 3D curve w1") && said.contains("no longer gives the 3D curve w3"), "{said}");
+    run(&mut s, "sketch.edit", json!({"sketch": "C"}));
+    let at =
+        |distance: f64| json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": distance, "tolerance": 1e-4, "link": "j1"});
+    let r = run(&mut s, "surface.offset_curve", at(7.0));
+    assert_eq!(r["wires"], json!(["w2"]), "{r}");
+    let said = r["warnings"].as_array().unwrap();
+    assert!(said.len() == 1 && said[0].as_str().unwrap().ends_with("no longer gives the 3D curve w1"), "{r}");
+    let r = run(&mut s, "surface.offset_curve", at(7.5));
+    assert_eq!(r["wires"], json!(["w2"]), "{r}");
+    assert!(r.get("warnings").is_none(), "{r}");
+}
+
 /// A frozen offset curve edited after the model has changed gives each id only to the curve that lies
 /// where that id's lay. A solid 20 tall, its front from x = 0 to 60 smooth with the quarter circle R10
 /// at its right and the side beyond, y from 10 to 30, has notches through the front down to z = 5 from
