@@ -1,7 +1,12 @@
 //! What each family of the kernel's modelling operations makes, numbered: a change to the kernel
-//! that makes another result of the same input (another face split, another fillet surface, a body
-//! made where one was refused) raises its family's number in [`RESULT_VERSIONS`]. It does so by
-//! adding one file to `result_versions/pending/` (its `README.md`), never by editing the table.
+//! that makes another result of the same input (another face split, another fillet surface) raises
+//! its family's number in [`RESULT_VERSIONS`]. It does so by adding one file to
+//! `result_versions/pending/` (its `README.md`), never by editing the table. A change that only makes
+//! features build that failed raises nothing: a failed feature is saved without a tag, so another
+//! build evaluates it again when it opens the design. A feature can also succeed after a refusal,
+//! with a second choice: a fillet reduced to the radius that fits, a loft blended instead, a sketch
+//! kept with a warning that its constraints conflict. It is saved with a tag, so a change that
+//! makes the refused result raises the number.
 //!
 //! The router marks the families each operation it runs belongs to ([`crate::which`]), on the thread
 //! that runs it. A design's evaluation reads what one feature used ([`take_used`]) and keeps it with
@@ -112,13 +117,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 139),
-    (Family::Boolean, 139),
-    (Family::Blend, 283),
-    (Family::Offset, 310),
-    (Family::Split, 105),
-    (Family::Exchange, 106),
-    (Family::Sketch, 17),
+    (Family::Make, 184),
+    (Family::Boolean, 174),
+    (Family::Blend, 371),
+    (Family::Offset, 411),
+    (Family::Split, 144),
+    (Family::Exchange, 126),
+    (Family::Sketch, 26),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -311,6 +316,22 @@ mod tests {
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
 
+    /// Surface Extend up to a body that grows its target ([`crate::extend_surface_growing_target`])
+    /// is of the offset family too: the crate root's own function marks it, not the adapter's
+    /// re-export, which marked none. A refused extension (no edge picked) marks it all the same.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_surface_extension_growing_its_target_marks_the_offset_family() {
+        use solidcraft_kernel_api::record::Vec3;
+        let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let target = crate::box_solid(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let opts =
+            crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::UpToBody(&target), neighbours: false, angle: 0.0 };
+        let _ = crate::extend_surface_growing_target(&sheet, &[], &opts);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+    }
+
     #[test]
     fn a_tag_holds_only_with_this_builds_numbers() {
         let _ = take_used();
@@ -343,6 +364,14 @@ mod tests {
         let _ = take_used();
         let (keep_floor, keep_wall) = (TrimKeep::Side(Vec3::new(5.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)));
         crate::mutual_trim(&floor, &wall, keep_floor, keep_wall, false).unwrap();
+        assert!(take_used().has(Family::Split));
+        // A wall that stops 3 short of the floor (z = 3…10), extended up to it to meet: the
+        // extension up to the other surface is the trim's, of the split family, so a change to
+        // how far it extends (one `split-` file) evaluates a saved trim again.
+        let short = rect(&Plane::YZ, 0.0, 3.0, 10.0, 10.0);
+        assert!(crate::mutual_trim(&floor, &short, keep_floor, keep_wall, false).is_err());
+        let _ = take_used();
+        crate::mutual_trim(&floor, &short, keep_floor, keep_wall, true).unwrap();
         assert!(take_used().has(Family::Split));
     }
 }

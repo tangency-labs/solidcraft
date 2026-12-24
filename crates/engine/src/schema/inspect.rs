@@ -82,7 +82,9 @@ pub struct BodyListParams {
 /// Maximum points in one exact classification or distance request.
 pub const MAX_CLASSIFY_POINTS: usize = 256;
 
-/// Classify world-space points against an exact body at its modelling tolerance.
+/// Classify world-space points against an exact body. In the interior of a face the gap may
+/// reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm).
+/// At a vertex the combined body and vertex tolerances apply separately along each axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ClassifyPointsParams {
@@ -166,7 +168,8 @@ pub enum ClassifiedPoint {
     Inside,
     /// Outside the body or in a hole or cavity.
     Outside,
-    /// On a trimmed boundary face within the body's modelling tolerance.
+    /// On a face, edge or vertex. At a vertex the per-axis test can accept a point farther
+    /// from the reported face than the combined body and face tolerances.
     On {
         /// Persistent face name, as model.faces lists it.
         face: String,
@@ -801,6 +804,14 @@ pub struct DocumentInspectParams {
     /// Give each sketch also its plane and its number of points and constraints. Default: false.
     #[serde(default)]
     pub sketch_counts: Option<bool>,
+    /// Also name the undo and redo steps, as `undo_history` and `redo_history`: what `edit.undo`
+    /// and `edit.redo` would take next, the next one first, without undoing anything. Only the
+    /// steps of the part they act on are listed (the open drawing's, else the model's), while
+    /// `undo` and `redo` count all parts. In a sketch opened and not yet changed, `edit.undo`
+    /// closes the sketch instead of taking the first label. Default: false (only how many
+    /// there are).
+    #[serde(default)]
+    pub history: Option<bool>,
     /// How much of the timeline to give: true (the default) each feature with its state and
     /// timing; `"summary"` each as its id, name and type, with `error`, `warning`, `suppressed`
     /// and `rolled_back` only when it has them (a reply a large design keeps small). Both include
@@ -967,6 +978,14 @@ pub struct DocumentInspectResult {
     pub undo: usize,
     /// How many redo steps there are.
     pub redo: usize,
+    /// With `history`: the undo steps `edit.undo` would take, the next one first. Left out
+    /// otherwise, and when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo_history: Vec<HistoryStep>,
+    /// With `history`: the redo steps `edit.redo` would take, the next one first. Left out
+    /// otherwise, and when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redo_history: Vec<HistoryStep>,
     /// The parts of the origin that are hidden, by name.
     pub hidden_origin: Vec<String>,
     /// What imports found wrong with the geometry of the parts they brought in, as the Browser
@@ -976,6 +995,15 @@ pub struct DocumentInspectResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// One undo or redo step in `document.inspect`'s `history`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HistoryStep {
+    /// The step's label, as `edit.undo` answers it in `undone` (`Update Links`).
+    pub label: String,
+    /// How many commands the step takes back at once: 1, or more for a step that grouped several.
+    pub steps: usize,
 }
 
 /// A folder in `document.inspect`'s timeline.
@@ -1020,8 +1048,11 @@ pub struct DocumentParam {
     pub expression: String,
     /// `mm`, `deg` or empty (no unit).
     pub unit: String,
-    /// What the expression comes to; `null` when it doesn't evaluate.
+    /// What the expression comes to, in mm for a length and degrees for an angle; `null` when
+    /// it doesn't evaluate.
     pub value: Option<f64>,
+    /// Its value in its own unit, as the Parameters window shows it; `null` when it doesn't evaluate.
+    pub display_value: Option<f64>,
     /// Whether a dimension or feature made it, not the user.
     pub model: bool,
     pub comment: String,
@@ -1721,7 +1752,7 @@ pub enum MeasureKind {
     Min,
 }
 
-/// List every command: its id, label, place on the toolbar, icon, shortcut, parameter prose and
+/// List every command: its id, label, category, ribbon placements, icon, shortcut, parameter prose and
 /// whether it can run now.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1732,11 +1763,14 @@ pub struct CommandsParams {}
 pub struct CommandEntry {
     /// The command's id, such as `solid.extrude`.
     pub id: String,
+    /// The command’s own label, not its ribbon caption.
     pub label: String,
-    /// The toolbar tab it is on; empty when it is on none.
+    /// The command’s legacy tab category, not its ribbon placement.
     pub tab: String,
-    /// The panel of that tab.
+    /// The command’s own category, not its ribbon placement.
     pub panel: String,
+    /// Default built-in ribbon placements, in English; empty when absent.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: String,
     pub shortcut: Option<String>,
     /// The parameter documentation, as prose (`engine.describe` has the schemas).
@@ -1758,6 +1792,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
             label: c.label.into(),
             tab: c.tab.into(),
             panel: c.panel.into(),
+            ribbon: c.ribbon,
             icon: c.icon.into(),
             shortcut: c.shortcut.map(Into::into),
             params: c.params.into(),
