@@ -75,6 +75,9 @@ form
     Fit tolerance = form.tolerance (Length)
   expressions: form.tolerance
 surface_tspline
+surface_tspline_curves
+surface_tspline_fill
+surface_tspline_replace
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)
@@ -768,6 +771,10 @@ surface_trim_mutual
     Angle = trim.angle (Angle)
     Offset = trim.offset (Length)
   expressions: trim.angle, trim.offset, 0, 0, 0
+surface_inset
+  inputs:
+    Distance = inset.distance (Length)
+  expressions: inset.distance
 move
   inputs:
     X distance = move.x (Length)

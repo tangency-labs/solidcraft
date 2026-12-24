@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             feature_common_doc!(),
             ". Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
          follows the face through upstream changes, and fails naming what changed where it cannot (the face gone, \
-         split, merged, reversed, trimmed, or its net changed under a moved side: net_changed). An analytic face \
+         split, merged, reversed, trimmed, or its net changed under a moved side another face shares: net_changed). An analytic face \
          (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
          refused not_spline) and is then edited on its exact NURBS form (model.control_net with edit: true reads its \
          points), which the face keeps. A neighbour follows a moved \
@@ -458,8 +458,8 @@ pub(super) fn picked_face(
             RebuildFace::Point(at) => {
                 let picked = crate::frames::picked_world(*at, 0);
                 let seen = picked.unwrap_or(*at);
-                let b = super::net_edits::face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
-                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                let visible = || world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name));
+                let b = super::net_edits::face_near(visible(), seen).ok_or_else(|| super::net_edits::no_face_near(cmd, visible(), seen))?;
                 let own = match picked {
                     Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
                     None => *at,
@@ -475,6 +475,9 @@ pub(super) fn picked_face(
         }
     };
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    if mb.body.is_mesh() {
+        return Err(super::net_edits::mesh_has_no_faces(cmd, &shown));
+    }
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
     Ok(((model_name, at, mb, fi), shown))

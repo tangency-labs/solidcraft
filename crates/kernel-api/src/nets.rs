@@ -556,8 +556,9 @@ pub enum NetEditRefused {
     #[error("edge {edge} would go from G{before} to {} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)", reached(*.after))]
     ContinuityLost { edge: usize, before: u8, after: Option<u8>, angle_before_deg: f64, angle_after_deg: f64 },
     /// An offset field ([`ControlNets::field_face`]) moves a side of face `face`, whose control net
-    /// is no longer the one the field was made on (its point counts differ), so the points of that
-    /// side that move cannot be named. Make the edit again on the face as it is now.
+    /// is no longer the one the field was made on, and another face uses that side's edge (or the
+    /// face uses it twice), so the neighbour's points that move with it cannot be named. An edge of
+    /// this face alone follows the new net. Make the edit again on the face as it is now.
     #[error("face {face}'s control net changed since its edit was made, and the edit moves one of its sides")]
     NetChanged { face: usize },
     /// The fit would sample more points, or its certified bound cut the surfaces into more patch
@@ -792,10 +793,11 @@ pub trait ControlNets: Backend {
     }
 
     /// `body` with face `face` (its index in the body's record) displaced in place by `field`
-    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops in
-    /// the same order. The face must be on a B-spline surface of its own and be that surface's
-    /// whole box; an analytic face is refused (not supported yet). A side the field does not move
-    /// keeps its edge exactly; a side it moves is followed by the face across it.
+    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops,
+    /// faces and edges in the same order (vertices are numbered as the record lists them). The
+    /// face must be on a B-spline surface of its own and be that surface's whole box; an analytic
+    /// face is refused (not supported yet). A side the field does not move keeps its edge exactly;
+    /// a side it moves is followed by the face across it.
     ///
     /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
     ///

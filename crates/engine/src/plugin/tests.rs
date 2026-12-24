@@ -1920,6 +1920,33 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
     }
 }
 
+/// #39250: a plugin stopped at the most memory any plugin can have is told so. Its own request is
+/// left out, as an importer gets the most whatever it asks for, and so is the advice to raise a
+/// limit. One MiB below, the ordinary advice stands.
+#[test]
+fn a_stop_at_the_most_memory_there_is_asks_for_no_higher_limit() {
+    let most = craft_plugin::MAX_MEMORY_MIB as u64;
+    for requested in [None, Some(2048), Some(most)] {
+        let text = |allowed: u64| {
+            PluginFailure {
+                requested_limits: requested.map(|mib| json!({"memory_mib": mib})),
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: Some("part.f3d".into()),
+                exporting: false,
+                error: HostError::Exhausted { limit: "memory_mib".into(), allowed },
+            }
+            .text()
+        };
+        let stopped = text(most);
+        assert!(stopped.contains("4,096 MiB of memory, the most any plugin can have") && stopped.contains("smaller file"), "{stopped}");
+        assert!(["2,048", "runtime.limits", "Preferences", "approve"].iter().all(|part| !stopped.contains(part)), "{stopped}");
+        let below = text(most - 1);
+        assert!(below.contains("runtime.limits") || below.contains("Preferences"), "{below}");
+    }
+}
+
 #[test]
 fn limit_stop_advice_identifies_the_budget_that_must_change() {
     for limit in ["fuel", "memory_mib", "deadline_ms"] {
@@ -7010,6 +7037,31 @@ mod importers {
             // Approving the folder for an importer that doesn't ask for it is refused.
             let approval = Grants { input_folder: true, ..Default::default() };
             assert_eq!(validate_grants(&package.manifest, &approval).is_ok(), asked);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// The files beside an import leave out the names every other file access of a plugin does.
+    #[test]
+    fn an_import_reads_no_hidden_folder_beside_its_file() {
+        let (package, version) = API.split_once('@').unwrap();
+        for (part, read) in [("parts/part.bin", true), (".private/part.bin", false), ("AppData/part.bin", !cfg!(windows))] {
+            let (mut s, root) = installed("hidden-beside", &[("smp", &["smp"], true)]);
+            let source = include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+            let length = "i32.const 2048\n        i32.const 8\n";
+            assert!(source.contains(length) && source.contains("\"part.bin\""), "the fixture's path");
+            let source =
+                source.replace(length, &format!("i32.const 2048\n        i32.const {}\n", part.len())).replace("\"part.bin\"", &format!("{part:?}"));
+            std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let approval = read_package(&root.join("plugins/smp").to_string_lossy()).unwrap().approval;
+            s.plugin_state.grants.insert("smp".into(), Grants { package_hash: Some(approval), input_folder: true, ..Default::default() });
+            std::fs::create_dir_all(root.join("files").join(part).parent().unwrap()).unwrap();
+            put(&root, part, &design());
+            let reply = s.execute("doc.open", &json!({"path": put(&root, "assembly.smp", b"S")}));
+            match read {
+                true => assert_eq!(reply.unwrap()["bodies"], 1, "{part}"),
+                false => assert!(reply.unwrap_err().to_string().contains("is not a plain path inside the folder"), "{part}"),
+            }
             std::fs::remove_dir_all(root).unwrap();
         }
     }
