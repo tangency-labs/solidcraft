@@ -10,7 +10,8 @@ use super::*;
 /// 7300.389295 is left, twice the end that was saved.
 #[test]
 fn a_cylinder_that_lost_an_end_to_a_cut_a_hair_past_its_wall_saved_by_0_69_0_gets_it_back() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cylinder-cut-by-a-crossing-one-a-hair-past-its-wall-0.69.0.sc");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cylinder-cut-by-a-crossing-one-a-hair-past-its-wall-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     let volume = |s: &mut Session| {
