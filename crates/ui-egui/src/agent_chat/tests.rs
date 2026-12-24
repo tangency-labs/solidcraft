@@ -688,6 +688,23 @@ fn the_reason_an_agent_writes_joins_its_turns_design_note() {
     turn(&mut app, "another block", Some(30.0), None);
     let last = app.session.doc.design_notes.entries.last().cloned().unwrap();
     assert!(last.text.is_empty() && last.has_changes(), "an agent that writes no reason leaves the rest: {last:?}");
+
+    // A note the agent brings back with Undo is not one it wrote in this turn.
+    let mut old = app.session.doc.design_notes.clone();
+    let id = old.push(solidcraft_engine::doc::design_notes::DesignNote { at: 1, text: "by hand".into(), ..Default::default() });
+    app.session.doc_mut().design_notes = old;
+    app.run("design_notes.delete", json!({"ids": [id]})).unwrap();
+    let count = app.session.doc.design_notes.entries.len();
+    send(&mut app, &ctx, "bring my note back".into());
+    let reply = ask(&tx, "engine.execute", json!({"command": "edit.undo", "params": {}}));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let entries = &app.session.doc.design_notes.entries;
+    assert_eq!(entries.len(), count + 1, "{entries:?}");
+    let back = entries.iter().find(|e| e.id == id).unwrap();
+    assert_eq!((back.text.as_str(), back.agent.as_str(), back.at), ("by hand", "", 1), "still the user's own");
 }
 
 /// #33142 (review): the request a design note keeps is what the user typed, not the prompt: a long

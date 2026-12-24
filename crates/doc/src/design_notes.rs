@@ -189,7 +189,9 @@ impl DesignNotes {
 
     /// Keep a turn's entry. The entries the agent wrote during the turn (`written`, by id) hold its
     /// reasons: they become one entry with what the turn changed, so a turn leaves one entry, not
-    /// two. Without any, `note` is added when it lists a change.
+    /// two. Reasons that together are longer than one text may be stay entries of their own, with
+    /// the agent's name, from the first that does not fit: none is cut. Without any reason, `note` is
+    /// added when it lists a change.
     pub fn finish_turn(&mut self, written: &std::collections::HashSet<u64>, note: DesignNote) {
         let (reasons, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(|e| written.contains(&e.id));
         self.entries = kept;
@@ -200,11 +202,22 @@ impl DesignNotes {
             return;
         }
         let mut note = note;
-        let texts: Vec<&str> = reasons.iter().map(|r| r.text.as_str()).filter(|t| !t.is_empty()).collect();
+        let mut length = 0usize;
+        let joined = reasons
+            .iter()
+            .take_while(|r| {
+                // (and the line break before it)
+                length = length.saturating_add(r.text.chars().count()).saturating_add(usize::from(length > 0));
+                length <= MAX_TEXT_CHARS
+            })
+            .count();
+        let (joined, apart) = reasons.split_at(joined);
+        self.entries.extend(apart.iter().map(|r| DesignNote { agent: note.agent.clone(), ..r.clone() }));
+        self.entries.sort_by_key(|e| e.id);
+        let texts: Vec<&str> = joined.iter().map(|r| r.text.as_str()).filter(|t| !t.is_empty()).collect();
         note.text = texts.join("\n");
-        for id in reasons.iter().flat_map(|r| &r.about) {
-            let changed = [&note.added, &note.edited, &note.deleted, &note.about].into_iter().any(|ids| ids.contains(id));
-            if !changed {
+        for id in joined.iter().flat_map(|r| &r.about) {
+            if !note.changed(*id) && !note.about.contains(id) {
                 note.about.push(*id);
             }
         }
@@ -260,6 +273,11 @@ impl DesignNote {
         }
         self.parameters.retain(|p| parameters.contains(&p.name));
         self
+    }
+
+    /// Whether this entry lists the feature `id` as added, edited or deleted.
+    pub fn changed(&self, id: u64) -> bool {
+        [&self.added, &self.edited, &self.deleted].into_iter().any(|ids| ids.contains(&id))
     }
 
     /// Whether this entry lists a change.
@@ -476,6 +494,21 @@ mod tests {
         assert_eq!(notes.entries.len(), 3);
         notes.finish_turn(&Default::default(), DesignNote::default());
         assert_eq!(notes.entries.len(), 3, "no reason and no change, no entry");
+    }
+
+    /// Reasons too long for one text are not cut: those that do not fit stay entries of their own.
+    #[test]
+    fn a_turns_reasons_too_long_for_one_text_stay_apart() {
+        let mut notes = DesignNotes::default();
+        let long = |c: char| c.to_string().repeat(MAX_TEXT_CHARS / 2);
+        let ids: Vec<u64> = ['a', 'b', 'c'].map(|c| notes.push(DesignNote { text: long(c), ..DesignNote::default() })).to_vec();
+        let turn = DesignNote { agent: "Agent".into(), request: "why".into(), added: vec![4], ..DesignNote::default() };
+        notes.finish_turn(&ids.iter().copied().collect(), turn);
+        let texts: Vec<&str> = notes.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, [long('b'), long('c'), long('a')], "each whole; two halves and a line break are one too many");
+        assert!(notes.entries.iter().all(|e| e.agent == "Agent"));
+        assert_eq!(notes.entries[2].added, vec![4], "the turn's own entry holds what fits");
+        assert!(notes.entries.windows(2).all(|w| w[0].id < w[1].id), "ids rise, oldest first");
     }
 
     #[test]

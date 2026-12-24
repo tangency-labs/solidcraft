@@ -421,9 +421,9 @@ struct Turn {
     /// name), for the design's notes: changes the user made by hand meanwhile are not the turn's.
     made_features: HashSet<u64>,
     made_params: HashSet<String>,
-    /// The notes the agent wrote in this turn (`design_notes.add`), by id: its reasons, which join
-    /// the turn's own entry when it ends.
-    made_notes: HashSet<u64>,
+    /// The notes the agent wrote in this turn (`design_notes.add`): its reasons, which join the turn's
+    /// own entry when it ends. By id and time: an id is free again once its note is deleted.
+    made_notes: HashSet<(u64, u64)>,
     /// When it was sent, and when the agent last said or did something (ms since the epoch).
     began: f64,
     heard: f64,
@@ -4157,8 +4157,8 @@ fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, tur
     let record = session.doc.design_notes.record;
     let changed = record && !(turn.made_features.is_empty() && turn.made_params.is_empty());
     // (a note the agent wrote and deleted again, or the user deleted meanwhile, stays deleted)
-    let wrote = session.doc.design_notes.entries.iter().any(|e| turn.made_notes.contains(&e.id));
-    if !changed && !wrote {
+    let wrote: HashSet<u64> = session.doc.design_notes.entries.iter().filter(|e| turn.made_notes.contains(&(e.id, e.at))).map(|e| e.id).collect();
+    if !changed && wrote.is_empty() {
         return;
     }
     let mut note = DesignNote::default();
@@ -4169,8 +4169,8 @@ fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, tur
     }
     note.at = crate::now_ms().max(0.0) as u64;
     note.agent = agent.to_owned();
-    if wrote || note.has_changes() {
-        session.doc_mut().design_notes.finish_turn(&turn.made_notes, note);
+    if !wrote.is_empty() || note.has_changes() {
+        session.doc_mut().design_notes.finish_turn(&wrote, note);
     }
 }
 
@@ -4213,9 +4213,11 @@ fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcra
     turn.made_features.extend(before.keys().filter(|id| !present.contains(*id)));
     let made = solidcraft_engine::doc::design_notes::parameter_changes(before_doc, after);
     turn.made_params.extend(made.into_iter().map(|p| p.name));
-    // The notes it wrote.
-    let had: HashSet<u64> = before_doc.design_notes.entries.iter().map(|e| e.id).collect();
-    turn.made_notes.extend(after.design_notes.entries.iter().map(|e| e.id).filter(|id| !had.contains(id)));
+    // The notes it wrote: new ones dated in this turn. An older one that is back was undone, not
+    // written. (A note's time is in whole milliseconds.)
+    let had: HashSet<(u64, u64)> = before_doc.design_notes.entries.iter().map(|e| (e.id, e.at)).collect();
+    let since = turn.began.max(0.0) as u64;
+    turn.made_notes.extend(after.design_notes.entries.iter().map(|e| (e.id, e.at)).filter(|note| note.1 >= since && !had.contains(note)));
 }
 
 /// The card's model targets are still present and evaluated at the end of the message.

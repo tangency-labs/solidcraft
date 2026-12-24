@@ -599,16 +599,18 @@ load servers you configured for them:
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
 - **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
-  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
-  features and parameters the agent changed. The agent is also asked for its reason: one or two
-  sentences on what it decided and why, which it writes into the same note. The notes are saved in the design file, so whoever
-  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
-  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
-  has some, with their number), and save the design. It undoes as one step. The version before a
-  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
-  component saved to its own part file, and a package without history, take no notes along; a
-  package with history takes the design's own. Agents and scripts can also write, change and
-  delete single notes: `design_notes.add`, `design_notes.update`, `design_notes.delete`.
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and
+  the features and parameters the agent changed. The agent is also asked for its reason: one or
+  two sentences on what it decided and why, which it writes into the same note. The notes are
+  saved in the design file, so whoever gets the file gets them too. Unticking stops the
+  automatic notes and keeps the old ones; a note you ask the agent for is still written. To take
+  them out, open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while
+  the design has some, with their number), and save the design. It undoes as one step. The
+  version before a save stays beside the design as its `.bak` file, which holds the notes until
+  you save again. A component saved to its own part file, and a package without history, take no
+  notes along; a package with history takes the design's own. Agents and scripts can also write,
+  change and delete single notes: `design_notes.add`, `design_notes.update`,
+  `design_notes.delete`.
 
 ## Custom instructions
 

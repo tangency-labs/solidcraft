@@ -111,7 +111,8 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("there is no note {id}")));
     };
     let text = text.map(|t| reason(CMD, &t)).transpose()?;
-    let about = features.map(|f| linked(CMD, s, f, &was.about)).transpose()?;
+    // What the turn changed is listed as such already.
+    let about = features.map(|f| linked(CMD, s, f.into_iter().filter(|id| !was.changed(*id)).collect(), &was.about)).transpose()?;
     let mut notes = s.doc.design_notes.clone();
     notes.amend(id, |note| {
         note.text = text.unwrap_or_else(|| std::mem::take(&mut note.text));
