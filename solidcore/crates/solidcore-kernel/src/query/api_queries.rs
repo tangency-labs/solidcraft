@@ -2181,7 +2181,7 @@ pub fn nearest_face_distances(
             if let (Some(uv), Some(n), true) = (uv, near.get(at), d > zone && slack <= zone) {
                 material = probe(material_beside(k, &objects, id, n, uv, p))?.flatten();
             }
-            start = uv.or(start.filter(|_| at == last));
+            start = uv.or_else(|| start.filter(|_| at == last));
             last = at;
         }
         let known = unanswered >= least(best) - slack;
