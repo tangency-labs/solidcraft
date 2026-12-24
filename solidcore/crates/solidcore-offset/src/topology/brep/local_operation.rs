@@ -86,6 +86,9 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
 use crate::offset::offset_executive::p2::OffsetNotifications;
+use crate::offset::offset_executive::reach::{
+    edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
+};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::{self, AnalyticSupport};
 use crate::surface::plane::Plane;
@@ -1907,6 +1910,7 @@ pub(crate) fn local_operation_for_thread(
     // before, and its result or refusal is the one given.
     let blunt_end = Cell::new(false);
     let before = surfaces.clone();
+    let last = surfaces.clone();
     let first = attempted(
         k,
         b,
@@ -1964,6 +1968,24 @@ pub(crate) fn local_operation_for_thread(
             Ok(None) | Err(_) => {}
         }
     }
+    // (not upstream, tangency-labs/solidcraft#38089) a torus's wall that an earlier move carried on
+    // round its tube is held as a net, whose reach on a part turn is not always certified: refused
+    // every other way, it is read as the torus it is.
+    if reach_uncertified(&refused) {
+        match attempted(
+            k,
+            b,
+            faces,
+            last,
+            notifications,
+            Attempt::NetsReadAsTori,
+            rounded_seam_joined,
+        ) {
+            Ok(Some(swallowed)) => return Ok(swallowed),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     Err(refused)
 }
 
@@ -1983,6 +2005,11 @@ enum Attempt<'a> {
     /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
     /// tolerance ([`seams_kept`]).
     TrimsOffTheirSeam,
+    /// As given, the reach of a face held as a net that is a torus read off that torus
+    /// ([`OffsetExecutive::read_tori`]); not tried where the move makes another net longer
+    /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
+    /// on their tori ([`moved_edge_points`]).
+    NetsReadAsTori,
 }
 
 /// What one run of a local operation came to.
@@ -2113,7 +2140,8 @@ fn away_from_axis(
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
-/// the executive if no seam was turned.
+/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried or its
+/// result not kept.
 #[allow(clippy::too_many_arguments)]
 fn local_operation_on(
     k: &mut Kernel,
@@ -2369,8 +2397,28 @@ fn local_operation_on(
     if drop_swallowed {
         executive.set_drop_swallowed();
     }
+    // (another wall may still run on straight, which the refusals before kept out)
+    let mut meets = Vec::new();
+    if attempt == Attempt::NetsReadAsTori {
+        let moves: Vec<(FaceId, &Surface)> = all_faces
+            .iter()
+            .copied()
+            .zip(&new_list)
+            .filter(|(face, _)| moved.contains(face))
+            .collect();
+        if lengthens_a_net(k, b, &moves)? {
+            return Ok(None);
+        }
+        let Some(points) = moved_edge_points(k, b, &moves)? else {
+            return Ok(None);
+        };
+        meets = points;
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
+    if attempt == Attempt::NetsReadAsTori {
+        executive.read_tori();
+    }
     executive.set_eliminated_bands(&bands);
     if matches!(attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();
@@ -2465,11 +2513,15 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
-    Ok(Some(if swallowed && !drop_swallowed {
-        Run::SkinsNested
-    } else {
-        Run::Built { swallowed }
-    }))
+    // (a run that is made again without the swallowed skins is judged then)
+    if swallowed && !drop_swallowed {
+        return Ok(Some(Run::SkinsNested));
+    }
+    // (a leaning wall's lip cut off, or a wall that left its torus, is no result)
+    if !edges_pass(k, b, &meets)? {
+        return Ok(None);
+    }
+    Ok(Some(Run::Built { swallowed }))
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it
@@ -5661,6 +5713,206 @@ fn moved_surface_on_own_frame(
         }
         _ => Ok(None),
     }
+}
+
+/// The cylinders, cones, spheres and tori among `surfaces`, each once ([`keep_analytic`]).
+pub(crate) fn curved_supports<'a>(
+    surfaces: impl IntoIterator<Item = &'a Surface>,
+) -> Vec<AnalyticSupport> {
+    let mut found: Vec<AnalyticSupport> = Vec::new();
+    for support in surfaces.into_iter().filter_map(AnalyticSupport::of) {
+        if !matches!(support, AnalyticSupport::Plane { .. }) && !found.contains(&support) {
+            found.push(support);
+        }
+    }
+    found
+}
+
+/// (not upstream) Gives every face of `b` that lies on one of the surfaces `analytic` that
+/// surface again. The offset extends a cylinder, cone, sphere or torus on its own NURBS net
+/// (`Surface::extended_sides_keeping_parameters`), so a round beside a face moved outward came
+/// out as a B-spline. The net is kept as the analytic surface's own, so the face's parameters
+/// and trims stay as they are, but only its spans the face uses ([`used_spans`]): the ones the
+/// extension adds round the axis are arcs at a parameter the analytic surface does not have. A
+/// net the kernel does not prove on the surface stays a B-spline, whole
+/// ([`AnalyticSupport::build_unless_found_stands`]), and so does one that closes on itself.
+/// For the end of an operation: the steps of one read the net they left.
+/// A cylinder the operation left as a cone of no angle is named a cylinder again.
+/// Returns the axes of the faces that got their surface back, each face's a point on it and its
+/// direction (of a sphere, its centre and its placement's axis).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; a cancellation.
+pub(crate) fn keep_analytic(
+    k: &Kernel,
+    b: &mut Brep,
+    analytic: &[AnalyticSupport],
+) -> Result<Vec<(Point3, Vec3)>> {
+    let mut again = Vec::new();
+    if analytic.is_empty() {
+        return Ok(again);
+    }
+    for f in bp1::faces(b, None)? {
+        let mut back = false;
+        if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+            back = surface.name_cylinder();
+        }
+        match analytic_again(k, b, f, analytic) {
+            Ok(Some((placed, whole))) => {
+                let face = b.face_mut(f)?;
+                face.uv_domain = face.uv_domain.intersect(&whole).unwrap_or(whole);
+                face.surface = Some(placed);
+                back = true;
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            // the operation is done: a face that cannot be told keeps the net it has
+            Ok(None) | Err(_) => {}
+        }
+        if back {
+            let support = b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of);
+            if let Some(
+                AnalyticSupport::Cylinder { placement, .. }
+                | AnalyticSupport::Cone { placement, .. }
+                | AnalyticSupport::Sphere { placement, .. }
+                | AnalyticSupport::Torus { placement, .. },
+            ) = support
+            {
+                again.push((placement.origin(), placement.z_axis()));
+            }
+        }
+    }
+    Ok(again)
+}
+
+/// The one of `analytic` that face `f` of `b` lies on, on the spans of its net the face uses,
+/// with their domain ([`keep_analytic`]); `None` where none is proved, or the surface is no
+/// B-spline or closes on itself.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the net's evaluation and of the proof.
+fn analytic_again(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    analytic: &[AnalyticSupport],
+) -> Result<Option<(Surface, crate::geom::extent2d::Extent2d)>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::BSpline(net) = surface.kind() else {
+        return Ok(None);
+    };
+    let whole = net.natural_uv_domain();
+    // (a point off the surface: the proof would refuse it, at more cost)
+    let at = surface.evaluate_point(k, whole.evaluate(0.5, 0.5))?;
+    let mut near = analytic
+        .iter()
+        .filter(|support| passes_near(&support.implicit(), at, b.tolerance()))
+        .peekable();
+    if near.peek().is_none() {
+        return Ok(None);
+    }
+    // (a full turn is not extended round its axis, and its seam is read on the net)
+    for way in [SurfParamType::U, SurfParamType::V] {
+        if surface.is_closed(k, &whole, way, None, false)?.0 {
+            return Ok(None);
+        }
+    }
+    let Some(used) = used_spans(k, b, f, net)? else {
+        return Ok(None);
+    };
+    for support in near {
+        if let Some(found) = support.build_unless_found_stands(k, &used, None)? {
+            let whole = used.natural_uv_domain();
+            return Ok(surface.in_its_place(found).map(|placed| (placed, whole)));
+        }
+    }
+    Ok(None)
+}
+
+/// The spans of `net`, face `f`'s surface, that the face's trims reach, on the same parameters
+/// (cut at knots of the net); a trim within a billionth of the net's length past a knot ends at
+/// it. `None` where the face's trims have no certified box.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the trims' boxes and of the cut.
+fn used_spans(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    net: &BSplineSurface,
+) -> Result<Option<BSplineSurface>> {
+    use crate::geom::extent2d::Extent2d;
+    let (Some(trims), Some(nurb)) = (
+        crate::topology::face::p1::certified_uv_trim_domain(k, b, f)?,
+        net.gw_nurb(),
+    ) else {
+        return Ok(None);
+    };
+    let whole = net.natural_uv_domain();
+    let span = |knots: &[f64], lo: f64, hi: f64, min: f64, max: f64| {
+        let slack = 1.0e-9 * (max - min);
+        let from = knots.iter().copied().filter(|&t| t <= lo + slack);
+        let to = knots.iter().copied().filter(|&t| t >= hi - slack);
+        (from.fold(min, f64::max), to.fold(max, f64::min))
+    };
+    let (u0, u1) = span(
+        nurb.u_knots(),
+        trims.min().x,
+        trims.max().x,
+        whole.min().x,
+        whole.max().x,
+    );
+    let (v0, v1) = span(
+        nurb.v_knots(),
+        trims.min().y,
+        trims.max().y,
+        whole.min().y,
+        whole.max().y,
+    );
+    let mut used = net.copy();
+    let mut domain = Extent2d::from_bounds(u0, v0, u1, v1);
+    if domain != whole {
+        used.trim_with_domain(&mut domain)?;
+    }
+    Ok(Some(used))
+}
+
+/// Whether `x` is within `tolerance` of the surface `on`, measured square to a cone's axis.
+fn passes_near(on: &implicit::Implicit, x: Point3, tolerance: f64) -> bool {
+    use implicit::Implicit;
+    // the height along an axis and the distance from it
+    let about = |origin: Vec3, axis: Vec3| {
+        let d = x - origin;
+        let h = axis.dot(d);
+        (h, (d - axis * h).length())
+    };
+    let off = match *on {
+        Implicit::Plane { origin, normal } => normal.dot(x - origin),
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => {
+            let (h, r) = about(origin, axis);
+            r - (radius + tan_angle * h).abs()
+        }
+        Implicit::Sphere { centre, radius } => (x - centre).length() - radius,
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => {
+            let (h, r) = about(centre, axis);
+            det::hypot(r - major, h) - minor
+        }
+    };
+    off.abs() <= tolerance
 }
 
 /// `RemoveFaces(GetFaces)` of `b`, then `pNewBrep->CopyFaces(GetFaces, b)`.
