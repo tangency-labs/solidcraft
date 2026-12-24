@@ -1795,6 +1795,43 @@ pub(crate) fn mirror_face_boxes(
     )
 }
 
+/// For [`mirrored_vertex_off_boundary`], whether `point` is proved farther than `reach` from
+/// every one of `faces`, given each face's boxes ([`mirror_face_boxes`]) and shape, in the same
+/// order. Only the faces whose whole box holds the point can be that near. `false` where one of
+/// them is, where it has no shape or no answer, and where the point is outside a loose box the
+/// face can reach past, as a far answer of the solve proves nothing there.
+///
+/// # Errors
+///
+/// Those of the solver.
+pub(crate) fn mirror_image_off_faces<O: SolutionObject>(
+    k: &Kernel,
+    faces: &[FaceKey],
+    boxes: &[(Extent3d, Option<Extent3d>)],
+    shapes: &[Option<Shape>],
+    objects: &dyn TopologyObjects<O>,
+    point: Point3,
+    reach: f64,
+) -> Result<bool> {
+    for (f, (whole, loose)) in boxes.iter().enumerate() {
+        if !whole.contains_point(point, reach) {
+            continue;
+        }
+        let (Some(&face), Some(Some(shape))) = (faces.get(f), shapes.get(f)) else {
+            return Ok(false);
+        };
+        // The solve skips a face whose loose box is farther than the nearest edge it has found.
+        if loose.is_some_and(|b| !b.contains_point(point, 0.5 * reach)) {
+            return Ok(false);
+        }
+        let solved = face_closest_point_in_shape(k, shape, objects, face, point);
+        if status_is_no_answer(solved)?.is_none_or(|c| c.distance <= reach) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `brep` is proved not to be its own mirror image in the plane through `origin` square
 /// to `normal`, without mirroring it: the image of one of its vertices is farther from every
 /// face than `MIRROR_REACH_TOLERANCES` times the largest tolerance of the body, its faces,
@@ -1842,19 +1879,12 @@ pub fn mirrored_vertex_off_boundary(
     for &face in &faces {
         boxes.push(mirror_face_boxes(&*k, brep, face)?);
     }
-    // the faces each image may be on: a face lies inside its whole box
-    let near: Vec<Vec<usize>> = images
-        .iter()
-        .map(|p| {
-            boxes
-                .iter()
-                .enumerate()
-                .filter(|(_, (whole, _))| whole.contains_point(*p, reach))
-                .map(|(f, _)| f)
-                .collect()
-        })
-        .collect();
-    if near.iter().any(Vec::is_empty) {
+    // an image in no face's whole box is off the body without a solve
+    if images.iter().any(|p| {
+        !boxes
+            .iter()
+            .any(|(whole, _)| whole.contains_point(*p, reach))
+    }) {
         return Ok(true);
     }
     let mut shapes = Vec::new();
@@ -1865,29 +1895,9 @@ pub fn mirrored_vertex_off_boundary(
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
-    for (p, near) in images.iter().zip(&near) {
-        let mut off = true;
-        for &f in near {
-            let (Some(&face), Some(Some(shape)), Some((_, loose))) =
-                (faces.get(f), shapes.get(f), boxes.get(f))
-            else {
-                off = false;
-                break;
-            };
-            // The solve skips a face whose loose box is farther than the nearest edge it has
-            // found. Where the face can reach past that box, a far answer proves nothing for a
-            // point outside it.
-            if loose.is_some_and(|b| !b.contains_point(*p, 0.5 * reach)) {
-                off = false;
-                break;
-            }
-            let solved = face_closest_point_in_shape(&*k, shape, &objects, (id, face), *p);
-            if status_is_no_answer(solved)?.is_none_or(|c| c.distance <= reach) {
-                off = false;
-                break;
-            }
-        }
-        if off {
+    let keys: Vec<FaceKey> = faces.iter().map(|&face| (id, face)).collect();
+    for p in &images {
+        if mirror_image_off_faces(&*k, &keys, &boxes, &shapes, &objects, *p, reach)? {
             return Ok(true);
         }
     }
