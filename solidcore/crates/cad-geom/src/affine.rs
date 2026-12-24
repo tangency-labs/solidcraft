@@ -606,6 +606,32 @@ mod tests {
         near(p.matrix, [10., 0., 0.], [30., 10., 6.]);
     }
 
+    /// Unit directions a tiny angle `t` apart have a cross product of length `t`, which is too
+    /// short for `rotation` to take as an axis (review of #37748). The turn by `t` that carries
+    /// (t, 0, 1) to Z runs from Z towards -X, so X rises by `t`: the point 1000 along it ends
+    /// 1000 t above the seat. The turn back lowers it by as much. Onto -Z it is the turn by
+    /// pi - t about +Y, which takes X to -X and lowers it by `t`.
+    #[test]
+    fn rigid_matches_turn_by_a_lean_far_below_the_shortest_axis() {
+        use crate::rigid_match::{Reference::Plane, fit};
+        let (origin, up, down) = ([0.; 3], [0., 0., 1.], [0., 0., -1.]);
+        for t in [1e-14, 1e-13, 9e-13] {
+            let lean = [t, 0., 1.];
+            for (from, to, x, rise) in [
+                (lean, up, 1000., 1000. * t),
+                (up, lean, 1000., -1000. * t),
+                (lean, down, -1000., -1000. * t),
+            ] {
+                let seat = (Plane(origin, from), Plane([0., 0., 6.], to));
+                let p = fit(&[seat], 1e-7, LEAN).expect("a tiny lean still seats");
+                assert_eq!((p.slides, p.turns), (2, 1), "{from:?} to {to:?}");
+                let end = apply_point(&p.matrix, [1000., 0., 0.]);
+                assert!((end[0] - x).abs() < 1e-9 && end[1].abs() < 1e-9, "{end:?}");
+                assert!((end[2] - 6. - rise).abs() < 2e-12, "{end:?}, not {rise} up");
+            }
+        }
+    }
+
     #[test]
     fn rigid_matches_retain_axis_roll_and_height_and_refuse_incompatible_pairs() {
         use crate::rigid_match::{Reference::*, fit};

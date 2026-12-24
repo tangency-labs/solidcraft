@@ -134,16 +134,16 @@ impl Turn {
         let Some((a, b)) = self.first else {
             return Some((IDENTITY, 3));
         };
-        let axis = cross(a, b);
-        let turn = if length(axis) <= affine::FRAME_LEAN {
-            if dot(a, b) > 0. {
-                IDENTITY
-            } else {
+        // The axis is made unit here: `rotation` takes one as short as a tiny lean's for none.
+        let turn = match length_and_unit(cross(a, b)) {
+            Some((sin, axis)) if sin > affine::FRAME_LEAN => {
+                affine::rotation([0.; 3], axis, crate::det::atan2(sin, dot(a, b))).ok()?
+            }
+            _ if dot(a, b) > 0. => IDENTITY,
+            _ => {
                 let [_, normal, _] = unit_ortho_vectors(a, None).ok()?;
                 affine::rotation([0.; 3], normal, std::f64::consts::PI).ok()?
             }
-        } else {
-            affine::rotation([0.; 3], axis, crate::det::atan2(length(axis), dot(a, b))).ok()?
         };
         Some((turn, 1))
     }
