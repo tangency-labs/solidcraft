@@ -1714,6 +1714,11 @@ impl SolveApp {
             .or_else(|| self.agent.computing())
     }
 
+    /// Whether what [`SolveApp::agent_computing`] tells is a panel's run too recent to show.
+    pub(crate) fn agent_quiet(&self) -> bool {
+        self.control_job.as_ref().or(self.chat_jobs.job.as_ref()).is_some_and(|j| crate::plugin_menu::quiet_panel_run(self, j.req.serial))
+    }
+
     /// How far the plugin running as the agent's command says it is, in per cent, once it says.
     pub(crate) fn agent_plugin_percent(&self) -> Option<usize> {
         match self.control_job.as_ref().or(self.chat_jobs.job.as_ref()).map(|j| &j.work) {
