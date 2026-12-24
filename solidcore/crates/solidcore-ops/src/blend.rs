@@ -3973,9 +3973,9 @@ fn blend_impl_tried(
 
 /// (tangency-labs/solidcraft#38459) The radii of the rolling ball whose rounds are those of
 /// chord lengths `sizes` on the edges of `body` at `edges` (through `order`, or the body's own
-/// edge order), the kernel's ([`join_gap::chords_as_balls`]); `None` where they are not a
-/// ball's, stop at an edge that runs on from them ([`chain_runs_on`]), or the question cannot
-/// be asked: asked only of a blend that has failed, whose refusal then stands.
+/// edge order), the kernel's ([`join_gap::chords_as_balls`]); `None` where they are not proved
+/// a ball's or the question cannot be asked: asked only of a blend that has failed, whose
+/// refusal then stands.
 ///
 /// # Errors
 /// A cancellation, or the fuel run out.
@@ -4002,9 +4002,7 @@ fn ball_radii(
     };
     match asked {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        asked => Ok(asked
-            .unwrap_or(None)
-            .filter(|_| chain_runs_on(body, order, edges).is_none())),
+        asked => Ok(asked.unwrap_or(None)),
     }
 }
 
@@ -4018,9 +4016,14 @@ fn ball_radii(
 /// radius may vary, cannot be proved on the hair it runs past the wall's end. The ball's radius
 /// is given, so it is held to none of these.
 ///
+/// The plain session alone builds them, on a copy, once more at a looser tolerance as every
+/// blend ([`or_at_a_looser_tolerance`]) but by none of the routes a round takes past what does
+/// not fit; the result is `body`'s only where every face is left and each round lies between
+/// the two faces of its edge ([`RoundsBeside`]).
+///
 /// # Errors
 /// The ball's cancellation, the session running out of fuel or `body` changing meanwhile; else
-/// `refused`, where the ball does not build either.
+/// `refused`, where the ball does not build so either.
 fn chords_as_balls(
     body: &Body,
     order: Option<&crate::Order>,
@@ -4034,27 +4037,132 @@ fn chords_as_balls(
         turn: Turn::Mitre,
         ..options
     };
+    let each: Vec<f64> = (0..edges.len())
+        .filter_map(|i| radii.get(i).or_else(|| radii.first()).copied())
+        .collect();
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    match crate::attempts::run("ops.blend.chord_as_ball", || {
-        blend_impl_tried(
-            body,
-            order,
-            Blend::Round,
-            edges,
-            radii,
-            &[],
-            &[],
-            Corners::Filled,
-            options,
-        )
-    }) {
+    let built = crate::attempts::run_opt("ops.blend.chord_as_ball", || {
+        let order = order.cloned().unwrap_or_else(|| body.own_order());
+        let (copy, order, seen) = body.copy_counted_with_order(&order)?;
+        let picked = each_once(&order.edges, edges)?;
+        let want = read_body("rounds_beside", &copy, |_, b| {
+            RoundsBeside::asked(b, &picked)
+        })?;
+        let made = or_at_a_looser_tolerance(|| {
+            blend_session(
+                &copy,
+                Some(&order),
+                Blend::Round,
+                edges,
+                &each,
+                &[],
+                &[],
+                Corners::Filled,
+                options,
+                &mut Vec::new(),
+                &std::cell::Cell::new(false),
+                &std::cell::Cell::new(false),
+                &std::cell::Cell::new(PolygonLimit::default()),
+                SplitEnds::No,
+            )
+        })?;
+        let found = read_body("rounds_beside", &copy, |_, b| {
+            RoundsBeside::built(b, &made.made)
+        })?;
+        if found != want || made.dropped.contains(&true) {
+            return Ok(None);
+        }
+        if !body.take_from_unchanged(&copy, seen) {
+            return Err(Error::ChangedMeanwhile);
+        }
+        Ok(Some(made))
+    });
+    match built {
+        Ok(Some(made)) => Ok(made),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => {
+        Ok(None) | Err(_) => {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
             Err(refused)
         }
-        made => made,
+    }
+}
+
+/// How rounds lie on a body where each touches just the two faces of its edge all along
+/// ([`chords_as_balls`]): a round that swallowed a face, rolled past one onto the next or left a
+/// corner's patch changes one of the counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RoundsBeside {
+    /// The rounds, one an edge.
+    rounds: usize,
+    /// The body's other faces, all of them left.
+    others: usize,
+    /// Pairs of a round and another face beside it: the two of its edge, and at an end where no
+    /// other picked edge goes on the face it ends on.
+    beside: usize,
+    /// Pairs of rounds side by side: those of edges that meet.
+    joined: usize,
+}
+
+impl crate::session::Answer for RoundsBeside {}
+
+impl RoundsBeside {
+    /// What rounds of `picked` on `b` are to come to.
+    fn asked(b: &Brep, picked: &[EdgeId]) -> solidcore::Result<Self> {
+        let mut at: HashMap<VertexId, Vec<usize>> = HashMap::new();
+        for (i, &e) in picked.iter().enumerate() {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                at.entry(v).or_default().push(i);
+            }
+        }
+        let joined: HashSet<[usize; 2]> = at
+            .values()
+            .filter_map(|ends| match ends.as_slice() {
+                [x, y] if x != y => Some([*x.min(y), *x.max(y)]),
+                _ => None,
+            })
+            .collect();
+        let free = at.values().filter(|ends| ends.len() == 1).count();
+        Ok(Self {
+            rounds: picked.len(),
+            others: b.face_list().len(),
+            beside: 2 * picked.len() + free,
+            joined: joined.len(),
+        })
+    }
+
+    /// What the faces `made` of `b`, by index in its face list, come to.
+    fn built(b: &Brep, made: &[usize]) -> solidcore::Result<Self> {
+        let rounds: HashSet<FaceId> = made
+            .iter()
+            .filter_map(|&i| b.face_list().get(i).copied())
+            .collect();
+        let (mut beside, mut joined) = (HashSet::new(), HashSet::new());
+        for &e in b.edge_list() {
+            let faces = edge::faces(b, e, None)?;
+            let [x, y] = faces.as_slice() else {
+                continue;
+            };
+            match (rounds.contains(x), rounds.contains(y)) {
+                (true, true) => {
+                    joined.insert(if x < y { [*x, *y] } else { [*y, *x] });
+                }
+                (true, false) => {
+                    beside.insert([*x, *y]);
+                }
+                (false, true) => {
+                    beside.insert([*y, *x]);
+                }
+                (false, false) => {}
+            }
+        }
+        Ok(Self {
+            rounds: rounds.len(),
+            others: b.face_list().len().saturating_sub(rounds.len()),
+            beside: beside.len(),
+            joined: joined.len(),
+        })
     }
 }
 

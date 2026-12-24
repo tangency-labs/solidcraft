@@ -20,6 +20,7 @@ use common::*;
 use std::f64::consts::PI;
 use std::io::Read as _;
 
+use solidcore::blend::blend_corner::join_gap::chords_as_balls;
 use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -3829,7 +3830,11 @@ fn a_round_runs_through_lines_and_arcs_just_off_tangent() {
 /// with the arcs' walls splines, as a sketch makes them, "Fillet Surface Computation Failure",
 /// the issue's. With the plate, a window of its outline, whose corners are all inside ones. A
 /// plate whose arcs meet its sides a whole degree off has real corners there: they are not
-/// taken as smooth, and the chord round's refusal stays, though a ball builds.
+/// taken as smooth, and the chord round's refusal stays, though a ball builds. It stays too for
+/// a chord of 5 on the plate with exact points: its ball, of radius 3.54, does not fit the
+/// corners of 2.5738, and the round a ball then builds is not 5 wide. The largest chord whose
+/// ball fits them is `2.5738 sqrt(2) = 3.6399`; what refuses a larger one first hangs on the
+/// last digits, so the kernel is asked for the ball itself too.
 ///
 /// The volume taken off: the walls stand square to the top, so a chord `l` spans the quarter
 /// circle of radius `r = l / sqrt(2)`. Its spandrel has the area `(1 - pi/4) r^2` and the first
@@ -3860,6 +3865,25 @@ fn a_chord_round_runs_through_arcs_given_to_four_decimals() {
             [a, [mid[0] + out[0] * to, mid[1] + out[1] * to], b]
         })
         .collect();
+    let (radius, slant) = (2.5738, 2.5738 * 0.5_f64.sqrt());
+    let exact: Vec<Corner> = [
+        ([42.446, radius], [1.0, -1.0]),
+        ([42.446, 12.2317], [1.0, 1.0]),
+        ([0.0, 12.2317], [-1.0, 1.0]),
+        ([0.0, radius], [-1.0, -1.0]),
+    ]
+    .iter()
+    .map(|&([x, y], [u, v])| {
+        let (beside, over) = ([x + u * radius, y], [x, y + v * radius]);
+        let middle = [x + u * slant, y + v * slant];
+        // counter-clockwise round the plate
+        if u * v > 0.0 {
+            [beside, middle, over]
+        } else {
+            [over, middle, beside]
+        }
+    })
+    .collect();
     let at = |p: [f64; 2]| [p[0], p[1], 0.0];
     let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
         start: at(a),
@@ -3888,10 +3912,20 @@ fn a_chord_round_runs_through_arcs_given_to_four_decimals() {
         };
         (arc, radius * sweep)
     };
-    // the same arc as a rational quadratic spline, a span on each side of its middle, as a
-    // sketch hands it over: a span of angle `2 h` has the weight `cos h` at its tangents' crossing
+    // the same arc as a rational quadratic spline, as a sketch hands it over: one span up to a
+    // quarter turn, over that one on each side of its middle; a span of angle `2 h` has the
+    // weight `cos h` at its tangents' crossing
     let spline = |[a, m, b]: Corner| {
-        let (Curve::Arc { center, radius, .. }, _) = arc([a, m, b]) else {
+        let (
+            Curve::Arc {
+                center,
+                radius,
+                end: sweep,
+                ..
+            },
+            _,
+        ) = arc([a, m, b])
+        else {
             unreachable!()
         };
         let crossing = |p: [f64; 2], q: [f64; 2]| {
@@ -3904,25 +3938,39 @@ fn a_chord_round_runs_through_arcs_given_to_four_decimals() {
             [center[0] + out[0] * to, center[1] + out[1] * to, 0.0, cos]
         };
         let on = |p: [f64; 2]| [p[0], p[1], 0.0, 1.0];
+        if sweep < PI / 2.0 + 1e-9 {
+            return Curve::Nurbs {
+                degree: 2,
+                points: vec![on(a), crossing(a, b), on(b)],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            };
+        }
         Curve::Nurbs {
             degree: 2,
             points: vec![on(a), crossing(a, m), on(m), crossing(m, b), on(b)],
             knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
         }
     };
-    let (height, chord) = (4.615, 0.533);
-    let r = chord / 2.0_f64.sqrt();
-    let (area, moment) = (
-        (1.0 - PI / 4.0) * r * r,
-        (5.0 / 6.0 - PI / 4.0) * det::powi(r, 3),
-    );
+    let height = 4.615;
     all_fixes();
-    for (case, corners, window, splines) in [
-        ("the issue's plate", &issue, false, false),
-        ("the issue's plate, its arcs splines", &issue, false, true),
-        ("a window", &issue, true, false),
-        ("real corners", &sharp, false, false),
+    for (case, corners, chord, window, splines) in [
+        ("the issue's plate", &issue, 0.533, false, false),
+        (
+            "the issue's plate, its arcs splines",
+            &issue,
+            0.533,
+            false,
+            true,
+        ),
+        ("a window", &issue, 0.533, true, false),
+        ("real corners", &sharp, 0.533, false, false),
+        ("a ball too big", &exact, 5.0, false, true),
     ] {
+        let r = chord / 2.0_f64.sqrt();
+        let (area, moment) = (
+            (1.0 - PI / 4.0) * r * r,
+            (5.0 / 6.0 - PI / 4.0) * det::powi(r, 3),
+        );
         let (mut profile, mut picks, mut length) = (Vec::new(), Vec::new(), 0.0);
         let mut from = corners[corners.len() - 1][2];
         for &corner in corners {
@@ -3948,11 +3996,20 @@ fn a_chord_round_runs_through_arcs_given_to_four_decimals() {
             .collect();
         let before = volume(&b);
         let made = blend(&b, Blend::Chord, &edges, &[chord], &[], Corners::Filled);
-        if case == "real corners" {
+        if ["real corners", "a ball too big"].contains(&case) {
             assert!(
-                matches!(made, Err(Error::BlendFailed { .. })),
+                matches!(made, Err(Error::BlendFailed { .. } | Error::NoRoom)),
                 "{case}: {made:?}"
             );
+            let (k, mut brep) = kernel_copy(&b);
+            let rim: Vec<EdgeId> = edges.iter().map(|&e| brep.edge_list()[e]).collect();
+            let fits = case == "a ball too big";
+            for (chord, ball) in [(3.63, fits), (3.65, false), (5.0, false)] {
+                let radii = chords_as_balls(&k, &mut brep, &rim, &[chord]).unwrap();
+                let want = ball.then(|| vec![chord / 2.0_f64.sqrt()]);
+                assert_eq!(radii, want, "{case}: a chord of {chord}");
+            }
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{case}");
             blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
             continue;
         }
