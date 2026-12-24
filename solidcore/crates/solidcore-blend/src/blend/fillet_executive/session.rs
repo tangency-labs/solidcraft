@@ -557,6 +557,9 @@ struct SessionObjects<'target> {
     /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
     /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
     met_a_turn: bool,
+    /// Not upstream (tangency-labs/solidcraft#38487): the corners step came to a vertex where two
+    /// ends of the blends meet ([`FilletSession::blends_meet`]).
+    blends_meet: bool,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -2367,6 +2370,7 @@ impl<'target> FilletSession<'target> {
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
+                blends_meet: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
@@ -3139,6 +3143,7 @@ impl<'target> FilletSession<'target> {
             narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
+            blends_meet,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -3174,6 +3179,18 @@ impl<'target> FilletSession<'target> {
                         _ => Err(invalid("corner edge use is not in the target")),
                     })
                     .collect::<Result<Vec<_>>>()?;
+                // two blended edges end here, or one closed edge's both ends (listed once); an
+                // edge that cannot be read is taken as closed, and refuses nothing here
+                *blends_meet |= match edgeuses.as_slice() {
+                    [] => false,
+                    [one] => match crate::topology::edgeuse::p1::edge(target, *one) {
+                        Ok(Some(edge)) => {
+                            crate::topology::edge::is_closed(target, edge).unwrap_or(true)
+                        }
+                        Ok(None) | Err(_) => true,
+                    },
+                    _ => true,
+                };
                 // the faces an earlier pass of this blend made (the fork's 9822462)
                 let earlier_pass_faces: Vec<FaceId> = executive
                     .earlier_pass_faces
@@ -4214,6 +4231,15 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn met_a_turn(&self) -> bool {
         self.objects.met_a_turn
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38487): whether the corners step came to a vertex
+    /// where two ends of the blends meet: of two blended edges, or of one closed edge. Each
+    /// blend is approximated on its own, so only there can two of them miss each other
+    /// ([`Self::set_tolerance_factor`]).
+    #[must_use]
+    pub fn blends_meet(&self) -> bool {
+        self.objects.blends_meet
     }
 
     /// Not upstream (#10876): the Roll-over corners noted by the corners step

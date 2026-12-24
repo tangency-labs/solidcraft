@@ -2109,6 +2109,9 @@ fn pass_on(
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
         }
+        if s.blends_meet() {
+            note_blends_meet();
+        }
         let mut limit = p.trim.limit.get();
         limit.at |= s.polygons_taken_at_their_limit();
         limit.near |= s.polygons_near_their_limit();
@@ -4209,8 +4212,9 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
 enum ToleranceTry {
     /// None yet: outside the blend.
     Outside,
-    /// The first, at the tolerance worked out from the edges.
-    First,
+    /// The first, at the tolerance worked out from the edges; `true` once a session of it had
+    /// two ends of its blends at one vertex ([`FilletSession::blends_meet`]).
+    First(bool),
     /// The second, at [`LOOSER`] times it.
     Looser,
 }
@@ -4229,17 +4233,24 @@ thread_local! {
 fn tolerance_try() -> ToleranceTry {
     TOLERANCE_TRY
         .try_with(std::cell::Cell::get)
-        .unwrap_or(ToleranceTry::First)
+        .unwrap_or(ToleranceTry::First(false))
 }
 
-/// `run` in the try `state`, the state before put back after it.
-fn in_tolerance_try<T>(state: ToleranceTry, run: impl FnOnce() -> T) -> T {
-    let was = TOLERANCE_TRY.try_with(|c| c.replace(state));
-    let made = run();
-    if let Ok(was) = was {
-        let _ = TOLERANCE_TRY.try_with(|c| c.set(was));
+/// Notes on the first try, where this thread is in it, that two of its blends' ends meet.
+fn note_blends_meet() {
+    if tolerance_try() == ToleranceTry::First(false) {
+        let _ = TOLERANCE_TRY.try_with(|c| c.set(ToleranceTry::First(true)));
     }
-    made
+}
+
+/// `run` in the try `state`, the state before put back after it; the state `run` left.
+fn in_tolerance_try<T>(state: ToleranceTry, run: impl FnOnce() -> T) -> (T, ToleranceTry) {
+    let was = TOLERANCE_TRY
+        .try_with(|c| c.replace(state))
+        .unwrap_or(ToleranceTry::Outside);
+    let made = run();
+    let left = TOLERANCE_TRY.try_with(|c| c.replace(was)).unwrap_or(state);
+    (made, left)
 }
 
 /// Whether `e` is how a blend is refused whose pieces miss each other at a corner: the corner's
@@ -4262,18 +4273,24 @@ fn apart_at_a_corner(e: &Error) -> bool {
 /// the rim of a thickened loft split along its sides, by 8.3e-5 mm where 7.4e-5 mm is allowed.
 /// Only a refused blend comes to it, its result passes the checks every blend's does, and where
 /// it does not build the first refusal stands. A blend inside a blend is part of its try.
+///
+/// Only where two ends of the blends met at a vertex in the first try (#38487): the round of one
+/// open edge has no other blend to miss, and its refusal came back the same from the second try,
+/// after 4 minutes where the first took 4 seconds.
 fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside {
         return run();
     }
-    let refused = match in_tolerance_try(ToleranceTry::First, &run) {
-        Err(e) if apart_at_a_corner(&e) => e,
-        other => return other,
+    let refused = match in_tolerance_try(ToleranceTry::First(false), &run) {
+        (Err(e), ToleranceTry::First(true)) if apart_at_a_corner(&e) => e,
+        (other, _) => return other,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match in_tolerance_try(ToleranceTry::Looser, || {
         crate::attempts::run("ops.blend.looser_tolerance", &run)
-    }) {
+    })
+    .0
+    {
         Ok(made) => Ok(made),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) => {

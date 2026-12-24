@@ -487,3 +487,68 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     );
     assert!(coupled.is_ok(), "{coupled:?}");
 }
+
+/// (solidcraft#38487) A blend refused for its pieces missing each other is tried again, at the
+/// looser tolerance, only where two of its blends' ends met in the first try. Counted in tries,
+/// each with the tolerance state it ran in.
+#[test]
+fn a_refused_blend_is_tried_looser_only_where_two_blends_meet() {
+    let tries = |meet: bool, refusal: Error| {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let made: Result<()> = or_at_a_looser_tolerance(|| {
+            ran.borrow_mut().push(tolerance_try());
+            if meet {
+                note_blends_meet();
+            }
+            Err(refusal.clone())
+        });
+        assert_eq!(made, Err(refusal.clone()), "the first refusal stands");
+        assert_eq!(tolerance_try(), ToleranceTry::Outside, "put back");
+        ran.into_inner()
+    };
+    let first = ToleranceTry::First(false);
+    assert_eq!(tries(false, Error::NotSolid), [first]);
+    assert_eq!(
+        tries(true, Error::NotSolid),
+        [first, ToleranceTry::Looser],
+        "two blends that meet may have missed each other"
+    );
+    assert_eq!(tries(true, Error::NoRoom), [first], "not a miss");
+}
+
+/// (solidcraft#38487) What the sessions note for that: one straight edge of a box has no other
+/// blend at either end; two edges at one corner of it meet there, and so do the two ends of a
+/// cylinder's rim, one closed edge. Curvature-continuous rounds, which are always a session's.
+#[test]
+fn a_session_notes_where_two_blend_ends_meet() {
+    let noted = |b: &Body, edges: &[usize]| {
+        in_tolerance_try(ToleranceTry::First(false), || {
+            blend(b, Blend::Curvature, edges, &[1.0], &[], Corners::Filled)
+        })
+    };
+    let cube = || crate::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let meeting = {
+        let b = cube();
+        let brep = b.lock();
+        let ends = |e: EdgeId| edge::start_end_vertices(&brep, e).unwrap();
+        let (a, z) = ends(brep.edge_list()[0]);
+        (1..brep.edge_list().len())
+            .find(|&i| {
+                let (s, t) = ends(brep.edge_list()[i]);
+                [s, t].iter().any(|v| [a, z].contains(v))
+            })
+            .unwrap()
+    };
+    let (made, left) = noted(&cube(), &[0]);
+    assert!(made.is_ok(), "{made:?}");
+    assert_eq!(left, ToleranceTry::First(false), "one open edge");
+    let (_, left) = noted(&cube(), &[0, meeting]);
+    assert_eq!(left, ToleranceTry::First(true), "two edges at a corner");
+
+    let round = crate::make_cylinder([0.0; 3], 10.0, 10.0).unwrap();
+    let rim = crate::pick::edges(&round, &[[-10.0, 0.0, 10.0]], 1e-6)
+        .unwrap()
+        .unwrap()[0];
+    let (_, left) = noted(&round, &[rim]);
+    assert_eq!(left, ToleranceTry::First(true), "a closed edge");
+}
