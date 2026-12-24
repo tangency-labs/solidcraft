@@ -1439,9 +1439,27 @@ impl<O: ClassObject> CurveClassification<O> {
                             (edge_curve, &edge_ivl),
                         )?)
                 {
-                    // remove the non-vertex end of the interval
-                    position = end_end;
-                    rtn = true;
+                    // Not upstream (tangency-labs/solidcraft#38928): the run goes into the
+                    // interval past its vertex, unless that interval runs along another edge,
+                    // where the curve rounds the vertex within the tolerance of both its edges.
+                    // Joined across the vertex, the run would read as on that other edge from
+                    // its crossing, which does not lie on it, and its edge was imprinted inside
+                    // the other face with nothing on its far side: a slit loop at the corner,
+                    // which the check refuses. The run then goes into the interval before its
+                    // crossing instead, and stays where the curve has none there.
+                    let (past, before) = if ii < 2 {
+                        (index.checked_add(1), index.checked_sub(1))
+                    } else {
+                        (index.checked_sub(1), index.checked_add(1))
+                    };
+                    if !tgt_class.runs_along_other_edge(past, edge_obj) {
+                        // remove the non-vertex end of the interval
+                        position = end_end;
+                        rtn = true;
+                    } else if before.is_some_and(|i| i < tgt_class.size()) {
+                        position = end_beg;
+                        rtn = true;
+                    }
                 }
 
                 // case 3: not yet an action (a place for a break upstream)
@@ -1534,6 +1552,16 @@ impl<O: ClassObject> CurveClassification<O> {
             }
         }
         Ok(false)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38928): whether interval `index`, where there is
+    /// one, runs along an edge other than `edge`: its middle is classified on that edge.
+    fn runs_along_other_edge(&self, index: Option<usize>, edge: O) -> bool {
+        index
+            .and_then(|i| self.intervals().get(i))
+            .is_some_and(|ivl| {
+                ivl.mid.point_class() == PointClassType::Edge && ivl.mid.object() != Some(edge)
+            })
     }
 
     /// Classifies interval `index`, known to lie on `face`, against it

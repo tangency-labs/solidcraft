@@ -432,7 +432,14 @@ vertex and inside the other face, is kept the same way, but only while the curve
 either side of that vertex lies farther from it than the radius within which the imprint combines
 two vertex definitions (`run_vertex_is_crowded`, `intersect/curve_class/p7.rs`): closer, the vertex
 is not held apart from them and the run is removed. A run within the intersection tolerance is a
-speck, which collapses onto its vertex.
+speck, which collapses onto its vertex. A removed run goes into the piece of the curve past its
+vertex, unless that piece runs along another edge of the vertex: the curve then rounds the corner
+within the tolerance of both edges, and the joined piece would read as on the second edge from a
+crossing that does not lie on it. The run goes into the piece before its crossing instead, and stays
+where the curve has none there. Joined across the corner, its edge was imprinted inside the other
+face with nothing on its far side: a cone through the top corners of a groove of chords, a few
+millionths inside them, left a slit loop at each corner, which the check refuses (`solidcore-ops`
+`boolean.rs`, `a_roof_cut_through_a_chorded_grooves_top_corners_a_hair_off_them_is_valid`).
 
 **A face on the surface of the other body's face.** A tool face T that lies on the surface of
 a face B of the other body (a hole recut coaxially at the bore's own radius) meets B in a

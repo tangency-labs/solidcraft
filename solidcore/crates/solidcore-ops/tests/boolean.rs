@@ -1987,6 +1987,123 @@ fn parallel_holes_a_hair_less_than_tangent_cut_as_touching() {
     }
 }
 
+/// A tube (radius 20, 18 high) bored to radius 15 from z = 3, with a groove cut into the
+/// bore's wall: an annular sector from 5° to 65°, z from 5 to 7.5, whose outer side is `n`
+/// chords with their corners on the circle of radius 18 (its inner side, on radius 14, lies in
+/// the bore). The roof cut, the triangle (18.1 + d, 7.4), (14, 11.5 + d), (14, 7.4) revolved
+/// 50° about the axis from 10°, opens the groove's top: its cone r + z = 25.5 + d passes the
+/// groove's top corners (r = 18, z = 7.5) d off along r.
+///
+/// At d = -5e-6 the corners stand 5e-6 out of the cone. The circle the cone cuts in the
+/// groove's top crosses the two chords at each corner 5e-6 / sin(30°/n) from it (7.6e-5 for 8
+/// chords) and runs within the tolerance of both chords between the crossings: on the top it
+/// reads as a run along each chord, to the corner and on from it. Each run is shorter than the
+/// radius in which the imprint combines vertex definitions, so the case-2 rule of
+/// `AreCoincidentMaybe` removes it, and the first one was joined across the corner to the run
+/// along the other chord: the joined piece read as on that chord from a point on the first. Its
+/// edge was imprinted inside the cone with nothing on its far side, and the check refused the
+/// slit loop left at each corner ("Face Loop has zero area"). The runs now go into the part of
+/// the circle beyond their crossings, which misses the top, and the cone touches each corner.
+///
+/// Volume, with Θ = 50° the roof's angle and Δ = 60°/n a chord's angle:
+/// - the tube: π (20² · 18 − 15² · 15);
+/// - less the groove: 2.5 (n · ½ · 18² sin Δ − ½ · 15² · π/3), the chords' fan less the bore's
+///   sector (each chord stays 18 cos(Δ/2) ≥ 17.7 from the axis, outside the bore);
+/// - less the roof: Θ ∫ (u² − 15²)/2 du over u from 15 to 18.1 + d (u = 25.5 + d − z, the
+///   cone's radius, from z = 7.4 to the bore);
+/// - plus the part of the groove under the roof, counted twice: 0.1 (F − ½ · 15² Θ) for z from
+///   7.4 to 7.5, F the chords' fan from 10° to 60°. The cone's radius there is at least 18 + d,
+///   so it holds the groove but for the corners' tips past it, under 1e-14 mm³ at |d| = 5e-6.
+///
+/// Faces: the tube's outside, top, bottom, the bore's wall and floor, the groove's floor, the
+/// two ends of its top outside the roof, its two radial ends, its n chord walls, and the roof's
+/// cone, bottom and two ends: 14 + n.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_roof_cut_through_a_chorded_grooves_top_corners_a_hair_off_them_is_valid() {
+    all_fixes();
+    let arc = |z: f64, r: f64| Curve::Arc {
+        center: [0.0, 0.0, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: TAU,
+    };
+    let lines = |points: &[[f64; 3]]| -> Vec<Curve> {
+        (0..points.len())
+            .map(|i| Curve::Line {
+                start: points[i],
+                end: points[(i + 1) % points.len()],
+            })
+            .collect()
+    };
+    let up = [0.0, 0.0, 1.0];
+    let prism = |profile: &[Curve], height: f64| {
+        extrude(profile, up, height, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let (theta0, theta) = (10f64.to_radians(), 50f64.to_radians());
+    let (a0, a1) = (5f64.to_radians(), 65f64.to_radians());
+    for n in [3usize, 8] {
+        let delta = (a1 - a0) / n as f64;
+        let corner = |i: usize, r: f64| {
+            let a = a0 + delta * i as f64;
+            [r * det::cos(a), r * det::sin(a), 5.0]
+        };
+        let mut groove: Vec<[f64; 3]> = (0..=n).map(|i| corner(i, 18.0)).collect();
+        groove.extend((0..=n).rev().map(|i| corner(i, 14.0)));
+        // the chords' fan between angles lo and hi: each chord, 18 cos(Δ/2) from the axis,
+        // spans ½ d² (tan(b − m) − tan(a − m)) between a and b about its middle m
+        let fan = |lo: f64, hi: f64| {
+            let d = 18.0 * det::cos(delta / 2.0);
+            (0..n)
+                .map(|i| {
+                    let (s, e) = (a0 + delta * i as f64, a0 + delta * (i + 1) as f64);
+                    let m = (s + e) / 2.0;
+                    let (a, b) = (s.max(lo), e.min(hi));
+                    if a < b {
+                        d * d / 2.0 * (det::tan(b - m) - det::tan(a - m))
+                    } else {
+                        0.0
+                    }
+                })
+                .sum::<f64>()
+        };
+        for d in [-5e-6, 0.0, 5e-6] {
+            let tube = boolean(
+                prism(&[arc(0.0, 20.0)], 18.0),
+                prism(&[arc(3.0, 15.0)], 18.0),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            let tube = boolean(tube, prism(&lines(&groove), 2.5), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let at = |r: f64, z: f64| [r * det::cos(theta0), r * det::sin(theta0), z];
+            let r1 = 18.1 + d;
+            let triangle = lines(&[at(r1, 7.4), at(14.0, 7.4 + r1 - 14.0), at(14.0, 7.4)]);
+            let roof = revolve(&triangle, [0.0; 3], up, theta, true).unwrap();
+            let c = boolean(tube, roof, BooleanOp::Subtract).unwrap().unwrap();
+
+            let report = c.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{n} chords, d {d}: {}", report.text);
+            assert_eq!(c.solid_count().unwrap(), 1, "{n} chords, d {d}");
+            assert_eq!(c.counts().unwrap()[0], 14 + n, "{n} chords, d {d}");
+            let antiderivative = |u: f64| (u * u * u / 3.0 - 225.0 * u) / 2.0;
+            let want = PI * (400.0 * 18.0 - 225.0 * 15.0)
+                - 2.5 * (n as f64 * 162.0 * det::sin(delta) - 112.5 * PI / 3.0)
+                - theta * (antiderivative(r1) - antiderivative(15.0))
+                + 0.1 * (fan(theta0, theta0 + theta) - 112.5 * theta);
+            assert!(
+                near(volume(&c), want),
+                "{n} chords, d {d}: {}, closed form {want}",
+                volume(&c)
+            );
+        }
+    }
+}
+
 // ---- #15049: a cut whose profile has a cusp, swept onto a face its line sweeps onto -------
 
 /// The arc of radius `radius` about the x-parallel axis through `center`, from angle `start`
