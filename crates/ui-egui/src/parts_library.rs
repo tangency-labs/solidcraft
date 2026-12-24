@@ -2474,6 +2474,150 @@ mod tests {
         assert!(crate::scenario::rect_of("library:toggle").is_none(), "no button on the Start page");
     }
 
+    /// Whether the search field was drawn in the folder's row, not in one of its own under it.
+    fn search_beside_the_folder() -> bool {
+        let at = |what: &str| crate::scenario::handle_at(&format!("library:{what}")).unwrap_or_else(|| panic!("no {what}"));
+        (at("search").y - at("folder").y).abs() < 1.0
+    }
+
+    /// A folder of 23 parts named `name`, shown in the library with the Start page closed.
+    fn library_of(name: &str) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        let folder = folder_of(&h.dir, name, 23);
+        h.app.home.open = false;
+        control(&mut h.app, &json!({"folder": folder.to_string_lossy()})).unwrap();
+        h.frames(30);
+        h
+    }
+
+    /// Wide, the search field fills the folder's row between the folder and the count, and the cards
+    /// move up into the row it leaves (#39503). At the default width it keeps a row of its own.
+    #[test]
+    fn a_wide_panel_has_its_search_in_the_folder_row() {
+        let mut h = library_of("P");
+        h.app.preferences.library_size = LibrarySize::List;
+        h.frames(3);
+        assert!(!search_beside_the_folder(), "its own row at the default width, even for a short name");
+        let below =
+            || crate::scenario::handle_at("library:part-00").expect("the first part").y - crate::scenario::handle_at("library:folder").unwrap().y;
+        let two_rows = below();
+        side_dock(&mut h, 700.0);
+        assert!(search_beside_the_folder(), "in the folder's row in a wide panel");
+        let rect = |what: &str| crate::scenario::rect_of(&format!("library:{what}")).unwrap_or_else(|| panic!("no {what}"));
+        let (folder, search, count) = (rect("folder"), rect("search"), rect("count"));
+        let gap = Tokens::get().space_8;
+        assert!((search.left() - folder.right() - gap).abs() < 1.0, "starts at the folder: {folder:?} {search:?}");
+        assert!((gap - 1.0..gap + 12.0).contains(&(count.left() - search.right())), "ends at the count: {search:?} {count:?}");
+        assert!(two_rows - below() > search.height(), "the parts move up into the search's old row: {two_rows} {}", below());
+        // Fewer matches make a shorter count, and leave the field where it is.
+        h.app.parts_library.filter = "part-07".into();
+        h.frames(2);
+        assert_eq!(item_count(&h.app), "1 item");
+        assert_eq!(rect("search"), search, "the field does not move as the count changes");
+    }
+
+    /// Dragged wider a little at a time, the search changes rows once and is steady at each width;
+    /// the text typed and the keyboard focus go with it, both ways.
+    #[test]
+    fn the_search_keeps_its_text_and_focus_as_it_changes_rows() {
+        let mut h = library_of("Personal");
+        side_dock(&mut h, 330.0);
+        let at = crate::scenario::handle_at("library:search").expect("the search");
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.step(&json!({"text": "part"})).unwrap();
+        h.frames(2);
+        let focused = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.has_focus(egui::Id::unique("library_search")));
+        assert!(focused(&h) && h.app.parts_library.filter == "part", "typed into the field");
+        let mut widths: Vec<f32> = (0..12).map(|step| 330.0 + step as f32 * 12.0).collect();
+        for direction in ["wider", "narrower"] {
+            let mut rows = Vec::new();
+            for width in &widths {
+                side_dock(&mut h, *width);
+                let mut frames = Vec::new();
+                for _ in 0..3 {
+                    h.frames(1);
+                    frames.push(search_beside_the_folder());
+                    assert!(focused(&h), "{direction}: the focus is lost at {width}");
+                }
+                assert!(frames.iter().all(|f| *f == frames[0]), "{direction}: not steady at {width}: {frames:?}");
+                rows.push(frames[0]);
+            }
+            assert_eq!(rows.windows(2).filter(|pair| pair[0] != pair[1]).count(), 1, "{direction}: changes rows once {rows:?}");
+            assert_eq!(rows[0], direction == "narrower", "{direction}: beside the folder only when wide {rows:?}");
+            // Still at the end of the text: what is typed next goes on from there.
+            h.step(&json!({"text": "-0"})).unwrap();
+            h.frames(2);
+            widths.reverse();
+        }
+        assert_eq!(h.app.parts_library.filter, "part-0-0");
+    }
+
+    /// What the row holds decides: where a short name leaves room for the search, a long one, a
+    /// subfolder's path or longer words do not, and nothing in the row is cut short or overlaps.
+    #[test]
+    fn a_long_name_keeps_the_search_in_its_own_row() {
+        let first = |h: &mut crate::scenario::Harness| {
+            (0..30).map(|step| 330.0 + step as f32 * 20.0).find(|width| {
+                side_dock(h, *width);
+                let beside = search_beside_the_folder();
+                if beside {
+                    let rect = |what: &str| crate::scenario::rect_of(&format!("library:{what}")).unwrap_or_else(|| panic!("no {what}"));
+                    let (folder, search, count) = (rect("folder"), rect("search"), rect("count"));
+                    assert!(folder.right() < search.left() && search.right() < count.left(), "{folder:?} {search:?} {count:?}");
+                    assert!(search.width() >= 159.0, "room to type: {search:?}");
+                }
+                beside
+            })
+        };
+        let short = first(&mut library_of("Personal")).expect("a short name fits");
+        let long = first(&mut library_of("Personal parts for the workshop")).expect("a long name fits when wider");
+        assert!(long > short + 50.0, "a longer name needs a wider panel: {short} {long}");
+
+        let mut h = library_of("Personal");
+        let inside = PathBuf::from(&h.app.preferences.library_folder).join("Fasteners and washers");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("washer.step"), "x").unwrap();
+        control(&mut h.app, &json!({"subfolder": "Fasteners and washers"})).unwrap();
+        h.frames(30);
+        let deeper = first(&mut h).expect("a path fits when wider");
+        assert!(deeper > short + 50.0, "the path's end takes room too: {short} {deeper}");
+
+        crate::i18n::install();
+        let mut h = library_of("Personal");
+        h.app.preferences.language = "ru".into();
+        let _language = solidcraft_ui_text::scope("ru");
+        h.frames(3);
+        let russian = first(&mut h).expect("longer words fit when wider");
+        assert!(russian > short, "a longer count needs a wider panel: {short} {russian}");
+    }
+
+    /// Tab goes along the row as it looks: the folder, the search, the card size.
+    #[test]
+    fn tab_follows_the_folder_row() {
+        let mut h = library_of("Personal");
+        side_dock(&mut h, 700.0);
+        assert!(search_beside_the_folder());
+        let search = crate::scenario::handle_at("library:search").expect("the search");
+        h.step(&json!({"click": [search.x, search.y]})).unwrap();
+        h.frames(2);
+        let mut tab = |modifiers| {
+            h.frame_with_modifiers(
+                [true, false].map(|pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers }).to_vec(),
+                modifiers,
+            );
+            h.frames(2);
+            let id = h.ctx.memory(|m| m.focused()).expect("a focused control");
+            h.ctx.read_response(id).expect("the focused control's place").rect.center()
+        };
+        let is = |at: egui::Pos2, what: &str| {
+            let want = crate::scenario::handle_at(&format!("library:{what}")).unwrap_or_else(|| panic!("no {what}"));
+            assert!(at.distance(want) < 1.0, "{what}: {at:?} {want:?}");
+        };
+        is(tab(egui::Modifiers::NONE), "size");
+        is(tab(egui::Modifiers::SHIFT), "search");
+        is(tab(egui::Modifiers::SHIFT), "folder");
+    }
+
     /// A search that leaves nothing says so and clears with one click; the count follows it.
     #[test]
     fn a_search_with_no_match_clears_with_one_click() {
