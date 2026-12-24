@@ -366,3 +366,16 @@ fn try_neg_hollow_app() {
         eprintln!("NEG result {:?} volume {}", r.is_ok(), volume(&mut s));
     }
 }
+
+#[test]
+fn try_neg_pad_beside_rib() {
+    for rib in [1.0, 3.0] {
+        eprintln!("NEG ==== rib {rib}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":33,"width":28,"height":12,"operation":"new","body_name":"P"}));
+        run(&mut s, "solid.box", json!({"corner":[33,4,4],"length":1,"width":5,"height":7,"operation":"join","targets":["P"]}));
+        run(&mut s, "solid.box", json!({"corner":[33,13,0],"length":4,"width":rib,"height":12,"operation":"join","targets":["P"]}));
+        let r = s.execute("solid.shell", &json!({"body":"P","faces":[],"thickness":1}));
+        eprintln!("NEG result {:?} volume {}", r.is_ok(), volume(&mut s));
+    }
+}
