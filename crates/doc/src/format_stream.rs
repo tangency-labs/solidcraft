@@ -2957,7 +2957,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                 }
                 // What a feature left without `profiles` takes (#33362): the type alone, and never a
                 // pick of a mixed list, which names one profile.
-                Some("drawn_material") => {
+                Some("drawn_material" | "drawn_material_filled") => {
                     if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
                     }
@@ -3972,6 +3972,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plate_face_history: false,
                 closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
+                pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
@@ -4072,6 +4073,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plate_face_history: false,
                 closed_surface_models: w.closed_surface_models,
                 pattern_names_in_order: w.pattern_names_in_order,
+                pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
@@ -4169,6 +4171,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plate_face_history: false,
                 closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
+                pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
