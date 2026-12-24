@@ -4115,6 +4115,16 @@ impl Session {
         out
     }
 
+    /// Whether the body shown as `name` is locked on that placement of its part or on another one:
+    /// a delete takes a body from all of them.
+    pub fn locked_on_any_placement(&self, name: &str) -> bool {
+        let locked = &self.visibility.locked_bodies;
+        if locked.is_empty() || locked.iter().any(|l| l == name) {
+            return !locked.is_empty();
+        }
+        self.own_body_name(name).is_some_and(|own| self.own_body_names(locked.clone()).contains(&own))
+    }
+
     /// Each of `names` as the model's own body it means, each body once: two placements of a part
     /// show one body. A name that means no body stays as it is given.
     pub(crate) fn own_body_names(&self, names: Vec<String>) -> Vec<String> {

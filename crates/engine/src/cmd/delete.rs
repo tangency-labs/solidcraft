@@ -487,8 +487,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut origins = BTreeSet::new();
     // A click on a mesh picks one of its faces, but a mesh face can't be deleted on its own:
     // the person meant the mesh, so the face stands for its body (#18464).
-    let mesh_names: Vec<String> =
-        s.world_state().map(|w| w.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect()).unwrap_or_default();
+    let mesh_names: BTreeSet<String> = s.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
     // A name alone is found as every command finds a construction feature by name: the active
     // component's own first, and a name several share is refused with their ids (#28953).
     let picked = |name: &str, feature: Option<u64>, what: &str| match feature {
@@ -512,7 +511,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut edges_refused = 0;
     for x in &items {
         match x {
-            Sel::Face { body, .. } if mesh_names.contains(body) => bodies.push(own_name(body)),
+            Sel::Face { body, .. } if mesh_names.contains(&own_name(body)) => bodies.push(own_name(body)),
             Sel::Occurrence { path } => {
                 selected_occurrences.push(s.occurrence_placement(path)?.occurrence.to_string());
             }
@@ -1191,6 +1190,7 @@ mod tests {
             // Deleting every body leaves one that is locked on either placement.
             for locked in ["Lid", lid.as_str()] {
                 s.visibility.locked_bodies = vec![locked.to_string()];
+                assert!(s.locked_on_any_placement("Lid") && s.locked_on_any_placement(&lid) && !s.locked_on_any_placement("Base"), "{locked}");
                 assert_eq!(run(&mut s, "selection.delete", json!({"all_bodies": true}))["bodies"], json!(["Base"]), "{locked} is locked");
                 run(&mut s, "edit.undo", json!({}));
             }
