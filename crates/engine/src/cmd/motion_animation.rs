@@ -658,6 +658,11 @@ fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop:
         Motion::Drive(given, plan) => {
             let want = plan(t, k, n)?;
             let (r, _) = drive_with_contact(t, &want, given)?;
+            // A Cable body is laid by where its anchors stand, which moving its mesh does not do
+            // (#35588): each frame builds the model again, as the motion checks do.
+            if t.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. }) && !f.suppressed) {
+                t.evaluate_in_place();
+            }
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {
                 *stop = Some((k, r["stopped_by_loop"].as_object().cloned(), r["stopped_by_contact"].as_object().cloned()));
             }

@@ -1292,6 +1292,33 @@ fn save_selection_lists_a_named_selection_whose_select_picks_the_components_agai
     assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
 }
 
+/// #33830: the Select icon on a named selection picks its parts and leaves the keyboard
+/// free, so Isolate (Ctrl+I) works on that selection.
+#[test]
+fn isolate_works_after_the_select_button_on_a_named_selection() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        placed.push(h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    let kept = vec![Sel::Occurrence { path: vec![placed[0]] }, Sel::Occurrence { path: vec![placed[1]] }];
+    h.app.session.selection = kept.clone();
+    h.app.run("named_selection.save", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    click(&mut h, "namedselection:0:select");
+    assert_eq!(h.app.session.selection, kept, "Select picks the saved parts again");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "the Select button does not hold the keyboard");
+    h.call("ui.key", json!({"key": "I", "cmd": true}));
+    h.frames(2);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "Isolate ran");
+    assert!(!h.app.session.occurrence_hidden(&[placed[0]]) && !h.app.session.occurrence_hidden(&[placed[1]]));
+    assert!(h.app.session.occurrence_hidden(&[placed[2]]), "the part that was not in the selection is hidden");
+}
+
 /// A part inside an assembly, active, with a closed sketch of its own on XY: (harness, assembly,
 /// part).
 fn nested_part_active() -> (Harness, u64, u64) {
