@@ -340,6 +340,316 @@ pub fn offset_complete_cylinders(
     apply_cylinder_rings(k, b, rings).map(Some)
 }
 
+/// (not upstream) A cylinder wall that holes along it cut into arcs, found by
+/// [`cut_cylinder_wall`]: what moving all its arcs together needs.
+#[derive(Debug, Clone)]
+pub struct CutCylinderWall {
+    /// The arcs' faces.
+    faces: Vec<FaceId>,
+    /// The wall's axis, its origin at the wall's lower end.
+    frame: Axis2Placement,
+    height: f64,
+    /// The radius before the move and after it.
+    radii: [f64; 2],
+    /// Whether the move adds material.
+    adds: bool,
+    /// The holes that cut the wall: a point on each one's axis at the wall's lower end, and its
+    /// radius.
+    holes: Vec<(Point3, f64)>,
+}
+
+/// (not upstream) The cylinder wall whose arcs `faces` are, between two planes square to its
+/// axis, cut along its whole height by round holes parallel to it (screw holes on a bore's
+/// rim), to be moved `distance` along its outward normal by [`CutCylinderWall::offset`].
+///
+/// While the moved wall still crosses the holes, the general move trims them to it. Moved past
+/// them it meets them nowhere, so the edges between them vanish, and the general move, which
+/// keeps every edge, is refused. The result is still plain: the ring between the two radii is
+/// taken away, or it is added less the holes, which go on through what is added.
+///
+/// The body is only read: the general move that is tried first starts from it as it was.
+///
+/// The wall's seam, where no hole takes it, splits an arc into two faces: `faces` that share an
+/// edge along the axis are one arc, and the holes stand at that arc's two ends.
+///
+/// `None` for anything else: an arc of the wall, or a part of one, that is not among `faces`, an
+/// arc that ends on anything but such a hole, or a moved wall that touches a hole within the
+/// body's tolerance.
+///
+/// # Errors
+///
+/// Those of the topology walk and the evaluations.
+pub fn cut_cylinder_wall(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<CutCylinderWall>> {
+    let tol = b.tolerance();
+    let Some(&first) = faces.first() else {
+        return Ok(None);
+    };
+    if !(distance.is_finite() && distance.abs() > tol && p2::is_manifold_solid(b)?) {
+        return Ok(None);
+    }
+    let Some((frame, old, boss)) = cylinder_wall(k, b, first)? else {
+        return Ok(None);
+    };
+    let (origin, axis) = (frame.origin(), frame.z_axis());
+    let new = if boss { old + distance } else { old - distance };
+    if new.is_nan() || new <= tol {
+        return Ok(None);
+    }
+    let height_of = |p: Point3| (p - origin).dot(axis);
+    let across = |p: Point3| {
+        let d = p - origin;
+        d - axis * d.dot(axis)
+    };
+    // the wall's two ends, the points on it its arcs end at (each with its face's place in
+    // `faces`), the holes there, and the faces that go on into each other
+    let mut ends: Option<[f64; 2]> = None;
+    let mut cuts: Vec<(Vec3, usize)> = Vec::new();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    let mut holes: Vec<(Point3, f64)> = Vec::new();
+    for (i, &f) in faces.iter().enumerate() {
+        let Some((at, radius, side)) = cylinder_wall(k, b, f)? else {
+            return Ok(None);
+        };
+        if side != boss
+            || (radius - old).abs() > tol
+            || at.z_axis().cross(axis).length() > EFF_ZERO_SQRT
+            || across(at.origin()).length() > tol
+        {
+            return Ok(None);
+        }
+        let mut heights: Vec<f64> = Vec::new();
+        let mut sides: Vec<[f64; 2]> = Vec::new();
+        for e in face4::edges(b, f, None, false, None)? {
+            let (Some(s), Some(t)) = crate::topology::edge::start_end_vertices(b, e)? else {
+                return Ok(None);
+            };
+            let (p, q) = (
+                crate::topology::vertex::point(b, s)?,
+                crate::topology::vertex::point(b, t)?,
+            );
+            let beside: Vec<FaceId> = crate::topology::edge::faces(b, e, None)?
+                .into_iter()
+                .filter(|&g| g != f)
+                .collect();
+            let g = match beside.as_slice() {
+                [g] => g,
+                // the arc's own seam
+                [] => continue,
+                _ => return Ok(None),
+            };
+            let (from, to) = (height_of(p), height_of(q));
+            if let Some(j) = faces.iter().position(|had| had == g) {
+                // the arc goes on in another of `faces`
+                if (across(p) - across(q)).length() > tol {
+                    return Ok(None);
+                }
+                sides.push([from.min(to), from.max(to)]);
+                joined.push((i, j));
+            } else if let Some((hole, r, false)) = cylinder_wall(k, b, *g)? {
+                let on_axis = hole.origin() - axis * height_of(hole.origin());
+                // the wall itself, going on in a face that is not among `faces`
+                let same_wall = across(on_axis).length() <= tol && (r - old).abs() <= tol;
+                if same_wall
+                    || hole.z_axis().cross(axis).length() > EFF_ZERO_SQRT
+                    || (across(p) - across(q)).length() > tol
+                {
+                    return Ok(None);
+                }
+                sides.push([from.min(to), from.max(to)]);
+                cuts.push((across(p), i));
+                if !holes
+                    .iter()
+                    .any(|(c, had)| (*c - on_axis).length() <= tol && (had - r).abs() <= tol)
+                {
+                    holes.push((on_axis, r));
+                }
+            } else {
+                let Some(AnalyticSupport::Plane { placement, .. }) =
+                    face_ops::surface(b, *g)?.and_then(AnalyticSupport::of)
+                else {
+                    return Ok(None);
+                };
+                let square = placement.z_axis().cross(axis).length() <= EFF_ZERO_SQRT;
+                if !square || (from - to).abs() > tol {
+                    return Ok(None);
+                }
+                heights.push(from);
+            }
+        }
+        // every rim at one of the two ends, and two sides, each a hole or the next face, from end
+        // to end
+        let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let [lo, hi] = *ends.get_or_insert([low, high]);
+        let is = |h: f64, end: f64| (h - end).abs() <= tol;
+        let same_ends = hi - lo > tol && is(low, lo) && is(high, hi);
+        let rims_there = heights.iter().all(|&h| is(h, lo) || is(h, hi));
+        let two_sides = sides.len() == 2 && sides.iter().all(|&[s, t]| is(s, lo) && is(t, hi));
+        if !(same_ends && rims_there && two_sides) {
+            return Ok(None);
+        }
+    }
+    let Some([lo, hi]) = ends else {
+        return Ok(None);
+    };
+    // each face's arc, named by the first of its faces
+    let mut arc_of: Vec<usize> = (0..faces.len()).collect();
+    for &(i, j) in &joined {
+        let (Some(&one), Some(&other)) = (arc_of.get(i), arc_of.get(j)) else {
+            return Ok(None);
+        };
+        for a in &mut arc_of {
+            if *a == one.max(other) {
+                *a = one.min(other);
+            }
+        }
+    }
+    let whole = arc_of.iter().enumerate().filter(|&(i, &a)| i == a).count();
+    // Round the wall from cut to cut: each stretch lies in one hole, from where its circle enters
+    // the wall's to where it leaves it, or it is one arc of `faces`, from its one end to its
+    // other. So no other arc of the wall is left standing where it was.
+    let (x, y) = (frame.x_axis(), frame.y_axis());
+    let mut turns: Vec<(f64, usize)> = cuts
+        .iter()
+        .filter_map(|&(c, i)| Some((det::atan2(c.dot(y), c.dot(x)), *arc_of.get(i)?)))
+        .collect();
+    turns.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut next = turns.iter().copied().skip(1).collect::<Vec<_>>();
+    next.extend(
+        turns
+            .first()
+            .map(|&(turn, arc)| (turn + core::f64::consts::TAU, arc)),
+    );
+    let mut arcs = 0_usize;
+    for (&(from, one), &(to, other)) in turns.iter().zip(&next) {
+        let one_hole = holes.iter().any(|(c, r)| {
+            let off = |turn: f64| {
+                let (sin, cos) = det::sin_cos(turn);
+                ((x * cos + y * sin) * old - across(*c)).length() - r
+            };
+            off(from).abs() <= tol && off(to).abs() <= tol && off(0.5 * (from + to)) < -tol
+        });
+        if one_hole {
+            continue;
+        }
+        if one != other {
+            return Ok(None);
+        }
+        arcs += 1;
+    }
+    // a moved wall that only touches a hole would leave a hair between them
+    let touches = holes.iter().any(|(c, r)| {
+        let apart = across(*c).length();
+        (apart + r - new).abs() <= tol || ((apart - r).abs() - new).abs() <= tol
+    });
+    if arcs != whole || touches {
+        return Ok(None);
+    }
+    let base = origin + axis * lo;
+    Ok(Some(CutCylinderWall {
+        faces: faces.to_vec(),
+        frame: Axis2Placement::from_stored(base, x, y),
+        height: hi - lo,
+        radii: [old, new],
+        adds: distance > 0.0,
+        holes: holes.iter().map(|&(c, r)| (c + axis * lo, r)).collect(),
+    }))
+}
+
+impl CutCylinderWall {
+    /// Moves the wall in `b`, the body it was found in: the ring between the two radii added,
+    /// less the holes, or taken away, by [`offset_complete_cylinder`]'s Boolean and checks. The
+    /// first arc's attributes go to the wall at the new radius.
+    ///
+    /// # Errors
+    ///
+    /// Those of building the ring and of the Booleans (the body rolled back).
+    pub fn offset(&self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+        use crate::topology::brep::p3::new_brep;
+        let (x, y, axis) = (
+            self.frame.x_axis(),
+            self.frame.y_axis(),
+            self.frame.z_axis(),
+        );
+        // what is cut from the ring runs past both its ends
+        let past = self.height;
+        // at the body's own tolerance, as the ring of a whole wall is ([`radial_sweep`])
+        let tol = b.tolerance();
+        let round = |k: &mut Kernel, frame: &Axis2Placement, radius: f64, height: f64| {
+            let mut made = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+            made.set_tolerance(tol);
+            PrimitiveCreation::new(made.infinite_region(), 0, true)
+                .create_cylinder(k, &mut made, height, radius, frame)?;
+            made.refresh_cached_topology();
+            Ok::<Brep, SolidError>(made)
+        };
+        let through = |k: &mut Kernel, at: Point3, radius: f64| {
+            let frame = Axis2Placement::from_stored(at - axis * past, x, y);
+            round(k, &frame, radius, self.height + 2.0 * past)
+        };
+        let [old, new] = self.radii;
+        let outer = round(k, &self.frame, old.max(new), self.height)?;
+        let inner = through(k, self.frame.origin(), old.min(new))?;
+        let mut tool = boolean_difference(k, outer, inner)?;
+        if self.adds {
+            for &(at, radius) in &self.holes {
+                let hole = through(k, at, radius)?;
+                tool = boolean_difference(k, tool, hole)?;
+            }
+        }
+        let mut pairs = Vec::new();
+        if let Some(&from) = self.faces.first() {
+            for f in tool.face_list().to_vec() {
+                let Some((at, r)) = face_ops::surface(&tool, f)?.and_then(cylinder_axis) else {
+                    continue;
+                };
+                let away = at.origin() - self.frame.origin();
+                let off = (away - axis * away.dot(axis)).length();
+                if off <= tol && (r - new).abs() <= tol {
+                    pairs.push((EntityRef::Face(from), EntityRef::Face(f)));
+                }
+            }
+        }
+        crate::offset::offset_executive::p2::copy_local_sweep_attributes(k, b, &pairs, &mut tool)?;
+        let ring = CylinderRing {
+            tool,
+            adds: self.adds,
+        };
+        apply_cylinder_rings(k, b, vec![ring])
+    }
+}
+
+/// The axis and the radius of face `f`'s cylinder, and whether its material is inside it (a
+/// boss) or round it (a hole); `None` for a face on anything else.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn cylinder_wall(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Axis2Placement, f64, bool)>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    let Some(surface) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    let Some(support) = cylinder_axis(surface) else {
+        return Ok(None);
+    };
+    let Some(fu) = face_ops::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let same = b.faceuse(fu)?.orientation == OrientType::Same;
+    let middle = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
+    Ok(away_from_axis(k, surface, &support, middle)?
+        .map(|away| (support.0, support.1, away == same)))
+}
+
 /// A complete cylinder wall's ring ([`complete_cylinder_ring`]): the solid between the
 /// wall's old and new radii over its height, the wall's and its rims' attributes on the
 /// ring's wall at the new radius and its rims, and whether the move adds it to the body
@@ -4551,6 +4861,14 @@ impl FaceMotion {
     pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
         (self.translate, self.origin, self.unit, self.angle)
     }
+
+    /// How far the motion has gone at the fraction `t` of it: the translation's length (mm) and
+    /// the size of the turn (radians, not signed), each times `t`. For a refusal that says how
+    /// much of a move builds (DM-1.1 of tangency-labs/solidcraft#16449).
+    #[must_use]
+    pub fn reach(&self, t: f64) -> (f64, f64) {
+        (self.translate.length() * t, self.angle.abs() * t)
+    }
 }
 
 /// The selected face's support under `motion`. Returns `None` for an invariant
@@ -5396,6 +5714,21 @@ mod tests {
     use crate::geom::object::ObjectRef;
     use crate::kernel::UpstreamFixes;
     use crate::topology::topology::Topology;
+
+    /// DM-1.1 (tangency-labs/solidcraft#16449): a move of (0, 3, -4), length 5, turned by
+    /// -0.5 rad, has gone 3.75 mm and turned 0.375 rad (the size, not signed) at 0.75 of it.
+    #[test]
+    fn a_motion_s_reach_is_its_length_and_turn_times_the_fraction() {
+        let m = FaceMotion::new(
+            Vec3::new(0.0, 3.0, -4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            -0.5,
+        )
+        .unwrap();
+        assert_eq!(m.reach(0.75), (3.75, 0.375));
+        assert_eq!(m.reach(1.0), (5.0, 0.5));
+    }
 
     /// The removed volume is the cylinder less the frustum, independently of how
     /// the sheets are stitched. At the hinge the circular edge closes without a cap.
