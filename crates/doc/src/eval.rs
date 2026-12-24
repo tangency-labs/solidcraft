@@ -14265,6 +14265,91 @@ fn tied_to_fixed(doc: &Document) -> std::collections::HashSet<u64> {
     tied
 }
 
+impl Document {
+    /// The occurrences the Capture Positions move by their own moves.
+    fn moved_by_captures(&self) -> std::collections::HashSet<u64> {
+        let moves = self.features.iter().filter_map(|f| match &f.kind {
+            FeatureKind::CapturePosition { moves, .. } => Some(moves.iter().map(|m| m.occurrence)),
+            _ => None,
+        });
+        moves.flatten().collect()
+    }
+
+    /// The occurrences the Capture Positions move without moving them themselves: those the joints
+    /// carry along, in a group nothing fixed places, and those grounded inside a part that moves,
+    /// which are put back where they stood. Their place is worked out from where they and the
+    /// parts around them stood, so a design replayed through its Capture Positions keeps where
+    /// that was ([`crate::Occurrence::base_transform`], #32931).
+    pub fn carried_by_captures(&self) -> std::collections::HashSet<u64> {
+        use std::collections::{HashMap, HashSet};
+        let mut walk: Vec<u64> = self.moved_by_captures().into_iter().collect();
+        for f in &self.features {
+            if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
+                let captured = self.assembly.joints.iter().filter(|j| joints.iter().any(|c| c.joint == j.id));
+                walk.extend(captured.flat_map(|j| [j.a.occurrence, j.b.occurrence]));
+            }
+        }
+        if walk.is_empty() {
+            return HashSet::new();
+        }
+        // Every joint not suppressed, one the marker is before too: rolled back, the parts it
+        // carries still need their start.
+        let rigid_groups = self.rigid_group_joints();
+        let joints: Vec<&crate::joints::Joint> = self.assembly.joints.iter().chain(&rigid_groups).filter(|j| !j.suppressed).collect();
+        let mut joined: HashMap<u64, Vec<u64>> = HashMap::new();
+        for j in &joints {
+            joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+            joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+        }
+        let component: HashMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.component)).collect();
+        let mut contents: HashMap<u64, Vec<u64>> = HashMap::new();
+        for o in &self.occurrences {
+            contents.entry(o.parent).or_default().push(o.id);
+        }
+        let (mut reached, mut inside) = (HashSet::new(), HashSet::new());
+        while let Some(occ) = walk.pop() {
+            if occ != 0 && reached.insert(occ) {
+                walk.extend(joined.get(&occ).into_iter().flatten().copied());
+                // What is placed inside a moved part moves with it, and carries what it is joined to.
+                for &o in component.get(&occ).and_then(|c| contents.get(c)).into_iter().flatten() {
+                    inside.insert(o);
+                    walk.push(o);
+                }
+            }
+        }
+        // What the joints there are at the marker place from something fixed, which a part grounded
+        // inside a moved one is not.
+        let active = self.active_assembly();
+        let there: HashSet<u64> = active.assembly.joints.iter().chain(&rigid_groups).map(|j| j.id).collect();
+        let held: HashSet<u64> = self.occurrences.iter().filter(|o| o.grounded && inside.contains(&o.id)).map(|o| o.id).collect();
+        let mut placed: HashSet<u64> = self.occurrences.iter().filter(|o| o.grounded && !inside.contains(&o.id)).map(|o| o.id).chain([0]).collect();
+        let mut walk: Vec<u64> = placed.iter().copied().collect();
+        let mut from_fixed: HashMap<u64, Vec<u64>> = HashMap::new();
+        for j in joints.iter().filter(|j| there.contains(&j.id)) {
+            from_fixed.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+            from_fixed.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+        }
+        while let Some(occ) = walk.pop() {
+            walk.extend(from_fixed.get(&occ).into_iter().flatten().copied().filter(|&o| placed.insert(o)));
+        }
+        reached.retain(|o| held.contains(o) || joined.contains_key(o) && !placed.contains(o));
+        reached
+    }
+
+    /// The occurrences that keep a start the Capture Positions no longer need: neither moved by
+    /// one nor carried along by the joints, since a joint was deleted or a part grounded. They
+    /// stand where they are.
+    pub fn starts_no_longer_needed(&self) -> Vec<u64> {
+        let moved = self.moved_by_captures();
+        let mut kept: Vec<u64> = self.occurrences.iter().filter(|o| o.base_transform.is_some() && !moved.contains(&o.id)).map(|o| o.id).collect();
+        if !kept.is_empty() {
+            let carried = self.carried_by_captures();
+            kept.retain(|o| !carried.contains(o));
+        }
+        kept
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JointInputChange {
     None,
