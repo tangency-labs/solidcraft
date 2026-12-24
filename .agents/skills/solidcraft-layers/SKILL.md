@@ -28,5 +28,5 @@ Short form of `solidcore/docs/layers.md`. Every job lives in one layer; two impl
 - Follow `solidcore/AGENTS.md` and `solidcore/docs/`. Changes need `.github/CODEOWNERS` review and run SolidCore checks in `.github/workflows/ci.yml`; goldens run nightly (`.github/workflows/solidcore-nightly.yml`).
 - Split modules inside their owning crate (sorted `mod`, stable re-exports; never code in the `solidcore` facade or upward refs moved into new `solidcore-kernel` files): `solidcore/docs/agent-style.md`.
 - New kernel cases go in `solidcore/crates/solidcore/tests/kernel_cases/`, never in SolidCraft (`cargo xtask lists`).
-- Kernel work goes here, feature math does not (CONTRIBUTING.md). Big multi-step work goes as stacked PRs into `main`.
+- Kernel work and geometry maths go here, a feature's choices do not (CONTRIBUTING.md). Big multi-step work goes as stacked PRs into `main`.
 - Track issues and claims here (`.agents/skills/solidcraft-contributing/SKILL.md`): `.github/workflows/solidcore-mirror.yml` mirrors `solidcore/` to tangency-labs/solidcore, so open no PRs there.
