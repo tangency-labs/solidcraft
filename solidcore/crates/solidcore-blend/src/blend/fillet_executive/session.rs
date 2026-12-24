@@ -99,6 +99,7 @@ use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 pub mod ball_regular;
 pub mod band_cuts;
 mod blend_face_log;
+mod chain_sizes;
 pub(crate) mod classification;
 mod cliff_overflow;
 mod concave_nxn;
@@ -132,6 +133,8 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many chains this thread has held to their size ([`chains_held_to_their_size`]).
+    static CHAINS_HELD_TO_SIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
@@ -197,7 +200,8 @@ pub fn open_chains_held_stationwise() -> u64 {
 /// `f`, with the chains and single edges [`open_chains_held_stationwise`] counts chamfered with
 /// one offset for the chain, as before T-7073 and #30528, not station by station. Not where that
 /// takes a straight edge beside a curved face to another size than the two distances asked: it
-/// keeps its own offset (`own_offset_chamfers`, #37207), or its chain is still held (#38782).
+/// keeps its own offset (`own_offset_chamfers`, #37207), or its chain is still held (`chain_sizes`,
+/// #38782).
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -218,6 +222,19 @@ fn open_chains_one_offset() -> bool {
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
 fn note_open_chain_stationwise() {
     OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// How many chains this thread has chamfered so that an edge of theirs beside a curved face keeps
+/// its size, where one offset for the chain would make it another (#38782), a count that only
+/// grows. A caller whose blend failed with the count moved can say what it was held to.
+#[must_use]
+pub fn chains_held_to_their_size() -> u64 {
+    CHAINS_HELD_TO_SIZE.with(std::cell::Cell::get)
+}
+
+/// Count one such chain ([`chains_held_to_their_size`]).
+fn note_chain_held_to_its_size() {
+    CHAINS_HELD_TO_SIZE.with(|c| c.set(c.get().wrapping_add(1)));
 }
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 

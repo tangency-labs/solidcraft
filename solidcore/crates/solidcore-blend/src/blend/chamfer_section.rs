@@ -28,7 +28,7 @@
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
-use crate::surface::procedural_blend::chamfer::ChamferSize;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 
 const OP: &str = "blend::chamfer_section";
 
@@ -557,6 +557,68 @@ pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usiz
         .and_then(|p| if on == 0 { a } else { b }.arc_of(p))
 }
 
+/// The straight distance from the edge to the point at arc length `s` along a face that bends by
+/// `kappa`.
+fn chord(kappa: f64, s: f64) -> f64 {
+    let [x, y] = point_along(kappa, s);
+    (x * x + y * y).sqrt()
+}
+
+/// The distances of the chamfer of the offsets `r`: how far its feet on the faces' curves are from
+/// the edge in a straight line. `None` where it has none ([`foot_of_offsets`]).
+pub(crate) fn distances_of(wedge: f64, kappa: [f64; 2], r: [f64; 2]) -> Option<[f64; 2]> {
+    let foot = |on| foot_of_offsets(wedge, kappa, r, on);
+    let [ka, kb] = kappa;
+    Some([chord(ka, foot(0)?), chord(kb, foot(1)?)])
+}
+
+/// The wedge between the faces' tangent planes at the arc lengths `feet` along them.
+fn wedge_at_feet(wedge: f64, [ka, kb]: [f64; 2], [fa, fb]: [f64; 2]) -> f64 {
+    wedge - ka * fa - kb * fb
+}
+
+/// The setbacks of the chamfer of the distances `d` as one held at every station measures them
+/// ([`ChamferDefinition::at_every_station`]): each foot from the line where the faces' tangent
+/// planes at the two feet meet. On a face that bends that line is not the edge: beside an arc of
+/// radius `R` the setback on the other face is about `d_2^2 / 2R` more or less than its distance.
+/// `None` where the section has no such chamfer.
+pub(crate) fn held_setbacks(wedge: f64, kappa: [f64; 2], d: [f64; 2]) -> Option<[f64; 2]> {
+    let Ok(Section::Fits(r)) = offsets(wedge, kappa, ChamferSize::Distances(d)) else {
+        return None;
+    };
+    let ([ka, kb], [da, db]) = (kappa, d);
+    let at = wedge_at_feet(wedge, kappa, [arc_at(ka, da)?, arc_at(kb, db)?]);
+    let held = ChamferDefinition::of_offsets(r, at).ok()?;
+    Some(held.setbacks())
+}
+
+/// The distances of the chamfer held at the setbacks `held` ([`held_setbacks`] inverted): its feet
+/// are those of the offsets the setbacks have at the wedge between the tangent planes there, found
+/// by going from one to the other until they agree. `None` where they do not settle.
+pub(crate) fn distances_held(wedge: f64, kappa: [f64; 2], held: [f64; 2]) -> Option<[f64; 2]> {
+    const TURNS: usize = 64;
+    let mut feet = held;
+    for _ in 0..TURNS {
+        let at = wedge_at_feet(wedge, kappa, feet);
+        let r = ChamferDefinition::new(ChamferSize::Distances(held), at)
+            .and_then(|c| c.offsets())
+            .ok()?;
+        let next = [
+            foot_of_offsets(wedge, kappa, r, 0)?,
+            foot_of_offsets(wedge, kappa, r, 1)?,
+        ];
+        let moved = (0.0_f64)
+            .max((next[0] - feet[0]).abs())
+            .max((next[1] - feet[1]).abs());
+        feet = next;
+        if moved <= 1e-12 * (held[0] + held[1]) {
+            let ([ka, kb], [fa, fb]) = (kappa, feet);
+            return Some([chord(ka, fa), chord(kb, fb)]);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -677,6 +739,34 @@ mod tests {
         let foot = |on| foot_of_offsets(0.5 * crate::math::PI, [0.0, -1.0 / 3.0], [5.0; 2], on);
         assert!(close(foot(0).unwrap(), 39.0_f64.sqrt() - 3.0));
         assert!(close(foot(1).unwrap(), 3.0 * det::asin(0.625)));
+    }
+
+    /// A flat top and a side of radius 16.25 that bulges out 0.5 over 8 (SolidCraft #38782): they
+    /// meet at 90 + asin(4 / 16.25) degrees. A chamfer of 0.2 on the top and 2 down the side turns the
+    /// side's tangent by `t = 2 asin(1 / 16.25)` at its foot. By the sines in the triangle of the
+    /// edge, that foot and the point where the tangent there meets the top's plane, that point is
+    /// `2 sin(t / 2) / sin(w - t)` out from the edge, and `2 sin(w - t / 2) / sin(w - t)` from
+    /// the foot: held there the setbacks are 0.2 more than the one, and the other. Held at 0.2 and 2
+    /// themselves the feet are not at those distances: the top one is less than half.
+    #[test]
+    fn a_held_chamfer_s_setbacks_are_from_where_the_tangent_planes_meet() {
+        let wedge = 0.5 * crate::math::PI + det::asin(4.0 / 16.25);
+        let kappa = [0.0, 1.0 / 16.25];
+        let t = 2.0 * det::asin(1.0 / 16.25);
+        let out = 2.0 * det::sin(0.5 * t) / det::sin(wedge - t);
+        let down = 2.0 * det::sin(wedge - 0.5 * t) / det::sin(wedge - t);
+        let [a, b] = held_setbacks(wedge, kappa, [0.2, 2.0]).unwrap();
+        assert!(close(a, 0.2 + out) && close(b, down), "{a} {b}");
+        let [a, b] = distances_held(wedge, kappa, [a, b]).unwrap();
+        assert!((a - 0.2).abs() < 1e-9 && (b - 2.0).abs() < 1e-9, "{a} {b}");
+        let [a, _] = distances_held(wedge, kappa, [0.2, 2.0]).unwrap();
+        assert!(a < 0.1, "{a}");
+        let r = fits(wedge, kappa, ChamferSize::Distances([0.2, 2.0]));
+        let [a, b] = distances_of(wedge, kappa, r).unwrap();
+        assert!((a - 0.2).abs() < 1e-9 && (b - 2.0).abs() < 1e-9, "{a} {b}");
+        // straight faces: the setbacks are the distances
+        let [a, b] = held_setbacks(1.0, [0.0; 2], [0.3, 0.4]).unwrap();
+        assert!(close(a, 0.3) && close(b, 0.4), "{a} {b}");
     }
 
     /// The half-round groove's knife edge: a wall (straight) and the groove of radius 5 that
