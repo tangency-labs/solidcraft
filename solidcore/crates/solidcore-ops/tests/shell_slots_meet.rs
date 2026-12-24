@@ -230,3 +230,105 @@ fn a_block_with_a_leaning_notch_that_ends_under_the_top_is_hollowed() {
     let got = shelled(&b, [0.3, 20.9, 15.8], 2.0).unwrap();
     assert!((got - 2431.98).abs() < 0.01, "{got}");
 }
+
+/// A block 20 high with two slots, given by their outlines, floors and heights, and its hollow for
+/// the wall, the top open or the bottom.
+#[allow(clippy::type_complexity)] // a row of the tests below
+fn turned_slots(
+    &(l, w, wall, ref slots, top): &(f64, f64, f64, [([[f64; 2]; 4], f64, f64); 2], bool),
+) -> (Body, Body, [f64; 3]) {
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let outline = [[0.0, 0.0], [l, 0.0], [l, w], [0.0, w]];
+    let mut body = prism(&outline, 0.0, 20.0);
+    let from = if top { wall } else { 0.0 };
+    let mut hollow = prism(&moved_in(&outline, wall), from, 20.0 - wall);
+    for (slot, z, h) in slots {
+        body = less(body, prism(slot, *z, *h));
+        hollow = less(
+            hollow,
+            prism(&moved_in(slot, -wall), z - wall, h + 2.0 * wall),
+        );
+    }
+    (
+        body,
+        hollow,
+        [l / 2.0, w / 2.0, if top { 20.0 } else { 0.0 }],
+    )
+}
+
+/// Blocks with two turned slots whose walls leave two pieces beside each other that both close up
+/// in the hollow (2 mm walls, pieces of 0.15 to 2 mm): taking one of them out on its own joins
+/// walls that do not meet, and the shell was refused. What is left is the block less its hollow,
+/// the outline moved in by the wall less each slot moved out by it.
+#[test]
+fn two_short_walls_beside_each_other_are_hollowed() {
+    let rows = [
+        (
+            (
+                30.0,
+                24.0,
+                2.0,
+                [
+                    (
+                        [
+                            [36.485_281_374_238_57, 8.585_786_437_626_904],
+                            [26.585_786_437_626_908, 18.485_281_374_238_57],
+                            [19.514_718_625_761_432, 11.414_213_562_373_096],
+                            [29.414_213_562_373_092, 1.514_718_625_761_43],
+                        ],
+                        8.0,
+                        2.0,
+                    ),
+                    (
+                        [
+                            [37.178_971_916_400_32, 3.971_154_365_443_589_5],
+                            [30.338_569_049_886_95, 22.765_006_781_161_76],
+                            [22.821_028_083_599_68, 20.028_845_634_556_41],
+                            [29.661_430_950_113_05, 1.234_993_218_838_24],
+                        ],
+                        8.0,
+                        2.0,
+                    ),
+                ],
+                true,
+            ),
+            5651.458,
+        ),
+        (
+            (
+                28.0,
+                28.0,
+                2.0,
+                [
+                    (
+                        [[-10.0, 2.0], [10.0, 2.0], [10.0, 12.0], [-10.0, 12.0]],
+                        6.0,
+                        2.0,
+                    ),
+                    (
+                        [
+                            [25.1311, -1.048152],
+                            [8.159862, 9.533771],
+                            [2.8689, 1.048152],
+                            [19.840138, -9.533771],
+                        ],
+                        6.0,
+                        2.0,
+                    ),
+                ],
+                true,
+            ),
+            5963.378,
+        ),
+    ];
+    for (row, by_hand) in rows {
+        let (body, hollow, at) = turned_slots(&row);
+        let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+        assert!((want - by_hand).abs() < 1e-3, "{want}, not {by_hand}");
+        let got = shelled(&body, at, row.2);
+        assert!(
+            got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want),
+            "{got:?}, not {want}"
+        );
+    }
+}
