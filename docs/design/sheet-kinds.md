@@ -26,11 +26,22 @@ These are not open questions, in an issue, a review or an agent's plan.
    They come first, because they are the parts a flat-first engine can't make.
 5. **No shape gets a route of its own.** A plane, a tube, a cone, a sphere and a free-form panel go through the
    same lines.
-6. **The flat is for what is done on the flat:** drawing on it, nesting, cutting, bend tables, reliefs worked out
-   there. All of it writes to the masters or only reads.
+6. **Work done on the flat has to be meant for the flat.** Reading a finished flat is always fine: a DXF,
+   nesting, a bend table. Making a shape there is an exception, and the change that does it shows all three of
+   these:
+   - **The number is measured on the blank.** The change names a part where the same work in 3D gives a different
+     shape, with both worked out by hand, and the flat one is what the user asked for. If no part tells the two
+     apart, the work is done in 3D.
+   - **The result goes back onto the masters,** to the bend, corner, edge or panel it belongs to. A shape drawn on
+     the flat gets there by the one routine step 31 makes. Nothing stays behind in the flat.
+   - **It changes only its own shape.** It never places, measures, names or refuses anything else on the 3D part.
+
+   "The 3D way isn't built yet", "it's simpler on the flat" and "main does it this way" are not reasons. "What
+   belongs on the flat" has examples.
 
 **The test for any change:** delete the flat's code. Does the folded solid still build, the same? If it
-doesn't, the change isn't this plan. From step 54 on, CI asks it: the solid's builder can't depend on the
+doesn't, the change isn't this plan. (A shape drawn on the flat is on the masters by then, so it passes too.)
+From step 54 on, CI asks it: the solid's builder can't depend on the
 flat's crate, and eight parts have to pass (see "3D first"). "Surface-first" in a title, a description or an agent's report
 proves nothing. A part that builds does.
 
@@ -625,7 +636,8 @@ A sheet is its masters and its rule, and nothing else:
   the reliefs at its ends, and a bend style), a seam or a rip (lap or gap). **Corners:** where
   bends meet, and how they meet. A closed corner is always a rip, and there are three kinds, because
   only three make different metal once every edge is cut square to the sheet:
-  - **Rip**, the default: both panels are cut back from the corner's diagonal by half the gap. The
+  - **Rip**, the default: both panels are cut back the same distance from the edge they share, whatever
+    their shapes, until the gap is left between them, so their ends face each other. The
     gap is the rule's unless the corner has its own. It runs only as far as both panels reach:
     nothing past the end of the shorter flange changes (#34161).
   - **Whole lap**: one panel covers the other's whole thickness.
@@ -683,7 +695,22 @@ weld is set up for. All three corner kinds keep it exactly at any angle. Edges a
 sheet, so away from that closest line the opening can be wider, never narrower. A flange that ends
 beside a panel with no corner between them keeps the same gap. Main doesn't do that: there
 `clear_of_neighbours` keeps `|n_q - n_p| * gap / 2` from the panel's face, which is 0.707 of the gap at a
-square corner, so that the flange ends flush with the wall it stands on. Step 49 fixes it.
+square corner, so that the flange ends flush with the wall it stands on. Step 57 fixes it.
+
+**Two walls near each other are one question, asked in one place:** how close does this metal come to that
+metal? It is asked in space, of the walls themselves, panels and bends of any shape. The edge between them says
+what happens:
+
+| Between the two walls | What happens |
+|---|---|
+| A bend or a seam | Nothing. They run on into each other |
+| A rip | Both are cut back the same distance until the gap is left, only as far as both reach |
+| A lap | The corner says which one gives way |
+| No shared edge, and one ends beside the other | The one that ends there keeps the gap |
+| They only touch, as in a closed hem | Nothing |
+| They run through each other | Refused, naming both walls and where |
+
+No tool has a clearance, a setback or a crossing check of its own.
 
 ### What builds, what warns and what is refused
 
@@ -1030,6 +1057,7 @@ with its attributes on its edges, would this block still be needed?
 - **It's flat first** if the laid-out flat, or a 2D outline whose place comes from folding, decides anything about
   the 3D part: its shape, a position, a gap, a name, a refusal.
 - **It's flat first** if it handles one shape its own way where a rule on surfaces would need no branch.
+- **It's flat first** if it makes a shape on the flat and doesn't show all three parts of rule 6.
 - **It's surface first** if it makes, trims, joins or measures faces and edges in space, and the attribute sits
   on them.
 - **It's neither** if it only reads the user's input, a modeled body or a finished flat, or touches names,
@@ -1040,6 +1068,24 @@ on the masters, by the step it belongs to. A bug fix can still land on the foldi
 are using it today. It says that step 59 deletes it, and its case goes into the test suite, so the masters have
 to pass it too. h0witzer's own changes that are flat first are drafts, and are made again on the masters.
 
+### What belongs on the flat
+
+Rule 6 at the top is the test. "It's meant for the flat" is a claim, and the change has to prove it.
+
+| The work | Where | Why |
+|---|---|---|
+| A notch that marks a bend for the brake (#31368) | Flat, kept on the bend | The operator lines it up on the blank |
+| A corner relief or a bend relief | Flat, kept on the corner or the bend | Its size is the one the laser cuts |
+| A corner break on a free-form panel | Flat, kept on the corner | Its radius is the one the laser cuts. A fillet made in 3D is a different shape there |
+| A cut drawn on the flat (#37796) | Flat, kept on the panels and bends under it | The user drew and measured it there |
+| The gap between two flanges | 3D | It is measured metal to metal |
+| A hole through a folded bend | 3D | It is the tool's shadow on the bend |
+| Whether two walls fit beside each other | 3D | A flat that runs over itself is only a note |
+
+`cargo xtask layers` keeps the list of features that may carry a shape from the flat onto the masters, each with
+the part that proves it, and fails for one that isn't on it. The check can't tell whether a proof is honest, so a
+line is added to the list only with h0witzer's yes.
+
 ### Taking a step
 
 A step marked **taken** has an owner. Every other step has an issue, linked at its number. Take
@@ -1048,9 +1094,9 @@ number, or comment `/claim` on the issue first. The claim bot records it, and a 
 draft PR follows. Within a track, take the steps in order unless one says what it needs. Tracks
 touch different files and can go side by side. Steps 38 to 51 were added on 2026-12-21. They keep the
 numbers they were given, so the issues already linked stay right, and each sits in the track it
-belongs to. Steps 52 and 53 came the same day, and 54 to 64 on 2026-12-24. None of these has an issue yet.
+belongs to. Steps 52 and 53 came the same day, and 54 to 66 on 2026-12-24. None of these has an issue yet.
 
-**The engine comes first.** Steps 54 to 60, in order. Until step 56 passes its checks, no other step starts.
+**The engine comes first.** Steps 54 to 60, in order, then 31. Until step 56 passes its checks, no other step starts.
 Open changes are reviewed first (see "Flat first or surface first"). Those that aren't flat first still
 land, and so do bug fixes. After step 56 the one kind (22 to 28) goes on beside 57 and 58, and all of it
 lands before step 59. Names and exports go on beside the engine too. Steps that would write more into the
@@ -1060,7 +1106,7 @@ folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are writte
 **What the rest waits on.** Step 58 cuts the masters in space, and #34206, which moves cuts into flat outlines,
 is made again there. That unlocks the cuts (5, 13, 38). Step 36 is open as #37193 and doesn't need it. It comes before
 3 and 4, so nobody loses a pocket before there is a way to keep it, and 4 unlocks 37. Step 22 unlocks
-the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 43, 49, 51, 52 and
+the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 43 and
 53 wait on nothing.
 
 ### The engine
@@ -1075,9 +1121,13 @@ the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 4
     This is the step most likely to fail. The kernel already sews two free-form surfaces along a curved edge
     and thickens them, but refuses the cut that would leave the gap between them, so the gap needs its own
     routine. Checks 1, 2 and 4. **Stop and look.**
-57. Bends, seams, corners and reliefs, built in space on the masters. Walls that run through each other are
-    refused. Check 5.
-58. Cuts and perforation, made on the masters in space: across bends, on curved walls and at a slant. Check 3.
+57. Bends, seams, corners and reliefs, built in space on the masters. One routine asks how close two walls of a
+    sheet come (see "Two walls near each other"), and `clear_of_neighbours`, the setbacks each flange works out
+    and the trimming in the corner joins go. It includes step 49. Walls that run through each other are refused.
+    Check 5. Test cases: #33302, #34134, #34416, #34872, #35402, #35521, #36749, #37042, #37377, #37783, #38424,
+    #38678 and #39230.
+58. Cuts and perforation, made on the masters in space: across bends, on curved walls and at a slant. A cut is
+    the tool's shadow on the panels and bends where they stand. Check 3.
 59. The switch. Needs 22 to 28, so that every tool writes its own surfaces and nothing works the masters out
     from the older outlines any more. Every sheet is built from its masters, and the folding builder is
     deleted in the same change, with the outlines and the code that made masters from them: no flag, no
@@ -1089,6 +1139,11 @@ the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 4
     Planes, bends, rolls and cones unroll exactly. The same masters give the same flat every time.
     A panel curved two ways is flattened as well as it can be, with its stretch stated (#29493). Check 6.
     **Stop and look:** a pumpkin of free-form panels, in 3D and as cut files.
+31. [#34201][34201] Drawing on the flat maps back onto the masters. One routine carries a shape on the flat onto
+    the panels and bends under it: exactly on planes, bends, rolls and cones, and by the flat's own map on a
+    panel curved two ways. A cut drawn on a sheet laid flat becomes a cut in those surfaces, and the folded part
+    and the flat are both built from them. The list of features that may call it goes into `cargo xtask layers`
+    (see "What belongs on the flat"). Test cases: #35389, #37796, #38070 and #38074. Needs 60.
 
 Two builders exist only from step 56 to step 59, and the new one takes only parts main refuses or slits.
 
@@ -1105,7 +1160,7 @@ Two builders exist only from step 56 to step 59, and the new one takes only part
 
 ### Cuts (`sheet_surface_cuts.rs`)
 
-1. **Taken, open as #20684.** A hole or notch drawn under a bend is cut on through the bend.
+1. **Merged as #20684.** A hole or notch drawn under a bend is cut on through the bend.
 2. **Taken, made again in step 58.** A 3D cut across a sharp bend moves off `Sheet.cuts`. #34206 puts it into the
    panels' outlines, which is flat first, so step 58 cuts the masters in space instead. What it leaves on
    `Sheet.cuts` is steps 34 and 38.
@@ -1118,14 +1173,14 @@ Two builders exist only from step 56 to step 59, and the new one takes only part
    the shadow and say so, and that Secondary Operations placed before the cut keeps it as it was.
    Needs 2 and 36.
 
-38. The last writers of `Sheet.cuts`: cuts made on the flat, cuts that reach a roll, a tab or a hem's
-    zone, a cut that opens a bend onto a panel, and the notch between two runs of a split edge
-    (#29748). Each goes into the panels' outlines. `take_cuts_into_panel_at` and `give_back_cuts`
-    (#34082) go. Only the cut that parts a panel is left, for step 34. Needs 2.
+38. The last writers of `Sheet.cuts`: cuts made on the flat (by step 31's routine), cuts that reach a roll, a
+    tab or a hem's zone, a cut that opens a bend onto a panel, and the notch between two runs of a split edge
+    (#29748). Each goes onto the masters. `take_cuts_into_panel_at` and `give_back_cuts`
+    (#34082) go. Only the cut that parts a panel is left, for step 34. Needs 2 and 31.
 39. Seats as tool bodies. Countersinks, counterbores and bores into a rim are stored as the Hole's
     tool, anchored to a panel face, and cut from the folded and the flat body. `countersinks` and
     `bores` go. Nothing changes result. Needs 3, 4 and 13.
-52. A cut takes only what it cut. Where a cut across a bend ends flush with the next panel's face, the
+52. **Merged as #34687.** A cut takes only what it cut. Where a cut across a bend ends flush with the next panel's face, the
     two faces merge, and main reads the whole panel as cut and deletes it (#34075). The shadow counts
     only faces the body didn't have before the cut, as `coplanar_flat_panel_wall` does for a cut in one
     panel. The tests are a 40 mm wall and a 6 mm lip. A whole panel is lost, so this is fixed now. Open
@@ -1187,11 +1242,11 @@ Two builders exist only from step 56 to step 59, and the new one takes only part
 
 ### Same part, same result (`sheet_surface_features.rs`, tests)
 
-49. The gap is the gap. `clear_of_neighbours` keeps exactly the gap, metal to metal, from the panel
-    beside a flange. On a square tray with a gap of 1 mm, a return on one wall is 0.707 mm from the next
+49. **Part of step 57.** The gap is the gap. A flange that ends beside a panel keeps exactly the gap, metal to metal,
+    from it. On a square tray with a gap of 1 mm, a return on one wall is 0.707 mm from the next
     wall today and 1 mm after, so it ends 0.293 mm short of its own wall's end. The test measures the
     folded metal on trays of 4 to 16 sides and on walls that lean. Saved designs rebuild and say so.
-51. One test builds the same part by every route and compares the volume and the flat. It starts with
+51. **Merged as #36388.** One test builds the same part by every route and compares the volume and the flat. It starts with
     the corners that agree today: two walls of one height as one Flange, as two in either order, as a
     Contour and a Flange, by Convert and by Recognize; and two walls of different heights by the Flange
     and Contour routes. The L bracket joins it with step 43, and the channel with returns with #34134
@@ -1207,11 +1262,14 @@ Two builders exist only from step 56 to step 59, and the new one takes only part
     onto them, making its surfaces with the app's Extrude. Every other family follows this change's
     shape. Needs 18, which is merged. This step doesn't change how an arc is read; step 43 does.
 23. [#34193][34193] Base, on the app's Patch.
-24. [#34194][34194] The edge tools: Flange, Path, Hem.
+24. [#34194][34194] The edge tools: Flange, Path, Hem. A flange drawn with leaning sides (#37436) is a face whose
+    sides lean from the edge it shares with its neighbor. The end of the bend moves along the bend in step with
+    its angle: a curve on the bend's own surface, which no K-factor changes.
 25. [#34195][34195] The split lines: Fold, Jog.
 26. [#34196][34196] Material: Tab, Perforate, Bead. Perforate after 7 and 8.
 27. [#34197][34197] Corner joins, with the corner's lap and gap kept on its rip. A flange standing on a
-    joined flange then reads that gap, not the rule's (#34234), and two lips can be joined (#34532).
+    joined flange then reads that gap, not the rule's (#34234), and two lips can be joined (#34532). The cutting
+    back is step 57's routine.
     After #34134 and #35402, which change the same corner code.
 28. [#34198][34198] The body sources: Convert, SurfaceConvert, Recognize. Needs 43 as well, so that they
     move onto the shared reading of a round. Their one window stays.
@@ -1233,15 +1291,21 @@ as "When a tool has moved" says.
     operation whose join takes in a second sheet, Combine, and a Mirror with `combine` (#4720, #32967).
     One routine for all three. Replaces #32969, which waits for it. Needs 22, and each additive tool
     once 24 or 26 has moved it.
-46. Pattern and Mirror of a sheet feature run it again on the masters: Flange (#31935), Tab (#36078),
-    then the rest. `replay_sheet_fold` goes. Needs 24, 25 and 26.
+46. Pattern and Mirror work on the surfaces in space, so a copied Flange (#31935, #36750), Tab (#36078) or any
+    other sheet feature falls out of that, with no code for one tool. `replay_sheet_fold` goes. Needs 24, 25
+    and 26.
 48. Convert keeps the holes and slots in a modelled bend (#9644), drawn on the masters under the bend.
     Needs 1 and 28.
+65. Pulling a side of a panel outward extends that panel's surface in space, for a panel of any shape (#33866).
+    Needs 22.
+66. Bend markers: a notch at each end of a bend, for lining it up in the brake (#31368). It is an attribute of
+    the bend, as a relief is, and is cut on the blank there. Needs 19 and 31.
 
 ### The flat view (later)
 
+Step 31, drawing on the flat, is with the engine, after step 60.
+
 30. [#34200][34200] The flat body built beside the folded one, to look at: one for each part. Needs 33.
-31. [#34201][34201] Drawing on the flat maps back onto the masters.
 32. [#34202][34202] Unfold becomes a choice of view; no route refuses a sheet laid flat.
 
 ### Parts (`sheet_surface.rs`, `sheet_surface_fold.rs`, `sheet_surface_cuts.rs`)
@@ -1314,7 +1378,7 @@ Every field of `SurfaceSheet` that isn't the sheet has a step that removes it:
 | #19758, #34161: a return shortens the web | #34134, then #35402 |
 | #34234, #34532: a second flange ignores or refuses the corner's join | 27 |
 | #35576: a converted mitre cuts back too far | 44 |
-| A return beside a wall keeps less than the gap, or more, by angle | 49 |
+| A return beside a wall keeps less than the gap, or more, by angle | 57 |
 | #9644: Convert drops a slot in a bend | 48 |
 | #24409: a pick lands on another body | 41 |
 | #24453: a cut undoes a move | #35272, then 33 |
