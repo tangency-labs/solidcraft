@@ -2549,6 +2549,7 @@ mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod stitch_mirrored_nose_saved;
+mod stitch_squeezed_corner_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod sweep_into_itself;
