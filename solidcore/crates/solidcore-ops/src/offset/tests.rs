@@ -10961,6 +10961,177 @@ fn a_box_with_a_lofted_tunnel_shelled_passes_the_full_check() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// #38184's loft: a solid through two closed uniform cubic splines of 6 control points at two
+/// heights, its seam at the end of span `start` of both, built as Loft builds it.
+fn closed_spline_loft(sections: [(&[[f64; 2]; 6], f64); 2], start: usize) -> Body {
+    use crate::sweep::{loft_leaving, loft_runs, Curve, LoftCurve, LoftLeave, LoftRunSection};
+    let pieces = |p: &[[f64; 2]; 6], z: f64| -> Vec<LoftCurve> {
+        (0..6)
+            .map(|k| {
+                let at = |j: usize| p[(start + k + j) % 6];
+                let blend = |w: [f64; 4]| {
+                    let sum = |a: usize| (0..4).map(|j| w[j] * at(j)[a]).sum::<f64>() / 6.0;
+                    [sum(0), sum(1), z, 1.0]
+                };
+                LoftCurve {
+                    degree: 3,
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        blend([1.0, 4.0, 1.0, 0.0]),
+                        blend([0.0, 4.0, 2.0, 0.0]),
+                        blend([0.0, 2.0, 4.0, 0.0]),
+                        blend([0.0, 1.0, 4.0, 1.0]),
+                    ],
+                }
+            })
+            .collect()
+    };
+    let mut joins = vec![true; 6];
+    joins[0] = false;
+    let given = sections.map(|(p, z)| LoftRunSection {
+        pieces: pieces(p, z),
+        joins: joins.clone(),
+    });
+    let curves: Vec<Vec<Curve>> = loft_runs(&given, true, true)
+        .unwrap()
+        .into_iter()
+        .map(|runs| {
+            runs.into_iter()
+                .map(|r| Curve::Nurbs {
+                    degree: r.curve.degree,
+                    points: r.curve.points,
+                    knots: r.curve.knots,
+                })
+                .collect()
+        })
+        .collect();
+    let b = loft_leaving(&curves, 1, true, [LoftLeave::default(); 2], false).unwrap();
+    Body::from_record(&b.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// Shells #38184's `loft` by `t` with its top open, its seam at the end of span `start`, and
+/// holds the result to the full check and to `want` mm^3.
+///
+/// The shell has 5 faces (the wall, its offset, the bottom, the cavity's floor, and the ring at
+/// the top) on 6 edges (the two walls' rims at both ends and their two seams) and 4 vertices
+/// (one on each rim, where its seam ends).
+///
+/// `want` is integrated apart from the kernel: with P(u, v) the ruled wall between the two
+/// splines and n its unit outward normal, the cavity is bounded by P - t n over t <= z <= h, so
+/// its volume is the integral over z of the section's area (1/2 the integral of x dy - y dx,
+/// v solved at each z by a fixed point; 8 Gauss points in z, the section's polygon at 200 and
+/// 400 points a span extrapolated). The loft's own volume, the same integral at t = 0, less it
+/// is the shell's.
+fn shells_wherever_its_seam_starts(
+    loft: ([[f64; 2]; 6], [[f64; 2]; 6]),
+    h: f64,
+    top: [f64; 3],
+    t: f64,
+    start: usize,
+    want: f64,
+) {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    session::set_thread_certify(false);
+    let b = closed_spline_loft([(&loft.0, 0.0), (&loft.1, h)], start);
+    let o = order(&b);
+    shell(&b, &o, &[through(&b, &o, top)], -t).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "start {start}: {}", report.text);
+    assert_eq!(b.counts().unwrap(), [5, 6, 4], "start {start}");
+    let got = volume(&b);
+    assert!(rel(got, want) < 1e-6, "start {start}: {got} != {want}");
+}
+
+/// #38184: the loft's shell was refused with its seam at the splines' start or at the end of
+/// their first span, by the vertex of the open face's inner rim, 4e-7 and 7e-8 beside the
+/// offset wall's seam (test #36, "Face Near missing Seam"), and built with it elsewhere.
+#[test]
+fn a_loft_of_closed_splines_shells_wherever_its_seam_starts() {
+    let loft = (
+        [
+            [21.77, 10.46],
+            [0.0, 18.81],
+            [-21.3, 10.23],
+            [-20.78, -8.72],
+            [0.0, -17.28],
+            [20.3, -8.52],
+        ],
+        [
+            [14.08, 6.49],
+            [0.0, 13.74],
+            [-15.34, 7.07],
+            [-14.05, -3.7],
+            [0.0, -7.86],
+            [15.31, -4.03],
+        ],
+    );
+    for start in [0, 1, 5] {
+        // 4900.211660 less the cavity's 2521.401571
+        shells_wherever_its_seam_starts(loft, 7.4, [0.23, 1.95, 7.4], 1.56, start, 2_378.810_089);
+    }
+}
+
+/// #38184's second loft, whose sections differ in shape and place: 15160.936882 less the cavity's
+/// 12220.317029.
+#[test]
+fn a_leaning_loft_of_closed_splines_shells_with_its_seam_at_their_start() {
+    let loft = (
+        [
+            [27.16, 0.0],
+            [14.56, 25.3],
+            [-13.64, 23.69],
+            [-28.2, 0.0],
+            [-13.12, -10.8],
+            [14.04, -11.56],
+        ],
+        [
+            [20.32, -11.57],
+            [16.85, 20.81],
+            [-2.86, 34.91],
+            [-20.64, 13.75],
+            [-16.58, -17.5],
+            [2.9, -30.3],
+        ],
+    );
+    shells_wherever_its_seam_starts(loft, 11.03, [0.33, 1.68, 11.03], 1.08, 0, 2_940.619_853);
+}
+
+/// #38184's third loft, tall and flaring: 309333.070057 less the cavity's 252249.686570.
+#[test]
+fn a_flaring_loft_of_closed_splines_shells_wherever_its_seam_starts() {
+    let loft = (
+        [
+            [36.56, 0.0],
+            [18.52, 44.29],
+            [-15.92, 38.08],
+            [-36.56, 0.0],
+            [-18.52, -15.61],
+            [15.92, -13.42],
+        ],
+        [
+            [72.09, 0.0],
+            [32.7, 55.52],
+            [-33.11, 56.2],
+            [-71.94, 0.0],
+            [-33.35, -31.34],
+            [33.83, -31.79],
+        ],
+    );
+    for start in [0, 1] {
+        shells_wherever_its_seam_starts(
+            loft,
+            63.54,
+            [0.69, 8.1, 63.54],
+            3.17,
+            start,
+            57_083.383_487,
+        );
+    }
+}
+
 /// #23056's sections: the 16 control points of a closed uniform cubic spline round an ellipse
 /// 60 x 40 and one 50 x 32, as SolidCraft's sketch gave them (x across, z up).
 const WIDE_ELLIPSE: [[f64; 2]; 16] = [
@@ -22059,6 +22230,64 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
         (volume - 134_854.397_528_940_08).abs() <= 1e-9 * volume,
         "volume {volume}"
     );
+}
+
+/// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the
+/// ball does not roll round the corner, and the corner is a spline patch with one side
+/// collapsed, at the vertex on the bottom face. In the shell the patch's offset is taken on its
+/// extension, whose span beside the vertex is 1e-5 wide; there the normal of the collapsed side
+/// was the rounding's, at about one wall in four the wrong way, and the edge at the vertex got
+/// a tolerance of four walls or the shell was refused.
+///
+/// The walls stand square on the open top, so the wall's volume is Steiner's polynomial
+/// `A t - M t^2 + (2 pi / 3) t^3`: `A` the area of the faces kept, `2 pi` their total curvature
+/// (Gauss-Bonnet, the rim a straight prism's). `M` is read off the wall 1, which built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn a_round_larger_than_the_corner_it_passes_shells_at_every_wall() {
+    all_fixes();
+    for (corner, round, walls) in [
+        (4.0, 5.0, [0.15, 0.65, 1.7, 2.2]),
+        (4.0, 6.0, [0.8, 1.05, 1.85, 2.15]),
+        (2.0, 5.0, [0.05, 0.2, 0.45, 1.05]),
+    ] {
+        let (x, y, h) = (30.0, 20.0, 20.0);
+        let b = make_box([-x, -y, 0.0], [2.0 * x, 2.0 * y, h]).unwrap();
+        let signs = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let upright = signs.map(|(sx, sy)| edge_at(&b, [sx * x, sy * y, 0.5 * h]));
+        blend(&b, Blend::Round, &upright, &[corner], &[], Corners::Filled).unwrap();
+        let drawn = corner * (1.0 - 0.5f64.sqrt());
+        let mut bottom = signs
+            .map(|(sx, sy)| edge_at(&b, [sx * (x - drawn), sy * (y - drawn), 0.0]))
+            .to_vec();
+        bottom.extend(
+            [[-x, 0.0, 0.0], [x, 0.0, 0.0], [0.0, -y, 0.0], [0.0, y, 0.0]].map(|p| edge_at(&b, p)),
+        );
+        blend(&b, Blend::Round, &bottom, &[round], &[], Corners::Filled).unwrap();
+
+        let shelled = |t: f64| {
+            let b = b.copy().unwrap();
+            let o = order(&b);
+            let top = face(&b, &o, |f| f.min().z > h - 1e-6);
+            // as SolidCraft shells, which checks the result itself
+            shell_with(&b, &o, &[top], -t, Contract::Closed)
+                .unwrap_or_else(|e| panic!("R {corner} r {round} wall {t}: {e}"));
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "wall {t}: {}", report.text);
+            volume(&b)
+        };
+        let top = 4.0 * x * y - (4.0 - PI) * corner * corner;
+        let area = b.area(1e-9).unwrap() - top;
+        let steiner = |t: f64, m: f64| area * t - m * t * t + 2.0 * PI / 3.0 * t * t * t;
+        let m = steiner(1.0, 0.0) - shelled(1.0);
+        for t in walls {
+            let (want, got) = (steiner(t, m), shelled(t));
+            assert!(
+                (got - want).abs() < 1e-3,
+                "R {corner} r {round} wall {t}: {got} vs {want}"
+            );
+        }
+    }
 }
 
 /// A 40 x 30 x 20 block with corner rounds of 0.2 is a valid solid ten metres from the origin,
