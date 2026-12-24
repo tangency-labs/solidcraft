@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Use Rebuilt Body"
     .contract(&CONTRACT)
     .output(output_schema_for::<TimelineUseRebuiltResult>)
     .params(
-        "bodies?: [names of bodies kept as they were saved] (default: every one) → bodies: the bodies shown as rebuilt now; no_longer_built?: saved bodies this version no longer builds, taken away with them (all of them when `bodies` is not given, else those lying wholly in a rebuilt body); still_saved?: bodies still kept as they were saved; deleted: the features that kept them as saved, by id; failing?: [{feature, error}] (later features that worked and now fail). When a design opens and a body comes out differently from the saved one, the saved one is kept by two features (Remove <body>, <body> Saved Model), and edits of earlier features do not show in it. This deletes the two, in one undo step",
+        "bodies?: [names of bodies kept as they were saved] (default: every one) → bodies: the bodies shown as rebuilt now; no_longer_built?: saved bodies this version no longer builds, taken away with them (all of them when `bodies` is not given, else those lying wholly in a rebuilt body); still_saved?: bodies still kept as they were saved; deleted: the features that kept them as saved, by id; failing?: [{feature, error}] (later features that worked and now fail). When a design opens and a body comes out differently from the saved one, the saved one is kept by two features (Remove <body>, <body> Saved Model), and edits of earlier features do not show in it. This deletes the two, in one undo step. A body a join keeps as one because it was saved so, though its pieces only touch, is one of these bodies too: its pieces become separate bodies and no feature is deleted",
     )];
 
 /// A body kept as it was saved, in a design's history.
@@ -147,7 +147,8 @@ impl Session {
         kept_as_saved(&self.doc)
     }
 
-    /// The bodies shown as they were saved that have a rebuilt one to use, by the name shown.
+    /// The bodies shown as they were saved that have a rebuilt one to use, by the name shown: those
+    /// kept whole, and those a join keeps as one body ([`super::piece_names`]).
     pub fn rebuilt_to_use(&self) -> Vec<String> {
         let kept = kept_as_saved(&self.doc);
         let mut names: Vec<String> = Vec::new();
@@ -155,6 +156,11 @@ impl Session {
             let name = shown_name(&kept, k);
             if !names.iter().any(|n| n == name) {
                 names.push(name.to_string());
+            }
+        }
+        for (_, name) in super::piece_names::kept_as_one(self) {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
         names
@@ -530,12 +536,56 @@ fn chosen_bodies(kept: &[KeptBody], names: Option<&Value>, model: &solidcraft_do
     Ok((chosen, unbuilt().filter(taken_over).cloned().collect()))
 }
 
+/// Separate the bodies of `names` (every one when `None`) that a join keeps as one because they
+/// were saved so. Gives what is left to switch, as `bodies` is given (null: every one), or `None`
+/// when that is nothing, and the bodies separated. Refused before anything changes.
+fn separate_joined(s: &mut Session, names: Option<&Value>) -> Result<(Option<Value>, Vec<String>)> {
+    let kept = s.kept_as_saved();
+    let asked = names.and_then(Value::as_array);
+    let is_asked = |name: &str| names.is_none() || asked.is_some_and(|a| a.iter().any(|n| n.as_str() == Some(name)));
+    let joined: Vec<(u64, String)> = super::piece_names::kept_as_one(s).into_iter().filter(|(_, name)| is_asked(name)).collect();
+    let is_joined =
+        |n: &Value| n.as_str().is_some_and(|n| joined.iter().any(|(_, body)| body == n) && !kept.iter().any(|k| shown_name(&kept, k) == n));
+    let left = match asked {
+        _ if joined.is_empty() => Some(names.cloned().unwrap_or(Value::Null)),
+        None => kept.iter().any(|k| k.remove.is_some()).then_some(Value::Null),
+        Some(asked) => {
+            let left: Vec<Value> = asked.iter().filter(|n| !is_joined(n)).cloned().collect();
+            (!left.is_empty()).then_some(Value::Array(left))
+        }
+    };
+    if joined.is_empty() {
+        return Ok((left, Vec::new()));
+    }
+    if let Some(left) = &left {
+        chosen_bodies(&kept, Some(left).filter(|v| !v.is_null()), &s.model)?;
+    }
+    super::piece_names::separate(s, &joined.iter().map(|(id, _)| *id).collect());
+    let bodies: BTreeSet<String> = joined.into_iter().map(|(_, body)| body).collect();
+    Ok((left, bodies.into_iter().collect()))
+}
+
 /// `timeline.use_rebuilt`: delete the two features that keep a body as saved, and the saved bodies
 /// the features before them no longer build. What was built or put on the saved body's faces since
 /// (later features, joints, face appearances) moves to the same faces of the rebuilt body, where it
-/// has them.
+/// has them. A body a join keeps as one because it was saved so becomes the bodies its pieces are.
 fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
     let worked = super::working_features(s);
+    let (names, separated) = separate_joined(s, p.get("bodies").filter(|v| !v.is_null()))?;
+    if !separated.is_empty() && names.is_none() {
+        let kept = s.kept_as_saved();
+        let still_saved = kept.iter().map(|k| shown_name(&kept, k).to_string()).collect();
+        let failing = super::newly_failing_features(s, &worked);
+        let out = TimelineUseRebuiltResult {
+            bodies: separated,
+            no_longer_built: Vec::new(),
+            still_saved,
+            deleted: Vec::new(),
+            failing: (!failing.is_empty()).then_some(failing),
+            param_warnings: Vec::new(),
+        };
+        return serde_json::to_value(out).map_err(|e| bad(CMD, e.to_string()));
+    }
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // What names the saved faces may be past the history marker: read with the whole history built.
     s.watch_kept_bodies(false);
@@ -550,7 +600,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let kept = s.kept_as_saved();
-    let (chosen, dropped) = chosen_bodies(&kept, p.get("bodies").filter(|v| !v.is_null()), &model)?;
+    let (chosen, dropped) = chosen_bodies(&kept, names.as_ref().filter(|v| !v.is_null()), &model)?;
     let gone: BTreeSet<u64> = chosen.iter().chain(&dropped).flat_map(|k| [Some(k.base), k.remove]).flatten().collect();
     let staying: Vec<String> = kept.iter().filter(|k| !gone.contains(&k.base)).map(|k| shown_name(&kept, k).to_string()).collect();
     s.pin_body_names();
@@ -640,7 +690,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
     s.clear_selection();
     s.refresh();
     // A body renamed since keeps its name.
-    let mut bodies: Vec<String> = Vec::new();
+    let mut bodies: Vec<String> = separated;
     for k in &chosen {
         let name = shown_name(&kept, k).to_string();
         if k.rebuilt != name && s.model.state().body(&k.rebuilt).is_some() && s.model.state().body(&name).is_none() {
