@@ -199,6 +199,10 @@ pub trait Affine: Backend {
     /// it, each within `eps`. `None` for a `d` that is not of unit length, an `eps` that is
     /// not positive and finite, or a malformed region.
     fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)>;
+    /// How far `region` reaches behind the point `p` against the unit `d`: `d · p` less its
+    /// least coordinate along `d` ([`Affine::region_extent_along`], within `eps`). `None` where
+    /// that is, or for a `p` that is not finite.
+    fn region_reach_behind(&self, region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64>;
     /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.

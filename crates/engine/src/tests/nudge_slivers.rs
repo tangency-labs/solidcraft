@@ -75,3 +75,34 @@ fn rounds_that_overlap_are_still_refused() {
     let r = s.execute("solid.fillet", &json!({"body": "Wall", "edges": [[-40, 0, 95], [-40, 3.5, 95]], "radius": 2}));
     assert!(r.is_err(), "{r:?}");
 }
+
+/// `join-hairline-step-round-0.69.0.sc` was saved by SolidCraft 0.69.0 from a 40 x 30 x 20 block
+/// with a 16 x 15 x 20 boss joined 0.000015 mm behind its front face, and a 1 mm round of the
+/// block's front top edge picked beside the boss. 0.69.0 read the two front faces as one, so the
+/// boss parted the edge and only the 8 mm beside it were rounded. The hairline step now keeps the
+/// block's front face whole and the round takes the 16 mm past the boss too. Opened now, the
+/// saved part is shown first, the rebuild says it came out differently and keeps it, and Undo
+/// shows the new one.
+#[test]
+fn a_join_behind_a_hairline_step_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/join-hairline-step-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let part = |s: &Session| {
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        (bodies[0].body.face_count(), solidcraft_kernel::measure(&bodies[0].body).unwrap().volume)
+    };
+    // The block and what stands above it of the boss, less the round along `length` mm.
+    let rounded = |length: f64| 40.0 * 30.0 * 20.0 + 16.0 * 15.0 * 6.0 - (1.0 - std::f64::consts::FRAC_PI_4) * length;
+    let (faces, volume) = part(&opened);
+    // The block's six, the boss's five above and in front of it, and the round.
+    assert_eq!(faces, 12);
+    assert!((volume - rounded(8.0)).abs() < 1e-3, "shown as 0.69.0 saved it: {volume}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert!((part(&opened).1 - rounded(8.0)).abs() < 1e-3, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let (_, volume) = part(&opened);
+    assert!((volume - rounded(24.0)).abs() < 1e-3, "{volume}");
+}
