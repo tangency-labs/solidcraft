@@ -471,6 +471,18 @@ fn a_lost_bore_is_seen_where_another_holes_outline_makes_up_for_it() {
     assert!((volume - 20876.989907).abs() < 1e-3, "{volume}");
 }
 
+/// The same lug, saved by the SolidCraft 0.70.0 release: it rebuilds as saved, bore and all.
+#[test]
+fn a_lug_saved_with_its_bore_keeps_it() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/lug-side-in-keeps-its-bore-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    let (volume, _) = sheet(&mut s);
+    assert!((volume - 20876.989907).abs() < 1e-3, "{volume}");
+}
+
 /// A lug like these whose tip is cut at the first try, with the bore and the hole there: the
 /// hole now opens over the corner round's edge, so there is one outline fewer, and no hole is gone.
 /// The same lug drawn with the side at its new place has 8120.044625 mm³.
