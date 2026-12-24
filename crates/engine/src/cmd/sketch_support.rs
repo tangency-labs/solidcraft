@@ -3,8 +3,9 @@
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Seg2, Vec2};
-use solidcraft_sketch::{Shape, intersections};
+use solidcraft_sketch::{Shape, intersections_within};
 
+use super::TOL;
 use crate::{Result, params::bad};
 
 /// A round support squares the piece in homogeneous form.
@@ -88,10 +89,19 @@ fn roots(c: &[f64], budget: &mut usize, cmd: &str) -> Result<Vec<f64>> {
 }
 
 pub(super) fn hits(support: &Shape, seg: &Seg2, budget: &mut usize) -> Result<Vec<Vec2>> {
-    hits_for("sketch.extend", support, seg, budget)
+    // A line or arc that touches the support to within rounding stops the extension there, as it
+    // cuts in Trim: the exact crossings miss it whenever the rounding falls outside.
+    hits_for("sketch.extend", support, seg, budget, |x, y| intersections_within(x, y, TOL * 10.0))
 }
 
-pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &mut usize) -> Result<Vec<Vec2>> {
+/// The hits of `seg` on `support`; `meet` finds where two lines or circles cross.
+pub(in crate::cmd) fn hits_for(
+    cmd: &str,
+    support: &Shape,
+    seg: &Seg2,
+    budget: &mut usize,
+    meet: fn(&Shape, &Shape) -> Vec<Vec2>,
+) -> Result<Vec<Vec2>> {
     if let Seg2::Line { a, b } = *seg {
         let other = Shape::Line { a, b };
         if let Shape::Line { a: pa, b: pb } = *support
@@ -101,7 +111,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
             // its way instead of failing.
             return Ok(Vec::new());
         }
-        return Ok(intersections(support, &other)
+        return Ok(meet(support, &other)
             .into_iter()
             .filter(|p| {
                 let d = b - a;
@@ -119,7 +129,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
             // The same circle is passed over, so extend can find the next target.
             return Ok(Vec::new());
         }
-        return Ok(intersections(support, &other)
+        return Ok(meet(support, &other)
             .into_iter()
             .filter(|p| {
                 let t = (((*p - center).angle() - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
