@@ -762,8 +762,8 @@ fn line_tangent_to_circle_and_angles() {
 /// an angle between them. `inwards` draws `b` towards the corner, so the angle takes its flip.
 fn fixed_corner(at: f64, value: f64, driven: bool, inwards: bool) -> Sketch {
     let mut sk = Sketch::new();
-    let (corner, end) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(7.0, 0.0), None).unwrap());
-    let x = sk.add_point(v(10.0, 0.0), None).unwrap();
+    let corner = 0;
+    let (x, end) = (sk.add_point(v(10.0, 0.0), None).unwrap(), sk.add_point(v(7.0, 0.0), None).unwrap());
     let a = sk.add_line_pts(corner, x, None).unwrap();
     let b = if inwards { sk.add_line_pts(end, corner, None) } else { sk.add_line_pts(corner, end, None) }.unwrap();
     sk.points.iter_mut().for_each(|p| p.fixed = true);
@@ -775,7 +775,7 @@ fn fixed_corner(at: f64, value: f64, driven: bool, inwards: bool) -> Sketch {
 
 /// Points line `b` of a [`fixed_corner`] at `at` degrees and solves.
 fn turn_corner(sk: &mut Sketch, at: f64) {
-    sk.points[1].pos = Vec2::from_angle(at.to_radians()) * 7.0;
+    sk.points.last_mut().unwrap().pos = Vec2::from_angle(at.to_radians()) * 7.0;
     let report = solve(sk);
     assert!(report.ok(), "at {at}: {report:?}");
 }
