@@ -17,6 +17,7 @@ use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
+use solidcraft_engine::cmd::{automatic_joint_name, joint_name_for_kind};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::joints::{Constraint, Coupling, JointKind, JointOrigin, Size, Snap, XRef};
 use solidcraft_engine::geom::prelude::*;
@@ -283,6 +284,9 @@ pub struct WholeComponent {
 #[derive(Clone, Debug)]
 pub struct JointForm {
     pub name: String,
+    /// The automatic name Edit Joint put in the field for the type picked. While the field still
+    /// shows it, OK leaves the name to `joint.edit`, which takes one no joint has by then.
+    kind_name: Option<String>,
     pub as_built: bool,
     /// Editing this joint, including its primary origins, secondary alignment and limits.
     pub editing: Option<u64>,
@@ -347,9 +351,10 @@ pub struct JointForm {
     /// Primary-origin resolution is reused until the authored picks or source revision change.
     alignment_primary_key: Option<u64>,
     alignment_primary_cache: [Option<JointOrigin>; 2],
-    /// Edit Joint, per side, kept with `alignment_primary_cache`: why the joint's own origin
-    /// can't be found, and why the side as the dialog has it now can't (#32614).
+    /// Edit Joint, per side: why the joint's own origin can't be found, and what to pick again
+    /// for it (#32614). Worked out again when the picks, the alignments or the design change.
     lost_sides: [LostSide; 2],
+    lost_sides_key: Option<u64>,
     /// Backend A/B -> primary UI row, captured when this creation dialog opens.
     pub primary_order: [usize; 2],
     /// As-built: each component picked whole (its Browser row, or the component selected when
@@ -362,7 +367,16 @@ pub struct JointForm {
 #[derive(Clone, Debug, Default)]
 struct LostSide {
     saved: Option<String>,
-    now: Option<String>,
+    now: Option<(LostPick, String)>,
+}
+
+/// What of a lost side is to be picked again.
+#[derive(Clone, Copy, Debug)]
+enum LostPick {
+    /// The side's own reference, the Component row.
+    Component,
+    /// The side's alignment, in this of the two Alignment rows.
+    Alignment(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -375,6 +389,7 @@ impl JointForm {
     fn new(as_built: bool, doc: &solidcraft_engine::doc::Document) -> JointForm {
         JointForm {
             name: String::new(),
+            kind_name: None,
             as_built,
             editing: None,
             kind: 0,
@@ -411,6 +426,7 @@ impl JointForm {
             alignment_primary_key: None,
             alignment_primary_cache: [None, None],
             lost_sides: Default::default(),
+            lost_sides_key: None,
             primary_order: [0, 1],
             whole_components: Vec::new(),
         }
@@ -423,6 +439,8 @@ impl JointForm {
         (self.search, self.found_note, self.searched) = (None, None, None);
         self.found.clear();
         let (old, old_index) = (self.joint_kind(), self.kind);
+        let new = TYPES.get(kind).and_then(|t| JointKind::parse(t)).unwrap_or(old);
+        self.follow_kind_name(new, doc);
         let draft = JointValueDraft { limits: std::mem::take(&mut self.limits), dynamics: std::mem::take(&mut self.dynamics) };
         let saved = self.value_drafts.remove(&kind).unwrap_or_default();
         self.limits = saved.limits;
@@ -442,6 +460,29 @@ impl JointForm {
             }
         }
         self.value_drafts.insert(old_index, draft);
+    }
+
+    /// Edit Joint's Name field follows the type while it shows the name the joint has, or got from
+    /// a type picked here: back at the joint's own type it is the joint's own name again. A name
+    /// typed in the field, or one the user gave the joint before, stays (#36080).
+    fn follow_kind_name(&mut self, to: JointKind, doc: &solidcraft_engine::doc::Document) {
+        let Some(joint) = self.editing.and_then(|id| doc.joint(id)) else { return };
+        if self.name == joint.name || self.shows_kind_name() {
+            self.kind_name = joint_name_for_kind(doc, joint, to);
+            self.name = self.kind_name.clone().unwrap_or_else(|| joint.name.clone());
+        }
+    }
+
+    fn shows_kind_name(&self) -> bool {
+        self.kind_name.as_deref() == Some(self.name.trim())
+    }
+
+    /// The name OK gives the joint while the Name field is empty.
+    fn unnamed(&self, doc: &solidcraft_engine::doc::Document) -> String {
+        match self.editing.and_then(|id| doc.joint(id)) {
+            Some(joint) => joint_name_for_kind(doc, joint, self.joint_kind()).unwrap_or_else(|| joint.name.clone()),
+            None => automatic_joint_name(doc, self.joint_kind()),
+        }
     }
 
     pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
@@ -472,6 +513,23 @@ impl JointForm {
 
     pub(crate) fn alignment_base(&self) -> usize {
         self.side_len(0) + self.side_len(1)
+    }
+
+    /// Whether a required primary pick (Component 1 / Component 2, or both faces in Between Two
+    /// Faces mode) is still missing. While a required side is missing, no value field (such as
+    /// Angle) takes keyboard focus (#35034).
+    pub(crate) fn awaits_required_pick(&self, inputs: &[SelInput]) -> bool {
+        if self.as_built {
+            return false;
+        }
+        (0..2).any(|row| {
+            let start = self.side_start(row);
+            if self.between_faces[row] {
+                sel_items(inputs, start).is_empty() || sel_items(inputs, start + 1).is_empty()
+            } else {
+                sel_items(inputs, start).is_empty()
+            }
+        })
     }
 
     /// Assembly constraints keep their reference geometry until converted to a plain joint.
@@ -1070,14 +1128,6 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
     best.map(|(_, sel)| sel)
 }
 
-/// Default name for a new joint based on its type (e.g. "Planar Joint1", "Revolute Joint1").
-pub(crate) fn default_joint_name(doc: &solidcraft_engine::doc::Document, kind: JointKind) -> String {
-    let prefix = format!("{} Joint", kind_label(kind));
-    let names: std::collections::BTreeSet<_> = doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
-    let number = (1..=doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{prefix}{n}").as_str())).unwrap_or(1);
-    format!("{prefix}{number}")
-}
-
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
 /// pre-filled with the pick it sits on.
 pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
@@ -1193,7 +1243,12 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
         let scale = unit(is_angle(l.b, l.ib)) / unit(is_angle(l.a, l.ia));
         let pos = |id: u64| s.doc.assembly.joints.iter().position(|j| j.id == id);
         let (Some(a), Some(b)) = (pos(l.a), pos(l.b)) else { return None };
-        let offset = if is_angle(l.b, l.ib) { num(l.offset.to_degrees(), "deg") } else { crate::length_input::model(&s.doc, l.offset) };
+        // An offset typed as an expression comes back as typed, so applying keeps it following.
+        let offset = match &l.offset_expr {
+            Some(e) => e.clone(),
+            None if is_angle(l.b, l.ib) => num(l.offset.to_degrees(), "deg"),
+            None => crate::length_input::model(&s.doc, l.offset),
+        };
         let ratio = crate::dialogs_coupling::trim(l.ratio / scale);
         return Some(Dialog::new(
             Kind::Assembly(Asm::MotionLink { drafts: Default::default(), a, b, ia: l.ia, ib: l.ib, ratio, offset, editing: Some(index) }),
@@ -1660,7 +1715,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 Some(n) => (body.as_str(), SnapPt { at: f.centroid, z: n, kind: SnapKind::FaceCenter, param: json!({"face": pt(*point)}) }),
                 None => {
                     let (at, z) = solidcraft_engine::doc::joints::round_face_end_near(&b.body, *index, *point).or_else(|| {
-                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, &b.mesh(), *index)
+                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, *index)
                             .or_else(|| solidcraft_engine::kernel::cylinder_face_at(&b.body, *point))?;
                         let sv = (*point - c.axis_point).dot(c.axis);
                         let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };
@@ -2168,14 +2223,16 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
             }
+            refresh_lost_sides(&app.session, f, inputs);
             for (i, line) in joint_error_lines(app, f).iter().enumerate() {
-                host.show([Field::error_status(&format!("joint_error_{i}"), line)]);
+                let target = format!("dialog:joint_error_{i}");
+                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
             kind_icons(host, &mut selected);
             f.select_kind(selected, &app.session.doc);
-            let hint = default_joint_name(&app.session.doc, f.joint_kind());
+            let hint = f.unnamed(&app.session.doc);
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
             if !f.as_built {
@@ -3264,22 +3321,69 @@ fn resolve_primary_alignment_origin(s: &Session, f: &JointForm, inputs: &[SelInp
     s.joint_origin_for_alignment(&snap.param).ok()
 }
 
-/// Which sides of the joint being edited can't be found, with `f.alignment_primary_cache` just
-/// resolved. A side that was lost stays so until a pick in its place is found.
-fn lost_sides(s: &Session, f: &JointForm) -> [LostSide; 2] {
+/// A joint origin's alignment, for the origins that can have one.
+fn origin_alignment(o: &mut JointOrigin) -> Option<&mut Option<XRef>> {
+    match &mut o.snap {
+        Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {
+            Some(x)
+        }
+        _ => None,
+    }
+}
+
+/// Which sides of the joint being edited can't be found, as the joint has them and as OK would
+/// leave them. A side that was lost stays so until what is picked in its place is found: the
+/// side's own reference first, then the alignment it keeps.
+fn lost_sides(s: &Session, f: &JointForm, inputs: &[SelInput]) -> [LostSide; 2] {
     let Some(j) = f.editing.and_then(|id| s.doc.assembly.joints.iter().find(|j| j.id == id)) else { return Default::default() };
     let st = s.model.state();
     let why = |o: &JointOrigin| solidcraft_engine::doc::joints::resolve_origin(&s.doc, &st, o).err().map(|e| e.to_string());
-    let side = |saved: &JointOrigin, now: &Option<JointOrigin>| {
-        let Some(lost) = why(saved) else { return LostSide::default() };
-        let now = match now {
-            Some(o) if o != saved => why(o),
-            _ => Some(lost.clone()),
+    std::array::from_fn(|side| {
+        let mut saved = if side == 0 { j.a.clone() } else { j.b.clone() };
+        let Some(lost) = why(&saved) else { return LostSide::default() };
+        let Some(mut origin) = alignment_primary_origin(s, f, inputs, side) else {
+            return LostSide { saved: Some(lost.clone()), now: Some((LostPick::Component, lost)) };
         };
+        // The alignment the joint follows, and whether OK keeps it: it was neither cleared nor
+        // picked again.
+        let alignment = origin_alignment(&mut saved).and_then(Option::take).filter(|x| matches!(x, XRef::Planar { .. } | XRef::Reference { .. }));
+        let row = f.alignment_order.iter().position(|at| *at == side).unwrap_or(side);
+        let kept = f.alignment[side].is_some() && sel_items(inputs, f.alignment_base() + row).is_empty();
+        if alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = None;
+        }
+        let mut now = why(&origin).map(|reason| (LostPick::Component, reason));
+        if now.is_none()
+            && kept
+            && alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = alignment;
+            now = why(&origin).map(|reason| (LostPick::Alignment(row), reason));
+        }
         LostSide { saved: Some(lost), now }
-    };
-    let [a, b] = &f.alignment_primary_cache;
-    [side(&j.a, a), side(&j.b, b)]
+    })
+}
+
+/// Bring `f.lost_sides` up to date for a joint in error. Apart from the preview, which waits while
+/// an offset is half typed.
+fn refresh_lost_sides(s: &Session, f: &mut JointForm, inputs: &[SelInput]) {
+    use std::hash::{Hash, Hasher};
+    if !f.editing.is_some_and(|id| s.joint_issues().errors.contains_key(&id)) {
+        return;
+    }
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (alignment_primary_key(s, f, inputs), f.alignment_order, f.alignment.each_ref().map(Option::is_some)).hash(&mut key);
+    for input in inputs.iter().skip(f.alignment_base()) {
+        input.items.is_empty().hash(&mut key);
+    }
+    let key = Some(key.finish());
+    if f.lost_sides_key != key {
+        f.lost_sides = lost_sides(s, f, inputs);
+        f.lost_sides_key = key;
+    }
 }
 
 /// What Edit Joint says of a joint the last solve left out (#32614): each side still to be picked
@@ -3296,10 +3400,22 @@ fn joint_error_lines(app: &SolveApp, f: &JointForm) -> Vec<String> {
         .into_iter()
         .zip(&f.lost_sides)
         .filter_map(|(side, lost)| {
-            let reason = crate::i18n::tr_diagnostic(lost.now.as_ref()?);
-            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = solidcraft_ui_text::tr_label(side), reason = &reason))
+            let (pick, reason) = lost.now.as_ref()?;
+            let pick = match pick {
+                LostPick::Component => solidcraft_ui_text::tr_label(side),
+                LostPick::Alignment(0) => solidcraft_ui_text::tr_by_id("dialog.alignment_1_optional"),
+                LostPick::Alignment(_) => solidcraft_ui_text::tr_by_id("dialog.alignment_2_optional"),
+            };
+            let reason = crate::i18n::tr_diagnostic(reason);
+            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = pick, reason = &reason))
         })
         .collect()
+}
+
+/// Whether Edit Joint already says, beside its picks, what to pick again for the refusal `error`.
+pub(crate) fn names_lost_pick(d: &Dialog, error: &str) -> bool {
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    f.editing.is_some() && f.lost_sides.iter().filter_map(|side| side.now.as_ref()).any(|(_, reason)| error.contains(reason.as_str()))
 }
 
 fn alignment_occurrences(s: &Session, f: &JointForm, inputs: &[SelInput]) -> Option<[u64; 2]> {
@@ -3317,7 +3433,6 @@ pub(crate) fn resolve_alignment_order(s: &Session, d: &mut Dialog, interaction: 
     let key = alignment_primary_key(s, f, &d.inputs);
     if f.alignment_primary_key != Some(key) {
         f.alignment_primary_cache = std::array::from_fn(|side| resolve_primary_alignment_origin(s, f, &d.inputs, side));
-        f.lost_sides = lost_sides(s, f);
         f.alignment_primary_key = Some(key);
     }
     let supported = (0..2).all(|side| {
@@ -3416,10 +3531,13 @@ pub(crate) fn update_alignment_order(app: &mut SolveApp) {
 }
 
 pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
-    if alignment_side(&d.kind, index).is_none() {
+    let Some(side) = alignment_side(&d.kind, index) else { return true };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    // One the joint already has can be picked again whatever the other row holds: when it is
+    // lost, Edit Joint asks for that (#32614).
+    if f.alignment[side].is_some() && f.alignment_origin_problem.is_none() {
         return true;
     }
-    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
     if !f.alignment_order_ready {
         return false;
     }
@@ -3755,7 +3873,7 @@ pub(crate) fn grounded_sides(app: &SolveApp, f: &JointForm, inputs: &[SelInput])
     }
     let [a, b] = occs.as_slice() else { return None };
     let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded);
-    let joint = if f.name.trim().is_empty() { default_joint_name(doc, f.joint_kind()) } else { f.name.trim().to_string() };
+    let joint = if f.name.trim().is_empty() { f.unnamed(doc) } else { f.name.trim().to_string() };
     // The Unground button frees the second part, or the one that isn't the root.
     let (why, free) = match (*a, *b) {
         (0, o) | (o, 0) => {
@@ -4019,7 +4137,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     }
                     xy
                 };
-                if !custom_name.is_empty() {
+                if !custom_name.is_empty() && !f.shows_kind_name() {
                     p["name"] = json!(custom_name);
                 }
                 // A side picked again moves the joint's attachment there; one left as it was keeps its origin.
@@ -4285,7 +4403,11 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         .iter()
         .zip(&preview.replies)
         .find(|((c, _), r)| {
-            c == "joint.drive" && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() || r["unconnected"].is_string())
+            c == "joint.drive"
+                && (r["stopped_by_loop"].is_object()
+                    || r["stopped_by_contact"].is_object()
+                    || r["unconnected"].is_string()
+                    || nothing_moved_why(r).is_some())
         })
         .map(|(_, r)| r.clone());
     // Keep the placement report for Constrain's freedom line. Its round-part Center mode
@@ -4419,8 +4541,19 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
     if let Some(l) = reply.get("stopped_by_loop").filter(|v| v.is_object()) {
         return Some(tr!("drive.stopped_by_loop", value = &at, joint = &name(&l["joint"])));
     }
-    let c = reply.get("stopped_by_contact").filter(|v| v.is_object())?;
+    let Some(c) = reply.get("stopped_by_contact").filter(|v| v.is_object()) else {
+        return nothing_moved_why(reply).map(str::to_string);
+    };
     Some(tr!("drive.stopped_by_contact", value = &at, a = &name(&c["a"]), b = &name(&c["b"])))
+}
+
+/// Why a drive moved nothing, as `joint.drive` words it: a joint in error says what is wrong
+/// with it, which the Drive Joints dialog used to leave out (#32602).
+fn nothing_moved_why(reply: &Value) -> Option<&str> {
+    if reply.get("moved").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    reply.get("reason").and_then(Value::as_str)
 }
 
 // ---- overlay ----
