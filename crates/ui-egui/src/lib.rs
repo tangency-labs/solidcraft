@@ -33,6 +33,7 @@ pub mod bench_support;
 pub use solidcraft_ui_kit::blur;
 pub mod bom_panel;
 mod boundary_curves;
+mod break_links;
 pub mod broken_view_preview;
 pub mod browser;
 pub mod browser_canvas;
@@ -680,6 +681,9 @@ pub struct UiState {
     /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
     /// for the session.
     pub drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
+    /// Forms: the points picked and dragged are the control cage's own, drawn off the surface,
+    /// instead of the points on the surface. A view setting, kept for the session; no Form saves it.
+    pub forms_cage: bool,
     /// A soft shadow on the ground under the model (seen from above).
     pub ground_shadow: bool,
     /// The world's up axis (Z or Y; #3): the camera, axis view, home view and ground follow it.
@@ -769,6 +773,7 @@ impl Default for UiState {
             visual_style: 0,
             last_shaded_style: 0,
             drag_scope: Default::default(),
+            forms_cage: false,
             ground_shadow: true,
             up_axis: Default::default(),
             agent_cursor: Default::default(),
@@ -1239,6 +1244,8 @@ pub struct SolveApp {
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
+    /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
+    pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
     /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
     pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
@@ -1783,6 +1790,7 @@ impl SolveApp {
             deferred: None,
             deferred_queue: Vec::new(),
             dim_waiting: Vec::new(),
+            breaking_links: Vec::new(),
             rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
@@ -2824,6 +2832,15 @@ impl SolveApp {
                     forms_prototype::opened(self);
                 }
             }
+            // A step brought back that an older version may have built on another piece (#38721). An open says
+            // it with its own warnings.
+            if id != "doc.open" {
+                for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    if w.contains(solidcraft_engine::cmd::STEPS_TO_CHECK) {
+                        self.set_status(w.to_string(), false);
+                    }
+                }
+            }
             match id {
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
@@ -3540,23 +3557,7 @@ impl SolveApp {
             self.set_status(tr!(self, "ui.break_link_select_first"), false);
             return;
         }
-        let mut broken: Vec<String> = Vec::new();
-        // A link broken with warnings leaves them on the status line, not the plain done (#34020).
-        let mut warned = false;
-        for component in components {
-            let name = self.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-            match self.run("component.break_link", json!({ "component": component })) {
-                Ok(v) => warned |= v.get("warnings").and_then(Value::as_array).is_some_and(|w| !w.is_empty()),
-                Err(why) => {
-                    self.set_status(why, true);
-                    return;
-                }
-            }
-            broken.push(name);
-        }
-        if !warned {
-            self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
-        }
+        break_links::start(self, components, false);
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the
@@ -5502,6 +5503,12 @@ impl SolveApp {
         self.status_use_rebuilt && self.notice_frame.status_history.0 == self.session.uid
     }
 
+    /// Whether the toast's Save as .sc is still about the design in front: the button saves that
+    /// one, so it is not offered over another tab's design (#39411).
+    pub(crate) fn offers_save_sc(&self) -> bool {
+        self.status_save_sc && self.notice_frame.status_history.0 == self.session.uid
+    }
+
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
     pub fn set_status_sticky(&mut self, s: impl Into<String>) {
         self.set_localized_status_sticky(i18n::tr_diagnostic(&s.into()));
@@ -5940,6 +5947,17 @@ impl SolveApp {
             && !browser::needs_capture(self, id)
             && !drawing_workspace::active(self);
         (self.asks_svg_placement(path) && quiet).then_some(id)
+    }
+
+    /// Whether a file is being picked or read, or waits for a question or an open dialog that may
+    /// still read it. The browser keeps every file it was given until this is false.
+    pub fn imports_waiting(&self) -> bool {
+        !self.file_load.idle()
+            || self.file_picker_busy()
+            || self.file_question_open()
+            || self.dialog.is_some()
+            || self.insert_read.is_some()
+            || self.dropped_pick.is_some()
     }
 
     /// A question is waiting whose answer opens, reloads or imports a file, and so could change
@@ -6472,6 +6490,7 @@ impl SolveApp {
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
+        timeline::tick_last_edited(self);
         timeline::tick_kept_bodies(self);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
