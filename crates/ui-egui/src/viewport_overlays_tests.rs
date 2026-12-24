@@ -4097,7 +4097,7 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("inspect.accessibility", json!({})).unwrap();
     assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the part's Origin is off");
-    let mut along = |sel: Sel, want: [f64; 3]| {
+    let along = |h: &mut Harness, sel: Sel, want: [f64; 3]| {
         let effect = h.app.session.status_items().remove(0);
         let key = crate::viewport_status::identity(&effect);
         let ctx = h.ctx.clone();
@@ -4107,9 +4107,9 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
         let dot = x * want[0] + y * want[1] + z * want[2];
         assert!((dot.abs() - 1.0).abs() < 1e-9, "{sel:?}: {:?} is not along {want:?}", [x, y, z]);
     };
-    along(Sel::SketchCurve { id: "slope".into(), sketch: Some(sketch) }, [0.6, 0.8, 0.0]);
+    along(&mut h, Sel::SketchCurve { id: "slope".into(), sketch: Some(sketch) }, [0.6, 0.8, 0.0]);
     // Turned a quarter about Z, the part's YZ plane faces along the world's Y.
-    along(Sel::Plane { name: solidcraft_engine::origins::key(&[part], "YZ"), feature: None }, [0.0, 1.0, 0.0]);
+    along(&mut h, Sel::Plane { name: solidcraft_engine::origins::key(&[part], "YZ"), feature: None }, [0.0, 1.0, 0.0]);
     let edges = {
         let mesh = crate::open_meshing::session_world(&h.app.session).body("Box").unwrap().mesh();
         mesh.edges.iter().map(|edge| (*edge.first().unwrap(), *edge.last().unwrap())).collect::<Vec<_>>()
@@ -4117,6 +4117,6 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
     assert_eq!(edges.len(), 12);
     for (index, (a, b)) in edges.into_iter().enumerate() {
         let way = (b - a).normalized().unwrap();
-        along(Sel::Edge { body: "Box".into(), index, point: (a + b) * 0.5 }, [way.x, way.y, way.z]);
+        along(&mut h, Sel::Edge { body: "Box".into(), index, point: (a + b) * 0.5 }, [way.x, way.y, way.z]);
     }
 }
