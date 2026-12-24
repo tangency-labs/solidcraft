@@ -1379,29 +1379,20 @@ pub fn solid_gap(
     let origin = box_pair_origin(a_box, b_box);
     let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
     let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
-    let mut floor = box_floor.max(planar_gap_floor(k, a, &pa, b, &pb)?);
+    let floor = box_floor.max(planar_gap_floor(k, a, &pa, b, &pb)?);
     if beyond(floor) {
         return Ok(gap_apart(floor));
     }
-    let analytic = match analytic_gap(k, a, &pa, b, &pb, scale, floor, cutoff, width) {
-        Ok(gap) => Some(gap),
-        Err(e) if e.is_cancelled() => return Err(e),
-        // An unavailable analytic enclosure leaves the general search in charge.
-        Err(_) => None,
-    };
-    if let Some(analytic) = analytic {
-        floor = analytic.lower;
-        if beyond(floor) {
-            return Ok(gap_apart(floor));
-        }
-        if analytic.upper <= limit
-            && placement.precise(placement.world_bounds(floor, analytic.upper))
-        {
-            return Ok(Contact {
-                verdict: Verdict::Yes,
-                ..analytic
-            });
-        }
+    let analytic = analytic_gap(k, a, &pa, b, &pb, scale, floor, cutoff, width)?;
+    let floor = analytic.lower;
+    if beyond(floor) {
+        return Ok(gap_apart(floor));
+    }
+    if analytic.upper <= limit && placement.precise(placement.world_bounds(floor, analytic.upper)) {
+        return Ok(Contact {
+            verdict: Verdict::Yes,
+            ..analytic
+        });
     }
     let stop = |lower: f64, upper: f64| {
         let lower = lower.max(floor);
@@ -1416,7 +1407,7 @@ pub fn solid_gap(
         limit,
         MAX_PAIRS,
         Projection::ToPlanarTrim,
-        analytic,
+        Some(analytic),
         &stop,
     )?;
     let lower = lower.max(floor);
