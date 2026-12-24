@@ -1205,7 +1205,7 @@ fn normal_rib_and_web_draft_their_extensions() {
         run(s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
     };
     for command in ["solid.rib", "solid.web"] {
-        let mut added = |x: i32, extend: bool, draft: f64| {
+        let added = |x: i32, extend: bool, draft: f64| {
             let mut s = Session::default();
             tray(&mut s);
             run(&mut s, "sketch.create", json!({"plane":"XY","offset":20,"name":"R"}));
@@ -1218,7 +1218,7 @@ fn normal_rib_and_web_draft_their_extensions() {
         let (short, whole) = (added(10, true, 2.0), added(28, false, 2.0));
         assert!(rel(short, whole) < 1e-9, "{command}: {short}, drawn whole {whole}");
         // Each side leans by 18 tan 2° over the wall's 18 mm.
-        let lean = 56.0 * 18.0 * 18.0 * 2f64.to_radians().tan();
+        let lean = 56.0 * 18.0 * 18.0 * 2.0_f64.to_radians().det_tan();
         assert!(rel((short - 56.0 * 1.5 * 18.0).abs(), lean) < 1e-6, "{command}: {short}");
     }
 }
