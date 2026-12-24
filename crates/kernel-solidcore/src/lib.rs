@@ -386,6 +386,7 @@ pub use bridge::chain_closes;
 pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
+pub use bridge::open_loop_of_edge;
 pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
