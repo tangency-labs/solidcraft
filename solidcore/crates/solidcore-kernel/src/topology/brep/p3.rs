@@ -7560,7 +7560,6 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn sheets_flat_to_each_other_only_at_points_of_their_edge_do_not_run_on() {
-        use crate::geom::extent2d::Extent2d;
         use crate::geom::tol::USE_DEFAULT;
         use crate::nurbs::b_spline_curve::KnotType;
         use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, CanonicalSurfaceData};
