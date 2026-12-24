@@ -26,6 +26,9 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
 }
 
 /// A source mesh as it is handed in: its corners (mm), and its triangles over them.
@@ -156,9 +159,13 @@ fn answered(
 
 /// The kernel's solid written as a record.
 fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
-    let kind = fitted.kind;
+    let (kind, overlapping) = (fitted.kind, fitted.overlapping);
     let (body, _) = Body::new(fitted.body).to_record()?;
-    Ok(MeshReconstruction { body, kind })
+    Ok(MeshReconstruction {
+        body,
+        kind,
+        overlapping,
+    })
 }
 
 /// A source mesh repaired toward the closed boundary of a solid, with what was done to it.

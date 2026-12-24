@@ -31,6 +31,9 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation the kernel certified.
     pub kind: ReconstructionKind,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
 }
 
 /// A source mesh as it is handed to a kernel: its corners (mm), and its triangles over them.

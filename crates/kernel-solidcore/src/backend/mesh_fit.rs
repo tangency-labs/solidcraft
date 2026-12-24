@@ -28,7 +28,7 @@ fn fitted(solid: mesh_fit::MeshReconstruction) -> MeshReconstruction {
         mesh_fit::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
         mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
     };
-    MeshReconstruction { body: solid.body, kind }
+    MeshReconstruction { body: solid.body, kind, overlapping: solid.overlapping }
 }
 
 impl MeshFit for Solidcore {
