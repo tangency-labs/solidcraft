@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.loft_3d_loop_no_editor": "Loft: the Loft dialog cannot edit a section on a flat 3D sketch loop yet. Edit the loft with the timeline.redefine command."
+  },
+  "ar": {
+    "ui.loft_3d_loop_no_editor": "تشكيل انتقالي: لا يمكن لمربع حوار التشكيل الانتقالي تعديل مقطع على حلقة مسطحة في رسم ثلاثي الأبعاد بعد. عدّل التشكيل الانتقالي باستخدام الأمر timeline.redefine."
+  },
+  "de": {
+    "ui.loft_3d_loop_no_editor": "Erhebung: Der Erhebungsdialog kann einen Querschnitt auf einer ebenen Schleife einer 3D-Skizze noch nicht bearbeiten. Bearbeiten Sie die Erhebung mit dem Befehl timeline.redefine."
+  },
+  "he": {
+    "ui.loft_3d_loop_no_editor": "לופט: חלון הלופט עדיין לא יכול לערוך חתך על לולאה שטוחה של סקיצת תלת־ממד. ערכו את הלופט באמצעות הפקודה timeline.redefine."
+  },
+  "ja": {
+    "ui.loft_3d_loop_no_editor": "ロフト: ロフトのダイアログでは、3D スケッチの平面ループ上の断面をまだ編集できません。timeline.redefine コマンドでロフトを編集してください。"
+  },
+  "ko": {
+    "ui.loft_3d_loop_no_editor": "로프트: 로프트 대화 상자에서는 아직 3D 스케치의 평면 루프에 있는 단면을 편집할 수 없습니다. timeline.redefine 명령으로 로프트를 편집하세요."
+  },
+  "vi": {
+    "ui.loft_3d_loop_no_editor": "Vuốt nối biên dạng (Loft): hộp thoại Loft chưa thể sửa một mặt cắt nằm trên vòng phẳng của bản phác thảo 3D. Hãy sửa phép vuốt nối bằng lệnh timeline.redefine."
+  },
+  "zh": {
+    "ui.loft_3d_loop_no_editor": "放样：放样对话框暂时无法编辑位于 3D 草图平面环上的截面。请使用 timeline.redefine 命令编辑该放样。"
+  }
+}
