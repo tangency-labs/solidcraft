@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.boundary", "Bo
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
     .params(concat!(
-        "Either a loop of one sketch's curves — sketch?: id|name (default: the sketch being edited); curves: [2 to 4 sketch curve ids in loop order] (each one ends where the next begins and the last where the first does; two: the patch spans between them and leaves each boundary along the tangent across it; three or four: the patch of the loop, flat unless crowned, three collapsing the side opposite the first curve to the corner there); continuity?: g0|g1|g2|g3 | [one per curve] (default g1: how much of the surface across each boundary the patch repeats — a sketch curve's own plane, so g1 and up hold exactly and g0 lets the middle bow); crown?: number -0.9…3 (default 0: how full the middle is, without touching a boundary; three or four curves: Patch's crown, the middle raised along the loop plane's normal (its largest component positive) by crown × the loop's size, flat along the curves so every continuity still holds); samples?: 8…512 stations per boundary (default 25) — or a curve network — u: [curve] (two or more one way: the surface lofts through them), v?: [curve] (crossing every u-curve once: two each way give a Coons patch, more a Gordon surface through every curve; a curve that misses another by more than 0.01 mm is refused, naming the pair), each curve \"id\" (a curve of `sketch`) | {sketch?: id|name, curves: [ids meeting end to end]} (planar or 3D sketch curves) | {body: name, edges: [[x,y,z]] (points on a chain of its edges), continuity?: g0|g1|g2 (default g0; g1 the surface leaves tangent to the face beside a surface's open edges, g2 with its curvature too; on curves of one direction only), strength?: expr 0.1…3 (with g1 or g2 only; default 1: a factor on the length of the surface's tangent across the curve, 1 being the step to the next curve; less turns sooner after the edge and rises less past its neighbour, more follows the face further)} | {point: [x,y,z]} (a side collapsed to a point: a three-sided patch); operation?: new|join (default new; join sews the surface into the body of its first edge curve, a solid when it closes the gap). A surface body",
+        "Either a loop of one sketch's curves — sketch?: id|name (default: the sketch being edited); curves: [2 to 4 sketch curve ids in loop order] (each one ends where the next begins and the last where the first does; two: the patch spans between them and leaves each boundary along the tangent across it; three or four: the patch of the loop, flat unless crowned, three collapsing the side opposite the first curve to the corner there); continuity?: g0|g1|g2|g3 | [one per curve] (default g1: how much of the surface across each boundary the patch repeats — a sketch curve's own plane, so g1 and up hold exactly and g0 lets the middle bow); crown?: number -0.9…3 (default 0: how full the middle is, without touching a boundary; three or four curves: a smooth dome, its highest point crown × the loop's size along the loop plane's normal (its largest component positive), leaving the curves in their plane so every continuity still holds); samples?: 8…512 stations per boundary (default 25) — or a curve network — u: [curve] (two or more one way: the surface lofts through them), v?: [curve] (crossing every u-curve once: two each way give a Coons patch, more a Gordon surface through every curve; a curve that misses another by more than 0.01 mm is refused, naming the pair), each curve \"id\" (a curve of `sketch`) | {sketch?: id|name, curves: [ids meeting end to end]} (planar or 3D sketch curves) | {body: name, edges: [[x,y,z]] (points on a chain of its edges), continuity?: g0|g1|g2 (default g0; g1 the surface leaves tangent to the face beside a surface's open edges, g2 with its curvature too; on curves of one direction only), strength?: expr 0.1…3 (with g1 or g2 only; default 1: a factor on the length of the surface's tangent across the curve, 1 being the step to the next curve; less turns sooner after the edge and rises less past its neighbour, more follows the face further)} | {point: [x,y,z]} (a side collapsed to a point: a three-sided patch); operation?: new|join (default new; join sews the surface into the body of its first edge curve, a solid when it closes the gap). A surface body",
         feature_common_doc!(),
     ))];
 
@@ -289,7 +289,7 @@ fn strength(s: &Session, o: &Value, name: &str, curve: &NetworkCurve) -> Result<
         return Err(bad(cmd, format!("{name}: `strength` applies to a curve on a body's edges with g1 or g2")));
     }
     let e = expr(o, "strength").ok_or_else(|| bad(cmd, format!("{name}.strength {}", expr_problem(o.get("strength")))))?;
-    let v = s.doc.eval(&e, Kind::Unitless).map_err(|err| bad(cmd, format!("{name}.strength: {err}")))?;
+    let v = crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless).map_err(|err| bad(cmd, format!("{name}.strength: {err}")))?;
     if !(MIN_TANGENT_STRENGTH..=MAX_TANGENT_STRENGTH).contains(&v) {
         return Err(bad(cmd, format!("{name}.strength must be from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH}, not {v}")));
     }
@@ -374,17 +374,14 @@ mod tests {
         a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.len() == 9 && q.len() == 9 && p.iter().zip(q).all(|(x, y)| (x - y).abs() < 1e-9))
     }
 
-    /// A crown on a loop of four curves (#34060) is Patch's crown: the middle of the 20 × 20 square
+    /// A crown on a loop of four curves (#34060) makes a dome: the middle of the 20 × 20 square
     /// moves along the sketch's normal (+z) by crown × the loop's size, 0.5 × 40.8 = 20.4 (the
     /// kernel's `a_crowned_loop_sheet_raises_its_middle_and_keeps_its_edges` derives the 40.8), so
-    /// the box tops out at z = 20.4 with crown 0.5 and at -20.4 with -0.5. That is the bump's
-    /// extreme: each control point it moves takes crown × 40.8 times the bubble's blossom at its
-    /// knots, which is never negative inside the box, so a partly raised span stays between 0 and
-    /// the bubble, whose largest value, 1, is at the middle. (The box is SMLib's tight box; it is
-    /// held to 10⁻⁴ of the peak.) The bump is never on the other side. The four edges are the flat
-    /// patch's, exactly where they were, so the plan stays 0…20 each way, and the face is larger
-    /// than its 400 mm² plan. Crown 0 is still the flat 400 mm². Undo, redo and a reopen rebuild
-    /// the same patch.
+    /// the box tops out at z = 20.4 with crown 0.5 and at -20.4 with -0.5: the dome is highest
+    /// over the middle and never on the other side of the plane. (The box is SMLib's tight box; it
+    /// is held to 10⁻⁴ of the peak.) The four edges are the flat patch's, exactly where they were,
+    /// so the plan stays 0…20 each way, and the face is larger than its 400 mm² plan. Crown 0 is
+    /// still the flat 400 mm². Undo, redo and a reopen rebuild the same patch.
     #[test]
     fn a_crown_raises_the_middle_of_a_loop_patch_and_keeps_its_edges() {
         let mut s = new_sketch();
