@@ -299,7 +299,7 @@ fn a_point_above_a_turned_top_is_outside_though_its_ray_passes_the_rim() {
     let back = solidcore_ops::affine::rotation([0.0; 3], axis, -1.1).unwrap();
     let [dx, dy, dz] = solidcore_ops::affine::apply_point(&back, [1.0, 0.0, 0.0]);
     assert!(dz < -0.004 && dz > -0.0041, "{dz}");
-    let radial = (dx * dx + dy * dy).sqrt();
+    let radial = solidcore::math::det::sqrt(dx * dx + dy * dy);
     let (qx, qy) = (2.0 * dx / radial, 2.0 * dy / radial);
     let body = make_cylinder([0.0; 3], 2.0, 1.0).unwrap();
     body.transform(&turn).unwrap();
