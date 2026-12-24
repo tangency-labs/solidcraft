@@ -11762,6 +11762,111 @@ fn shell_loft_slot_to_circle_builds_across_thicknesses() {
     }
 }
 
+/// solidcraft#35746, the issue's commands: a 20 × 12.5 rectangle (x 5..25) on XZ revolved about
+/// Z, its open end face's top edge (z = 0; XZ's sketch y is −Z, so the ring spans z −12.5..0)
+/// rounded, shelled open at that end face. The round is tangent to the open face, so the walls'
+/// offsets end on the step wall's plane in arcs, which the shell used to refuse to bridge.
+///
+/// Each row builds one closed solid (its record as the export validates it: a body comes back
+/// from the kernel only through that export) of the closed-form volume. The two thin walls,
+/// round 3 and round 2 with a wall of 0.5, were refused (#35926): the cavity kept a vertex its
+/// offset's merge made only to split an edge, which the difference took for a crossing (a face
+/// of no area on the outer round; a merged vertex wider than the vertices around it allow).
+/// Volumes for a ring turned `α`, round `r`, wall `t`: with
+/// `w(y) = √(ro² − y²) − √(ri² − y²)` the ring's width along x at distance `y` from the open end
+/// face's plane and `C(y0, ρ) = ∫₀^{π/2} (ρ − ρ sin s) w(y0 + ρ (1 − cos s)) ρ sin s ds` (a round
+/// of radius `ρ` whose tangent line is at `y0`: the height cut at `y = y0 + ρ (1 − cos s)` is
+/// `ρ − ρ sin s`), the solid is `α / 2 (25² − 5²) 12.5 − C(0, r)`. The cavity (ri `5 + t`, ro
+/// `25 − t`, height `12.5 − 2t`) is its section times its height, less, where the round's offset
+/// `ρ = r − t` is positive, the step under it (y 0..t, the full height `ρ`) and the corner beside
+/// it, `ρ ∫₀^t w + C(t, ρ)`; where `ρ ≤ 0` the offset corner is sharp and nothing is taken. The
+/// section: a point at radius `p` and angle `β` short of the far end is `p sin β` from that end's
+/// plane, so the cavity keeps the angles `β ≥ asin(t / p)`:
+/// `α / 2 (ro² − ri²) − [p² / 2 asin(t / p) + t / 2 √(p² − t²)]` from ri to ro (also past a half
+/// turn: the far end's offset plane is then on the other side of the axis, the same strip).
+#[test]
+fn a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume() {
+    let simpson = |f: &dyn Fn(f64) -> f64, a: f64, b: f64| {
+        let n = 2000;
+        let h = (b - a) / f64::from(n);
+        let mut sum = f(a) + f(b);
+        for i in 1..n {
+            sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * h);
+        }
+        sum * h / 3.0
+    };
+    let w = |y: f64, ri: f64, ro: f64| (ro * ro - y * y).sqrt() - (ri * ri - y * y).sqrt();
+    let corner = |y0: f64, r: f64, ri: f64, ro: f64| {
+        simpson(&|s: f64| (r - r * s.det_sin()) * w(y0 + r * (1.0 - s.det_cos()), ri, ro) * r * s.det_sin(), 0.0, PI / 2.0)
+    };
+    let volumes = |angle: f64, r: f64, t: f64| {
+        let solid = angle / 2.0 * (25.0 * 25.0 - 5.0 * 5.0) * 12.5 - corner(0.0, r, 5.0, 25.0);
+        let (ri, ro, h) = (5.0 + t, 25.0 - t, 12.5 - 2.0 * t);
+        let kept = |p: f64| p * p / 2.0 * (t / p).det_asin() + t / 2.0 * (p * p - t * t).sqrt();
+        let section = angle / 2.0 * (ro * ro - ri * ri) - (kept(ro) - kept(ri));
+        let rho = r - t;
+        let step = if rho > 0.0 { rho * simpson(&|y| w(y, ri, ro), 0.0, t) + corner(t, rho, ri, ro) } else { 0.0 };
+        (solid, solid - (h * section - step))
+    };
+    // (degrees, rounded edge's z, round, wall, the refusal's words where it is refused)
+    let rows: [(f64, f64, f64, f64, Option<&str>); 14] = [
+        (90.0, 0.0, 3.0, 1.5, None),
+        (90.0, 0.0, 2.0, 2.5, None),
+        (90.0, 0.0, 0.0, 1.5, None),
+        (90.0, 0.0, 1.0, 1.5, None),
+        (90.0, 0.0, 2.0, 1.0, None),
+        (90.0, 0.0, 3.0, 0.5, None),
+        (90.0, 0.0, 3.0, 2.5, None),
+        (90.0, -12.5, 3.0, 1.5, None),
+        (45.0, 0.0, 3.0, 1.5, None),
+        (180.0, 0.0, 3.0, 1.5, None),
+        (270.0, 0.0, 3.0, 1.5, None),
+        (90.0, 0.0, 2.0, 0.5, None),
+        (90.0, 0.0, 2.0, 1.5, None),
+        (90.0, 0.0, 3.0, 1.0, None),
+    ];
+    let mut misses = Vec::new();
+    for (degrees, edge_z, r, t, refusal) in rows {
+        let label = format!("{degrees} deg, round {r} at z {edge_z}, wall {t}");
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [25, 12.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"angle": format!("{degrees} deg"), "axis": "Z"}));
+        if r > 0.0 {
+            run(&mut s, "solid.fillet", json!({"edges": [[15, 0, edge_z]], "radius": r}));
+        }
+        let (solid, want) = volumes(degrees.to_radians(), r, t);
+        let before = volume(&mut s);
+        assert!(rel(before, solid) < 1e-6, "{label}: the solid is {before}, not {solid}");
+        match s.execute("solid.shell", &json!({"faces": [[13.4, 0, -7.75]], "thickness": t})) {
+            Ok(_) => {
+                let bodies = &s.model.state().bodies;
+                let bad: Vec<String> = bodies.iter().flat_map(|b| b.body.validity()).collect();
+                let m = run(&mut s, "inspect.measure", json!({}));
+                let got = m["total"]["volume_mm3"].as_f64().unwrap();
+                eprintln!("{label}: built {got} for {want}");
+                if let Some(words) = refusal {
+                    misses.push(format!("{label}: built {got} for {want}, not refused ({words})"));
+                } else if s.model.state().bodies.len() != 1 || !bad.is_empty() || m["bodies"][0]["closed"] != json!(true) || rel(got, want) >= 1e-6 {
+                    misses.push(format!("{label}: {got} for {want}, faults {bad:?}: {m}"));
+                }
+            }
+            Err(e) => {
+                eprintln!("{label}: refused: {e}");
+                let after = volume(&mut s);
+                if after != before {
+                    misses.push(format!("{label}: refused ({e}), the part changed"));
+                }
+                if !refusal.is_some_and(|words| e.to_string().contains(words)) {
+                    misses.push(format!("{label}: refused: {e}"));
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
 /// Hole To Object (a face it meets, or a point) and holes at every point of a sketch.
 #[test]
 fn hole_to_object_and_at_sketch_points() {
