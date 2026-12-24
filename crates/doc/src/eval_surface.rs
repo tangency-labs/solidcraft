@@ -3063,7 +3063,7 @@ fn space_connected_failure(e: kernel::KernelError) -> DocError {
     DocError::Kernel(if refused || matches!(e, kernel::KernelError::Stopped(_)) {
         e
     } else {
-        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: remove them, or redraw the sections so that their curves meet exactly")
+        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: move or remove a connector, or redraw the sections so that their curves meet exactly")
     })
 }
 
@@ -3378,7 +3378,7 @@ fn space_connector_points(
             } else {
                 let (ss, segs) = planar_loft_section(doc, raw, f, sec)?;
                 let at = on_plane(&ss)?;
-                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs })?;
+                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs }, connector.nearest)?;
                 kernel::SpaceLoftPoint { at, piece: place.piece, fraction: place.fraction }
             };
             points.push(placed);
@@ -3602,7 +3602,7 @@ mod tests {
         // A failed call of the kernel's wrapper (the blend failed in SMLib) is a blend that does
         // not build too, and naming its seam keeps the wrapper's words.
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None, face: None };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), operation_failed: true, offset: None, face: None };
             DocError::Kernel(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() })
         };
         assert!(does_not_fit(&wrapper()));
@@ -3633,7 +3633,7 @@ mod tests {
         // Refused as too large, or failed in the kernel's wrapper (reworded as a failure).
         let refused = || coded(kernel::KernelError::TooLarge("the radius is too large; the largest radius that fits is 1.2 mm".into()), all.clone());
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None, face: None };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), operation_failed: true, offset: None, face: None };
             coded(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() }, all.clone())
         };
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();

@@ -393,7 +393,7 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::far_edge cross=1
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::flanges_on cross=3,dot=18,normalized=1
+crates/doc/src/sheet_surface_features.rs:SurfaceSheet::flanges_on_checked cross=3,dot=18,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_markers components=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_panel_at components=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_setup components=1,normalized=1

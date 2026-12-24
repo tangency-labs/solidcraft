@@ -9,6 +9,7 @@ use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
+use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
@@ -711,6 +712,16 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
     refused("blend edges")
 }
 
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
+/// through the point sought, or the one nearest across it that runs the same way. `None` where
+/// there is no such edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+    refused("blend edges")
+}
+
 /// `fillet_max` for each group of the edges that may limit each other's radius (sharing a
 /// face or a vertex, directly or through other edges in the group), so a round that fits isn't
 /// reduced for a tight edge elsewhere. The radius per edge (in `edges`' order) and the result,
@@ -1273,6 +1284,15 @@ pub fn buffer_planar_path(_segments: &[Seg2], _radius: f64) -> Result<Vec<Region
 /// Always, in the stub build.
 pub fn curves3d_tool(_body: &Body, _faces: &[usize], _wires: Vec<Vec<PathSeg>>, _along: Option<Vec3>) -> Result<SplitTool<'static>> {
     refused("curves3d tool")
+}
+
+/// `tool` with each closed 3D curve that lies on the faces `faces` of `body` cutting them along
+/// itself only, not where its sweep meets them again; `None` where that changes no curve.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curves3d_on_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool<'static>) -> Result<Option<SplitTool<'static>>> {
+    refused("curves3d on faces")
 }
 
 /// `tool`, a prism run on past the surface of `face` of `target`, cut at that surface carried on

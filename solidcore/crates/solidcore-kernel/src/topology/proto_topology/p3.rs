@@ -293,13 +293,14 @@ fn curve_conservative_box(k: &Kernel, curve: &Curve, dom: &Extent1d) -> Result<O
 /// `FindOrCreateProtoEdge`'s quits once both end proto vertices are made: the interval's
 /// middle does not classify to imprintable topology in both B-reps, or classifies to a
 /// vertex in either (the source faces meet at a single vertex), or the interval is
-/// degenerate within `tol` ([B488]). Such an interval makes no proto edge.
+/// degenerate within `tol` ([B488]). Not upstream (#29866): or the whole interval lies on a
+/// pole of either face ([`CurveClassification::lies_on_pole`]), so the faces meet at that
+/// one vertex too. Such an interval makes no proto edge.
 fn interval_makes_no_edge<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
-    cc_curve: Option<O>,
     tol: f64,
-    this_ivl: &Extent1d,
+    [classification1, classification2]: [&CurveClassification<O>; 2],
     ci1: &CurveInterval<O>,
     ci2: &CurveInterval<O>,
 ) -> Result<bool> {
@@ -311,7 +312,11 @@ fn interval_makes_no_edge<O: ClassObject>(
     {
         return Ok(true);
     }
-    curve_of(geometry, cc_curve)?.is_degenerate(k, tol, Some(this_ivl))
+    Ok(
+        curve_of(geometry, classification1.curve())?.is_degenerate(k, tol, Some(&ci1.interval))?
+            || classification1.lies_on_pole(k, geometry, ci1)?
+            || classification2.lies_on_pole(k, geometry, ci2)?,
+    )
 }
 
 // ---- callees not ported yet ----------------------------------------------------------
@@ -711,6 +716,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let cc_curve = classification1.curve();
         let this_ivl = ci1.interval;
         let tol = ti_approx_tol_3d;
+        let classifications = [classification1, classification2];
 
         // DD3: Check for overlapping PEs (the status is ignored upstream; passed on as the
         // fork does, bcc6f01).
@@ -838,7 +844,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 if needed
                     && start_held
                     && end_held
-                    && !interval_makes_no_edge(k, &*geometry, cc_curve, tol, &this_ivl, ci1, ci2)?
+                    && !interval_makes_no_edge(k, &*geometry, tol, classifications, ci1, ci2)?
                 {
                     return Err(cause);
                 }
@@ -848,7 +854,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // quit - IntervalMid does not classify to topology in both SrcBreps; quit - SrcFaces
         // intersect at a single Vertex; quit - degenerate interval. [B488]
-        if interval_makes_no_edge(k, &*geometry, cc_curve, tol, &this_ivl, ci1, ci2)? {
+        if interval_makes_no_edge(k, &*geometry, tol, classifications, ci1, ci2)? {
             return Ok((None, false));
         }
 
