@@ -1,0 +1,1 @@
+make: an extrude, revolve, sweep, loft or primitive that joins, cuts or intersects across a ledge narrower than the tolerance at one side of the tool keeps every piece, as the boolean does (#39636)

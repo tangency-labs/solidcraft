@@ -1,0 +1,1 @@
+offset: a shell, thicken or face offset whose solid boolean crosses a face pinched to one vertex at the other body's boundary splits that face there and keeps every piece (#39636)

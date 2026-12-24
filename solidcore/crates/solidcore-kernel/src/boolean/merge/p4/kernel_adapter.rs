@@ -1190,6 +1190,33 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })?
     }
 
+    fn split_pinched_faces(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        in_other: bool,
+        vertices: &BTreeSet<VertexId>,
+        fence: &BTreeSet<EdgeId>,
+    ) -> Result<Vec<FaceId>> {
+        Context::with_notification_context(kernels.primary, |k, context| {
+            ArenaPair::new(
+                primary,
+                Some(other),
+                &mut self.curves,
+                &mut self.extra_curves,
+                &mut self.records,
+                attributes,
+                cache_kernels(k, kernels.other.as_deref(), context),
+                context,
+                kernels.other.as_deref_mut().map(|k| &mut k.context),
+                self.keys,
+            )
+            .split_pinched_faces(k, in_other, vertices, fence)
+        })?
+    }
+
     fn delete_faces(
         &mut self,
         kernels: &mut BooleanKernels<'_>,

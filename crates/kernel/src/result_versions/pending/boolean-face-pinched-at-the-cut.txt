@@ -1,0 +1,1 @@
+boolean: a cut, join or intersect across a ledge narrower than the tolerance at one side of the tool keeps every piece: the ledge is split where the tool's boundary pinches it to one vertex (#39636)

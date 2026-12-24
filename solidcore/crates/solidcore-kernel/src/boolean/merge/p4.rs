@@ -439,6 +439,18 @@ pub trait ManifoldIntersector {
         attributes: &mut AttributeStore,
         single_vertices: &[VertexId],
     ) -> Result<FixedGaps>;
+    /// Not upstream (#39636): [`split_pinched_faces`](crate::topology::brep::vertex_fans::split_pinched_faces)
+    /// on the primary, or on the other operand with `in_other`; the new faces.
+    fn split_pinched_faces(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        in_other: bool,
+        vertices: &BTreeSet<VertexId>,
+        fence: &BTreeSet<EdgeId>,
+    ) -> Result<Vec<FaceId>>;
     /// `MakeFaceuse(pFU1,pOldRegion,pNewRegion,pOrigRegion,&NewFs)`
     /// (`boolean::merge::p2::make_faceuse` with the same mates).
     /// Its copy notifications use this same caller store, including when a face
@@ -1617,6 +1629,59 @@ fn mark_edges_beside_common(
                 .other_marks
                 .mark(kernels.other(), Entity::Edge(beside), other_mark);
         }
+    }
+    Ok(())
+}
+
+/// Not upstream (#39636): splits each face of either operand that a common vertex pinches into
+/// two lobes on two sides of the marked edges
+/// ([`split_pinched_faces`](crate::topology::brep::vertex_fans::split_pinched_faces)), so that no
+/// flood crosses it. A ledge 1e-4 wide at one side of a bar and less than the tolerance at the
+/// other meets the bar's boundary there in one vertex: no edge crosses it, and the class of
+/// its part inside the bar went along it to the half of the body beside the bar.
+fn part_pinched_faces(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &ManifoldState,
+    intersector: &mut impl ManifoldIntersector,
+    attributes: &mut AttributeStore,
+    marks: (MarkType, MarkType),
+) -> Result<()> {
+    if std::env::var_os("SC39636OFF").is_some() {
+        return Ok(()); // TEMP
+    }
+    for in_other in [false, true] {
+        let (b, vertices, edge_marks, k, mark) = if in_other {
+            (
+                &*other,
+                &state.other_vertices,
+                &state.other_marks,
+                kernels.other(),
+                marks.1,
+            )
+        } else {
+            (
+                &*primary,
+                &state.vertices,
+                &state.primary_marks,
+                &*kernels.primary,
+                marks.0,
+            )
+        };
+        let vertices: BTreeSet<VertexId> = vertices.iter().copied().collect();
+        if crate::topology::brep::vertex_fans::faces_pinched_at(b, &vertices)?.is_empty() {
+            continue;
+        }
+        let fence: BTreeSet<EdgeId> = b
+            .edge_list()
+            .iter()
+            .copied()
+            .filter(|&e| edge_marks.is_marked(k, Entity::Edge(e), mark))
+            .collect();
+        intersector.split_pinched_faces(
+            kernels, primary, other, attributes, in_other, &vertices, &fence,
+        )?;
     }
     Ok(())
 }
@@ -4559,6 +4624,15 @@ fn editing_stages(
         ) {
             mark_edges_beside_common(kernels, primary, other, state, marks)?;
         }
+        part_pinched_faces(
+            kernels,
+            primary,
+            other,
+            state,
+            intersector,
+            attributes,
+            marks,
+        )?;
         let mut done = true;
         // A snapshot is required: coincidence repair can invalidate the current
         // common-edge lists and forces a new outer iteration before continuing.

@@ -8757,3 +8757,35 @@ fn blend_that_ends_on_a_slot() {
         assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
     }
 }
+
+/// #39636: a block with a box joined on top, the box's near side a hair off level with the
+/// block's, leaves a ledge about 1e-4 wide. Where one side of a bar crosses it at less than the
+/// tolerance, the ledge was one face inside the bar and beside it, and a cut right across lost
+/// half of the part without a word. The issue's script: 400 and 352 mm³ stay. The bar takes
+/// 144 mm³ of the part's 896, and joined adds the rest of its own 252.
+#[test]
+fn a_bar_across_a_very_thin_ledge_leaves_both_halves() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (operation, want) in [("cut", vec![400.0, 352.0]), ("intersect", vec![144.0]), ("join", vec![896.0 + 252.0 - 144.0])] {
+        let mut s = crate::session();
+        for (name, z, height, points) in [
+            ("Block", 0.0, 6.0, rect(0.0, 0.0, 12.0, 8.0)),
+            ("Box", 5.0, 4.0, [[-1e-4, -2.0], [8.0, -2.0], [8.0, 10.0], [1e-4, 10.0]]),
+            ("Bar", -1.0, 12.0, rect(-1.0, 3.5, 13.0, 5.0)),
+        ] {
+            let sketch = format!("S{name}");
+            s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch})).unwrap();
+            s.execute("sketch.line", &json!({"points": points, "closed": true})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": sketch, "distance": height, "operation": "new", "body_name": name})).unwrap();
+        }
+        s.execute("solid.combine", &json!({"target": "Block", "tools": ["Box"], "operation": "join"})).unwrap();
+        s.execute("solid.combine", &json!({"target": "Block", "tools": ["Bar"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        let state = s.model.state();
+        let mut made: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        made.sort_by(|a, b| b.total_cmp(a));
+        assert!(made.len() == want.len() && made.iter().zip(&want).all(|(m, w)| (m - w).abs() < 1e-2), "{operation}: {made:?} mm³ for {want:?}");
+        assert!(state.bodies.iter().all(|b| b.body.is_manifold_solid().unwrap_or(false)), "{operation}: closed solids");
+    }
+}

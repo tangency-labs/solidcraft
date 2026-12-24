@@ -11,6 +11,7 @@
 //! | [`split_pinched_loops`] | none (not in the fork) |
 //! | [`split_moved_face_pinches`] | none (not in the fork) |
 //! | [`split_kept_face_pinches`] | none (not in the fork) |
+//! | [`split_pinched_faces`] | none (not in the fork) |
 //!
 //! Deviations: the new vertices come back as a `Vec` rather than an out-array. A fan is
 //! a `BTreeSet` of edge ids where the fork has a `std::set` of edge pointers; only
@@ -28,7 +29,9 @@
 //! moved faces, the move read at each vertex, and also where two loops of one face share a
 //! vertex; each face's touches are bounded by its edge uses. [`split_kept_face_pinches`] does the
 //! same on the faces that keep their surfaces, where a moved face beside the touch takes one
-//! side's corner off the vertex and leaves the other's on it.
+//! side's corner off the vertex and leaves the other's on it. [`split_pinched_faces`] is the
+//! boolean's (solidcraft#39636): a face whose loop bounds two lobes that meet at one vertex on
+//! the other body's boundary, made two faces.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,10 +40,11 @@ use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::topology::edge::NotifyEnv;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{
-    vertex, vertexuse, Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, Loop, Loopuse,
-    LoopuseId, LoopuseStart, Vertex, VertexId, VertexuseId,
+    vertex, vertexuse, Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, Loop, LoopId,
+    Loopuse, LoopuseId, LoopuseStart, Vertex, VertexId, VertexuseId,
 };
 
 const OP_SPLIT: &str = "topology::brep::vertex_fans::split_vertex_by_fans";
@@ -265,7 +269,7 @@ pub fn join_vertex_fans(b: &mut Brep, survivor: VertexId, other: VertexId) -> Re
 /// cut is made only where its two loops are oriented as the face needs, read from the signed
 /// areas of their UV trim curves: from an outer loop one outer and one inner, from an inner
 /// loop two inner ones. A pinch whose pieces are two outer loops (two lobes of a face meeting
-/// at a point: two faces, not one face with two outer loops) or whose orientation the UV curves
+/// at a point: two faces, not one face with two outer loops; [`split_pinched_faces`]) or whose orientation the UV curves
 /// do not decide is left as it is.
 ///
 /// A pinch is cut only where the two sectors' offsets by `distance` meet in two points. The
@@ -566,6 +570,204 @@ pub fn has_pinched_loop(b: &Brep) -> Result<bool> {
     Ok(false)
 }
 
+/// (not upstream, #39636) Every face of `b` whose loop passes twice through one of `vertices`,
+/// split there into two faces where the two passes part it into two lobes that no path of faces
+/// joins without crossing an edge of `fence`; the new faces.
+///
+/// The boolean marks the edges two bodies have in common and gives a face set that reaches
+/// none of them one class. A face that is not one piece breaks that: where a thin face narrows
+/// to less than the tolerance at the other body's boundary, both its sides meet that boundary
+/// in one vertex, no edge crosses the face there, and it stays one face with a lobe on each
+/// side. Split, each lobe takes the class of its own side.
+///
+/// The interior of a face is connected, so a loop that touches itself bounds two faces where its
+/// two pieces at the touch both run round material: from an outer loop two outer ones, from an
+/// inner loop an outer one (an island in the hole) and an inner one. An outline that touches a
+/// hole of its own (one outer, one inner piece) or two holes that touch leave the face in one
+/// piece, and it is left as it is. So is a loop whose pieces do not close in UV (a turn round a
+/// periodic surface) or whose areas' signs are not certified, a pass through a seam's end, and
+/// two lobes that faces outside `fence` join: those take one class either way, and a face that
+/// a design pinched on purpose stays one face.
+///
+/// # Errors
+///
+/// As [`split_pinched_loops`]'s search and cut; those of the UV trim curves and of
+/// [`split_loop_off_face`](crate::topology::brep::p9::split_loop_off_face).
+pub fn split_pinched_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    vertices: &BTreeSet<VertexId>,
+    fence: &BTreeSet<EdgeId>,
+) -> Result<Vec<FaceId>> {
+    let mut made = Vec::new();
+    let mut open = faces_pinched_at(b, vertices)?;
+    while let Some(f) = open.pop() {
+        k.check_cancelled(OP_PINCH)?;
+        let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+            continue;
+        };
+        let mut kept: Vec<(LoopuseId, VertexId)> = Vec::new();
+        while let Some(pinch) = find_pinch(b, fu, &kept)? {
+            let lobe = if vertices.contains(&pinch.vertex) && !lobes_joined(b, f, &pinch, fence)? {
+                cut_lobe_loop(k, b, f, fu, &pinch)?
+            } else {
+                None
+            };
+            if std::env::var_os("SC39636DIAG").is_some() {
+                // TEMP
+                let at = b.vertex(pinch.vertex)?.point;
+                eprintln!(
+                    "S39636 {f:?} at {at:?} common {} lobe {lobe:?} of {} uses {}..{}",
+                    vertices.contains(&pinch.vertex),
+                    pinch.edgeuses.len(),
+                    pinch.first,
+                    pinch.second
+                );
+            }
+            // each split leaves both faces fewer edge uses, so the splits end
+            if let Some(lobe) = lobe {
+                let new = crate::topology::brep::p9::split_loop_off_face(k, b, f, lobe, env)?;
+                made.push(new);
+                open.push(new);
+            } else {
+                kept.push((pinch.loopuse, pinch.vertex));
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// The faces of `b` with a loop that passes twice through one of `vertices` (a pass through a
+/// seam's end counted too), in the face list's order.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the topology walks.
+pub fn faces_pinched_at(b: &Brep, vertices: &BTreeSet<VertexId>) -> Result<Vec<FaceId>> {
+    let mut near = BTreeSet::new();
+    for &v in vertices {
+        for e in vertex::edges(b, v, None)? {
+            near.extend(crate::topology::edge::faces(b, e, None)?);
+        }
+    }
+    let mut found = Vec::new();
+    for f in near {
+        let Some(fu) = b.face(f)?.faceuse else {
+            continue;
+        };
+        for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+            if !matches!(b.loopuse(lu)?.start, LoopuseStart::Edgeuse(_)) {
+                continue;
+            }
+            let mut passed = BTreeSet::new();
+            let mut twice = false;
+            for eu in eu1::loopuse_edgeuses(b, lu)? {
+                let vu = eu1::vertexuse(b, eu)?
+                    .ok_or_else(|| pinch_defect("a loop edge use has no vertex use"))?;
+                let v = b
+                    .vertexuse(vu)?
+                    .vertex
+                    .ok_or_else(|| pinch_defect("a loop edge use's vertex use has no vertex"))?;
+                twice |= vertices.contains(&v) && !passed.insert(v);
+            }
+            if twice {
+                found.push(f);
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a path of faces from an edge of `pinch`'s one side to an edge of its other side
+/// crosses no edge of `fence`, `f` itself left out.
+fn lobes_joined(b: &Brep, f: FaceId, pinch: &Pinch, fence: &BTreeSet<EdgeId>) -> Result<bool> {
+    let [piece, rest] = pinch_sides(pinch)?;
+    let edges = |uses: &[EdgeuseId]| -> Result<BTreeSet<EdgeId>> {
+        uses.iter()
+            .map(|&eu| eu1::edge(b, eu)?.ok_or_else(|| pinch_defect("an edge use has no edge")))
+            .collect()
+    };
+    let (from, to) = (edges(&piece)?, edges(&rest)?);
+    let mut open: Vec<EdgeId> = from.into_iter().collect();
+    let mut crossed: BTreeSet<EdgeId> = open.iter().copied().collect();
+    let mut passed = BTreeSet::from([f]);
+    while let Some(e) = open.pop() {
+        if fence.contains(&e) {
+            continue;
+        }
+        if to.contains(&e) {
+            return Ok(true);
+        }
+        for g in crate::topology::edge::faces(b, e, None)? {
+            if !passed.insert(g) {
+                continue;
+            }
+            for next in crate::topology::topology_traverser::face_edges(b, g)? {
+                if crossed.insert(next) {
+                    open.push(next);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Cuts `pinch`'s loop where its two pieces bound two lobes of face `f` ([`split_pinched_faces`]);
+/// the loop of the lobe to take off the face, `None` where the loop is left whole.
+fn cut_lobe_loop(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    pinch: &Pinch,
+) -> Result<Option<LoopId>> {
+    let [piece, rest] = pinch_sides(pinch)?;
+    if !(closes_in_uv(k, b, &piece)? && closes_in_uv(k, b, &rest)?) {
+        if std::env::var_os("SC39636DIAG").is_some() {
+            eprintln!("S39636 pieces open in UV"); // TEMP
+        }
+        return Ok(None);
+    }
+    let was_outer = b.loopuse(pinch.loopuse)?.orientation == OrientType::Same;
+    let piece_o = piece_orientation(k, b, &piece)?;
+    let rest_o = piece_orientation(k, b, &rest)?;
+    if std::env::var_os("SC39636DIAG").is_some() {
+        eprintln!("S39636 outer {was_outer} pieces {piece_o:?} {rest_o:?}"); // TEMP
+    }
+    let piece_is_lobe = match (was_outer, piece_o, rest_o) {
+        (true, OrientType::Same, OrientType::Same)
+        | (false, OrientType::Same, OrientType::Opposite) => true,
+        (false, OrientType::Opposite, OrientType::Same) => false,
+        _ => return Ok(None),
+    };
+    let old = b
+        .loopuse(pinch.loopuse)?
+        .loop_
+        .ok_or_else(|| pinch_defect("a face's loop use has no loop"))?;
+    let new = cut_loop_in_two(b, f, fu, pinch, false)?;
+    Ok(Some(if piece_is_lobe { new } else { old }))
+}
+
+/// Whether each edge use of the closed walk `edgeuses` starts in UV where the one before it
+/// ends, within the vertex's tolerance. A gap along a singular side counts as closed inside the
+/// walk, not between its last and its first use, which were not neighbours in the face's loop.
+fn closes_in_uv(k: &Kernel, b: &mut Brep, edgeuses: &[EdgeuseId]) -> Result<bool> {
+    let Some(&last) = edgeuses.last() else {
+        return Ok(false);
+    };
+    let mut before = last;
+    for (i, &eu) in edgeuses.iter().enumerate() {
+        let met = crate::topology::face::p2::are_connected(k, b, before, eu, i > 0, false)?;
+        if !met.connected {
+            return Ok(false);
+        }
+        before = eu;
+    }
+    Ok(true)
+}
+
 /// A loop through a vertex twice: the loop use (of the face's upward face use), its edge uses
 /// in order, and the positions of the two that start at the vertex.
 struct Pinch {
@@ -800,17 +1002,35 @@ fn cut_pinched_loop(
     fu: FaceuseId,
     pinch: &Pinch,
 ) -> Result<bool> {
-    let (Some(piece), Some(head), Some(tail)) = (
-        pinch.edgeuses.get(pinch.first..pinch.second),
-        pinch.edgeuses.get(pinch.second..),
-        pinch.edgeuses.get(..pinch.first),
-    ) else {
-        return Err(pinch_defect("a pinch's passes lie outside its loop"));
+    let [piece, rest] = pinch_sides(pinch)?;
+    // the two pieces' orientations decide whether the cut is one the face can have
+    let was_outer = b.loopuse(pinch.loopuse)?.orientation == OrientType::Same;
+    let piece_o = piece_orientation(k, b, &piece)?;
+    let rest_o = piece_orientation(k, b, &rest)?;
+    let piece_outer = match (was_outer, piece_o, rest_o) {
+        (true, OrientType::Same, OrientType::Opposite) => true,
+        (true, OrientType::Opposite, OrientType::Same)
+        | (false, OrientType::Opposite, OrientType::Opposite) => false,
+        _ => return Ok(false),
     };
-    let piece = piece.to_vec();
-    let rest: Vec<EdgeuseId> = head.iter().chain(tail).copied().collect();
+    cut_loop_in_two(b, f, fu, pinch, piece_outer)?;
+    Ok(true)
+}
+
+/// Cuts `pinch`'s loop (on face use `fu` of face `f`, and its mate on the other face use) at
+/// its vertex into the loop of the edge uses from its first pass to its second, a new one, and
+/// the rest, which keeps the record. Of an outer loop, the piece is the outer one of the two
+/// with `piece_outer`. The new loop.
+fn cut_loop_in_two(
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    pinch: &Pinch,
+    piece_outer: bool,
+) -> Result<LoopId> {
+    let [piece, rest] = pinch_sides(pinch)?;
     let (Some(&piece_start), Some(&rest_start)) = (piece.first(), rest.first()) else {
-        return Ok(false);
+        return Err(pinch_defect("an empty loop piece"));
     };
     let lu = pinch.loopuse;
     let record = *b.loopuse(lu)?;
@@ -821,17 +1041,7 @@ fn cut_pinched_loop(
         .loopuse(lm)?
         .faceuse
         .ok_or_else(|| pinch_defect("a mate loop use has no face use"))?;
-
-    // the two pieces' orientations decide whether the cut is one the face can have
     let was_outer = record.orientation == OrientType::Same;
-    let piece_o = piece_orientation(k, b, &piece)?;
-    let rest_o = piece_orientation(k, b, &rest)?;
-    let piece_outer = match (was_outer, piece_o, rest_o) {
-        (true, OrientType::Same, OrientType::Opposite) => true,
-        (true, OrientType::Opposite, OrientType::Same)
-        | (false, OrientType::Opposite, OrientType::Opposite) => false,
-        _ => return Ok(false),
-    };
 
     // the mate loop runs back along the loop: the edge use after an edge use's mate is the
     // mate of the edge use before it
@@ -918,5 +1128,5 @@ fn cut_pinched_loop(
         };
         *list = ordered;
     }
-    Ok(true)
+    Ok(new_loop)
 }

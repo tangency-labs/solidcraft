@@ -2169,6 +2169,20 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
 }
 
 impl ArenaPair<'_> {
+    /// [`split_pinched_faces`](crate::topology::brep::vertex_fans::split_pinched_faces) on the
+    /// primary, or on the other operand with `in_other`.
+    pub(super) fn split_pinched_faces(
+        &mut self,
+        k: &Kernel,
+        in_other: bool,
+        vertices: &std::collections::BTreeSet<VertexId>,
+        fence: &std::collections::BTreeSet<EdgeId>,
+    ) -> crate::Result<Vec<FaceId>> {
+        self.with_edit_env(brep_h(i8::from(in_other)), |b, env| {
+            crate::topology::brep::vertex_fans::split_pinched_faces(k, b, env, vertices, fence)
+        })
+    }
+
     /// Runs the edit `f` of `brep`'s B-rep with the adapter's records and attributes,
     /// notifying through that B-rep's context under its notification keys (as
     /// `brep_glue_edges_general`).
