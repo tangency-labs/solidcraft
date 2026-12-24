@@ -1,1 +1,0 @@
-blend: every edge of a convex part of planes rounded where the ball fills it across (a cube at half its side, a square bar at half its width) builds the ball or the capsule instead of refusing

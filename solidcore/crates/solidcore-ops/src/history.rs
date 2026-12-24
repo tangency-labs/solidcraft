@@ -149,6 +149,24 @@ pub(crate) fn recorded_if_changed(
     })
 }
 
+/// [`recorded_if_changed`], with the result's record and its order, which the history is read
+/// in (the export's), for a call that reports the result's entities by index.
+pub(crate) fn recorded_if_changed_in_order(
+    body: &Body,
+    order: &Order,
+    made: Made<'_>,
+    op: impl FnOnce() -> Result<bool>,
+) -> Result<Option<(History, solidcore_record::brep::Brep, Order)>> {
+    with_tags(body, order, || {
+        if !op()? {
+            return Ok(None);
+        }
+        let (record, out) = body.to_record()?;
+        let history = read(&body.lock(), &out, made)?;
+        Ok(Some((history, record, out)))
+    })
+}
+
 fn result_history(body: &Body, made: Made<'_>) -> Result<History> {
     let (_, out) = body.to_record()?;
     read(&body.lock(), &out, made)

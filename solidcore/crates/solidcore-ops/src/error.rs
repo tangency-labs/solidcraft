@@ -129,7 +129,8 @@ pub enum Error {
     /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
     /// estimate once, with the blend's own contract, and name it only where it builds; a
     /// round whose refusal has a bound, `below`, is built first at the size next under the
-    /// bound that [`crate::largest_that_fits`] takes, which is named where it builds), or the
+    /// bound that [`crate::largest_that_fits`] takes, which is named where it builds, and before
+    /// that at the bound itself, to six decimals, where the rounds take a face whole), or the
     /// size is the kernel's estimate of the largest that fits, not shown to build (building is
     /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
@@ -208,6 +209,18 @@ pub enum Error {
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
     Dome(DomeRefusal),
+    /// A round of the two long edges of a narrow strip that only builds with one of them left out,
+    /// though that edge would be left sharp or one ball fits both: that edge.
+    StripEdgeLeftSharp {
+        /// The middle of the edge that would be left sharp.
+        at: Option<[f64; 3]>,
+    },
+    /// Chamfers of the two long edges of a narrow strip that would take away all the material a
+    /// boss stands on.
+    ChamferUnderBoss {
+        /// A corner of the boss.
+        at: Option<[f64; 3]>,
+    },
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -834,6 +847,8 @@ impl Error {
             Error::SectionOpen { .. } => "SectionOpen",
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
+            Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -999,7 +1014,9 @@ impl Error {
             // a thinner wall (the largest a fold leaves is a radius the kernel found, not one it
             // proved), a shallower draft, a section within its arc's radius; an angle's bound
             // names no measure yet
-            Error::WallLeavesNoRoom { .. }
+            Error::StripEdgeLeftSharp { .. }
+            | Error::ChamferUnderBoss { .. }
+            | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
             | Error::DraftCornerRefused {
@@ -2061,6 +2078,20 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
+            }
+            Error::StripEdgeLeftSharp { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::ChamferUnderBoss { at } => {
+                write!(f, "the chamfer would take away all the material under the boss")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, "; use a smaller distance, or add the boss after the chamfer")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -3543,6 +3574,8 @@ mod remedy_tests {
                 },
                 None,
             ),
+            (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (
