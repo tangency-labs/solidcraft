@@ -2317,16 +2317,16 @@ fn round_event(
             if !wall.arc && !(g0 + section(round, from).2 > 0.0) {
                 continue;
             }
-            let f = if g0.abs() <= tol {
-                // touching at the height of the event just taken
-                if !(from > 0.0) {
-                    continue;
-                }
-                from
-            } else if g0 < 0.0 {
-                // past it already, beyond the ends of one of them
+            if g0 < -tol || (g0 <= tol && !(from > 0.0)) {
+                // past it already, beyond the ends of one of them, or touching in the profile
                 continue;
+            }
+            let f = if g0 <= 0.0 {
+                // touching at the height of the event just taken
+                from
             } else {
+                // (also a hair above that event, as where two like rounds touch one wall: at its
+                // height they are apart, and have no corner yet)
                 let Some((g1, _)) = round_contact(round, wall, moves, below, n) else {
                     continue;
                 };

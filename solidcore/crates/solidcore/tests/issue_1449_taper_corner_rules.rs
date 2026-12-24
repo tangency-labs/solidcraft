@@ -1111,6 +1111,48 @@ fn two_rounds_in_two_arcs_that_meet_at_their_joints_split_the_plate() {
     assert_rel(v, want, 1e-6);
 }
 
+/// #39691: two keyhole slots, one in the bottom and one in the top of a plate, whose rounds touch
+/// its right side within a millionth of the same height. The second was cut at the first one's height, where it
+/// had no corner with the side yet, and the plate was refused.
+///
+/// The volume is the outline's distance, up to the lean, summed over the plate on a grid of 0.005
+/// without the kernel.
+#[test]
+fn two_rounds_that_touch_one_side_a_hair_apart_split_the_plate() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(13.0, 0.0),
+        p(13.0, 10.0),
+        p(15.0, 16.0),
+        p(17.0, 10.0),
+        p(17.0, 0.0),
+        p(22.0, 0.0),
+        p(22.0, 40.0),
+        p(17.0, 40.0),
+        p(17.0, 30.0),
+        p(15.0, 24.0),
+        p(13.0, 30.0),
+        p(13.0, 40.0),
+        p(0.0, 40.0),
+    ];
+    // circles through the slots' corners and tips: 2 r = 6 + 2^2 / 6
+    let r = 10.0 / 3.0;
+    let off = 5.8e-7;
+    let arcs = [
+        (2, p(15.0 - r, 16.0 - r)),
+        (3, p(15.0 + r, 16.0 - r)),
+        (9, p(15.0 + r + off, 24.0 + r)),
+        (10, p(15.0 - r, 24.0 + r)),
+    ];
+    let curves = outline(&k, &points, &arcs);
+    for (lean, want) in [(2.0_f64, 5_512.017), (5.0, 3_466.807)] {
+        let degrees = det::atan2(lean, 10.0).to_degrees();
+        let (_, v) = built(&mut k, &curves, degrees, OffsetCornerType::CurveExtension);
+        assert_rel(v, want, 1e-6);
+    }
+}
+
 /// #39691: two plates with a keyhole slot, its round drawn in two arcs, drafted in until all of
 /// the section has closed. They came out as 5254.55 and 3215.71, the section having run through
 /// itself from the joint on until it was inside out.
