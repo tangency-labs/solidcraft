@@ -303,6 +303,14 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     format!("{}…", s.get(..end).unwrap_or_default())
 }
 
+/// A parser's refusal, cut where it quotes the caller, whose value or key may be long. The
+/// names it expected after that are the command's own and are what the caller needs, so they
+/// stay whole (the paper sizes, the settings a light or a drawing view takes).
+fn truncate_refusal(message: &str) -> String {
+    let Some((quoted, expected)) = message.rsplit_once(", expected ") else { return truncate(message, MAX_MESSAGE_LEN) };
+    truncate(&format!("{}, expected {expected}", truncate(quoted, MAX_MESSAGE_LEN)), MAX_WHOLE_LEN)
+}
+
 /// The allowed key closest to `key`, when it is close enough to be a likely typo. Keys are
 /// short, so short keys may be one edit away at most (`x` is not a typo of `to`).
 fn nearest(key: &str, allowed: &BTreeSet<String>) -> Option<String> {
@@ -388,8 +396,7 @@ pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> 
     } else {
         format!("`{path}`: {inner}")
     };
-    // serde quotes the caller's value, which may be long.
-    Issue { path, message: truncate(&message, MAX_MESSAGE_LEN), suggestion: None }
+    Issue { path, message: truncate_refusal(&message), suggestion: None }
 }
 
 /// What is wrong with `params` for the command `id` by its typed contract: the issues a call gets
