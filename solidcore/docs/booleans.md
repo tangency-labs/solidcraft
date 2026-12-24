@@ -596,6 +596,18 @@ In that band, a groove more than 1e-5 and up to 2e-5 deep cut into a block face 
 block less a box reaching `depth` past its face, 10 wide) comes out as the block unchanged,
 and a boss overhanging a cut ball's rim by as much is dropped by the union.
 
+Before the imprint, the operands are read at a finer zone where two of their supports lie in that
+band (`boolean/operand_tolerances.rs`), so that every site that still reads the sum tells them
+apart: two parallel planes (`distinct_parallel_planes`), and a cylinder lying along a flat face
+that crosses it by a depth in the band (`distinct_sunk_cylinders`). The plane and the strip of
+the cylinder between their two lines part by at most the depth, so at the sum the radial sector
+(§4.2) read the strip as the plane, and a difference kept the flat face whole. The depth is the
+reach of the cylinder's rims square to the plane less its axis's distance from it, smallest at an
+end of the wall. Two flat faces resting on each other are joined up to a gap of half the zone (the
+approximation tolerance). Where the operands' own zone joins such a pair and the finer one would
+not (a foot 3e-6 above the face the cylinder is sunk into), the finer zone would leave that
+contact open, and the operands keep the tolerances they came with (`rests_past`).
+
 The sites move to the rule one at a time (§10, "The coincidence rule in migration"). Reading it:
 - the side test of an edge use (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`; the
   check's Loop test 2): a sample of the edge, dropped onto the surface, lies on a non-periodic
@@ -1529,7 +1541,9 @@ A reviewer can check each of these on a change to the boolean.
   edge (`classify_edge_interval`), the
   check's Surface test 6 and the import healer still read the intersection tolerance. Until
   they move, a groove more than 1e-5 and up to 2e-5 deep (at the default 1e-5) is lost by the
-  difference and a boss overhanging a rim by as much is dropped by the union. The intersection curve, the
+  difference where the operands cannot be read at a finer zone (§5: between parallel planes and
+  under a cylinder along a flat face they are, unless another contact needs the coarser one), and
+  a boss overhanging a rim by as much is dropped by the union. The intersection curve, the
   proto vertices and the side test together restore the groove; the interval along an edge
   restores the boss.
 

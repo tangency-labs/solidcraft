@@ -1176,12 +1176,15 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
 
 /// #30012: a boss (a circle swept with its seam at 0.6131 rad, as SolidCraft builds a
 /// cylinder) joined onto a block's top face, its axis `r - h` from the block's edge at x = 0,
-/// so that it overhangs the edge by `h`. Past the tolerance sum (2e-5) the union keeps the
+/// so that it overhangs the edge by `h`. Past the 1e-5 within which two places are one
+/// (`booleans.md` §5) the union keeps the
 /// sliver of the boss's bottom face beyond the edge, bounded by the boss's arc and the block's
 /// edge, `h` apart at the arc's apex. The check's coincident-edge test sampled that gap beside
 /// the apex and read it within the tolerance: `h` = 2.0000000000131e-5 (the issue's 4.99998)
 /// up to 1e-13 past 2e-5 was refused ("Face has Coincident Edges"). Each is now one valid
-/// solid with the sliver, as 1e-12 past was; at 1.5e-5 the union drops the sliver. The volume
+/// solid with the sliver, as 1e-12 past was, and as 1.5e-5 is, where the union dropped the
+/// sliver (solidcraft#21194): the boss's wall crosses the plane x = 0 by 1.5e-5, two places. So
+/// the block's 6 faces, the boss's wall and top, and the sliver make 9. The volume
 /// is the block's and the boss's, the boss lying wholly above the top face; the same at a
 /// hundredth of the size.
 #[test]
@@ -1191,7 +1194,7 @@ fn a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid() {
         let (r, hb) = (5.0 * scale, 10.0 * scale);
         let want = 60.0 * 40.0 * 25.0 * (scale * scale * scale) + PI * r * r * hb;
         for (h, faces) in [
-            (1.5e-5, 8),
+            (1.5e-5, 9),
             (2e-5, 9),
             (2e-5 + 1e-14, 9),
             (2e-5 + 1e-13, 9),
@@ -6115,6 +6118,16 @@ fn half_pipe_and_ring(h: f64) -> (Body, Body) {
 /// A longer ring once read one of those touches as a 5e-4 crossing curve, which split the
 /// pipe's edge there and kept that corner of the pipe whole (+575.19 mm³ and one face less per
 /// corner: 9 faces at h = 36.75, 8 at 250).
+///
+/// The half discs' walls, 1.0000125 about (±24, -0.005), bulge 1.25e-5 past the ring's sides
+/// y = ±25, past the 1e-5 within which two places are one, so the ring takes that bulge off
+/// (solidcraft#21194) and leaves a flat strip on each side: 32 long, between the corner
+/// cylinders, and 0.01 high, from z = 0 to -0.01. By hand: the outer and inner walls, the two
+/// ends, the half discs, the four corner cylinders and the two strips are 12 faces. Each
+/// corner cylinder has the vertices where it meets y = 25 at z = 0 and -0.01, the half disc's
+/// edge at y = 23, and the two on the pipe's end: 20 vertices. It has 5 edges between them, and
+/// the walls meet along 4 lines at z = 0, the strips' lower 2, and 4 arcs on the ends: 30 edges.
+/// The strips' area holds within the edge tolerance over the angle the walls cross at, 0.005.
 #[test]
 fn a_symmetric_cut_through_a_half_pipe_is_the_same_for_every_length_past_it() {
     all_fixes();
@@ -6124,7 +6137,32 @@ fn a_symmetric_cut_through_a_half_pipe_is_the_same_for_every_length_past_it() {
         let report = cut.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "h {h}: {}", report.text);
         assert_eq!(cut.solid_count().unwrap(), 1, "h {h}");
-        assert_eq!(cut.counts().unwrap(), [10, 28, 20], "h {h}");
+        assert_eq!(cut.counts().unwrap(), [12, 30, 20], "h {h}");
+        let (record, order) = cut.to_record().unwrap();
+        let strips: f64 = (0..record.faces.len())
+            .filter(|&f| {
+                let on_side = |p: &[f64; 3]| (p[1].abs() - 25.0).abs() < 1e-9;
+                match &record.faces[f].surface {
+                    Surface::Plane {
+                        origin,
+                        u_axis,
+                        v_axis,
+                    } => on_side(origin) && u_axis[1] == 0.0 && v_axis[1] == 0.0,
+                    Surface::PlaneThrough {
+                        origin,
+                        u_point,
+                        v_point,
+                    } => [origin, u_point, v_point].into_iter().all(on_side),
+                    _ => false,
+                }
+            })
+            .map(|f| cut.face_area(&order, f, 1e-10).unwrap())
+            .sum();
+        let slack = 2.0 * 32.0 * 2.0 * 1e-5 / 0.005;
+        assert!(
+            (strips - 2.0 * 32.0 * 0.01).abs() <= slack,
+            "h {h}: {strips}"
+        );
         assert!(
             near(volume(&cut), 10_015.883_451_427),
             "h {h}: {}",
