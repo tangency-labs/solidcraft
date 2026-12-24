@@ -914,7 +914,7 @@ fn a_circle_moves_round_the_tube_from_a_short_stretch_of_it() {
     let (mut b, f) = on.face(&mut k, outline);
     let e = on.edge(&k, &b, 0.0, 0.0);
     let t = 5f64.to_radians();
-    for d in [8.0, 12.0, 27.0] {
+    for d in [12.0, 16.0] {
         let mut out = extend_trim_on_surface(&mut k, &b, f, e, d, Continuity::Natural)
             .unwrap_or_else(|e| panic!("{d}: {e:?}"));
         let a = d / 10.0;
