@@ -82,8 +82,9 @@ pub enum ChamferSide {
 pub struct FirstFace {
     /// The direction, in the body's coordinates. `None`: their +Z, and where the two faces lean
     /// alike but for rounding, rounding says which. One that is given was carried there from
-    /// another frame, so leans that differ by rounding alone count as alike, and the edge's first
-    /// face takes the size.
+    /// another frame, so leans that differ by rounding alone count as alike, and on a body sewn
+    /// from two surfaces the one sewn first takes the size (the one the rest of the seam has, on a
+    /// seam across several faces), however the two were drawn.
     pub along: Option<Vec3>,
     /// The other face instead, also where the two lean alike.
     pub flip: bool,

@@ -1054,10 +1054,16 @@ pub fn sewn_seams(sewn: &Body) -> Result<Vec<Vec<usize>>> {
             seam_edges.push(e);
         }
     }
-    // Edges that share a vertex are one seam: union-find over the seam edges by their vertices.
-    let mut up: Vec<usize> = (0..seam_edges.len()).collect();
+    Ok(joined_at_vertices(r, &seam_edges))
+}
+
+/// `edges` of `r` in chains: edges that share a vertex, directly or through other such edges, are
+/// one, by a union-find over them; the chains in the order of their first edge, each in `edges`'
+/// order.
+pub(crate) fn joined_at_vertices(r: &Brep, edges: &[usize]) -> Vec<Vec<usize>> {
+    let mut up: Vec<usize> = (0..edges.len()).collect();
     let mut at_vertex: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
-    for (i, &e) in seam_edges.iter().enumerate() {
+    for (i, &e) in edges.iter().enumerate() {
         let Some(edge) = r.edges.get(e) else { continue };
         for v in edge.vertices {
             match at_vertex.get(&v).copied() {
@@ -1068,21 +1074,21 @@ pub fn sewn_seams(sewn: &Body) -> Result<Vec<Vec<usize>>> {
             }
         }
     }
-    // A seam's root is its smallest index (each union keeps the smaller root), so walking the
-    // edges in order meets each seam's first edge first.
-    let mut seams: Vec<Vec<usize>> = Vec::new();
-    let mut seam_of_root: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    for (i, &e) in seam_edges.iter().enumerate() {
+    // A chain's root is its smallest index (each union keeps the smaller root), so walking the
+    // edges in order meets each chain's first edge first.
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    let mut chain_of_root: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for (i, &e) in edges.iter().enumerate() {
         let k = root(&mut up, i);
-        match seam_of_root.get(&k).and_then(|&s| seams.get_mut(s)) {
-            Some(seam) => seam.push(e),
+        match chain_of_root.get(&k).and_then(|&s| chains.get_mut(s)) {
+            Some(chain) => chain.push(e),
             None => {
-                seam_of_root.insert(k, seams.len());
-                seams.push(vec![e]);
+                chain_of_root.insert(k, chains.len());
+                chains.push(vec![e]);
             }
         }
     }
-    Ok(seams)
+    chains
 }
 
 /// `rounds` (faces of `body`) in groups that share edges, each group in face order, the groups

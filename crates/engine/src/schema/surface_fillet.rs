@@ -189,8 +189,10 @@ pub struct SurfaceChamferParams {
     /// several seams, chosen at each seam on its own, so it may be `a` at one and `b` at
     /// another; a seam across several faces whose edges would not all choose the same surface is
     /// refused. Which way a surface's normal points is the way it was made or sewn. True: the face
-    /// pointing most downward (-Z). Where both lean alike, the seam's first face takes it, and with
-    /// true the other: true always swaps the two. No
+    /// pointing most downward (-Z). Where both lean alike in a tilted part, `a` is the reference, so
+    /// there the order of the two decides (with a solid the surface is, in either order; on a seam
+    /// across several faces, the one its other edges have); in a part that is not tilted, the seam's
+    /// first face is. True always swaps the two. No
     /// effect on an equal bevel (`distance` alone). It does not change what `a`, `b` or `trim`
     /// first mean.
     #[serde(default)]

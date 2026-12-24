@@ -171,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_CHAMFER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, in either order, a point [x,y,z] mm on each face: each a surface body of any number of faces, or one of them a solid body, whose face at the point the bevel runs on, as surface.fillet; not both solids; the points pick the side of the other surface or face that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, along the design's +Z when the chamfer is made (tilting its part afterwards, or editing it with both surfaces picked where they were, does not choose again), whichever of a and b it is, chosen at each seam on its own where there are several, so it may be a at one and b at another; a seam across several faces whose edges would not all choose the same surface is refused (distance alone builds it); a surface's normal points the way it was made or sewn; true: the one pointing most downward, -Z; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body; with a solid, both and first alike cut back only the surface, and the solid is never changed); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own bevel under the same trim (none: one new body per bevel, as surface.fillet); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece, as surface.fillet. One undo step; nothing is made if they don't meet, or the bevel does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, in either order, a point [x,y,z] mm on each face: each a surface body of any number of faces, or one of them a solid body, whose face at the point the bevel runs on, as surface.fillet; not both solids; the points pick the side of the other surface or face that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, along the design's +Z when the chamfer is made (tilting its part afterwards, or editing it with both surfaces picked where they were, does not choose again), whichever of a and b it is, chosen at each seam on its own where there are several, so it may be a at one and b at another; a seam across several faces whose edges would not all choose the same surface is refused (distance alone builds it); a surface's normal points the way it was made or sewn; where both point upward alike in a tilted part, a is the reference, or the surface with a solid; true: the one pointing most downward, -Z, always the other of the two; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body; with a solid, both and first alike cut back only the surface, and the solid is never changed); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own bevel under the same trim (none: one new body per bevel, as surface.fillet); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece, as surface.fillet. One undo step; nothing is made if they don't meet, or the bevel does not fit", feature_common_doc!())),
 ];
 
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3296,10 +3296,9 @@ mod tests {
 
     /// #38421, near and at a tie. The floor and the wall tipped by -t lean cos t and sin t up: at 44
     /// degrees the floor more, at 46 the wall. At 45 they lean alike but for the last digits, which
-    /// differ with how the part was drawn and tilted: in each picking order the same surface is taken
+    /// differ with how the part was drawn and tilted: the surface picked first has the first distance
     /// each time, opened again, edited, picked again, undone, with its steps in another part and
-    /// then in the root, and `flip` takes the other. Which of the two it is, the seam's first face, is
-    /// the kernel's to say, and may go with the picking order.
+    /// then in the root, and with `flip` the other has it.
     #[test]
     fn a_two_sided_surface_chamfer_near_a_tie_in_a_tilted_part_is_steady() {
         let chamfer = |first: &str, shown: f64, flip: bool| {
@@ -3320,15 +3319,13 @@ mod tests {
         }
         let ties: [(f64, &[f64]); 5] = [(0.0, &[-45.0]), (0.0, &[-20.0, -25.0]), (-15.0, &[-30.0]), (30.0, &[-75.0]), (-80.0, &[17.0, 18.0])];
         for first in ["Floor", "Wall"] {
-            let mut taken = std::collections::BTreeSet::new();
             for (drawn, tilts) in ties {
                 for flip in [false, true] {
                     let what = format!("drawn at {drawn}, tilted by {tilts:?}, {first} first, flip {flip}");
-                    // Each as it would be without `flip`.
-                    let mut see = |s: &Session, when: &str| {
-                        let reference = floor_under_wall_reference(s, &format!("{what}, {when}"), first);
-                        taken.insert(if (reference == "Floor") != flip { "Floor" } else { "Wall" });
-                        assert_eq!(taken.len(), 1, "{what}, {when}: {reference}");
+                    let want = if (first == "Floor") != flip { "Floor" } else { "Wall" };
+                    let see = |s: &Session, when: &str| {
+                        let what = format!("{what}, {when}");
+                        assert_eq!(floor_under_wall_reference(s, &what, first), want, "{what}");
                     };
                     let mut s = floor_and_wall_in_a_tilted_part(drawn, tilts);
                     let mut p = chamfer(first, -45.0, flip);
@@ -3408,10 +3405,11 @@ mod tests {
     /// wall over it, both in a part tilted by -90 degrees. Sewn to the wall, whose normal is level,
     /// the box's top face points down, so the wall has the 3 along it, as where nothing is tilted:
     /// it keeps 40 x 17 over a bevel 3 up it and 1.5 along the box. The part's own +Z took the box.
+    /// Shown tipped by 45 degrees the two lean alike, and the wall, the surface, has the 3 again.
     #[test]
     fn a_two_sided_surface_chamfer_on_a_solid_in_a_tilted_part_takes_up_from_the_design() {
-        for solid_first in [false, true] {
-            let what = format!("solid first {solid_first}");
+        for (solid_first, shown) in [(false, 0.0), (true, 0.0), (false, 45.0), (true, 45.0)] {
+            let what = format!("solid first {solid_first}, shown tipped by {shown}");
             let mut s = Session::default();
             run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
             run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 30, "corner": [0, 0, 0], "body_name": "Box"}));
@@ -3420,11 +3418,16 @@ mod tests {
             run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
             run(&mut s, "sketch.finish", json!({}));
             run(&mut s, "surface.patch", json!({"sketch": "W", "body_name": "Wall"}));
-            tilt(&mut s, "Part", -90.0);
-            let (wall, top) = (json!({"body": "Wall", "point": [20, 15, 4]}), json!({"body": "Box", "point": [20, 27, 0]}));
+            tilt(&mut s, "Part", shown - 90.0);
+            let pick = |body: &str, p: [f64; 3]| json!({"body": body, "point": tipped(p, shown)});
+            let (wall, top) = (pick("Wall", [20.0, 15.0, 4.0]), pick("Box", [20.0, 27.0, 0.0]));
             let (a, b) = if solid_first { (top, wall) } else { (wall, top) };
             run(&mut s, "surface.chamfer", json!({"a": a, "b": b, "distance": 3, "distance2": 1.5, "trim": "first"}));
-            shown_with(&s, &what, "Wall", 680.0 + 40.0 * 3f64.det_hypot(1.5), [0.0, 15.0, 0.0], [40.0, 16.5, 20.0]);
+            let (got, want) = (area(&s, "Wall"), 680.0 + 40.0 * 3f64.det_hypot(1.5));
+            assert!((got - want).abs() < 1e-3, "{what}: {got}, not {want}");
+            if shown == 0.0 {
+                shown_with(&s, &what, "Wall", want, [0.0, 15.0, 0.0], [40.0, 16.5, 20.0]);
+            }
             assert!((volume(&s, "Box") - 12000.0).abs() < 1e-6, "{what}: the box is not changed");
         }
     }
@@ -3568,12 +3571,13 @@ mod tests {
         }
     }
 
-    /// A design file can hold any `up` (#38421). One of any length says the same as the unit one; one
-    /// that is no direction fails its step with a message, and an edit that leaves both surfaces
-    /// picked where they were takes the design's. In a part tilted 90 degrees the design's +Z is the
-    /// part's +Y.
+    /// A design file can hold any `up` made of numbers a design holds, 1e9 at most in size (#38421): a
+    /// larger one refuses the file, as anywhere in it. One of any other length says the same as the
+    /// unit one; one that is no direction fails its step with a message, and an edit that leaves both
+    /// surfaces picked where they were takes the design's. In a part tilted 90 degrees the design's
+    /// +Z is the part's +Y.
     #[test]
-    fn a_surface_chamfers_saved_up_can_be_anything() {
+    fn a_surface_chamfers_saved_up_can_have_any_length() {
         let mut s = floor_and_wall_in_a_tilted_part(-90.0, &[90.0]);
         let mut p = floor_under_wall_chamfer("Floor", 0.0);
         p["distance2"] = json!(1.5);
@@ -3584,9 +3588,12 @@ mod tests {
             let feature = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == json!(id)).unwrap();
             assert!(feature["up"].is_array(), "{feature}");
             feature["up"] = up;
-            Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap())
+            solidcraft_doc::Document::from_json(&design.to_string())
         };
-        for up in [json!([0, 1, 0]), json!([0, 1e300, 0]), json!([0, 1e-300, 0])] {
+        let refused = with(json!([0, 1e300, 0])).err().expect("a number no design holds").to_string();
+        assert!(refused.contains("is out of range"), "{refused}");
+        let with = |up: Value| Session::new(with(up).unwrap());
+        for up in [json!([0, 1, 0]), json!([0, solidcraft_doc::format::MAX_REAL, 0]), json!([0, 1e-300, 0])] {
             assert_eq!(floor_under_wall_reference(&with(up.clone()), &up.to_string(), "Floor"), "Floor", "{up}");
         }
         for (cmd, edit) in [
