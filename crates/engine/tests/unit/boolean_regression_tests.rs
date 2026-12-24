@@ -201,6 +201,101 @@ fn ordinary_round_features_far_from_the_origin_still_build() {
     }
 }
 
+/// #32254: half a disc of radius r = 15, its straight side `gap` from an axis, turned a full turn
+/// about it. The half disc's area is pi r^2 / 2 and its centroid lies gap + 4 r / (3 pi) from the
+/// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At
+/// (100000, -200000, 50000) the 0.00002 row was refused by the check (SmFace tests 29, 31 and
+/// 36 on the wall round the axis); the others built. At (25000, 0, 0) the 0.00002 row is the
+/// other way round: its wall fails "Face crosses Seam" as the cylinder written, and passes as
+/// the cylinder the reader finds in its NURBS form.
+#[test]
+fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
+    let r = 15.0;
+    for at in [[0.0; 3], [1000.0; 3], [25000.0, 0.0, 0.0], [100000.0, -200000.0, 50000.0]] {
+        for gap in [0.00002, 0.00003, 0.0001] {
+            let script = json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
+                {"command": "sketch.arc.center_point", "params": {"center": [gap, -r], "start": [gap, -2.0 * r], "end": [gap, 0.0]}},
+                {"command": "sketch.line", "params": {"points": [[gap, 0.0], [gap, -2.0 * r]]}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.revolve", "params": {"sketch": "sk0", "axis": {"origin": at, "dir": [0.0, 0.0, 1.0]}, "angle": "360.0 deg", "operation": "new", "name": "A", "body_name": "A"}}
+            ]});
+            let s = replay(&script.to_string());
+            let state = s.model.state();
+            let body = &state.body("A").unwrap().body;
+            assert!(body.validity().is_empty(), "gap {gap} at {at:?}: {:?}", body.validity());
+            let pi = std::f64::consts::PI;
+            let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - want).abs() <= 1e-10 * want, "gap {gap} at {at:?}: volume {got}, want {want}");
+        }
+    }
+}
+
+/// #32254: a hole of radius r = 0.0001 through a 6 x 6 x 6.8 box at (4997, 29997, 0), far from
+/// the origin. Its volume is 6 x 6 x 6.8 - pi r^2 x 6.8 = 244.8 - pi x 1e-8 x 6.8. The check
+/// refused it ("Edge/Surface gap" of 0.000015) while the reader ran its seam tests on the body it
+/// returned instead of on a copy.
+#[test]
+fn a_very_thin_hole_far_from_the_origin_is_a_checked_solid() {
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"corner": [4997.0, 29997.0, 0.0], "length": 6.0, "width": 6.0, "height": 6.8, "operation": "new", "body_name": "A"}},
+        {"command": "solid.cylinder", "params": {"base": [5000.0, 30000.0, -1.0], "radius": 0.0001, "height": 8.8, "operation": "cut", "targets": ["A"]}}
+    ]});
+    let s = replay(&script.to_string());
+    let state = s.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let want = 244.8 - std::f64::consts::PI * 1e-8 * 6.8;
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    // the hole takes 2.1e-7 away, about ninety times this bound
+    assert!((got - want).abs() <= 1e-11 * want, "volume {got}, want {want}");
+}
+
+/// `half-disc-revolve-far-refused-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// half disc above, r = 15 and 0.00002 from its axis at (100000, -200000, 50000), with the
+/// revolve refused, so the file holds the step and no body. It builds when opened, with the
+/// volume 4 pi r^3 / 3 + pi^2 r^2 gap.
+#[test]
+fn a_half_disc_revolve_refused_by_0_69_0_builds_when_opened() {
+    let (r, gap, pi) = (15.0, 0.00002, std::f64::consts::PI);
+    let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-disc-revolve-far-refused-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    opened.settle_recheck(true);
+    let got = volume(&opened, "A");
+    assert!((got - want).abs() <= 1e-9 * want, "volume {got}, want {want}");
+    let state = opened.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// `thin-wall-revolve-far-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a
+/// rectangle from r = 0.0005 to R = 5.0005 and h = 6.8 high, turned a full turn about an axis at
+/// x = 100000. Its volume is pi (R^2 - r^2) h = pi (R - r) (R + r) h = pi 5 x 5.001 x 6.8.
+/// The wall round the axis passes the check as its NURBS form, not as the cylinder written, so
+/// reading it as that cylinder refused the design when it was rebuilt (#32254).
+#[test]
+fn a_thin_wall_far_from_the_origin_saved_by_0_69_0_rebuilds() {
+    let want = std::f64::consts::PI * 5.0 * 5.001 * 6.8;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thin-wall-revolve-far-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let checked = |s: &Session, what: &str| {
+        let got = volume(s, "A");
+        assert!((got - want).abs() <= 1e-9 * want, "{what}: volume {got}, want {want}");
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    };
+    checked(&opened, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same wall: {said:?}");
+    checked(&opened, "rebuilt");
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on
@@ -7789,6 +7884,71 @@ fn feature_body_selection_split_tool_body_features() {
     let saved = serde_json::to_string(&*s.doc).unwrap();
     let loaded = solidcraft_doc::format::read(&saved).unwrap();
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
+}
+
+/// #35136: a tool whose corner C stands a hair above the part's top face z = 0, where the
+/// tool's end face cuts it. Toward +y the tool's top falls 1e-3 per unit from C; toward -y it
+/// is an arc of radius 9.9 that falls 2e-3 per unit there. With C 1e-7 up, the arc crosses the
+/// top face 5e-5 from C: more than the vertices' tolerance of 1e-5, less than the 1e-4 within
+/// which the boolean makes the two points one vertex, so the end face's line has no piece of
+/// its own between them. Kept as one, it made the cut refused. The heights go from just
+/// below the face to past the intersection tolerance of 2e-5. The volume is the closed
+/// form's within that tolerance over the cut's length times the part's width, on the two
+/// edges C's walls cross the top face in.
+#[test]
+fn a_cut_whose_tool_corner_is_a_hair_above_the_face_it_ends_in_builds() {
+    const LENGTH: f64 = 14.4;
+    const WIDTH: f64 = 0.301;
+    const HEIGHT: f64 = 3.0;
+    const CUT: f64 = 7.0;
+    const YC: f64 = 0.17003;
+    const STEEP: f64 = 2e-3;
+    const RADIUS: f64 = 9.9;
+    // the arc's centre from C, and its area under z = 0 from y = 0 to where it crosses it
+    let unit = 1.0_f64.det_hypot(STEEP);
+    let (cy, dz) = (YC + RADIUS * STEEP / unit, -RADIUS / unit);
+    let expected = |h: f64, fall: f64| {
+        let cz = h + dz;
+        let crossing = YC.min(cy - (RADIUS * RADIUS - cz * cz).sqrt());
+        let half_disc = |u: f64| (u * (RADIUS * RADIUS - u * u).sqrt() + RADIUS * RADIUS * (u / RADIUS).det_asin()) / 2.0;
+        let under_arc = -(cz * crossing + half_disc(crossing - cy) - half_disc(-cy));
+        let under_line = |y: f64| fall / 2.0 * (y - YC) * (y - YC) - h * (y - YC);
+        let line_crossing = YC.max(YC + h / fall);
+        let under_line = if line_crossing < WIDTH { under_line(WIDTH) - under_line(line_crossing) } else { 0.0 };
+        LENGTH * WIDTH * HEIGHT - CUT * (WIDTH * HEIGHT - under_arc - under_line)
+    };
+    assert!((expected(1e-7, 1e-3) - 6.683042).abs() < 1e-6, "{}", expected(1e-7, 1e-3));
+    let mut wrong = Vec::new();
+    let heights = [0.0, 1e-9, -1e-9, 1e-8, 5e-8, 1e-7, 2e-7, 3e-7, 5e-7, 1e-6, 3e-6, 1e-5, 1.5e-5, 1.9e-5, 3e-5, 1e-4];
+    // and the other wall's crossing 2.5e-5 past C
+    for (h, fall) in heights.map(|h| (h, 1e-3)).into_iter().chain([(5e-7, 2e-2)]) {
+        let mut s = crate::session();
+        // the section with C at 1e-7, moved to C at h
+        let at = |y: f64, z: f64| [y, z - 1e-7 + h];
+        let (corner, end) = (at(YC, 1e-7), at(-0.6238739848427551, -0.033476875030983066));
+        let mut built = Ok(());
+        for (command, params) in [
+            (
+                "solid.box",
+                json!({"corner": [0, 0, -HEIGHT], "length": LENGTH, "width": WIDTH, "height": HEIGHT, "operation": "new", "body_name": "A"}),
+            ),
+            ("sketch.create", json!({"plane": {"origin": [-13.6, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "T"})),
+            ("sketch.line", json!({"points": [end, [end[0], -3.5], [0.8, -3.5], at(0.8, 1e-7 - fall * (0.8 - YC)), corner]})),
+            ("sketch.arc.three_point", json!({"start": corner, "through": at(-0.2272580005204009, -0.008769980318987791), "end": end})),
+            ("solid.extrude", json!({"sketch": "T", "distance": 13.6 + CUT, "operation": "cut", "targets": ["A"]})),
+        ] {
+            built = built.and_then(|()| s.execute(command, &params).map(drop));
+        }
+        if let Err(e) = built {
+            wrong.push(format!("C at {h:e}, falling {fall}: {e}"));
+            continue;
+        }
+        let (got, want) = (volume(&s, "A"), expected(h, fall));
+        if (got - want).abs() > 2.0 * 2e-5 * WIDTH * CUT {
+            wrong.push(format!("C at {h:e}, falling {fall}: {got} mm³, the closed form gives {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// #29630: a cylinder along X whose lowest line passes within 0.0001 mm of a triangular prism's

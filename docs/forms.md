@@ -139,6 +139,49 @@ cap. Bridge also requires a Form without retired cap faces. Scripts can use
 `fill_mode: "new_cap"` or `tool: "delete_faces"` with the cap face ID in
 `form.prototype.topology`.
 
+Bridge joins two openings of one Form with rows of four-sided faces. Select
+an edge or a point on each opening. **Segments** (1 to 64) is the number of
+rows across the gap. One row adds no points. Each further row adds a ring
+with as many points as the opening that has fewer. A ring point lies on a
+curve from a point of one opening to its partner on the other. The curve
+leaves each opening in the direction in which the Form's faces reach it, so
+several rows carry both shapes on across the gap instead of joining them by
+straight lines. Where no face edge gives that direction, that end leaves
+along the straight line. The rings sit at equal parameter steps along each
+curve, which makes the rows about equally wide.
+
+**Blend** (0 to 1, 1 by default) sets how far the curves follow the faces. 0
+puts the rings on straight lines between the openings. Lower it where the
+curve has no room: an opening in a wall, bridged square to the wall, is
+left along the wall towards the middle of the opening, so at blend 1 the
+rings there are narrower than the opening, by up to 15 % of the strand's
+length on each side for one such opening, and by up to 25 % in the middle
+when both openings are of this kind. Two such openings that face each other across a gap of
+more than about four times their half width make the middle ring cross
+itself; the preview shows it, and Bridge does not refuse it.
+
+The two openings may have different numbers of points when both numbers are
+even or both are odd. The extra points are spread evenly around the opening
+that has more: some faces there take two of its edges and one point of the
+other side, and every face still has four sides. With several rows these
+faces lie in the row beside the larger opening. An even and an odd number
+are refused, because one face would need three sides; add or delete a point
+first.
+
+**Twist** turns the pairing by whole points. 0 pairs the points so that the
+total distance between partners is smallest. 1 moves every pair one point on
+around the openings, -1 the other way; the positive direction is the one the
+faces run around the opening that holds the lowest point number. Bridge
+cannot reverse the direction in which the two openings are paired, because
+the faces' orientation fixes it.
+
+Bridge keeps the points and creases of both openings, gives the new edges no
+creases, leaves frozen points frozen and is one Undo step. Apply keeps it,
+Cancel restores the Form. On a refined Form it first converts local
+refinement into regular quads. Scripts pass `segments`, `offset` and `blend`
+with `tool: "bridge"` in `form.prototype.topology`; without them Bridge
+makes one row between the nearest points.
+
 On a refined Form, select the faces of one four-sided interior region and
 choose **Erase and Fill**. Apply replaces that region with a new cap over the
 exposed rim in one Undo step. Other openings and caps keep their state.
@@ -648,6 +691,10 @@ an active Form for export does not finish or mutate the live editor.
   Extrusion retains the matched opening; a candidate that fails the requested
   continuity checks leaves the previous Form intact. Unsupported combinations
   report an error instead of changing the source.
+- Bridge cannot reverse the direction in which two openings are paired or
+  follow a guide curve, and refuses an even and an odd number of points. With
+  several rows it does not check that the rings have room: lower Blend where
+  they cross.
 - Mixed-depth whole-loop insertion follows stations on the subdivision grid.
   Off-grid cuts, some chart-corner transitions, dissolved seams and trim walls
   require additional topology support. Mirrored strips must use compatible
