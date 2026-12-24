@@ -5,8 +5,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{make_box, shell, Body, BooleanOp, CheckLevel};
+use solidcore_record::brep::Surface;
 
 /// A box: its lowest corner and its sizes.
 type Block = ([f64; 3], [f64; 3]);
@@ -382,4 +384,168 @@ fn a_wall_short_over_a_part_of_its_height_keeps_the_wall_beside_it() {
             );
         }
     }
+}
+
+/// A 30 x 24 x 20 block with three turned slots of tangency-labs/solidcraft#38871 and what is left
+/// of it with walls of 2 mm, its hollow running `past` that far out of the block at the left, front,
+/// right, back and bottom where a face is open there.
+fn three_slots(slots: &[([[f64; 2]; 4], f64, f64); 3], past: [f64; 5]) -> (Body, Body) {
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let wall = 2.0;
+    let [left, front, right, back, bottom] = past;
+    let mut body = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+    let (low, high) = (
+        [wall - left, wall - front, wall - bottom],
+        [28.0 + right, 22.0 + back, 18.0],
+    );
+    let size = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
+    let mut hollow = make_box(low, size).unwrap();
+    for (slot, z, h) in slots {
+        body = less(body, prism(slot, *z, *h));
+        let moved = prism(&moved_in(slot, -wall), z - wall, h + 2.0 * wall);
+        hollow = less(hollow, moved);
+    }
+    // what the open sides let run out of the block is none of its hollow
+    let block = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+    let hollow = boolean(hollow, block, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    (body, hollow)
+}
+
+/// Two and three open faces that share an edge: the rim has an edge along the one they share, as
+/// long as the wall is thick and beginning on a wall. That is no edge of the hollow, and the wall
+/// is not too thin there. The bottom and the right side of the first block came out right and were
+/// then refused; what is left is the block less its hollow, which runs out through the open faces.
+#[test]
+fn open_faces_that_meet_leave_no_thin_wall_at_the_edge_they_share() {
+    let slots = [
+        (
+            [
+                [26.262_543, 1.783_224],
+                [35.492_117, 1.783_224],
+                [35.492_117, 21.898_998],
+                [26.262_543, 21.898_998],
+            ],
+            9.0,
+            3.0,
+        ),
+        (
+            [
+                [17.252_517_928_357_15, 12.893_362_451_523_97],
+                [35.870_067_261_590_76, 2.466_012_811_406_576_7],
+                [40.834_574_071_642_85, 11.329_909_548_476_03],
+                [22.217_024_738_409_23, 21.757_259_188_593_423],
+            ],
+            9.0,
+            3.0,
+        ),
+        (
+            [
+                [40.941_330_662_250_294, 5.225_945_669_352_947],
+                [28.543_236_049_303_28, 32.544_204_215_029_21],
+                [21.010_439_337_749_71, 29.125_526_330_647_055],
+                [33.408_533_950_696_72, 1.807_267_784_970_789_2],
+            ],
+            9.0,
+            2.0,
+        ),
+    ];
+    let mut failed = Vec::new();
+    let bottom = [2.0, 2.0, 0.0];
+    for (name, past, open) in [
+        (
+            "bottom and right",
+            [0.0, 0.0, 5.0, 0.0, 5.0],
+            vec![bottom, [30.0, 1.2, 1.2]],
+        ),
+        (
+            "bottom and front",
+            [0.0, 5.0, 0.0, 0.0, 5.0],
+            vec![bottom, [2.0, 0.0, 2.0]],
+        ),
+        (
+            "bottom, front and left",
+            [5.0, 5.0, 0.0, 0.0, 5.0],
+            vec![bottom, [2.0, 0.0, 2.0], [0.0, 2.0, 2.0]],
+        ),
+    ] {
+        let (mut body, hollow) = three_slots(&slots, past);
+        let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+        let order = body.to_record().unwrap().1;
+        let faces: Vec<usize> = open
+            .iter()
+            .map(|at| {
+                body.face_at(&order, *at, 1e-3)
+                    .unwrap()
+                    .expect("a face there")
+            })
+            .collect();
+        let got = shell(&mut body, &order, &faces, -2.0).map(|()| body.volume(1e-10).unwrap());
+        if !got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want) {
+            failed.push(format!("{name}: {got:?}, not {want}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The bottom split at y = 5.28 and only its larger part open. The wall is cut square at the split,
+/// so the hollow behind the open part begins right beside the closed one: the hollow is that of the
+/// closed bottom and, below it, 26 x 16.72 x 2 = 869.44 more. It came out right and was then
+/// refused.
+#[test]
+fn a_wall_cut_square_at_a_split_is_not_too_thin_there() {
+    let slots = [
+        (
+            [
+                [24.708_291, 2.212_681],
+                [34.011_679, 2.212_681],
+                [34.011_679, 21.920_957],
+                [24.708_291, 21.920_957],
+            ],
+            12.39,
+            8.61,
+        ),
+        (
+            [
+                [19.162_343_089_652_335, 12.822_272_185_609_851],
+                [37.185_354_946_075_04, 3.787_900_692_527_299],
+                [41.881_374_910_347_66, 13.156_169_814_390_15],
+                [23.858_363_053_924_965, 22.190_541_307_472_703],
+            ],
+            12.39,
+            8.61,
+        ),
+        (
+            [
+                [41.073_018_492_805_005, 5.289_906_371_462_365],
+                [27.928_608_537_395_224, 32.257_006_455_159_24],
+                [20.732_743_507_194_993, 28.749_569_628_537_635],
+                [33.877_153_462_604_78, 1.782_469_544_840_758_4],
+            ],
+            14.66,
+            6.34,
+        ),
+    ];
+    let (body, hollow) = three_slots(&slots, [0.0; 5]);
+    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap() - 869.44;
+    assert!((want - 5223.5882).abs() < 1e-3, "{want}");
+    let order = body.to_record().unwrap().1;
+    let bottom = body.face_at(&order, [3.0, 3.0, 0.0], 1e-3).unwrap();
+    let cut = Tool {
+        surface: Surface::Plane {
+            origin: [0.0, 5.28, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-10.0, 40.0], [-10.0, 10.0]],
+    };
+    let (split, _) = split_faces(&body, &order, &[bottom.unwrap()], &[cut])
+        .unwrap()
+        .expect("the bottom is split");
+    let got = shelled(&split, [3.0, 23.0, 0.0], 2.0);
+    assert!(
+        got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want),
+        "{got:?}, not {want}"
+    );
 }

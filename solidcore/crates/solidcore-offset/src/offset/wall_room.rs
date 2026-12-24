@@ -31,6 +31,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::offset::offset_executive::reach::smooth_openings;
+use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
@@ -786,7 +787,9 @@ pub(crate) fn opening_lost(
 ///
 /// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
 /// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
-/// the hollow's. `false` where one of them cannot be measured ([`wall_measured`]).
+/// the hollow's. Where the wall is cut square beside an open face ([`Walls`]) the hollow is as
+/// near to the edge it is cut at as it should be. `false` where one of them cannot be measured
+/// ([`wall_measured`]).
 ///
 /// # Errors
 /// Those of the evaluations and closest-point solves but operation failures.
@@ -801,6 +804,114 @@ pub(crate) fn wall_kept(
         wall_measured(k, b, made, open, wall)?,
         Measured::Kept
     ))
+}
+
+/// The faces of a body a shell keeps, to measure its wall from.
+///
+/// Where a kept face runs smoothly into an open one, as at the split of a side of which one part is
+/// open, the wall is cut square there: the cut and the hollow behind the open part begin right
+/// beside the kept part. So a point is not too near such a face where its nearest point on it lies
+/// on the open one.
+struct Walls {
+    /// The faces that run smoothly into no open one.
+    rest: FaceSet,
+    /// Each of the others, with the open faces it runs into.
+    flush: Vec<(FaceSet, FaceSet)>,
+}
+
+impl Walls {
+    /// The faces of `b` but those in `open`; `None` where one of them cannot be measured.
+    fn new(k: &mut Kernel, b: &Brep, open: &[FaceId]) -> Result<Option<Self>> {
+        let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
+        let mut read = b.clone_standing_for_self_keeping_definitions()?;
+        let mut into: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+        for at in smooth_openings(k, &mut read, open, tangency)? {
+            into.entry(at.wall).or_default().insert(at.open);
+        }
+        let mut walls = Self {
+            rest: FaceSet::new(),
+            flush: Vec::new(),
+        };
+        for f in brep_p1::faces(b, None)? {
+            if open.contains(&f) {
+                continue;
+            }
+            let Some(beside) = into.get(&f) else {
+                if !walls.rest.add(k, b, f)? {
+                    return Ok(None);
+                }
+                continue;
+            };
+            let (mut own, mut opens) = (FaceSet::new(), FaceSet::new());
+            if !own.add(k, b, f)? {
+                return Ok(None);
+            }
+            for &o in beside {
+                if !opens.add(k, b, o)? {
+                    return Ok(None);
+                }
+            }
+            walls.flush.push((own, opens));
+        }
+        Ok(Some(walls))
+    }
+
+    /// Whether the point `p` of a hollow is nearer than `room` to one of them; `on` is how near
+    /// to a face a point lies on it.
+    fn too_near(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        room: f64,
+        on: f64,
+    ) -> Result<bool> {
+        if !self.rest.faces.is_empty() && !self.rest.clear_of(k, live, p, room, usize::MAX)? {
+            return Ok(true);
+        }
+        for (own, opens) in &self.flush {
+            let (d, Some(at)) = own.nearest(k, live, p)? else {
+                continue;
+            };
+            if d < room && opens.nearest(k, live, at)?.0 > on {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The first of `points`, all in the hollow of a shell of `b` with the faces `open` open, that is
+/// nearer than `room` to a face it keeps; `on` is how near to a face a point lies on it. `None` is
+/// no claim: a face may not be measurable.
+///
+/// # Errors
+/// Those of the tangency test, the evaluations and closest-point solves but operation failures.
+pub(crate) fn first_too_near(
+    k: &mut Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    points: &[Point3],
+    room: f64,
+    on: f64,
+) -> Result<Option<Point3>> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let Some(walls) = Walls::new(k, b, open)? else {
+        return Ok(None);
+    };
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    for &p in points {
+        k.check_cancelled(OP)?;
+        if walls.too_near(k, &objects, p, room, on)? {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
 }
 
 /// What [`wall_measured`] found of a shell's wall.
@@ -825,12 +936,15 @@ pub(crate) fn wall_measured(
     open: &[FaceId],
     wall: f64,
 ) -> Result<Measured> {
-    let (mut all, mut walls) = (FaceSet::new(), FaceSet::new());
+    let mut all = FaceSet::new();
     for f in brep_p1::faces(b, None)? {
-        if !all.add(k, b, f)? || !open.contains(&f) && !walls.add(k, b, f)? {
+        if !all.add(k, b, f)? {
             return Ok(Measured::Unknown);
         }
     }
+    let Some(walls) = Walls::new(k, b, open)? else {
+        return Ok(Measured::Unknown);
+    };
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
     let query = BrepQuery::of_brep(&read);
     let identity = query.effective_identity();
@@ -860,7 +974,7 @@ pub(crate) fn wall_measured(
         let mut points = edge_points(k, made, f)?;
         points.push(inside);
         for p in points {
-            if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+            if walls.too_near(k, &objects, p, wall - on, on)? {
                 return Ok(Measured::Thin(p));
             }
         }
@@ -874,11 +988,20 @@ pub(crate) fn wall_measured(
     let result_query = BrepQuery::of_brep(&result);
     let result_identity = result_query.effective_identity();
     let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
-    for &f in &walls.faces {
+    for &f in all.faces.iter().filter(|f| !open.contains(f)) {
         for p in edge_points(k, b, f)? {
             k.check_cancelled(OP)?;
             // (a point of an edge the opening shares is a point of the wall like any other)
-            if !hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+            if hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+                continue;
+            }
+            // (beside a square cut the hollow is as near as it should be)
+            let thin = walls.flush.is_empty()
+                || match hollow.nearest(k, &result_objects, p)?.1 {
+                    Some(at) => walls.too_near(k, &objects, at, wall - on, on)?,
+                    None => true,
+                };
+            if thin {
                 return Ok(Measured::Thin(p));
             }
         }

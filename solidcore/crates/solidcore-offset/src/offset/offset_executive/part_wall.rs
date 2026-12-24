@@ -291,16 +291,11 @@ pub(super) fn too_near(
         }
     }
     let hollow = hollow_points(k, b, made, tried)?;
-    let walls: Vec<FaceId> = bp1::faces(b, None)?
-        .into_iter()
-        .filter(|f| !open.contains(f))
-        .collect();
-    for (p, near) in hollow.iter().zip(distances(k, b, &walls, &hollow)?) {
-        if near.is_some_and(|near| near < d - slack) {
-            return Ok(Some(*p));
-        }
+    if let Some(at) = wall_room::first_too_near(k, b, open, &hollow, d - slack, slack)? {
+        return Ok(Some(at));
     }
-    if let Some(at) = edges_too_near(k, b, made, &walls, d - slack)? {
+    let beside = edges_too_near(k, b, made, open, d - slack)?;
+    if let Some(at) = wall_room::first_too_near(k, b, open, &beside, d - slack, slack)? {
         return Ok(Some(at));
     }
     Ok(match wall_room::wall_measured(k, b, made, open, d)? {
@@ -309,23 +304,18 @@ pub(super) fn too_near(
     })
 }
 
-/// How far each of `points` is from the nearest of the faces `walls` of `b`, `None` where that is
-/// not found.
-fn distances(
-    k: &mut Kernel,
-    b: &Brep,
-    walls: &[FaceId],
-    points: &[Point3],
-) -> Result<Vec<Option<f64>>> {
+/// How far each of `points` is from the nearest face of `b`, `None` where that is not found.
+fn distances(k: &mut Kernel, b: &Brep, points: &[Point3]) -> Result<Vec<Option<f64>>> {
     if points.is_empty() {
         return Ok(Vec::new());
     }
     let mut body = b.clone_standing_for_self()?;
+    let faces = bp1::faces(b, None)?;
     let near = ignored(closest_to_points(
         k,
         &mut body,
         BrepId::from_index(0),
-        walls,
+        &faces,
         points,
     ))?;
     near.unwrap_or_default()
@@ -334,33 +324,39 @@ fn distances(
         .collect()
 }
 
-/// A point of a straight edge of `made` off the faces `walls` of `b` that a straight edge of
-/// these passes nearer than `room`. Where two edges pass each other the nearest points lie
-/// inside both, and neither edge's ends or quarters need be near the other body
+/// The points of the straight edges of `made`'s hollow, those off the faces of `b`, that a straight
+/// edge of a face not in `open` passes nearer than `room`. Where two edges pass each other the
+/// nearest points lie inside both, and neither edge's ends or quarters need be near the other body
 /// ([`wall_room::wall_measured`] measures those).
 fn edges_too_near(
     k: &mut Kernel,
     b: &Brep,
     made: &Brep,
-    walls: &[FaceId],
+    open: &[FaceId],
     room: f64,
-) -> Result<Option<Point3>> {
+) -> Result<Vec<Point3>> {
     let mut ribs = Vec::new();
     for e in bp1::edges(made, None)? {
         ribs.extend(line_trim(made, e)?.map(|[(p, _), (q, _)]| [p, q]));
     }
     let middles: Vec<Point3> = ribs.iter().map(|[p, q]| (*p + *q) * 0.5).collect();
-    let near = distances(k, b, walls, &middles)?;
+    let near = distances(k, b, &middles)?;
     let on = CLEAR * b.tolerance().max(made.tolerance());
     let mut rims = Vec::new();
-    for &f in walls {
+    for f in bp1::faces(b, None)? {
+        if open.contains(&f) {
+            continue;
+        }
         for e in face_edges(b, f)? {
             rims.extend(line_trim(b, e)?.map(|[(p, _), (q, _)]| [p, q]));
         }
     }
+    let mut found = Vec::new();
     for ([p, q], near) in ribs.into_iter().zip(near) {
         k.check_cancelled(OP)?;
-        // (an edge on a wall bounds the body, not its hollow)
+        // (an edge on a face of the body, a wall's or an opening's rim, does not bound the hollow
+        // alone: where two open faces meet, the rim's edge along both is as short as the wall is
+        // thick and begins on a wall)
         if near.is_none_or(|near| near <= on) {
             continue;
         }
@@ -369,11 +365,11 @@ fn edges_too_near(
                 continue;
             };
             if hits.count > 0 && hits.distances[0] < room {
-                return Ok(Some(p + (q - p) * hits.params1[0]));
+                found.push(p + (q - p) * hits.params1[0]);
             }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// Those of `points` that lie in the material of `b` and in none of `made`'s.
