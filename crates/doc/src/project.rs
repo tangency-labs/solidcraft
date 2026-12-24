@@ -3011,13 +3011,15 @@ fn joined_splines(pieces: &[LinkGeom]) -> Option<LinkGeom> {
 }
 
 /// A vertex found by its persistent name: vertex `index` of `body` at its evaluated point `at`.
-fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize, at: Vec3, in_space: bool) -> Result<Resolved> {
+/// No `index` for a saved vertex that is now a point inside a whole edge
+/// ([`crate::name_lookup::vertex_inside_whole_edge`]).
+fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: Option<usize>, at: Vec3, in_space: bool) -> Result<Resolved> {
     if !at.is_finite() {
         return Err(lost("named projection vertex"));
     }
     let (mut wires, mut exact) = (Vec::new(), Vec::new());
     let geom = include_point(plane, kind, at, in_space, &mut wires, &mut exact);
-    Ok(Resolved { geom, wires, exact, source: LinkSource::Vertex { body: body.into(), at }, vertex_index: Some(index), ..Default::default() })
+    Ok(Resolved { geom, wires, exact, source: LinkSource::Vertex { body: body.into(), at }, vertex_index: index, ..Default::default() })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3368,27 +3370,36 @@ fn wire_ids(sk: &Sketch, link: &str) -> Vec<String> {
     sk.link_wires(link).into_iter().filter_map(|i| sk.wires.get(i)).map(|w| w.id.clone()).collect()
 }
 
-/// What an offset curve read again as `r` no longer gives: the 3D curves the link had (`before`)
-/// and has no more (`now`), and why the offset does not run on where carrying it on failed, as
-/// the command that makes one says.
-fn offset_shortfall(before: &[String], now: &[String], r: &Resolved, doc: &Document) -> Vec<String> {
+/// What an offset curve of sketch `sk` read again as `r` no longer gives: the 3D curves the link had
+/// (`before`) and has no more (`now`), and why the offset does not run on where carrying it on
+/// failed, as the command that makes one says.
+fn offset_shortfall(sk: &Sketch, before: &[String], now: &[String], r: &Resolved, doc: &Document) -> Vec<String> {
     let of = r.source.describe_with(&|id| doc.feature_label(id));
-    let lost = curves_gone(&of, before, now);
+    let lost = curves_gone(sk, &of, before, now);
     lost.into_iter().chain(r.notes.iter().map(|note| format!("{of}: {note}"))).collect()
 }
 
-/// What says that a link of the source `of` had the 3D curves `before` and has no longer all of them
-/// (`now`), by their ids; none where it has.
-pub fn curves_gone(of: &str, before: &[String], now: &[String]) -> Option<String> {
+/// What says that a link of the source `of` in sketch `sk` had the 3D curves `before` and has no longer
+/// all of them (`now`), by their ids, and which 3D blends were made on those that went and so follow
+/// their curves no more; none where it has all.
+pub fn curves_gone(sk: &Sketch, of: &str, before: &[String], now: &[String]) -> Option<String> {
     /// The most curves named; the rest are counted.
     const NAMED: usize = 5;
     let now: std::collections::BTreeSet<&String> = now.iter().collect();
-    let gone: Vec<&str> = before.iter().filter(|w| !now.contains(w)).map(String::as_str).collect();
+    let gone: Vec<String> = before.iter().filter(|w| !now.contains(w)).cloned().collect();
+    let named = |ids: &[String]| {
+        let named = ids.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+        let more = ids.len().saturating_sub(NAMED);
+        if more > 0 { format!("{named} and {more} more") } else { named }
+    };
     (!gone.is_empty()).then(|| {
-        let more = gone.len().saturating_sub(NAMED);
-        let named = gone.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
-        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-        format!("{of} no longer gives the 3D curve{} {named}{more}", if gone.len() == 1 { "" } else { "s" })
+        let blends = sk.blends_on(&gone);
+        let left = match blends.len() {
+            0 => String::new(),
+            1 => format!("; the 3D blend {} no longer follows its curves", named(&blends)),
+            _ => format!("; the 3D blends {} no longer follow their curves", named(&blends)),
+        };
+        format!("{of} no longer gives the 3D curve{} {}{left}", if gone.len() == 1 { "" } else { "s" }, named(&gone))
     })
 }
 
@@ -4013,12 +4024,20 @@ pub(crate) fn refresh_sketch_links_with(
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
         let mut named_vertex = None;
         if let (Some(name), LinkSource::Vertex { body, at }) = (&l.vertex_name, &source) {
-            let Some((body, hit)) = locate_named_vertex(st, l.kind, body, name, *at) else {
+            if let Some((body, hit)) = locate_named_vertex(st, l.kind, body, name, *at) {
+                warn.extend(hit.note(name).map(|note| format!("projected {note}")));
+                named_vertex = Some((body, Some(hit.vertex), hit.point));
+            } else if l.kind == LinkKind::Project
+                && let Some(edge) = st.body(body).and_then(|b| crate::name_lookup::vertex_inside_whole_edge(b, name, *at))
+            {
+                // A vertex between two pieces of a face its feature now builds whole (#16806)
+                // is a point inside that face's edge: the projection keeps that exact point.
+                warn.push(format!("projected vertex `{name}` now lies inside edge `{edge}`; its saved point is kept"));
+                named_vertex = Some((body.clone(), None, *at));
+            } else {
                 lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
-            };
-            warn.extend(hit.note(name).map(|note| format!("projected {note}")));
-            named_vertex = Some((body, hit.vertex, hit.point));
+            }
         }
         // Members deleted from a face link are left out by the persistent names of their source
         // edges. A name no longer found makes the link lost: nothing else is left out instead.
@@ -4215,7 +4234,7 @@ pub(crate) fn refresh_sketch_links_with(
                     Ok(update) => {
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if matches!(r.source, LinkSource::FaceOffset { .. }) {
-                            warn.extend(offset_shortfall(&wires_before, &wire_ids(sk, &l.id), &r, doc));
+                            warn.extend(offset_shortfall(sk, &wires_before, &wire_ids(sk, &l.id), &r, doc));
                         }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
@@ -8188,11 +8207,20 @@ mod offset_wires_tests {
         };
         let of = source.describe_with(&|_| String::new());
         let r = |notes: &[&str]| Resolved { source: source.clone(), notes: notes.iter().map(ToString::to_string).collect(), ..Default::default() };
-        assert!(offset_shortfall(&ids(3), &ids(4), &r(&[]), &doc).is_empty());
-        let said = offset_shortfall(&ids(2), &ids(1), &r(&["it folds"]), &doc);
+        let sk = Sketch::default();
+        assert!(offset_shortfall(&sk, &ids(3), &ids(4), &r(&[]), &doc).is_empty());
+        let said = offset_shortfall(&sk, &ids(2), &ids(1), &r(&["it folds"]), &doc);
         assert_eq!(said, [format!("{of} no longer gives the 3D curve w2"), format!("{of}: it folds")]);
-        let said = offset_shortfall(&ids(8), &ids(1), &r(&[]), &doc);
+        let said = offset_shortfall(&sk, &ids(8), &ids(1), &r(&[]), &doc);
         assert_eq!(said, [format!("{of} no longer gives the 3D curves w2, w3, w4, w5, w6 and 2 more")]);
+        // A 3D blend made on a curve that went is named; one on a curve that is still there is not.
+        let mut sk = Sketch::default();
+        let ends = [0.0, 10.0, 20.0].map(|y| sk.add_drawn_wire(&[Vec3::new(0.0, y, 0.0), Vec3::new(5.0, y, 0.0)]).unwrap());
+        let end = |k: usize| (ends[k].as_str(), solidcraft_sketch::WireEnd::End);
+        let gone = sk.blend_wire_ends_to(end(0), end(1), 1).unwrap();
+        sk.blend_wire_ends_to(end(1), end(2), 1).unwrap();
+        let said = offset_shortfall(&sk, &ends, &ends[1..], &r(&[]), &doc);
+        assert_eq!(said, [format!("{of} no longer gives the 3D curve w1; the 3D blend {gone} no longer follows its curves")]);
     }
 
     /// The pick an edit changes: another edge, another face, another curve on the same face, or any

@@ -164,7 +164,7 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
 /// within Fillet's reach and grouped as Fillet groups them. A point on edges of two bodies is
 /// refused, naming them, as Fillet refuses it, so the sketch never silently follows the first
 /// body (#20504). No body with an edge there: none, and the design decides as before.
-fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
+pub(super) fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
     let mut near: Vec<(f64, &str)> = Vec::new();
     for b in &st.bodies {
         if let Some(d) = edge_distance(b, at) {
@@ -1815,12 +1815,15 @@ pub(super) fn relink<T>(
         sk.set_link_wire_curves(link, &r.exact)?;
         let wires = wire_ids(sk);
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
-        // constraints on the pieces that went would name curves the sketch no longer has.
-        for gone in before.iter().filter(|w| !wires.contains(w)) {
-            sk.drop_wire_constraints_on(gone);
+        // constraints and the blends on the pieces that went would name curves the sketch no longer
+        // has.
+        let gone = solidcraft_doc::project::curves_gone(sk, &what, &before, &wires);
+        let went: Vec<String> = before.into_iter().filter(|w| !wires.contains(w)).collect();
+        for w in &went {
+            sk.drop_wire_constraints_on(w);
         }
+        sk.release_blends_on(&went);
         let (curves, points) = link_parts(sk, link);
-        let gone = solidcraft_doc::project::curves_gone(&what, &before, &wires);
         Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked, gone))
     })
 }
