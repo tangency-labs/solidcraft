@@ -623,6 +623,21 @@ fn mutual_trim_inner(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, ext
     if matches!(ma, Meet::Short) && !extend_a {
         return Err(short_of("first"));
     }
+    if matches!(extend_b, SecondExtend::Fixed) && matches!(ma, Meet::Short) {
+        let ea = match reach(a, &ma, b, one_b, b, "first") {
+            Ok(ea) => ea,
+            Err(KernelError::Invalid(_)) if matches!(mb, Meet::Short) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let a_now = ea.as_ref().unwrap_or(a);
+        let mb_now = meet(b, a_now, on_one_surface(a_now), keep_b, "second")?;
+        if matches!(mb_now, Meet::Short) {
+            return Ok(None);
+        }
+        let ta = kept(a, ma, ea.as_ref(), None, keep_a, "first")?;
+        let tb = kept(b, mb_now, None, ea.as_ref(), keep_b, "second")?;
+        return Ok(Some((ta, tb)));
+    }
     if matches!(mb, Meet::Short) {
         match extend_b {
             SecondExtend::Fixed => return Ok(None),
@@ -2487,5 +2502,19 @@ mod tests {
         let reaching_wall = wall_at(0.0, -10.0, 10.0, 0.0, 10.0);
         let (tf, tw) = mutual_trim_extending_first(&short_floor, &reaching_wall, kf, kw, true).unwrap().unwrap();
         assert!(rel(area(&tf), 200.0) < 1e-6 && rel(area(&tw), 200.0) < 1e-9, "{} {}", area(&tf), area(&tw));
+
+        // Multi-face non-coplanar first surface short of the wall: extends the first surface first,
+        // succeeding when the fixed wall reaches the grown surface and returning `Ok(None)` when
+        // the fixed wall still stops short.
+        let l_floor = stitch(&[&short_floor, &wall_at(-10.0, -10.0, 10.0, 0.0, 5.0)], 0.0).unwrap();
+        let (tf, tw) = mutual_trim_extending_first(&l_floor, &reaching_wall, kf, kw, true).unwrap().unwrap();
+        assert!(rel(area(&tf), 300.0) < 1e-6 && rel(area(&tw), 200.0) < 1e-9, "{} {}", area(&tf), area(&tw));
+        assert!(mutual_trim_extending_first(&l_floor, &short_wall, kf, kw, true).unwrap().is_none());
+
+        // Multi-face non-coplanar second surface stopping short while the first is also short:
+        // returns `Ok(None)` instead of failing to extend the first up to the unreachable corner.
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let short_corner = stitch(&[&wall_at(0.0, -10.0, 0.0, 3.0, 10.0), &rect(&xz, 0.0, 3.0, 10.0, 10.0)], 0.0).unwrap();
+        assert!(mutual_trim_extending_first(&short_floor, &short_corner, kf, kw, true).unwrap().is_none());
     }
 }
