@@ -50,6 +50,20 @@ An invalid value leaves the table and undo history unchanged; accepted text keep
 Body style columns target body names. Assignments remain stored when a row suppresses the
 feature that produces that body, and become visible when it returns.
 
+## Change one value in some configurations
+
+`config.scoped_edit` sets a parameter, or suppresses a feature, joint or folder, in the active
+configuration, in all of them, or in the ones listed by id. It adds the column when it needs one;
+the other configurations keep the value they had:
+
+```json
+{"command":"config.scoped_edit","params":{"param":"width","expression":"25 mm","scope":{"mode":"this_configuration"}}}
+{"command":"config.scoped_edit","params":{"feature":"Fillet1","suppressed":true,"scope":{"mode":"specify","rows":[2,3]}}}
+```
+
+`all_configurations` is the default. The same choice is under a dimension's value box when the
+design has configurations.
+
 ## Suppress one occurrence
 
 An occurrence column leaves one placement of a component out of a configuration. The other

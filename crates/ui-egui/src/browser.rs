@@ -407,14 +407,16 @@ pub fn drawn_rows() -> Vec<crate::semantic_content::DrawnRow> {
 pub fn drawn_occurrences() -> Vec<crate::semantic_content::DrawnOccurrence> {
     crate::semantic_content::output(crate::semantic_content::ContentOwner::BROWSER).occurrences
 }
-/// Manager tab bar at the top of the Browser sidebar (Design vs Configurations)
+
+/// The tabs at the top of the Browser.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BrowserTab {
     #[default]
     Design,
     Configurations,
 }
-/// Ephemeral UI state for the ConfigurationManager sidebar tab.
+
+/// What the Configurations tab keeps between frames.
 #[derive(Default)]
 pub struct ConfigSidebarState {
     pub adding: bool,
@@ -422,21 +424,17 @@ pub struct ConfigSidebarState {
     pub new_name: String,
     pub renaming: Option<(u64, String)>,
     pub error: Option<String>,
-    pub adding_ds: bool,
-    pub focus_new_ds: bool,
-    pub new_ds_name: String,
-    pub renaming_ds: Option<(u64, String)>,
 }
+
 /// Browser state kept between frames.
 #[derive(Default)]
 pub struct TreeState {
     /// Geometry and assembly queries, independent of the camera, selection and row visibility.
     model: Option<model::Model>,
-    /// Rows closed by the user (keys like `c0/bodies`): read for rows that start open.
+    /// The tab shown at the top of the Browser.
     pub active_tab: BrowserTab,
-    /// Active manager tab in the Browser sidebar (Design Tree vs Configurations).
     pub config_sidebar: ConfigSidebarState,
-    /// Inline add/rename state for the Configurations sidebar tab.
+    /// Rows closed by the user (keys like `c0/bodies`): read for rows that start open.
     pub collapsed: BTreeSet<String>,
     /// Rows opened by the user: read for rows that start closed. A row opened or closed by hand
     /// is written to both sets ([`set_open`]), so it keeps its state whichever way it starts.
@@ -2240,22 +2238,32 @@ pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
         show_search(app);
     }
     if !crate::render_workspace::browser_mode(app, ui) {
-        if !render && !crate::drawing_workspace::active(app) {
+        if configuration_tabs_shown(app, render) {
             sidebar_tab_bar(app, ui);
         }
-        if !render && !crate::drawing_workspace::active(app) && app.tree.active_tab == BrowserTab::Configurations {
-            configurations_sidebar(app, ui);
+        if configuration_tabs_shown(app, render) && app.tree.active_tab == BrowserTab::Configurations {
+            let (owner, request) =
+                (crate::semantic_content::ContentOwner::BROWSER, crate::semantic_content::ContentRequest::Browser { shrink_height: false });
+            crate::semantic_content::render_scope(app, ui, owner, request, configurations_sidebar);
         } else {
             crate::edit_in_place::browser_strip(app, ui);
             browser_rows(app, ui, !holds_compact_history(app));
         }
     }
-
     if render {
         ui.ctx().data_mut(|data| data.remove::<bool>(egui::Id::unique("sc_compact_tree")));
     }
 }
-/// Configuration manager tab bar at the top of the Browser sidebar.
+
+/// Whether the Browser has its tabs: only with configurations to list. Without any there is just
+/// the design to show, as before; Configure makes the first one. Deleting the last one keeps the
+/// Configurations tab until another is picked.
+fn configuration_tabs_shown(app: &SolveApp, render: bool) -> bool {
+    let configurations = !app.session.doc.configs.rows.is_empty() || app.tree.active_tab == BrowserTab::Configurations;
+    configurations && !render && !crate::drawing_workspace::active(app)
+}
+
+/// The Design and Configurations tabs at the top of the Browser.
 fn sidebar_tab_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     ui.horizontal(|ui| {
@@ -2263,11 +2271,11 @@ fn sidebar_tab_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
         let design_active = app.tree.active_tab == BrowserTab::Design;
         let mut tab = if design_active { 0 } else { 1 };
         let design_label = tr!(app, "ui.design");
-        let cfg_label = tr!(app, "ui.configurations");
+        let cfg_label = tr!(app, "config.tab.title");
         if crate::ui_kit::segmented(
             ui,
             &mut tab,
-            &[design_label.as_str(), cfg_label.as_str()],
+            &[design_label, cfg_label],
             crate::ui_kit::Segments {
                 compact: true,
                 proportional: true,
@@ -2281,21 +2289,24 @@ fn sidebar_tab_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.separator();
 }
 
-/// ConfigurationManager sidebar tree inside the Browser panel.
-fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
+/// The Configurations tab: the configurations as a list to switch, rename, copy and delete, each
+/// with the values it sets.
+fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) -> Actions {
     let t = Tokens::get();
 
     // Top quick-action bar: Add, Full Table, Rebuild All.
     ui.horizontal(|ui| {
-        if crate::ui_kit::button(ui, "+ Add", crate::ui_kit::Button::Small).clicked() {
+        if crate::ui_kit::button(ui, tr!(app, "config.tab.add"), crate::ui_kit::Button::Small).clicked() {
             app.tree.config_sidebar.adding = true;
             app.tree.config_sidebar.focus_new = true;
             app.tree.config_sidebar.new_name.clear();
         }
-        if crate::ui_kit::button(ui, "Table", crate::ui_kit::Button::Small).clicked() {
+        if crate::ui_kit::button(ui, tr!(app, "config.tab.table"), crate::ui_kit::Button::Small).clicked() {
             app.start("config.table");
         }
-        if !app.session.doc.configs.rows.is_empty() && crate::ui_kit::button(ui, "Rebuild All", crate::ui_kit::Button::Small).clicked() {
+        if !app.session.doc.configs.rows.is_empty()
+            && crate::ui_kit::button(ui, tr!(app, "config.rebuild_all"), crate::ui_kit::Button::Small).clicked()
+        {
             app.tree.config_sidebar.error = app.run_heavy("config.rebuild_all", json!({})).err();
         }
     });
@@ -2309,19 +2320,16 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let cfg_rows: Vec<(u64, String, Vec<String>)> = app.session.doc.configs.rows.iter().map(|r| (r.id, r.name.clone(), r.cells.clone())).collect();
 
     if cfg_rows.is_empty() && !app.tree.config_sidebar.adding {
-        crate::ui_kit::text(
-            ui,
-            "No configurations yet. Click + Add to create Default and a new variant, or open Table to configure parameters and features.",
-            crate::ui_kit::Text::Note("config_sidebar_empty"),
-        );
+        crate::ui_kit::text(ui, tr!(app, "config.tab.empty"), crate::ui_kit::Text::Note("config_sidebar_empty"));
     }
 
-    // Inline "Add Configuration" input row.
+    let name_hint = tr!(app, "config.tab.name_hint");
+    // The name of a new configuration.
     if app.tree.config_sidebar.adding {
         ui.horizontal(|ui| {
             let id = ui.make_persistent_id("config_sidebar_new_name");
             let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
-            let resp = crate::ui_kit::cell_editor(ui, id, &mut app.tree.config_sidebar.new_name, "Configuration name", false);
+            let resp = crate::ui_kit::cell_editor(ui, id, &mut app.tree.config_sidebar.new_name, name_hint, false);
             if app.tree.config_sidebar.focus_new {
                 resp.request_focus();
                 app.tree.config_sidebar.focus_new = false;
@@ -2331,7 +2339,7 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
             if esc {
                 app.tree.config_sidebar.adding = false;
                 app.tree.config_sidebar.new_name.clear();
-            } else if enter || crate::ui_kit::button(ui, "OK", crate::ui_kit::Button::Small).clicked() {
+            } else if enter || crate::ui_kit::button(ui, tr!(app, "config.tab.ok"), crate::ui_kit::Button::Small).clicked() {
                 let typed = app.tree.config_sidebar.new_name.trim().to_owned();
                 let name = if typed.is_empty() {
                     (cfg_rows.len() + 1..)
@@ -2342,14 +2350,12 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     typed
                 };
                 // Bootstrap a Default row first if the table has none yet.
-                if cfg_rows.is_empty() {
-                    let _ = app.run("config.configure", json!({}));
-                }
+                let started = if cfg_rows.is_empty() { app.run("config.configure", json!({})).map(|_| ()) } else { Ok(()) };
                 let mut params = json!({ "name": name });
                 if let Some(active) = &active_name {
                     params["from"] = json!(active);
                 }
-                app.tree.config_sidebar.error = app.run("config.row", params).err();
+                app.tree.config_sidebar.error = started.and_then(|()| app.run("config.row", params).map(|_| ())).err();
                 app.tree.config_sidebar.adding = false;
                 app.tree.config_sidebar.new_name.clear();
             }
@@ -2358,7 +2364,7 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     let mut acts = Actions { session: Some(app.session.uid), ..Default::default() };
-    let tree_max_h = (ui.available_height() - 160.0).max(80.0);
+    let tree_max_h = ui.available_height().max(80.0);
     ui.scope(|ui| {
         ui.set_max_height(tree_max_h);
         present(app, ui, &mut acts, (true, true), |app, rows, _acts| {
@@ -2400,7 +2406,7 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
                         ui.add_space(INDENT);
                         let edit_id = ui.make_persistent_id(("cfg_sidebar_rename", *row_id));
                         let focused = ui.memory(|m| m.has_focus(edit_id) || m.had_focus_last_frame(edit_id));
-                        let resp = crate::ui_kit::cell_editor(ui, edit_id, draft, "Name", false);
+                        let resp = crate::ui_kit::cell_editor(ui, edit_id, draft, name_hint, false);
                         if !resp.has_focus() {
                             resp.request_focus();
                         }
@@ -2429,15 +2435,27 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     actions.push(crate::ui_kit::TreeAction {
                         icon: "refresh",
                         hover_only: false,
-                        label: "Update from Design",
+                        label: tr!(app, "config.tab.update_from_design"),
                         reason: None,
                         target: &update_target,
                     });
                 }
-                actions.push(crate::ui_kit::TreeAction { icon: "copy", hover_only: true, label: "Duplicate", reason: None, target: &dup_target });
-                actions.push(crate::ui_kit::TreeAction { icon: "delete", hover_only: true, label: "Delete", reason: None, target: &del_target });
+                actions.push(crate::ui_kit::TreeAction {
+                    icon: "copy",
+                    hover_only: true,
+                    label: tr!(app, "config.tab.duplicate"),
+                    reason: None,
+                    target: &dup_target,
+                });
+                actions.push(crate::ui_kit::TreeAction {
+                    icon: "delete",
+                    hover_only: true,
+                    label: tr!(app, "Delete"),
+                    reason: None,
+                    target: &del_target,
+                });
 
-                let status_hint = if is_active && !matches { "Modified" } else { "" };
+                let status_hint = if is_active && !matches { tr!(app, "config.tab.modified") } else { "" };
                 let hit = node_row(
                     rows,
                     Spec { key: &row_key, item: true, ..Default::default() },
@@ -2493,130 +2511,10 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
     });
 
-    // --- Display States section ---
-    ui.add_space(t.space_8);
-    ui.separator();
-    ui.add_space(t.space_4);
-
-    let mut linked = app.session.doc.configs.link_display_states;
-    ui.horizontal(|ui| {
-        crate::ui_kit::text(ui, "Display States", crate::ui_kit::Text::Inline);
-        if crate::ui_kit::button(ui, "+ Add", crate::ui_kit::Button::Small).clicked() {
-            app.tree.config_sidebar.adding_ds = true;
-            app.tree.config_sidebar.focus_new_ds = true;
-            app.tree.config_sidebar.new_ds_name.clear();
-        }
-    });
-    if !cfg_rows.is_empty() && crate::ui_kit::checkbox(ui, "Link display states to configurations", &mut linked).changed() {
-        app.tree.config_sidebar.error = app.run("config.display_state", json!({ "link": linked })).err();
-    }
-
-    let ds_list: Vec<(u64, String)> = app.session.doc.configs.visible_display_states().into_iter().map(|ds| (ds.id, ds.name.clone())).collect();
-    let active_ds = app.session.doc.configs.active_display_state;
-
-    if app.tree.config_sidebar.adding_ds {
-        ui.horizontal(|ui| {
-            let id = ui.make_persistent_id("ds_sidebar_new_name");
-            let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
-            let resp = crate::ui_kit::cell_editor(ui, id, &mut app.tree.config_sidebar.new_ds_name, "Display state name", false);
-            if app.tree.config_sidebar.focus_new_ds {
-                resp.request_focus();
-                app.tree.config_sidebar.focus_new_ds = false;
-            }
-            let enter = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            let esc = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            if esc {
-                app.tree.config_sidebar.adding_ds = false;
-                app.tree.config_sidebar.new_ds_name.clear();
-            } else if enter || crate::ui_kit::button(ui, "OK", crate::ui_kit::Button::Small).clicked() {
-                let typed = app.tree.config_sidebar.new_ds_name.trim().to_owned();
-                let name = if typed.is_empty() {
-                    (ds_list.len() + 1..)
-                        .map(|k| format!("Display State-{k}"))
-                        .find(|n| !ds_list.iter().any(|(_, existing)| existing == n))
-                        .unwrap_or_else(|| "Display State-1".to_owned())
-                } else {
-                    typed
-                };
-                app.tree.config_sidebar.error = app.run("config.display_state", json!({ "name": name })).err();
-                app.tree.config_sidebar.adding_ds = false;
-                app.tree.config_sidebar.new_ds_name.clear();
-            }
-        });
-    }
-
-    let mut ds_acts = Actions { session: Some(app.session.uid), ..Default::default() };
-    present(app, ui, &mut ds_acts, (false, true), |app, rows, _acts| {
-        for (ds_id, ds_name) in &ds_list {
-            let is_active = active_ds == Some(*ds_id);
-            let ds_key = format!("ds:row:{ds_id}");
-
-            if let Some((renaming_id, draft)) = app.tree.config_sidebar.renaming_ds.as_mut()
-                && *renaming_id == *ds_id
-            {
-                let mut commit: Option<String> = None;
-                let mut cancel = false;
-                rows.ui().horizontal(|ui| {
-                    let edit_id = ui.make_persistent_id(("ds_sidebar_rename", *ds_id));
-                    let focused = ui.memory(|m| m.has_focus(edit_id) || m.had_focus_last_frame(edit_id));
-                    let resp = crate::ui_kit::cell_editor(ui, edit_id, draft, "Name", false);
-                    if !resp.has_focus() {
-                        resp.request_focus();
-                    }
-                    if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                        cancel = true;
-                    } else if resp.lost_focus() || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))) {
-                        commit = Some(draft.trim().to_owned());
-                    }
-                });
-                if cancel {
-                    app.tree.config_sidebar.renaming_ds = None;
-                } else if let Some(new_name) = commit {
-                    app.tree.config_sidebar.renaming_ds = None;
-                    if !new_name.is_empty() && new_name != *ds_name {
-                        app.tree.config_sidebar.error = app.run("config.display_state", json!({ "name": ds_id, "rename": new_name })).err();
-                    }
-                }
-                continue;
-            }
-
-            let cap_target = format!("{ds_key}:capture");
-            let del_target = format!("{ds_key}:del");
-            let actions = [
-                crate::ui_kit::TreeAction { icon: "refresh", hover_only: true, label: "Capture Current View", reason: None, target: &cap_target },
-                crate::ui_kit::TreeAction { icon: "delete", hover_only: true, label: "Delete", reason: None, target: &del_target },
-            ];
-            let hit = node_row(
-                rows,
-                Spec { key: &ds_key, item: true, ..Default::default() },
-                Row {
-                    depth: 0,
-                    icon: "eye",
-                    label: ds_name,
-                    name: true,
-                    rename: true,
-                    selected: is_active,
-                    radio: Some(is_active),
-                    actions: &actions,
-                    ..Default::default()
-                },
-            );
-            if hit.radio || hit.double {
-                app.tree.config_sidebar.error = app.run("config.display_state.activate", json!({ "state": ds_id })).err();
-            } else if hit.slow_rename {
-                app.tree.config_sidebar.renaming_ds = Some((*ds_id, ds_name.clone()));
-            }
-            if hit.actions.contains(&cap_target) {
-                app.tree.config_sidebar.error = app.run("config.display_state", json!({ "name": ds_id, "capture": true })).err();
-            } else if hit.actions.contains(&del_target) {
-                app.tree.config_sidebar.error = app.run("config.display_state", json!({ "name": ds_id, "delete": true })).err();
-            }
-        }
-    });
-
     if let Some(err) = &app.tree.config_sidebar.error {
         crate::ui_kit::text(ui, err, crate::ui_kit::Text::Error("config_sidebar_error"));
     }
+    acts
 }
 
 /// "Fold other components on activate": when the active component changes, every placement row
@@ -7077,11 +6975,13 @@ pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
 pub(crate) fn body_rows(app: &SolveApp) -> Vec<String> {
     entries(app, 0, "bodies").into_iter().map(|e| e.key).collect()
 }
-/// Inline scope selector ("This Configuration", "All Configurations", "Specify Configurations...") rendered next to dimension or feature inputs.
+
+/// The choice beside a dimension's or a feature's value of which configurations it goes to: this
+/// one, all, or the ones ticked below it. Nothing without configurations, then `false`.
 pub(crate) fn config_scope_selector(
     app: &SolveApp,
     ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    id: &str,
     scope: &mut solidcraft_engine::doc::config::ConfigEditScope,
 ) -> bool {
     use solidcraft_engine::doc::config::ConfigEditScope;
@@ -7091,9 +6991,9 @@ pub(crate) fn config_scope_selector(
         return false;
     }
     let active_name = app.session.doc.configs.active.as_deref();
-    let this_label = tr!(app, "ui.this_configuration");
-    let all_label = tr!(app, "ui.all_configurations");
-    let specify_label = tr!(app, "ui.specify_configurations");
+    let this_label = tr!(app, "config.scope.this");
+    let all_label = tr!(app, "config.scope.all");
+    let specify_label = tr!(app, "config.scope.specify");
     let mut selected = if active_name.is_some() {
         match scope {
             ConfigEditScope::ThisConfiguration => 0,
@@ -7107,12 +7007,8 @@ pub(crate) fn config_scope_selector(
             ConfigEditScope::ThisConfiguration => 0,
         }
     };
-    let options = if active_name.is_some() {
-        vec![this_label.as_str(), all_label.as_str(), specify_label.as_str()]
-    } else {
-        vec![all_label.as_str(), specify_label.as_str()]
-    };
-    let response = crate::ui_kit::dropdown(ui, id_salt, &mut selected, &options);
+    let options = if active_name.is_some() { vec![this_label, all_label, specify_label] } else { vec![all_label, specify_label] };
+    let response = crate::ui_kit::dropdown(ui, id, &mut selected, &options);
     if response.changed() {
         if active_name.is_some() {
             match selected {

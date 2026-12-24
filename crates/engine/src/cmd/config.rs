@@ -14,8 +14,7 @@ use crate::schema::config::{
     ConfigActivateParams, ConfigActivation, ConfigActivationOutput, ConfigActivationSummary, ConfigColumnParams, ConfigConfigureParams,
     ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRowSummary, ConfigRuleParams,
     ConfigScopeParam, ConfigScopedEditParams, ConfigTable, ConfigTableOutput, ConfigTableParams, ConfigTableReadParams, ConfigTableReply,
-    ConfigTableRow, ConfigTableSummary, ConfigTarget, ConfigUpdate, ConfigUpdateParams, DisplayStateActivateParams, DisplayStateEditParams,
-    DisplayStateListReply, DisplayStateSummary, RowProblems, RowReplyKind,
+    ConfigTableRow, ConfigTableSummary, ConfigTarget, ConfigUpdate, ConfigUpdateParams, RowProblems, RowReplyKind,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -31,8 +30,6 @@ const RULE_CONTRACT: TypedContract<ConfigRuleParams> = TypedContract::new();
 const UPDATE_CONTRACT: TypedContract<ConfigUpdateParams> = TypedContract::new();
 const REBUILD_ALL_CONTRACT: TypedContract<ConfigRebuildAllParams> = TypedContract::new();
 const SCOPED_EDIT_CONTRACT: TypedContract<ConfigScopedEditParams> = TypedContract::new();
-const DISPLAY_STATE_CONTRACT: TypedContract<DisplayStateEditParams> = TypedContract::new();
-const DISPLAY_STATE_ACTIVATE_CONTRACT: TypedContract<DisplayStateActivateParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.configure", "Configure", crate::checked!("config.configure", configure))
@@ -99,22 +96,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TABLE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params("ordered typed rules, rows and active state"),
-    CommandSpec::new("config.scoped_edit", "Scoped Configuration Edit", crate::checked!("config.scoped_edit", scoped_edit))
+    CommandSpec::new("config.scoped_edit", "Edit in Configurations", crate::checked!("config.scoped_edit", scoped_edit))
         .icon("configuration_table")
         .contract(&SCOPED_EDIT_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params("param? + expression? | (feature? | joint? | folder?) + suppressed?; scope?: {mode: this_configuration | all_configurations | specify, rows?: [id]}"
         ),
-    CommandSpec::new("config.display_state", "Display State", crate::checked!("config.display_state", display_state))
-        .icon("eye")
-        .contract(&DISPLAY_STATE_CONTRACT)
-        .output(output_schema_for::<DisplayStateListReply>)
-        .params("name? (name or id); from? (copy); rename?; delete?: bool; capture?: bool; link?: bool"),
-    CommandSpec::new("config.display_state.activate", "Activate Display State", crate::checked!("config.display_state.activate", display_state_activate))
-        .icon("eye")
-        .contract(&DISPLAY_STATE_ACTIVATE_CONTRACT)
-        .output(output_schema_for::<DisplayStateListReply>)
-        .params("state: display state id or name — restores its visibility, opacity, and appearances without rebuilding geometry"),
 ];
 
 fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<ObjectId> {
@@ -543,8 +530,6 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
         std::sync::Arc::make_mut(&mut t.row_identities).remove(&removed.id);
-        t.display_states.retain(|ds| ds.config_id != Some(removed.id));
-        t.config_display_states.remove(&removed.id);
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
@@ -1014,9 +999,6 @@ impl Failures {
 /// Switch to the row `p` names and say what that did, as `config.activate` and
 /// `config.preview` return it.
 fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigActivation> {
-    if s.doc.configs.link_display_states {
-        save_active_display_state(s);
-    }
     let cmd = "config.activate";
     let key = p.get("row").and_then(RowKey::read).ok_or_else(|| bad(cmd, "`row` is required"))?;
     let target = s.doc.configs.row(key).map(|r| r.id);
@@ -1063,27 +1045,6 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     let settled = s.settle_value_edit_as(&solved, failures.unsolvable()).map(|_| ());
     s.model.unprime_after(offered);
     settled?;
-    if s.doc.configs.link_display_states
-        && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
-    {
-        let ds_id = s
-            .doc
-            .configs
-            .config_display_states
-            .get(&cfg_id)
-            .copied()
-            .or_else(|| s.doc.configs.display_states.iter().find(|ds| ds.config_id == Some(cfg_id)).map(|ds| ds.id));
-        if let Some(ds) = ds_id.and_then(|id| s.doc.configs.display_state(id).cloned()) {
-            s.visibility = ds.visibility;
-            s.visibility.before_isolate = None;
-            s.doc_mut().apply_display_appearances(&ds.appearances, true);
-            s.doc_mut().configs.active_display_state = Some(ds.id);
-            s.refresh_display();
-        } else {
-            s.doc_mut().configs.active_display_state = None;
-        }
-    }
-
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     // The row now active is built in the model itself; the one left is kept, with the one before.
     s.row_models.retain(|(id, _)| Some(*id) != target && left.as_ref().is_none_or(|(l, _)| l != id));
@@ -1240,6 +1201,41 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     to_reply(cmd, ConfigUpdate { table: table(s, cmd)?, row: name, updated, driven_by_rule, not_captured, param_warnings: Vec::new() })
 }
 
+/// Where the sketch dimension `name` is negative after a scoped edit, when it is one that measures
+/// to one side, whose sketch can only solve a positive value: `Some(Some(row))` in that
+/// configuration, `Some(None)` in the design itself. An edit of every configuration turns such a
+/// dimension to its other side instead ([`super::parameters::normalize_negative_dimension`]); one
+/// of only some of them cannot, since all of them share the sketch.
+fn negative_dimension_row(s: &Session, name: &str, scope: &solidcraft_doc::config::ConfigEditScope) -> Option<Option<String>> {
+    use solidcraft_doc::config::ConfigEditScope;
+    if !super::parameters::is_sided_dimension(&s.doc, name) {
+        return None;
+    }
+    let negative = |doc: &solidcraft_doc::Document| {
+        let value = doc.param_values().0.get(name).and_then(|v| v.to_kind(solidcraft_doc::expr::Kind::Length).ok());
+        value.is_some_and(|v| v < 0.0)
+    };
+    let configs = &s.doc.configs;
+    let active = configs.active_row().map(|r| r.id);
+    for row in &configs.rows {
+        let edited = match scope {
+            ConfigEditScope::ThisConfiguration => active == Some(row.id),
+            ConfigEditScope::AllConfigurations => true,
+            ConfigEditScope::Specify { rows } => rows.contains(&row.id),
+        };
+        if !edited {
+            continue;
+        }
+        let mut trial = (*s.doc).clone();
+        if trial.apply_configuration(row.id).is_ok() && negative(&trial) {
+            return Some(Some(row.name.clone()));
+        }
+    }
+    (matches!(scope, ConfigEditScope::AllConfigurations) && negative(&s.doc)).then_some(None)
+}
+
+/// `config.scoped_edit`: a parameter's value or a suppression, set in the active configuration, in
+/// all of them, or in the ones listed.
 fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.scoped_edit";
     let scope_param: ConfigScopeParam = match p.get("scope") {
@@ -1302,11 +1298,19 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
         && covers_all
         && let Some((name, expr)) = &param_edit
         && let Some(flipped) = super::parameters::normalize_negative_dimension(s, name, expr)
-        && let Err(err) = s.doc_mut().apply_scoped_config_edit(ScopedConfigEdit::Param { name: name.clone(), expr: flipped }, scope)
+        && let Err(err) = s.doc_mut().apply_scoped_config_edit(ScopedConfigEdit::Param { name: name.clone(), expr: flipped }, scope.clone())
     {
         s.doc = before;
         s.refresh();
         return Err(bad(cmd, err.to_string()));
+    }
+    if let Some((name, _)) = &param_edit
+        && let Some(row) = negative_dimension_row(s, name, &scope)
+    {
+        s.doc = before;
+        s.refresh();
+        let of = row.map(|row| format!(" in configuration `{row}`")).unwrap_or_default();
+        return Err(bad(cmd, format!("the dimension `{name}` would be negative{of}, which its sketch cannot solve: give a positive value")));
     }
     if let Err(err) = s.settle_value_edit(&solved) {
         s.doc = before;
@@ -1431,189 +1435,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
         Some(trial.doc.param_rows().iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?);
     to_reply(cmd, out)
 }
-/// Persist current live visibility & appearances into the active display state (if one is active).
-fn save_active_display_state(s: &mut Session) {
-    let Some(active_ds) = s.doc.configs.active_display_state else { return };
-    let mut vis = s.visibility.clone();
-    vis.before_isolate = None;
-    let app_snap = s.doc.capture_display_appearances();
-    if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == active_ds) {
-        ds.visibility = vis;
-        ds.appearances = app_snap;
-    }
-}
 
-fn display_state_reply(s: &Session, cmd: &str) -> Result<Value> {
-    let active = s.doc.configs.active_display_state;
-    let states = s
-        .doc
-        .configs
-        .visible_display_states()
-        .into_iter()
-        .map(|ds| DisplayStateSummary { id: ds.id, name: ds.name.clone(), config_id: ds.config_id, active: active == Some(ds.id) })
-        .collect();
-    to_reply(cmd, DisplayStateListReply { linked: s.doc.configs.link_display_states, active, states, param_warnings: Vec::new() })
-}
-
-fn resolve_display_state_id(s: &Session, key: RowKey<'_>, cmd: &str) -> Result<u64> {
-    let active_cfg = s.doc.configs.active_row().map(|r| r.id);
-    match key {
-        RowKey::Id(id) => s.doc.configs.display_state(id).map(|d| d.id).ok_or_else(|| bad(cmd, format!("no display state {id}"))),
-        RowKey::Name(name) => {
-            s.doc.configs.display_state_by_name(name, active_cfg).map(|d| d.id).ok_or_else(|| bad(cmd, format!("no display state `{name}`")))
-        }
-    }
-}
-
-fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "config.display_state";
-
-    if let Some(link) = bool_(p, "link") {
-        save_active_display_state(s);
-        let active_cfg = s.doc.configs.active_row().map(|r| r.id);
-        let current_vis = s.visibility.clone();
-        let doc = s.doc_mut();
-        doc.configs.link_display_states = link;
-        if link {
-            // Ensure every existing configuration row has at least one linked display state.
-            let row_ids: Vec<u64> = doc.configs.rows.iter().map(|r| r.id).collect();
-            for row_id in row_ids {
-                if !doc.configs.display_states.iter().any(|ds| ds.config_id == Some(row_id)) {
-                    let ds_id =
-                        doc.add_display_state("Display State-1".into(), Some(row_id), current_vis.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-                    doc.configs.config_display_states.insert(row_id, ds_id);
-                }
-            }
-            if let Some(cfg_id) = active_cfg {
-                let target = doc
-                    .configs
-                    .config_display_states
-                    .get(&cfg_id)
-                    .copied()
-                    .or_else(|| doc.configs.display_states.iter().find(|ds| ds.config_id == Some(cfg_id)).map(|ds| ds.id));
-                let snapshot = target.and_then(|id| doc.configs.display_state(id).cloned());
-                if let Some(ds) = snapshot {
-                    doc.configs.active_display_state = Some(ds.id);
-                    s.visibility = ds.visibility;
-                    s.visibility.before_isolate = None;
-                    s.doc_mut().apply_display_appearances(&ds.appearances, true);
-                    s.refresh_display();
-                } else {
-                    doc.configs.active_display_state = None;
-                }
-            }
-        }
-        if p.get("name").is_none() {
-            return display_state_reply(s, cmd);
-        }
-    }
-
-    let Some(key_val) = p.get("name") else {
-        return display_state_reply(s, cmd);
-    };
-    let key = RowKey::read(key_val).ok_or_else(|| bad(cmd, "`name` must be a display state name or id"))?;
-    let active_cfg = s.doc.configs.active_row().map(|r| r.id);
-    let existing_id = match key {
-        RowKey::Id(id) => Some(resolve_display_state_id(s, RowKey::Id(id), cmd)?),
-        RowKey::Name(name) => s.doc.configs.display_state_by_name(name, active_cfg).map(|d| d.id),
-    };
-
-    if bool_(p, "delete").unwrap_or(false) {
-        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
-        let cfg = &mut s.doc_mut().configs;
-        cfg.display_states.retain(|d| d.id != id);
-        cfg.config_display_states.retain(|_, v| *v != id);
-        if cfg.active_display_state == Some(id) {
-            cfg.active_display_state = None;
-        }
-        return display_state_reply(s, cmd);
-    }
-
-    if let Some(new_name) = str_(p, "rename").map(str::trim) {
-        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
-        if new_name.is_empty() || new_name.len() > 128 {
-            return Err(bad(cmd, "rename requires a nonempty name up to 128 bytes"));
-        }
-        if s.doc.configs.display_state_by_name(new_name, active_cfg).is_some_and(|d| d.id != id) {
-            return Err(bad(cmd, format!("display state `{new_name}` already exists")));
-        }
-        if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
-            ds.name = new_name.to_string();
-        }
-        return display_state_reply(s, cmd);
-    }
-
-    if bool_(p, "capture").unwrap_or(false) {
-        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
-        let mut vis = s.visibility.clone();
-        vis.before_isolate = None;
-        let app_snap = s.doc.capture_display_appearances();
-        if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
-            ds.visibility = vis;
-            ds.appearances = app_snap;
-        }
-        return display_state_reply(s, cmd);
-    }
-
-    // Create a new display state (copying `from` or capturing live session state).
-    let RowKey::Name(name) = key else {
-        return Err(bad(cmd, "pass a new name to create a display state"));
-    };
-    let name = name.trim();
-    if name.is_empty() || name.len() > 128 {
-        return Err(bad(cmd, "`name` must be 1..128 bytes"));
-    }
-    if existing_id.is_some() {
-        return Err(bad(cmd, format!("display state `{name}` already exists")));
-    }
-    save_active_display_state(s);
-    let owner = s.doc.configs.link_display_states.then_some(active_cfg).flatten();
-    let (vis, app_snap) = if let Some(from_val) = p.get("from").filter(|v| !v.is_null()) {
-        let from_key = RowKey::read(from_val).ok_or_else(|| bad(cmd, "`from` must be a display state name or id"))?;
-        let from_id = resolve_display_state_id(s, from_key, cmd)?;
-        let src = s.doc.configs.display_state(from_id).ok_or_else(|| bad(cmd, "source display state missing"))?;
-        (src.visibility.clone(), src.appearances.clone())
-    } else {
-        (s.visibility.clone(), s.doc.capture_display_appearances())
-    };
-    let copied = p.get("from").is_some_and(|v| !v.is_null());
-    let id = s.doc_mut().add_display_state(name.to_string(), owner, vis.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-    if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
-        ds.appearances = app_snap.clone();
-    }
-    if copied {
-        s.visibility = vis;
-        s.visibility.before_isolate = None;
-        let linked = s.doc.configs.link_display_states;
-        s.doc_mut().apply_display_appearances(&app_snap, linked);
-        s.refresh_display();
-    }
-    s.doc_mut().configs.active_display_state = Some(id);
-    if let Some(cfg_id) = owner {
-        s.doc_mut().configs.config_display_states.insert(cfg_id, id);
-    }
-    display_state_reply(s, cmd)
-}
-
-fn display_state_activate(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "config.display_state.activate";
-    let key = p.get("state").and_then(RowKey::read).ok_or_else(|| bad(cmd, "`state` is required"))?;
-    let target_id = resolve_display_state_id(s, key, cmd)?;
-    save_active_display_state(s);
-
-    let ds = s.doc.configs.display_state(target_id).cloned().ok_or_else(|| bad(cmd, format!("no display state {target_id}")))?;
-    s.visibility = ds.visibility;
-    s.visibility.before_isolate = None;
-    s.doc_mut().apply_display_appearances(&ds.appearances, false);
-    s.doc_mut().configs.active_display_state = Some(target_id);
-    if s.doc.configs.link_display_states
-        && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
-    {
-        s.doc_mut().configs.config_display_states.insert(cfg_id, target_id);
-    }
-    s.refresh_display();
-    display_state_reply(s, cmd)
-}
 #[cfg(test)]
 mod tests {
     use cad_geom::det::DetMath;

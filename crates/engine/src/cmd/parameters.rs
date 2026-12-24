@@ -450,18 +450,10 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings })
 }
 
-/// A negative value on a sided distance dimension flips the free side to the opposite side of its
-/// reference and stores the positive magnitude (or `-(expr)` for parametric expressions), matching
-/// `sketch.dimension`.
-pub(super) fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) -> Option<String> {
-    let (vals, _) = s.doc.param_values();
-    let w = vals.get(name)?.to_kind(expr::Kind::Length).ok()?;
-    if w >= 0.0 {
-        return None;
-    }
-    let targets: Vec<(u64, Vec<ConstraintKind>)> = s
-        .doc
-        .features
+/// The sketches with a driving length dimension whose value is the parameter `name`, each with
+/// those dimensions.
+fn dimensions_of(doc: &solidcraft_doc::Document, name: &str) -> Vec<(u64, Vec<ConstraintKind>)> {
+    doc.features
         .iter()
         .filter_map(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => {
@@ -475,7 +467,32 @@ pub(super) fn normalize_negative_dimension(s: &mut Session, name: &str, expr_tex
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// Whether the parameter `name` is a sketch dimension that measures to one side, so that a negative
+/// value means its other side ([`normalize_negative_dimension`]) and its sketch cannot solve one.
+pub(super) fn is_sided_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
+    let targets = dimensions_of(doc, name);
+    !targets.is_empty()
+        && targets.iter().all(|(id, kinds)| {
+            sketch_store::read(doc, *id).is_ok_and(|stored| {
+                let mut sk = stored.clone();
+                kinds.iter().all(|kind| sk.flip_for_negative_dimension(kind, 1.0))
+            })
+        })
+}
+
+/// A negative value on a sided distance dimension flips the free side to the opposite side of its
+/// reference and stores the positive magnitude (or `-(expr)` for parametric expressions), matching
+/// `sketch.dimension`.
+pub(super) fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) -> Option<String> {
+    let (vals, _) = s.doc.param_values();
+    let w = vals.get(name)?.to_kind(expr::Kind::Length).ok()?;
+    if w >= 0.0 {
+        return None;
+    }
+    let targets = dimensions_of(&s.doc, name);
     if targets.is_empty() {
         return None;
     }

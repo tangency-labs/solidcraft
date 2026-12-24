@@ -1788,23 +1788,23 @@ fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
     let expression = crate::length_input::expression(&app.session.doc, typed, kind);
     json!({"name": param, "expression": expression})
 }
-fn scoped_value_command(
+
+/// The command, and its parameters, for `change` (a `parameters.change` of one parameter) in the
+/// configurations chosen beside the value (`scope`), or in the design alone when none was chosen.
+/// Text that also names the parameter (`renames`) has no value for one configuration.
+pub(crate) fn scoped_change(
     app: &SolveApp,
-    param: &str,
-    typed: &str,
+    change: serde_json::Value,
+    renames: bool,
     scope: &solidcraft_engine::doc::config::ConfigEditScope,
     scope_explicit: bool,
 ) -> (&'static str, serde_json::Value) {
     use solidcraft_engine::doc::config::ConfigEditScope;
-    let is_rename = solidcraft_engine::doc::expr::definition(typed).is_some();
-    let use_scoped =
-        !is_rename && !app.session.doc.configs.rows.is_empty() && (scope_explicit || !matches!(scope, ConfigEditScope::AllConfigurations));
-    if use_scoped {
-        let change = value_change(app, param, typed);
-        ("config.scoped_edit", json!({ "param": param, "expression": change["expression"], "scope": scope }))
-    } else {
-        ("parameters.change", value_change(app, param, typed))
+    let chosen = scope_explicit || !matches!(scope, ConfigEditScope::AllConfigurations);
+    if renames || !chosen || app.session.doc.configs.rows.is_empty() {
+        return ("parameters.change", change);
     }
+    ("config.scoped_edit", json!({ "param": change["name"], "expression": change["expression"], "scope": scope }))
 }
 
 /// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
@@ -3725,8 +3725,11 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(constraint) = &e.driven {
                 make_driving(app, constraint, &submitted)
             } else {
+                // The rebuild computes off the window thread when it takes a while, as the
+                // parameter table's change does (#29138): the box waits, closed, for the outcome.
                 let serial = crate::operations::serial();
-                let (cmd_id, change) = scoped_value_command(app, &e.param, &submitted, &e.scope, e.scope_explicit);
+                let renames = solidcraft_engine::doc::expr::definition(&submitted).is_some();
+                let (cmd_id, change) = scoped_change(app, value_change(app, &e.param, &submitted), renames, &e.scope, e.scope_explicit);
                 let result = app.run_heavy_as(cmd_id, change, serial);
                 if app.heavy_waiting(serial) {
                     app.dim_waiting.push(Waiting { serial, edit: e });
@@ -4015,16 +4018,7 @@ pub fn placement_dimension_preview(app: &SolveApp) -> Option<solidcraft_engine::
 pub fn drawn() -> Vec<(String, Pos2)> {
     DRAWN.with(|d| d.borrow().iter().map(|x| (x.id.clone(), x.text.center())).collect())
 }
-#[test]
-fn namespace_quick_create_checks_the_destination_in_both_editors() {
-    let mut doc = solidcraft_engine::doc::Document::new("test");
-    doc.create_parameter_group("servo", None, true).unwrap();
-    for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
-        let error = format!("unknown parameter `{name}`");
-        assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
-        assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
-    }
-}
+
 #[cfg(test)]
 mod tests {
     /// #29997 review: switching Automatic placement off forgets the spot it chose, so Enter adds
@@ -4440,6 +4434,51 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn namespace_quick_create_checks_the_destination_in_both_editors() {
+        let mut doc = solidcraft_engine::doc::Document::new("test");
+        doc.create_parameter_group("servo", None, true).unwrap();
+        for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
+            let error = format!("unknown parameter `{name}`");
+            assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
+            assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
+        }
+    }
+
+    /// A value typed with a choice of configurations goes to those; one typed without a choice, or
+    /// that names the parameter, changes the design as before.
+    #[test]
+    fn a_typed_value_goes_to_the_chosen_configurations() {
+        use solidcraft_engine::doc::config::ConfigEditScope;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("parameters.add", json!({"name": "W", "expression": "10 mm"})).unwrap();
+        let sent = |app: &SolveApp, typed: &str, scope: &ConfigEditScope, explicit: bool| {
+            let renames = solidcraft_engine::doc::expr::definition(typed).is_some();
+            scoped_change(app, value_change(app, "W", typed), renames, scope, explicit)
+        };
+        let this = ConfigEditScope::ThisConfiguration;
+        assert_eq!(sent(&app, "20", &this, true).0, "parameters.change", "no configurations");
+        app.run("config.row", json!({"name": "Small"})).unwrap();
+        app.run("config.row", json!({"name": "Big", "from": "Small"})).unwrap();
+        app.run("config.activate", json!({"row": "Small"})).unwrap();
+        let all = ConfigEditScope::AllConfigurations;
+        assert_eq!(sent(&app, "20", &all, false).0, "parameters.change", "nothing chosen");
+        assert_eq!(sent(&app, "Width = 20", &this, true).0, "parameters.change", "names the parameter");
+        assert_eq!(sent(&app, "20", &all, true).0, "config.scoped_edit");
+        let value = |app: &SolveApp| app.session.doc.param_values().0["W"].v;
+        let (command, params) = sent(&app, "20", &this, true);
+        app.run(command, params).unwrap();
+        assert_eq!(value(&app), 20.0);
+        app.run("config.activate", json!({"row": "Big"})).unwrap();
+        assert_eq!(value(&app), 10.0);
+        let small = app.session.doc.configs.rows.iter().find(|r| r.name == "Small").unwrap().id;
+        let (command, params) = sent(&app, "30", &ConfigEditScope::Specify { rows: vec![small] }, true);
+        app.run(command, params).unwrap();
+        assert_eq!(value(&app), 10.0);
+        app.run("config.activate", json!({"row": "Small"})).unwrap();
+        assert_eq!(value(&app), 30.0);
+    }
 
     #[test]
     fn variable_creation_only_uses_free_parameter_names() {

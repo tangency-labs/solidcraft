@@ -1049,7 +1049,8 @@ pub struct ConfigActivation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-/// SolidWorks-style target scope for `config.scoped_edit`.
+
+/// Which configurations `config.scoped_edit` goes to.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ConfigScopeParam {
@@ -1100,55 +1101,4 @@ pub struct ConfigScopedEditParams {
     /// Which configurations receive the edit (default: `all_configurations`).
     #[serde(default)]
     pub scope: ConfigScopeParam,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct DisplayStateEditParams {
-    /// Display state name or id (optional when only toggling `link`).
-    #[serde(default, deserialize_with = "some_row", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<RowRef>")]
-    pub name: Option<RowRef>,
-    /// Source display state (name or id) to copy when creating a new one.
-    #[serde(default, deserialize_with = "some_row", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<RowRef>")]
-    pub from: Option<RowRef>,
-    /// Rename an existing display state.
-    #[serde(default, deserialize_with = "rename", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
-    pub rename: Option<String>,
-    /// Delete the named display state.
-    #[serde(default)]
-    pub delete: Option<bool>,
-    /// Capture current live visibility/opacity/appearances into the target display state.
-    #[serde(default)]
-    pub capture: Option<bool>,
-    /// Toggle SolidWorks-style "Link display states to configurations".
-    #[serde(default)]
-    pub link: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct DisplayStateActivateParams {
-    /// Display state to activate, by id or name.
-    #[serde(deserialize_with = "row")]
-    pub state: RowRef,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct DisplayStateSummary {
-    pub id: u64,
-    pub name: String,
-    pub config_id: Option<u64>,
-    pub active: bool,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct DisplayStateListReply {
-    pub linked: bool,
-    pub active: Option<u64>,
-    pub states: Vec<DisplayStateSummary>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
 }

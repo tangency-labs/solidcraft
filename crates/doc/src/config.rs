@@ -57,36 +57,8 @@ pub struct ConfigRow {
     /// One cell per column: expression, suppression, material name or appearance look.
     pub cells: Vec<String>,
 }
-/// Snapshot of body, component, and face appearances captured by a Display State.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DisplayAppearanceSnapshot {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub bodies: BTreeMap<String, crate::appearance::Look>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub components: BTreeMap<u64, crate::appearance::Look>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub faces: Vec<crate::appearance::FaceLook>,
-}
 
-/// A SolidWorks-style Display State: visual visibility, opacity, and appearance overrides,
-/// optionally owned by a specific configuration row (`config_id`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DisplayState {
-    pub id: u64,
-    pub name: String,
-    /// When `link_display_states` is true, the `ConfigRow::id` that owns this display state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_id: Option<u64>,
-    #[serde(default)]
-    pub visibility: crate::Visibility,
-    #[serde(default)]
-    pub appearances: DisplayAppearanceSnapshot,
-}
-
-pub const MAX_DISPLAY_STATES: usize = 256;
-
-/// SolidWorks-style target scope for inline parameter/suppression edits.
+/// Which configurations an edit of a parameter or a suppression goes to.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ConfigEditScope {
@@ -146,18 +118,6 @@ pub struct ConfigTable {
     pub suppressed_occurrences: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<ConfigRule>,
-    /// Named display states (visibility, opacity, and appearances).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub display_states: Vec<DisplayState>,
-    /// Currently active display state id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_display_state: Option<u64>,
-    /// SolidWorks "Link display states to configurations" setting.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub link_display_states: bool,
-    /// Last active display state id per configuration row id (used when linked).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub config_display_states: BTreeMap<u64, u64>,
 }
 
 /// The configuration of features about to be built again ([`Document::hold_feature_configuration`]):
@@ -241,8 +201,9 @@ fn identities_empty(map: &std::sync::Arc<BTreeMap<u64, u64>>) -> bool {
 
 impl ConfigTable {
     pub fn is_empty(&self) -> bool {
-        self.columns.is_empty() && self.rows.is_empty() && self.rules.is_empty() && self.display_states.is_empty() && !self.link_display_states
+        self.columns.is_empty() && self.rows.is_empty() && self.rules.is_empty()
     }
+
     /// The row `key` names: the one with that id, or with that name.
     pub fn row(&self, key: RowKey<'_>) -> Option<&ConfigRow> {
         self.rows
@@ -262,22 +223,6 @@ impl ConfigTable {
     /// The active row, when the table still has it.
     pub fn active_row(&self) -> Option<&ConfigRow> {
         self.row(RowKey::Name(self.active.as_deref()?))
-    }
-    pub fn display_state(&self, id: u64) -> Option<&DisplayState> {
-        self.display_states.iter().find(|ds| ds.id == id)
-    }
-
-    pub fn display_state_by_name(&self, name: &str, config_id: Option<u64>) -> Option<&DisplayState> {
-        self.display_states.iter().find(|ds| ds.name == name && (!self.link_display_states || ds.config_id == config_id))
-    }
-
-    /// Display states visible in the sidebar for the active configuration (or all when unlinked).
-    pub fn visible_display_states(&self) -> Vec<&DisplayState> {
-        if !self.link_display_states {
-            return self.display_states.iter().collect();
-        }
-        let active_id = self.active_row().map(|r| r.id);
-        self.display_states.iter().filter(|ds| ds.config_id == active_id).collect()
     }
 }
 
@@ -979,6 +924,7 @@ impl Document {
             Column::FaceAppearance(target) => appearance_cell(v).is_ok_and(|look| self.config_face_look(target) == look),
         })
     }
+
     /// Ensure `column` exists in the configuration table, backfilling existing rows with the
     /// design's current value so non-targeted rows remain unchanged. Returns the column index.
     fn ensure_config_column(&mut self, column: &Column) -> Result<usize> {
@@ -1026,6 +972,26 @@ impl Document {
         Ok(idx)
     }
 
+    /// Refuse a folder with only some of its features and joints suppressed: one value for the
+    /// folder cannot keep that in the rows an edit leaves alone.
+    fn whole_folder_state(&self, id: ObjectId) -> Result<()> {
+        let (features, joints) = self.timeline_group_contents(id);
+        let members: Vec<(&str, bool)> = features
+            .iter()
+            .filter_map(|id| self.feature(*id).map(|f| (f.name.as_str(), f.suppressed)))
+            .chain(joints.iter().filter_map(|id| self.joint(*id).map(|j| (j.name.as_str(), j.suppressed))))
+            .collect();
+        let named = |on: bool| members.iter().filter(|(_, s)| *s == on).map(|(n, _)| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let (suppressed, active) = (named(true), named(false));
+        if suppressed.is_empty() || active.is_empty() {
+            return Ok(());
+        }
+        Err(DocError::Invalid(format!(
+            "only some of the folder is suppressed ({suppressed}), not {active}: the other configurations cannot keep that with one value for the folder. \
+             Set these one by one"
+        )))
+    }
+
     fn apply_scoped_edit_to_design(&mut self, edit: &ScopedConfigEdit) -> Result<()> {
         match edit {
             ScopedConfigEdit::Param { name, expr } => {
@@ -1062,8 +1028,9 @@ impl Document {
         Ok(())
     }
 
-    /// Apply an inline parameter or suppression edit using SolidWorks-style configuration scope
-    /// (all-or-nothing). Returns any rule evaluation trace produced on the live design.
+    /// Edit a parameter or a suppression in the configurations `scope` names, all or nothing. A
+    /// row that is not one of them keeps its value: when the edit needs a new column, the column
+    /// starts with the design's own value. Returns what the rules did to the design, if it changed.
     pub fn apply_scoped_config_edit(&mut self, edit: ScopedConfigEdit, scope: ConfigEditScope) -> Result<Vec<RuleTrace>> {
         let cell_value = edit.cell_value();
         if cell_value.len() > 4096 {
@@ -1105,6 +1072,12 @@ impl Document {
         };
 
         if !target_indices.is_empty() {
+            if let Column::SuppressFolder(id) = &column
+                && !next.configs.columns.contains(&column)
+                && target_indices.len() < next.configs.rows.len()
+            {
+                next.whole_folder_state(*id)?;
+            }
             let col_idx = next.ensure_config_column(&column)?;
             for &row_idx in &target_indices {
                 if let Some(row) = next.configs.rows.get_mut(row_idx) {
@@ -1146,96 +1119,27 @@ impl Document {
         }
 
         if matches!(edit, ScopedConfigEdit::Param { .. }) {
-            // Validate every affected inactive row immediately so syntax errors or cycles roll back.
-            let active_name = next.configs.active.as_deref();
+            // Every row the edit changed must still go on the design, the active one too: the
+            // design can differ from its row, so an edit that suits the design can leave the row
+            // with a loop.
             for &row_idx in &target_indices {
-                let row = &next.configs.rows[row_idx];
-                if apply_to_design && Some(row.name.as_str()) == active_name {
-                    continue;
+                let Some(row) = next.configs.rows.get(row_idx) else { continue };
+                next.clone().apply_configuration(row.id)?;
+            }
+            // Without a column no row changed, but every row now goes on a changed design. A row
+            // that could not be used before either is not this edit's doing.
+            if target_indices.is_empty() {
+                for row in &next.configs.rows {
+                    if let Err(e) = next.clone().apply_configuration(row.id)
+                        && self.clone().apply_configuration(row.id).is_ok()
+                    {
+                        return Err(e);
+                    }
                 }
-                let mut trial = next.clone();
-                trial.apply_configuration(row.id)?;
             }
         }
         *self = next;
         Ok(trace)
-    }
-    /// Snapshot the design's current appearances for a Display State.
-    pub fn capture_display_appearances(&self) -> DisplayAppearanceSnapshot {
-        DisplayAppearanceSnapshot {
-            bodies: self.appearances.bodies.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            components: self.appearances.components.iter().map(|(k, v)| (*k, v.clone())).collect(),
-            faces: self.appearances.faces.clone(),
-        }
-    }
-
-    /// Apply a Display State's appearance snapshot onto the design. When `preserve_table_columns`
-    /// is true (during configuration switching), appearances explicitly driven by configuration
-    /// table columns take precedence over the display state.
-    pub fn apply_display_appearances(&mut self, snap: &DisplayAppearanceSnapshot, preserve_table_columns: bool) {
-        let driven_bodies: BTreeSet<&str> = if preserve_table_columns {
-            self.configs
-                .columns
-                .iter()
-                .filter_map(|c| match c {
-                    Column::Appearance(body) => Some(body.as_str()),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-        let driven_components: BTreeSet<u64> = if preserve_table_columns {
-            self.configs
-                .columns
-                .iter()
-                .filter_map(|c| match c {
-                    Column::ComponentAppearance(id) => Some(*id),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-        let driven_faces: Vec<_> = if preserve_table_columns {
-            self.configs
-                .columns
-                .iter()
-                .filter_map(|c| match c {
-                    Column::FaceAppearance(target) => Some(target),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        self.appearances.bodies.retain(|body, _| driven_bodies.contains(body.as_str()));
-        for (body, look) in &snap.bodies {
-            if !driven_bodies.contains(body.as_str()) {
-                self.appearances.bodies.insert(body.clone(), look.clone());
-            }
-        }
-        self.appearances.components.retain(|id, _| driven_components.contains(id));
-        for (id, look) in &snap.components {
-            if !driven_components.contains(id) {
-                self.appearances.components.insert(*id, look.clone());
-            }
-        }
-        self.appearances.faces.retain(|face| driven_faces.iter().any(|target| target.matches(face)));
-        self.appearances.faces.extend(snap.faces.iter().filter(|&face| !driven_faces.iter().any(|target| target.matches(face))).cloned());
-    }
-
-    /// Add a new Display State capturing `visibility` and the design's current appearances.
-    pub fn add_display_state(&mut self, name: String, config_id: Option<u64>, mut visibility: crate::Visibility) -> Result<u64> {
-        if self.configs.display_states.len() >= MAX_DISPLAY_STATES {
-            return Err(DocError::Invalid("too many display states".into()));
-        }
-        visibility.before_isolate = None;
-        let id = self.allocate_id()?;
-        let appearances = self.capture_display_appearances();
-        self.configs.display_states.push(DisplayState { id, name, config_id, visibility, appearances });
-        Ok(id)
     }
 }
 
@@ -1672,6 +1576,32 @@ mod tests {
         d.apply_configuration("FeatureWins").unwrap();
         assert!(!d.feature(f_inner).unwrap().suppressed);
         assert!(d.configuration_matches());
+    }
+
+    /// The active row is tried like the others: the design can differ from it, and an edit that
+    /// suits the design can leave the row with `a = b`, `b = a`.
+    #[test]
+    fn a_scoped_edit_that_leaves_a_row_with_a_loop_is_refused() {
+        let mut d = Document::new("Loop");
+        d.set_param("a", "10 mm", None, None).unwrap();
+        d.set_param("b", "a", None, None).unwrap();
+        let one = d.add_configuration_row("One".into(), vec![]).unwrap();
+        d.add_configuration_row("Two".into(), vec![]).unwrap();
+        d.configs.active = Some("One".into());
+        let edit = |name: &str, expr: &str| ScopedConfigEdit::Param { name: name.into(), expr: expr.into() };
+        d.apply_scoped_config_edit(edit("b", "a"), ConfigEditScope::ThisConfiguration).unwrap();
+        // The design no longer has the row's `b = a`.
+        d.set_param("b", "5 mm", None, None).unwrap();
+        for scope in [ConfigEditScope::ThisConfiguration, ConfigEditScope::AllConfigurations, ConfigEditScope::Specify { rows: vec![one] }] {
+            let before = d.clone();
+            let error = d.apply_scoped_config_edit(edit("a", "b"), scope.clone()).unwrap_err().to_string();
+            assert!(error.contains("configuration `One`"), "{scope:?}: {error}");
+            assert_eq!(d.configs, before.configs, "{scope:?}");
+            assert_eq!(d.param("a").unwrap().expr, "10 mm", "{scope:?}");
+        }
+        d.apply_scoped_config_edit(edit("a", "12 mm"), ConfigEditScope::ThisConfiguration).unwrap();
+        d.apply_configuration(one).unwrap();
+        assert_eq!(d.param_values().0["b"].v, 12.0);
     }
 
     #[test]
