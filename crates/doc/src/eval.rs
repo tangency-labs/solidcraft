@@ -30263,7 +30263,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         let walls = crate::name_lookup::numbered_face_feature(n).and_then(|id| {
             let maker = doc.feature(id).filter(|m| matches!(m.kind, FeatureKind::SurfaceMidsurface { .. }))?;
             let now = state.named_faces.get(&id)?;
-            let found = crate::name_lookup::midsurface_sheet_by_walls(input, body, n, from, &maker.kind.face_points(), now)?;
+            let found = crate::name_lookup::midsurface_sheet_by_walls(input, body, n, from, (&maker.kind.face_points(), &maker.face_names), now)?;
             Some((found, maker))
         });
         let hit = match walls {

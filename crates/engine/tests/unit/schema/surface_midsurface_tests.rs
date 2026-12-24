@@ -1335,6 +1335,30 @@ fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
     }
 }
 
+/// #39192: two ribs in line, 20 and 24 long at x = 30 on a plate 110 x 60 x 3, have one halfway
+/// plane, so the walls leave both. Moved to x = 36, the point moved with them is on its own only.
+#[test]
+fn offsets_of_a_midsurface_stay_on_ribs_in_line() {
+    let rib = |y: f64, long: f64| json!({"corner": ["X", y, 3], "length": 2, "width": long, "height": 20, "operation": "join", "targets": ["P"]});
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "X", "value": "30"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 3, "body_name": "P"})),
+        ("solid.box", rib(0.0, 20.0)),
+        ("solid.box", rib(36.0, 24.0)),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[31, 6, 8]], "distance": 5, "body_name": "Off20"})),
+        ("surface.offset", json!({"faces": [[31, 53, 8]], "distance": 5, "body_name": "Off24"})),
+        ("surface.offset", json!({"faces": [[89, 32, 1.5]], "distance": 5, "body_name": "OffPlate"})),
+    ]);
+    s.execute("parameters.change", &json!({"name": "X", "value": "36"})).unwrap_or_else(|e| panic!("{e}"));
+    for (name, area) in [("Off20", 20.0 * 21.5), ("Off24", 24.0 * 21.5), ("OffPlate", 110.0 * 60.0)] {
+        let state = s.model.state();
+        let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+        let got = solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area;
+        assert!((got - area).abs() < 1e-6 && off_warning(&s, name).is_empty(), "{name} is {got} mm², not {area}");
+    }
+}
+
 /// #39192: a wall cut shorter than the saved point is not the one picked there, though the two are
 /// parallel. A plate 160 x 50 x 3 with a rib 2 thick along its edge x = 0 and one 40 long at
 /// x = 30, both 12 high; an Offset by 5 of the first's sheet, picked 44 along it, past the other's
