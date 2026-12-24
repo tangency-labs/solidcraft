@@ -1180,6 +1180,18 @@ pub(super) fn resolve_new_placed(
     src: &LinkSource,
     placement: &LinkPlacement,
 ) -> Result<NewLink> {
+    resolve_new_placed_fit(s, doc, id, kind, src, placement, true)
+}
+
+fn resolve_new_placed_fit(
+    s: &Session,
+    doc: &Document,
+    id: u64,
+    kind: LinkKind,
+    src: &LinkSource,
+    placement: &LinkPlacement,
+    scan_fit: bool,
+) -> Result<NewLink> {
     let vals =
         if sketch_plane_needs_params(doc, id) || link_source_needs_params(src) { doc.evaluation_values() } else { std::collections::BTreeMap::new() };
     let raw = s.model.state_before(id);
@@ -1187,7 +1199,7 @@ pub(super) fn resolve_new_placed(
     let framed = state_for_sketch_scoped(s, &shown, id, &raw, &[], true)?;
     let plane = sketch_plane_with(&shown, &vals, id, &framed)?;
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
-    let (r, relative) = solidcraft_doc::project::resolve_placed(doc, &vals, placed, &plane, kind, src, placement)?;
+    let (r, relative) = solidcraft_doc::project::resolve_placed_fit(doc, &vals, placed, &plane, kind, src, placement, scan_fit)?;
     // A mesh body's face is found again by its point, not a name (#13464), as on the ordinary path.
     let named = |body: &str| raw.body(body).filter(|body| !body.body.is_mesh());
     let face_name = match (&r.source, r.face_index) {
@@ -1277,6 +1289,14 @@ enum Added {
     NoTrace(EngineError),
 }
 
+/// Whether `sk` already carries an unmarked (pre-`scan_fit`) body or face intersect link: picking
+/// that mesh again resolves with `ChainFit::Scan`, whose curves differ from the older chord fit,
+/// so the duplicate check also tests the legacy fit (curve-by-curve equality still prevents false
+/// positives across different bodies or placements).
+fn has_legacy_mesh_intersect(sk: &Sketch) -> bool {
+    sk.links.iter().any(|l| l.kind == LinkKind::Intersect && !l.scan_fit && matches!(l.source, LinkSource::Body { .. } | LinkSource::Face { .. }))
+}
+
 /// [`add_link`]. With `skip_present`, nothing is added for a reference everything of which is
 /// linked into the sketch already ([`Added::Present`]), nor for a plane with no line on the
 /// sketch plane ([`Added::NoTrace`]).
@@ -1297,8 +1317,18 @@ fn add_link_unless_present(
             LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, Some(placement.source.as_slice())),
             _ => sk.link_geometry_present(&r.geom),
         };
-        if skip_present && r.wires.is_empty() && present {
-            return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+        if skip_present && r.wires.is_empty() {
+            if present {
+                return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+            }
+            if kind == LinkKind::Intersect
+                && r.scan_fit
+                && has_legacy_mesh_intersect(sk)
+                && let Ok(old) = resolve_new_placed_fit(s, doc, id, kind, &src, &placement, false)
+                && sk.link_geometry_or_points_present(&old.resolved.geom, &old.resolved.source, Some(placement.source.as_slice()))
+            {
+                return Ok(Added::Present(sk.links_showing(&old.resolved.geom, kind)));
+            }
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
         sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
@@ -1307,6 +1337,7 @@ fn add_link_unless_present(
             l.face_name = new.face_name;
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
+            l.scan_fit = r.scan_fit;
         }
         return Ok(Added::Link(link, r.cut_at_edge));
     }
@@ -1336,8 +1367,18 @@ fn add_link_unless_present(
         LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, None),
         _ => sk.link_geometry_present(&r.geom),
     };
-    if skip_present && r.wires.is_empty() && present {
-        return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+    if skip_present && r.wires.is_empty() {
+        if present {
+            return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
+        }
+        if kind == LinkKind::Intersect
+            && r.scan_fit
+            && has_legacy_mesh_intersect(sk)
+            && let Ok(old) = solidcraft_doc::project::resolve_at_fit(&doc, &vals, &st, &plane, kind, &src, frame.as_ref(), false)
+            && sk.link_geometry_or_points_present(&old.geom, &old.source, None)
+        {
+            return Ok(Added::Present(sk.links_showing(&old.geom, kind)));
+        }
     }
     // A mesh body is one face whose name says nothing of the flat patch picked: the link keeps
     // the point instead (#13464), as an edge of a mesh body keeps no name.
@@ -1373,6 +1414,7 @@ fn add_link_unless_present(
         l.edge_name = edge_name;
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
+        l.scan_fit = r.scan_fit;
         l.read_planes = read_planes;
     }
     Ok(Added::Link(link, cut_at_edge))

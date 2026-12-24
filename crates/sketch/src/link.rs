@@ -472,6 +472,12 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// A section linked to a flat-shaded mesh after scan-aware arc fitting was introduced
+    /// (#34018): its loose fit keeps rounded corners as arcs. Absent (`false`) on sections linked
+    /// before this change, which keep the older fit so saved curves and downstream features still
+    /// follow edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scan_fit: bool,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
@@ -544,6 +550,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            scan_fit: false,
             read_planes: None,
         }
     }
@@ -2602,8 +2609,9 @@ impl Sketch {
         let partition = self.saved_circle_partition(id, geom);
         let geom = partition.as_deref().unwrap_or(geom);
         let halves = self.saved_halves(id, geom);
-        let split = if halves.is_none()
-            && identities.is_empty()
+        let geom = halves.as_deref().unwrap_or(geom);
+        // Beside a hole kept as its halves, the other edges may have been saved in pieces too (#38882).
+        let split = if identities.is_empty()
             && self.link(id).is_some_and(|link| {
                 link.kind == LinkKind::Project
                     && matches!(link.source, LinkSource::Face { .. })
@@ -2614,7 +2622,7 @@ impl Sketch {
         } else {
             None
         };
-        let geom = halves.as_deref().or(split.as_deref()).unwrap_or(geom);
+        let geom = split.as_deref().unwrap_or(geom);
         let arcs = self.saved_arcs(id, geom);
         let geom = arcs.as_deref().unwrap_or(geom);
         let lay = match precomputed_lay.filter(|_| halves.is_none() && split.is_none() && arcs.is_none()) {
