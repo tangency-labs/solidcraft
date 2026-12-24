@@ -5156,6 +5156,14 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         {
             out.push(format!("the sheet of faces {:?}: {note}", s.faces));
         }
+        // A wall that starts at the sheet's edge and stops inside it ([`surface_bodies`]): the
+        // sheet is whole under it, so the two have no edge in common to be sewn along.
+        if !s.curved && matches!(ms::without_slits(&s.corners), Ok(Some(_))) {
+            out.push(format!(
+                "the sheet of faces {:?} runs on under a wall that starts at its edge and stops inside it: the two lie together there, but are not sewn",
+                s.faces
+            ));
+        }
         // A tapered wall's shell carries one thickness: the analyst decides whether that will do.
         // A freeform wall's sheet is within a proved bound of its mid-surface: said with it.
         for note in s.notes.iter().filter(|n| n.starts_with("a drafted wall") || n.starts_with("a freeform wall")) {
@@ -5222,8 +5230,12 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         // The sheet's own frame: its corners and holes are read in it.
         let plane = sheet.frame;
         let frame = frame_of(&plane);
+        // A wall that starts at the sheet's edge and stops inside it leaves a slit in the outline
+        // (both sides of its foot are on its halfway plane): the sheet runs on under it, whole.
+        let whole = if sheet.curved { None } else { ms::without_slits(&sheet.corners).map_err(ops_err("a slit in a sheet's outline"))? };
+        let corners = whole.as_ref().unwrap_or(&sheet.corners);
         // Corners the joints brought together are one corner.
-        let pts = distinct_corners(&frame, &sheet.corners)?;
+        let pts = distinct_corners(&frame, corners)?;
         if !sheet.curved && pts.len() < 3 {
             return Err(bad(format!("the sheet of faces {:?} has fewer than three distinct corners", sheet.faces)));
         }
