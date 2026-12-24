@@ -111,7 +111,8 @@ fn tabbed(tabs: &[([f64; 3], [f64; 3])]) -> Body {
 fn shells_to(b: &Body, at: [f64; 3], t: f64, want: f64, what: &str) {
     let order = b.to_record().unwrap().1;
     let open = b.face_at(&order, at, 1e-3).unwrap().expect("an open face");
-    shell(b, &order, &[open], -t).unwrap_or_else(|e| panic!("{what}, t {t}: {e}"));
+    let refused = shell(b, &order, &[open], -t).err();
+    assert!(refused.is_none(), "{what}, t {t}: {refused:?}");
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{what}, t {t}: {}", report.text);
     let got = b.volume(1e-10).unwrap();
