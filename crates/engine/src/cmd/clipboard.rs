@@ -143,6 +143,33 @@ pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
     }
 }
 
+/// Whether the copy of `pipe`, the record of the Form Revolve `original` that follows its
+/// source, carried into the target by `carried`, would turn the other way round than its
+/// original. A profile drawn in a sketch plane turns toward the plane's normal, which the paste
+/// carries with it; one of CAD edges or 3D curves turns right-handed about its axis. An edge, a
+/// face or a sketch curve of the model gives that axis along its largest positive component in
+/// the frame it is read in (`model_axis_in`), so a change of frame that takes that component
+/// negative turns the copy's axis round, and its turn with it. An origin axis, an edge of one
+/// occurrence and a construction axis keep the way they point. What cannot be read stays as
+/// it is, for the copy to report.
+fn turns_over(s: &Session, original: &solidcraft_doc::Feature, pipe: &solidcraft_doc::forms::Pipe, carried: &solidcraft_doc::Mat) -> bool {
+    let Some(AxisRef::Model { geo }) = pipe.axis() else { return false };
+    if matches!(geo, GeoRef::Datum { .. } | GeoRef::PlacedEdge { .. } | GeoRef::Axis { .. }) || solidcraft_doc::is_identity(carried) {
+        return false;
+    }
+    let before = s.model.state_before(original.id);
+    let Ok(state) = solidcraft_doc::state_in_frame(&s.doc, &before, original.component) else { return false };
+    if let solidcraft_doc::forms::PipeSource::Sketch { sketch, curves } = &pipe.source
+        && state.sketch(sketch.0).is_some_and(|solved| curves.iter().all(|id| solved.sketch.curve_index(id).is_some()))
+    {
+        return false;
+    }
+    let Ok((_, direction)) = solidcraft_doc::construct::model_axis_in(Some(s.doc.as_ref()), &state, geo, original.component) else { return false };
+    let moved = solidcraft_doc::apply_vector(carried, direction);
+    solidcraft_kernel::affine::unit_axis_direction(moved.into(), solidcraft_geom::EPS)
+        .is_some_and(|read| solidcraft_kernel::form_maths::component_along(moved, read.into()) < 0.0)
+}
+
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.paste";
     match p.get("from_design") {
@@ -377,6 +404,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => None,
         };
+        let turned_over = following.as_ref().is_some_and(|(_, _, pipe)| turns_over(s, &f, pipe, &carried));
         // The bodies it makes, apart from the material a cut that keeps what it removes keeps: those
         // are named in its `kept_names`.
         let bodies_made = |kept: bool| -> Vec<String> {
@@ -490,6 +518,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     let back = solidcraft_doc::mat_inverse(&rebuilt).ok_or_else(|| bad(cmd, "the paste's move cannot be inverted"))?;
                     solidcraft_doc::forms::Placement::from_matrix(&solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&m, &placement.matrix()), &back))?
                 };
+            }
+            // Where the copy reads its edge axis the other way round, it turns the other way, so
+            // it sweeps the side its original does.
+            if turned_over
+                && let Some(solidcraft_doc::forms::Generator::Revolve(revolve)) =
+                    definition.pipe.as_deref_mut().and_then(|pipe| pipe.generator.as_mut())
+            {
+                revolve.settings.angle = -revolve.settings.angle;
             }
         }
         if let Some(line) = fixed_axis
@@ -2025,6 +2061,75 @@ mod tests {
                     wrong.push(format!("{what}: {first:?} {there:?}"));
                 }
             }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A Form Revolve of CAD edges turns right-handed about its edge axis, which an edge gives
+    /// along its largest positive component in the frame the Form reads it in. A quarter turn of
+    /// the upright edge at x = 20, y = 0 of the 20 mm cube `Support` about its upright edge at
+    /// x = y = 0, which points up, goes from +X to +Y: the sheet stands in x, y and z 0..20.
+    /// Pasted with the cube, and alone, into a component standing 100 mm along X and turned half
+    /// a turn about X, the copy stays where the first sheet is. There the edge reads as pointing
+    /// down, along -Z; up again, the copy turned from +X towards the component's +Y, which is the
+    /// world's -Y, and stood in y -20..0. A profile drawn in a sketch keeps its turn as it is.
+    #[test]
+    fn a_form_revolve_of_edges_about_an_edge_pasted_into_a_component_turned_over_turns_its_own_way() {
+        use solidcraft_kernel::api::Vec3;
+        let mut wrong = Vec::new();
+        for features in [&["Support", "Quarter"][..], &["Quarter"][..]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Support", "body_name": "Support", "operation": "new"}));
+            let mesh = s.model.state().body("Support").unwrap().mesh();
+            let on = |p: &Vec3| (p.x - 20.0).abs() < 1e-8 && p.y.abs() < 1e-8;
+            let profile = mesh.edges.iter().position(|edge| edge.first().is_some_and(on) && edge.last().is_some_and(on)).unwrap();
+            let request = json!({"body": "Support", "edges": [profile], "axis": {"edge": [0, 0, 10]}, "angle": 90, "segments": 2, "around": 4});
+            run(&mut s, "form.revolve", request);
+            let quarter = run(&mut s, "form.prototype.commit", json!({"name": "Quarter", "tolerance": 0.01}))["feature"].as_u64().unwrap();
+            let made = run(&mut s, "component.create", json!({"name": "Turned", "activate": false}));
+            let (turned, at) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+            run(&mut s, "occurrence.ground", json!({"occurrence": at, "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": at, "translate": [100, 0, 0], "axis": [1, 0, 0], "angle": "180 deg"}));
+            run(&mut s, "timeline.copy", json!({"features": features}));
+            let r = run(&mut s, "timeline.paste", json!({"component": turned, "component_path": [at]}));
+            let what = format!("{features:?}");
+            if r["errors"].as_array().map(Vec::len) != Some(0) {
+                wrong.push(format!("{what}: {}", r["errors"]));
+                continue;
+            }
+            let last = r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+            let state = s.world_state().unwrap();
+            let bounds = |feature: u64| state.bodies.iter().find(|b| b.feature == feature).and_then(|b| b.body.exact_bounds().ok());
+            let (Some(first), Some(there)) = (bounds(quarter), bounds(last)) else {
+                wrong.push(format!("{what}: no body"));
+                continue;
+            };
+            // Finished to 0.01 mm; the two ways the quarter can turn lie 20 mm apart.
+            let near = |got: Vec3, want: [f64; 3]| (got.x - want[0]).abs() < 0.1 && (got.y - want[1]).abs() < 0.1 && (got.z - want[2]).abs() < 0.1;
+            assert!(near(first.min, [0.0, 0.0, 0.0]) && near(first.max, [20.0, 20.0, 20.0]), "{what}: {first:?}");
+            if there.min.dist(first.min) > 1e-6 || there.max.dist(first.max) > 1e-6 {
+                wrong.push(format!("{what}: {first:?} {there:?}"));
+            }
+        }
+        // A profile drawn in a sketch turns toward the sketch's normal, which the paste turns
+        // over with it, whichever way the edge reads: a quarter of the ring about the edge of
+        // `Block` pasted so with the box and its section stays where the first quarter is too.
+        let mut s = Session::default();
+        let (ring, with) = ring_about(&mut s, "Form Revolve", "edge of a copied body", 90);
+        let made = run(&mut s, "component.create", json!({"name": "Turned", "activate": false}));
+        let (turned, at) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        run(&mut s, "occurrence.ground", json!({"occurrence": at, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": at, "translate": [100, 0, 0], "axis": [1, 0, 0], "angle": "180 deg"}));
+        let features: Vec<&str> = with.into_iter().chain(["Section", "Ring"]).collect();
+        run(&mut s, "timeline.copy", json!({"features": features}));
+        let r = run(&mut s, "timeline.paste", json!({"component": turned, "component_path": [at]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let last = r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+        let state = s.world_state().unwrap();
+        let bounds = |feature: u64| state.bodies.iter().find(|b| b.feature == feature).and_then(|b| b.body.exact_bounds().ok());
+        let (first, there) = (bounds(ring).unwrap(), bounds(last).unwrap());
+        if there.min.dist(first.min) > 1e-6 || there.max.dist(first.max) > 1e-6 {
+            wrong.push(format!("drawn in a sketch: {first:?} {there:?}"));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
