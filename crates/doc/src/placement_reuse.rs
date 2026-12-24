@@ -1294,6 +1294,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceInset { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::MeshConvert { .. }
@@ -1309,6 +1310,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
         body_name_log: _,
@@ -1485,6 +1487,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        old_cap_names,
         participants,
         touching,
         keep_removed,
@@ -1518,6 +1521,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *old_cap_names == b.old_cap_names
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed

@@ -1963,6 +1963,59 @@ fn a_ball_with_a_through_hole_and_a_flat_whose_axes_are_turned_imports_whole() {
     }
 }
 
+/// #39255: a ball of radius 10 with two holes of radius 2 side by side, one touching the sphere's
+/// seam and one across it. The seam runs from pole to pole, so it is the sphere's own; taken for a
+/// seam between rims, it was left out, and the ball came in as the two hole walls alone. A hole
+/// whose axis lies w from the centre takes 2√(R² − ρ²) at each distance ρ from the parallel through
+/// it, integrated over its disc: w = √20 and w = 4.
+#[test]
+fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
+/// Balls whose seams between rims are more than one edge each: one seam in two edges end to end and
+/// one in three (a hole of radius 8.863 through a ball of radius 12.5, cut flat too), and one running on
+/// from the second rim to a dead end at the pole the sphere was drawn about (two flats facing each
+/// other). Both came in closed as the wrong side of the ball. By hand: the ball less the hole,
+/// (4/3) π (R² − r²)^(3/2), or the whole ball, less π h² (3R − h) / 3 for each flat, h = R −
+/// √(R² − r²) for a flat with a rim of radius r. The same wherever the file starts the loop.
+#[test]
+fn a_ball_whose_rims_are_joined_by_seams_of_several_edges_imports_whole() {
+    use std::f64::consts::PI;
+    let cap = |ball: f64, rim: f64| {
+        let h = ball - (ball * ball - rim * rim).sqrt();
+        PI * h * h * (3.0 * ball - h) / 3.0
+    };
+    let inner: f64 = 12.5 * 12.5 - 8.863207988483653 * 8.863207988483653;
+    let hole = 4.0 / 3.0 * PI * inner * inner.sqrt() - cap(12.5, 3.8318898139938735);
+    let flats = 4.0 / 3.0 * PI - cap(1.0, 0.5540088262701404) - cap(1.0, 0.8279239644406157);
+    for (what, text, whole) in [
+        (
+            "seams in two and three edges",
+            include_str!("../../../../tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step"),
+            hole,
+        ),
+        ("a seam that runs on to a pole", include_str!("../../../../tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step"), flats),
+    ] {
+        // The sphere's loop is the longest.
+        let list = text.split("EDGE_LOOP('',(").skip(1).filter_map(|l| l.split(')').next()).max_by_key(|l| l.len()).unwrap();
+        let mut edges: Vec<&str> = list.split(',').collect();
+        for start in 0..edges.len() {
+            let imp = step_import(&text.replace(list, &edges.join(","))).unwrap();
+            assert_eq!(imp.bodies.len(), 1, "{what} from {start}: {:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("turned")), "{what} from {start}: {:?}", imp.warnings);
+            let m = measure(&imp.bodies[0].body).unwrap();
+            assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-6, "{what} from {start}: {} vs {whole}", m.volume);
+            edges.rotate_left(1);
+        }
+    }
+}
+
 /// A ball of radius 5 squashed to 3/5 along its axis, a revolved ellipse, cut flat by planes
 /// parallel to the axis and written with no seam (#34324). The seam it gets lies on a quarter line
 /// of the revolution, the first that the cuts leave clear: they are put across the first, the
