@@ -520,10 +520,13 @@ crate::dialog_descriptor::dialog_descriptors! {
                 refold: bool,
             },
             /// Convert (#6748): no face is fixed; the sheet is every face of the body but the
-            /// skipped ones, or the faces picked and every face a bend joins to them, each a panel
-            /// however thin the body, and the sharp edges are cut open but the bends. The faces
-            /// picked to engrave are a pocket of the panel round them.
+            /// skipped ones, or, as Thicken, the faces picked and every face a bend joins to them,
+            /// each a panel however thin the body, and the sharp edges are cut open but the bends.
+            /// The faces picked to engrave are a pocket of the panel round them.
             Convert {
+                /// Thicken: the sheet is built up from the faces picked. Off, Convert: it is the
+                /// whole body less the faces skipped. Each has its own inputs (`FROM_BODY`).
+                thicken: bool,
                 rule: usize,
                 /// The side of the faces the material lies on (index into `MATERIAL_SIDES`).
                 side: usize,
@@ -534,14 +537,19 @@ crate::dialog_descriptor::dialog_descriptors! {
                 keep_body: bool,
             },
             /// Recognize (#6748): a body that is sheet metal already becomes the rule's sheet;
-            /// with a new rule's name, a rule made from the body first.
+            /// with a new rule, one made from the body first.
             Recognize {
                 rule: usize,
-                /// The name of a new rule made from the body (empty: the rule chosen).
-                new_rule: String,
-                /// The body last measured with the Surface Face and Skip Faces picks it was read
+                /// A rule made from the body, by the name typed, in place of the rule chosen.
+                new_rule: bool,
+                name: String,
+                /// A face of the side that is the sheet's surface: none for the side Recognize
+                /// takes by itself, the other side's with Flip Side on, or the one a design was
+                /// saved with.
+                face: Option<Vec3>,
+                /// The body last measured, with the face and the Skip Faces picks it was read
                 /// with, and what was read of it or why it is no sheet.
-                measured: Option<((String, Option<Vec3>, Vec<Vec3>), Result<String, String>)>,
+                measured: Option<((String, Option<Vec3>, Vec<Vec3>), Result<solidcraft_engine::doc::SheetMeasure, String>)>,
             },
             /// The rule manager: the rule shown (index into the rules, or past the end for a new one).
             Rules {
@@ -596,6 +604,7 @@ impl Sm {
             Sm::CornerJoin { .. } => "cmd.sheet.corner_join",
             Sm::Unfold { refold: false } => "UNFOLD",
             Sm::Unfold { refold: true } => "REFOLD",
+            Sm::Convert { thicken: true, .. } => THICKEN_TITLE,
             Sm::Convert { .. } => "CONVERT TO SHEET METAL",
             Sm::Recognize { .. } => "RECOGNIZE SHEET METAL",
             Sm::Rules { .. } => "SHEET METAL RULES",
@@ -701,8 +710,13 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
         "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
-        "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
-        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), measured: None }, recognize_inputs()),
+        "sheet.convert" => {
+            // Faces selected before are the faces to thicken; a body is one to convert.
+            let selected = &app.session.selection;
+            let thicken = selected.iter().any(|x| matches!(x, Sel::Face { .. })) && !selected.iter().any(|x| matches!(x, Sel::Body { .. }));
+            from_body_form(usize::from(thicken))
+        }
+        "sheet.recognize" => from_body_form(2),
         "sheet.manage_rules" => {
             let active = app.session.doc.sheet.active.clone();
             let rules = rule_list(app);
@@ -753,6 +767,17 @@ fn rule_names(app: &SolveApp) -> Vec<String> {
     std::iter::once("(active rule)".to_string()).chain(rule_list(app).into_iter().map(|r| r.name)).collect()
 }
 
+/// The name a rule made from a body takes where none is typed: the first `RuleN` still free, as
+/// the rule manager numbers them.
+fn free_rule_name(app: &SolveApp) -> String {
+    let rules = rule_list(app);
+    let mut n = rules.len().saturating_add(1);
+    while rules.iter().any(|r| r.name == format!("Rule{n}")) {
+        n = n.saturating_add(1);
+    }
+    format!("Rule{n}")
+}
+
 fn rule_combo(app: &SolveApp, host: &mut impl ToolBody, id: &str, rule: &mut usize) {
     let names = rule_names(app);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -774,15 +799,60 @@ fn flange_type(inputs: &[SelInput]) -> usize {
 /// Converting, the sides of the faces the material can lie on, and their labels.
 const MATERIAL_SIDES: [(&str, &str); 2] = [("inside", "Inside"), ("outside", "Outside")];
 
-/// Recognize's inputs (#6748): the body that is sheet metal already, a face whose side is the
-/// sheet's surface (none: its largest face's), the faces left out, and the bend edges.
+/// Recognize's inputs (#6748): the body that is sheet metal already and the faces left out. The
+/// bend edges come in with a body that has sharp edges ([`read_recognized`]).
 pub(crate) fn recognize_inputs() -> Vec<SelInput> {
-    vec![
-        SelInput::new("Body", BODIES, false),
-        SelInput::new("Surface Face", FACES, false),
-        SelInput::new("Skip Faces", FACES, true),
-        SelInput::new("Bend Edges", EDGES, true),
-    ]
+    vec![SelInput::new("Body", BODIES, false), SelInput::new("Skip Faces", FACES, true)]
+}
+
+/// The sharp edges to bend, for each way a body becomes sheet metal.
+fn bend_edges_input() -> SelInput {
+    SelInput { tip: Some("sheet.convert.bend_edges_tip"), ..SelInput::new(BEND_EDGES, EDGES, true) }
+}
+
+const BEND_EDGES: &str = "Bend Edges";
+
+/// The picks of the input labelled `label`, wherever it is in the form.
+fn labelled<'a>(inputs: &'a [SelInput], label: &str) -> &'a [Sel] {
+    inputs.iter().find(|i| i.label == label).map_or(&[], |i| i.items.as_slice())
+}
+
+/// Recognize's body measured again where the body, its side or the Skip Faces changed, and its
+/// Bend Edges box shown where the body has sharp edges to bend (or picks already). A body whose
+/// bends are modelled with their radii asks for none.
+pub(crate) fn read_recognized(app: &SolveApp, k: &mut Sm, inputs: &mut Vec<SelInput>, active: &mut usize) {
+    let Sm::Recognize { face, measured, .. } = k else { return };
+    match picked_body(inputs) {
+        Some(name) => {
+            // The side picked on another body says nothing of this one's.
+            if measured.as_ref().is_some_and(|((was, ..), _)| *was != name) {
+                *face = None;
+            }
+            let key = (name, *face, labelled(inputs, "Skip Faces").face_points());
+            if measured.as_ref().is_none_or(|(k, _)| *k != key) {
+                let read = measure_body(app, &key.0, key.1, &key.2);
+                *measured = Some((key, read));
+            }
+        }
+        None => *measured = None,
+    }
+    let sharp = matches!(measured, Some((_, Ok(m))) if m.sharp);
+    match inputs.iter().position(|i| i.label == BEND_EDGES) {
+        None if sharp => {
+            // Next after the body, and the one to pick into next.
+            inputs.insert(1, bend_edges_input());
+            if *active > 1 || inputs.get(2).is_some_and(|i| !i.items.is_empty()) {
+                *active = active.saturating_add(1);
+            }
+        }
+        Some(i) if !sharp && inputs.get(i).is_some_and(|b| b.items.is_empty()) => {
+            inputs.remove(i);
+            if *active > i {
+                *active -= 1;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The world body name every picked edge in input 0 lies on, when all picked edges belong to one
@@ -814,30 +884,94 @@ fn own_thickness(app: &SolveApp, name: &str) -> Option<f64> {
     solidcraft_engine::doc::measure_sheet_body(mb, None, &[], &solidcraft_engine::doc::IDENTITY).ok().map(|m| m.thickness)
 }
 
-/// What Recognize reads of body `name` (#6748), as its dialog says it: its thickness and its
-/// modelled bends' radii, or why it is no sheet. Read as the command reads it, from the side of
-/// the Surface Face picked at `face` less the Skip Faces picked at `skip`; the picks are where the
-/// body is shown, so the body is read there too (as placed, a rigid move of the model's).
-fn measure_text(app: &SolveApp, name: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<String, String> {
+/// What Recognize reads of body `name` (#6748), or why it is no sheet. Read as the command reads
+/// it, from the side of the face at `face` less the Skip Faces picked at `skip`; the picks are
+/// where the body is shown, so the body is read there too (as placed, a rigid move of the
+/// model's).
+fn measure_body(app: &SolveApp, name: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<solidcraft_engine::doc::SheetMeasure, String> {
     let state = crate::open_meshing::session_world(&app.session);
     let mb = state.body(name).ok_or_else(|| format!("no body `{name}`"))?;
-    let m = solidcraft_engine::doc::measure_sheet_body(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
-    let radii: Vec<String> = m.radii.iter().map(|r| format!("R {r:.3}")).collect();
-    let bends = if radii.is_empty() { "-".to_string() } else { radii.join(", ") };
-    Ok(tr!("sheet.recognize_measured", thickness = &format!("{:.3}", m.thickness), bends = &bends))
+    solidcraft_engine::doc::measure_sheet_body(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())
 }
 
-/// Convert's inputs (#6748): the body (a solid or a surface body), the bend edges, the faces left
-/// out, the faces that make the sheet (none: every face but those left out), and the walls and
-/// floors of recesses kept as engravings (none: a recess's faces are panels too).
+/// A measured body as Recognize's dialog says it: its thickness and its modelled bends' radii.
+fn measured_text(m: &solidcraft_engine::doc::SheetMeasure) -> String {
+    let radii: Vec<String> = m.radii.iter().map(|r| format!("R {r:.3}")).collect();
+    let bends = if radii.is_empty() { "-".to_string() } else { radii.join(", ") };
+    tr!("sheet.recognize_measured", thickness = &format!("{:.3}", m.thickness), bends = &bends)
+}
+
+/// Convert's inputs (#6748): the body (a solid or a surface body), every face of which makes the
+/// sheet, the bend edges, the faces left out, and the walls and floors of recesses kept as
+/// engravings (none: a recess's faces are panels too).
 pub(crate) fn convert_inputs() -> Vec<SelInput> {
     vec![
         SelInput::new("Body", BODIES, false),
-        SelInput::new("Bend Edges", EDGES, true),
+        bend_edges_input(),
         SelInput::new("Skip Faces", FACES, true),
-        SelInput::new("Faces", FACES, true),
         SelInput::new("Engrave Faces", FACES, true),
     ]
+}
+
+/// Thicken's inputs: the faces that make the sheet, the bend edges, and the walls and floors of
+/// recesses kept as engravings. The body is the one the faces are on.
+pub(crate) fn thicken_inputs() -> Vec<SelInput> {
+    vec![SelInput::new("Faces", FACES, true), bend_edges_input(), SelInput::new("Engrave Faces", FACES, true)]
+}
+
+/// What makes a sheet of a body, the buttons at the top of one dialog: its name, what it does,
+/// and the button's place for scenarios.
+pub(crate) const FROM_BODY: [(&str, &str, &str); 3] = [
+    ("sheet.convert.mode_convert", "sheet.convert.mode_convert_hint", "dialog:sheet_from:convert"),
+    ("sheet.convert.mode_thicken", "sheet.convert.mode_thicken_hint", "dialog:sheet_from:thicken"),
+    ("sheet.convert.mode_recognize", "sheet.convert.mode_recognize_hint", "dialog:sheet_from:recognize"),
+];
+
+/// The dialog's title on Thicken, which has no command of its own: `sheet.convert` runs it.
+pub(crate) const THICKEN_TITLE: &str = "sheet.convert.title_thicken";
+
+/// Which of [`FROM_BODY`] the dialog is on.
+pub(crate) fn from_body_mode(k: &Sm) -> Option<usize> {
+    match k {
+        Sm::Convert { thicken, .. } => Some(usize::from(*thicken)),
+        Sm::Recognize { .. } => Some(2),
+        _ => None,
+    }
+}
+
+/// Mode `mode` of [`FROM_BODY`] as it opens, with its own inputs.
+pub(crate) fn from_body_form(mode: usize) -> (Sm, Vec<SelInput>) {
+    match mode {
+        2 => (Sm::Recognize { rule: 0, new_rule: false, name: String::new(), face: None, measured: None }, recognize_inputs()),
+        mode => {
+            let thicken = mode == 1;
+            (Sm::Convert { thicken, rule: 0, side: 0, thin: None, keep_body: false }, if thicken { thicken_inputs() } else { convert_inputs() })
+        }
+    }
+}
+
+/// What two modes both ask for goes along from one to the other: the rule, the material's side,
+/// whether the body is kept, and, where the mode shown has none yet, the body and the bend edges.
+pub(crate) fn carry_from_body(from: &Sm, picked: &[SelInput], to: &mut Sm, inputs: &mut Vec<SelInput>) {
+    if let (Sm::Convert { rule: was, .. } | Sm::Recognize { rule: was, .. }, Sm::Convert { rule, .. } | Sm::Recognize { rule, .. }) = (from, &mut *to)
+    {
+        *rule = *was;
+    }
+    if let (Sm::Convert { side: was, keep_body: kept, .. }, Sm::Convert { side, keep_body, .. }) = (from, to) {
+        (*side, *keep_body) = (*was, *kept);
+    }
+    let body = picked_body(picked);
+    let bends = labelled(picked, BEND_EDGES);
+    if !bends.is_empty() && !inputs.iter().any(|i| i.label == BEND_EDGES) {
+        inputs.insert(1, bend_edges_input());
+    }
+    for input in inputs.iter_mut().filter(|i| i.items.is_empty()) {
+        input.items = match input.label {
+            "Body" => body.iter().map(|name| Sel::Body { name: name.clone() }).collect(),
+            BEND_EDGES => bends.to_vec(),
+            _ => Vec::new(),
+        };
+    }
 }
 
 fn corner_inputs() -> Vec<SelInput> {
@@ -1648,7 +1782,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             render(host, [Field::value("sm_tab_thickness", "Thickness", solidcraft_ui_text::tr_label("from the rule"))]);
         }
         Sm::Unfold { .. } => {}
-        Sm::Convert { rule, side, thin, keep_body } => {
+        Sm::Convert { rule, side, thin, keep_body, .. } => {
             rule_combo(app, host, "sm_conv_rule", rule);
             let labels = MATERIAL_SIDES.map(|(_, label)| label);
             render(host, [Field::choice("sm_conv_side", "Material", side, &labels)]);
@@ -1662,30 +1796,42 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 *thin = Some((name, own));
             }
             if let Some((_, Some(t))) = thin.as_ref() {
-                let hint = tr!("sheet.convert_thin_hint", thickness = &format!("{t:.3}"));
+                let hint = tr!("sheet.convert.already_sheet_hint", thickness = &format!("{t:.3}"));
                 render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }
-        Sm::Recognize { rule, new_rule, measured } => {
-            // Read again when the body, the Surface Face or the Skip Faces change.
-            let key = picked_body(inputs).map(|name| (name, items(inputs, 1).face_points().first().copied(), items(inputs, 2).face_points()));
-            if let Some(key) = key
-                && measured.as_ref().is_none_or(|(k, _)| *k != key)
-            {
-                let read = measure_text(app, &key.0, key.1, &key.2);
-                *measured = Some((key, read));
-            }
+        Sm::Recognize { rule, new_rule, name, face, measured } => {
             match measured.as_ref() {
-                Some((_, Ok(text))) => {
-                    render(host, [Field::hint("sm_recognize_measurement", text)]);
+                Some((_, Ok(m))) => {
+                    render(host, [Field::hint("sm_recognize_measurement", &measured_text(m))]);
                 }
                 Some((_, Err(why))) => {
                     render(host, [Field::warning("sheet_warning", why)]);
                 }
                 None => {}
             }
-            rule_combo(app, host, "sm_rec_rule", rule);
-            enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
+            // The rules, and last a new one made from the body, which asks for its name.
+            let mut names = rule_names(app);
+            let made = names.len();
+            names.push(tr!("sheet.recognize.new_rule").to_string());
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut choice = if *new_rule { made } else { *rule };
+            render(host, [Field::choice("sm_rec_rule", "Rule", &mut choice, &refs)]);
+            *new_rule = choice == made;
+            if *new_rule {
+                enter |= render(host, [Field::expr("sm_rec_new_rule", "sheet.recognize.rule_name", name, &free_rule_name(app))]);
+            } else {
+                *rule = choice;
+            }
+            if let Some((_, Ok(m))) = measured.as_ref()
+                && let Some(other) = m.other
+            {
+                let mut flip = m.flipped;
+                render(host, [Field::toggle("sm_rec_flip", "sheet.recognize.flip_side", &mut flip)]);
+                if flip != m.flipped {
+                    *face = flip.then_some(other);
+                }
+            }
         }
         Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, loaded, material } => {
             let rules = rule_list(app);
@@ -2685,65 +2831,71 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             (if *refold { "sheet.refold" } else { "sheet.unfold" }, p)
         }
-        Sm::Recognize { rule, new_rule, .. } => {
+        Sm::Recognize { rule, new_rule, name, face, .. } => {
             let Some(body) = picked_body(inputs) else {
                 return Err("select the body to recognize first".into());
             };
             let mut p = json!({"body": body});
-            if let Some(face) = items(inputs, 1).face_points().first() {
+            if let Some(face) = face {
                 p["face"] = pt(*face);
             }
-            let skip: Vec<Value> = items(inputs, 2).face_points().into_iter().map(pt).collect();
+            let skip: Vec<Value> = labelled(inputs, "Skip Faces").face_points().into_iter().map(pt).collect();
             if !skip.is_empty() {
                 p["skip"] = json!(skip);
             }
-            let bends: Vec<Value> = items(inputs, 3).edge_points().into_iter().map(pt).collect();
+            let bends: Vec<Value> = labelled(inputs, BEND_EDGES).edge_points().into_iter().map(pt).collect();
             if !bends.is_empty() {
                 p["bends"] = json!(bends);
             }
-            match new_rule.trim() {
-                "" => {
-                    if let Some(r) = rule_value(app, *rule) {
-                        p["rule"] = json!(r);
-                    }
-                }
-                name => p["new_rule"] = json!(name),
+            if *new_rule {
+                p["new_rule"] = match name.trim() {
+                    "" => json!(free_rule_name(app)),
+                    name => json!(name),
+                };
+            } else if let Some(r) = rule_value(app, *rule) {
+                p["rule"] = json!(r);
             }
             ("sheet.recognize", p)
         }
-        Sm::Convert { rule, side, keep_body, .. } => {
-            // No face is fixed: the body picked, or the one its bend edges or faces are on.
-            let picks = items(inputs, 0).iter().chain(items(inputs, 1)).chain(items(inputs, 2)).chain(items(inputs, 3)).chain(items(inputs, 4));
-            let Some(body) = picks
-                .filter_map(|x| match x {
-                    Sel::Body { name: body } | Sel::Edge { body, .. } | Sel::Face { body, .. } => Some(body.clone()),
+        Sm::Convert { thicken, rule, side, keep_body, .. } => {
+            let list = |points: Vec<Vec3>| points.into_iter().map(pt).collect::<Vec<Value>>();
+            let (mut p, engrave) = if *thicken {
+                // The faces picked make the sheet, with every face a bend joins to them.
+                let mut on = items(inputs, 0).iter().filter_map(|x| match x {
+                    Sel::Face { body, .. } => Some(body),
                     _ => None,
-                })
-                .next()
-            else {
-                return Err("select the body to convert first".into());
+                });
+                let Some(body) = on.next() else { return Err("select the faces to thicken first".into()) };
+                if on.any(|other| other != body) {
+                    return Err(tr!("sheet.convert.faces_of_one_body").into());
+                }
+                let mut p = json!({"body": body});
+                let faces = list(items(inputs, 0).face_points());
+                if let Some((face, more)) = faces.split_first() {
+                    p["face"] = face.clone();
+                    if !more.is_empty() {
+                        p["faces"] = json!(more);
+                    }
+                }
+                (p, items(inputs, 2))
+            } else {
+                // The body picked, or the one its bend edges or faces are on: every face of it
+                // makes the sheet but the skipped ones.
+                let Some(body) = picked_body(inputs) else { return Err("select the body to convert first".into()) };
+                let mut p = json!({"body": body});
+                let skip = list(items(inputs, 2).face_points());
+                if !skip.is_empty() {
+                    p["skip"] = json!(skip);
+                }
+                (p, items(inputs, 3))
             };
-            let mut p = json!({"body": body});
             // Every sharp edge is cut open but these.
-            let bends: Vec<Value> = items(inputs, 1).edge_points().into_iter().map(pt).collect();
+            let bends = list(items(inputs, 1).edge_points());
             if !bends.is_empty() {
                 p["bends"] = json!(bends);
             }
-            // The faces picked make the sheet, with every face a bend joins to them; with none,
-            // every face but the skipped ones does (the command refuses both).
-            let skip: Vec<Value> = items(inputs, 2).face_points().into_iter().map(pt).collect();
-            let faces: Vec<Value> = items(inputs, 3).face_points().into_iter().map(pt).collect();
-            if let Some((face, more)) = faces.split_first() {
-                p["face"] = face.clone();
-                if !more.is_empty() {
-                    p["faces"] = json!(more);
-                }
-            }
-            if !skip.is_empty() {
-                p["skip"] = json!(skip);
-            }
             // A recess is an engraving only where its faces are picked for it.
-            let engrave: Vec<Value> = items(inputs, 4).face_points().into_iter().map(pt).collect();
+            let engrave = list(engrave.face_points());
             if !engrave.is_empty() {
                 p["engrave"] = json!(engrave);
             }
@@ -3111,22 +3263,19 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         FeatureKind::SheetUnfold { body, refold, .. } => {
             (Sm::Unfold { refold: *refold }, body.iter().map(|n| Sel::Body { name: n.to_string() }).collect())
         }
-        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
-            let mut ins = convert_inputs();
+        FeatureKind::SheetConvert { face, faces, rule, bends, engrave, direction, keep_body, .. } => {
+            let mut ins = thicken_inputs();
             if let Some(i) = ins.first_mut() {
-                i.items = vec![Sel::Body { name: body.to_string() }];
+                i.items = std::iter::once(face).chain(faces).filter_map(|p| face_sel(s, p.0)).collect();
             }
             if let Some(i) = ins.get_mut(1) {
                 i.items = bends.iter().filter_map(|p| edge_sel(s, p.0)).collect();
             }
-            if let Some(i) = ins.get_mut(3) {
-                i.items = std::iter::once(face).chain(faces).filter_map(|p| face_sel(s, p.0)).collect();
-            }
-            if let Some(i) = ins.get_mut(4) {
+            if let Some(i) = ins.get_mut(2) {
                 i.items = engrave.iter().filter_map(|p| face_sel(s, p.0)).collect();
             }
             let side = MATERIAL_SIDES.iter().position(|(key, _)| key == direction).unwrap_or(0);
-            let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
+            let k = Sm::Convert { thicken: true, rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
             return Some((Kind::Sheet(k), ins, extra));
         }
         FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
@@ -3135,15 +3284,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                 i.items = vec![Sel::Body { name: body.to_string() }];
             }
             if let Some(i) = ins.get_mut(1) {
-                i.items = face.iter().filter_map(|p| face_sel(s, p.0)).collect();
-            }
-            if let Some(i) = ins.get_mut(2) {
                 i.items = skip.iter().filter_map(|p| face_sel(s, p.0)).collect();
             }
-            if let Some(i) = ins.get_mut(3) {
-                i.items = bends.iter().filter_map(|p| edge_sel(s, p.0)).collect();
+            if !bends.is_empty() {
+                let picks = bends.iter().filter_map(|p| edge_sel(s, p.0)).collect();
+                ins.insert(1, SelInput { items: picks, ..bend_edges_input() });
             }
-            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), measured: None };
+            // The face it was saved with keeps its side until Flip Side changes it.
+            let picked: Vec<Sel> = face.iter().filter_map(|p| face_sel(s, p.0)).collect();
+            let face = picked.face_points().first().copied();
+            let k = Sm::Recognize { rule: rule_index(rule), new_rule: false, name: String::new(), face, measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
         FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
@@ -3157,11 +3307,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             if let Some(i) = ins.get_mut(2) {
                 i.items = skip.iter().filter_map(|p| face_sel(s, p.0)).collect();
             }
-            if let Some(i) = ins.get_mut(4) {
+            if let Some(i) = ins.get_mut(3) {
                 i.items = engrave.iter().filter_map(|p| face_sel(s, p.0)).collect();
             }
             let side = MATERIAL_SIDES.iter().position(|(key, _)| key == direction).unwrap_or(0);
-            let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
+            let k = Sm::Convert { thicken: false, rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
             return Some((Kind::Sheet(k), ins, extra));
         }
         _ => return None,

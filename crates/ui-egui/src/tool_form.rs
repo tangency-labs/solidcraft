@@ -229,11 +229,13 @@ fn show(
         }
         Element::Choice { label, selected, options, targets, picked } => {
             if let Some(targets) = targets {
-                let response = kit::row(ui, label, |ui| {
+                let mut switch = |ui: &mut egui::Ui| {
                     ui.scope(|ui| {
                         kit::segmented(ui, selected, options, kit::Segments { targets, compact: true, proportional: true, ..Default::default() })
                     })
-                });
+                };
+                // With no label, a switch between whole forms: across the full width.
+                let response = if label.is_empty() { switch(ui) } else { kit::row(ui, label, switch) };
                 *control_rect = Some(response.response.rect);
                 if let Some(picked) = picked {
                     *picked = response.inner;

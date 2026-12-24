@@ -6433,9 +6433,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // an edit may turn one into another (#25340).
     let sheet_flange =
         |k: &FeatureKind| matches!(k, FeatureKind::SheetBase { .. } | FeatureKind::SheetContour { .. } | FeatureKind::SheetFlange { .. });
+    // Convert, Thicken and Recognize are the three modes of one dialog, each making a sheet of a
+    // body's faces: an edit may turn one into another.
+    let sheet_of_faces = |k: &FeatureKind| {
+        matches!(k, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. })
+    };
     if std::mem::discriminant(&new.kind) != std::mem::discriminant(&old.kind)
         && !(boundary(&new.kind) && boundary(&old.kind))
         && !(sheet_flange(&new.kind) && sheet_flange(&old.kind))
+        && !(sheet_of_faces(&new.kind) && sheet_of_faces(&old.kind))
     {
         return Err(bad(cmd, format!("{} is not a {} feature", old.name, cid)));
     }

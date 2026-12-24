@@ -455,6 +455,35 @@ fn a_plate_converted_whole_is_refused_pointing_to_recognize() {
     assert!(s.model.state().surface_sheets.is_empty());
 }
 
+/// A 60 x 40 block `height` tall under a 2.5 mm rule, with a 20 x 10 window through it whose
+/// corners are rounded R 3: converted whole, the window's walls and its rounds close a ring.
+fn block_with_a_rounded_window(height: f64) -> Session {
+    let mut s = Session::default();
+    rule(&mut s, "Test", 2.5, 0.44, 2.5, 0.5);
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "body_name": "Cover"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 15, -1], "length": 20, "width": 10, "height": height + 2.0, "operation": "cut"}));
+    let z = height / 2.0;
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, z], [40, 15, z], [40, 25, z], [20, 25, z]], "radius": 3}));
+    s
+}
+
+/// Nobody picked a bend, so the refusal names none to leave out: a cover that is sheet metal
+/// already is Recognize's, and in a block one of the window's walls is skipped.
+#[test]
+fn a_ring_round_a_rounded_window_says_what_opens_it() {
+    let refused = |s: &mut Session, p: serde_json::Value| s.execute("sheet.convert", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    let mut cover = block_with_a_rounded_window(1.5);
+    let e = refused(&mut cover, json!({"body": "Cover"}));
+    assert!(e.contains("closes a ring of bends and seams. The body is sheet metal 1.500 mm thick already: Recognize it instead"), "{e}");
+    assert!(cover.model.state().surface_sheets.is_empty());
+
+    let mut block = block_with_a_rounded_window(20.0);
+    let e = refused(&mut block, json!({"body": "Cover"}));
+    assert!(e.contains("closes a ring of bends and seams: skip one of the faces its bend joins (`") && !e.contains("Recognize"), "{e}");
+    let e = refused(&mut block, json!({"body": "Cover", "skip": [[30, 15, 10]]}));
+    assert!(!e.contains("closes a ring"), "the window's wall at y = 15 left out opens it: {e}");
+}
+
 /// The shapes of corner relief a rule can ask for.
 const SHAPES: [(&str, ReliefShape); 4] =
     [("notch", ReliefShape::Notch), ("round", ReliefShape::Round), ("rectangular", ReliefShape::Rectangular), ("tear", ReliefShape::Tear)];

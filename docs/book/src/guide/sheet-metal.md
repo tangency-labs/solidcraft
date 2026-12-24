@@ -532,7 +532,13 @@ open with a warning. Side-edge setbacks on curved panels or on only part of an e
 a cut-out are not supported yet. The edge connecting a panel to its existing bend is not a
 free edge. See `examples/regressions/sheet-side-flange-corner.json` for a small reproduction.
 
-**Picked faces** (Convert's `face` and `faces`; Faces in the dialog): pick a face of the sheet
+Convert to Sheet Metal has three buttons at the top, each with its own boxes. **Convert** takes a
+body, and every face of it but the ones in Skip Faces. **Thicken** is the other way round: it builds
+the sheet up from the faces you pick, and has no box for a body. **Recognize** is for a body that is
+sheet metal already. Faces selected before the command open it on Thicken. Edit Feature can change a
+feature from one to another.
+
+**Picked faces** (Convert's `face` and `faces`; Thicken in the dialog): pick a face of the sheet
 and the sharp edges that become bends (`bends`; Bend Edges in the dialog). The faces reached
 from the picked faces across those edges become the sheet. They are surfaces, whatever the body
 is: a solid's faces become the outside of the sheet, with the rule's thickness taken into the
@@ -568,16 +574,19 @@ its panel (cut it after converting), and bends that close a ring.
 block's top is no face of the sheet.)
 
 **Recognize Sheet Metal** (`sheet.recognize`) reads a body that is sheet metal already (a shelled
-part, a plate, a part from another system) as one sheet. The side of the face picked (`face`;
-Surface Face in the dialog), else of the body's largest face, is the sheet's surface, and every
-face of that side has its other side one thickness behind it; a body whose walls are of more than
-one thickness is refused, naming them. A bend can be picked on either side, on its edge or on its
-modeled cylinder, and the sharp edges that are not picked are cut open. A modeled cylinder is a
+part, a plate, a part from another system) as one sheet. The larger side of the body is the
+sheet's surface, or the side of the face given (`face`; Flip Side in the dialog takes the other
+side), and every face of that side has its other side one thickness behind it; a body whose walls
+are of more than one thickness is refused, naming them. The surface stays where it is, so with a
+rule of another thickness Flip Side chooses whether the outside or the inside keeps its size. A
+bend can be picked on either side, on its edge or on its modeled cylinder, and the sharp edges
+that are not picked are cut open; the dialog asks for them only where the body has sharp edges.
+A modeled cylinder is a
 bend or a roll as in Convert, its inside radius measured in the body's own thickness. Round walls
 that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
 is still the rule's: the rule's thickness, taken into the material from the surface side, and
 the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
-To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
+To keep the body's own sizes, `new_rule` (New rule from this body in the dialog's Rule list) first makes a rule of the
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.

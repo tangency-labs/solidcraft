@@ -3851,6 +3851,55 @@ fn redefine_sheet_flange_switches_between_contour_and_base_forms() {
     assert!(err.contains("is not a solid.extrude feature"), "{err}");
 }
 
+/// Convert, Thicken and Recognize are three modes of one dialog: `timeline.redefine` turns one
+/// into another, keeping the body's name, and undo brings the one before back. The body is a tray
+/// 100 x 60 x 30, shelled 1 mm thick with its top open, under a rule 1 mm thick bent to 1 mm.
+#[test]
+fn redefine_switches_a_conversion_between_convert_thicken_and_recognize() {
+    use solidcraft_doc::FeatureKind;
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "One", "thickness": 1, "k_factor": 0.44, "bend_radius": 1, "active": true}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"}));
+    run(&mut s, "solid.shell", json!({"faces": [[50, 30, 30]], "thickness": 1}));
+    let bends = json!([[50, 0, 0], [100, 30, 0], [50, 60, 0], [0, 30, 0]]);
+    // The bottom and its four walls, from their outside.
+    let thicken = json!({"body": "Tray", "face": [50, 30, 0], "bends": bends});
+    // Every face but the inside ones and the rim round the open top: the same five.
+    let rim = [[50.0, 0.5, 30.0]];
+    let inside = [[50.0, 30.0, 1.0], [50.0, 1.0, 15.0], [99.0, 30.0, 15.0], [50.0, 59.0, 15.0], [1.0, 30.0, 15.0]];
+    let skip: Vec<[f64; 3]> = rim.into_iter().chain(inside).collect();
+    let convert = json!({"body": "Tray", "skip": skip, "bends": bends});
+    let recognize = json!({"body": "Tray", "face": [50, 30, 0], "bends": bends});
+    let made = run(&mut s, "sheet.convert", thicken.clone())["feature"].as_u64().unwrap();
+    let mode = |s: &Session| match s.doc.feature(made).unwrap().kind {
+        FeatureKind::SheetConvert { .. } => "thicken",
+        FeatureKind::SheetSurfaceConvert { .. } => "convert",
+        FeatureKind::SheetRecognize { .. } => "recognize",
+        _ => "another",
+    };
+    let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().body("Tray").unwrap().body).unwrap().volume;
+    let tray = volume(&s);
+    let modes = [("sheet.convert", &convert, "convert"), ("sheet.recognize", &recognize, "recognize"), ("sheet.convert", &thicken, "thicken")];
+    for (command, params, name) in modes {
+        let before = mode(&s);
+        run(&mut s, "timeline.redefine", json!({"feature": made, "command": command, "params": params}));
+        assert_eq!(mode(&s), name);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert_eq!(s.model.state().bodies.len(), 1, "{name}");
+        // The same outside, thickness and bends in each mode: the same tray.
+        assert!((volume(&s) - tray).abs() < 1e-6, "{name}: {} is not {tray}", volume(&s));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(mode(&s), before, "undo of {name}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(mode(&s), name, "redo of {name}");
+    }
+    // A round is no way to make a sheet of a body: the feature is not turned into one.
+    let round = json!({"feature": made, "command": "solid.fillet", "params": {"edges": [[50, 0, 0]], "radius": 1}});
+    let why = s.execute("timeline.redefine", &round).unwrap_err().to_string();
+    assert!(why.contains("is not a solid.fillet feature"), "{why}");
+    assert_eq!(mode(&s), "thicken", "and it is as it was");
+}
+
 /// A pick point that moves by a hair still names the same edge: the height named on that edge, and
 /// an expression reading it downstream, keep their values. Matching the point by its f64 bits gave
 /// every key a new identity, so the edge's inputs fell back to the constructor's names and the
