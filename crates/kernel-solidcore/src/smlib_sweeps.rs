@@ -79,10 +79,11 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
-    loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
-    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
+    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
+    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
+    project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep,
+    sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -1193,9 +1194,9 @@ mod imp {
     /// The profile `pieces` on `plane` swept along `path`, turning with it, or only moving along
     /// it when `translate`. SMLib's sweep follows a smooth path; at a corner (the direction
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
-    /// path's start is first carried there ([`at_path_start`]).
+    /// path's start is first carried there ([`profile_at_path_start`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        sweep_from_start(&at_path_start(plane, pieces, path, translate)?, pieces, path, translate)
+        sweep_from_start(&profile_at_path_start(plane, pieces, path, translate)?, pieces, path, translate)
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1970,33 +1971,17 @@ mod imp {
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
     /// the path altogether is carried back the same way from the point of the path nearest it: it
-    /// travels beside the whole path, square to it, keeping its distance and side. A profile on a
-    /// corner of a closed path is carried back from that corner, across the side it is drawn
-    /// across ([`cad_geom::path::profile_corner`]), whichever segment the path starts with.
-    fn at_path_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
+    /// travels beside the whole path, square to it, keeping its distance and side. `segs` are the
+    /// profile's segments on `plane`: the solid sweep's outlines, or the surface sweep's chains.
+    pub(crate) fn at_path_start<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
-        if !(total > 0.0 && total.is_finite()) {
+        if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
             return Ok(*plane);
         }
-        let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
+        let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
-        // At a corner of a closed path the crossings below cannot tell the two sides apart, and a
-        // start on the profile's plane may be another corner than the profile's (#38472). Only for a
-        // profile that reaches that corner and no other: one standing clear of the corners, or over
-        // two of them, is carried as it always was.
-        let near = (total * 1e-9).max(1e-6);
-        if !translate
-            && let Some(corner) = cad_geom::path::profile_corner(path, plane, centre, CROSSING_SAMPLES, near)
-            && reaches_only(plane, pieces, centre, path, corner, near)
-            && let Some(forward) = carried_to_corner(path, corner)
-        {
-            return Ok(placed(plane, &affine_inverse(&forward)));
-        }
-        if plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
-            return Ok(*plane);
-        }
         // Each crossing as (its point, the length along the path to it).
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
         let mut before = 0.0;
@@ -2034,6 +2019,28 @@ mod imp {
             carried_through(path, along).ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?
         };
         Ok(placed(plane, &affine_inverse(&forward)))
+    }
+
+    /// [`at_path_start`] for a solid sweep's profile. One on a corner of a closed path is carried
+    /// back from that corner, across the side it is drawn across
+    /// ([`cad_geom::path::profile_corner`]), whichever segment the path starts with: the crossings
+    /// cannot tell the two sides of a corner apart, and a start on the profile's plane may be another
+    /// corner than the profile's (#38472). Only for a profile that reaches that corner and no other:
+    /// one standing clear of the corners, or over two of them, is carried as it always was.
+    fn profile_at_path_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
+        let total: f64 = path.iter().map(seg_len).sum();
+        if !translate && total > 0.0 && total.is_finite() {
+            let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
+            let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
+            let near = (total * 1e-9).max(1e-6);
+            if let Some(corner) = cad_geom::path::profile_corner(path, plane, centre, CROSSING_SAMPLES, near)
+                && reaches_only(plane, pieces, centre, path, corner, near)
+                && let Some(forward) = carried_to_corner(path, corner)
+            {
+                return Ok(placed(plane, &affine_inverse(&forward)));
+            }
+        }
+        at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)
     }
 
     /// Whether the profile `pieces` on `plane`, its middle at `centre`, reaches `corner` of the closed
@@ -2275,7 +2282,7 @@ mod imp {
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
         let parallel = ctl.orientation == crate::SweepOrientation::Parallel;
-        let plane = &at_path_start(plane, &pieces, path, parallel)?;
+        let plane = &profile_at_path_start(plane, &pieces, path, parallel)?;
         if !parallel {
             turning_check(plane, &pieces, path)?;
         }

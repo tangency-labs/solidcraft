@@ -12,7 +12,7 @@ use solidcore_ops::PointLocation;
 use solidcore_ops::check::ValidityScope;
 
 use super::Body;
-use super::call::{ops_as, ops_on};
+use super::call::{ops_as, ops_on, ops_once};
 use crate::check::{CheckLevel, CheckReport};
 use crate::measure::{MassProperties, PointClass};
 use crate::{Error, Result};
@@ -214,7 +214,7 @@ pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> 
         CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
         CheckLevel::All => solidcore_ops::check::CheckLevel::All,
     };
-    let c = ops_as("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
+    let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 
