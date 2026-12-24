@@ -3253,6 +3253,23 @@ fn param_through(joints: &[[f64; 2]], ew: &EdgeWork, [u0, u1]: [f64; 2], u: f64)
     to
 }
 
+/// The first knot span across the sheet at each part of a run, from the side inwards.
+fn first_spans(ts: &TSpline, run: &SheetRun) -> Result<Vec<[f64; 2]>> {
+    let mut spans = Vec::new();
+    for p in &run.parts {
+        let [[s0, s1], [t0, t1]] = ts.chart_domain(p.chart).ok_or(Error::Argument)?;
+        let from = match p.side {
+            Side::T0 => t0,
+            Side::T1 => t1,
+            Side::S0 => s0,
+            Side::S1 => s1,
+        };
+        let to = ts.first_span(p.chart, p.side).map_err(|e| cage(&e))?;
+        spans.push([from, to]);
+    }
+    Ok(spans)
+}
+
 /// Step 4 for one side: its plan over its pieces (`side_plan`), its corners named where the
 /// adjacent side is attached too.
 fn plan_of(
@@ -3348,6 +3365,7 @@ fn plan_of(
         (false, true) => side_plan_orders(&input, &orders, cancel),
     };
     let mut plan = planned.map_err(|e| side_error(w, e))?;
+    plan.set_depth(&first_spans(ts, &w.run)?);
     if w.order == 0 {
         return Ok((plan, [0, 0]));
     }

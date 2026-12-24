@@ -40,8 +40,7 @@
 //!   end) is passed, as a run passes it;
 //! - the fade length there, one cage span;
 //! - `|T_1| / |ΔT_1'|` and `α_min / |Δα'|`, `α_min` the least coefficient of `α` on the way: the change
-//!   is then a part of the pull itself, and `α` stays positive (`b`'s coefficients are at most `ℓ / 3`
-//!   and at most two changes overlap, so `α` keeps a third of `α_min`).
+//!   is then a part of the pull itself.
 //!
 //! The two sides share the jump in proportion to their lengths, `ℓ_l : ℓ_r`, so both bend the row
 //! alike, by about `ΔT_1' / (ℓ_l + ℓ_r)`: a short piece is not bent sharply to spare a long one. All of
@@ -52,8 +51,33 @@
 //! already, it is the B-spline of the knots `v, v, v, m, v ± ℓ` (`m` the middle), which leaves flat to
 //! second order. Its two knots go onto a place of the side they lie beside, as a fade's end does. A
 //! length so short that they would leave a span thinner than [`SETTLE`] of the cage's is not used:
-//! the other side of the joint takes the whole jump. Where both are that short (an arc of a radius
-//! below a thirtieth of a cage span) the slope stays as it was.
+//! the other side of the joint takes the whole jump.
+//!
+//! **How much a side takes.** The knots move a change's end, and a way within [`SETTLE`] of a cage span
+//! of `ℓ` is run to its end, so the length `L` a change is made over can be many times `ℓ` where the way
+//! is short (400 times on a piece of a two-hundredth of a span whose parameter starts slowly). So what
+//! a side takes is bounded after `L` is known, by the part `s` of the jump:
+//! - `s L |Δα'| <= α_min`. `b`'s coefficients are at most `L / 3` and at most two changes overlap, one
+//!   from each end of a way, so `α` keeps a third of `α_min` and stays positive.
+//! - `s L |ΔT_1'| <= 4 |T_1|` ([`MOST_LEAN`]). `b` is at most `4 L / 27`, so a change leans the row by at
+//!   most 0.6 of its length. An arc takes its own jump up to a turn of 4 radians.
+//! - The strip's rows run on forward. Its first rows of control points are `P_1 = E + (H / m) T_1`, and
+//!   at G2 `P_2 = E + (2 H / m) T_1 + H² T_2 / (m (m - 1))`, `H` the first span across and `m` the degree
+//!   there. `F` is the part of their slopes along `E'`, over `|E'|`: 1 along a line, `1 + x` round the
+//!   outside of an arc whose radius is `1 / x` of the row's step, `1 - x` round its inside. `b'` has the
+//!   coefficients `1, -1, 0`. So a side whose `F` must grow at the joint loses as much further on. It
+//!   takes at most a third of its least `F`, and with two such changes a third is left. A side whose
+//!   `F` must fall loses it at the joint alone and gains further on. It keeps a third of the lesser of
+//!   the two sides' `F`, and loses at most 2 ([`MOST_LOSS`]). `F` is read at the joint, half way and at
+//!   the change's end.
+//!
+//! What is over one side's most goes to the other. Where the two cannot take all of the jump between
+//! them, or where the rows run back at the joint already (`F <= 0`), the slopes stay as they were and
+//! the crease with them. A part of the jump would not take the crease away, and would bend the sheet
+//! beside it: all the change has to be made within the arc, so the tighter the arc the sharper the bend.
+//! Round arcs of a thirtieth of the cage's span and less, whole changes folded sheets that were not
+//! folded, and made bodies that did not check. The crease stays there: an arc whose radius is under
+//! about half the row's step (`x > 2`) is a corner to the strip.
 //!
 //! A jump within the rounding of its terms (`γ_n` over their sizes, each derivative of a spline
 //! lifting its coefficients' rounding by the degree over the span) is none, and adds nothing.
@@ -70,13 +94,32 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 
 use super::chain::SETTLE;
-use super::field::{coord, fsum, join, knots_of_multiplicity, lin4, ops};
+use super::field::{coord, fsum, join, knots_of_multiplicity, lin4, ops, xyz};
 use super::targets::{base2, l1, l4, parallel, span, End, EndValues, Frame, Functions, Rows};
 
 const OP: &str = "nurbs::srf_attach::slopes";
 
+/// The most a change over a length `L` may ask of the row, `L |ΔT_1'| / |T_1|` (module notes, How much
+/// a side takes).
+const MOST_LEAN: f64 = 4.0;
+
+/// The most a side's rows may lose along the edge at a joint, in steps of the edge itself (module
+/// notes, How much a side takes).
+const MOST_LOSS: f64 = 2.0;
+
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
+}
+
+/// `H / m`: what `T_1` counts in the strip's first row of control points, `H` the first span across
+/// and `m` the least degree there, 4 at G1 and 5 at G2 ([`super::strip`]).
+fn first_step(depth: f64, order: usize) -> f64 {
+    depth / if order < 2 { 4.0 } else { 5.0 }
+}
+
+/// `H² / (m (m - 1))` at G2: what `T_2` counts in the second row of control points.
+fn second_step(depth: f64) -> f64 {
+    depth * depth / 20.0
 }
 
 /// One stretch as its rows are about to be built: its field, its end values, its functions, and what
@@ -145,6 +188,7 @@ pub(super) fn one_slope(
     closed: bool,
     corners: [bool; 2],
     places: &[f64],
+    depth: f64,
 ) -> Result<Vec<Option<[CPoint; 2]>>> {
     let count = stretches.len();
     let mut out = vec![None; count];
@@ -200,12 +244,9 @@ pub(super) fn one_slope(
                 &places,
             )?,
         ];
-        let lengths = ways.map(|w| w.map_or(0.0, |w| w.length));
-        let whole = lengths[0] + lengths[1];
-        if !(whole > 0.0) {
+        let Some(shares) = shared(jump.bounded(ways, stretches, depth)?) else {
             continue;
-        }
-        let shares = lengths.map(|l| l / whole);
+        };
         let slopes = jump.slopes(shares)?;
         for ((way, slopes), (v, room)) in ways.iter().zip(slopes).zip([(ub, left), (ua, right)]) {
             let Some(way) = way else { continue };
@@ -366,6 +407,25 @@ impl Jet {
         lin4(1.0 / w, d, -self.d.e.w / (w * w), t)
     }
 
+    /// How far the strip's first control rows run along the edge for each step the edge does: the parts
+    /// along `E'` of the slopes of `P_1 = E + (H / m) T_1` and, at G2,
+    /// `P_2 = E + (2 H / m) T_1 + H² T_2 / (m (m - 1))`, over `|E'|` (module notes, How much a side
+    /// takes).
+    fn forward(&self, f: &Frame, depth: f64, order: usize) -> [f64; 2] {
+        let along = |r| xyz(self.slope(r)).dot(f.t) / f.t.length_squared();
+        let [t1, t2] = self.rows(&self.df);
+        let step = first_step(depth, order);
+        let one = 1.0 + step * along(t1);
+        if order < 2 {
+            [one; 2]
+        } else {
+            [
+                one,
+                1.0 + 2.0 * step * along(t1) + second_step(depth) * along(t2),
+            ]
+        }
+    }
+
     /// The rounding bounds of `Ť_1'` and `Ť_2'` (module notes).
     fn rounding(&self, f: &Frame) -> [f64; 2] {
         let (v, d, h) = (&self.at, &self.d, self.lift);
@@ -401,6 +461,8 @@ impl Jet {
 struct Way {
     length: f64,
     knots: Option<[f64; 2]>,
+    /// The largest part of the jump the side takes over that length.
+    most: f64,
 }
 
 /// A joint where a row's slope jumps.
@@ -498,6 +560,86 @@ impl Jump {
         Ok(out)
     }
 
+    /// The ways with the part of the jump each side may take so that the strip's rows run on forward
+    /// (module notes, How much a side takes); none where they run back already.
+    fn bounded(
+        &self,
+        ways: [Option<Way>; 2],
+        stretches: &[Stretch],
+        depth: f64,
+    ) -> Result<[Option<Way>; 2]> {
+        let missing = || invalid("a joint without its sides");
+        let [sl, sr] = &self.sides;
+        let [fl, fr] = &self.frames;
+        let at = [
+            sl.forward(fl, depth, self.order),
+            sr.forward(fr, depth, self.order),
+        ];
+        if at.iter().flatten().any(|x| !(*x > 0.0)) {
+            return Ok([None; 2]);
+        }
+        let [al, ar] = at;
+        let least = |f: [f64; 2]| f.into_iter().fold(f64::INFINITY, f64::min);
+        let floor = least(al).min(least(ar)) / 3.0;
+        let mut out = ways;
+        let sides = out.iter_mut().zip([(al, ar), (ar, al)]).enumerate();
+        for (i, (way, (own, other))) in sides {
+            let Some(way) = way else { continue };
+            let (k, v, sign) = if i == 0 {
+                (self.joint.before, self.joint.u[0], -1.0)
+            } else {
+                (self.joint.after, self.joint.u[1], 1.0)
+            };
+            let s = stretches.get(k).ok_or_else(missing)?;
+            // the rows on the way: at the joint, half way and where the change ends
+            let mut low = least(own);
+            let (lo, hi) = s.rows.bounds();
+            for part in [0.5, 1.0] {
+                let u = (v + sign * part * way.length).max(lo).min(hi);
+                let jet = Jet::of(s, u, u > lo && (sign > 0.0 || u == hi))?;
+                if let Ok(f) = Frame::of(&jet.at) {
+                    low = low.min(least(jet.forward(&f, depth, self.order)));
+                }
+            }
+            let (mut wider, mut narrower) = (0.0_f64, 0.0_f64);
+            for (a, b) in own.into_iter().zip(other) {
+                wider = wider.max(b - a);
+                narrower = narrower.max(a - b);
+            }
+            if wider > 0.0 {
+                let load = wider + self.turned(i, depth)?;
+                way.most = way.most.min((low / (3.0 * load)).max(0.0));
+            }
+            if narrower > 0.0 {
+                let room = (low - floor).min(MOST_LOSS);
+                way.most = way.most.min((room / narrower).max(0.0));
+            }
+        }
+        Ok(out)
+    }
+
+    /// What the change of `T_1` on the other side alone adds to the jump of the second row's control
+    /// points along the edge, as [`Jet::forward`] measures them.
+    fn turned(&self, i: usize, depth: f64) -> Result<f64> {
+        if self.order < 2 {
+            return Ok(0.0);
+        }
+        let other = if i == 0 { [0.0, 1.0] } else { [1.0, 0.0] };
+        let [x, y] = self.slopes(other)?;
+        let [sl, sr] = &self.sides;
+        let first = |s: &Jet, x: &Slopes| -> Slopes {
+            let [a, b, r, ..] = *x;
+            let [a0, b0, r0, g, d, k] = s.df;
+            [a0 + a, b0 + b, r0 + r, g, d, k]
+        };
+        let [_, before] = self.gap([&sl.df, &sr.df]);
+        let [_, after] = self.gap([&first(sl, &x), &first(sr, &y)]);
+        let [f, _] = &self.frames;
+        let t = f.t;
+        let along = (xyz(after) - xyz(before)).dot(t) / t.length_squared();
+        Ok(second_step(depth) * along.abs())
+    }
+
     /// The way of side `i` from the joint at `v` to its end at `room`, a corner's (`flat`) or not
     /// (module notes, Where the change is made); `None` where the change's knots would be too close.
     fn way(
@@ -532,10 +674,9 @@ impl Jump {
         let [[t1, _], _] = s.rows(&s.df);
         let over = |x: f64, y: f64| if y > 0.0 { x / y } else { f64::INFINITY };
         let whole = (room - v).abs();
-        let length = whole
-            .min(fade)
-            .min(over(least, a.abs()))
-            .min(over(f.euclid(t1).length(), (f.nu * a + f.t * b).length()));
+        let pull = over(least, a.abs());
+        let row = over(f.euclid(t1).length(), (f.nu * a + f.t * b).length());
+        let length = whole.min(fade).min(pull).min(row);
         if !(length > 0.0) {
             return Ok(None);
         }
@@ -549,23 +690,44 @@ impl Jump {
                 .min_by(|p, q| (p - x).abs().total_cmp(&(q - x).abs()))
                 .unwrap_or(x)
         };
+        // the part of the jump the bounds allow over the length the knots left (module notes)
+        let way = |length: f64, knots| Way {
+            length,
+            knots,
+            most: (pull.min(MOST_LEAN * row) / length).min(1.0),
+        };
         let end = if whole - length <= reach {
             room
         } else {
             onto(v + sign * length)
         };
         if end == room && !flat {
-            return Ok(Some(Way {
-                length: whole,
-                knots: None,
-            }));
+            return Ok(Some(way(whole, None)));
         }
         let mid = onto(0.5 * (v + end));
         let clear = (mid - v).abs() >= reach && (end - mid).abs() >= reach;
-        Ok(clear.then_some(Way {
-            length: (end - v).abs(),
-            knots: Some([end, mid]),
-        }))
+        Ok(clear.then(|| way((end - v).abs(), Some([end, mid]))))
+    }
+}
+
+/// The parts of a jump the two sides of its joint take: in proportion to their lengths, and what is
+/// over the most one of them takes to the other. `None` where the two cannot take all of it (module
+/// notes, How much a side takes).
+fn shared(ways: [Option<Way>; 2]) -> Option<[f64; 2]> {
+    let [l, r] = ways.map(|w| w.map_or(0.0, |w| w.length));
+    let [ml, mr] = ways.map(|w| w.map_or(0.0, |w| w.most));
+    if !(l + r > 0.0) {
+        return None;
+    }
+    let (sl, sr) = (l / (l + r), r / (l + r));
+    if sl <= ml && sr <= mr {
+        Some([sl, sr])
+    } else if sl > ml && 1.0 - ml <= mr {
+        Some([ml, 1.0 - ml])
+    } else if sr > mr && 1.0 - mr <= ml {
+        Some([1.0 - mr, mr])
+    } else {
+        None
     }
 }
 

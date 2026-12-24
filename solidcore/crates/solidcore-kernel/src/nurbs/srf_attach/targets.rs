@@ -2112,9 +2112,23 @@ pub struct SidePlan {
     /// rows at the anchor are `K` times the first stretch's (module notes of [`super::loops`]).
     /// `None` for an open side.
     pub(super) wrap: Option<f64>,
+    /// The first knot span across the strip, in the parameter `T_1` is a derivative by
+    /// ([`SidePlan::set_depth`]).
+    pub(super) depth: f64,
 }
 
 impl SidePlan {
+    /// Says where the first knot spans across the strips along the side start and end, in the
+    /// parameter the free row's vector is a derivative by; the deepest counts (1 where none is said).
+    /// How sharply a row may turn at a joint of the edge follows from it ([`super::slopes`]). A thin
+    /// band's own span is thinner, and is not said: a band changes no target.
+    pub fn set_depth(&mut self, spans: &[[f64; 2]]) {
+        let deepest = spans.iter().fold(0.0_f64, |d, [a, b]| d.max((b - a).abs()));
+        if deepest > 0.0 {
+            self.depth = deepest;
+        }
+    }
+
     /// The side's order: its highest, where its pieces' differ.
     #[must_use]
     pub fn order(&self) -> usize {
@@ -2677,6 +2691,7 @@ fn plan_with(
         joined: through.clone(),
         through,
         wrap: None,
+        depth: 1.0,
     };
     run_values(&mut plan)?;
     Ok(plan)
@@ -3068,6 +3083,7 @@ pub fn side_rows(
         plan.wrap.is_some(),
         plan.corners,
         &plan.places,
+        plan.depth,
     )?;
     let mut parts = Vec::new();
     let mut bounds = Vec::new();

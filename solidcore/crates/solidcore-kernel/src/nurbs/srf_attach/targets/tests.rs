@@ -194,6 +194,44 @@ fn alpha_is_positive_whatever_the_free_row() {
             assert!(c.y > 0.0, "u = {u}: {c:?}");
         }
     }
+    // a piece of a two-hundred-and-fiftieth of the side whose parameter starts slowly: the edge's
+    // second derivative jumps along it, and the piece is too short for the jump to be made up in it
+    let cubic = |x: [f64; 4]| {
+        let pts = x.map(|x| CPoint::from_point(Vec3::new(x, 0.0, 0.0)));
+        Curve::new(
+            pts.to_vec(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap()
+    };
+    let tiny = 0.0039;
+    for order in [1, 2] {
+        let fields = [
+            cubic([0.0, 1.0, 2.0, 3.0]),
+            cubic([3.0, 3.001, 3.007, 3.01]),
+        ]
+        .map(|c| plane(&c, Vec3::Z, Sense::Reversed, order).unwrap());
+        let pieces = [
+            piece(&fields[0], [0.0, 1.0 - tiny]),
+            piece(&fields[1], [1.0 - tiny, 1.0]),
+        ];
+        let vertices = vec![vertex(Vec3::new(0.0, 1.0, 0.3)); 3];
+        let side = SideInput {
+            pieces: &pieces,
+            order,
+            vertices: &vertices,
+            corners: [false, false],
+            lines: &[],
+        };
+        for t in side_targets(&side, None).unwrap().pieces {
+            let [a, b] = t.range;
+            for i in 0..=20 {
+                let c = cross(&t, a + (b - a) * f64::from(i) / 20.0);
+                assert!(c.y > 0.0, "G{order}: {c:?}");
+            }
+        }
+    }
 }
 
 /// Two pieces whose curves end a little apart: their `T_0` ends become one point, the
@@ -974,6 +1012,73 @@ fn a_jump_in_the_edges_curvature_leaves_no_crease_in_the_strip() {
                 "{name}, G{order}, {size} times, cut {cut}: a crease of {}°",
                 e.to_degrees()
             );
+        }
+    }
+    // two lines joined by a quarter turn of a thirtieth of a cage span, the sheet outside it: the
+    // strip's first rows of control points run forward everywhere, by a third of the edge's step or
+    // more (they are 1 along the lines and more round the arc before the slopes change)
+    let (r, w) = (1.25 / 30.0, 0.5_f64.sqrt());
+    let turn = Curve::new(
+        vec![
+            CPoint::from_point(Vec3::new(5.0, 0.0, 0.0)),
+            CPoint::new((5.0 + r) * w, 0.0, 0.0, w),
+            CPoint::from_point(Vec3::new(5.0 + r, -r, 0.0)),
+        ],
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let short = std::f64::consts::FRAC_PI_2 * r / 1.25;
+    let ends = [0.0, 4.0, 4.0 + short, 8.0 + short];
+    for order in [1, 2] {
+        let fields = [
+            line(Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0)),
+            turn.clone(),
+            line(
+                Vec3::new(5.0 + r, -r, 0.0),
+                Vec3::new(5.0 + r, -5.0 - r, 0.0),
+            ),
+        ]
+        .map(|c| plane(&c, Vec3::Z, Sense::Reversed, order).unwrap());
+        let outward = -xyz(fields[0].n_u.as_ref().unwrap().cpts()[0]).y.signum();
+        assert!(outward > 0.0, "the sheet lies outside the turn");
+        let pieces: Vec<Piece> = fields
+            .iter()
+            .zip(ends.windows(2))
+            .map(|(f, w)| piece(f, [w[0], w[1]]))
+            .collect();
+        let row = Vec3::new(1.0, 1.0, 0.3);
+        let vertices = vec![
+            Vertex {
+                d_free: row,
+                fade: 1.0,
+                bisect: None,
+            };
+            4
+        ];
+        let lines: Vec<f64> = (1..8).map(f64::from).collect();
+        let side = SideInput {
+            pieces: &pieces,
+            order,
+            vertices: &vertices,
+            corners: [false, false],
+            lines: &lines,
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+        for t in side_rows(&plan, [None, None], None).unwrap().pieces {
+            let [a, b] = t.range;
+            let step = if order == 1 { 0.25 } else { 0.2 };
+            let at = |i: u32| {
+                let j = euclidean_jet(&t.rows, a + (b - a) * f64::from(i) / 2000.0).unwrap();
+                (j[0], j[0] + j[1] * step)
+            };
+            for i in 0..2000 {
+                let ((e0, p0), (e1, p1)) = (at(i), at(i + 1));
+                let edge = e1 - e0;
+                let forward = (p1 - p0).dot(edge) / edge.length_squared();
+                assert!(forward > 0.33, "G{order}, step {i} of {a}..{b}: {forward}");
+            }
         }
     }
 }
