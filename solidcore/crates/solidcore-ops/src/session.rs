@@ -227,6 +227,12 @@ pub fn trying_sizes<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread's calls only try sizes ([`trying_sizes`]).
+#[must_use]
+pub fn tries_sizes() -> bool {
+    TRYING_SIZES.with(Cell::get)
+}
+
 /// How many chamfers this thread has held station by station so far
 /// (`solidcore::blend::fillet_executive::session::open_chains_held_stationwise`): the only ones
 /// [`trying_sizes`] builds otherwise. Compared before and after a call, it says whether that call

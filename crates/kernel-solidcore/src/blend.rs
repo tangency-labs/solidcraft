@@ -1330,10 +1330,9 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
 ///
 /// By an angle the candidates are sampled, not proved ([`solidcore_ops::session::trying_sizes`]):
 /// near the largest that fits the proof takes seconds a strip, and the search builds about ten.
-/// The first that builds and is proved of the sizes 1, 2 and 5% below the one found is the answer;
-/// where none does, the search runs proved throughout. Where no size builds even sampled, none is
-/// proved either, and the search ends there. The one found itself is not tried: that near
-/// the limit its proof ran half a minute to two minutes and failed.
+/// The first that is proved of the sizes 5, 10, 20 and 50% below the one found is the answer. The
+/// one found itself is not tried: that near the limit its proof ran half a minute to two minutes
+/// and failed. Where no size builds, or none is proved, the search ends without one.
 pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<FitSearch> {
     let first = first.into();
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
@@ -1355,7 +1354,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
 
 /// Whether the chamfer of `distance` and `angle`, a distance a refusal named, builds: the kernel
 /// names its estimate there, not a size it built. One held station by station is tried sampled
-/// first, and 1% larger too: named closer than that to the largest that fits, it takes a minute
+/// first, and 5% larger too: named closer than that to the largest that fits, it takes a minute
 /// and more to prove or to fail, so it does not count as building and
 /// [`chamfer_sides_max_why`] looks for one that does.
 pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f64, first: impl Into<FirstFace>) -> bool {
@@ -1367,19 +1366,26 @@ pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f
         return false;
     }
     // any other chamfer is built in full either way
-    chamfers_held_stationwise() == held || (trying_sizes(|| builds(1.01 * distance)) && builds(distance))
+    chamfers_held_stationwise() == held || (trying_sizes(|| builds(1.05 * distance)) && builds(distance))
 }
 
-/// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the one found proved.
+/// How far below the largest size tried the proof starts, and where it goes on when it fails. At
+/// 1% and 2% below, one proof took up to ten times as long as at 5%, and then failed.
+const PROVED_BELOW: [f64; 4] = [0.95, 0.9, 0.8, 0.5];
+
+/// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the first of
+/// [`PROVED_BELOW`] that is proved. Where none is, or the size found is so small that its first
+/// step down is less than one of the search's, it names no size: the refusal stands as it was.
 fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    let tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
-    if let Some((largest, _)) = &tried.found {
-        let step = solidcore_ops::fit_step(1.0);
-        for back in [0.99, 0.98, 0.95] {
+    let mut tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
+    // sampling accepts what the proof does and more: where no size passes it, none is proved
+    let Some((largest, _)) = tried.found.take() else {
+        return Ok(tried);
+    };
+    let step = solidcore_ops::fit_step(1.0);
+    if largest * (1.0 - PROVED_BELOW[0]) >= step {
+        for back in PROVED_BELOW {
             let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
-            if scale <= 0.0 {
-                break;
-            }
             match solidcore_ops::with_estimated_sizes(|| fit_candidate(scale, &build)) {
                 Ok(proved) => return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried }),
                 Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
@@ -1387,10 +1393,8 @@ fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitS
                 Err(e) => return Err(e),
             }
         }
-        return largest_that_fits(1.0, None, build);
     }
-    // sampling accepts what the proof does and more: where no size passes it, none is proved
-    Ok(tried)
+    Ok(FitSearch { found: None, smallest_refused: None, tried: tried.tried })
 }
 
 /// One candidate of a search, checked as it is built whatever the evaluation's validation mode
@@ -4665,6 +4669,31 @@ mod tests {
             assert_eq!(search.found.map(|f| f.0), Some(0.001), "hint {hint:?}");
             assert!(search.tried <= 22, "{} blends", search.tried);
         }
+    }
+
+    /// The search by an angle proves no size twice and no more than four, the first 5% below the
+    /// largest that passed the sampling. Where none is proved, or that one is within a step or two
+    /// of nothing, no size is named and no refusal is given for one: the caller's own stands.
+    #[test]
+    fn a_search_by_an_angle_proves_a_few_sizes_below_the_one_it_found() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let run = |sampled: f64, proved: f64| {
+            let proofs = std::cell::RefCell::new(Vec::new());
+            let search = largest_tried_then_proved(|scale| {
+                let trying = solidcore_ops::session::tries_sizes();
+                if !trying {
+                    proofs.borrow_mut().push((scale * 1000.0).round());
+                }
+                if scale <= (if trying { sampled } else { proved }) + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("not proved".into())) }
+            })
+            .unwrap();
+            (search.found.map(|(scale, _)| (scale * 1000.0).round()), search.smallest_refused.is_some(), proofs.into_inner())
+        };
+        assert_eq!(run(0.3, 0.3), (Some(285.0), false, vec![285.0]));
+        assert_eq!(run(0.3, 0.25), (Some(240.0), false, vec![285.0, 270.0, 240.0]));
+        assert_eq!(run(0.3, 0.0), (None, false, vec![285.0, 270.0, 240.0, 150.0]));
+        assert_eq!(run(0.003, 0.0), (None, false, vec![]));
+        assert_eq!(run(0.0, 0.0), (None, true, vec![]), "none builds even sampled: the smallest tried is given");
     }
 
     #[test]

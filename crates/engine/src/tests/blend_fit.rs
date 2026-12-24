@@ -3576,6 +3576,31 @@ fn a_distance_angle_chamfer_refused_by_an_estimate_names_a_distance_that_builds(
     run(&mut s, "solid.chamfer", chamfer(named));
 }
 
+/// A boss leaning 17.7 degrees, its edge chamfered 0.59 at 70 degrees from the wall. The kernel's
+/// estimate, 0.5811, does not build; the largest distance tried that does is 0.1746 (0.296 of the
+/// size asked). 1 and 2% below it the proof ran for minutes on two cores and failed. The distance
+/// named lies 5 to 6% below it, and builds.
+#[test]
+fn a_distance_angle_chamfer_refused_near_its_limit_names_a_distance_a_little_below() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 14, "operation": "new", "body_name": "B"}));
+    let plane =
+        json!({"origin": [0, -4.566802803982754, -14.2879078996729], "x_dir": [1, 0, 0], "y_dir": [0, 0.9525271933115267, -0.3044535202655169]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "P"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-7, -6], "p1": [7, 6], "radius": 1.5125907908354883}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 60, "operation": "intersect", "targets": ["B"]}));
+    let chamfer = |d: f64| json!({"edges": [[7, 0, 0]], "distance": d, "angle": "70 deg", "flip": true});
+    let e = s.execute("solid.chamfer", &chamfer(0.5899104084258404)).unwrap_err().to_string();
+    let named: f64 = e
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {e}"));
+    assert!(named > 0.94 * 0.1746 && named < 0.1746, "{e}");
+    run(&mut s, "solid.chamfer", chamfer(named));
+}
+
 /// At the foot of a post leaning 30 degrees the wedge reaches 120 degrees on a round, though it is
 /// narrower on every flat wall: 60 degrees leaves no room there, and 59.9 a section longer than
 /// the slab. Both are refused for the angle (it took minutes to refuse them for the distance); 57
