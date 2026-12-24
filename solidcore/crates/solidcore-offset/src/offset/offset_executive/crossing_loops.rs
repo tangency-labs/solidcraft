@@ -1578,6 +1578,20 @@ fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
     present(eu::edge(b, edgeuse)?, EU_NO_EDGE)
 }
 
+/// Whether `e` is a seam of the face with these `edgeuses` alone: both its uses there are the
+/// face's (each one of two on the edge, the other its mate's), and it bounds no other face.
+///
+/// # Errors
+///
+/// Those of the lookups of the edge uses' edges.
+fn own_seam(b: &Brep, e: EdgeId, edgeuses: &[EdgeuseId]) -> Result<bool> {
+    let mut uses = 0_usize;
+    for &edgeuse in edgeuses {
+        uses += usize::from(edge_of(b, edgeuse)? == e);
+    }
+    Ok(uses == 2 && edge::edgeuses(b, e, None, None)?.len() == 4)
+}
+
 #[track_caller]
 fn edge_curve(b: &Brep, e: EdgeId) -> Result<&Curve> {
     present(b.edge(e)?.curve.as_ref(), EDGE_NO_CURVE)
@@ -2011,6 +2025,10 @@ impl OffsetExecutive {
         // the round's offset into the step, so the round's offset loop crosses itself at its
         // step edge. An unmerged offset has no merge to resolve it and goes on to its refusal.
         //
+        // (#36539) A seam is no such edge: both its uses are this face's, so the merge has
+        // no other face to cut it with. The offset of a cone's band between a hole and a wall
+        // that cuts it at a slant crosses itself at its two rims, on either side of the seam.
+        //
         // (#32440) The seam of a closed wall is no such edge: both its uses bound this face.
         // Where a blind hole breaks into a through hole, the blind floor's inset can lie below
         // the cavity's floor. The notch in the through hole's inset then reaches below that
@@ -2023,10 +2041,15 @@ impl OffsetExecutive {
         let with_seam = one_loop && !inverted_edge && self.inset() && self.merge_results();
         if one_loop && !inverted_edge {
             if self.merge_results() {
-                for &edgeuse in loop_edgeuses.iter().flatten() {
-                    let e = edge_of(b, edgeuse)?;
-                    if !(eu::edge_is_lamina(b, e)? || with_seam && bounds_only(b, e, f)?) {
-                        return Ok(());
+                for list in &loop_edgeuses {
+                    for &edgeuse in list {
+                        let e = edge_of(b, edgeuse)?;
+                        if !(eu::edge_is_lamina(b, e)?
+                            || own_seam(b, e, list)?
+                            || with_seam && bounds_only(b, e, f)?)
+                        {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -2260,18 +2283,12 @@ impl OffsetExecutive {
                 self.rebuilt_with_seam = true;
                 continue;
             }
-            let mut uses = 0_usize;
             for (hh, &other) in edgeuses.iter().enumerate() {
-                if edge_of(b, other)? == e {
-                    uses += 1;
-                    if !at(&cuts, hh)?.is_empty() {
-                        return Err(unresolved(LoopCrossing::SharesEdge));
-                    }
+                if edge_of(b, other)? == e && !at(&cuts, hh)?.is_empty() {
+                    return Err(unresolved(LoopCrossing::SharesEdge));
                 }
             }
-            // (each use of the face is one of two on the edge, the other its mate's)
-            let own = uses == 2 && edge::edgeuses(b, e, None, None)?.len() == 4;
-            if !(own && at(&cuts, gg)?.is_empty()) {
+            if !(own_seam(b, e, &edgeuses)? && at(&cuts, gg)?.is_empty()) {
                 return Err(unresolved(LoopCrossing::SharesEdge));
             }
         }
