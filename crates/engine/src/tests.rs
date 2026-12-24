@@ -1206,6 +1206,8 @@ fn edge_picks_at_a_corner_are_refused() {
     }
 }
 
+mod web_cut_from_arch_saved;
+
 /// Edge picks on bodies apart: one pick keeps its body on the feature (the model has two), and
 /// picks on both keep none, each found where it lies.
 #[test]
