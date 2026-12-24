@@ -219,3 +219,27 @@ fn key(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Vec<u64> {
     }
     key
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #39380: the glyph's cubic has a very short handle, so it passes over the line before it
+    /// 3e-5 mm from their corner. When the kernel cut such a curve there by itself, it made a body
+    /// with no volume that passed for sound, and the letter stayed as drawn. It gets its corner.
+    #[test]
+    fn a_letter_crossing_itself_beside_a_corner_gets_a_sharp_one() {
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let glyph = vec![vec![
+            Seg2::Line { a: p(7.649, 1.828), b: p(0.73, 8.83) },
+            Seg2::Line { a: p(0.73, 8.83), b: p(12.239, 17.892) },
+            Seg2::Cubic { p0: p(12.239, 17.892), p1: p(12.228, 17.899), p2: p(16.107, 9.461), p3: p(18.64, 7.057) },
+            Seg2::Cubic { p0: p(18.64, 7.057), p1: p(15.387, 4.553), p2: p(10.808, 4.696), p3: p(7.649, 1.828) },
+        ]];
+        let (height, noise) = (19.05, 19.05 / 500.0);
+        assert_eq!(bodies(&glyph, height).unwrap(), None, "as drawn");
+        let how = corner_for(&glyph, noise, height).unwrap().expect("a corner");
+        let cut = cut(&glyph, noise, how).expect("the curve cut");
+        assert_eq!(bodies(&cut, height).unwrap(), Some(1), "with the corner");
+    }
+}

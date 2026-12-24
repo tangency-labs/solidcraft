@@ -1,0 +1,1 @@
+make: an outline that crosses itself a hair from a corner is refused where it extruded to a body with no volume, so a letter with such a curve gets its small sharp corner (#39380)

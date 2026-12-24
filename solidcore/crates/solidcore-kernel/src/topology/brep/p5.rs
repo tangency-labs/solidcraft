@@ -3685,13 +3685,42 @@ pub fn stitch_and_orient_open(
 
 /// Stitches a linear sweep whose walls and caps are built from identical profile curves: matches
 /// vertices and edges strictly within `b.tolerance()` without squeezing profile edges or splitting
-/// edges at nearby vertices.
+/// edges at nearby vertices. `outside` is a face use outside a sweep made alone in its B-rep
+/// ([`sweep_faces_outward`]).
 pub(crate) fn stitch_and_orient_exact_sweep(
     k: &mut Kernel,
     b: &mut Brep,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    outside: Option<FaceuseId>,
 ) -> Result<()> {
-    stitch_and_orient_exact_sweep_with(k, b, identity, None, false, true)
+    stitch_and_orient_exact_sweep_from(k, b, identity, None, false, true, outside)
+}
+
+/// Not upstream (#39380): refuses a closed sweep where the stitch's ray search for the infinite
+/// region named another region than that of `outside`, a face use the sweep's maker knows to be
+/// outside it. The ray aims at a point of an edge near a corner of the box. Where the profile
+/// crosses itself there (a curve with a very short handle passes over its neighbour a hair from
+/// their corner), the ray can enter through the loop past the crossing, whose walls face the wrong
+/// way, and the inside comes out as the infinite region: a body with its void and its material
+/// swapped, which has no volume and which the body check, firing the same ray, takes for sound.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] where the two regions differ.
+fn sweep_faces_outward(b: &Brep, outside: FaceuseId) -> Result<()> {
+    let region = b
+        .faceuse(outside)
+        .ok()
+        .and_then(|faceuse| faceuse.shell)
+        .and_then(|shell| b.shell(shell).ok())
+        .and_then(|shell| shell.region);
+    if region.is_none() || region == b.infinite_region() {
+        return Ok(());
+    }
+    Err(SolidError::invalid_input(
+        "linear sweep",
+        "the profile crosses itself beside a corner",
+    ))
 }
 
 /// Stitches a sweep whose walls and caps are built from identical profile curves strictly within
@@ -3709,6 +3738,28 @@ pub fn stitch_and_orient_exact_sweep_with(
     split_edges_with_vertices: bool,
     remove_laminar_slivers: bool,
 ) -> Result<()> {
+    stitch_and_orient_exact_sweep_from(
+        k,
+        b,
+        identity,
+        stitch_tolerance,
+        split_edges_with_vertices,
+        remove_laminar_slivers,
+        None,
+    )
+}
+
+/// [`stitch_and_orient_exact_sweep_with`], with a face use known to be outside the sweep
+/// ([`sweep_faces_outward`]).
+fn stitch_and_orient_exact_sweep_from(
+    k: &mut Kernel,
+    b: &mut Brep,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    stitch_tolerance: Option<f64>,
+    split_edges_with_vertices: bool,
+    remove_laminar_slivers: bool,
+    outside: Option<FaceuseId>,
+) -> Result<()> {
     k.check_cancelled(OP)?;
     let raises = StitchRaises::before(b);
     let tol = match stitch_tolerance {
@@ -3725,6 +3776,9 @@ pub fn stitch_and_orient_exact_sweep_with(
         remove_laminar_slivers,
     )?;
     let lamina = outcome.lamina_edges as usize;
+    if let Some(outside) = outside.filter(|_| lamina == 0) {
+        sweep_faces_outward(b, outside)?;
+    }
     let covered = raises.covered(k, b)?;
     let joined = raises.joined(b);
     plain_edit(k, b, |k, b, env| {
