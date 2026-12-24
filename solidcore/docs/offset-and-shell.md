@@ -715,6 +715,13 @@ joint and on from it. Walls tangent to each other through the vertex (a cylinder
 line) keep the one vertex: their offsets meet in one point. Parallel walls that stop just short of
 each other meet the moved face in no point; where their axes differ by a rounding, the reach
 proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
+What stands on the face past its moved edge keeps an underside on the face's surface, as a boss
+over a drafted side does. Not so a round whose rail the face's moved outer edge crosses: it is tangent to the
+face there, so over such an underside it would thin to nothing along the rail. The moved face would
+have to run on and cut it, which the unmerged operation does not do, and the move is refused
+(`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A round on a boss whose
+sharp sides the edge crosses stays with the boss, and a hole widened under a round keeps the round
+whole.
 
 **Loops that come to touch.** A side drafted until its edge with the top touches a hole's rim
 leaves the top with two loops that touch at one point, T. The hole's wall and the drafted side
@@ -1126,7 +1133,14 @@ the face's area vector, which puts a plane rim on a parallel: the offset's rim n
 pole. This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
 pole, and split it in two. That sphere is not put back, and that shell is kept only where it passes
 the full check. A shell made with the seam turned so keeps the poles on its rim, and stands only
-where the one with the sphere placed is refused. The second shell is the same solid as the first would be, and the first refusal stands where the
+where the one with the sphere placed is refused. After that, again on a fresh copy and kept only
+where it passes the full check, comes a band between a hole's ring and a plane that cuts it at a
+slant (a hole that widens into a taper until it breaks out through a leaning side wall, #36539):
+its seam goes where the band is longest, since on the short side the offset of the seam vanishes
+or turns round, and the vertex at which the boolean starts the ellipse is taken out. In a thick
+wall the offsets of the ring and the ellipse cross, on either side of the seam; the face is cut
+there like any other whose loop crosses itself, its seam being its own edge
+(`offset_executive/crossing_loops.rs`). The second shell is the same solid as the first would be, and the first refusal stands where the
 second is refused too. A face that is not such a band is left, and the reason is kept as
 a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
 the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
