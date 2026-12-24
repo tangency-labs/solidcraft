@@ -1,0 +1,1 @@
+boolean: point-based surface intersection closes a certified final span onto an explicit boundary end point (#36057)

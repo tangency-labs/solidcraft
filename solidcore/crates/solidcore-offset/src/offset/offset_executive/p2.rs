@@ -6059,7 +6059,10 @@ fn shell_trying_clearances(
 /// that attempt, and place the spheres' poles on a fresh copy last: the rim clearance can run
 /// a half ball's seam across its face, pole to pole, and then neither part of the face has the
 /// rim's axis (#31454). A shell made with a seam turned so keeps poles on its rim; it is the
-/// answer only where the one with the sphere placed is refused. `Ok(Err(_))` means no further
+/// answer only where the one with the sphere placed is refused. The bands of
+/// [`Clearance::SlantedRims`] come after all of these, on a fresh copy too, so that a shell one
+/// of them builds keeps the seams it has (#36539); they are not tried where a shell with a
+/// pole on its rim was already made. `Ok(Err(_))` means no further
 /// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
 /// to try or no try was refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
@@ -6075,15 +6078,25 @@ fn shell_with_rim_clearance(
     let mut tried = cleared.features;
     let mut refusal = None;
     let mut pole_on_rim = None;
-    for clearance in [Clearance::Features, tori, Clearance::SpherePoles] {
-        if clearance == Clearance::SpherePoles {
+    for clearance in [
+        Clearance::Features,
+        tori,
+        Clearance::SpherePoles,
+        Clearance::SlantedRims,
+    ] {
+        let fresh = matches!(clearance, Clearance::SpherePoles | Clearance::SlantedRims);
+        // a shell already made, its pole on a rim, stands
+        if clearance == Clearance::SlantedRims && pole_on_rim.is_some() {
+            break;
+        }
+        if fresh {
             (source, cleared) = match cleared_source(kernel, original, faces, clearance) {
                 Err(e) if !e.is_cancelled() => break,
                 r => r?,
             };
             tried = cleared.features;
         }
-        if clearance == tori || (clearance == Clearance::SpherePoles && tried > 0) {
+        if clearance == tori || (fresh && tried > 0) {
             let more = match seams_clear_of_loops(kernel, &mut source, faces, tori) {
                 Err(e) if !e.is_cancelled() => break,
                 r => r?,
@@ -6100,7 +6113,7 @@ fn shell_with_rim_clearance(
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
             // A ball whose rim another face breaks (at a block's corner) can close about its new
             // axis with a vertex off its faces: the first refusal says more than that body's.
-            Ok(made) if clearance == Clearance::SpherePoles => {
+            Ok(made) if fresh => {
                 let mut copy = made.shell.clone_standing_for_self()?;
                 let checked = crate::error::ignored(standing(kernel, &mut copy))?;
                 if checked.is_some_and(|s| s.check.failures().next().is_none()) {
@@ -6489,7 +6502,12 @@ fn run_shell_offset_closing(
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
-        let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
+        // A closed shell needs the planes too: offset as a net, a flat triangle drawn to a
+        // point gives a wall that is too thin beside that point.
+        let triangles = chart_planar_triangles(kernel, &mut source, &open)?;
+        // Edges of the cavity may close on an opening's rim only; a closed shell has none,
+        // so its cavity is built as that of a body drawn with planes.
+        let rim_triangles = triangles && !open.is_empty();
         // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length
         // is split there, and its closed pieces are taken out
         let strips = if splits == OpenSplits::JoinedStripsSplit {
@@ -6501,12 +6519,12 @@ fn run_shell_offset_closing(
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
         let split = !strips.closed.is_empty();
-        (was_clipped || joined || sharpened || seams || triangles || split || again)
-            .then_some((source, open, triangles, strips))
+        let changed = was_clipped || joined || sharpened || seams || triangles || split;
+        (changed || again).then_some((source, open, rim_triangles, strips))
     } else {
         None
     };
-    let Some((mut source, open, triangles, strips)) = regularized else {
+    let Some((mut source, open, rim_triangles, strips)) = regularized else {
         let mut executive = configured_shell_executive(original, options, faces);
         // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
         // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
@@ -6532,7 +6550,7 @@ fn run_shell_offset_closing(
         &mut source,
         options,
         &open,
-        triangles,
+        rim_triangles,
         &strips,
         gaps,
         notifications,
