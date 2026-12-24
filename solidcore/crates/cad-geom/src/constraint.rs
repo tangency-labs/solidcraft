@@ -279,6 +279,19 @@ pub fn point_on_circle<T: Num>(p: V<T>, a: V<T>, b: V<T>, c: V<T>) -> [T; 2] {
     [h, (d - n.scale(h)).len() - (a - center).len()]
 }
 
+/// Signed shortest distance from the infinite line `a0`-`a1` to the infinite line `b0`-`b1`, along
+/// the direction square to both (`a` cross `b`). Lines that are parallel have no such direction and
+/// give 0: see [`are_parallel`].
+pub fn skew_distance<T: Num>(a0: V<T>, a1: V<T>, b0: V<T>, b1: V<T>) -> T {
+    (b0 - a0).dot(unit((a1 - a0).cross(b1 - b0)))
+}
+
+/// Whether two directions are parallel, either way round, to within a millionth of a radian. A
+/// vector of nothing is parallel to everything.
+pub fn are_parallel(u: V<f64>, v: V<f64>) -> bool {
+    u.cross(v).len() <= 1e-6 * u.len() * v.len()
+}
+
 /// Signed distance of `m` from the perpendicular bisector plane of `s` and `e`:
 /// `(m - (s + e) / 2) · unit(e - s)`. Zero holds a 3-point arc's through-point centered
 /// between its ends, removing its slide along the circle without changing the circle.
@@ -832,6 +845,20 @@ mod tests {
         assert_eq!(rigid_anchors(&solid, 1e-9), vec![0, 1, 3, 2]);
         assert_eq!(rigid_anchors(&[[1.0, 1.0, 1.0]; 3], 1e-9), vec![0]);
         assert!(rigid_anchors(&[], 1e-9).is_empty());
+    }
+
+    #[test]
+    fn skew_lines_are_as_far_apart_as_where_they_pass() {
+        // Along X at z = 0, and in the plane z = 7 at an angle, passing over it well past its end.
+        let at = |x, y, z| V::<f64>::of([x, y, z]);
+        let (a0, a1) = (at(0.0, 0.0, 0.0), at(10.0, 0.0, 0.0));
+        let (b0, b1) = (at(50.0, 3.0, 7.0), at(54.0, 6.0, 7.0));
+        assert!((skew_distance(a0, a1, b0, b1) - 7.0).abs() < 1e-12);
+        assert!(
+            (skew_distance(a0, a1, b1, b0) + 7.0).abs() < 1e-12,
+            "the other side"
+        );
+        assert!(!are_parallel(a1 - a0, b1 - b0) && are_parallel(a1 - a0, at(-3.0, 0.0, 0.0)));
     }
 
     #[test]
