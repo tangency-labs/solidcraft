@@ -2821,12 +2821,11 @@ impl Body {
         if points.is_empty() {
             return Ok(found);
         }
-        // A body another kernel holds answers a point at a time, without a record made of it; its
-        // error is no answer, and the record answers then.
-        if let RecordCell::Held(_) = &self.record
-            && let Ok(held) = points.iter().map(|p| Ok(self.face_within(*p, reach)?.is_some())).collect::<Result<Vec<bool>>>()
-        {
-            return Ok(held);
+        // A body another kernel holds answers a point at a time, without a record made of it, and
+        // its error is the answer, as `face_within`'s is. Solidcore's own form of a body the
+        // loopback kernel holds is asked below, all points together.
+        if self.own().is_none() && matches!(self.record, RecordCell::Held(_)) {
+            return points.iter().map(|p| Ok(self.face_within(*p, reach)?.is_some())).collect();
         }
         let Some(form) = self.ops_body() else { return Ok(found) };
         let (ops, order) = &*form;
