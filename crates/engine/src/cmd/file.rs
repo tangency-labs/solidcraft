@@ -4254,12 +4254,38 @@ impl Session {
         // found on, before a change can move it (#17229).
         session.pin_dropped_link_names();
         let dropped = session.has_dropped_link_names();
-        if unpinned || dropped || !std::sync::Arc::ptr_eq(&before, &session.doc) || session.needs_rolled_back_body_name_pinning() {
+        if unpinned || dropped || session.pinned_more_than_places(before) || session.needs_rolled_back_body_name_pinning() {
             session.pin_rolled_back_body_names();
         }
         session.follow_design_token();
         session.saved = session.doc.clone();
         session
+    }
+
+    /// Whether opening changed `before`, the design as its file has it, in a way the features past
+    /// the timeline marker need their names pinned for ([`Self::pin_rolled_back_body_names`]). The
+    /// mark that a joined pattern stores its names by place (`Feature::pattern_names_by_place`)
+    /// changes no name, so on its own it is no reason to evaluate the rolled-back features
+    /// (#38967). It is one while a joined pattern past the marker has stored names without the
+    /// mark: if an edit makes its copies touch before the marker passes it, only the mark keeps
+    /// each name in its place.
+    fn pinned_more_than_places(&self, mut before: std::sync::Arc<Document>) -> bool {
+        let Some(marker) = self.doc.marker.filter(|_| !std::sync::Arc::ptr_eq(&before, &self.doc)) else {
+            return false;
+        };
+        let unmarked = |f: &solidcraft_doc::Feature| {
+            matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { join: true, .. })
+                && !f.suppressed
+                && !f.pattern_names_by_place
+                && f.body_names.iter().any(|n| !n.trim().is_empty())
+        };
+        if self.doc.features.iter().skip(marker).any(unmarked) {
+            return true;
+        }
+        for (was, now) in std::sync::Arc::make_mut(&mut before).features.iter_mut().zip(&self.doc.features) {
+            was.pattern_names_by_place |= now.pattern_names_by_place;
+        }
+        *before != *self.doc
     }
 
     /// Whether a rolled-back design has unpinned or colliding body names past the marker (e.g.
