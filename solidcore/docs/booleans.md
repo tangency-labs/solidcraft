@@ -682,8 +682,10 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   point within its tolerance, which on two nearly tangent curves can be 4e-3 mm away.
   Curves that cross or touch, runs, seams, gap repairs, blends, surfaces of no analytic kind
   and edges that do not lie where their surfaces meet are left to the classifier as before.
-  A straight curve is now proved clear of a rim's start vertex and the whole rim as other
-  curves are (`NativeSupport::straight_or_curve`, `curve/contact.rs`).
+  The vertex a rim starts at is no corner, so it follows the rim: a straight curve is proved
+  clear of it and the whole rim as other curves are (`NativeSupport::straight_or_curve`,
+  `curve/contact.rs`), and it splits a line edge of the other operand
+  (`split_edges_at_vertices`) only within the coincidence reach.
 
 Still on the intersection tolerance:
 - an intersection curve along an edge (`edge_solutions`, `intersect/curve_class/p9.rs`).

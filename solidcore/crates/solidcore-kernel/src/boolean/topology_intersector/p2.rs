@@ -145,12 +145,12 @@ use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionObject, SolutionType};
-use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones};
+use crate::geom::tol::{within_coincidence_tol, xsect_tol3d, xsect_tol_3d_from_zones};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{
-    object_zone_tol_3d, ClassGeometry, ClassObject, ClassObjectKind, PointClassType,
-    PointClassification,
+    object_zone_tol_3d, periodic_trim_witness, ClassGeometry, ClassObject, ClassObjectKind,
+    PointClassType, PointClassification,
 };
 use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
@@ -3538,8 +3538,9 @@ fn teardown_reads_freed<O: ClassObject>(mgr: &ProtoTopologyManager<O>) -> bool {
 /// operands at every T-junction of piecewise boxes refused their booleans). A vertex within
 /// that tolerance of an edge's end is that end's coincident vertex, which the vertex/vertex
 /// steps handle; a vertex near two edges
-/// takes the first in the B-rep's list. Edges whose boxes lie farther than the tolerance from
-/// the vertex are never solved ([`SpatialIndex`]).
+/// takes the first in the B-rep's list. The vertex a smooth closed rim starts at is no corner,
+/// and is on an edge only by the coincidence rule, as the rim is. Edges whose boxes lie
+/// farther than the tolerance from the vertex are never solved ([`SpatialIndex`]).
 ///
 /// # Errors
 ///
@@ -3669,12 +3670,18 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                 // A vertex on the line to its rounding is its own drop: every curve through it
                 // meets the edge at the vertex itself, so there is no second point to decide.
                 let exact = dropped.distance <= rounding;
-                if dropped.success
-                    && !exact
-                    && dropped.distance + rounding < tol
-                    && ivl.min() < dropped.parameter
-                    && dropped.parameter < ivl.max()
+                let near = dropped.success && !exact && dropped.distance + rounding < tol;
+                // The vertex a smooth closed rim starts and ends at is no corner of the
+                // material: it stands on the edge only where the rim itself does, by the
+                // coincidence rule (`curve_class::near_miss`, #37653).
+                let size = point.max_dimension();
+                if near
+                    && !within_coincidence_tol(k, dropped.distance, v_zone, *zone, size)
+                    && periodic_trim_witness(k, &*brep, v)?.is_some()
                 {
+                    continue;
+                }
+                if near && ivl.min() < dropped.parameter && dropped.parameter < ivl.max() {
                     // The split takes a drop within an end vertex's own tolerance of that
                     // end for the end itself and splits nothing (`make_vertex_split_edge`),
                     // and an end vertex can be wider than the edge (a vertex grown to cover
