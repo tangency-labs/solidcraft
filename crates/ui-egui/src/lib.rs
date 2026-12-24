@@ -680,6 +680,9 @@ pub struct UiState {
     /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
     /// for the session.
     pub drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
+    /// Forms: the points picked and dragged are the control cage's own, drawn off the surface,
+    /// instead of the points on the surface. A view setting, kept for the session; no Form saves it.
+    pub forms_cage: bool,
     /// A soft shadow on the ground under the model (seen from above).
     pub ground_shadow: bool,
     /// The world's up axis (Z or Y; #3): the camera, axis view, home view and ground follow it.
@@ -769,6 +772,7 @@ impl Default for UiState {
             visual_style: 0,
             last_shaded_style: 0,
             drag_scope: Default::default(),
+            forms_cage: false,
             ground_shadow: true,
             up_axis: Default::default(),
             agent_cursor: Default::default(),
