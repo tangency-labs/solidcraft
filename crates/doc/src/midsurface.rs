@@ -29,6 +29,8 @@
 //! solidcore's (through `solidcraft_kernel::midsurface`); this module chooses and
 //! sequences.
 
+use cad_geom::stepped_lines::{Stretch, ahead, cut_strips, line_changes, offset_from_line, same_direction, span_on_line, spans_overlap};
+use cad_geom::vector::distance_along;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
@@ -45,6 +47,7 @@ use solidcraft_kernel::{
     planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch,
 };
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use crate::sheet_surface_convert::{cylinder_chart, cylinder_chart_in, face_region, planar_face};
 use crate::{DocError, Result};
@@ -3703,8 +3706,10 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
             ));
         }
     }
+    // A sheet beside a wall whose halfway plane steps is cut there, to be joined piece by piece.
+    let Split { groups, apart } = split_at_steps(&q, pairs, &mut built, matching, body.size())?;
     // The joints, and the faces closing the walls ([`join_flat`]).
-    let FlatPass { original, mut joining, by_joint } = join_flat(body, &q, pairs, &mut built, [tol, matching], matches!(run, Run::Survey))?;
+    let FlatPass { original, mut joining, by_joint } = join_flat(body, &q, pairs, &mut built, &apart, [tol, matching], matches!(run, Run::Survey))?;
     // A wall no taller than the plate it stands in (a rib between slots) has both its edges moved
     // onto the plate's halfway line: nothing is left of it, and the plate already holds that
     // material. Only a sheet a joint moved: a small plate no joint touched keeps its sheet, and so
@@ -3715,6 +3720,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
             sheet.notes.push("its edges met on the joint lines: it lies within the walls it joins and is absorbed into them".to_string());
         }
     }
+    merge_pieces(&mut built, groups)?;
     // Never silent: a flat wall meeting a round one at an angle that is not joined keeps its own
     // edge there, and says why; so does the first of two round walls that meet.
     for j in &joints {
@@ -4040,6 +4046,233 @@ fn sides_on(before: &[[f64; 3]], seen: [[f64; 3]; 2], matching: f64) -> Result<V
     }
 }
 
+/// The walls beside a flat sheet whose halfway planes meet its own in parallel lines that step
+/// (a wall thicker on one side over part of its length).
+struct Steps {
+    /// A point of the first of the lines, and their direction.
+    point: [f64; 3],
+    along: [f64; 3],
+    /// Each wall (a pair's index) with a stretch it runs, along the lines from `point`.
+    walls: Vec<(usize, [f64; 2])>,
+    /// Where along them one line gives way to another.
+    cuts: Vec<f64>,
+}
+
+/// The steps beside flat pair `i`'s sheet ([`Steps`]), one for each face next to it that several
+/// walls share. Only where a second sheet lies in the same plane across those walls (a floor
+/// either side of one): each side is then joined to the walls stretch by stretch, so that the two
+/// cover the floor once. Walls whose stretches overlap on different lines compete: no step.
+fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: usize, matching: f64) -> Result<Vec<Steps>> {
+    let Some(p) = pairs.get(i).filter(|p| p.round.is_none()) else { return Ok(Vec::new()) };
+    let mut beside: Vec<usize> = p.faces.iter().flat_map(|f| neighbours(q, *f)).filter(|g| !p.faces.contains(g)).collect();
+    beside.sort_unstable();
+    beside.dedup();
+    // Only a face several walls share has lines that can step: most have one wall, or none.
+    beside.retain(|g| on.get(g).is_some_and(|walls| walls.len() > 1));
+    if beside.is_empty() {
+        return Ok(Vec::new());
+    }
+    let height = |at: [f64; 3]| distance_along(at, p.mid.point, p.mid.outward);
+    let mates: Vec<&Pair> = pairs
+        .iter()
+        .enumerate()
+        .filter(|(j, m)| *j != i && m.round.is_none() && same_direction(m.mid.outward, p.mid.outward) && height(m.mid.point).abs() <= matching)
+        .map(|(_, m)| m)
+        .collect();
+    if mates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    'faces: for g in beside {
+        let mut first: Option<([f64; 3], [f64; 3])> = None;
+        // Each stretch a wall runs, on its line, and which wall.
+        let mut stretches: Vec<Stretch> = Vec::new();
+        let mut walls: Vec<(usize, [f64; 2])> = Vec::new();
+        for w in on.get(&g).into_iter().flatten().copied() {
+            let Some(wall) = pairs.get(w) else { continue };
+            if wall.faces.iter().any(|f| p.faces.contains(f)) {
+                continue;
+            }
+            // A mate runs along the wall's other face: the sheet across the wall.
+            let across = wall.faces.iter().filter(|h| **h != g).any(|h| neighbours(q, *h).iter().any(|f| mates.iter().any(|m| m.faces.contains(f))));
+            if !across {
+                continue;
+            }
+            let line = match planes_meeting(&p.mid, &wall.mid) {
+                Ok(Some(line)) => line,
+                Err(e) if stops(&e) => return Err(ops_error("where a sheet meets the walls beside it", e)),
+                Ok(None) | Err(_) => continue,
+            };
+            let (point, along) = *first.get_or_insert((line.point, line.direction));
+            if !same_direction(along, line.direction) {
+                continue 'faces;
+            }
+            let offset = offset_from_line(line.point, point, along);
+            let frame = frame_of(&wall.frame);
+            for region in &wall.shared {
+                let mut corners = Vec::new();
+                for seg in &region.outer.segs {
+                    let a = seg.start();
+                    corners.push(ms::from_frame(&frame, [a.x, a.y]).map_err(ops_err("a wall's corner"))?);
+                }
+                let reaches = corners.iter().any(|at| height(*at).abs() <= p.thickness * 0.5 + matching);
+                if let Some(span) = span_on_line(&corners, point, along).filter(|_| reaches) {
+                    stretches.push(Stretch { span, offset });
+                    walls.push((w, span));
+                }
+            }
+        }
+        let Some((point, along)) = first else { continue };
+        // Walls side by side on different lines compete: no step.
+        let Some(cuts) = line_changes(&stretches, matching) else { continue };
+        if !cuts.is_empty() {
+            out.push(Steps { point, along, walls, cuts });
+        }
+    }
+    Ok(out)
+}
+
+/// What [`split_at_steps`] did.
+struct Split {
+    /// The pieces of each sheet cut, as ranges of the sheets built, in order.
+    groups: Vec<Range<usize>>,
+    /// (piece, pair): the wall runs beside another piece of that sheet, not this one.
+    apart: HashSet<(usize, usize)>,
+}
+
+/// Each straight flat sheet beside a step ([`steps_beside`]) cut across where the walls' lines
+/// change, so that each piece's side is moved onto the line of the wall beside it
+/// ([`join_flat`]); [`merge_pieces`] makes them one sheet again. The first piece holds the
+/// sheet's holes and notes.
+fn split_at_steps(q: &Query, pairs: &[Pair], built: &mut Vec<(usize, Sheet)>, matching: f64, size: f64) -> Result<Split> {
+    let mut split = Split { groups: Vec::new(), apart: HashSet::new() };
+    let mut out: Vec<(usize, Sheet)> = Vec::with_capacity(built.len());
+    let mut steps: HashMap<usize, Vec<Steps>> = HashMap::new();
+    // The flat pairs each face is in.
+    let mut on: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (w, wall) in pairs.iter().enumerate().filter(|(_, wall)| wall.round.is_none()) {
+        for f in wall.faces {
+            on.entry(f).or_default().push(w);
+        }
+    }
+    for (i, sheet) in std::mem::take(built) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = steps.entry(i) {
+            slot.insert(steps_beside(q, pairs, &on, i, matching)?);
+        }
+        let beside = steps.get(&i).map_or(&[][..], Vec::as_slice);
+        if sheet.curved || beside.is_empty() {
+            out.push((i, sheet));
+            continue;
+        }
+        let frame = frame_of(&sheet.frame);
+        let read = |at: [f64; 3]| -> Result<Vec2> {
+            let [u, v] = ms::in_frame(&frame, at).map_err(ops_err("a sheet's corner"))?;
+            Ok(Vec2::new(u, v))
+        };
+        let corners: Vec<Vec2> = sheet.corners.iter().map(|c| read(*c)).collect::<Result<_>>()?;
+        let mut pieces = vec![Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }];
+        // Farther than any corner of the sheet from a cut through it.
+        let far = 4.0 * size + 1.0;
+        for step in beside {
+            let strips = cut_strips(read(step.point)?, read(ahead(step.point, step.along))?, &step.cuts, far);
+            if strips.is_empty() {
+                continue;
+            }
+            let mut cut = Vec::new();
+            for piece in &pieces {
+                for strip in &strips {
+                    cut.extend(
+                        planar_regions_boolean(std::slice::from_ref(piece), std::slice::from_ref(strip), BoolOp::Intersect, 1e-7)
+                            .map_err(|e| DocError::Invalid(format!("midsurface: cutting the sheet of faces {:?} at a step: {e}", sheet.faces)))?,
+                    );
+                }
+            }
+            pieces = cut;
+        }
+        if pieces.len() < 2 {
+            out.push((i, sheet));
+            continue;
+        }
+        let start = out.len();
+        for (k, piece) in pieces.into_iter().enumerate() {
+            let mut part = sheet.clone();
+            part.corners = piece
+                .outer
+                .segs
+                .iter()
+                .map(|s| ms::from_frame(&frame, [s.start().x, s.start().y]).map_err(ops_err("a sheet's corner")))
+                .collect::<Result<_>>()?;
+            part.outline = piece.outer;
+            if k > 0 {
+                part.holes.clear();
+                part.notes.clear();
+            }
+            for step in beside {
+                let piece = span_on_line(&part.corners, step.point, step.along);
+                let runs = |span: [f64; 2]| piece.is_some_and(|piece| spans_overlap(span, piece, matching));
+                for (w, _) in &step.walls {
+                    if !step.walls.iter().any(|(x, span)| x == w && runs(*span)) {
+                        split.apart.insert((out.len(), *w));
+                    }
+                }
+            }
+            out.push((i, part));
+        }
+        split.groups.push(start..out.len());
+    }
+    *built = out;
+    Ok(split)
+}
+
+/// The pieces of each sheet [`split_at_steps`] cut, as the joints left them, made one sheet again
+/// (one per region, should they have come apart), with all their holes and notes.
+fn merge_pieces(built: &mut Vec<(usize, Sheet)>, groups: Vec<Range<usize>>) -> Result<()> {
+    // Last first, so that the ranges before stay where they are.
+    for group in groups.into_iter().rev() {
+        let Some(pieces) = built.get(group.clone()) else { continue };
+        let Some((i, mut whole)) = pieces.iter().find(|(_, s)| !s.collapsed).cloned() else { continue };
+        let frame = frame_of(&whole.frame);
+        let mut regions = Vec::new();
+        whole.holes.clear();
+        whole.notes.clear();
+        for (_, s) in pieces {
+            whole.holes.extend(s.holes.iter().cloned());
+            for note in &s.notes {
+                if !s.collapsed {
+                    say(&mut whole, note.clone());
+                }
+            }
+            if s.collapsed {
+                continue;
+            }
+            let mut corners = Vec::new();
+            for c in &s.corners {
+                let [u, v] = ms::in_frame(&frame, *c).map_err(ops_err("a sheet's corner"))?;
+                corners.push(Vec2::new(u, v));
+            }
+            regions.push(Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() });
+        }
+        let what = |e| DocError::Invalid(format!("midsurface: joining the pieces of the sheet of faces {:?}: {e}", whole.faces));
+        let Some((head, rest)) = regions.split_first() else { continue };
+        let union = planar_regions_boolean(std::slice::from_ref(head), rest, BoolOp::Union, 1e-7).map_err(what)?;
+        let mut merged = Vec::with_capacity(union.len());
+        for region in union {
+            let mut sheet = whole.clone();
+            sheet.corners = region
+                .outer
+                .segs
+                .iter()
+                .map(|s| ms::from_frame(&frame, [s.start().x, s.start().y]).map_err(ops_err("a sheet's corner")))
+                .collect::<Result<_>>()?;
+            sheet.outline = region.outer;
+            sheet.holes.extend(region.holes);
+            merged.push((i, sheet));
+        }
+        built.splice(group, merged);
+    }
+    Ok(())
+}
+
 /// The joints between flat walls, and the faces closing them: one rule for every side of a flat
 /// sheet. A sheet's side lies along a solid edge between one of its pair's faces and a face
 /// across (seen on its halfway plane, within the edge's ends; a side that is such an edge end
@@ -4062,7 +4295,15 @@ fn sides_on(before: &[[f64; 3]], seen: [[f64; 3]; 2], matching: f64) -> Result<V
 /// In a `survey` a joint the kernel refuses is recorded and the others are made; in a build the
 /// refusal is the error. Work that was stopped ([`stopped`]) is the error in both. `tol` is the
 /// body's own tolerance, `matching` how near a side lies along an edge.
-fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)], [tol, matching]: [f64; 2], survey: bool) -> Result<FlatPass> {
+fn join_flat(
+    body: &Body,
+    q: &Query,
+    pairs: &[Pair],
+    built: &mut [(usize, Sheet)],
+    apart: &HashSet<(usize, usize)>,
+    [tol, matching]: [f64; 2],
+    survey: bool,
+) -> Result<FlatPass> {
     let original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
     let mut by_joint = vec![false; built.len()];
     let mut out = FlatJoining::default();
@@ -4215,7 +4456,8 @@ fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)
                 let mut joined = false;
                 for n in sheets_of.get(owner_index).map_or(none, Vec::as_slice).iter().copied() {
                     let (Some(before), Some((_, sheet))) = (original.get(n), built.get_mut(n)) else { continue };
-                    if before.len() != sheet.corners.len() {
+                    // A piece cut at a step is not joined to a wall that runs beside another piece.
+                    if before.len() != sheet.corners.len() || apart.contains(&(n, other)) {
                         continue;
                     }
                     for k in sides_of(n).iter().copied() {

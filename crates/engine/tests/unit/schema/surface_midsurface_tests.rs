@@ -1067,6 +1067,45 @@ fn a_square_tee_saved_by_0_67_0_reopens_unchanged() {
     assert!(warning.is_empty(), "{warning}");
 }
 
+/// A 3 mm wall, 20 high, on a 120 x 80 x 4 floor is 10 thick and 50 high over its middle 40 mm,
+/// flush on either side or centred. The floor's sheet at z = 2 is 120 x 80 = 9600 mm², covered
+/// once: on each side of the wall it steps with the wall's halfway plane. The thin ends' sheets
+/// run from z = 2 to 24, 2 x 40 x 22 = 1760 mm², and the thick part's from z = 2 to 54,
+/// 40 x 52 = 2080: 13440 mm² together.
+#[test]
+fn a_floor_beside_a_wall_that_thickens_is_covered_once() {
+    for y in [-1.5, -8.5, -5.0] {
+        let mut s = design(&[
+            ("solid.box", json!({"corner": [0, -40, 0], "length": 120, "width": 80, "height": 4, "body_name": "Part"})),
+            ("solid.box", json!({"corner": [0, -1.5, 4], "length": 120, "width": 3, "height": 20, "operation": "join", "targets": ["Part"]})),
+            ("solid.box", json!({"corner": [40, y, 4], "length": 40, "width": 10, "height": 50, "operation": "join", "targets": ["Part"]})),
+        ]);
+        let p = json!({"body": "Part", "body_name": "Mid", "max_thickness": "11 mm", "include_review_pairs": true});
+        let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+        let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+        assert!((area - 13_440.0).abs() < 1e-6, "thick from y = {y}: {area}, {reply}");
+    }
+}
+
+/// `midsurface-stepped-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI from the
+/// script of #38552 (the wall above, flush at y = -1.5, with `include_review_pairs`): its two
+/// floor sheets lie over each other beside the thin ends, 13720 mm². The pending result version
+/// rebuilds it on open; the rebuild says the midsurface came out differently and keeps it, and
+/// Undo shows it rebuilt, 13440 mm².
+#[test]
+fn a_stepped_wall_saved_by_0_69_0_says_its_midsurface_came_out_differently() {
+    let mut opened = open_saved("midsurface-stepped-wall-0.69.0.sc");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 13_720.0).abs() < 1e-6, "shown as 0.69.0 saved it at first: {area}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 13_440.0).abs() < 1e-6, "rebuilt: {area}");
+}
+
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
 /// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
 /// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the
