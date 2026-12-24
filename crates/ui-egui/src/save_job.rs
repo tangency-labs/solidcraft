@@ -2168,8 +2168,17 @@ mod tests {
             h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
             h.app.run("file.save_as", json!({"path": h.dir.join("block.sc").to_string_lossy()})).unwrap();
             h.app.run("body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
-            // A save during a sketch edit leaves the model cache out and says so.
-            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            // A design whose opening was cancelled has no bodies to keep in the model cache, and
+            // its save says so.
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 6})).unwrap();
+            let stopped = h.dir.join("stopped.sc").to_string_lossy().to_string();
+            h.app.run("file.save_as", json!({"path": stopped, "cache": false})).unwrap();
+            let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+            progress.cancel();
+            solidcraft_engine::doc::progress::watch(progress, || h.app.session.execute("doc.open", &json!({"path": stopped, "reuse_import": false})))
+                .unwrap();
+            assert!(h.app.session.model.results.iter().all(|r| r.skipped), "nothing was built after Cancel");
             crate::documents::new_tab(&mut h.app);
             h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
             h.app.run("file.save_as", json!({"path": h.dir.join("plain.sc").to_string_lossy()})).unwrap();
@@ -2181,7 +2190,7 @@ mod tests {
             h.app.run("body.print_face", json!({"body": "Lid", "point": [20, 5, 2.5]})).unwrap();
             // A default name takes the file's when saved: the warnings use the name after it.
             crate::documents::for_each_session_mut(&mut h.app, |_, _, session| {
-                if session.doc.name == "block" {
+                if ["block", "stopped"].contains(&session.doc.name.as_str()) {
                     std::sync::Arc::make_mut(&mut session.doc).name = "Untitled".into();
                 }
             });
@@ -2191,15 +2200,18 @@ mod tests {
                 assert!(super::start_all(&mut h.app));
                 super::tick(&mut h.app, true);
             } else {
-                assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["saved_count"], 3);
+                assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["saved_count"], 4);
             }
 
             let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
             assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("print faces of Block") && !error), "{window}: {log:?}");
-            assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("a sketch is being edited") && *error), "{window}: {log:?}");
+            assert!(
+                log.iter().any(|(m, error)| m.starts_with("stopped: ") && m.contains("there are no evaluated bodies to cache") && *error),
+                "{window}: {log:?}"
+            );
             assert!(!log.iter().any(|(m, _)| m.starts_with("plain: ")), "{window}: {log:?}");
             let (text, _, error) = h.app.status.clone().unwrap_or_default();
-            assert!(text.starts_with("block: ") && error, "{window}: {text}");
+            assert!(text.starts_with("stopped: ") && error, "{window}: {text}");
         }
     }
 
