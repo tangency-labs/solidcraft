@@ -1,1 +1,1 @@
-split: Mutual Trim with extend, on a surface of several surfaces short of the other, also extends each further side that heads toward it, reaches it and shares no corner with a side already extended (#37815)
+split: Mutual Trim with extend, on a surface of several surfaces short of the other, also extends each further side that heads toward it, meets that sheet itself and shares no corner with a side already extended (#37815)

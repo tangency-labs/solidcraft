@@ -583,7 +583,7 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
 
 /// [`mutual_trim`] as the Mutual Trim tool runs it: a surface whose faces lie on several
 /// surfaces cuts only where it reaches, so every other side of it that heads toward the other and
-/// reaches it is extended with the nearest one ([`reach`]). Also says of `a` and of `b` whether it
+/// meets it is extended with the nearest one ([`reach`]). Also says of `a` and of `b` whether it
 /// was extended while another side of it that heads toward the other could not be, and was left as
 /// it was.
 pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, [bool; 2])> {
@@ -850,9 +850,9 @@ fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
 ///
 /// With `left`, and `x`'s faces on several surfaces, `x` cuts the other only where it reaches, so
 /// an end left short makes no cut: every other side that shares no corner with a side already
-/// extended, heads toward the other ([`heads_toward`]) and reaches it is extended too, and `left`
-/// is set where one of those can't be. A refused extension (no side reaches) says which surface
-/// it was.
+/// extended, heads toward the other ([`heads_toward`]) and meets `sheet` itself, not only its
+/// surface past its ends ([`lands_on`]), is extended too, and `left` is set where one of those
+/// can't be. A refused extension (no side reaches) says which surface it was.
 fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, left: Option<&mut bool>, name: &str) -> Result<Option<Body>> {
     if !matches!(m, Meet::Short) {
         return Ok(None);
@@ -889,6 +889,13 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, left: Option
         with.extend_from_slice(&s.mids);
         match crate::extend_surface(x, &with, &options) {
             Ok(extended) => {
+                if k > 0
+                    && let Some(side) = &side
+                    && !lands_on(&extended, out.as_ref().unwrap_or(x), side, sheet, &faces)?
+                {
+                    missed |= heads.is_some();
+                    continue;
+                }
                 picked = with;
                 corners.extend(s.corners);
                 out = Some(extended);
@@ -913,6 +920,27 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, left: Option
         }
         (None, Some(e)) => Err(named(e)),
         (None, None) => Err(KernelError::Invalid("the surface has no boundary edge to extend".into())),
+    }
+}
+
+/// Whether the side by which `extended` runs on past `before`, up to the surface `side`, ends on
+/// `sheet` itself (its faces `faces`): one of the boundary edges `extended` has on that surface, and
+/// `before` has not, touches them. A flat side can meet the surface far past the end of the sheet,
+/// where it would cut nothing. `false` too where it can't be measured.
+fn lands_on(extended: &Body, before: &Body, side: &ToolSide, sheet: &Body, faces: &[usize]) -> Result<bool> {
+    let touch = touch_of(extended);
+    let (now, was) = (boundary(extended)?, boundary(before)?);
+    let ends: Vec<usize> = now
+        .ids
+        .iter()
+        .zip(&now.edges)
+        .filter(|(_, (mid, _))| side.at(*mid).abs() <= touch && !was.edges.iter().any(|(m, _)| (*m - *mid).len() <= touch))
+        .map(|(id, _)| *id)
+        .collect();
+    match crate::distance::edges_closest(extended, &ends, sheet, crate::distance::Members::Faces(faces)) {
+        Ok(found) => Ok(found.is_some_and(|d| d.distance <= touch)),
+        Err(e) if crate::surface_extend::halts(&e) => Err(e),
+        Err(_) => Ok(false),
     }
 }
 
@@ -1957,6 +1985,31 @@ mod tests {
         let (ts, tf, missed) = mutual_trim_noted(&near, &wide, kw, TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), true).unwrap();
         assert!(rel(area(&ts), sheet_area) < 1e-6 && rel(area(&tf), floor_area) < 1e-6, "{} {} vs {sheet_area} {floor_area}", area(&ts), area(&tf));
         assert_eq!(missed, [false, false]);
+    }
+
+    /// A folded sheet whose far side slopes only a little (#37815): (x, z) = (−10.16, 7.435) (0, 8)
+    /// (3.63, 1.66), y = 2…8, over the floor z = 0, x = −27.37…26.12. The near side runs on to z = 0
+    /// at x = 3.63 · 8 / 6.34. The far one would meet z = 0 only at x = −10.16 · 8 / 0.565 = −143.9,
+    /// past the floor's end, so it is left as it was, which is said: the sheet is 6 times
+    /// √(10.16² + 0.565²) and the near side's length from (0, 8), 116.365, and the floor 6 times
+    /// 27.37 and the near side's x, 191.703.
+    #[test]
+    fn a_side_that_would_meet_a_floor_only_past_its_end_is_left_as_it_was() {
+        let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let sheet = extrude_sheet(&xz, &[vec![line((-10.16, 7.435), (0.0, 8.0)), line((0.0, 8.0), (3.63, 1.66))]], 0.0, 6.0).unwrap();
+        let floor = rect(&Plane::XY, -27.37, 2.0, 26.12, 8.0);
+        let near = 3.63_f64 * 8.0 / 6.34;
+        let sheet_area = 6.0 * ((10.16_f64 * 10.16 + 0.565 * 0.565).sqrt() + (near * near + 64.0).sqrt());
+        let floor_area = 6.0 * (27.37 + near);
+        assert!((sheet_area - 116.365).abs() < 1e-3 && (floor_area - 191.703).abs() < 1e-3, "{sheet_area} {floor_area}");
+        let (ks, kf) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0)), TrimKeep::Side(Vec3::new(2.29, 5.0, 0.0)));
+        let (ts, tf, missed) = mutual_trim_noted(&sheet, &floor, ks, kf, true).unwrap();
+        assert!(rel(area(&ts), sheet_area) < 1e-6 && rel(area(&tf), floor_area) < 1e-6, "{} {} vs {sheet_area} {floor_area}", area(&ts), area(&tf));
+        assert_eq!(missed, [true, false]);
+        let (tf, ts, missed) = mutual_trim_noted(&floor, &sheet, kf, ks, true).unwrap();
+        assert!(rel(area(&ts), sheet_area) < 1e-6 && rel(area(&tf), floor_area) < 1e-6, "{} {} vs {sheet_area} {floor_area}", area(&ts), area(&tf));
+        assert_eq!(missed, [false, true]);
     }
 
     /// Surfaces that end on a wall of several faces, whose faces' planes, extended, cross them:
