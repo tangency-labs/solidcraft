@@ -1549,6 +1549,33 @@ fn a_trimmed_offset_uses_its_curves_and_a_bare_curved_offset_is_refused() {
     assert!(warnings.iter().any(|w| w.contains("DE 3 (type 140 form 0)") && w.contains("planar base")), "{warnings:?}");
 }
 
+/// An offset (140) by 2 of a quarter cylinder of radius 10 written as a tabulated cylinder
+/// (122: a 90° arc swept 5 mm up z, natural normal outwards), placed by a mirror in x, is the
+/// mirrored quarter of radius 12: the trimmed surface bounded by curves at radius 12 is one face
+/// of area π/2 · 12 · 5. The mirror turns the base's natural normal, so the distance keeps the
+/// file's side only with its sign changed (#34069 review).
+#[test]
+fn an_offset_of_a_mirrored_tabulated_cylinder_goes_outwards() {
+    let ents: Vec<(i64, i64, String, i64)> = vec![
+        (100, 0, "0.,0.,0.,10.,0.,0.,10.".into(), 0),
+        (122, 0, "1,10.,0.,5.".into(), 0),
+        (124, 0, "-1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.".into(), 0),
+        (140, 0, "0,0,1,2.,3".into(), 5),
+        (100, 0, "0.,0.,0.,0.,12.,-12.,0.".into(), 0),
+        (110, 0, "-12.,0.,0.,-12.,0.,5.".into(), 0),
+        (100, 0, "5.,0.,0.,0.,12.,-12.,0.".into(), 0),
+        (110, 0, "0.,12.,5.,0.,12.,0.".into(), 0),
+        (102, 0, "4,9,11,13,15".into(), 0),
+        (142, 0, "0,7,0,17,2".into(), 0),
+        (144, 0, "7,1,0,19".into(), 0),
+    ];
+    let imp = iges_import(&iges_file_placed(&ents)).unwrap();
+    let (area, z0, z1) = area_and_z(&imp);
+    let quarter = std::f64::consts::FRAC_PI_2 * 12.0 * 5.0;
+    assert!(rel(area, quarter) < 1e-6, "area {area}, not {quarter}: {:?}", imp.warnings);
+    assert!(z0.abs() < 1e-9 && (z1 - 5.0).abs() < 1e-9, "z from {z0} to {z1}");
+}
+
 /// An offset surface that is its own base, the offset of another offset (two that are each
 /// other's base included), over a base that is missing, or by a distance that puts it out of
 /// range is refused with a warning that names it, never a panic or an unbounded recursion. With

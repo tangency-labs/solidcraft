@@ -1408,9 +1408,10 @@ impl<'a> Tr<'a> {
     }
 
     /// The offset distance of an offset surface (140) along the natural normal of its base as
-    /// the base is written, in millimetres. A base whose own net is placed (128, 118) by a
-    /// transform that mirrors has its natural normal turned with the mirror, so the distance
-    /// changes sign to keep the offset on the side the file puts it.
+    /// the base is written, in millimetres. A base written from placed points (128, 118, and a
+    /// tabulated cylinder's directrix and line, 122) under a transform that mirrors has its
+    /// natural normal turned with the mirror, so the distance changes sign to keep the offset on
+    /// the side the file puts it.
     fn offset_distance(&self, seq: i64, base: i64, x: &Xf) -> R<f64> {
         let typ = self.de(base)?.typ;
         if typ == 140 {
@@ -1420,7 +1421,7 @@ impl<'a> Tr<'a> {
         if !d.is_finite() {
             return Err(format!("entity {seq}: offset distance not finite"));
         }
-        let mirrored = (typ == 128 || typ == 118) && x.then(&self.own_xf(base, 0)?).det() < 0.0;
+        let mirrored = matches!(typ, 118 | 122 | 128) && x.then(&self.own_xf(base, 0)?).det() < 0.0;
         Ok(if mirrored { -d } else { d })
     }
 
