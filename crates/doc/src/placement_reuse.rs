@@ -1135,7 +1135,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             turns: _,
         } => {
             let profile_ok = match profile {
-                crate::frame::MemberProfile::Library { profile: _ } => true,
+                crate::frame::MemberProfile::Library { profile: _ } | crate::frame::MemberProfile::Custom { .. } => true,
                 crate::frame::MemberProfile::Sketch { sketch, profiles: _ } => own_sketch(doc, components, sketch.0, f.component),
             };
             let fit_ok = !*fit_ends || before.bodies.iter().all(|b| b.frame_member_line.is_none() || owned(doc, components, b, f.component));
@@ -1497,6 +1497,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         name_kept_by,
         section_face_order,
+        section_whole_sides,
         plate_face_history,
         closed_surface_models,
         pattern_names_in_order,
@@ -1530,6 +1531,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
+        && *section_whole_sides == b.section_whole_sides
         && *plate_face_history == b.plate_face_history
         && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order

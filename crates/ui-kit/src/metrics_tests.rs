@@ -177,3 +177,44 @@ fn compact_table_row_height_drops_space_8_and_regular_is_unchanged() {
     assert_eq!(TableDensity::Compact.row_height(), compact_table_row_height());
     assert!(compact_table_row_height() < table_row_height());
 }
+
+#[test]
+fn a_growing_form_with_a_nested_scope_card_settles_without_discarding_every_frame() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let key = egui::Id::unique("grow-nested-scope");
+    let long = "Ghost Frame Members";
+    let base_card = t.form_card_width + 2.0 * t.space_24;
+    for _ in 0..4 {
+        let grow = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(base_card + grow);
+            scope_grow(ui, key, |ui| {
+                let mut v = String::new();
+                row(ui, "Section Source", |ui| field(ui, &mut v));
+                scope(ui, |ui| {
+                    ui.set_width((base_card + grow - t.space_16).max(120.0));
+                    row(ui, "Anchor", |ui| field(ui, &mut v));
+                });
+                row(ui, long, |ui| field(ui, &mut v));
+            });
+        });
+        out.textures_delta.clear();
+    }
+    let before = ctx.cumulative_pass_nr();
+    let grow = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.set_width(base_card + grow);
+        scope_grow(ui, key, |ui| {
+            let mut v = String::new();
+            row(ui, "Section Source", |ui| field(ui, &mut v));
+            scope(ui, |ui| {
+                ui.set_width((base_card + grow - t.space_16).max(120.0));
+                row(ui, "Anchor", |ui| field(ui, &mut v));
+            });
+            row(ui, long, |ui| field(ui, &mut v));
+        });
+    });
+    out.textures_delta.clear();
+    assert_eq!(ctx.cumulative_pass_nr() - before, 1, "nested scope must not trigger infinite request_discard");
+}

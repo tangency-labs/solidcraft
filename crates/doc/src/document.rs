@@ -7333,6 +7333,12 @@ pub struct Feature {
     /// feature with face names stored by an older build) keeps the names older builds gave.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
+    /// A Frame Member's section makes one wall of each smooth run of free-form segments (splines,
+    /// ellipses meeting tangent, #33294), as `solid.extrude` does, where older builds made a face
+    /// per segment. Set on a Frame Member when it is made; one without it (saved before then)
+    /// keeps a face per segment, so the faces its later features picked keep their names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub section_whole_sides: bool,
     /// A Tab and Slot's plates keep the face history of the cuts that made them (#26957), so a
     /// face it only notches keeps its name. Set on a Tab and Slot when it is made; one without it
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
@@ -10577,6 +10583,7 @@ impl Document {
             least_face_piece_order: false,
             name_kept_by: None,
             section_face_order: false,
+            section_whole_sides: false,
             plate_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,

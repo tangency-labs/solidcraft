@@ -2583,6 +2583,10 @@ fn an_override_row_copes_its_own_butt() {
 #[test]
 fn a_corner_ticked_back_to_the_frames_coped_follows_the_frame() {
     let (mut h, _) = overrides_dialog("butt");
+    // Taller than `tall_harness`: below the Section Source rows, Corner 1's Coped box sits under the
+    // bottom bar of a 1400 px window, where a click doesn't reach it.
+    h.call("ui.resize", json!({"width": 1600, "height": 1800}));
+    h.frames(2);
     let ([x, y], _) = frame_coped(&h);
     let corner = |h: &crate::scenario::Harness| {
         let [_, card] = h.widget("Corner 1").unwrap();
@@ -4117,4 +4121,310 @@ fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
     h.frames(2);
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
+}
+
+#[test]
+fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensions() {
+    use crate::frame_section_picker::SectionSource;
+    use solidcraft_engine::io::Geom2;
+
+    let mut h = crate::scenario::Harness::new();
+    let app = &mut h.app;
+    // Path sketch: 200 mm line.
+    app.run("sketch.create", json!({"plane": "XY", "name": "Frame"})).unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [200, 0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    // In-design section sketch: two adjacent 20x30 mm rectangles side-by-side (combined W = 40, H = 30).
+    app.run("sketch.create", json!({"plane": "XY", "name": "DoubleCell"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [0, 15]})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, -15], "p1": [20, 15]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sec_id = app.session.doc.features.iter().find(|f| f.name == "DoubleCell").unwrap().id;
+
+    app.start("frame.member");
+    let mut d = app.dialog.take().unwrap();
+    let frame_sk = app.session.doc.features.iter().find(|f| f.name == "Frame").unwrap().id;
+    let line_id = app.session.doc.sketch(frame_sk).unwrap().curves[0].id.clone();
+    d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: frame_sk, id: line_id }];
+
+    // Sketch mode with no selected enclosed area must require a selection rather than falling back to Built-in.
+    if let Kind::Frame(m) = &mut d.kind {
+        m.section_source = SectionSource::Sketch;
+        m.picker.open = true;
+        m.picker.design_sketch = Some(sec_id);
+        m.whole = None;
+        d.inputs[1].items.clear();
+    }
+    assert!(apply_commands(app, &d).is_err(), "empty Sketch mode must not fall back to Built-in");
+
+    // Select both adjacent regions in Sketch mode and check combined overall W x H = 40 x 30 mm.
+    if let Kind::Frame(m) = &mut d.kind {
+        d.inputs[1].items = vec![Sel::Profile { sketch: sec_id, index: 0 }, Sel::Profile { sketch: sec_id, index: 1 }];
+        let (title, count, overall) = m.picker.summary(app, m.section_source, &d.inputs, m.whole);
+        assert_eq!(title, "DoubleCell");
+        assert_eq!(count, 2);
+        let sz = overall.expect("combined bounds").size();
+        assert!((sz.x - 40.0).abs() < 1e-2 && (sz.y - 30.0).abs() < 1e-2, "got {sz:?}");
+    }
+
+    // Load a 2-section DXF file into File mode: opening a file does NOT auto-select any area.
+    let two_rects = [
+        ("0", Geom2::Line(Vec2::new(-15.0, -10.0), Vec2::new(15.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(15.0, -10.0), Vec2::new(15.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(15.0, 10.0), Vec2::new(-15.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(-15.0, 10.0), Vec2::new(-15.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(40.0, -10.0), Vec2::new(60.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(60.0, -10.0), Vec2::new(60.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(60.0, 10.0), Vec2::new(40.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(40.0, 10.0), Vec2::new(40.0, -10.0))),
+    ];
+    let dxf = solidcraft_engine::io::write_dxf_entities(&two_rects, 4);
+    let dxf_path = h.dir.join("section.dxf");
+    std::fs::write(&dxf_path, dxf.as_bytes()).unwrap();
+    let path_str = dxf_path.to_string_lossy().into_owned();
+
+    if let Kind::Frame(m) = &mut d.kind {
+        m.section_source = SectionSource::File;
+        m.picker.load_file_path(&path_str);
+        assert!(m.picker.error.is_none(), "{:?}", m.picker.error);
+        assert!(m.picker.file_selected.is_empty(), "opening a file must not auto-select a section");
+        // Pick the 30x20 mm section explicitly.
+        let picked_idx =
+            m.picker.loaded.as_ref().unwrap().sketches[0].profiles.iter().position(|p| (p.area - 600.0).abs() < 1.0).expect("30x20 section");
+        m.picker.file_selected.insert(picked_idx);
+        let (_, count, overall) = m.picker.summary(app, m.section_source, &d.inputs, m.whole);
+        assert_eq!(count, 1);
+        let sz = overall.expect("dxf bounds").size();
+        assert!((sz.x - 30.0).abs() < 1e-2 && (sz.y - 20.0).abs() < 1e-2, "got {sz:?}");
+        assert_eq!(crate::frame_section_picker::format_dim(&app.session.doc, 429.191588902), "429.19 mm");
+
+        // A failed Change File keeps the previously loaded file, path, and selection intact.
+        m.picker.load_file_path("/nonexistent/definitely-missing-section.dxf");
+        assert!(m.picker.error.is_some());
+        assert_eq!(m.picker.file_path.as_deref(), Some(path_str.as_str()));
+        assert_eq!(m.picker.file_selected.len(), 1);
+    }
+
+    let cmds = apply_commands(app, &d).unwrap();
+    let reply = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let feat_id = reply["feature"].as_u64().unwrap();
+
+    // Edit Feature while the source file is still on disk reloads ALL sections from that file
+    // while keeping the saved section selected.
+    let edit_live = edit_dialog(app, feat_id, None).unwrap();
+    let Kind::Frame(m_live) = &edit_live.kind else { panic!("expected Frame dialog") };
+    assert_eq!(m_live.section_source, SectionSource::File);
+    assert_eq!(m_live.picker.loaded.as_ref().unwrap().sketches[0].profiles.len(), 2, "all sections from file are visible on edit");
+    assert_eq!(m_live.picker.file_selected.len(), 1, "saved selection is preserved on edit");
+    assert!(!m_live.picker.source_missing);
+
+    // The supplier's DXF changes after the member is made: its 30 x 20 area is now 50 x 20, so the
+    // area at the saved index is no longer the saved section. Edit Feature shows the saved section
+    // and says the file changed, and OK after changing only the anchor keeps the section as made:
+    // the same volume and the same box size (bherbruck's review of #33300).
+    let measure = |app: &mut SolveApp| {
+        let m = app.session.execute("inspect.measure", &json!({})).unwrap();
+        let bodies = m["bodies"].as_array().unwrap().clone();
+        bodies
+            .iter()
+            .map(|b| {
+                let size: Vec<f64> = (0..3).map(|i| b["bbox"]["max"][i].as_f64().unwrap() - b["bbox"]["min"][i].as_f64().unwrap()).collect();
+                (b["volume_mm3"].as_f64().unwrap(), size)
+            })
+            .collect::<Vec<_>>()
+    };
+    let made = measure(app);
+    let changed = [
+        ("0", Geom2::Line(Vec2::new(-25.0, -10.0), Vec2::new(25.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(25.0, -10.0), Vec2::new(25.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(25.0, 10.0), Vec2::new(-25.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(-25.0, 10.0), Vec2::new(-25.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(40.0, -10.0), Vec2::new(60.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(60.0, -10.0), Vec2::new(60.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(60.0, 10.0), Vec2::new(40.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(40.0, 10.0), Vec2::new(40.0, -10.0))),
+    ];
+    std::fs::write(&dxf_path, solidcraft_engine::io::write_dxf_entities(&changed, 4).as_bytes()).unwrap();
+    let mut edit_changed = edit_dialog(app, feat_id, None).unwrap();
+    let Kind::Frame(m) = &mut edit_changed.kind else { panic!("expected Frame dialog") };
+    assert!(m.picker.source_changed, "the changed file is noticed");
+    let (_, count, overall) = m.picker.summary(app, m.section_source, &edit_changed.inputs, m.whole);
+    assert_eq!(count, 1);
+    let sz = overall.expect("saved bounds").size();
+    assert!((sz.x - 30.0).abs() < 1e-2 && (sz.y - 20.0).abs() < 1e-2, "the saved section is shown: {sz:?}");
+    m.anchor = if m.anchor == 0 { 1 } else { 0 };
+    for (id, params) in apply_commands(app, &edit_changed).unwrap() {
+        app.run(&id, params).unwrap();
+    }
+    let edited = measure(app);
+    assert_eq!(edited.len(), made.len());
+    for ((v0, s0), (v1, s1)) in made.iter().zip(&edited) {
+        assert!((v0 - v1).abs() <= 1e-6 * v0, "volume {v0} → {v1}");
+        assert!(s0.iter().zip(s1).all(|(a, b)| (a - b).abs() < 1e-6), "box {s0:?} → {s1:?}");
+    }
+
+    // Edit Feature after the source file is removed still recalls the saved custom section cleanly.
+    let _ = std::fs::remove_file(&dxf_path);
+    let edit = edit_dialog(app, feat_id, None).unwrap();
+    let Kind::Frame(m) = &edit.kind else { panic!("expected Frame dialog") };
+    assert_eq!(m.section_source, SectionSource::File);
+    assert!(m.picker.source_missing);
+    let (_, count, overall) = m.picker.summary(app, m.section_source, &edit.inputs, m.whole);
+    assert_eq!(count, 1);
+    let sz = overall.expect("recalled bounds").size();
+    assert!((sz.x - 30.0).abs() < 1e-2 && (sz.y - 20.0).abs() < 1e-2, "got {sz:?}");
+    // Saving while offline preserves the original source file_path metadata.
+    let offline_cmds = apply_commands(app, &edit).unwrap();
+    assert_eq!(offline_cmds[0].1["params"]["profile_custom"]["origin"]["file_path"], json!(path_str));
+
+    // A section of two areas, a rectangle inside a rectangle both picked (a solid bar), is stored
+    // merged into one region. Edit Feature on the untouched file reads it as the same section: both
+    // areas selected, nothing said to have changed, the file kept (bherbruck's review of #33300).
+    let nested = [
+        ("0", Geom2::Line(Vec2::new(-20.0, -15.0), Vec2::new(20.0, -15.0))),
+        ("0", Geom2::Line(Vec2::new(20.0, -15.0), Vec2::new(20.0, 15.0))),
+        ("0", Geom2::Line(Vec2::new(20.0, 15.0), Vec2::new(-20.0, 15.0))),
+        ("0", Geom2::Line(Vec2::new(-20.0, 15.0), Vec2::new(-20.0, -15.0))),
+        ("0", Geom2::Line(Vec2::new(-10.0, -5.0), Vec2::new(10.0, -5.0))),
+        ("0", Geom2::Line(Vec2::new(10.0, -5.0), Vec2::new(10.0, 5.0))),
+        ("0", Geom2::Line(Vec2::new(10.0, 5.0), Vec2::new(-10.0, 5.0))),
+        ("0", Geom2::Line(Vec2::new(-10.0, 5.0), Vec2::new(-10.0, -5.0))),
+    ];
+    let nested_path = h.dir.join("nested.dxf");
+    std::fs::write(&nested_path, solidcraft_engine::io::write_dxf_entities(&nested, 4).as_bytes()).unwrap();
+    let nested_str = nested_path.to_string_lossy().into_owned();
+    if let Kind::Frame(m) = &mut d.kind {
+        m.picker.load_file_path(&nested_str);
+        assert!(m.picker.error.is_none(), "{:?}", m.picker.error);
+        let count = m.picker.loaded.as_ref().unwrap().sketches[0].profiles.len();
+        assert_eq!(count, 2, "the ring and the bore");
+        m.picker.file_selected = (0..count).collect();
+    }
+    let cmds = apply_commands(app, &d).unwrap();
+    let bar = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    let edit_bar = edit_dialog(app, bar, None).unwrap();
+    let Kind::Frame(m) = &edit_bar.kind else { panic!("expected Frame dialog") };
+    assert!(!m.picker.source_changed, "the untouched file is the same section");
+    assert_eq!(m.picker.file_selected.len(), 2, "both areas selected");
+    assert_eq!(m.picker.loaded.as_ref().unwrap().sketches[0].profiles.len(), 2, "both areas shown");
+    assert_eq!(m.picker.file_path.as_deref(), Some(nested_str.as_str()), "the file kept");
+}
+
+#[test]
+fn frame_section_picker_companion_sheet_renders_for_sketch_and_file_modes() {
+    use crate::frame_section_picker::SectionSource;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Frame"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [200, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "ProfileSketch"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [-10, -5], "p1": [10, 5]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sec_id = h.app.session.doc.features.iter().find(|f| f.name == "ProfileSketch").unwrap().id;
+
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(2);
+    if let Some(Kind::Frame(m)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        m.section_source = SectionSource::Sketch;
+        m.picker.open = true;
+        m.picker.design_sketch = Some(sec_id);
+    }
+    h.frames(3);
+    assert!(crate::scenario::rect_of("frame_section:window").is_some(), "companion sheet renders in Sketch mode");
+    let canvas = crate::scenario::rect_of("frame_section:canvas").expect("2D enclosed-area canvas renders in Sketch mode");
+
+    // Frame Member + companion sheet must settle with 1 pass per frame (no request_discard storm).
+    let before_passes = h.ctx.cumulative_pass_nr();
+    h.frames(1);
+    assert_eq!(h.ctx.cumulative_pass_nr() - before_passes, 1, "Frame Member dialog must not call request_discard on settled frames");
+
+    // Clicking inside the centre of an enclosed area (not on a perimeter line) selects and toggles it cleanly.
+    let center = canvas.center();
+    h.step(&json!({"move": [center.x, center.y]})).unwrap();
+    h.frames(1);
+    h.step(&json!({"click": [center.x, center.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items.len(), 1, "clicking inside enclosed area selects it");
+    h.step(&json!({"click": [center.x, center.y]})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "clicking inside enclosed area again unselects it");
+
+    // Choosing a file from the dialog while `dialogs::show` has taken `app.dialog` invokes the host file picker and loads it.
+    let rect = [
+        ("0", solidcraft_engine::io::Geom2::Line(Vec2::new(-15.0, -10.0), Vec2::new(15.0, -10.0))),
+        ("0", solidcraft_engine::io::Geom2::Line(Vec2::new(15.0, -10.0), Vec2::new(15.0, 10.0))),
+        ("0", solidcraft_engine::io::Geom2::Line(Vec2::new(15.0, 10.0), Vec2::new(-15.0, 10.0))),
+        ("0", solidcraft_engine::io::Geom2::Line(Vec2::new(-15.0, 10.0), Vec2::new(-15.0, -10.0))),
+    ];
+    let dxf = solidcraft_engine::io::write_dxf_entities(&rect, 4);
+    let dxf_path = h.dir.join("picked.dxf");
+    std::fs::write(&dxf_path, dxf.as_bytes()).unwrap();
+    let path_str = dxf_path.to_string_lossy().into_owned();
+    let chosen = path_str.clone();
+    h.app.services.pick_file = Some(Box::new(move |_label, _exts| {
+        let p = chosen.clone();
+        Box::pin(async move { Some(p) })
+    }));
+    if let Some(Kind::Frame(m)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        m.section_source = SectionSource::File;
+        m.picker.request_file_pick = true;
+    }
+    h.frames(3);
+    let _ = std::fs::remove_file(&dxf_path);
+    let Kind::Frame(m) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Frame dialog") };
+    assert_eq!(m.picker.loaded.as_ref().map(|l| l.file_name.as_str()), Some("picked.dxf"));
+    assert!(m.picker.file_selected.is_empty(), "opening a file must not auto-select a section");
+}
+
+#[test]
+fn a_saved_section_file_on_a_server_not_allowed_is_not_read() {
+    // The path came with the design, so Edit Feature must not reach a network share for it:
+    // the picker treats the source file as missing.
+    let source = solidcraft_engine::doc::frame::ProfileSource {
+        file_name: "section.dxf".into(),
+        file_path: Some(r"\\some-server\share\section.dxf".into()),
+        ..Default::default()
+    };
+    let mut picker = crate::frame_section_picker::SectionPicker::default();
+    let calls = solidcraft_engine::io::vfs::file_calls();
+    picker.load_saved_custom(&[], "section.dxf", Some(&source), None);
+    assert_eq!(solidcraft_engine::io::vfs::file_calls(), calls, "nothing was asked of the disk or the network");
+    assert!(picker.source_missing, "a refused path counts as a missing source file");
+    assert!(picker.file_path.is_none());
+}
+
+#[test]
+fn the_wheel_over_the_section_canvas_zooms_it_and_leaves_the_sheet_where_it_is() {
+    use crate::frame_section_picker::SectionSource;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Frame"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [200, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Cells"})).unwrap();
+    for i in 0..40 {
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [i * 12, 0], "p1": [i * 12 + 10, 10]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let cells = h.app.session.doc.features.iter().find(|f| f.name == "Cells").unwrap().id;
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(2);
+    if let Some(Kind::Frame(m)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        m.section_source = SectionSource::Sketch;
+        m.picker.open = true;
+        m.picker.design_sketch = Some(cells);
+    }
+    h.frames(3);
+    let canvas = crate::scenario::rect_of("frame_section:canvas").unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(canvas.center())]);
+    h.frame_with(vec![egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    }]);
+    h.frames(20);
+    let after = crate::scenario::rect_of("frame_section:canvas").unwrap();
+    assert!((after.top() - canvas.top()).abs() < 0.5, "the sheet scrolled under the wheel: {canvas:?} then {after:?}");
 }

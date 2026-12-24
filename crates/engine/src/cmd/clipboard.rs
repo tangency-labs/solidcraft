@@ -462,6 +462,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
+            nf.section_whole_sides = f.section_whole_sides;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302): the
             // original's record names faces after the original.
             nf.name_kept_by = solidcraft_doc::records_kept_piece(nf).then(Vec::new);

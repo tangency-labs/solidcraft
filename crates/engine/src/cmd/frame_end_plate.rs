@@ -234,6 +234,7 @@ fn fit(
     } else {
         match variant {
             None if matches!(fr.variant.profile, frame::MemberProfile::Sketch { .. }) => Some("not supported yet: sketch profiles".into()),
+            None if matches!(fr.variant.profile, frame::MemberProfile::Custom { .. }) => Some("not supported yet: custom file profiles".into()),
             None => None,
             Some(want) => end_plate::misfit(want, &fr.variant),
         }
@@ -531,6 +532,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let profile = match &variant.profile {
         frame::MemberProfile::Library { profile } => profile.resolve(|_, e, kind| s.doc.eval(e, kind)).map_err(doc_err)?.description(),
         frame::MemberProfile::Sketch { .. } => "Sketch profile".into(),
+        frame::MemberProfile::Custom { label, .. } => label.clone(),
     };
     let variant_fit = variant;
     let variant = if variant.tilt < 0.05f64.to_radians() {

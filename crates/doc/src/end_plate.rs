@@ -463,7 +463,7 @@ pub fn symmetric_about(profile: &frame::MemberProfile, axis: TiltAxis) -> bool {
             "channel" => axis == TiltAxis::X,
             _ => false,
         },
-        frame::MemberProfile::Sketch { .. } => false,
+        frame::MemberProfile::Sketch { .. } | frame::MemberProfile::Custom { .. } => false,
     }
 }
 
@@ -475,10 +475,11 @@ fn cut_label(tilt: f64) -> String {
 /// Why an end of variant `got` doesn't fit a type made for `want`; None: it fits. Profiles
 /// compare by their resolved sizes, cuts within 0.05°, and the slope only when `want` has one.
 pub fn misfit(want: &Variant, got: &Variant) -> Option<String> {
-    use frame::MemberProfile::{Library, Sketch};
+    use frame::MemberProfile::{Custom, Library, Sketch};
     let resolve = |p: &frame::ProfileSpec| p.resolve(|_, e, kind| crate::eval::val(&std::collections::BTreeMap::new(), e, kind)).map(|p| p.filled());
     match (&want.profile, &got.profile) {
         (Sketch { .. }, _) | (_, Sketch { .. }) => return Some("not supported yet: sketch profiles".into()),
+        (Custom { .. }, _) | (_, Custom { .. }) => return Some("not supported yet: custom file profiles".into()),
         (Library { profile: w }, Library { profile: g }) => match (resolve(w), resolve(g)) {
             (Ok(w), Ok(g)) if w == g => {}
             (Ok(w), Ok(g)) => return Some(format!("this end's profile is {}; the type's is {}", g.description(), w.description())),

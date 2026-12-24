@@ -191,6 +191,13 @@ pub fn read_dxf_file_with_profile(text: &str, profile: DxfReadProfile) -> Result
     }
 }
 
+/// Read a DXF under the `SketchImport` profile with an optional unit scale override (mm per DXF
+/// unit), returning the parsed file and its detected `$INSUNITS` millimetre scale.
+pub fn read_dxf_sketch_file(text: &str, unit_override_mm: Option<f64>) -> Result<(DxfFile<DxfShape>, f64)> {
+    let parsed = ParsedDxf::read(text)?;
+    source_import::read_with_scale(parsed, text.len(), unit_override_mm)
+}
+
 fn read_layered(parsed: ParsedDxf) -> Result<DxfFile<DxfShape>> {
     if parsed.malformed_groups {
         return Err(IoError::Invalid("invalid layered DXF group-code/value pair".into()));

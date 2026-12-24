@@ -366,6 +366,7 @@ frame.multi_trim                  sets one corner of a Frame Member; tested in c
 frame.plate                       tested in crates/engine/src/cmd/frame_tests.rs and crates/ui-egui/src/dialogs_frame_tests.rs
 frame.profile.list                a listing of the profile library
 frame.profile.properties          a profile's section properties from the library
+frame.profile_file.inspect        inspects DXF and SolidCraft section files without modifying the design: crates/engine/src/cmd/frame_tests.rs
 frame.remove_member               removes a tube from a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.rotate_member               turns a member about its own axis; tested in crates/engine/src/cmd/frame_tests.rs
 frame.trim                        frame member ends; tested in crates/engine/src/cmd/frame_tests.rs
