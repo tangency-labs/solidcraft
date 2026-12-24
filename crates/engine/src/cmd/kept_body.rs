@@ -457,6 +457,17 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
     said
 }
 
+/// [`settle_built_again`] for a design linked into another one, just opened from its file's `bytes`:
+/// the assembly gets the body once, as the design has it when it is opened itself. The file is not
+/// changed. Returns what to say.
+pub(super) fn settle_linked(part: &mut Session, bytes: &[u8]) -> Vec<String> {
+    if kept_as_saved(&part.doc).iter().all(|k| k.remove.is_some()) {
+        return Vec::new();
+    }
+    let saved = solidcraft_io::read_stale_model(bytes).filter(|model| !model.is_unchecked());
+    saved.map(|saved| part.leave_out_doubled(&saved)).unwrap_or_default()
+}
+
 /// Whether two bodies have as many faces and edges and the same volume, wherever they are.
 fn same_size(a: &ModelBody, b: &ModelBody) -> bool {
     a.body.face_count() == b.body.face_count()
