@@ -1194,6 +1194,24 @@ const SPLINE_ACCURACY: f64 = G1_TANGENTS / (16.0 * MAX_PIECES as f64);
 /// the degree a station is given for.
 const TURN_ACCURACY: f64 = 1e-6;
 
+/// The accuracy of a spline's frame at a bend too sharp for [`SPLINE_ACCURACY`]: a hundredth of
+/// what two tangents may differ by and still meet.
+const BENT_FRAME_ACCURACY: f64 = G1_TANGENTS / 100.0;
+
+/// The rotation-minimizing transport from the start of `span` to its parameter `u`, where `span`
+/// is flat within `tol` (`None` where it is not, or is straight): in a plane that is the turn
+/// about the plane's normal from the one tangent to the other, however the curve bends between.
+fn flat_transport(span: &NurbCurve, u: f64, tol: f64) -> Result<Option<Map>> {
+    let flat = span.is_planar(tol)?;
+    let (true, Some((_, normal))) = (flat.flat, flat.plane) else {
+        return Ok(None);
+    };
+    let (from, _) = spline_derivatives(span, span.param_bounds().0)?;
+    let (to, _) = spline_derivatives(span, u)?;
+    let angle = det::atan2(normal.dot(from.cross(to)), from.dot(to));
+    Ok(Some(rotation(normal, angle)))
+}
+
 fn spline_derivatives(c: &NurbCurve, u: f64) -> Result<(Vec3, Vec3)> {
     use crate::nurbs::knots::Side;
     let d = c.derivs(u, Side::Right, 2)?;
@@ -1433,39 +1451,70 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
         }
         let width = to - from;
         let initial = delta;
-        let mut step = [0.0; 9];
-        OdeIntegrator::default().integrate(
-            &mut step,
-            0.0,
-            1.0,
-            OdeOptions {
-                accuracy: SPLINE_ACCURACY,
-                initial_step: 1.0,
-                minimum_step: 0.0,
-                scale: Some(&[1.0; 9]),
-                quadrature: false,
-                rounding: None,
-                rate: None,
-            },
-            |s, y, dy| {
-                let (v, d) = spline_derivatives(&span, from + width * s)?;
-                let omega = v.cross(d) / v.length_squared() * width;
-                for (j, (values, out)) in y.chunks_exact(3).zip(dy.chunks_exact_mut(3)).enumerate()
-                {
-                    let offset = j * 3;
-                    let get = |k| {
-                        values.get(k).copied().unwrap_or(0.0)
-                            + initial.get(offset + k).copied().unwrap_or(0.0)
-                            + if j == k { 1.0 } else { 0.0 }
-                    };
-                    let rate = omega.cross(Vec3::new(get(0), get(1), get(2)));
-                    for (dst, src) in out.iter_mut().zip([rate.x, rate.y, rate.z]) {
-                        *dst = src;
+        let transport = |accuracy: f64| -> Result<[f64; 9]> {
+            let mut step = [0.0; 9];
+            OdeIntegrator::default().integrate(
+                &mut step,
+                0.0,
+                1.0,
+                OdeOptions {
+                    accuracy,
+                    initial_step: 1.0,
+                    minimum_step: 0.0,
+                    scale: Some(&[1.0; 9]),
+                    quadrature: false,
+                    rounding: None,
+                    rate: None,
+                },
+                |s, y, dy| {
+                    let (v, d) = spline_derivatives(&span, from + width * s)?;
+                    let omega = v.cross(d) / v.length_squared() * width;
+                    for (j, (values, out)) in
+                        y.chunks_exact(3).zip(dy.chunks_exact_mut(3)).enumerate()
+                    {
+                        let offset = j * 3;
+                        let get = |k| {
+                            values.get(k).copied().unwrap_or(0.0)
+                                + initial.get(offset + k).copied().unwrap_or(0.0)
+                                + if j == k { 1.0 } else { 0.0 }
+                        };
+                        let rate = omega.cross(Vec3::new(get(0), get(1), get(2)));
+                        for (dst, src) in out.iter_mut().zip([rate.x, rate.y, rate.z]) {
+                            *dst = src;
+                        }
                     }
+                    Ok(())
+                },
+            )?;
+            Ok(step)
+        };
+        // At a sharp bend [`SPLINE_ACCURACY`] is below what the samples' rounding leaves, and the
+        // integration gives up. A flat span needs none.
+        let step = match transport(SPLINE_ACCURACY) {
+            Err(e) if matches!(e.mass_failure(), Some(MassFailure::StepControl)) => {
+                match flat_transport(&span, to, SPLINE_ACCURACY * total)? {
+                    Some(m) => {
+                        let mut step = [0.0; 9];
+                        for ((out, start), e) in step
+                            .chunks_exact_mut(3)
+                            .zip(initial.chunks_exact(3))
+                            .zip(IDENTITY)
+                        {
+                            if let [x, y, z] = start {
+                                let v = e + Vec3::new(*x, *y, *z);
+                                let d = apply(&m, v) - v;
+                                for (dst, src) in out.iter_mut().zip([d.x, d.y, d.z]) {
+                                    *dst = src;
+                                }
+                            }
+                        }
+                        step
+                    }
+                    None => transport(BENT_FRAME_ACCURACY)?,
                 }
-                Ok(())
-            },
-        )?;
+            }
+            step => step?,
+        };
         for (value, increment) in delta.iter_mut().zip(step) {
             *value += increment;
         }
@@ -1504,6 +1553,66 @@ mod tests {
         let want = 2.0 * (det::atan(1.0) + det::atan(0.5));
         let turn = piece.tangent_turn().unwrap();
         assert!((turn - want).abs() < 2e-6, "{turn} vs {want}");
+    }
+
+    /// A flat cubic in a tilted plane, bending both ways, whose last tangent is square to its first:
+    /// turning its frame in the plane gives the frame the integration gives, and carries the first
+    /// tangent to the last. One that leaves its plane has no such turn.
+    #[test]
+    fn a_flat_spline_s_frame_is_turned_in_its_plane() {
+        let (x, y) = (Vec3::new(0.6, 0.0, 0.8), Vec3::new(0.0, 1.0, 0.0));
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let flat = [(0.0, 0.0), (1.0, 1.0), (2.0, -1.0), (3.0, -2.0)];
+        let curve = |lift: f64| {
+            let mut net = flat.map(|(a, b)| x * a + y * b);
+            net[3] += x.cross(y) * lift;
+            NurbCurve::new(net.map(CPoint::from_point).to_vec(), 3, knots.clone()).unwrap()
+        };
+        let c = curve(0.0);
+        let turned = flat_transport(&c, 1.0, 1e-12).unwrap().unwrap();
+        let (_, last, integrated) = spline_at(&c, 1.0).unwrap();
+        for (a, b) in turned.iter().zip(integrated) {
+            assert!((*a - b).length() < 1e-10, "{turned:?} != {integrated:?}");
+        }
+        let first = spline_derivatives(&c, 0.0).unwrap().0.unitize().unwrap();
+        assert!(first.dot(last).abs() < 1e-14);
+        assert!((apply(&turned, first) - last).length() < 1e-14);
+        assert!(flat_transport(&curve(0.1), 1.0, 1e-12).unwrap().is_none());
+    }
+
+    /// Two cubics in space whose frames the integration cannot take to [`SPLINE_ACCURACY`]: each
+    /// arrives as a rotation that carries the first tangent to the last.
+    #[test]
+    fn a_spline_s_frame_passes_a_sharp_bend_in_space() {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        for net in [
+            [
+                [4.86, 2.14, 1.84],
+                [0.69, 8.41, 2.91],
+                [1.64, 0.56, 7.99],
+                [3.24, 8.52, 0.11],
+            ],
+            [
+                [2.07, 5.49, 3.88],
+                [1.46, 9.7, 3.0],
+                [5.48, 1.33, 6.04],
+                [3.65, 1.96, 4.33],
+            ],
+        ] {
+            let points = net.map(|[x, y, z]| CPoint::from_point(Vec3::new(x, y, z)));
+            let c = NurbCurve::new(points.to_vec(), 3, knots.clone()).unwrap();
+            let (_, last, m) = spline_at(&c, 1.0).unwrap();
+            let first = spline_derivatives(&c, 0.0).unwrap().0.unitize().unwrap();
+            assert!((apply(&m, first) - last).length() < 1e-8, "{net:?}: {m:?}");
+            let [x, y, z] = m;
+            assert!((x.cross(y) - z).length() < 1e-8, "{net:?}: {m:?}");
+            for (a, b) in [(x, y), (y, z), (z, x)] {
+                assert!(
+                    a.dot(b).abs() < 1e-8 && (a.length() - 1.0).abs() < 1e-8,
+                    "{net:?}: {m:?}"
+                );
+            }
+        }
     }
 
     #[test]
