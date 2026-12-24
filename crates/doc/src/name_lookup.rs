@@ -1360,31 +1360,46 @@ pub(crate) fn shares_cap_name(b: &ModelBody, name: &str) -> bool {
     caps_sharing(b, &crate::persistent_name::written_now(name)).is_some()
 }
 
-/// Today's name of the cap on `b` that `name` meant in a design from before format 52, where the two
-/// caps of a two-sided extrude lying on one side of its sketch had one name (#37119). `None` for a
-/// name the feature being evaluated does not have from then ([`crate::old_cap_names`]).
+/// Today's name of the cap on one of `bodies` that `name` meant in a design from before format 52,
+/// where the two caps of a two-sided extrude lying on one side of its sketch had one name (#37119).
+/// `None` for a name the feature being evaluated does not have from then ([`crate::old_cap_names`]).
 ///
-/// It is the cap that the saved point lies on. Without such a point the number after the name says it
-/// (`F2:bottom#1` was the lower one, `F2:bottom#2` the upper), while the body has both caps.
-pub(crate) fn face_named_as_both_caps(b: &ModelBody, name: &str, pick: Option<Vec3>) -> Option<String> {
+/// It is the cap that the saved point lies on, whichever body has it. Where the point is on none, the
+/// number after the name says it (`F2:bottom#1` was the lower one, `F2:bottom#2` the upper).
+pub(crate) fn face_named_as_both_caps<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, name: &str, pick: Option<Vec3>) -> Option<String> {
     let name = &*crate::persistent_name::written_now(name);
     if !crate::old_cap_names::is_old(name) {
         return None;
     }
-    let (feature, told, caps) = caps_sharing(b, name)?;
-    let names = naming::names(b);
-    let only = |mut faces: Vec<usize>| faces.pop().filter(|_| faces.is_empty()).and_then(|f| names.faces.get(f).cloned());
-    let tolerance = saved_point_tolerance(b);
+    let one = |mut found: Vec<String>| {
+        found.sort_unstable();
+        found.dedup();
+        found.pop().filter(|_| found.is_empty())
+    };
     if let Some(p) = pick.filter(|p| p.is_finite()) {
-        let on = |f: &usize| b.body.point_lies_on_face(*f, p, tolerance).is_ok_and(|on| on.is_some());
-        let picked: Vec<usize> = caps.iter().copied().filter(on).collect();
+        let picked: Vec<String> = bodies.clone().flat_map(|b| caps_at(b, name, p)).collect();
         if !picked.is_empty() {
-            return only(picked);
+            return one(picked);
         }
     }
+    one(bodies.filter_map(|b| numbered_cap(b, name)).collect())
+}
+
+/// The names of the caps on `b` that shared `name` and that `p` lies on.
+fn caps_at(b: &ModelBody, name: &str, p: Vec3) -> Vec<String> {
+    let Some((_, _, caps)) = caps_sharing(b, name) else { return Vec::new() };
+    let (names, tolerance) = (naming::names(b), saved_point_tolerance(b));
+    let on = |f: &usize| b.body.point_lies_on_face(*f, p, tolerance).is_ok_and(|on| on.is_some());
+    caps.into_iter().filter(on).filter_map(|f| names.faces.get(f).cloned()).collect()
+}
+
+/// The name of the cap on `b` that the number after `name` says, while `b` has both.
+fn numbered_cap(b: &ModelBody, name: &str) -> Option<String> {
+    let (feature, told, caps) = caps_sharing(b, name)?;
+    let names = naming::names(b);
     let (number, around) = told.strip_prefix('#').map(|told| told.split_at(told.find('#').unwrap_or(told.len())))?;
     let role = |f: usize| names.faces.get(f).and_then(|own| strip_piece(own).strip_prefix(feature)?.strip_prefix(':')).map(cap_role);
-    let of = |role_now: &str| caps.iter().copied().filter(|&f| role(f) == Some(role_now)).collect::<Vec<_>>();
+    let of = |now: &str| caps.iter().copied().filter(|&f| role(f) == Some(now)).collect::<Vec<_>>();
     let (low, high) = (of("bottom"), of("top"));
     if low.is_empty() || high.is_empty() {
         return None;
@@ -1394,8 +1409,11 @@ pub(crate) fn face_named_as_both_caps(b: &ModelBody, name: &str, pick: Option<Ve
         "2" => ("top", high),
         _ => return None,
     };
+    if let [whole] = end.as_slice() {
+        return names.faces.get(*whole).cloned();
+    }
     let (_, copy) = crate::history_names::instance_suffix(name);
-    only(end).or_else(|| (!around.is_empty()).then(|| format!("{feature}:{now}{around}{copy}")))
+    (!around.is_empty()).then(|| format!("{feature}:{now}{around}{copy}"))
 }
 
 /// A cap's role without the pattern instance after it (`top` of `top@F9.1`).
@@ -1408,7 +1426,7 @@ fn cap_role(role: &str) -> &str {
 fn with_own_cap_names(b: &ModelBody, name: &str, near: Vec3) -> Option<String> {
     let faces = strip_edge_number(name);
     let parts = split_top_level_bars(faces);
-    let now: Vec<Option<String>> = parts.iter().map(|part| face_named_as_both_caps(b, part, Some(near))).collect();
+    let now: Vec<Option<String>> = parts.iter().map(|part| face_named_as_both_caps(std::iter::once(b), part, Some(near))).collect();
     if now.iter().all(Option::is_none) {
         return None;
     }
@@ -3501,7 +3519,7 @@ impl Drop for PlainFaceNames {
 
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
 fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
-    let today = bodies.clone().find_map(|(_, b)| face_named_as_both_caps(b, name, pick));
+    let today = face_named_as_both_caps(bodies.clone().map(|(_, b)| b), name, pick);
     let name = today.as_deref().unwrap_or(name);
     if legacy_name(name).is_some() {
         return Err(Miss::Gone);

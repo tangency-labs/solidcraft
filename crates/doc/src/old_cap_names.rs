@@ -115,13 +115,12 @@ fn feature_renamed(f: &Feature, before: &ModelState) -> Option<Feature> {
             if !before.bodies.iter().any(|b| crate::name_lookup::shares_cap_name(b, part)) {
                 continue;
             }
-            let found: BTreeSet<String> = before.bodies.iter().filter_map(|b| face_named_as_both_caps(b, part, pick)).collect();
-            match found.into_iter().collect::<Vec<_>>().as_slice() {
-                [one] => {
-                    any |= part != one;
-                    part.clone_from(one);
+            match face_named_as_both_caps(before.bodies.iter(), part, pick) {
+                Some(now) => {
+                    any |= *part != now;
+                    *part = now;
                 }
-                _ => {
+                None => {
                     kept.insert(part.clone());
                 }
             }
