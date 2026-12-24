@@ -6805,6 +6805,7 @@ fn a_torus_a_hair_past_a_coaxial_cylinder_keeps_its_band() {
 fn a_torus_a_hair_past_a_coaxial_wall_keeps_the_band_its_seam_splits() {
     all_fixes();
     let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let back = solidcore_ops::affine::inverse(&turn).unwrap();
     let far = [100_000.0, -200_000.0, 50_000.0];
     let mut wrong = Vec::new();
     for (k, g, lean, at, turned) in [
@@ -6873,6 +6874,58 @@ fn a_torus_a_hair_past_a_coaxial_wall_keeps_the_band_its_seam_splits() {
             let off = volume(&got) - want;
             if !report.is_valid() || got.solid_count().unwrap() != 1 || off.abs() > bound {
                 wrong.push(format!("{name}: {off:e} off {want}, {}", report.text));
+            }
+            // Two circles where the surfaces cross, the torus's seam where its band is kept, the
+            // wall's two rims where the wall is: a closed edge and a vertex each. Every face but
+            // the wall's flat ends runs round the axis between two of them, and has one edge
+            // more, its slit along a meridian.
+            let (faces, seams, rims) = match what {
+                "inside" => (2, 0, 0),
+                "outside" => (3, 1, 0),
+                "wall less torus" => (5, 0, 2),
+                _ => (6, 1, 2),
+            };
+            let circles = 2 + seams + rims;
+            let counts = got.counts().unwrap();
+            if counts != [faces, circles + faces - rims, circles] {
+                wrong.push(format!("{name}: {counts:?}"));
+            }
+            // Eight points of every edge: each edge lies on the torus or the wall, and each of the
+            // circles where the closed form puts it. The crossings are w either side of the
+            // tube's middle along the wall, as both surfaces are within g of the other between.
+            let record = got.to_record().unwrap().0;
+            let mut found = [0; 3];
+            for edge in 0..record.edges.len() {
+                let (mut on_torus, mut on_wall) = (0.0_f64, 0.0_f64);
+                let (mut crossing, mut seam, mut rim) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for step in 0..8 {
+                    let fraction = f64::from(step) / 8.0;
+                    let mut p = solidcore_ops::datum::point_along_edge(&record, edge, fraction)
+                        .unwrap()
+                        .point;
+                    if turned {
+                        p = solidcore_ops::affine::apply_point(&back, p);
+                    }
+                    let out = det::hypot(p[0] - at[0], p[1] - at[1]) - a;
+                    let up = p[2] - at[2];
+                    let along = up * det::cos(lean) - out * det::sin(lean);
+                    let past = out * det::cos(lean) + up * det::sin(lean) - d;
+                    on_torus = on_torus.max((det::hypot(out, up) - b).abs());
+                    on_wall = on_wall.max(past.abs());
+                    crossing = crossing.max((along.abs() - w).abs());
+                    seam = seam.max(up.abs());
+                    rim = rim.max((up.abs() - 0.5 * h).abs());
+                }
+                if on_torus.min(on_wall) > 1e-6 {
+                    wrong.push(format!("{name}: edge {edge} {on_torus:e}, {on_wall:e} off"));
+                }
+                let both = on_torus.max(on_wall);
+                found[0] += usize::from(both <= 1e-9 && crossing <= 1e-6);
+                found[1] += usize::from(on_torus <= 1e-9 && seam <= 1e-9);
+                found[2] += usize::from(on_wall <= 1e-9 && rim <= 1e-9);
+            }
+            if found != [2, seams, rims] {
+                wrong.push(format!("{name}: circles found {found:?}"));
             }
         }
     }
