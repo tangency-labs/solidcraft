@@ -99,26 +99,25 @@ mod smlib {
     /// is done once more with its vertices beside the seams
     /// ([`solidcore_ops::session::splits_beside_seams`], #38396), its answer is held against more than
     /// the first: one that is [`wrong_after_a_refusal`] is refused, so that a refusal never turns
-    /// into a wrong body. It may take [`SECOND_WORK`] and no more. The certified run after a fast
-    /// one that was refused makes it too: a fast answer can pass here and fail the full check, where
-    /// the certified one passes both.
+    /// into a wrong body. It may take [`SECOND_WORK`] and no more, and it is not made at all where
+    /// this is the certified run after a fast one that was refused, answer beside the seams included.
     fn second_held<T>(operands: &[&Body], op: BoolOp, attempt: impl FnOnce() -> Result<T>, body: impl Fn(&T) -> Option<&Body>) -> Result<T> {
         use solidcore_ops::fuel::{self, Fuel};
         if !solidcore_ops::session::splits_beside_seams() {
             return attempt();
         }
+        let certified_after_fast = crate::rigor::retry_follows() && crate::rigor::rigor() == crate::rigor::Rigor::Certified;
         // (the answer of more than two bodies cannot be held against them, see `refuting`)
         let &[a, b] = operands else { return Err(not_met()) };
-        let limit = Fuel::Limit(SECOND_WORK);
-        let made = fuel::within(limit, || {
-            let made = attempt()?;
-            if wrong_after_a_refusal(body(&made), a, b, op)? { Err(not_met()) } else { Ok(made) }
-        });
-        match made {
+        if certified_after_fast {
+            return Err(not_met());
+        }
+        match fuel::within(Fuel::Limit(SECOND_WORK), attempt) {
             // its own limit, not a stop of the work it is part of
             Err(KernelError::Stopped(_)) if !crate::watch::cancelled() && !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => {
                 Err(not_met())
             }
+            Ok(made) if wrong_after_a_refusal(body(&made), a, b, op)? => Err(not_met()),
             made => made,
         }
     }
@@ -128,11 +127,11 @@ mod smlib {
         Some(made)
     }
 
-    /// The kernel's work units ([`solidcore_ops::fuel`]) each call of a second try may spend, 2 to 3
+    /// The kernel's work units ([`solidcore_ops::fuel`]) each call of a second try may spend, 4 to 5
     /// seconds' worth. Of 281 second tries at a disc's path along a groove, 11 gave the right cut:
-    /// nine spent 22,000 to 284,000, the other two 1.1 and 1.7 million. Those that ended in a
-    /// refusal spent up to 4 million, half a minute.
-    const SECOND_WORK: u64 = 300_000;
+    /// nine spent 22,000 to 284,000, the other two 1.1 and 1.7 million. One that 0.70.0 cut spends
+    /// 469,000. Those that ended in a refusal spent up to 4 million, half a minute.
+    const SECOND_WORK: u64 = 600_000;
 
     /// Whether `made` is not `a` op `b`, though a valid body. The two met in the first try, and an
     /// answer that lost their crossings, all or some, still passes the check: a cut that takes
@@ -148,6 +147,8 @@ mod smlib {
         const SAME: f64 = 1e-9;
         // enough for a grid of 50 by 50 over the faces of each
         const POINTS: usize = 2500;
+        // a hundred tolerances: the walls that are refused at first run beside each other, two apart
+        const CLEAR: f64 = 1e-3;
         fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
             match r {
                 Ok(x) => Ok(Some(x)),
@@ -172,7 +173,7 @@ mod smlib {
             let Some(samples) = unless_stopped(of.area_samples(spacing, POINTS))? else { continue };
             points.extend(samples.points.iter().map(|p| p.point).filter(|p| near.contains(solidcore_record::Vec3::from(*p))));
         }
-        Ok(unless_stopped(refuting(a, b, op, Some(made), &points))?.flatten().is_some())
+        Ok(unless_stopped(refuting(a, b, op, Some(made), &points, CLEAR))?.flatten().is_some())
     }
 
     /// The refusal of an answer that is [`wrong_after_a_refusal`]; the first refusal is returned
@@ -205,7 +206,7 @@ mod smlib {
         if dips.is_empty() {
             return None;
         }
-        match refuting(a, b, op, result, dips) {
+        match refuting(a, b, op, result, dips, 0.0) {
             Ok(at) => at.map(|[x, y, z]| {
                 KernelError::Failed(format!(
                     "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
@@ -215,11 +216,11 @@ mod smlib {
         }
     }
 
-    /// The first of `points` that shows `result` is not `a` op `b`
+    /// The first of `points` that shows `result` is not `a` op `b`, `clear` of the boundaries
     /// ([`solidcraft_smlib::Brep::refuting_point`]).
-    fn refuting(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+    fn refuting(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, points: &[[f64; 3]], clear: f64) -> Result<Option<[f64; 3]>> {
         let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
-        sa.refuting_point(&sb, kind(op), whole.as_deref(), points).map_err(|e| failed("operation", e))
+        sa.refuting_point(&sb, kind(op), whole.as_deref(), points, clear).map_err(|e| failed("operation", e))
     }
 
     /// `op` as SMLib names it.
