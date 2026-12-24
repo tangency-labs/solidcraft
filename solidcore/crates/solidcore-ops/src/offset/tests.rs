@@ -2082,11 +2082,11 @@ fn a_piece_of_a_hole_inside_a_blind_holes_wall_is_judged_from_the_cavitys_floor(
 /// stands from the moved floor at 7.752 up, as the side does; under it the circle is whole.
 ///
 /// Under the floor the plate's section is 3000 less the disc of 4.47, above it 3000 less what the
-/// pockets and the disc hold together, 95.684675. The cavity starts at 1.146, on the 57.708 x 47.708
+/// pockets and the disc hold together, 95.684672. The cavity starts at 1.146, on the 57.708 x 47.708
 /// section less the disc of 5.616 up to 7.752, and less what the pockets grown by 1.146 and that
-/// disc hold together, 145.468420, from there. Both areas are the integral over x of the length
-/// covered at x, taken between the outlines' ends and crossings. The volume is 56645.288585 -
-/// 47914.551719 = 8730.737. The same part upside down, with the bottom open, has the same volume.
+/// disc hold together, 145.468417, from there. Both areas are the integral over x of the length
+/// covered at x, taken between the outlines' ends and crossings. The volume is 56645.288610 -
+/// 47914.551761 = 8730.736849. The same part upside down, with the bottom open, has the same volume.
 #[test]
 fn a_piece_of_a_hole_beside_a_blind_pocket_is_judged_from_the_pockets_floor() {
     all_fixes();
@@ -2109,7 +2109,7 @@ fn a_piece_of_a_hole_beside_a_blind_pocket_is_judged_from_the_pockets_floor() {
             (x.min.z - z).abs() < 1e-6 && (x.max.z - z).abs() < 1e-6
         });
         let what = format!("a hole beside a stepped blind pocket, upside down {down}");
-        shells_to(&b, &[open], 1.146, 8_730.736_866_13, &what);
+        shells_to(&b, &[open], 1.146, 8_730.736_848_78, &what);
     }
 }
 
