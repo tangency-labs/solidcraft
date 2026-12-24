@@ -1344,6 +1344,23 @@ fn a_sketch_spline_or_conic_measures_its_closed_form_length() {
     }
 }
 
+/// An ellipse of half axes 15 and 10 trimmed at its major axis is half as long as the whole one.
+#[test]
+fn a_trimmed_ellipse_measures_half_the_whole_ones_length() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let whole = drawn_curve(&mut s, &sketch, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor_radius": 10}));
+    let want = curve_length(&mut s, &whole).unwrap() / 2.0;
+    run(&mut s, "sketch.line", json!({"points": [[12, 0], [18, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-18, 0], [-12, 0]]}));
+    run(&mut s, "sketch.trim", json!({"curve": whole["id"], "at": [0, -10]}));
+    let state = s.world_state().unwrap();
+    let sk = &state.sketch(sketch.as_u64().unwrap()).unwrap().sketch;
+    let arc = sk.curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::EllipticalArc { .. })).unwrap().id.clone();
+    let length = curve_length(&mut s, &json!({"type": "external_sketch_curve", "sketch": sketch, "id": arc}));
+    assert!(length.as_ref().is_ok_and(|l| (l - want).abs() < 1e-6), "{length:?}, want {want}");
+}
+
 /// #30971: a spline in a component that is moved and turned keeps its length.
 #[test]
 fn a_sketch_spline_in_a_moved_component_keeps_its_length() {

@@ -1169,8 +1169,14 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
         .collect();
     let mut past = Vec::new();
     for (i, c) in sk.curves.iter().enumerate() {
-        let open =
-            matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. });
+        let open = matches!(
+            c.kind,
+            CurveKind::Line { .. }
+                | CurveKind::Arc { .. }
+                | CurveKind::EllipticalArc { .. }
+                | CurveKind::Conic { .. }
+                | CurveKind::Spline { periodic: false, .. }
+        );
         if c.construction || !open || !in_profile.contains(c.id.as_str()) {
             continue;
         }
@@ -1604,6 +1610,22 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    /// The upper half of an ellipse, from (15, 0) to (-15, 0), runs past the outlines it makes with
+    /// a rectangle whose top is at y = 5: both of its ends below that are drawn, beside the two
+    /// outlines and the two lines it was trimmed at.
+    #[test]
+    fn export_keeps_the_ends_of_a_trimmed_ellipse_that_run_past_an_outline() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let ellipse = s.execute("sketch.ellipse", &json!({"center": [0, 0], "major": [15, 0], "minor_radius": 10})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[12, 0], [18, 0]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[-18, 0], [-12, 0]]})).unwrap();
+        s.execute("sketch.trim", &json!({"curve": ellipse["curves"][0], "at": [0, -10]})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [-30, -5], "p1": [30, 5]})).unwrap();
+        let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+        assert_eq!(svg["elements"], 6, "{svg}");
+    }
 
     /// A `simplify` of 1e9 or more is brought inside its range, as 1000 is, not read as left out:
     /// two lines that meet end to end come in as one, and with `three_d` it is refused.
