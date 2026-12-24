@@ -2647,7 +2647,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Its bodies are the user's choice from now on: one that is gone is an error. An edit can't
     // give the mark to a step the user made.
-    nf.added_by_open = f.added_by_open && nf.kind == f.kind;
+    nf.added_by_open = f.added_by_open.clone().filter(|_| nf.kind == f.kind);
     keeps_source(&f.kind, &nf.kind, cmd)?;
     if repick_align {
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
@@ -6466,7 +6466,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *normal = *kept;
         }
         // Its bodies are the user's choice from now on: one that is gone is an error.
-        slot.added_by_open &= slot.kind == kind;
+        if slot.kind != kind {
+            slot.added_by_open = None;
+        }
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {

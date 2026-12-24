@@ -652,7 +652,7 @@ fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Opti
             let (was, now) = (s.model.state_before(f.id), model.state_before(f.id));
             bodies.iter().any(|b| was.body(&b.0).is_some() && now.body(&b.0).is_none())
         };
-        let fails = model.result(f.id).is_some_and(|r| r.error.is_some()) || f.added_by_open && lost();
+        let fails = model.result(f.id).is_some_and(|r| r.error.is_some()) || f.added_by_open.is_some() && lost();
         if Some(f.id) == added || !worked || !fails {
             continue;
         }

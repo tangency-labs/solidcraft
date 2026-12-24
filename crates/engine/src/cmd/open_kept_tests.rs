@@ -994,7 +994,7 @@ fn a_remove_the_open_added_does_nothing_once_its_body_is_used_up() {
 
         // The user's own list from here on.
         s.execute("timeline.edit", &json!({"feature": "Remove B", "set": {"bodies": ["D"]}})).unwrap();
-        assert!(!s.doc.feature(remove).unwrap().added_by_open);
+        assert!(s.doc.feature(remove).unwrap().added_by_open.is_none());
         only_a(&s, 500.0);
     }
     crate::wait_for_kept_designs();
@@ -1010,7 +1010,7 @@ fn the_remove_of_a_kept_body_takes_what_is_there() {
     let mut s = Session::default();
     s.execute("doc.open", &json!({"path": path})).unwrap();
     let remove = s.kept_as_saved()[0].remove.unwrap();
-    assert!(s.doc.feature(remove).unwrap().added_by_open);
+    assert!(s.doc.feature(remove).unwrap().added_by_open.is_some());
     if let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc_mut().feature_mut(remove).map(|f| &mut f.kind) {
         bodies.push(solidcraft_doc::BodyName("Body1 (2)".into()));
     }

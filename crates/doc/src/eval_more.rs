@@ -177,7 +177,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         FeatureKind::Remove { bodies, body_features } => {
             let resolved_bodies = bodies_to_remove(doc, st, f, bodies, body_features, warning)?;
             if resolved_bodies.is_empty() {
-                if f.added_by_open {
+                if f.added_by_open.is_some() {
                     return Ok(());
                 }
                 return Err(DocError::Invalid("no bodies to remove".into()));

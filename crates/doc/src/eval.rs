@@ -16589,7 +16589,7 @@ pub(super) fn bodies_to_remove(
     warning: &mut Option<String>,
 ) -> Result<Vec<crate::BodyName>> {
     let mut found = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
-    if f.added_by_open {
+    if f.added_by_open.is_some() {
         found.retain(|n| st.body(&n.0).is_some());
     }
     Ok(found)
