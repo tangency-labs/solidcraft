@@ -167,7 +167,8 @@ fn a_corner_whose_rounds_are_cut_before_a_patch_builds_names_that_reach() {
     assert!(why.contains("the corner at (20.000, 40.000, 20.000)"), "{why}");
     let reach = why.split_once("the corner at the other end of an edge limits to ").and_then(|(_, rest)| rest.strip_suffix(" mm"));
     let reach: f64 = reach.and_then(|r| r.parse().ok()).unwrap_or_else(|| panic!("no reach named: {why}"));
-    assert!(reach > 4.0 && reach < 5.0, "{why}");
+    // a thousand tolerances are at most 0.01 mm; the message rounds to 0.001 mm
+    assert!(reach < 5.0 && 5.0 - reach < 0.0106, "{why}");
 }
 
 /// The pyramid on the rectangle (±10, ±6, 0) with its apex at (0, 0, 12), all eight edges
