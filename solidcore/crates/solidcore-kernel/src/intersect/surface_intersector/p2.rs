@@ -1562,10 +1562,13 @@ impl SurfaceIntersector<'_> {
         }
 
         // Not upstream (#37600): a singular point the surfaces do not meet at, on a seam
-        // that passes the other surface there, has no branches to start
+        // that passes the other surface there, has no branches to start. A boolean refused
+        // with this is done again without (`crate::kernel::AddedCrossings`)
         if point.point_type == IntersectionPointType::Singularity
+            && k.contact_readings().adds_crossings()
             && self.apart_beside_seam(k, point)?
         {
+            k.contact_readings().crossings().note();
             return Ok(BoundaryPointClass {
                 degenerate: false,
                 beside_seam: true,

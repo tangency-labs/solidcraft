@@ -812,7 +812,8 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
     /// Only the curve's own seam is asked about: it is an end of the curve, which no solve
     /// passes. At any other leaf end the curve goes on, the crossings there are found as they
     /// always were, and asking again gave a torus and a cylinder that touch a quarter or a half
-    /// turn from the torus's seam a wrong intersection.
+    /// turn from the torus's seam a wrong intersection. A boolean refused with a crossing kept
+    /// here is done again without ([`crate::kernel::AddedCrossings`]).
     ///
     /// # Errors
     ///
@@ -831,6 +832,9 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
         let Some(curve) = self.curve else {
             return Ok(());
         };
+        if !k.contact_readings().adds_crossings() {
+            return Ok(());
+        }
         let tol = self.base.tolerance_3d;
         let whole = curve.natural_interval();
         if !curve.is_closed(k, &whole, tol)? {
@@ -867,6 +871,7 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
             if hit.deviation < 10.0 * EFF_ZERO * (1.0 + at.max_dimension()) {
                 let solution = self.solution(branch, hit.parameter, hit.uv, hit.deviation)?;
                 self.keep(k, branch, surface, domain, interval, conts, &solution)?;
+                k.contact_readings().crossings().note();
             }
         }
         Ok(())
