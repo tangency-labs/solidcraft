@@ -98,7 +98,7 @@ use crate::sweep::skin_ends::{
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::skin_through_stack::{
-    skinned_surface_through_stack, stack_skin_is_wrong, Stack, WALLS_CROSS,
+    skinned_surface_through_stack, stack_skin_is_wrong, stack_skins_cross, Stack, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -855,7 +855,7 @@ fn through_stack(
                 return Ok(true);
             }
         }
-        Ok(false)
+        stack_skins_cross(k, &skins.iter().map(|(s, _)| s).collect::<Vec<_>>(), &stack)
     };
     if !wrong(surfaces)? {
         return Ok(ThroughStack::AsTheyAre);

@@ -558,12 +558,98 @@ fn is_wrong_on(
         .zip(line.iter().skip(1))
         .map(|(a, b)| a.1.midpoint(b.1))
         .collect();
-    // A few heights at a time, so that the contours of a tall stack are never all held at once.
-    for some in middles.chunks(HEIGHTS_AT_ONCE) {
+    for some in at_once(&middles) {
         k.check_cancelled(OP)?;
         for contours in contours_at_each(&columns, some).into_iter().flatten() {
             if contours_are_wrong(&contours, outward) {
                 return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `heights`, [`HEIGHTS_AT_ONCE`] at a time, so that the contours of a tall stack are never all
+/// held at once.
+fn at_once(heights: &[f64]) -> impl Iterator<Item = &[f64]> {
+    let mut rest = heights;
+    std::iter::from_fn(move || {
+        let (some, after) = rest
+            .split_at_checked(HEIGHTS_AT_ONCE)
+            .unwrap_or((rest, &[]));
+        rest = after;
+        (!some.is_empty()).then_some(some)
+    })
+}
+
+/// Whether two of the walls `surfaces` through the sections of one `stack` (a hollow loft's outer
+/// and inner ones) are shown to run through each other between the sections, by more than
+/// [`MARGIN`] of their size. `false` proves nothing, as [`stack_skin_is_wrong`]'s.
+pub(crate) fn stack_skins_cross(
+    k: &Kernel,
+    surfaces: &[&BSplineSurface],
+    stack: &Stack<'_>,
+) -> Result<bool> {
+    if surfaces.len() < 2 {
+        return Ok(false);
+    }
+    for grid in GRIDS {
+        if !cross_on(k, surfaces, stack, grid)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`stack_skins_cross`] on one grid.
+fn cross_on(
+    k: &Kernel,
+    surfaces: &[&BSplineSurface],
+    stack: &Stack<'_>,
+    grid: Grid,
+) -> Result<bool> {
+    let mut walls: Vec<Vec<Column>> = Vec::new();
+    for surface in surfaces {
+        let Some(columns) = columns_of(k, surface, stack, grid)? else {
+            return Ok(false);
+        };
+        if !columns.iter().flatten().all(|(_, h)| h.is_finite()) {
+            return Ok(false);
+        }
+        walls.push(columns);
+    }
+    let Some(line) = walls.first().and_then(|w| w.first()) else {
+        return Ok(false);
+    };
+    let middles: Vec<f64> = line
+        .iter()
+        .zip(line.iter().skip(1))
+        .map(|(a, b)| a.1.midpoint(b.1))
+        .collect();
+    let least = |c: &[Flat]| {
+        let (w, h) = extent(c);
+        MARGIN * det::hypot(w, h)
+    };
+    for some in at_once(&middles) {
+        // Each wall's contours at these heights.
+        let mut each: Vec<Vec<Contours>> = Vec::new();
+        for wall in &walls {
+            k.check_cancelled(OP)?;
+            each.push(contours_at_each(wall, some));
+        }
+        for (i, one) in each.iter().enumerate() {
+            for other in each.iter().skip(i + 1) {
+                for (a, b) in one.iter().zip(other) {
+                    let (Some(a), Some(b)) = (a, b) else {
+                        continue;
+                    };
+                    if a.iter().any(|(a, _)| {
+                        b.iter()
+                            .any(|(b, _)| run_through(a, b, least(a).max(least(b))))
+                    }) {
+                        return Ok(true);
+                    }
+                }
             }
         }
     }
@@ -748,5 +834,7 @@ pub(crate) fn skinned_surface_through_stack(
     across.extend([t1; 4]);
     let skin = Surface::new(net, 3, degree, across, knots)?;
     skin.weights_are_valid()?;
-    Ok((BSplineSurface::from_gw_nurb(&skin), maps))
+    // (on its own knots: moved apart, two close ones along the sections would leave the end
+    // sections' edges off the caps')
+    Ok((BSplineSurface::keeping_knots(&skin), maps))
 }
