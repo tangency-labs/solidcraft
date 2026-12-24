@@ -6190,7 +6190,8 @@ fn pinched_wall_in_turns(
     // the smaller size (one that names none only where neither names one), so a caller that
     // reduces the size to fit has a size to look under.
     let mut too_large: Option<(f64, Error)> = None;
-    let mut no_room = None;
+    // Where neither is too large: a side's refusal without room, with what the kernel noted of it
+    let mut no_room: Option<(Error, crate::session::Note)> = None;
     for turn in [0, 1] {
         let mine: Vec<usize> = (0..edges.len())
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(turn))
@@ -6229,14 +6230,17 @@ fn pinched_wall_in_turns(
                 }
             }
             // (the copy keeps the body's order, so a vertex it names is the body's)
-            Err(e) if e.is_no_room() => no_room = no_room.or(Some(e)),
+            Err(e) if e.is_no_room() => {
+                no_room = Some(clearer_no_room(no_room, (e, crate::session::note())));
+            }
             Ok(_) | Err(_) => {}
         }
     }
     if let Some((_, refused)) = too_large {
         return Ok(Some(Err(refused)));
     }
-    if let Some(refused) = no_room {
+    if let Some((refused, note)) = no_room {
+        crate::session::note_back(note);
         return Ok(Some(Err(refused)));
     }
     let why = if run_on {
@@ -6252,6 +6256,17 @@ fn pinched_wall_in_turns(
         why: Some(why.into()),
         at: Some([first.at.x, first.at.y, first.at.z]),
     })))
+}
+
+/// The refusal without room ([`Error::is_no_room`]) to answer with, of the one `kept` so far and
+/// the `next`, each with what goes with it: the first, but one that names its corner and the cause
+/// goes before a bare [`Error::NoRoom`].
+fn clearer_no_room<T>(kept: Option<(Error, T)>, next: (Error, T)) -> (Error, T) {
+    match kept {
+        None | Some((Error::NoRoom, _)) if next.0 != Error::NoRoom => next,
+        Some(kept) => kept,
+        None => next,
+    }
 }
 
 /// Each of `edges`' place in `body`'s native edge list (a copy keeps it): the edges at those
