@@ -3664,6 +3664,9 @@ pub struct CornerTurn {
     pub from: [f64; 3],
     /// Unit, square to the outgoing edge into the face.
     pub to: [f64; 3],
+    /// Unit, square to `from` and `normal`, the way `from` turns to `to`: at angle t of the turn
+    /// the direction is `cos t * from + sin t * toward`.
+    pub toward: [f64; 3],
     /// The angle from `from` to `to`, turning right about `normal`, in (0, π].
     pub sweep: f64,
 }
@@ -3694,6 +3697,7 @@ pub fn reentrant_corner_turn(
         normal: a(t.normal),
         from: a(t.from),
         to: a(t.to),
+        toward: a(t.toward),
         sweep: t.sweep,
     })
 }
