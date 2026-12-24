@@ -4206,20 +4206,17 @@ impl super::p1::LinearCrossSectionFsg {
             || rail1.is_degenerate(k, approx_tol_3d, None)?
             || rail2.is_degenerate(k, approx_tol_3d, None)?
         {
-            crate::probe38168::say(|| format!("definition_surface: NONE at line {}", line!()));
             return Ok(None);
         }
         let corners =
             fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
         if !corners.is_empty() {
-            crate::probe38168::say(|| format!("definition_surface: NONE at line {}", line!()));
             return Ok(None);
         }
         let [s1, s2] = surfaces;
         let (SurfaceKind::OffsetSurface(o1), SurfaceKind::OffsetSurface(o2)) =
             (s1.kind(), s2.kind())
         else {
-            crate::probe38168::say(|| format!("definition_surface: NONE at line {}", line!()));
             return Ok(None);
         };
         // a round's face, for a chamfer held at every station only: its net, where that lies
@@ -4249,12 +4246,7 @@ impl super::p1::LinearCrossSectionFsg {
                 | SurfaceKind::Cone(_)
                 | SurfaceKind::Sphere(_)
                 | SurfaceKind::Torus(_) => planes = false,
-                _ => {
-                    crate::probe38168::say(|| {
-                        format!("definition_surface: NONE at line {}", line!())
-                    });
-                    return Ok(None);
-                }
+                _ => return Ok(None),
             }
         }
         // the rails' start: the wedge between the faces there, from the centre's offsets
@@ -4262,7 +4254,6 @@ impl super::p1::LinearCrossSectionFsg {
         let ivl = rail1.natural_interval();
         for t in [ivl.min(), ivl.max()] {
             if rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?) < approx_tol_3d {
-                crate::probe38168::say(|| format!("definition_surface: NONE at line {}", line!()));
                 return Ok(None);
             }
         }
@@ -4292,9 +4283,6 @@ impl super::p1::LinearCrossSectionFsg {
         let (offsets, chamfer) = match (solver_type, ball.radii, ball.chord) {
             (FilletSolverType::ConstRadius, Some(r), _) => {
                 if !(r[0] > approx_tol_3d && r[1] > approx_tol_3d) {
-                    crate::probe38168::say(|| {
-                        format!("definition_surface: NONE at line {}", line!())
-                    });
                     return Ok(None);
                 }
                 let sizes = match ball.chamfer {
@@ -4316,9 +4304,6 @@ impl super::p1::LinearCrossSectionFsg {
             }
             (FilletSolverType::ConstDist, _, None) => {
                 let Some(c) = ball.chamfer else {
-                    crate::probe38168::say(|| {
-                        format!("definition_surface: NONE at line {}", line!())
-                    });
                     return Ok(None);
                 };
                 let sizes = if planes {
@@ -4328,10 +4313,7 @@ impl super::p1::LinearCrossSectionFsg {
                 };
                 (sizes.offsets()?, sizes)
             }
-            _ => {
-                crate::probe38168::say(|| format!("definition_surface: NONE at line {}", line!()));
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
         // between planes the chord is the plane through the feet, exact (#2486)
         if planes {
@@ -4377,15 +4359,6 @@ impl super::p1::LinearCrossSectionFsg {
             offsets,
             chamfer,
         )?;
-        crate::probe38168::say(|| {
-            format!(
-                "definition_surface: build_chord gave a surface: {} (bound {:e}, spans {}, halvings {})",
-                built.is_some(),
-                gn.certified_bound,
-                gn.certified_spans,
-                gn.halvings
-            )
-        });
         // on a round's net the chamfer is its own certified net alone: its definition would end
         // where the round's net does, and a later shell or fillet could not extend it past there
         Ok(built.map(|made| match made.kind() {

@@ -901,40 +901,6 @@ pub(super) fn wedge_at(
     Ok(det::acos(b0.dot(b1).clamp(-1.0, 1.0)))
 }
 
-/// Probe for solidcraft#38168: the edge `id`, its ends and the faces beside it.
-fn say_edge(k: &Kernel, b: &crate::Brep, id: EdgeId) {
-    use crate::probe38168::{say, short};
-    if let Ok(e) = b.edge(id) {
-        say(|| {
-            format!(
-                "edge: {id:?} interval {:?} tol {:e} body tol {:e} curve {}",
-                e.interval,
-                e.tolerance,
-                b.tolerance(),
-                e.curve.as_ref().map_or_else(String::new, |c| short(c, 200))
-            )
-        });
-    }
-    if let Ok((start, end)) = edge::start_end_vertices(b, id) {
-        for v in [start, end].into_iter().flatten() {
-            if let Ok(v) = b.vertex(v) {
-                say(|| format!("edge: end {:?} tol {:e}", v.point, v.tolerance));
-            }
-        }
-    }
-    for f in edge::faces(b, id, None).unwrap_or_default() {
-        if let Ok(Some(s)) = crate::topology::face::p2::surface(b, f) {
-            say(|| {
-                format!(
-                    "edge: face {f:?} domain {:?} surface {}",
-                    s.natural_uv_domain_with_nurb(k).ok(),
-                    short(s.kind(), 200)
-                )
-            });
-        }
-    }
-}
-
 impl FilletSession<'_> {
     /// Prepare constant-radius solvers with independent offsets for their first
     /// and second support surfaces. Use [`FilletSurfaceGenerator::Linear`] for
@@ -1231,12 +1197,6 @@ impl FilletSession<'_> {
         if let Some(fit) =
             super::fit_size::largest_size_on_its_faces(k, self.objects.target, current, None)?
         {
-            crate::probe38168::say(|| {
-                format!(
-                    "room: size {:?} kind {:?} at {:?} smooth {}",
-                    fit.size, fit.kind, fit.at, fit.smooth_bound
-                )
-            });
             if fit.kind == FitKind::Scale && fit.size < 1.0 {
                 let at = fit.face.map_or(EntityRef::Edge(edge), EntityRef::Face);
                 let reason = Some(NoRoomReason::RailLeavesFace);
@@ -1429,11 +1389,6 @@ impl FilletSession<'_> {
                         }
                     }
                 }
-                crate::probe38168::say(|| {
-                    format!(
-                        "room: a side edge's peak {peak:?} against {d:?} (at or under it: refused)"
-                    )
-                });
                 if peak > 0.0 && peak <= d {
                     // the largest setback whose rail still lands on the edge: the peak, an
                     // open bound (at it the rail touches the edge), less the fit margin (a
@@ -2009,9 +1964,6 @@ impl FilletSession<'_> {
                     }
                     let mut samples =
                         wedge_samples(k, target, id, size, wedges.get(other).copied())?;
-                    crate::probe38168::say(|| {
-                        format!("wedge: edge {other} middle, start, end, narrowest {samples:?} tol {tol:e}")
-                    });
                     if closed && samples.len() > 1 {
                         samples.extend(widest_wedge(k, target, id, size)?);
                     }
@@ -2045,16 +1997,6 @@ impl FilletSession<'_> {
                 }
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
-            crate::probe38168::say(|| {
-                format!(
-                    "wedge: edge {index} of {} chain {on_chain:?} closed {closed} wedges {wedges:?} measured {wedge:?} equal {equal_chamfer} varying {varying_chain} one-offset pass {} STATIONWISE {stationwise}",
-                    edges.len(),
-                    super::open_chains_one_offset()
-                )
-            });
-            if let (true, Some(&id)) = (crate::probe38168::on(), edges.get(index)) {
-                say_edge(k, target, id);
-            }
             measured.push((wedge, stationwise));
         }
         self.objects.open_held_chamfers.extend(open_held);

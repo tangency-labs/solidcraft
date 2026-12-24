@@ -4,10 +4,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-/// The lines one process prints at most: of the way there, and of the errors themselves.
-const CAPS: [usize; 2] = [32, 18];
+use crate::kernel::Kernel;
+use crate::topology::{edge, Brep};
 
-static SAID: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// The lines one process prints at most: of the way there, of the errors themselves, and of the
+/// chamfer's own edges.
+const CAPS: [usize; 3] = [32, 18, 240];
+
+static SAID: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// The failures built since the last [`flush`], each place once: where, how often, the last text,
 /// and the count of all failures when it was last built.
 static BUILT: Mutex<Vec<(String, usize, String, usize)>> = Mutex::new(Vec::new());
@@ -22,14 +26,93 @@ pub fn on() -> bool {
 
 /// Print a line of the way there, cut to 420 characters.
 pub fn say(line: impl FnOnce() -> String) {
-    let ([said, _], [cap, _]) = (&SAID, CAPS);
+    let ([said, ..], [cap, ..]) = (&SAID, CAPS);
     print(said, cap, 420, line);
 }
 
 /// Print a line about an error, counted apart from [`say`]'s so that those leave room for it.
 pub fn say_error(line: impl FnOnce() -> String) {
-    let ([_, said], [_, cap]) = (&SAID, CAPS);
+    let ([_, said, _], [_, cap, _]) = (&SAID, CAPS);
     print(said, cap, 1200, line);
+}
+
+/// Print a line about the chamfer's own edges, counted apart from the others.
+pub fn say_shape(line: impl FnOnce() -> String) {
+    let ([.., said], [.., cap]) = (&SAID, CAPS);
+    print(said, cap, 2400, line);
+}
+
+/// Print every edge of `b`: its tolerance, interval, curve (start, middle, end, the middle taken
+/// over the edge's interval) and the UV curve of each of its uses.
+pub fn say_body(k: &Kernel, b: &Brep, title: &str) {
+    if !on() {
+        return;
+    }
+    let ends = |c: &crate::curve::curve::Curve, ivl: &crate::geom::extent1d::Extent1d| {
+        let at = |t: f64| {
+            c.evaluate_point(k, t).map_or_else(
+                |_| "-".to_owned(),
+                |p| format!("({:.9}, {:.9}, {:.9})", p.x, p.y, p.z),
+            )
+        };
+        format!(
+            "{} {} {}",
+            at(ivl.min()),
+            at(ivl.evaluate(0.5)),
+            at(ivl.max())
+        )
+    };
+    say_shape(|| {
+        format!(
+            "{title}: {} edges, body tol {:e}",
+            b.edge_list().len(),
+            b.tolerance()
+        )
+    });
+    for &id in b.edge_list() {
+        let Ok(e) = b.edge(id) else { continue };
+        let Some(c) = e.curve.as_ref() else {
+            say_shape(|| format!("{title}: {id:?} no curve"));
+            continue;
+        };
+        let natural = c.natural_interval();
+        let mut uses = String::new();
+        for eu in edge::edgeuses(b, id, None, None).unwrap_or_default() {
+            let Ok(rec) = b.edgeuse(eu) else { continue };
+            if let Some(uv) = rec.uv_trim_curve.as_ref() {
+                uses += &format!(
+                    " | {eu:?} {:?} uv {}",
+                    rec.orientation,
+                    ends(uv, &uv.natural_interval())
+                );
+            }
+        }
+        say_shape(|| {
+            format!(
+                "{title}: {id:?} tol {:e} interval {:?}..{:?} natural {:?}..{:?} {} at {}{uses}",
+                e.tolerance,
+                e.interval.min(),
+                e.interval.max(),
+                natural.min(),
+                natural.max(),
+                short(c.kind(), 12),
+                ends(c, &e.interval)
+            )
+        });
+    }
+}
+
+/// The kernel's functions on the way here, the innermost first.
+#[must_use]
+pub fn callers() -> String {
+    std::backtrace::Backtrace::force_capture()
+        .to_string()
+        .lines()
+        .filter(|l| l.contains("solidcore") && l.contains("::"))
+        .take(24)
+        .map(|l| l.trim().replace("solidcore_", ""))
+        .collect::<Vec<_>>()
+        .join(" < ")
 }
 
 #[allow(clippy::print_stderr)]

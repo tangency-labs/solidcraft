@@ -702,6 +702,11 @@ pub(super) fn join_two_fillet_verts_by_curves_resolved<'s>(
                     // tolerance
                     let start_pnt = side_uv.evaluate_point(k, start_param)?;
                     let uv_dist = start_pnt.distance(end_pnt);
+                    crate::probe38168::say_shape(|| {
+                        format!(
+                            "join: {curr_edge:?} {side_eu:?} {orient:?} from {start_pnt:?} to the loop's end {end_pnt:?}: {uv_dist:e} against {uv_tol:e} and 20 times it, pole {allow_pole_jump}"
+                        )
+                    });
 
                     if uv_dist > uv_tol {
                         // (not upstream; #18204) `uv_tol` is the tolerance of a gap along
@@ -747,6 +752,9 @@ pub(super) fn join_two_fillet_verts_by_curves_resolved<'s>(
                         let s3d_start_pnt = surface.evaluate_point(k, uv_start)?;
                         let s3d_end_pnt = surface.evaluate_point(k, uv_end)?;
                         let gap = s3d_start_pnt.distance(s3d_end_pnt);
+                        crate::probe38168::say_shape(|| {
+                            format!("join: gap {gap:e} against 10 times {d3d_tolerance:e}")
+                        });
 
                         // reject gaps larger than 10*tolerance
                         if gap > 10.0 * d3d_tolerance {

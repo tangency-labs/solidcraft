@@ -141,16 +141,14 @@ fn slanted_cut_of_the_issue() -> f64 {
 fn probe_38168_part_1() {
     const TEST: &str = "tests::chamfer_open_rim_saved::probe_38168_part_1";
     const CASE: &str = "PROBE38168B";
-    // what 0.70.0 took: 2.468, 2.468, 4.447, 4.447, 3.182 and 4.229
-    let cases = ["sketch-46.6", "issue", "sketch-30", "box", "sketch-46.6-size-0.4", "seam-180"];
+    // the first two fall back to one offset (2.468), the third is held at every station (4.447)
+    let cases = ["sketch-46.6", "issue", "sketch-30"];
     if let Ok(case) = std::env::var(CASE) {
         let took = match case.as_str() {
             "sketch-46.6" => slanted_cut_chamfered(14.63, 0.474, Some(46.6)),
             "issue" => slanted_cut_of_the_issue(),
             "sketch-30" => slanted_cut_chamfered(14.63, 0.474, Some(30.0)),
-            "box" => slanted_cut_chamfered(14.63, 0.474, None),
-            "sketch-46.6-size-0.4" => slanted_cut_chamfered(14.63, 0.4, Some(46.6)),
-            _ => slanted_cut_chamfered(180.0, 0.474, Some(46.6)),
+            _ => slanted_cut_chamfered(14.63, 0.474, None),
         };
         eprintln!("PROBE38168B [test] {case} took {took}");
         return;

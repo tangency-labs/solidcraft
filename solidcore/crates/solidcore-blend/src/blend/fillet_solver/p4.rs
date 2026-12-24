@@ -5656,42 +5656,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             ang_tol_rad: this_ang_tol_rad,
             law,
         };
-        crate::probe38168::say(|| {
-            let feet = |p: Option<&TsectPnt>| {
-                p.map(|p| {
-                    (
-                        p.uv_pos(crate::intersect::surface_intersector::p1::SrfIndex::First),
-                        p.uv_pos(crate::intersect::surface_intersector::p1::SrfIndex::Second),
-                        p.user_doubles,
-                    )
-                })
-            };
-            format!(
-                "surface: {solver_type:?} tol {approx_tol_3d:e} trace points {} first {:?} last {:?}",
-                points.len(),
-                feet(points.first()),
-                feet(points.last())
-            )
-        });
-        crate::probe38168::say(|| {
-            let curve = |c: &BSplineCurve| {
-                let i = c.natural_interval();
-                (
-                    i.min(),
-                    i.max(),
-                    c.knots(None).map(|(k, _)| k.len()).unwrap_or(0),
-                    c.evaluate_point(i.min()).ok(),
-                    c.evaluate_point(i.max()).ok(),
-                )
-            };
-            format!(
-                "surface: centre {:?} rail0 {:?} rail1 {:?}",
-                curve(&*center_line),
-                curve(&*curve1),
-                curve(&*curve2)
-            )
-        });
-        let made = generator.create_surface_replacing_uv(
+        let (surface, kept) = generator.create_surface_replacing_uv(
             k,
             approx_tol_3d,
             solver_type,
@@ -5702,15 +5667,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             [&sur0, &sur1],
             [uv1, uv2],
             Some(&ball),
-        );
-        crate::probe38168::say(|| {
-            format!(
-                "surface: made {:?}",
-                made.as_ref()
-                    .map(|(s, _)| crate::probe38168::short(s.kind(), 40))
-            )
-        });
-        let (surface, kept) = made?;
+        )?;
         // (the fork's `rFilletSolver.AddLawCornerPieces`, 7babe17, is `FlushCurve`'s, once
         // its stations are final: `keep_law_corner_pieces`)
         Ok((Some(surface), kept))
