@@ -4825,6 +4825,49 @@ mod native {
     /// #22032: a form a docked panel's action asks for with `forms.open` opens once the run has
     /// succeeded, as a Plugins-menu entry's does, against the design the action ran on. A reply
     /// that comes while another design is in front waits for its own design.
+    /// A quick run of a panel shows no row and no chip, waiting or running (#33497); one under way
+    /// for half a second does, and so does another client's command from the start.
+    #[test]
+    fn a_panel_run_shows_as_an_operation_after_half_a_second() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let folder = h.dir.join("sample");
+        write_panel_plugin(&folder);
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
+        h.frames(3);
+        let keys = |h: &crate::scenario::Harness| crate::operations::current(&h.app).into_iter().map(|r| r.key).collect::<Vec<_>>();
+        // The runs' times are set, not waited for: a slow machine changes nothing.
+        let asked = |h: &mut crate::scenario::Harness, at: web_time::Instant| {
+            for run in &mut h.app.plugin_menu.panel_runs {
+                run.asked = at;
+            }
+        };
+        let recent = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now() + std::time::Duration::from_secs(600));
+        let age = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now().checked_sub(PANEL_RUN_SHOWN_AFTER).unwrap());
+        run_panel(&mut h.app, "sample.make".into(), json!({"approval":inspected["approval"],"params":{}})).unwrap();
+        recent(&mut h);
+        let (other, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":"solid.box","params":{}}));
+        let others = format!("agent:held:{}", other.serial);
+        let panels = format!("agent:held:{}", h.app.plugin_menu.panel_runs[0].serial);
+        h.app.control_held.push_back(other);
+        assert_eq!(keys(&h), std::slice::from_ref(&others), "only the other client's command shows while both wait");
+        age(&mut h);
+        assert_eq!(keys(&h), [panels, others], "a panel's run that waited long shows");
+        h.app.control_held.pop_back();
+
+        recent(&mut h);
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "the run is on its worker");
+        assert!(keys(&h).is_empty(), "a quick run shows no row");
+        assert!(crate::scenario::rect_of("agent:chip").is_none(), "nor the chip that stands in for one");
+        age(&mut h);
+        assert_eq!(keys(&h), ["agent"], "a long one does");
+        settle(&mut h);
+        assert!(h.app.plugin_menu.panel_runs.is_empty() && keys(&h).is_empty());
+    }
+
     #[test]
     fn a_form_a_panel_action_asks_for_opens_after_the_run() {
         let root = package("panel-form");
@@ -5250,6 +5293,84 @@ mod native {
             assert_eq!(h.app.session.undo.len(), undo + 1, "undone {undone}");
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    /// #37179: a form an entry asks for after it changed the design opens against the design that
+    /// entry left, so nothing has changed yet and the first Apply runs it. The entry runs from its
+    /// dialog or from a docked panel.
+    #[test]
+    fn a_form_asked_for_by_an_entry_that_edits_runs_on_the_first_apply() {
+        let root = package("form-after-edit");
+        let dir = root.join("boxes");
+        let (name, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+        let source = include_str!("plugin_menu_form_fixture.wat").replace("PLUGIN_PACKAGE", name).replace("PLUGIN_VERSION", version);
+        std::fs::write(dir.join("plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("plugin.json")).unwrap()).unwrap();
+        let mut adjust = manifest["runtime"]["entries"][0].clone();
+        adjust["name"] = json!("adjust");
+        manifest["runtime"]["entries"].as_array_mut().unwrap().push(adjust);
+        manifest["capabilities"] = json!(["commands@0.2", "forms@0.1"]);
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        for panel in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            let undo = h.app.session.undo.len();
+            if panel {
+                let plugin = &h.app.plugin_menu.listed[0];
+                let params = json!({"path":plugin.path,"approval":plugin.approval,"entry":"make","params":{"length":20,"width":10,"height":3}});
+                run_panel(&mut h.app, "plugin.run".into(), params).unwrap();
+            } else {
+                open_entry(&mut h.app, 0, 0);
+                run(&mut h.app).unwrap();
+            }
+            settle(&mut h);
+            assert_eq!(h.app.session.undo.len(), undo + 1, "panel {panel}: the entry's own edit is in");
+            h.frames(3);
+            checked_prefill(&h.app);
+            let form = h.app.plugin_menu.dialog().expect("the requested form opens");
+            assert_eq!(form.entry, "adjust", "panel {panel}");
+            assert!(!form.changed, "panel {panel}: nothing changed since the entry's own edit");
+            run(&mut h.app).unwrap();
+            settle(&mut h);
+            assert!(h.app.plugin_menu.dialog().is_none(), "panel {panel}: the first Apply runs the entry");
+            assert_eq!(h.app.session.undo.len(), undo + 2, "panel {panel}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #37179: a requested form still asks for a review when the design changed after its run's
+    /// result went in, or before it. A panel action's run follows the same rule.
+    #[test]
+    fn a_form_asked_for_by_a_run_that_edits_reports_only_other_changes() {
+        let root = package("form-other-edits");
+        let edit = |h: &mut crate::scenario::Harness| {
+            h.app.run("solid.box", json!({"length":1,"width":1,"height":1})).unwrap();
+        };
+        for (edited_before, edited_after) in [(false, false), (true, false), (false, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+            let request = h.app.control_held.pop_back().unwrap();
+            check_dispatch(&mut h.app, &request).unwrap();
+            if edited_before {
+                edit(&mut h);
+            }
+            let before = h.app.session.design_revision();
+            // The run's own edit.
+            edit(&mut h);
+            run_landed(&mut h.app, request.serial, before);
+            if edited_after {
+                edit(&mut h);
+            }
+            request.reply.send(json!({"ok":true,"result":{"forms":[{"plugin":"boxes","entry":"make","params":{"length":7}}],"result":{}}})).unwrap();
+            poll(&mut h.app);
+            let form = h.app.plugin_menu.dialog().expect("the requested form opens");
+            assert_eq!(form.changed, edited_before || edited_after, "edited before {edited_before}, after {edited_after}");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
