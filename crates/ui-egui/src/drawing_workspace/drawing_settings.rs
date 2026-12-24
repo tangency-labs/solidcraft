@@ -179,9 +179,9 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     help(ui, label, "ui.drawing_settings.language_help");
 
     let label = tr!("ui.drawing_settings.dates");
-    // What a drawing saved before formats has is listed while it has it: nothing else is dated so.
+    // The computer's own order, as every drawing had before formats, comes last.
     let older = drawing.dates == DateFormat::Computer;
-    let formats: Vec<DateFormat> = DateFormat::ALL.into_iter().chain(older.then_some(DateFormat::Computer)).collect();
+    let formats: Vec<DateFormat> = DateFormat::ALL.into_iter().chain([DateFormat::Computer]).collect();
     let name = |format: DateFormat| format.pattern().unwrap_or(tr!("ui.drawing_settings.dates_computer"));
     let selected = formats.iter().position(|format| *format == drawing.dates);
     let options = || {

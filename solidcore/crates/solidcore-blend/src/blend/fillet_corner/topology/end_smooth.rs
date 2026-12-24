@@ -232,7 +232,21 @@ fn is_crease_at(
         return Ok(true);
     }
     let off = b1.dot(n0).abs().max(b0.dot(n1).abs());
-    Ok(det::asin(off) > angle_rad)
+    Ok(tilts_past(off, angle_rad))
+}
+
+/// Whether the faces' tilt across the edge, read as `off` (the sine of the tilt: how far one
+/// face's binormal leans onto the other face's normal), is more than `angle_rad`. `off` comes from
+/// unit vectors, so it can round a few ulps past 1 at a square crease; that is a tilt of a right
+/// angle, not a NaN from `asin` that would make the crease read as smooth (#36015). A NaN `off`
+/// is not past any angle.
+fn tilts_past(off: f64, angle_rad: f64) -> bool {
+    let tilt = if off >= 1.0 {
+        core::f64::consts::FRAC_PI_2
+    } else {
+        det::asin(off)
+    };
+    tilt > angle_rad
 }
 
 /// Why a blended edge use at a smooth vertex without a face is the kernel's fault.
@@ -959,4 +973,31 @@ pub(crate) fn cap_plane_through(
     let mut plane = Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &uv_domain);
     plane.make_nurb()?;
     Ok(Surface::from(plane))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tilts_past;
+    use core::f64::consts::FRAC_PI_2;
+
+    /// A square crease whose `off` rounds an ulp or a few past 1 is past every angle below a
+    /// right angle, as an `off` of exactly 1 is (#36015); a NaN `off` is past none, as before.
+    #[test]
+    fn an_off_rounded_past_one_is_a_right_angle() {
+        let over = [1.0, 1.0 + f64::EPSILON, 1.0 + 4.0 * f64::EPSILON];
+        for off in over {
+            for angle in [0.0, 0.1, 1.0, FRAC_PI_2 - 1e-9] {
+                assert!(tilts_past(off, angle), "off {off:e}, angle {angle}");
+            }
+            assert!(
+                !tilts_past(off, FRAC_PI_2),
+                "off {off:e} is a right angle, not more"
+            );
+        }
+        assert!(
+            tilts_past(0.5, 0.5) && !tilts_past(0.5, 0.6),
+            "below 1 it is asin, as before"
+        );
+        assert!(!tilts_past(f64::NAN, 0.0));
+    }
 }

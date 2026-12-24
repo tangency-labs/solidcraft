@@ -251,16 +251,22 @@ fn ok_refuses_a_date_that_could_be_two_days() {
     assert_eq!((rows(&mut h)[0]["date"].clone(), rows(&mut h)[1]["date"].clone()), (json!("2026-12-21"), json!("TBC")));
 }
 
-/// A new drawing isn't offered the computer's order: only a drawing that has it lists it.
+/// A new drawing takes the computer's order from Drawing Settings too, as every drawing had before formats: a date
+/// written then is in it.
 #[test]
-fn a_new_drawing_lists_only_the_formats() {
+fn a_new_drawing_takes_the_computers_order_from_its_settings() {
+    on_a_computer_in("de-DE");
     let mut h = drawing();
     crate::toolbar::run_file_row(&mut h.app, "drawing.set");
     h.frames(3);
     h.step(&json!({"click": {"handle": "dialog:Dates as"}})).unwrap();
     h.frames(3);
     assert!(crate::scenario::handle_at("dialog:list:drawing_settings_dates:day_month_year_dot").is_some(), "the list is open");
-    assert!(crate::scenario::handle_at("dialog:list:drawing_settings_dates:computer").is_none());
+    h.step(&json!({"click": {"handle": "dialog:list:drawing_settings_dates:computer"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.run("drawing.inspect", json!({})).unwrap()["dates"], "computer");
+    open_on(&mut h.app, DAY);
+    assert_eq!(window_date(&h).as_deref(), Some("02.12.2026"));
 }
 
 /// The window's labels are each language's own words, looked up once: German's date is "Datum", which
