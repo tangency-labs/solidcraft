@@ -830,6 +830,26 @@ fn reconstruct_keeps_each_balls_side_of_the_rim_two_balls_share() {
     }
 }
 
+/// `reconstruct-two-balls-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the STL of balls of
+/// radius 8 and 7 joined 8.5 apart along x, converted with Reconstruct. 0.70.0 kept the part the balls share, 421.95
+/// mm³ where the joined balls have 3159.47 (worked out above). Opened, it is shown as saved and said to come out
+/// differently; undo shows the rebuild, with both balls.
+#[test]
+fn a_reconstruct_0_70_0_saved_as_the_small_part_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-two-balls-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 421.95).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Balls") && said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 421.95).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 3159.47).abs() < 0.01, "rebuilt: {got}");
+}
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]
