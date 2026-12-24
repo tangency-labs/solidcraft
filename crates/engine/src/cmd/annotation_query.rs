@@ -182,16 +182,18 @@ struct Asked {
 }
 
 impl Asked {
+    /// What `on` names. A point is looked for on the parts where they are shown, also after a move
+    /// that isn't captured; from there on the name found there decides.
     fn read(s: &Session, on: OnParam) -> Result<Asked> {
         let refused = |e: solidcraft_doc::DocError| bad(QUERY, e.to_string());
         match on {
             OnParam { face: Some(face), edge: None, name: None, body: None, path } if path.is_empty() => {
-                let face = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(refused)?;
+                let face = s.placed_document().face_reference(&s.model, &face.pick, &face.path).map_err(refused)?;
                 let parts = s.doc.feature_parts(&s.model, Reference::Face(&face));
                 Ok(Asked { parts, name: face.name, body: Some(face.body), maker: Some(face.origin_feature), path: face.path })
             }
             OnParam { edge: Some(edge), face: None, name: None, body: None, path } if path.is_empty() => {
-                let edge = s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(refused)?;
+                let edge = s.placed_document().edge_reference(&s.model, &edge.pick, &edge.path).map_err(refused)?;
                 let parts = s.doc.feature_parts(&s.model, Reference::Edge(&edge));
                 Ok(Asked { parts, name: edge.name, body: Some(edge.body), maker: Some(edge.origin_feature), path: edge.path })
             }

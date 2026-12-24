@@ -1329,6 +1329,40 @@ fn a_query_by_step_finds_a_distance_taken_from_two_corners() {
     assert_eq!((ids(&gone), &gone["items"][0]["targets"][0]["kind"]), (height.to_vec(), &json!("vertex")), "{gone}");
 }
 
+/// #36555: a point asked about is looked for where the part is shown. A block's top, a datum, and its
+/// top front edge, with a tolerance, are 200 further along X after a move by that much that isn't
+/// captured: each still answers with what is on it, and nothing is left where they were.
+#[test]
+fn a_query_finds_a_point_where_its_part_is_shown_after_a_move_that_is_not_captured() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let path = json!([part["occurrence"]]);
+    let picks = |x: i32| [[x, 25, 30], [x, 0, 30]].map(|at| json!({"point": at, "path": path}));
+    let [top, edge] = picks(40);
+    let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": top}, "at": [0, 40]}))["id"].clone();
+    let straight =
+        json!({"plane": plane, "controls": {"edge": {"edge": edge}}, "at": [90, 40], "characteristic": "straightness", "tolerance_mm": 0.1});
+    let frame = run(&mut s, "annotation.frame.add", straight)["id"].clone();
+    let wanted = [format!("datum/{datum}"), format!("frame/{frame}")];
+    let asked = |x: i32| {
+        let [top, edge] = picks(x);
+        [json!({"on": {"face": top}}), json!({"on": {"edge": edge}})]
+    };
+    let found = |s: &mut Session, x: i32| asked(x).map(|on| ids(&run(s, "annotation.query", on)));
+    assert_eq!(found(&mut s, 40), wanted.clone().map(|id| vec![id]));
+    let away = json!({"occurrence": part["occurrence"], "translate": [200, 0, 0], "move_grounded": true, "capture": false});
+    run(&mut s, "occurrence.move", away);
+    assert_eq!(s.pending_moves.len(), 1);
+    assert_eq!(found(&mut s, 240), wanted.map(|id| vec![id]));
+    for (on, gone) in asked(40).into_iter().zip(["no face at", "no edge at"]) {
+        let why = refused(&mut s, "annotation.query", on);
+        assert!(why.contains(gone), "{why}");
+    }
+}
+
 /// #36555: of a part placed twice, what is saved for one placement is that one's, and what is saved in
 /// the part is on both. With the part deleted the dimensions stay, lost.
 #[test]
