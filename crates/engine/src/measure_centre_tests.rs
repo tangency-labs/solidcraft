@@ -759,6 +759,26 @@ fn an_axis_measures_the_same_all_along_it() {
     assert!(close(&r["center_distance"], 20.0, 1e-6) && close(&r["distance_mm"], 15.0, 0.05) && close(&r["max"], 25.0, 0.05), "{r}");
 }
 
+/// An axis measures to an arc's centre, which can lie far along it from the arc itself: an arc of
+/// radius 100 and 10° about the origin has its centre on the X axis, and the same arc about
+/// (5, 7) has it 7 off the axis.
+#[test]
+fn an_axis_reaches_the_centre_of_a_short_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (centre, off) in [([0.0, 0.0], 0.0), ([5.0, 7.0], 7.0)] {
+        let made = run(&mut s, "sketch.arc.center_point", json!({"center": centre, "start": [centre[0] + 100.0, centre[1]], "sweep": 10}));
+        let (axis, arc) = (json!({"type": "axis", "name": "X"}), json!({"type": "sketch_curve", "id": made["curves"][0]}));
+        for (items, on_axis, on_arc) in [(vec![axis.clone(), arc.clone()], "center_from", "center_to"), (vec![arc, axis], "center_to", "center_from")]
+        {
+            let r = measure(&mut s, items);
+            assert!(close(&r["center_distance"], off, 1e-6) && r["measure"] == "center", "{r}");
+            let at = |key: &str, p: [f64; 2]| close(&r[key][0], p[0], 1e-6) && close(&r[key][1], p[1], 1e-6);
+            assert!(at(on_axis, [centre[0], 0.0]) && at(on_arc, centre), "{r}");
+        }
+    }
+}
+
 /// Two axes come nearest where the endless lines do, and have no farthest points; nor have an
 /// axis and a datum plane.
 #[test]

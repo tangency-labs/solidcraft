@@ -941,11 +941,16 @@ fn points_of(geo: &Geo) -> Vec<Vec3> {
 
 /// An axis has no ends, but it is measured as a segment: the one beside `other`, reaching past
 /// both ends of it. The axis comes nearest any point at that point's own height along it, so
-/// nothing of the axis outside this segment is nearer (#37731).
+/// nothing of the axis outside this segment is nearer (#37731). It reaches the centre of a round
+/// item too, which can lie far from the points an arc is drawn with.
 fn segment_beside(axis: &Item, other: &Item) -> Option<Shape> {
     let (origin, dir) = axis_line(axis)?;
     let dir = dir.vec();
-    let [lo, hi] = cad_geom::axis_geom::span_along_axis(&points_of(&other.geo), origin, dir)?;
+    let mut points = points_of(&other.geo);
+    if let Shape::Round { center, .. } = other.shape {
+        points.push(center);
+    }
+    let [lo, hi] = cad_geom::axis_geom::span_along_axis(&points, origin, dir)?;
     let past = 1.0 + (hi - lo);
     let (a, b) = (origin + dir * (lo - past), origin + dir * (hi + past));
     (a.is_finite() && b.is_finite()).then_some(Shape::Line { a, b })
