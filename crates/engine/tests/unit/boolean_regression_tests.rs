@@ -8782,3 +8782,29 @@ fn blend_that_ends_on_a_slot() {
         assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
     }
 }
+
+/// #35742, in review: a tool that takes the whole block but for slivers under 0.00005 mm thick. The
+/// cut may leave nothing, leave slivers that can be measured, or be refused. It once left a second
+/// sliver inside out, which has no volume, beside one that has.
+#[test]
+fn a_cut_leaves_no_solid_without_a_volume() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"})),
+        ("sketch.line", json!({"points": [[0, 0], [8, 0], [8, 1.5], [0, 1.5]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 10, "operation": "new", "body_name": "Block"})),
+        ("sketch.create", json!({"plane": {"origin": [-1, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "B"})),
+        ("sketch.line", json!({"points": [[-0.6, -1], [8.5, -1], [8.5, 1.49995], [4.3, 1.50001], [3.6, 1.499987], [-0.6, 1.50002]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 12, "operation": "new", "body_name": "Tool"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    if s.execute("solid.combine", &json!({"target": "Block", "tools": ["Tool"], "operation": "cut"})).is_err() {
+        return;
+    }
+    for b in &s.model.state().bodies {
+        assert!(solidcraft_kernel::measure(&b.body).is_ok_and(|m| m.volume > 0.0), "{} has no volume", b.name);
+    }
+}

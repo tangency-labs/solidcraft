@@ -4726,16 +4726,18 @@ fn sheets_bounding_nothing(
     Ok(BTreeSet::new())
 }
 
-/// Not upstream (#35742): whether `b` without the faces `sheets` is closed and encloses a
-/// positive volume, by the certified enclosure of it. A sliver thinner than the tolerance can
-/// come out of the merge inside out, two planes that cross within the tolerance taken in the
-/// wrong order along part of it: not closed with its sheets, it would look like a solid without.
+/// Not upstream (#35742): whether `b` without the faces `sheets` is closed and every solid of it
+/// encloses a positive volume, by the certified enclosure of each (a cavity taken off the solid
+/// round it). One sum over all would hide a sliver inside out beside a larger solid. A sliver
+/// thinner than the tolerance can come out of the merge inside out, two planes that cross within
+/// the tolerance taken in the wrong order along part of it: not closed with its sheets, it would
+/// look like a solid without.
 ///
 /// # Errors
 ///
 /// Those of the copy; cancellation.
 fn encloses_material_without(k: &mut Kernel, b: &Brep, sheets: &[FaceId]) -> Result<bool> {
-    use crate::mass::enclosure::{volume_sign, VolumeSign};
+    use crate::mass::enclosure::{faces_volume_sign, VolumeSign};
     let mut without = b.clone_for_trial_keeping_definitions()?;
     let removed = crate::topology::brep::p5::remove_faces(k, &mut without, true, sheets);
     if ignored(removed)?.is_none() {
@@ -4743,8 +4745,30 @@ fn encloses_material_without(k: &mut Kernel, b: &Brep, sheets: &[FaceId]) -> Res
     }
     without.set_editing_enabled(false);
     without.refresh_cached_topology();
-    let sign = ignored(volume_sign(k, &mut without))?;
-    Ok(matches!(sign, Some(VolumeSign::Positive(_))))
+    // each solid by itself: a sliver inside out beside a larger solid leaves their sum positive
+    let infinite = without.infinite_region();
+    let mut solids: BTreeMap<RegionId, BTreeSet<FaceId>> = BTreeMap::new();
+    for f in bp::faces(&without, None)? {
+        let mut material = Vec::new();
+        for r in face::face_side_regions(&without, f)?.into_iter().flatten() {
+            if Some(r) != infinite && void(&without, r)? == 0 {
+                material.push(r);
+            }
+        }
+        // a sheet left over, or a face inside the material, bounds no solid
+        let [solid] = material[..] else {
+            return Ok(false);
+        };
+        solids.entry(solid).or_default().insert(f);
+    }
+    for bounding in solids.values() {
+        let bounding: Vec<FaceId> = bounding.iter().copied().collect();
+        let sign = ignored(faces_volume_sign(k, &mut without, &bounding))?;
+        if !matches!(sign, Some(VolumeSign::Positive(_))) {
+            return Ok(false);
+        }
+    }
+    Ok(!solids.is_empty())
 }
 
 /// Not upstream: whether at each edge of `b` with more than two faces, where the radial order is
