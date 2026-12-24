@@ -646,6 +646,13 @@ the drop tolerance. A curve through the apex has no angle there and is traced. O
 plane every curve's UV image is the same curve in the plane's frame.
 Other exact pcurves (sphere, torus sections) are open work.
 
+**Where a closed section starts.** The start of a closed section is a vertex of the result that
+neither body has. An oblique section of a whole cone or cylinder starts at the end of its major
+axis. Within the two faces' tolerances of the seam that start was taken for the seam's crossing, and
+beside a cone's apex the two are a good part of a turn apart. There the section starts on the seam
+instead: the seam is a generator, so its crossing is a line's with the plane (`Cone::seam_start`,
+`surface/cone/p3.rs`).
+
 ## 6. Certification and tolerances
 
 ### 6.1 What is certified today
