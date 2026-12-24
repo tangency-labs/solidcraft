@@ -551,13 +551,18 @@ fn a_mesh_body_is_measured_on_its_triangles() {
     }
 }
 
-/// Only a slide is followed between its positions so far: a joint that turns is refused rather
-/// than answered with a sweep that is never certain.
+/// Only a slide is followed between its positions so far. A joint that turns is measured at the
+/// positions tried alone, as without `gap_tolerance`; the reply says so and is not certain.
 #[test]
-fn a_gap_tolerance_on_a_joint_that_turns_is_refused() {
+fn a_gap_tolerance_on_a_joint_that_turns_says_that_only_the_positions_were_measured() {
     let mut s = hinge();
     let b = occurrence(&s, "B");
-    let p = json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 40, "step": 20, "gap_tolerance": 0.01});
-    let e = s.execute(SWEEP, &p).unwrap_err().to_string();
-    assert!(e.contains("this joint turns"), "{e}");
+    let mut p = json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 180, "step": 45, "clearance": 5});
+    let plain = run(&mut s, SWEEP, p.clone());
+    p["gap_tolerance"] = json!(0.01);
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!(r["certain"], false, "{r}");
+    let note = r["sampling"].as_str().unwrap_or_default();
+    assert!(note.starts_with(plain["sampling"].as_str().unwrap()) && note.contains("this joint turns"), "{r}");
+    assert_eq!((&r["pairs"], &r["steps"], r.get("unchecked")), (&plain["pairs"], &plain["steps"], None), "{r}");
 }

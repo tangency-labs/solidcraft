@@ -44,13 +44,13 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          bodies?: [bodies of the occurrence, or occurrences inside it] (the moving bodies checked; the rest of it moves with them and is not checked; default: all of them); against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
          contact_tolerance?: above 0 (refine each pair's first contact by bisection between the last clear position and the first in contact until the interval is no longer than this); \
          ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact); \
-         gap_tolerance?: mm, at least 0.00001 (follow every pair between the positions too, until its least gap over the whole sweep and every stretch closer than `clearance` are known to this: more positions are measured where a closer pass is not ruled out, so `step` may be coarse. The pair that comes nearest is then listed even when it stays farther apart than `clearance`, and mesh bodies are checked too, on their triangles. Without it only the positions tried are measured; for a joint, one whose first coordinate is a distance) \
+         gap_tolerance?: mm, at least 0.00001 (follow every pair between the positions too, until its least gap over the whole sweep and every stretch closer than `clearance` are known to this: more positions are measured where a closer pass is not ruled out, so `step` may be coarse. The pair that comes nearest is then listed even when it stays farther apart than `clearance`, and mesh bodies are checked too, on their triangles. Without it, and for a joint that turns, only the positions tried are measured; the reply for such a joint is then not certain) \
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps, \
          from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there); \
          with gap_tolerance also min_clearance_at_least (nowhere on the sweep are they closer than this), too_close: [[first, last]…] (every stretch of the sweep where they overlap or are closer than `clearance`, in sweep order: each end is at most gap_tolerance outside the true one; one no longer than gap_tolerance that goes below `clearance` by less than half of it may be missing, min_clearance_at_least is then below `clearance`), \
          certain (false: the least gap lies between min_clearance_at_least and min_clearance, and a stretch may be missing or too long), uncertain? (why), exact? (false: measured on triangles, a mesh body's own)}] (the nearest first); \
-         with gap_tolerance also certain (every pair is; false as soon as one is not or is unchecked: then the sweep is not shown to be clear) and unchecked: [{a, b, reason}] (pairs that could not be measured at some position: never counted as clear); \
+         with gap_tolerance also certain (every pair is; false as soon as one is not or is unchecked, and for a joint that turns: then the sweep is not shown to be clear) and unchecked: [{a, b, reason}] (pairs that could not be measured at some position: never counted as clear); \
          not_checked?: [bodies of the moving occurrence that `bodies` left out: they move with it but none of their pairs was tested; omitted when none]; intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
     )];
@@ -86,6 +86,13 @@ enum Motion {
     Slide { occurrence: u64, direction: Vec3 },
     /// By driving a joint.
     Joint { id: u64 },
+}
+
+impl Motion {
+    /// Whether the positions are angles (degrees): of a joint whose first coordinate turns.
+    fn turns(&self, s: &Session) -> bool {
+        matches!(self, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0)))
+    }
 }
 
 /// A copy of the design with the occurrence at position `x` of its travel.
@@ -504,6 +511,8 @@ struct Sweep {
     /// A pair closer than this is in contact.
     threshold: f64,
     contact_tolerance: Option<f64>,
+    /// `gap_tolerance` was given for a motion that is not followed between its positions.
+    unfollowed: bool,
     cache: Arc<Mutex<PairCache>>,
     scene: Scene,
     /// Every body of the occurrence, and those of them that are checked.
@@ -603,12 +612,10 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(CMD, "give exactly one of `direction` (a translation) and `joint` (a joint to drive)")),
     };
 
-    if gap_tolerance.is_some()
-        && let Motion::Joint { id } = &motion
-        && s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))
-    {
-        return Err(bad(CMD, "`gap_tolerance` follows a slide only: this joint turns"));
-    }
+    // Only a slide is followed between its positions so far. A joint that turns is measured at them
+    // alone, as without `gap_tolerance`, and the reply says so and is not certain.
+    let unfollowed = gap_tolerance.is_some() && motion.turns(s);
+    let gap_tolerance = gap_tolerance.filter(|_| !unfollowed);
 
     let mut scene = Scene::of(s, CMD)?;
     // Without `gap_tolerance` mesh bodies are left out, as they always were.
@@ -666,7 +673,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    let sweep = Sweep { motion, positions, step, threshold, contact_tolerance, cache: Arc::default(), scene, whole, moving, candidates, ignore };
+    let sweep =
+        Sweep { motion, positions, step, threshold, contact_tolerance, unfollowed, cache: Arc::default(), scene, whole, moving, candidates, ignore };
     let tried = match gap_tolerance {
         Some(tolerance) => between::tried(s, &sweep, tolerance)?,
         None => sampled(s, &sweep)?,
@@ -1074,11 +1082,9 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
     });
     let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
     let not_checked: Vec<String> = whole.iter().filter(|b| !moving_set.contains(b.as_str())).cloned().collect();
-    let unit = if matches!(motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
-        "degrees"
-    } else {
-        "mm"
-    };
+    let unit = if motion.turns(s) { "degrees" } else { "mm" };
+    let certain = certain.or(sweep.unfollowed.then_some(false));
+    let unfollowed = if sweep.unfollowed { " `gap_tolerance` follows a slide only: this joint turns." } else { "" };
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
         pairs,
@@ -1089,9 +1095,9 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
         measurements,
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        sampling: match certain {
+        sampling: match certain.filter(|_| !sweep.unfollowed) {
             None => format!(
-                "Measured only at the {} positions tried, at most {step} {unit} apart: a closer pass between two positions is not ruled out.",
+                "Measured only at the {} positions tried, at most {step} {unit} apart: a closer pass between two positions is not ruled out.{unfollowed}",
                 positions.len()
             ),
             Some(true) => format!(

@@ -13,6 +13,9 @@
 //! are therefore checked at every position measured against the one motion the sweep asks for
 //! ([`Course`]), and a sweep whose joints could move them in another way in between (a closed loop,
 //! a motion link) is never certain.
+//!
+//! Only a slide is followed so far, by a direction or a joint that slides. A joint that turns is
+//! measured at the positions tried alone, and its reply is not certain.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

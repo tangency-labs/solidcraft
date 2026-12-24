@@ -146,7 +146,8 @@ pub struct SweepClearanceParams {
     /// are measured where the gaps at two of them and the travel between do not rule a closer pass
     /// out, so `step` may be coarse. The pair that comes nearest is then listed even when it stays
     /// farther apart than `clearance`, and mesh bodies are checked too, on their triangles. Left
-    /// out: only the positions `step` names are measured.
+    /// out, and for a joint that turns: only the positions `step` names are measured. The reply for
+    /// such a joint is not `certain`.
     #[serde(default, deserialize_with = "gap_tolerance")]
     #[schemars(schema_with = "gap_tolerance_schema")]
     pub gap_tolerance: Option<f64>,
@@ -236,8 +237,9 @@ pub struct SweepClearance {
     /// pass between two positions is not ruled out; with `gap_tolerance`, also between them.
     pub sampling: String,
     /// With `gap_tolerance`: whether every pair's least gap and stretches too close are known to
-    /// it. False as soon as one pair's are not, or one is in `unchecked`: the sweep is then not
-    /// shown to be clear, whatever the pairs say.
+    /// it. False as soon as one pair's are not, or one is in `unchecked`, and for a joint that
+    /// turns, which is measured only at the positions tried: the sweep is then not shown to be
+    /// clear, whatever the pairs say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certain: Option<bool>,
     /// With `gap_tolerance`: the pairs that could not be measured at some position. They are not
