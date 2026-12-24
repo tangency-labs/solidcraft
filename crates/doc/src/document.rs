@@ -1205,6 +1205,14 @@ impl EmbossFace {
         doc.body_frame_at(body, &self.path)
     }
 
+    /// The target face picks of an Emboss (`at`, then `more`), kept in the frame they were made
+    /// in (`author`), in `body`'s own frame, where their faces are named.
+    pub fn picks_in_body(&self, doc: &Document, body: &crate::ModelBody, more: &[FacePick], author: &crate::Mat) -> Result<Vec<Vec3>> {
+        let inverse = crate::mat_inverse(&self.body_frame(doc, body)?).ok_or_else(|| DocError::Invalid("invalid cylinder placement".into()))?;
+        let to_body = crate::mat_mul(&inverse, author);
+        Ok(std::iter::once(&self.at).chain(more).map(|pick| crate::apply_point(&to_body, pick.0)).collect())
+    }
+
     /// Resolve one saved component path without expanding other occurrences.
     pub fn component_frame(doc: &Document, owner: u64, path: &[u64]) -> Result<crate::Mat> {
         let frame = doc.placement_frame(path)?;

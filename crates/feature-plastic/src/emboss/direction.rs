@@ -21,8 +21,8 @@
 //! their edges.
 
 use super::{
-    apply_pieces, cylinder_emboss_anchor, emboss_anchor, emboss_cylinder, emboss_cylinder_at, emboss_project_face, face_axial_bounds,
-    patch_separates_ends, record, wall_angles,
+    apply_pieces, cylinder_emboss_anchor, emboss_anchor, emboss_cylinder, emboss_cylinder_at, emboss_project_face, emboss_project_pieces,
+    face_axial_bounds, patch_separates_ends, record, wall_angles,
 };
 use crate::ops::emboss_direction::{self as ops, EmbossRefusal, FaceKind, Route, TangentWall, WallFrame};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -112,11 +112,32 @@ pub fn emboss_on_faces(
     direction: EmbossDirection,
     stop_at_edge: bool,
 ) -> Result<Body> {
-    let Some(&(face, at)) = faces.first() else {
-        return Err(EmbossRefusal::NoTargetFace.into());
-    };
-    if faces.len() == 1 {
+    if let &[(face, at)] = faces {
         return emboss_on_face(body, face, at, plane, regions, depth, direction, stop_at_edge);
+    }
+    let op = if depth > 0.0 { BoolOp::Union } else { BoolOp::Cut };
+    let mut result = body.clone();
+    for change in emboss_changes_on_faces(body, faces, plane, regions, depth, direction, stop_at_edge)? {
+        result = solidcraft_kernel::boolean(&result, &change, op)?.ok_or(EmbossRefusal::NothingLeft)?;
+    }
+    Ok(result)
+}
+
+/// What [`emboss_on_faces`] changes on `body`: for each target face that takes profiles, the
+/// material its emboss adds (`depth > 0`) or removes. Joined to or cut from the body one by one
+/// they give the emboss, so a caller that follows each boolean's lineage applies them itself.
+#[allow(clippy::too_many_arguments)]
+pub fn emboss_changes_on_faces(
+    body: &Body,
+    faces: &[(usize, Vec3)],
+    plane: &Plane,
+    regions: &[Region2],
+    depth: f64,
+    direction: EmbossDirection,
+    stop_at_edge: bool,
+) -> Result<Vec<Body>> {
+    if faces.is_empty() {
+        return Err(EmbossRefusal::NoTargetFace.into());
     }
     if faces.len() > ops::MAX_FACES {
         return Err(EmbossRefusal::TooManyFaces.into());
@@ -131,7 +152,7 @@ pub fn emboss_on_faces(
         let p = ops::sketch_point(plane, mid);
         let mut best: Option<(f64, usize)> = None;
         for (k, (f, at)) in faces.iter().enumerate() {
-            if let Some(d) = under(body, &rec, *f, *at, plane, (mid, p), tol)?
+            if let Some(d) = under(body, &rec, *f, *at, plane, (mid, p), (direction, stop_at_edge), tol)?
                 && best.is_none_or(|(b, _)| d < b)
             {
                 best = Some((d, k));
@@ -142,8 +163,7 @@ pub fn emboss_on_faces(
             group.push(region.clone());
         }
     }
-    let op = if depth > 0.0 { BoolOp::Union } else { BoolOp::Cut };
-    let mut result = body.clone();
+    let mut changes = Vec::new();
     for ((face, at), group) in faces.iter().zip(&groups) {
         if group.is_empty() {
             continue;
@@ -151,25 +171,33 @@ pub fn emboss_on_faces(
         let built = emboss_on_face(body, *face, *at, plane, group, depth, direction, stop_at_edge)?;
         let change =
             if depth > 0.0 { solidcraft_kernel::boolean(&built, body, BoolOp::Cut)? } else { solidcraft_kernel::boolean(body, &built, BoolOp::Cut)? };
-        let Some(change) = change else { continue };
-        result = solidcraft_kernel::boolean(&result, &change, op)?.ok_or(EmbossRefusal::NothingLeft)?;
+        changes.extend(change);
     }
-    Ok(result)
+    Ok(changes)
 }
 
-/// How far the sketch point `p` (`mid` on `plane`) is from face `face` along the sketch's normal:
-/// on a plane, cylinder or sphere, from the point of the face's surface under it along that line
-/// (the nearer of two), when that point lies on the face; on any other face, from where that line
-/// meets it nearest the pick `at`. `None` where the line misses the face.
-fn under(body: &Body, rec: &Brep, face: usize, at: Vec3, plane: &Plane, (mid, p): (Vec2, Vec3), tol: f64) -> Result<Option<f64>> {
+/// How far the sketch point `p` (`mid` on `plane`) is from face `face` along the sketch's normal,
+/// measured to where that line meets the trimmed face nearest the pick `at`: a wall or a sphere
+/// is crossed twice. A build that keeps the side picked counts only the crossing on that side.
+/// `None` where there is no such meeting.
+#[allow(clippy::too_many_arguments)]
+fn under(
+    body: &Body,
+    rec: &Brep,
+    face: usize,
+    at: Vec3,
+    plane: &Plane,
+    (mid, p): (Vec2, Vec3),
+    (direction, stop): (EmbossDirection, bool),
+    tol: f64,
+) -> Result<Option<f64>> {
     let kind = kind_of(rec, face)?;
-    if kind == FaceKind::Other {
-        let (_, normal, start) = ops::line_under(plane, mid, at)?;
-        return Ok(body.face_line_hit(face, start, normal)?.map(|hit| ops::distance(hit, p)));
-    }
-    let Some(on) = ops::point_under(&kind, plane, mid, p) else { return Ok(None) };
-    let held = solidcraft_kernel::point_closest(on, body, solidcraft_kernel::Members::Faces(&[face]))?.is_some_and(|hit| hit.distance <= tol);
-    Ok(held.then(|| ops::distance(on, p)))
+    let (_, normal, start) = ops::line_under(plane, mid, at)?;
+    let Some(hit) = body.face_line_hit(face, start, normal)? else { return Ok(None) };
+    // The projection alone builds on either side of the pick.
+    let across = ops::route(direction, stop, &kind) != Route::SketchProjected
+        && ops::point_under(&kind, plane, mid, at).is_some_and(|picked| ops::distance(picked, hit) > tol);
+    Ok((!across).then(|| ops::distance(hit, p)))
 }
 
 /// The side of the wall face `face` of `body` (a cylinder about `axis` through `origin`) that a
@@ -206,7 +234,7 @@ fn sketch_on_wall(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[
         if !off.is_empty() {
             return Err(EmbossRefusal::RunsOffFace { profiles: off, of: regions.len() }.into());
         }
-        apply_pieces(body, pieces, depth)
+        apply_pieces(body, trim_overlap(body, &rec, face, depth, pieces)?, depth)
     })
 }
 
@@ -317,7 +345,7 @@ fn face_on_sphere(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[
         if pieces.is_empty() {
             return Err(EmbossRefusal::NothingOnFace.into());
         }
-        apply_pieces(body, pieces, depth)
+        apply_pieces(body, trim_overlap(body, &rec, face, depth, pieces)?, depth)
     })
 }
 
@@ -354,10 +382,18 @@ fn face_on_curved(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[
         let sides = ops::curved_sides(anchor, normal, regions, mid, (stretch, depth, tol_of(body)));
         return prisms_to_edge(body, face, &laid, regions, depth, &sides);
     }
-    emboss_project_face(body, face, anchor, &laid, regions, depth).map_err(|e| match e {
+    // Only the offset slab's failure says the face could not be offset; applying the pieces keeps
+    // its own error.
+    let pieces = emboss_project_pieces(body, face, anchor, &laid, regions, depth).map_err(not_offset)?;
+    guard("emboss", || apply_pieces(body, pieces, depth))
+}
+
+/// The kernel's own failure to offset a face is the refusal; its other errors keep their kind.
+fn not_offset(e: KernelError) -> KernelError {
+    match e {
         KernelError::Failed(why) => EmbossRefusal::NotOffset(why).into(),
         other => other,
-    })
+    }
 }
 
 /// The slab over face `face` of `body`, or over the wall it is part of (the faces of its cylinder
@@ -413,12 +449,7 @@ fn cell(body: &Body, rec: &Brep, face: usize, (lo, hi): (f64, f64)) -> Result<Bo
             }
             _ => solidcraft_kernel::surfaces::offset_faces(body, &[f], lo, tol)
                 .and_then(|sheet| solidcraft_kernel::thicken(&sheet, ops::slab_thickness((lo, hi)), false))
-                .map_err(|e| match e {
-                    // The kernel's own failure to offset is the refusal; its other errors keep
-                    // their kind.
-                    KernelError::Failed(why) => EmbossRefusal::NotOffset(why).into(),
-                    other => other,
-                })?,
+                .map_err(not_offset)?,
         };
         whole = Some(match whole {
             None => slab,
@@ -475,7 +506,29 @@ fn keep_over(body: &Body, rec: &Brep, face: usize, tools: Vec<Body>, depth: f64,
     if pieces.is_empty() {
         return Err(EmbossRefusal::NothingOnFace.into());
     }
+    // A tool already the depth deep has no construction overlap to trim.
+    let pieces = if exact { pieces } else { trim_overlap(body, rec, face, depth, pieces)? };
     apply_pieces(body, pieces, depth)
+}
+
+/// `pieces` without what the slab's construction overlap would change past the face. An emboss's
+/// overlap reaches behind it, where a thin wall has no material to hold it; a deboss's stands
+/// before it, where it would cut what stands close by.
+fn trim_overlap(body: &Body, rec: &Brep, face: usize, depth: f64, pieces: Vec<Body>) -> Result<Vec<Body>> {
+    let (lo, hi) = ops::slab_reach(depth, false);
+    let spill = if depth > 0.0 {
+        cell(body, rec, face, (lo, 0.0)).and_then(|layer| solidcraft_kernel::boolean(&layer, body, BoolOp::Cut))
+    } else {
+        cell(body, rec, face, (0.0, hi)).and_then(|layer| solidcraft_kernel::boolean(&layer, body, BoolOp::Intersect))
+    };
+    // Nothing spills over an ordinary wall. A face the thin layer cannot be built over keeps its
+    // pieces as they are.
+    let Ok(Some(spill)) = spill else { return Ok(pieces) };
+    let mut kept = Vec::new();
+    for piece in pieces {
+        kept.extend(solidcraft_kernel::boolean(&piece, &spill, BoolOp::Cut)?);
+    }
+    Ok(kept)
 }
 
 /// The slab over face `face` ([`cell`]) reaching to `depth`, kept on the side of each of `sides`
@@ -483,15 +536,15 @@ fn keep_over(body: &Body, rec: &Brep, face: usize, tools: Vec<Body>, depth: f64,
 fn over_face(body: &Body, rec: &Brep, face: usize, depth: f64, exact: bool, sides: &[(Vec3, Vec3)]) -> Result<Body> {
     let mut over = cell(body, rec, face, ops::slab_reach(depth, exact))?;
     for &(o, s) in sides {
-        let half = half_space(body, o, s)?;
+        let half = half_space(&over, o, s)?;
         over = solidcraft_kernel::boolean(&over, &half, BoolOp::Intersect)?.ok_or(EmbossRefusal::NothingOnFace)?;
     }
     Ok(over)
 }
 
-/// A box past the body on the side of the plane through `o` that `s` points to.
-fn half_space(body: &Body, o: Vec3, s: Vec3) -> Result<Body> {
-    let b = body.exact_bounds()?;
+/// A box past `slab` on the side of the plane through `o` that `s` points to.
+fn half_space(slab: &Body, o: Vec3, s: Vec3) -> Result<Body> {
+    let b = slab.exact_bounds()?;
     let (base, reach) = ops::half_space(b.min, b.max, o, s)?;
     let square = Region2 {
         outer: Loop2::polygon(&[Vec2::new(-reach, -reach), Vec2::new(reach, -reach), Vec2::new(reach, reach), Vec2::new(-reach, reach)]),

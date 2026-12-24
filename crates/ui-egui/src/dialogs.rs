@@ -12697,8 +12697,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if let Some((body, point)) = faces.next() {
                 p["face"] = pt(point);
                 p["targets"] = json!([body]);
-                // More target faces (#21423); the command refuses one off this body.
-                let more: Vec<Value> = faces.map(|(_, point)| pt(point)).collect();
+                // More target faces (#21423). Only their points are sent, so one picked on
+                // another body is refused here.
+                let mut more = Vec::new();
+                for (other, point) in faces {
+                    if other != body {
+                        return Err("pick faces of one body".into());
+                    }
+                    more.push(pt(point));
+                }
                 if !more.is_empty() {
                     p["faces"] = json!(more);
                 }

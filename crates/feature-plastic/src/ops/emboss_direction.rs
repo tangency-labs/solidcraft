@@ -256,8 +256,7 @@ pub fn lay_on_normal(plane: &Plane, mid: Vec2, at: Vec3, normal: Vec3) -> Result
 pub fn outline_samples(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
     let segs: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).collect();
     let each = (400 / segs.len().max(1)).clamp(1, 4);
-    let stride = segs.len() / 400 + 1;
-    segs.iter().step_by(stride).flat_map(|s| k::segment_points(s, each)).map(|[u, v]| sketch_point(plane, Vec2::new(u, v))).collect()
+    segs.iter().flat_map(|s| k::segment_points(s, each)).map(|[u, v]| sketch_point(plane, Vec2::new(u, v))).collect()
 }
 
 /// Normal to face on a cone, torus or freeform face: how much a length under the profiles
@@ -417,17 +416,16 @@ pub struct TangentWall {
 }
 
 /// Normal to face on a plane, with the frame `laid` on it: which of the outside `walls` tangent
-/// to the plane the profiles run onto past their lines of contact (by more than `tol`). `None`
-/// when they run onto none, so they are projected on the plane.
+/// to the plane the profiles run onto past their lines of contact (by more than `tol`), within
+/// the round's length. `None` when they run onto none, so they are projected on the plane.
 ///
 /// # Errors
 /// [`EmbossRefusal::OntoSeveralWalls`] when they run onto more than one.
 pub fn onto_wall(laid: &Plane, regions: &[Region2], walls: &[TangentWall], tol: f64) -> Result<Option<usize>, EmbossRefusal> {
-    let points: Vec<[f64; 3]> = regions
+    let outlines: Vec<Vec<[f64; 3]>> = regions
         .iter()
         .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
-        .flat_map(|l| k::loop_points(l, 256))
-        .map(|[u, v]| arr(sketch_point(laid, Vec2::new(u, v))))
+        .map(|l| k::loop_points(l, 256).into_iter().map(|[u, v]| arr(sketch_point(laid, Vec2::new(u, v)))).collect())
         .collect();
     let onto: Vec<usize> = walls
         .iter()
@@ -437,7 +435,12 @@ pub fn onto_wall(laid: &Plane, regions: &[Region2], walls: &[TangentWall], tol: 
                 return false;
             };
             let contact = k::wall_point(arr(w.origin), arr(w.axis), w.radius, (w.frame.radial, w.frame.tangent), 0.0, 0.0);
-            k::past_contact(&points, contact, w.frame.tangent, side, tol)
+            // Past the line, and there beside the round along its axis, not passing it by.
+            outlines.iter().any(|points| {
+                k::past_contact(points, contact, w.frame.tangent, side, tol)
+                    && k::heights_past(points, (contact, w.frame.tangent, side, tol), arr(w.origin), arr(w.axis))
+                        .is_some_and(|(low, high)| low < w.heights.1 - tol && high > w.heights.0 + tol)
+            })
         })
         .map(|(i, _)| i)
         .collect();

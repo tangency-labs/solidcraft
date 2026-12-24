@@ -24,7 +24,7 @@ mod scan_tests;
 mod strip;
 pub(crate) mod wall;
 
-pub use direction::{EmbossDirection, emboss_on_face, emboss_on_faces};
+pub use direction::{EmbossDirection, emboss_changes_on_faces, emboss_on_face, emboss_on_faces};
 pub use solidcraft_kernel::api::EmbossRefusal;
 
 use cad_geom::det::DetMath;

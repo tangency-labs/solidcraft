@@ -107,8 +107,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, face_index, point)?;
                     let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, face_index, at, &plane, &regions, signed)?;
                     apply_emboss_pieces(mb.traced(), pieces, signed)?
+                } else if hits.len() > 1 {
+                    // Several target faces (#21423): one boolean a face, so each keeps its lineage.
+                    let changes =
+                        solidcraft_feature_plastic::emboss::emboss_changes_on_faces(&mb.body, &hits, &plane, &regions, signed, way, *stop_at_edge)?;
+                    let mut traced = mb.traced();
+                    for change in changes {
+                        traced = apply_emboss_pieces(traced, vec![change], signed)?;
+                    }
+                    traced
                 } else {
-                    // A Direction, Stop at face edge or several target faces (#21423).
+                    // A Direction or Stop at face edge (#21423).
                     let result = solidcraft_feature_plastic::emboss::emboss_on_faces(&mb.body, &hits, &plane, &regions, signed, way, *stop_at_edge)?;
                     Traced::step(result, &[&mb.traced()])
                 };

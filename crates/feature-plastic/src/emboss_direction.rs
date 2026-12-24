@@ -231,6 +231,30 @@ pub fn past_contact(points: &[[f64; 3]], contact: [f64; 3], tangent: [f64; 3], s
     points.iter().any(|p| cad_geom::vector::distance_along(*p, contact, tangent) * side > tol)
 }
 
+/// The heights above `o` along `axis` of the part of the closed outline `points` that lies past
+/// the line through `contact` as [`past_contact`] takes it: of its points there, and of where its
+/// sides cross that far. `None` where none of it does.
+#[must_use]
+pub fn heights_past(
+    points: &[[f64; 3]],
+    (contact, tangent, side, tol): ([f64; 3], [f64; 3], f64, f64),
+    o: [f64; 3],
+    axis: [f64; 3],
+) -> Option<(f64, f64)> {
+    let past = |p: [f64; 3]| cad_geom::vector::distance_along(p, contact, tangent) * side - tol;
+    let mut part = Vec::new();
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let (at_a, at_b) = (past(a), past(b));
+        if at_a > 0.0 {
+            part.push(a);
+        }
+        if (at_a > 0.0) != (at_b > 0.0) {
+            part.push(along(a, from_point(a, b), at_a / (at_a - at_b)));
+        }
+    }
+    heights(&part, o, axis)
+}
+
 /// The point at angle `turn` (from `radial` towards `tangent`) round the wall of `radius` about
 /// the axis through `o` along unit `axis`, `height` along it.
 #[must_use]

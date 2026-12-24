@@ -417,13 +417,19 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => return Err(bad(cmd, format!("unknown mode `{m}` (emboss or deboss)"))),
     };
     // Left out, the Emboss builds as it did before Direction (#21423).
-    let direction = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
+    let direction = match p.get("direction").filter(|v| !v.is_null()) {
         None => None,
-        Some("normal_to_sketch") => Some(EmbossDirection::NormalToSketch),
-        Some("normal_to_face") => Some(EmbossDirection::NormalToFace),
-        Some(d) => return Err(bad(cmd, format!("unknown direction `{d}` (normal_to_sketch or normal_to_face)"))),
+        Some(given) => match given.as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("normal_to_sketch") => Some(EmbossDirection::NormalToSketch),
+            Some("normal_to_face") => Some(EmbossDirection::NormalToFace),
+            Some(d) => return Err(bad(cmd, format!("unknown direction `{d}` (normal_to_sketch or normal_to_face)"))),
+            None => return Err(bad(cmd, "`direction` must be text: normal_to_sketch or normal_to_face")),
+        },
     };
-    let stop_at_edge = bool_(p, "stop_at_edge").unwrap_or(false);
+    let stop_at_edge = match p.get("stop_at_edge").filter(|v| !v.is_null()) {
+        None => false,
+        Some(given) => given.as_bool().ok_or_else(|| bad(cmd, "`stop_at_edge` must be true or false"))?,
+    };
     let mut targets = string_list(cmd, p, "targets")?;
     // The world name of the body the picked face is on, for `faces` below.
     let mut picked_body = None;
