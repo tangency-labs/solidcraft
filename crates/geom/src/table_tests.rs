@@ -159,8 +159,8 @@ fn with_the_heading_at_the_bottom_item_1_sits_just_above_it() {
     assert!(at(layout.heading.cells[1].lines[0].at, 375.3, (11.35 + 15.825) / 2.0 - 1.25));
 }
 
-/// A heading longer in the drawing's language than in English gets its room from the widest column (#22084): it stays on
-/// one line in its own cell, and the table keeps its size. A typed heading's column stays as it was set, and so does
+/// A heading's word longer in the drawing's language than in English gets its room from the widest column (#22084): it
+/// stays in its own cell, and the table keeps its size. A typed heading's column stays as it was set, and so does
 /// every column whose heading fits.
 #[test]
 fn a_long_built_in_heading_has_room_and_the_table_keeps_its_size() {
@@ -187,7 +187,15 @@ fn a_long_built_in_heading_has_room_and_the_table_keeps_its_size() {
     let mut narrow = set(PaperText::built_in("drawing.paper.heading.checked"));
     narrow.columns[1].width_mm = Some(20.0);
     let grown = widths(&narrow.layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &long).unwrap());
-    assert!(grown[2] >= fixed("Gecontroleerd", 2.5) + 2.0 && grown[1] >= fixed("Part number", 2.5) + 2.0, "{grown:?}");
+    assert!(grown[2] >= fixed("Gecontroleerd", 2.5) + 2.0 && grown[1] >= fixed("number", 2.5) + 2.0, "{grown:?}");
+    assert!(grown.iter().sum::<f64>() > 44.0 + 1.0, "{grown:?}");
+    // Words that fit keep the width the column was given: it wraps between them.
+    fn two(text: &PaperText) -> Cow<'_, str> {
+        text.typed_text().unwrap_or("Part number").into()
+    }
+    let two = set(PaperText::built_in("drawing.paper.heading.part_number")).layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &two).unwrap();
+    assert!(widths(&two).iter().zip([12.0, 100.0, 12.0]).all(|(is, was)| (is - was).abs() < 1e-9), "{:?}", widths(&two));
+    assert_eq!((texts(&two.heading.cells[2]), two.heading.cells[2].warning), (vec!["Part", "number"], None));
 }
 
 #[test]

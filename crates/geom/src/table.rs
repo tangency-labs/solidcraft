@@ -362,14 +362,15 @@ impl Table {
         };
         // Each column's left and right edge, from the left.
         let insets = self.insets(columns.len());
-        // What a heading needs on one line, and the width a column has.
+        // The width a column needs for its heading's longest word, and the widths the columns have.
         let needs = |i: usize| -> Result<f64> {
             let (left, right) = insets.get(i).copied().unwrap_or_default();
             let mut widest = 0.0f64;
-            for line in headings.get(i).map_or("", |heading| &**heading).split('\n') {
-                widest = widest.max(width(line)?);
+            for word in words_of(headings.get(i).map_or("", |heading| &**heading)) {
+                widest = widest.max(width(word)?);
             }
-            Ok(widest + 2.0 * PADDING_MM + left + right)
+            // A hair more, so that rounding doesn't make the word too wide for the room it gets.
+            Ok(widest + 2.0 * PADDING_MM + left + right + 1e-9)
         };
         let set = with_room(&columns, &needs)?;
         let mut edges = Vec::with_capacity(columns.len());
@@ -504,10 +505,11 @@ impl Table {
     }
 }
 
-/// The set widths of `columns`, each with room for its built-in heading, whose words the drawing's language decides
-/// (#22084): what a heading `needs` more than its column has, the widest column gives, down to half its width and no
-/// less than its own heading needs, so the table keeps its size as long as it can. A column with a typed heading has
-/// the width it was given.
+/// The set widths of `columns`, each with room for the longest word of its built-in heading, as the drawing's language
+/// decides its words and no word is broken ([`wrap`]) (#22084): what a word `needs` more than its column has, the widest
+/// column gives, down to half its width and no less than its own heading needs, so the table keeps its size as long as
+/// it can. A heading of short words takes more lines, as before, and a column with a typed heading has the width it was
+/// given.
 fn with_room(columns: &[&Column], needs: &dyn Fn(usize) -> Result<f64>) -> Result<Vec<Option<f64>>> {
     let mut set: Vec<Option<f64>> = columns.iter().map(|column| column.width_mm).collect();
     let mut more = 0.0;
@@ -558,6 +560,11 @@ fn lines_of(text: &str) -> Vec<String> {
     if text.is_empty() { Vec::new() } else { text.split('\n').map(str::to_string).collect() }
 }
 
+/// The pieces of `text` that stay on one line: a line ends only between two of them.
+fn words_of(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+}
+
 /// `text`'s lines in a box `room` wide, and whether a word is wider than the box (shown whole). A
 /// line that fits is kept as written; one that doesn't is broken between words where the next
 /// word would pass the box's right side, runs of spaces between them kept as one.
@@ -569,7 +576,7 @@ fn wrap(text: &str, room: f64, width: &dyn Fn(&str) -> Result<f64>) -> Result<(V
             continue;
         }
         let mut line = String::new();
-        for word in paragraph.split_whitespace() {
+        for word in words_of(&paragraph) {
             let tried = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
             if line.is_empty() || width(&tried)? <= room {
                 line = tried;
