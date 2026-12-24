@@ -2945,6 +2945,12 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                 v.push(cmd(app, "sketch.group.make", "Make Group"));
             }
         }
+        // A 3D point clicked with no tool is not in the selection.
+        let points = crate::sketch_palette::switchable_points(app);
+        if !points.is_empty() {
+            v.push(cmd(app, "sketch.construction", "Normal / Construction").with(json!({ "points": points })));
+            v.push(Item::sep());
+        }
         v.push(cmd(app, "sketch.line", "Line"));
         v.push(cmd(app, "sketch.rectangle.two_point", "Rectangle"));
         v.push(cmd(app, "sketch.circle.center", "Circle"));
@@ -2995,9 +3001,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     v.push(cmd(app, "sketch.move", "Move/Copy"));
     v.push(cmd(app, "sketch.transform", "Transform"));
     // Points switch too (#18448): a construction point is reference geometry a Hole leaves out.
-    // The origin is the sketch's own and is not offered.
-    let construction_points: Vec<&str> =
-        app.session.selection.iter().filter_map(|sel| crate::sketch_modify_ui::point_id(&app.session, sel)).filter(|id| *id != "origin").collect();
+    let construction_points = crate::sketch_palette::switchable_points(app);
     if !curves.is_empty() || !construction_points.is_empty() {
         let mut params = json!({});
         if !curves.is_empty() {

@@ -162,7 +162,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
     // traced in the arc's own plane takes the arc itself, not its samples (#32991).
     let mut arcs: Vec<(&str, WireArc, usize, usize)> = Vec::new();
     for w in &sk.wires {
-        if w.space != WireSpace::Component {
+        if w.space != WireSpace::Component || w.construction {
             continue;
         }
         wire_ids.insert(w.id.clone());

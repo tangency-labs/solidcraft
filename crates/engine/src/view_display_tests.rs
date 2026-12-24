@@ -147,6 +147,26 @@ fn hiding_construction_geometry_keeps_ordinary_curves_centerlines_and_projected_
     assert!(!sketch_curve_visible(&sk, sk.curves.len()));
 }
 
+/// A construction 3D curve is dashed in the construction colour, and Construction Geometries hides
+/// it; other 3D curves stay as they were.
+#[test]
+fn construction_3d_curves_are_dashed_and_follow_construction_geometries() {
+    use solidcraft_sketch::WireSpace;
+    let mut sk = Sketch::new();
+    for z in [0., 1.] {
+        sk.add_drawn_wire_in(&[Vec3::new(0., 0., z), Vec3::new(9., 0., z)], WireSpace::Component).unwrap();
+    }
+    sk.wires[1].construction = true;
+    let drawn = |sk: &Sketch, active| -> Vec<(Rgb, bool)> {
+        sketch_lines_with_sampler(sk, &Plane::XY, active, &[], |_, _, _| Vec::new()).into_iter().map(|l| (l.1, l.2)).collect()
+    };
+    assert_eq!(drawn(&sk, true), [(colors::SKETCH, false), (colors::SKETCH_CONSTRUCTION, true)]);
+    assert_eq!(drawn(&sk, false), [(colors::SKETCH_DONE, false), (colors::SKETCH_CONSTRUCTION, true)]);
+    sk.view.hide_construction = true;
+    assert_eq!(drawn(&sk, true), [(colors::SKETCH, false)]);
+    assert!(sketch_wire_visible(&sk, &sk.wires[0]) && !sketch_wire_visible(&sk, &sk.wires[1]));
+}
+
 #[test]
 fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_sides() {
     let mut sk = Sketch::new();

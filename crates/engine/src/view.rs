@@ -1050,17 +1050,18 @@ fn sketch_lines_in(
         }
     }
     // 3D curves are in world coordinates already.
-    let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| sketch_wire_visible(sk, w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
+        } else if w.construction {
+            p.sketch_construction
         } else if active {
             p.sketch
         } else {
             done
         };
-        out.push((w.pts.clone(), col, false));
+        out.push((w.pts.clone(), col, w.construction));
     }
     out
 }
@@ -1077,6 +1078,16 @@ fn sketch_lines_in(
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
     curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// Should 3D curve `w` be drawn and picked? [`sketch_curve_visible`]'s answer for curves in space:
+/// an included one goes with Projected Geometries and its link, a drawn construction one with
+/// Construction Geometries. Brush strokes are drawn apart, so never here.
+pub fn sketch_wire_visible(sk: &Sketch, w: &solidcraft_sketch::Wire) -> bool {
+    if w.ink_diameter.is_some() || w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden) {
+        return false;
+    }
+    if w.fit.is_empty() { !sk.view.hide_projected } else { !(w.construction && sk.view.hide_construction) }
 }
 
 /// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found

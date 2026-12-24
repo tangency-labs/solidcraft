@@ -1835,6 +1835,18 @@ pub(crate) fn paint_sketch_path(points: &[cad_values::Vec3], mode: u8, phase: f6
     }
 }
 
+/// A 3D curve over the scene, dashed where the scene dashes it.
+pub(crate) fn paint_wire(w: &solidcraft_engine::sketch::Wire, ppp: f32, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
+    if !w.construction {
+        return paint_sketch_path(&w.pts, 0, 0.0, painter, proj, stroke);
+    }
+    for (a, b) in crate::sketch_display::wire_segments(&w.pts, true, proj, ppp) {
+        if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+            painter.line_segment([a, b], stroke);
+        }
+    }
+}
+
 pub(crate) fn paint_curve(
     sketch: &solidcraft_engine::sketch::Sketch,
     index: usize,
@@ -2334,7 +2346,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             // A 3D wire and a point on one live in space, not on the sketch plane: drawn here
             // only, so the pick numbers (which do not place them) stay as they are.
             if let Some(w) = ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)) {
-                paint_sketch_path(&w.pts, 0, 0.0, painter, proj, curve_stroke);
+                paint_wire(w, app.viewport.pixels_per_point(), painter, proj, curve_stroke);
                 continue;
             }
             if let Some(sp) = ss.sketch.wire_point(id).and_then(|p| ss.sketch.wire_point_at(&p)).and_then(|p| proj.to_screen(p)) {

@@ -133,19 +133,42 @@ pub fn set_mode(app: &mut SolveApp, m: u8) {
     app.set_tool_hint(hint);
 }
 
-/// X / the toolbar's Construction: convert the selected curves, or with nothing selected
-/// switch construction mode on or off.
-pub fn toggle_construction(app: &mut SolveApp) {
-    let curves = selected_curves(app);
-    // Selected points switch too (#18448); the origin is the sketch's own and stays as it is.
+/// The selected points Normal / Construction switches (#18448), by the ids the command takes. The
+/// origin is the sketch's own and stays as it is. A 3D point counts, selected as a sketch point or
+/// clicked with no tool; the end of a 3D curve does not, as the curve is what switches.
+pub(crate) fn switchable_points(app: &SolveApp) -> Vec<String> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
+    let sk = &ss.sketch;
+    let lone = |wire: &str| sk.wire_index(wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.pts.len() == 1);
     let points: Vec<String> = app
         .session
         .selection
         .iter()
         .filter_map(|sel| crate::sketch_modify_ui::point_id(&app.session, sel))
         .filter(|id| *id != "origin")
+        .filter_map(|id| match id.rsplit_once(':') {
+            Some((wire, _)) if sk.point_index(id).is_none() && sk.wire_index(wire).is_some() => lone(wire).then_some(wire),
+            _ => Some(id),
+        })
         .map(str::to_string)
         .collect();
+    if points.is_empty()
+        && app.tool.is_none()
+        && selected_curves(app).is_empty()
+        && let Some((wire, ..)) = crate::sketch3d::selected(app)
+        && lone(&wire)
+    {
+        return vec![wire];
+    }
+    points
+}
+
+/// X / the toolbar's Construction: convert the selected curves, or with nothing selected
+/// switch construction mode on or off.
+pub fn toggle_construction(app: &mut SolveApp) {
+    let curves = selected_curves(app);
+    let points = switchable_points(app);
     if curves.is_empty() && points.is_empty() && app.session.active_sketch.is_none() {
         app.set_status("Construction mode is for drawing in a sketch: edit a sketch first", false);
     } else if curves.is_empty() && points.is_empty() {
@@ -176,6 +199,12 @@ fn takes_drawing_line_type(id: &str) -> bool {
                 | "sketch.spun_profile"
                 | "sketch.isoparametric_curve"
                 | "sketch.fit_curves_to_section"
+                // The 3D drawing commands are on no panel of the ribbon.
+                | "sketch.line3d"
+                | "sketch.arc3d"
+                | "sketch.spline3d"
+                | "sketch.spline3d.control_point"
+                | "sketch.blend_curve3d"
         )
 }
 
@@ -270,6 +299,10 @@ fn selected_linetypes(app: &SolveApp) -> [bool; 4] {
     }
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return types };
+    let sk = &ss.sketch;
+    for w in curves.iter().filter(|id| sk.curve_index(id).is_none()).filter_map(|id| sk.wires.get(sk.wire_index(id)?)) {
+        types[usize::from(w.construction)] = true;
+    }
     for c in curves.iter().filter_map(|id| ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i))) {
         let k = if c.infinite {
             3
@@ -1573,6 +1606,11 @@ mod tests {
             "sketch.spun_profile",
             "sketch.isoparametric_curve",
             "sketch.fit_curves_to_section",
+            "sketch.line3d",
+            "sketch.arc3d",
+            "sketch.spline3d",
+            "sketch.spline3d.control_point",
+            "sketch.blend_curve3d",
         ] {
             assert!(takes_drawing_line_type(id), "{id}");
         }

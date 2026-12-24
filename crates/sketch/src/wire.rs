@@ -87,6 +87,10 @@ pub struct Wire {
     /// Custom brush stroke sRGB color. The theme supplies the color when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ink_color: Option<[u8; 3]>,
+    /// Reference geometry: constraints use it, but features that gather a sketch's 3D curves
+    /// themselves (a path, a frame, a closed loop) leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub construction: bool,
     /// Drawn in a 3D sketch as an exact circular arc: the analytic curve, whose `fit` points
     /// are its three defining points (start, through, end) and whose `pts` are its samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,12 +516,13 @@ impl Sketch {
         }
         let ws = clean_wires(wires)?;
         self.wire_budget(Some(id), ws.len(), ws.iter().map(Vec::len).sum())?;
-        let old: Vec<String> = self.link_wires(id).iter().filter_map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
+        let old: Vec<(String, bool)> =
+            self.link_wires(id).iter().filter_map(|i| self.wires.get(*i).map(|w| (w.id.clone(), w.construction))).collect();
         self.wires.retain(|w| w.link.as_deref() != Some(id));
         for (k, pts) in ws.into_iter().enumerate() {
-            let wid = match old.get(k) {
+            let (wid, construction) = match old.get(k) {
                 Some(o) => o.clone(),
-                None => self.fresh(if pts.len() == 1 { "q" } else { "w" })?,
+                None => (self.fresh(if pts.len() == 1 { "q" } else { "w" })?, false),
             };
             self.wires.push(Wire {
                 id: wid,
@@ -527,6 +532,7 @@ impl Sketch {
                 fit: Vec::new(),
                 ink_diameter: None,
                 ink_color: None,
+                construction,
                 arc: None,
                 control: None,
                 exact: Vec::new(),
@@ -569,6 +575,7 @@ impl Sketch {
             fit: fit.to_vec(),
             ink_diameter: None,
             ink_color: None,
+            construction: false,
             arc: None,
             control: None,
             exact: Vec::new(),
@@ -601,6 +608,7 @@ impl Sketch {
             fit: fit.to_vec(),
             ink_diameter: None,
             ink_color: None,
+            construction: false,
             arc: Some(arc),
             control: None,
             exact: Vec::new(),
@@ -623,6 +631,7 @@ impl Sketch {
             fit: ctrl.to_vec(),
             ink_diameter: None,
             ink_color: None,
+            construction: false,
             arc: None,
             control: Some(WireControl { degree }),
             exact: Vec::new(),
