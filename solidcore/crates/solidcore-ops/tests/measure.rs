@@ -79,6 +79,65 @@ fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
     }
 }
 
+/// #33013: a ring 30000 across cut out of a cone base, 0.001 and 0.00002 wide, has the same
+/// volume and centroid turned off its axis as on it. Measured along z, a turned ring's face
+/// volumes are its extent times its area and cancel to its volume: 5% of it was lost, and a
+/// thinner ring could not be measured (a negative volume).
+#[test]
+fn a_thin_ring_measures_the_same_turned_off_its_axis() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cone, BooleanOp};
+    all_fixes();
+    let turns: [[[f64; 3]; 3]; 3] = [
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[1.0, 0.0, 0.0], [0.0, 0.6, -0.8], [0.0, 0.8, 0.6]],
+        [
+            [0.6, -0.224, 0.768],
+            [0.8, 0.168, -0.576],
+            [0.0, 0.96, 0.28],
+        ],
+    ];
+    for d in [0.001, 0.00002] {
+        // pi times the integral of (30000 - 3z/4)^2 - r^2 for z up to 4d/3, r = 30000 - d: with
+        // s = d - 3z/4 the integrand is s (2r + s), whose integral is 4 r d^2 / 3 + 4 d^3 / 9
+        let r = 30000.0 - d;
+        let exact = PI * (4.0 * r * d * d / 3.0 + 4.0 * d * d * d / 9.0);
+        let mut on_axis = None;
+        for rows in turns {
+            let cone = make_cone([0.0, 0.0, 0.0], 30000.0, 0.0, 40000.0).unwrap();
+            let cut = make_cylinder([0.0, 0.0, -10000.0], r, 60000.0).unwrap();
+            let ring = boolean(cone, cut, BooleanOp::Subtract).unwrap().unwrap();
+            let [a, b, c] = rows;
+            ring.transform(&[
+                [a[0], a[1], a[2], 0.0],
+                [b[0], b[1], b[2], 0.0],
+                [c[0], c[1], c[2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let m = ring
+                .mass_properties(1e-8)
+                .unwrap_or_else(|e| panic!("d {d} turned {rows:?}: {e:?}"));
+            // (relative to the volume itself: `near` floors its scale at 1, which for the
+            // smaller ring, 5e-5, would let a percent through)
+            assert!(
+                (m.volume - exact).abs() <= 1e-6 * exact,
+                "d {d} turned {rows:?}: volume {} where it is {exact}",
+                m.volume
+            );
+            // the centroid's height along the axis, z's image `c` (across the ring its place
+            // is the small difference of points 30000 apart, as far off on the axis)
+            let height = m.centroid[0] * c[0] + m.centroid[1] * c[1] + m.centroid[2] * c[2];
+            let &mut on = on_axis.get_or_insert(height);
+            assert!(
+                (height - on).abs() <= 1e-3 * on,
+                "d {d} turned {rows:?}: centroid {:?}, {height} up the axis where it is {on}",
+                m.centroid
+            );
+        }
+    }
+}
+
 #[test]
 fn a_box_mass_properties_are_its_closed_form() {
     all_fixes();
@@ -2782,4 +2841,71 @@ fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
     );
     assert!((q[0] - 5.0).abs() < 1e-6 && q[1].abs() < 1e-6, "{q:?}");
     assert_eq!(c.counts().unwrap(), [3, 3, 2]);
+}
+
+/// Whether each face's normals turn past an angle from a pull (`Body::normals_past`, #35612) on
+/// a 40 × 30 × 20 block with a Ø6 hole through its middle along z, pulled along +z, past a
+/// quarter turn and 0.01°: the bottom faces back against the pull everywhere, so a point of it is
+/// found, off the hole (its box's centre is in the hole); the top, the sides and the hole's wall
+/// are nowhere past it. A direction stored as small as 1e-160 is the same direction. A face the
+/// body doesn't have, a direction of no length or not finite, and an angle past a half turn are
+/// refused.
+#[test]
+fn normals_past_an_angle_on_a_holed_block() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::face_surface::Analytic;
+    use solidcore_ops::pull_side::NormalPast;
+    all_fixes();
+    let block = make_box([-20.0, -15.0, -10.0], [40.0, 30.0, 20.0]).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -15.0], 3.0, 30.0).unwrap();
+    let b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces: Vec<usize> = (0..surfaces.len()).collect();
+    let angle = PI / 2.0 + 0.01 * PI / 180.0;
+    let past = b
+        .normals_past(&order, &faces, [0.0, 0.0, 1.0], angle)
+        .unwrap()
+        .faces;
+    assert_eq!(past.len(), faces.len());
+    let mut bottoms = 0;
+    for (s, p) in surfaces.iter().zip(&past) {
+        match s {
+            Some(Analytic::Plane { normal, .. }) if normal[2] < -0.99 => {
+                bottoms += 1;
+                let Some(NormalPast::Somewhere { point }) = p else {
+                    panic!("the bottom: {p:?}")
+                };
+                let off_axis = point[0] * point[0] + point[1] * point[1];
+                assert!(
+                    (point[2] + 10.0).abs() < 1e-9 && off_axis > 9.0,
+                    "{point:?}"
+                );
+            }
+            Some(Analytic::Plane { .. } | Analytic::Cylinder { .. }) => {
+                assert_eq!(*p, Some(NormalPast::Nowhere), "{s:?}");
+            }
+            other => panic!("a face neither plane nor cylinder: {other:?}"),
+        }
+    }
+    assert_eq!(bottoms, 1, "{surfaces:?}");
+    let tiny = b
+        .normals_past(&order, &faces, [0.0, 0.0, 1e-160], angle)
+        .unwrap()
+        .faces;
+    let kind = |p: &Option<NormalPast>| p.map(|p| matches!(p, NormalPast::Somewhere { .. }));
+    assert_eq!(
+        tiny.iter().map(kind).collect::<Vec<_>>(),
+        past.iter().map(kind).collect::<Vec<_>>()
+    );
+    assert!(b
+        .normals_past(&order, &[faces.len()], [0.0, 0.0, 1.0], angle)
+        .is_err());
+    assert!(b.normals_past(&order, &faces, [0.0; 3], angle).is_err());
+    assert!(b
+        .normals_past(&order, &faces, [f64::NAN, 0.0, 1.0], angle)
+        .is_err());
+    assert!(b
+        .normals_past(&order, &faces, [0.0, 0.0, 1.0], 4.0)
+        .is_err());
 }

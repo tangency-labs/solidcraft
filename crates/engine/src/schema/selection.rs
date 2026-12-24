@@ -80,7 +80,7 @@ impl JsonSchema for SelectionItem {
             "properties": {
                 "kind": {"description": "What the item is; the same as `type`.", "enum": kinds},
                 "type": {"description": "What the item is, as `select.set` names it.", "enum": kinds},
-                "surface": {"description": "A face's surface: its type and the figures that go with it.", "type": "object"},
+                "surface": {"description": "A face's surface: its type and the figures that go with it. A torus's `major_radius` is more than 0, less than its `minor_radius` on a barrel's lemon-shaped side.", "type": "object"},
                 "feature": {"description": "A body's feature: {id, name}.", "type": "object"},
                 "visible": {"description": "Whether a body or joint origin is shown.", "type": "boolean"},
                 "component": {"description": "The component, {id, name}, of an item in an assembly.", "type": "object"},

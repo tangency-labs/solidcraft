@@ -87,6 +87,10 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::dialogs_frame::remove_picked(app) {
         return;
     }
+    // A selected weld (its bead clicked in the view, or its row in the Welds folder) goes whole.
+    if crate::browser::delete_selected_weld(app) {
+        return;
+    }
     if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
@@ -105,9 +109,13 @@ pub fn delete_selection(app: &mut SolveApp) {
     request(app, params);
 }
 
-/// Whether Delete has nothing to act on: nothing selected, and no joint open in Edit Joint.
+/// Whether Delete has nothing to act on: nothing selected, no weld selected, and no joint open in
+/// Edit Joint.
 pub fn nothing_to_delete(app: &SolveApp) -> bool {
-    is_empty(&selection_params(app)) && edited_joint(app).is_none() && app.viewport.notes.selected.is_none()
+    is_empty(&selection_params(app))
+        && edited_joint(app).is_none()
+        && app.viewport.notes.selected.is_none()
+        && crate::browser::weld_to_delete(app).is_none()
 }
 
 /// The joint the open Edit Joint dialog edits.
