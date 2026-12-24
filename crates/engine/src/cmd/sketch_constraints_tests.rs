@@ -4107,6 +4107,144 @@ fn detach_and_unlink_refuse_a_closed_groups_member() {
     assert!(why.contains("part of group Plate"), "{why}");
 }
 
+/// Sketch groups can contain text (#34470): text-only and mixed groups move, rotate, drag, scale,
+/// copy/paste, undo/redo, and save/reopen as one unit while keeping the text editable.
+#[test]
+fn a_sketch_group_can_contain_text_and_move_turn_scale_and_drag_as_one() {
+    let mut s = new_sketch();
+    let txt = run(&mut s, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": 10}));
+    let text_curves = ids(&txt["curves"]);
+    assert!(text_curves.len() > 2);
+
+    // Exact #34470 repro: pass only two curves of the text; the whole text link joins.
+    let made = run(&mut s, "sketch.group.make", json!({"curves": [&text_curves[0], &text_curves[1]], "name": "Label"}));
+    assert_eq!(sketch(&s).groups[0].curves.len(), text_curves.len(), "{made}");
+    assert_eq!(sketch(&s).groups[0].texts.len(), 1);
+
+    // Move and rotate as a unit.
+    let moved = run(&mut s, "sketch.move", json!({"entities": [&text_curves[0]], "translate": [20, 10], "angle": 30}));
+    assert!(moved["sketch"]["solved"].as_bool().unwrap(), "{moved}");
+    {
+        let sk = sketch(&s);
+        let solidcraft_sketch::LinkSource::Text { at, height, angle, .. } = &sk.links[0].source else { panic!("text link") };
+        assert!(at.dist(Vec2::new(20.0, 10.0)) < 1e-4, "moved text anchor: {at:?}");
+        assert!((height - 10.0).abs() < 1e-6, "fixed group keeps height: {height}");
+        assert!((angle.to_degrees() - 30.0).abs() < 1e-4, "turned 30 deg: {}", angle.to_degrees());
+    }
+
+    // Dragging a text curve inside a closed group moves the whole group through the solver.
+    let before = at(&s, &format!("{}.start", text_curves[0]));
+    run(&mut s, "sketch.drag", json!({"entity": text_curves[0], "from": [before.x, before.y], "to": [before.x + 5.0, before.y - 3.0]}));
+    let after = at(&s, &format!("{}.start", text_curves[0]));
+    assert!(after.dist(before + Vec2::new(5.0, -3.0)) < 1e-2, "drag moved closed text group: {before:?} -> {after:?}");
+
+    // Mixed group (rectangle + text, free scale): transform/scale resize text height with geometry,
+    // copy/paste and move-copy preserve independent groups with editable text, and save/reopen holds.
+    let mut s = new_sketch();
+    let rect = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, -4], "p1": [26, 14]}))["curves"]);
+    let txt = run(&mut s, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": 10}));
+    let t_curves = ids(&txt["curves"]);
+    let mut members = rect.clone();
+    members.push(t_curves[0].clone());
+    run(&mut s, "sketch.group.make", json!({"curves": members, "scale": "free", "name": "Badge"}));
+
+    let scaled = run(&mut s, "sketch.transform", json!({"entities": [&rect[0]], "factor": 1.5, "center": [0, 0]}));
+    assert!(scaled["sketch"]["solved"].as_bool().unwrap(), "{scaled}");
+    let solidcraft_sketch::LinkSource::Text { height, .. } = &sketch(&s).links[0].source else { panic!("text link") };
+    assert!((height - 15.0).abs() < 1e-4, "transform scaled text height: {height}");
+
+    let stretched = refused(&mut s, "sketch.transform", json!({"entities": [&rect[0]], "scale_x": 2.0, "scale_y": 1.0}));
+    assert!(stretched.contains("evenly"), "{stretched}");
+
+    let rescaled = run(&mut s, "sketch.scale", json!({"entities": [&t_curves[0]], "base": [0, 0], "factor": 2.0}));
+    assert!(rescaled["sketch"]["solved"].as_bool().unwrap(), "{rescaled}");
+    let solidcraft_sketch::LinkSource::Text { height, .. } = &sketch(&s).links[0].source else { panic!("text link") };
+    assert!((height - 30.0).abs() < 1e-4, "scale doubled text height: {height}");
+
+    // Copy/paste whole group with text.
+    let all_members = sketch(&s).groups[0].curves.clone();
+    run(&mut s, "sketch.copy", json!({"entities": all_members}));
+    let pasted = run(&mut s, "sketch.paste", json!({"at": [100, 0]}));
+    assert!(pasted["sketch"]["solved"].as_bool().unwrap(), "{pasted}");
+    assert_eq!(sketch(&s).groups.len(), 2, "pasted whole text group stays a group");
+    assert_eq!(sketch(&s).links.len(), 2, "pasted group owns an independent text link");
+    assert_eq!(sketch(&s).groups[1].texts.len(), 1);
+
+    // Move with copy on whole group.
+    run(&mut s, "sketch.move", json!({"entities": all_members, "translate": [0, -80], "copy": true}));
+    assert_eq!(sketch(&s).groups.len(), 3, "move-copy of whole text group makes a group");
+    assert_eq!(sketch(&s).links.len(), 3);
+
+    // Save/open round-trip and undo/redo.
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    reopened.refresh();
+    let sid = s.active_sketch.unwrap();
+    let state = reopened.model.state();
+    let back = state.sketch(sid).unwrap();
+    assert_eq!(back.sketch.groups, sketch(&s).groups);
+    assert!(back.sketch.validate_groups().is_ok());
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s).groups.len(), 2);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(sketch(&s).groups.len(), 3);
+}
+
+/// Direct text edits and Explode Text are refused while a group is closed (and outside an open
+/// group), allowed inside Edit Group Contents, and parametric text words update in place at the
+/// closed group's moved pose.
+#[test]
+fn grouped_text_refuses_direct_edits_while_closed_and_allows_them_when_open() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "tag", "unit": "text", "expression": "AB"}));
+    let txt = run(&mut s, "sketch.text", json!({"at": [0, 0], "text_expression": "tag", "height": 10}));
+    let link = txt["link"].as_str().unwrap().to_string();
+    let curve = ids(&txt["curves"])[0].clone();
+    let outside = run(&mut s, "sketch.text", json!({"at": [60, 0], "text": "OUT", "height": 10}));
+    let outside_link = outside["link"].as_str().unwrap().to_string();
+
+    let made = run(&mut s, "sketch.group.make", json!({"curves": [&curve], "name": "Stamp"}));
+    let group = made["group"].as_str().unwrap().to_string();
+
+    // Closed group refuses direct edit_text and break_link.
+    let why = refused(&mut s, "sketch.edit_text", json!({"link": &link, "text": "NO"}));
+    assert!(why.contains("Edit Group Contents"), "{why}");
+    let why = refused(&mut s, "sketch.break_link", json!({"link": &link}));
+    assert!(why.contains("Edit Group Contents"), "{why}");
+
+    // Move closed group, then update the parameter driving its text words: outlines rebuild at the
+    // moved pose and stay tracked in the closed group.
+    run(&mut s, "sketch.move", json!({"entities": [&curve], "translate": [25, 15], "angle": 45}));
+    run(&mut s, "parameters.change", json!({"name": "tag", "expression": "XY"}));
+    {
+        let sk = sketch(&s);
+        let solidcraft_sketch::LinkSource::Text { text, at, angle, .. } = &sk.link(&link).unwrap().source else { panic!("text") };
+        assert_eq!(text, "XY");
+        assert!(at.dist(Vec2::new(25.0, 15.0)) < 1e-4, "parametric update kept moved anchor: {at:?}");
+        assert!((angle.to_degrees() - 45.0).abs() < 1e-4, "parametric update kept angle: {}", angle.to_degrees());
+        assert!(sk.validate_groups().is_ok());
+    }
+
+    // Open group: editing the group's text succeeds, editing outside text is refused, and closing
+    // recaptures the edited text so subsequent moves carry it cleanly.
+    run(&mut s, "sketch.group.open", json!({"group": &group}));
+    let why = refused(&mut s, "sketch.edit_text", json!({"link": &outside_link, "text": "NO"}));
+    assert!(why.contains("outside"), "{why}");
+    let why = refused(&mut s, "sketch.break_link", json!({"link": &outside_link}));
+    assert!(why.contains("outside"), "{why}");
+    run(&mut s, "sketch.edit_text", json!({"link": &link, "text": "OK"}));
+    run(&mut s, "sketch.group.close", json!({}));
+    assert_eq!(sketch(&s).groups[0].texts.len(), 1);
+    let any_curve = sketch(&s).groups[0].curves[0].clone();
+    let moved = run(&mut s, "sketch.move", json!({"entities": [&any_curve], "translate": [10, 0]}));
+    assert!(moved["sketch"]["solved"].as_bool().unwrap(), "{moved}");
+    let sk = sketch(&s);
+    let solidcraft_sketch::LinkSource::Text { text, at, .. } = &sk.link(&link).unwrap().source else { panic!("text") };
+    assert_eq!(text, "OK");
+    assert!(at.dist(Vec2::new(35.0, 15.0)) < 1e-4, "closed edited text moved cleanly: {at:?}");
+}
+
 #[test]
 fn detach_point_uses_real_curve_arc_length_and_propagates_mirror_symmetry() {
     let mut s = new_sketch();
