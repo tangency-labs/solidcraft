@@ -793,7 +793,7 @@ fn unwatched(
 /// Not the fork's: a tube's faces that can cut a round over its foot, and the mouths of the holes
 /// in them: from `walls` (at its foot on `support`) over its shoulders and its top, stopping at
 /// each hole (an inner loop whose edges are all sharp and convex), given as the face it opens in
-/// and its edges. `walls` alone where the feature is more than [`MOST_FEATURE_FACES`] faces, or
+/// and its edges. `walls` alone where the feature has more than [`MOST_FEATURE_FACES`] besides them, or
 /// runs on into a face of `rolled_on` otherwise than through a hole (a pillar up to a ceiling).
 #[allow(clippy::type_complexity)] // faces, and each mouth as a face and its edges
 fn tube_faces(
@@ -824,7 +824,7 @@ fn tube_faces(
                 if other == support || found.contains(&other) {
                     continue;
                 }
-                if rolled_on.contains(&other) || found.len() >= MOST_FEATURE_FACES {
+                if rolled_on.contains(&other) || found.len() >= walls.len() + MOST_FEATURE_FACES {
                     return Ok((walls.to_vec(), Vec::new()));
                 }
                 found.push(other);

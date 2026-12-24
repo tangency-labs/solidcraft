@@ -33567,16 +33567,34 @@ fn a_round_beside_a_tube_never_drops_a_closed_boss_or_a_blind_hole() {
     all_fixes();
     let boss = |x, r, height| (make_cylinder([x, 10.0, 0.0], r, height).unwrap(), Union);
     let hole = |x, from, r| (make_cylinder([x, 10.0, from], r, 5.0).unwrap(), Subtract);
+    // as the round boss of part 2, but a prism of 72 sides
+    let many_sided = || {
+        let at = |i: u32| {
+            let a = f64::from(i % 72) * PI / 36.0;
+            [1.7 + 1.1 * det::cos(a), 10.0 + 1.1 * det::sin(a), 0.0]
+        };
+        let profile: Vec<Curve> = (0..72)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let prism = extrude(&profile, up, 0.7, 0.0, DraftCorner::default(), true).unwrap();
+        (prism, Union)
+    };
     for (part, probe, side) in [
         (0, [3.0, 10.0, 11.0], Inside),
         (1, [3.0, 10.0, -2.0], Outside),
         (2, [1.7, 10.0, 0.5], Outside),
+        (3, [1.7, 10.0, 0.5], Outside),
     ] {
         for setbacks in [false, true] {
             let tools = match part {
                 0 => vec![boss(3.0, 1.0, 12.0)],
                 1 => vec![hole(3.0, -3.0, 1.0)],
-                _ => vec![boss(1.7, 1.1, 0.7), hole(1.7, 0.25, 0.45)],
+                2 => vec![boss(1.7, 1.1, 0.7), hole(1.7, 0.25, 0.45)],
+                _ => vec![many_sided(), hole(1.7, 0.25, 0.45)],
             };
             let mut b = wall_and_tube(3.0, 12.0, false);
             for (tool, op) in tools {
