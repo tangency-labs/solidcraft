@@ -1028,8 +1028,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                     let (p0, p1) = s.line(o);
                     poly.iter().map(|q| line_dist(*q, p0, p1)).collect()
                 } else if s.is_freeform(o) {
-                    let other = s.poly(o);
-                    poly.iter().map(|q| crate::curves::polyline_signed_dist(&other, *q)).collect()
+                    crate::curves::polyline_signed_dists(&s.poly(o), &poly)
                 } else {
                     let (cc, r) = s.round(o);
                     poly.iter().map(|q| q.dist(cc) - r).collect()
