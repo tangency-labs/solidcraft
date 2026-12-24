@@ -406,16 +406,21 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         let kind = picks.and_then(|(a, b)| pair(app, d, a, b, draft.frame_axis)).map(|(r, _)| r);
         let frame = picks.is_some_and(|(a, b)| is_frame(a) || is_frame(b));
         let oriented = matches!(kind, Some(Reference::Line(..) | Reference::Plane(..)));
+        let (mut axis, mut flip) = (draft.frame_axis, draft.flip && oriented);
+        let shown = (axis, flip);
+        if frame
+            && oriented
+            && let Some(r) = kind
+        {
+            let choices = if matches!(r, Reference::Plane(..)) { ["UV", "VW", "WU"] } else { ["W", "U", "V"] };
+            render(host, [Field::segments("frame_axis", label(r), &mut axis, &choices, &[])]);
+        }
+        render(host, [Field::toggle("flip", "Flip", &mut flip).enabled(oriented)]);
+        if (axis, flip) != shown {
+            crate::dialog_drag_undo::before_change(d);
+        }
         if let Some(draft) = d.align_matches.as_deref_mut() {
-            if frame
-                && oriented
-                && let Some(r) = kind
-            {
-                let choices = if matches!(r, Reference::Plane(..)) { ["UV", "VW", "WU"] } else { ["W", "U", "V"] };
-                render(host, [Field::segments("frame_axis", label(r), &mut draft.frame_axis, &choices, &[])]);
-            }
-            draft.flip &= oriented;
-            render(host, [Field::toggle("flip", "Flip", &mut draft.flip).enabled(oriented)]);
+            (draft.frame_axis, draft.flip) = (axis, flip);
         }
     } else if kept && !has_from && !has_to && !stale {
         let mut replacement = None;
@@ -432,10 +437,11 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
                 replacement = reversed;
             }
         }
-        if let Some(kept) = replacement
-            && let Some(draft) = d.align_matches.as_deref_mut()
-        {
-            draft.kept = kept;
+        if let Some(kept) = replacement {
+            crate::dialog_drag_undo::before_change(d);
+            if let Some(draft) = d.align_matches.as_deref_mut() {
+                draft.kept = kept;
+            }
         }
     }
     let Some(draft) = d.align_matches.as_deref() else { return false };
@@ -472,6 +478,7 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         );
     }
     if (add && next.is_some()) || undo || clear {
+        crate::dialog_drag_undo::before_change(d);
         change(d, app.session.revision, if add { next } else { None }, clear);
     }
     true

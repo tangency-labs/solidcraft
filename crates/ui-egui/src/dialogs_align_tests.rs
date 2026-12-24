@@ -74,6 +74,87 @@ fn cumulative_snap_clears_the_preview_without_changing_the_design() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// The Undo or Redo key while the dialog is open.
+fn undo_key(h: &mut Harness, key: &str) {
+    h.step(&json!({"key": key, "cmd": true})).unwrap();
+    h.frames(4);
+}
+
+/// Ctrl+Z after Keep match took the design's last step instead of the match. It goes back through
+/// the dialog's own steps first, picks included, and only then through the design.
+#[test]
+fn undo_takes_back_a_kept_match_before_the_design() {
+    let mut h = plate_and_peg();
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "body_name": "Extra"})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.align");
+    h.frames(2);
+    let depth = h.app.session.undo.len();
+    let state = |h: &Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        let matches = d.align_matches.as_deref().map(|m| format!("{m:?}"));
+        (matches, d.inputs[1].items.clone(), d.inputs[2].items.clone(), crate::dialogs::preview_commands(&h.app, d).ok())
+    };
+    align_click(&mut h, "Cumulative snap");
+    let empty = state(&h);
+    for rim in [[104., 20., 6.], [49., 20., 10.]] {
+        h.step(&json!({"click": {"world": rim}})).unwrap();
+        h.frames(3);
+    }
+    let picked = state(&h);
+    assert!(picked.1.len() == 1 && picked.2.len() == 1 && picked.3.is_some(), "both rims are picked: {picked:?}");
+    align_click(&mut h, "action:keep_match");
+    let kept = state(&h);
+    assert!(kept.1.is_empty() && kept.3 == picked.3, "the match is kept: {kept:?}");
+
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), picked, "Undo takes back Keep match and the pair is as it was");
+    undo_key(&mut h, "Y");
+    assert_eq!(state(&h), kept, "Redo keeps it again");
+
+    // Flip match, Undo last match and Clear matches are steps of their own.
+    for button in ["flip_kept", "undo_match", "clear_matches"] {
+        align_click(&mut h, &format!("action:{button}"));
+        let after = state(&h);
+        assert_ne!(after, kept, "{button}");
+        undo_key(&mut h, "Z");
+        assert_eq!(state(&h), kept, "{button} goes back");
+        undo_key(&mut h, "Y");
+        assert_eq!(state(&h), after, "{button} again");
+        undo_key(&mut h, "Z");
+    }
+
+    // A click on empty space, a key that types and a choice for the next pair leave the kept match
+    // within reach.
+    h.step(&json!({"click": {"world": [150., -120., 0.]}})).unwrap();
+    h.step(&json!({"text": "q"})).unwrap();
+    h.frames(3);
+    assert_eq!(state(&h), kept);
+    pick_face(&mut h, 1, Vec3::new(100., 20., 0.));
+    pick_face(&mut h, 2, Vec3::new(20., 20., 10.));
+    h.frames(3);
+    let seat = state(&h);
+    align_click(&mut h, "Flip");
+    assert_ne!(state(&h), seat);
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), seat, "the next pair's Flip goes back");
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), picked, "then Keep match");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+
+    // The picks go back one by one, and the design only after the last of them.
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h).1.len() + state(&h).2.len(), 1);
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), empty);
+    assert_eq!(h.app.session.undo.len(), depth);
+    assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 3);
+    undo_key(&mut h, "Z");
+    assert_eq!(h.app.session.undo.len(), depth - 1, "nothing left in the dialog: the design's Undo, as before");
+    assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
+}
+
 #[test]
 fn cumulative_snap_flips_a_kept_origin_axis_without_losing_concentricity() {
     let mut h = plate_and_peg();
