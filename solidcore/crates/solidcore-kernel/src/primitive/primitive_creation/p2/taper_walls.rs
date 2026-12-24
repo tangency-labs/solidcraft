@@ -1900,6 +1900,117 @@ impl Sections<'_> {
         Ok(c2)
     }
 
+    /// (not in the fork, solidcraft#39691) Where on stretch `s` the point `point` of its line or
+    /// circle at `f` lies: `None` past its ends, and at one that is no smooth joint.
+    #[allow(clippy::too_many_arguments)] // the walk's state, read only
+    fn touched(
+        &self,
+        live: &[bool],
+        prev: &[usize],
+        next: &[usize],
+        s: usize,
+        f: f64,
+        point: Point3,
+        tol: f64,
+    ) -> Result<Option<Touched>> {
+        if self.within(s, f, point, tol)? {
+            return Ok(Some(Touched::Inside));
+        }
+        for j in [s, at(next, s)?] {
+            let p = at(&self.ins, j)?;
+            if at_ref(&self.pieces, p)?.kind != PieceKind::Ruling
+                || !at(live, j)?
+                || !at(live, at(prev, j)?)?
+            {
+                continue;
+            }
+            if self
+                .at(p, f)?
+                .is_some_and(|q| q.distance(point) <= 2.0 * tol)
+            {
+                return Ok(Some(Touched::Joint(j)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether stretch `w` is a round that grows as the walls move in.
+    fn grows(&self, w: usize) -> Result<bool> {
+        let wall = self.wall(w)?;
+        Ok(wall.arc && wall.shrink < 0.0)
+    }
+
+    /// (not in the fork, solidcraft#39691) Twice the area the loop of stretch `w` goes about at
+    /// `f`, counterclockwise about the profile's normal, and a point of it; `None` where a
+    /// crossing is missing.
+    fn loop_area(
+        &self,
+        live: &[bool],
+        next: &[usize],
+        w: usize,
+        f: f64,
+    ) -> Result<Option<(f64, Point3)>> {
+        let Some(from) = self.at(at(&self.ins, w)?, f)? else {
+            return Ok(None);
+        };
+        let mut area = 0.0;
+        for (s, &member) in loop_of(live, next, w)?.iter().enumerate() {
+            if !member {
+                continue;
+            }
+            let (mut start, hint) = at(&self.spans, s)?;
+            let (Some(a), Some(b), Some(len)) = (
+                self.at(at(&self.ins, s)?, f)?,
+                self.at(at(&self.outs, s)?, f)?,
+                self.length(s, f, &mut start, hint)?,
+            ) else {
+                return Ok(None);
+            };
+            let wall = self.wall(s)?;
+            area += if wall.arc {
+                let radius = wall.radius - f * wall.shrink;
+                (wall.center - from).cross(b - a).dot(self.n)
+                    + radius * radius * len * wall.axis.dot(self.n)
+            } else {
+                (a - from).cross(b - from).dot(self.n)
+            };
+        }
+        Ok(Some((area, from)))
+    }
+
+    /// (not in the fork, solidcraft#39691) A point of a loop of the far end's section that has
+    /// turned inside out: where a touch went unseen the section runs on through itself, and once
+    /// all of it has it crosses itself no more ([`Self::crosses_itself`]). `inward` is whether the
+    /// walls lean in: then every loop goes about its area the way the profile does, of area
+    /// `profile`. As they lean out one does, and the others are hollows, which go the other way.
+    fn inside_out(
+        &self,
+        live: &[bool],
+        next: &[usize],
+        profile: f64,
+        inward: bool,
+    ) -> Result<Option<Point3>> {
+        let mut seen = vec![false; live.len()];
+        let mut outer = false;
+        for (w, &alive) in live.iter().enumerate() {
+            if !alive || at(&seen, w)? {
+                continue;
+            }
+            for (known, member) in seen.iter_mut().zip(loop_of(live, next, w)?) {
+                *known |= member;
+            }
+            let Some((area, q)) = self.loop_area(live, next, w, 1.0)? else {
+                continue;
+            };
+            let same = area * profile > 0.0;
+            if (inward && !same) || (!inward && same && outer) {
+                return Ok(Some(q));
+            }
+            outer |= same;
+        }
+        Ok(None)
+    }
+
     /// Whether `point`, on stretch `s`'s section at `f`, lies between its crossings with the
     /// stretches beside it, over `tol` from either.
     fn within(&self, s: usize, f: f64, point: Point3, tol: f64) -> Result<bool> {
@@ -2108,6 +2219,22 @@ struct Split {
     meets: bool,
 }
 
+/// Where on a stretch another touches it ([`Sections::touched`]).
+#[derive(Debug, Clone, Copy)]
+enum Touched {
+    /// Between its ends.
+    Inside,
+    /// At the smooth joint this stretch starts from: its own start, or the next one's.
+    Joint(usize),
+}
+
+/// Whether stretch `s` is beside neither stretch of the joint that stretch `j` starts from, and
+/// is neither of them.
+fn apart(prev: &[usize], j: usize, s: usize) -> Result<bool> {
+    let before = at(prev, j)?;
+    Ok(s != j && s != before && at(prev, s)? != j && at(prev, before)? != s)
+}
+
 /// The signed distance of `q` from wall `w`'s section at `f`: a line's along the normal `n x d`
 /// of its direction `d` in the profile's plane, an arc's outward.
 fn across(w: &Wall, f: f64, q: Point3, n: Vec3) -> f64 {
@@ -2147,7 +2274,7 @@ fn round_contact(c: &Wall, s: &Wall, moves: f64, f: f64, n: Vec3) -> Option<(f64
 
 /// (not in the fork, solidcraft#38852) The lowest fraction of the height in `[from, below)` at
 /// which a round that grows as the walls move in touches a stretch of its loop across the
-/// section, between the ends of both ([`round_contact`]).
+/// section, between the ends of both or at a smooth joint there ([`round_contact`]).
 #[allow(clippy::too_many_arguments)] // the walk's state, read only
 fn round_event(
     sections: &Sections<'_>,
@@ -2211,19 +2338,45 @@ fn round_event(
             let Some((_, point)) = round_contact(round, wall, moves, f, n) else {
                 continue;
             };
-            if best.is_none_or(|b| f < b.f)
-                && sections.within(c, f, point, tol)?
-                && sections.within(s, f, point, tol)?
-            {
-                best = Some(Split {
-                    f,
-                    corner: c,
-                    hit: s,
-                    point,
-                    round: Some(tangent_at(round, point)?),
-                    meets: false,
-                });
+            if best.is_some_and(|b| f >= b.f) {
+                continue;
             }
+            let split = |corner, hit, round, meets| Split {
+                f,
+                corner,
+                hit,
+                point,
+                round,
+                meets,
+            };
+            let on_round = sections.touched(live, prev, next, c, f, point, tol)?;
+            let on_wall = sections.touched(live, prev, next, s, f, point, tol)?;
+            best = match (on_round, on_wall) {
+                (Some(Touched::Inside), Some(Touched::Inside)) => {
+                    Some(split(c, s, Some(tangent_at(round, point)?), false))
+                }
+                // (solidcraft#39691) a round drawn in two arcs that touches where they join: the
+                // joint is where the section is cut, as at a corner
+                (Some(Touched::Joint(j)), Some(Touched::Inside))
+                    if sections.grows(j)?
+                        && sections.grows(at(prev, j)?)?
+                        && apart(prev, j, s)? =>
+                {
+                    Some(split(j, s, None, false))
+                }
+                (Some(Touched::Inside), Some(Touched::Joint(j))) if apart(prev, j, c)? => {
+                    Some(split(j, c, None, false))
+                }
+                (Some(Touched::Joint(i)), Some(Touched::Joint(j)))
+                    if sections.grows(i)?
+                        && sections.grows(at(prev, i)?)?
+                        && apart(prev, i, j)?
+                        && apart(prev, i, at(prev, j)?)? =>
+                {
+                    Some(split(i, j, None, true))
+                }
+                _ => best,
+            };
         }
     }
     Ok(best)
@@ -2609,6 +2762,9 @@ fn walls_closing_at_apexes(
         *v.get_mut(i).ok_or_else(|| defect(WALL_INDEX))? = x;
         Ok(())
     };
+    let profile = sections
+        .loop_area(&live, &next, 0, 0.0)?
+        .map(|(area, _)| area);
     // the walls that have ended in their cones' apexes
     let mut ran_out = vec![false; count];
     let mut f_cur = 0.0;
@@ -2934,6 +3090,11 @@ fn walls_closing_at_apexes(
     }
     if let Some(q) = sections.crosses_itself(&live, &prev, tol)? {
         return Ok(refuse(TaperCornerRefusal::WallCloses, q + h));
+    }
+    if let Some(area) = profile.filter(|_| moves != 0.0) {
+        if let Some(q) = sections.inside_out(&live, &next, area, area * moves > 0.0)? {
+            return Ok(refuse(TaperCornerRefusal::WallCloses, q + h));
+        }
     }
     // the pieces still open reach the far end
     for w in 0..sections.wall_of.len() {
