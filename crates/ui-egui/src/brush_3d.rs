@@ -662,6 +662,7 @@ impl InkPickCache {
         session.active_occurrence_path.hash(&mut key);
         session.active_sketch.hash(&mut key);
         session.visibility.hidden_sketches.hash(&mut key);
+        session.visibility.hidden_sketch_copies.hash(&mut key);
         session.visibility.shown_sketches.hash(&mut key);
         session.visibility.hidden_folders.hash(&mut key);
         session.visibility.hidden_occurrences.hash(&mut key);
