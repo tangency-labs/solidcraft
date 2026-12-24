@@ -1600,6 +1600,20 @@ impl FilletCorner {
                     if concave_eus.is_empty() {
                         let mut c = make(FilletCornerKind::ConvexNByN);
                         c.chamfer = is_chamfer_corner; // SetChamfer
+                                                       // Not upstream (#35160): the pinch (#16654) of every edge at the
+                                                       // vertex, as where two creases cross and their faces turn tangent
+                                                       // there: each blend shrinks to the vertex, so on each face its rails
+                                                       // meet at the vertex itself (not where the rails, run on past it,
+                                                       // cross), and the corner has no patch
+                        let mut pinched = !is_chamfer_corner;
+                        for &eu in solver_eus {
+                            if !pinched {
+                                break;
+                            }
+                            pinched =
+                                p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false);
+                        }
+                        c.pinch = pinched;
                         Some(c)
                     } else {
                         Some(make(FilletCornerKind::ConcaveNByN))

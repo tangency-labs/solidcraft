@@ -15585,6 +15585,70 @@ fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
     }
 }
 
+/// Sheets earlier releases saved, which this version builds differently and so keeps as they were
+/// saved: each is still a sheet metal body once the rebuild ends, and after a save and an open,
+/// though a Remove feature takes the rebuilt one away. A Remove the user makes still ends the
+/// sheet with its body. Use Rebuilt Body gives the flat pattern of what this version builds.
+#[test]
+fn a_sheet_kept_as_an_earlier_release_saved_it_is_still_sheet_metal() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let sheets = |s: &Session| s.model.state().surface_sheets.iter().map(|sheet| sheet.body.clone()).collect::<Vec<_>>();
+    for file in ["sheet-slot-under-bend-0.66.0.sc", "sheet-mitred-flange-overhang-0.69.0.sc", "sheet-inside-corner-gap-0.69.1.sc"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": fixtures.join(file).to_string_lossy()}));
+        let before = sheets(&s);
+        assert_eq!(before.len(), 1, "{file}: {before:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said:?}");
+        assert_eq!(sheets(&s), before, "{file}: kept as saved");
+
+        let again = dir.path().join("again.sc").to_string_lossy().into_owned();
+        run(&mut s, "file.save", json!({"path": again}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": again}));
+        assert_eq!(sheets(&s), before, "{file}: opened again");
+
+        run(&mut s, "solid.remove", json!({"bodies": before}));
+        assert!(sheets(&s).is_empty(), "{file}: removed");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "timeline.use_rebuilt", json!({}));
+        assert_eq!(sheets(&s), before, "{file}: as rebuilt");
+        assert!(flat_area(&run(&mut s, "sheet.flat_pattern", json!({"body": before[0]}))) > 0.0, "{file}");
+    }
+}
+
+/// `sheet-converted-keys-0.66.0.sc`, saved by 0.66.0, rebuilds to the same body, so nothing is
+/// kept as saved: its flat pattern, DXF and bend table work as it opens, once the rebuild ends,
+/// and after a save and an open, without Use Rebuilt Body.
+#[test]
+fn a_sheet_an_earlier_release_saved_that_rebuilds_the_same_gives_its_flat_pattern_at_once() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-converted-keys-0.66.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let made = |s: &mut Session, when: &str| {
+        let body = s.model.state().surface_sheets.iter().map(|sheet| sheet.body.clone()).next().unwrap();
+        let area = flat_area(&run(s, "sheet.flat_pattern", json!({"body": body})));
+        assert!(area > 0.0, "{when}: {area}");
+        run(s, "sheet.export_dxf", json!({"body": body, "path": dir.path().join("flat.dxf")}));
+        run(s, "sheet.export_bend_table", json!({"body": body, "path": dir.path().join("bends.csv")}));
+        area
+    };
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let features = s.doc.features.len();
+    let opened = made(&mut s, "opened");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(s.doc.features.len(), features, "no body is kept as saved");
+    assert!(rel(made(&mut s, "rebuilt"), opened) < 1e-9);
+
+    let again = dir.path().join("again.sc");
+    run(&mut s, "file.save", json!({"path": again}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": again}));
+    assert!(rel(made(&mut s, "opened again"), opened) < 1e-9);
+}
+
 /// `sheet.flat_pattern` reports the blank's own length × width (`blank_size_mm`), the
 /// counter-clockwise turn (`blank_angle_deg`, kept to 0.01°) that brings its length horizontal,
 /// and how its axes were chosen (`blank_axes`: `"bends"` or `"min_area"`), while keeping

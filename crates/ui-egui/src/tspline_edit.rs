@@ -2115,6 +2115,59 @@ mod tests {
         assert_eq!(Side::parse("u0"), None);
     }
 
+    /// Four plain clicks round a picked rim mark it four times, whether the preview has shown the
+    /// turns its layout chose by then or not: a click on a turn did nothing, so the marks made
+    /// depended on how fast the preview was (four with a slow one, one with a fast one). A click on
+    /// the mark a turn became adds none.
+    #[test]
+    fn a_click_on_a_turn_of_the_fill_marks_the_rim_there() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.clone(),
+            _ => Vec::new(),
+        };
+        // Which clicks wait for the preview: none, each one alone, all.
+        for waits in [0b0000u32, 0b0001, 0b0010, 0b0100, 0b1000, 0b1111] {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Round", "distance": "10 mm", "name": "Pipe", "body_name": "Pipe"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+            let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+            let at = [(r, r), (-r, r), (-r, -r), (r, -r)];
+            for (k, (x, y)) in at.into_iter().enumerate() {
+                if waits & (1 << k) != 0 {
+                    h.frames_after_preview(12);
+                    assert!(h.app.preview.answer().is_some_and(|a| a.is_ok()), "the preview answered: {:?}", h.app.preview.answer());
+                }
+                if waits == 0b1111 && k > 0 {
+                    // Marked at one point, the layout turns at the other three.
+                    h.step(&json!({"expect": {"shown_handles": ["tspline_fill:turn:0"], "errors": 0}})).unwrap();
+                }
+                h.step(&json!({"click": {"world": [x, y, 10]}})).unwrap();
+                h.frames(2);
+                let m = marks(&h);
+                assert_eq!(m.len(), k + 1, "waits {waits:04b}, click {k}: {m:?}, {:?}", h.app.status);
+                let (p, corner) = m[k];
+                assert!(corner && (p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "marked where clicked: {m:?}");
+            }
+            h.frames_after_preview(12);
+            assert_eq!(marks(&h).len(), 4, "the preview keeps the four marks: {:?}", h.app.status);
+            h.step(&json!({"click": {"world": [r, r, 10]}})).unwrap();
+            h.frames_after_preview(4);
+            assert_eq!(marks(&h).len(), 4, "a click on a mark adds none");
+        }
+    }
+
     /// A fill's rim markers, as a person uses them (marks once went only to a few fixed points, and
     /// could not be moved). In the Opening tool, a round tube's top rim is picked
     /// with one click; a plain click on it again marks the rim where clicked, the edge staying
