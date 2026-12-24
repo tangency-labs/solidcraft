@@ -871,6 +871,34 @@ fn a_centre_read_only_in_the_view_has_no_true_length_and_none_where_the_view_see
     assert!(e.contains("isn't a circle or an arc"), "{e}");
 }
 
+/// The same post and cross hole, measured up from the foot of a pin that is then deleted. The
+/// rim's centre, a circle only in the view, is still found, so a repair of that slot is refused and
+/// changes nothing. The lost slot takes the post's foot (0, 0, 0), and reads 15 - 0 = 15.00 again.
+#[test]
+fn a_centre_read_only_in_the_view_is_not_repaired_while_it_is_found() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [25, 0, 0], "body_name": "Pin", "operation": "new", "name": "Pin"}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    let rim = json!({"centre": [3.0, -(91f64).sqrt(), 15.0]});
+    let up = add(&mut s, view, json!({"linear": {"a": {"centre": [23, 0, 0]}, "b": rim, "direction": "vertical"}}));
+    reads(&up, 15.0, "15.00");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Pin"}));
+    run(&mut s, "drawing.open", drawing);
+    let id = up["dimension"].clone();
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": id}))["status"], "lost");
+    let foot = json!({"corner": {"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}}});
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let kept = json!({"dimension": id, "slot": "b", "pick": foot});
+    let e = s.execute(REPAIR, &kept).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {kept}"));
+    assert!(e.contains("this reference still finds what it names"), "{e}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    reads(&run(&mut s, REPAIR, json!({"dimension": id, "slot": "a", "pick": foot})), 15.0, "15.00");
+}
+
 /// A chain from the box's bottom front corner through the centres of holes at 10, 30 and 60 along
 /// it reads 10, 20 and 30, adding up to its overall 60 within 1e-9, and shows its members' numbers,
 /// not one of its own. Its direction is its one setting. It keeps its rules: its points in order
