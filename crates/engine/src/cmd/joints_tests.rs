@@ -4740,6 +4740,80 @@ fn placement_analysis_preserves_held_loop_constraints_and_diagnostics() {
     assert_eq!(placement.conflicts, full.conflicts);
 }
 
+/// Only the same unheld DOF query can reuse a solve. Editing the sole owner of the
+/// document must invalidate it even if no undo snapshot kept the old document alive.
+#[test]
+fn repeated_dof_solve_respects_the_query_and_a_document_edit() {
+    use solidcraft_doc::joints::{self, Analysis, Held};
+    use solidcraft_doc::progress;
+
+    let mut s = hinged_to_root(1, 1);
+    let free = Held::new();
+    let solve = |s: &Session| super::solution(s, &free, Analysis::DegreesOfFreedom);
+    super::solve_counts::take();
+    let initial = solve(&s);
+    assert_eq!(initial.dof.get(&1), Some(&1));
+    assert_eq!(solve(&s).world, initial.world);
+    assert_eq!(super::solve_counts::take(), (1, 1), "one solve for two identical requests");
+
+    let held = Held::from([((s.doc.assembly.joints[0].id, 0), 0.0)]);
+    super::solution(&s, &held, Analysis::DegreesOfFreedom);
+    assert_eq!(super::solve_counts::take(), (1, 1), "held values need their own solve");
+    assert!(super::solution(&s, &free, Analysis::Placement).dof.is_empty());
+    assert_eq!(super::solve_counts::take(), (1, 0));
+    let cancelled = std::sync::Arc::new(progress::Progress::default());
+    cancelled.cancel();
+    progress::watch(cancelled, || solve(&s));
+    assert_eq!(super::solve_counts::take(), (1, 1), "cancelled work bypasses reuse");
+
+    assert_eq!(solve(&s).world, initial.world);
+    assert_eq!(super::solve_counts::take(), (0, 0), "the unheld result is still available");
+    s.doc_mut().assembly.joints[0].values[0] = FRAC_PI_2;
+    let turned = solve(&s);
+    assert_eq!(super::solve_counts::take(), (1, 1));
+    assert_ne!(turned.world, initial.world);
+    assert_eq!(turned.world, joints::solve(&s.doc, &s.model.state()).world);
+}
+
+/// The same joint id acquires and loses two freedoms across edit, undo and redo.
+/// A model change alone can then make the joint's face origins unavailable.
+#[test]
+fn repeated_dof_solve_follows_undo_redo_and_a_model_change() {
+    use solidcraft_doc::joints::{self, Analysis, Held};
+
+    let mut s = two_cubes();
+    let (a, b) = (occ(&s, "A"), occ(&s, "B"));
+    let sides = json!({"type": "rigid", "a": {"occurrence": a, "face": [5, 5, 10]}, "b": {"occurrence": b, "face": [25, 5, 0]}});
+    let id = run(&mut s, "joint.create", sides)["joint"].clone();
+    let solve = |s: &Session| super::solution(s, &Held::new(), Analysis::DegreesOfFreedom);
+    let check = |s: &Session, expected| {
+        let fresh = joints::solve(&s.doc, &s.model.state());
+        assert!(fresh.errors.is_empty() && fresh.conflicts.is_empty());
+        assert_eq!(fresh.dof.get(&b), Some(&expected));
+        assert_eq!(solve(s).dof, fresh.dof);
+        super::solve_counts::take();
+        let again = solve(s);
+        assert_eq!(super::solve_counts::take(), (0, 0), "unchanged inputs reuse the report");
+        assert_eq!(again.dof, fresh.dof);
+        assert_eq!(again.world, fresh.world);
+    };
+    check(&s, 0);
+    run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+    check(&s, 2);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, 0);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s, 2);
+
+    s.model = Default::default();
+    let missing = joints::solve(&s.doc, &s.model.state());
+    assert!(!missing.errors.is_empty());
+    for _ in 0..2 {
+        assert_eq!(solve(&s).errors, missing.errors);
+    }
+    assert_eq!(super::solve_counts::take(), (2, 2), "failed lookups must not be cached");
+}
+
 /// Ordinary commands publish one complete report; refresh only updates constraint placements.
 /// Counts are deterministic work assertions, not timing thresholds tied to a test machine.
 #[test]

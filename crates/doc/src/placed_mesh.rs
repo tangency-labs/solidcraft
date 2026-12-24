@@ -12,6 +12,32 @@ use solidcraft_kernel::{self as kernel, Body};
 use super::ModelBody;
 
 impl ModelBody {
+    /// Reuse only an already computed display mesh of the same native import.
+    /// Keep this body's exact geometry, names and placement independent.
+    pub(super) fn share_native_display_mesh(&self, previous: &Self) {
+        if self.mesh.get().is_some() || self.mesh_placement.is_some() || self.mirrored_mesh.is_some() {
+            return;
+        }
+        let Some(prior) = previous.mesh.get() else { return };
+        if prior.triangle_count() == 0
+            || previous.body.is_mesh()
+            || self.body.is_mesh()
+            || previous.body.split_lines().is_some()
+            || self.body.split_lines().is_some()
+            || previous.body.has_pending_lazy_record()
+            || self.body.has_pending_lazy_record()
+            || previous.display_tol().to_bits() != self.display_tol().to_bits()
+            || !crate::is_identity(&previous.source_transform)
+            || !crate::is_identity(&self.source_transform)
+        {
+            return;
+        }
+        let (Ok(before), Ok(now)) = (previous.body.try_record(), self.body.try_record()) else { return };
+        if before == now {
+            let _ = self.mesh.set(Arc::clone(prior));
+        }
+    }
+
     /// The immutable definition the browser mesher receives. Its reference tolerance
     /// is `display_tol`, independent of placement and of the viewport's display quality.
     pub fn reference_body(&self) -> &Body {
@@ -85,7 +111,7 @@ impl OldReference {
             };
             // All inputs read by moved(), including per-edge flags and face IDs.
             let Mesh { positions, normals, triangles, tri_face, edges, display_only_edges, seams, smooth_edges, sharp_edges, edge_faces } = new;
-            old.triangles == *triangles
+            old.triangle_indices() == triangles.as_slice()
                 && old.tri_face == *tri_face
                 && old.display_only_edges == *display_only_edges
                 && old.seams == *seams
@@ -106,7 +132,7 @@ impl OldReference {
 pub(super) fn move_workers<'a>(mut references: impl ExactSizeIterator<Item = Option<&'a Mesh>>) -> usize {
     let count = references.len();
     let small = |mesh: &Mesh| {
-        mesh.triangles.len() <= 8192
+        mesh.triangle_count() <= 8192
             && mesh.positions.len() <= 16384
             && mesh.normals.len() <= 16384
             && mesh.edges.len() <= 128
@@ -239,14 +265,6 @@ impl PlacedMesh {
         if let Some(prior) = self.prior.as_ref().and_then(|p| p.lock().ok()?.take())
             && prior.reference.matches(&source)
         {
-            {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| {
-                    if std::env::var_os("SC320_TRACE").is_some() {
-                        solidcraft_geom::note!("ASSY_PATH placed_mesh");
-                    }
-                });
-            }
             return prior.placed;
         }
         Arc::new(self.moved(&source))

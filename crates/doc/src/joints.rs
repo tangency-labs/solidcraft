@@ -2762,14 +2762,6 @@ struct JointFrames {
 /// independent and the left-to-right sum, including the homogeneous row.
 #[inline]
 fn frame_product(a: &Mat, b: &Mat) -> Mat {
-    {
-        static SEEN: std::sync::Once = std::sync::Once::new();
-        SEEN.call_once(|| {
-            if std::env::var_os("SC320_TRACE").is_some() {
-                solidcraft_geom::note!("ASSY_PATH matrix");
-            }
-        });
-    }
     let mut product = [[0.0; 4]; 4];
     for (k, col) in product.iter_mut().enumerate() {
         for (i, value) in col.iter_mut().enumerate() {
@@ -3406,14 +3398,6 @@ fn close_loops_at(
             && let Some(measured) = closed_at_rest(tree, group, around, asm, held, linked, vals, &at_rest)
         {
             pose.scales.push((g, measured));
-            {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| {
-                    if std::env::var_os("SC320_TRACE").is_some() {
-                        solidcraft_geom::note!("ASSY_PATH rest");
-                    }
-                });
-            }
             let _ = work.spend();
             continue;
         }
@@ -4394,14 +4378,6 @@ fn free_motion(
         let peak;
         let mut jac = if let Some((rows, order)) = reuse {
             drop(x0);
-            {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| {
-                    if std::env::var_os("SC320_TRACE").is_some() {
-                        solidcraft_geom::note!("ASSY_PATH reuse_rows");
-                    }
-                });
-            }
             // The largest magnitude is independent of column order. It
             // starts at 1 and ignores NaNs exactly as the dense rank does.
             peak = rows.peak;
@@ -4913,14 +4889,6 @@ impl<'w> ColumnPlan<'w> {
         let n = x.len();
         let mut jac = vec![0.0; m * n];
         let mut trial = x.to_vec();
-        {
-            static SEEN: std::sync::Once = std::sync::Once::new();
-            SEEN.call_once(|| {
-                if std::env::var_os("SC320_TRACE").is_some() {
-                    solidcraft_geom::note!("ASSY_PATH columns");
-                }
-            });
-        }
         for group in &self.groups {
             // Charge the original budget and preserve cancellation checks.
             for _ in 1..group.len() {
@@ -5077,14 +5045,6 @@ fn selected_jacobian(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], a
     const H: f64 = 1e-6;
     let mut trial = x.to_vec();
     let n = x.len();
-    {
-        static SEEN: std::sync::Once = std::sync::Once::new();
-        SEEN.call_once(|| {
-            if std::env::var_os("SC320_TRACE").is_some() {
-                solidcraft_geom::note!("ASSY_PATH selected");
-            }
-        });
-    }
     let mut jac = vec![0.0; 9 * n];
     let mut centre_valid = false;
     for (k, &v) in x.iter().enumerate() {
@@ -5120,14 +5080,6 @@ fn selected_jacobian(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], a
 /// order, divisions and row updates as linalg::rref. Earlier columns and
 /// rows above a pivot are never inspected by the remaining pivot searches.
 fn rank_at_peak(data: &mut [f64], cols: usize, big: f64) -> Option<usize> {
-    {
-        static SEEN: std::sync::Once = std::sync::Once::new();
-        SEEN.call_once(|| {
-            if std::env::var_os("SC320_TRACE").is_some() {
-                solidcraft_geom::note!("ASSY_PATH rank");
-            }
-        });
-    }
     remaining_rank(data, cols, big, 0)
 }
 

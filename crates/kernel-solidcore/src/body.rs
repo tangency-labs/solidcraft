@@ -1201,14 +1201,6 @@ impl Body {
         {
             #[cfg(test)]
             path_counts::BREP_CLONES.with(|c| c.set(c.get() + 1));
-            {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| {
-                    if std::env::var_os("SC320_TRACE").is_some() {
-                        solidcraft_geom::note!("ASSY_PATH shared_brep");
-                    }
-                });
-            }
             return Ok((record.as_ref().clone(), Body::made(Body::bare_shared(record.clone(), None))));
         }
         let record = self.record();

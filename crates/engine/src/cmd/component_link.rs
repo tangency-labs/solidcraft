@@ -2425,9 +2425,6 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
     let nested = if !has_links {
         NestedLinks::None
     } else if omitted {
-        if std::env::var_os("SC320_TRACE").is_some() {
-            solidcraft_geom::note!("ASSY_PATH omitted_scan")
-        }
         NestedLinks::Omitted
     } else {
         NestedLinks::CheckBodies
@@ -2439,7 +2436,7 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
 /// of: each link whose bodies the design keeps in its own file and whose file changed since the
 /// design read it. Update Links takes such a design as it was saved, without going through its
 /// links, so the design that links it says what it is behind on. One level: the nested design
-/// says the same of its own links when it is updated. In the opt-in refresh path, check
+/// says the same of its own links when it is updated. Check
 /// the actual contents of nested native files even on an unchanged stamp. Nested importer
 /// links follow the same consent rule as top-level ones ([`importer_file_refusal_for`]), judged
 /// against the open design (`own`), and are neither read nor hashed until their folder is allowed.
@@ -2457,7 +2454,7 @@ fn stale_nested_links(
     let from = file.to_string_lossy().into_owned();
     let from = Some(from.as_str());
     let mut stale: Vec<PathBuf> = Vec::new();
-    let verify_native = !old_link_reads() && std::env::var_os("SC320_UPDATE").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let verify_native = !old_link_reads();
     // Do not hold file bytes or trust the result beyond this scan. Each
     // access still goes through the per-edge policy and consent checks.
     let mut scanned = std::collections::HashMap::new();
@@ -2482,9 +2479,6 @@ fn stale_nested_links(
                 .entry((nested.clone(), content))
                 .or_insert_with(|| {
                     let bytes = read_link(&nested, from, false).ok()?;
-                    if std::env::var_os("SC320_TRACE").is_some() {
-                        solidcraft_geom::note!("ASSY_PATH verify_kept")
-                    }
                     #[cfg(test)]
                     FILE_HASH_COMPUTED.with(|n| n.set(n.get() + 1));
                     if content { Some(FileDigests::of(&bytes, false).current().to_owned()) } else { Some(DesignLink::file_digest(&bytes)) }
@@ -3634,14 +3628,6 @@ fn design_bodies_with_leaves(
             && !is_cancelled()
             && let Some(filename) = file.file_name().and_then(|s| s.to_str())
         {
-            {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| {
-                    if std::env::var_os("SC320_TRACE").is_some() {
-                        solidcraft_geom::note!("ASSY_PATH shared_leaf");
-                    }
-                });
-            }
             // This sibling has no nested dependencies. Its file identity is
             // nevertheless part of the next complete-graph comparison.
             LinkInputs::observe_shared_leaf(source, bytes);
@@ -6389,9 +6375,6 @@ impl LinkInputs {
             }
             inputs.files.insert(path, (original, Vec::new()));
         }
-        if std::env::var_os("SC320_TRACE").is_some() {
-            solidcraft_geom::note!("ASSY_PATH kept_leaf")
-        }
         Some(value)
     }
 
@@ -6645,7 +6628,6 @@ fn evaluate_nested_jobs(
         || jobs.len() > 64
         || old_link_reads()
         || is_cancelled()
-        || std::env::var_os("SC320_UPDATE").as_deref() != Some(std::ffi::OsStr::new("1"))
         || solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some()
         || jobs.iter().any(|job| job.check_copies || job.step_names.is_some() || job.configuration.is_some() || job.joints)
     {
@@ -6661,9 +6643,6 @@ fn evaluate_nested_jobs(
             .all(|job| matches!(prior.values.get(&job.key),Some(Ok((file,_))) if *file==job.file) && prior.inputs.agrees(job, &policy, &mut reread))
         && !is_cancelled()
     {
-        if std::env::var_os("SC320_TRACE").is_some() {
-            solidcraft_geom::note!("ASSY_PATH exact_graph files={} bytes={}", prior.inputs.files.len(), prior.inputs.total)
-        }
         for (path, warning) in &prior.inputs.notices {
             log::warn!(target:"solidcraft_engine::cmd::file","{path}: {warning}");
         }
@@ -6741,9 +6720,6 @@ fn evaluate_nested_jobs(
         if stored > 8 << 20 {
             return values;
         }
-    }
-    if std::env::var_os("SC320_TRACE").is_some() {
-        solidcraft_geom::note!("ASSY_PATH capture_graph files={} bytes={}", inputs.files.len(), inputs.total)
     }
     let mut leaves = std::collections::HashMap::new();
     // A partial hit must not silence any diagnostic of the previous open.
@@ -7207,14 +7183,6 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         if let Some(Ok((_, original))) = evaluated.get(&first)
             && let Some(copy) = embedded_copy(&job, original)
         {
-            {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| {
-                    if std::env::var_os("SC320_TRACE").is_some() {
-                        solidcraft_geom::note!("ASSY_PATH embedded_copy");
-                    }
-                });
-            }
             evaluated.insert(job.key, Ok((job.file, copy)));
         } else {
             separate.push(job);
@@ -7760,9 +7728,6 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         let clean = checked_placement.as_ref().is_some_and(|(doc, model)| {
             std::sync::Arc::ptr_eq(doc, &s.doc) && std::sync::Arc::ptr_eq(model, &s.model.state()) && !solidcraft_doc::progress::cancelled()
         });
-        if clean && std::env::var_os("SC_DELTA_TRACE").is_some() {
-            solidcraft_geom::note!("placement verified");
-        }
         if !clean && (!s.doc.assembly.joints.is_empty() || !s.doc.assembly.rigid_groups.is_empty()) {
             let sol = solidcraft_doc::joints::solve_holding_with_analysis(
                 &s.doc,
@@ -16870,6 +16835,95 @@ mod tests {
         }
         assert!(files.cell(Path::new("y"), b"new").is_none());
         assert!(std::sync::Arc::ptr_eq(&sample, &files.cell(Path::new("a"), b"first").unwrap()));
+    }
+
+    // Keep the intermediate design untouched. A ZIP comment equalizes the two valid .sc
+    // file sizes without depending on compression ratios or altering the authored content.
+    fn nested_box_with_replacement(folder: &Path, linked_bodies: bool) -> (Session, impl FnOnce()) {
+        let dir = real_file(folder).unwrap();
+        let (leaf, sub_path) = (dir.join("leaf.sc"), dir.join("sub.sc"));
+        let versions = [10, 30].map(|height| {
+            let mut part = Session::default();
+            run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));
+            solidcraft_io::write_design_container(&part.doc).unwrap()
+        });
+        let size = versions[0].len().max(versions[1].len());
+        let [before, after] = versions.map(|bytes| {
+            let padding = size - bytes.len();
+            let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(bytes)).unwrap();
+            zip.set_comment(".".repeat(padding)).unwrap();
+            zip.finish().unwrap().into_inner()
+        });
+        assert_eq!(before.len(), after.len());
+        assert_ne!(before, after);
+        std::fs::write(&leaf, before).unwrap();
+
+        let mut sub = Session::default();
+        run(&mut sub, "component.insert_design", json!({"path": leaf, "structure": false}));
+        run(&mut sub, "file.save", json!({"path": sub_path, "linked_bodies": linked_bodies}));
+        let sub_bytes = std::fs::read(&sub_path).unwrap();
+        let mut top = Session::default();
+        run(&mut top, "component.insert_design", json!({"path": sub_path, "name": "Sub", "structure": false}));
+        assert!((volume(&mut top) - 2000.0).abs() < 1e-6);
+        let replace = move || {
+            if linked_bodies {
+                // Prime the stamp-based digest cache before the file changes outside SolidCraft.
+                assert_eq!(run(&mut sub, "component.links", json!({}))["links"][0]["changed"], false);
+            }
+            let stamp = || solidcraft_io::vfs::stamp(&leaf.to_string_lossy()).unwrap();
+            let original = stamp();
+            std::fs::write(&leaf, after).unwrap();
+            std::fs::File::options().write(true).open(&leaf).unwrap().set_modified(original.0).unwrap();
+            assert_eq!(stamp(), original, "the new grandchild keeps both modification time and length");
+            assert_eq!(std::fs::read(&sub_path).unwrap(), sub_bytes);
+        };
+        (top, replace)
+    }
+
+    #[test]
+    fn update_links_rechecks_a_same_stamp_grandchild_and_reapplies_it_after_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut top, replace) = nested_box_with_replacement(dir.path(), false);
+        let take_evals = || EVALUATED.with(|n| n.replace(0));
+        take_evals();
+        assert_eq!(run(&mut top, "component.update_links", json!({}))["unchanged"], json!(["Sub"]));
+        assert_eq!(take_evals(), 2, "the subassembly and the grandchild were evaluated");
+        assert_eq!(run(&mut top, "component.update_links", json!({}))["unchanged"], json!(["Sub"]));
+        assert_eq!(take_evals(), 0, "the unchanged graph must actually be reused");
+
+        replace();
+        let changed = run(&mut top, "component.update_links", json!({}));
+        assert_eq!(changed["updated"], json!(["Sub"]), "{changed}");
+        assert_eq!(take_evals(), 2, "neither the old graph nor its old leaf may be reused");
+        assert!((volume(&mut top) - 6000.0).abs() < 1e-6);
+
+        run(&mut top, "edit.undo", json!({}));
+        assert!((volume(&mut top) - 2000.0).abs() < 1e-6);
+        assert_eq!(run(&mut top, "component.update_links", json!({}))["updated"], json!(["Sub"]));
+        assert!((volume(&mut top) - 6000.0).abs() < 1e-6);
+        assert_eq!(run(&mut top, "component.update_links", json!({}))["unchanged"], json!(["Sub"]));
+    }
+
+    #[test]
+    fn update_links_warns_when_a_kept_grandchild_changes_at_the_same_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut top, replace) = nested_box_with_replacement(dir.path(), true);
+        let _guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let warns = |reply: &Value| {
+            reply["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|w| w.contains("holds older bodies") && w.contains("leaf.sc"))
+        };
+        let before = run(&mut top, "component.update_links", json!({}));
+        assert!(!warns(&before), "{before}");
+        replace();
+        let after = run(&mut top, "component.update_links", json!({}));
+        assert_eq!(after["unchanged"], json!(["Sub"]), "{after}");
+        assert!(warns(&after), "{after}");
+        assert!((volume(&mut top) - 2000.0).abs() < 1e-6, "the subassembly still stores its own copy");
     }
 
     #[test]

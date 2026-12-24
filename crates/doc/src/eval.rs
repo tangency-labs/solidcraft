@@ -41068,7 +41068,6 @@ impl ModelState {
                 by_component.entry(owner).or_default().push(b);
             }
             let names = crate::WorldNames::new(doc, self);
-            let count = placements.len();
             placements.retain(|(component, path, m)| {
                 let Some(bodies) = by_component.get(component) else { return true };
                 if bodies.first().is_none_or(|b| names.name(&b.name, *component, path) == b.name) {
@@ -41079,9 +41078,6 @@ impl ModelState {
                     placed_apart(b, &bm) && !crate::is_identity(&bm) && !b.body.assured_lazy_placement(&bm)
                 })
             });
-            if count != placements.len() && std::env::var_os("SC320_TRACE").is_some() {
-                solidcraft_geom::note!("ASSY_PATH primary_only skipped={}", count - placements.len());
-            }
         }
         world_state_placed(doc, self, &mut PlacedBodies::default(), placements, false)
     }
@@ -41201,35 +41197,8 @@ fn world_state_placed(
     placed_now.native_only = native_only;
     if native_only && placed_before.native_only && !old_sources.is_empty() {
         for b in &st.bodies {
-            if b.mesh.get().is_some() || b.mesh_placement.is_some() || b.mirrored_mesh.is_some() {
-                continue;
-            }
-            let Some(&(_, a)) = old_sources.get(&(b.feature, b.name.as_str())) else { continue };
-            let Some(prior) = a.mesh.get() else { continue };
-            if prior.triangles.is_empty()
-                || a.body.is_mesh()
-                || b.body.is_mesh()
-                || a.body.split_lines().is_some()
-                || b.body.split_lines().is_some()
-                || a.body.has_pending_lazy_record()
-                || b.body.has_pending_lazy_record()
-                || a.display_tol().to_bits() != b.display_tol().to_bits()
-                || !crate::is_identity(&a.source_transform)
-                || !crate::is_identity(&b.source_transform)
-            {
-                continue;
-            }
-            let (Ok(before), Ok(now)) = (a.body.try_record(), b.body.try_record()) else { continue };
-            if before == now {
-                {
-                    static SEEN: std::sync::Once = std::sync::Once::new();
-                    SEEN.call_once(|| {
-                        if std::env::var_os("SC320_TRACE").is_some() {
-                            solidcraft_geom::note!("ASSY_PATH native_mesh");
-                        }
-                    });
-                }
-                let _ = b.mesh.set(prior.clone());
+            if let Some(&(_, previous)) = old_sources.get(&(b.feature, b.name.as_str())) {
+                b.share_native_display_mesh(previous);
             }
         }
     }
@@ -41314,24 +41283,8 @@ fn world_state_placed(
                     {
                         let prior =
                             references.entry((current_key, old_key)).or_insert_with(|| Arc::new(placed_mesh::OldReference::new(old_input.clone())));
-                        {
-                            static SEEN: std::sync::Once = std::sync::Once::new();
-                            SEEN.call_once(|| {
-                                if std::env::var_os("SC320_TRACE").is_some() {
-                                    solidcraft_geom::note!("ASSY_PATH prior_candidate");
-                                }
-                            });
-                        }
                         p.consider_reference(prior.clone(), old_mesh.clone());
                     }
-                }
-                {
-                    static SEEN: std::sync::Once = std::sync::Once::new();
-                    SEEN.call_once(|| {
-                        if std::env::var_os("SC320_TRACE").is_some() {
-                            solidcraft_geom::note!("ASSY_PATH model_arc");
-                        }
-                    });
                 }
                 let geometry = hit.cloned().unwrap_or_else(|| Arc::new(PlacedGeometry::of(&placed)));
                 placed_now.by_source.insert(placed_key(b, &bm), (Arc::clone(definition), geometry));

@@ -554,14 +554,6 @@ fn stream_records_digest(records: &ImportRecords) -> Result<RecordsDigest> {
     // Coalesce the small writes made by JSON. Flush before finalizing both hashes.
     {
         use std::io::Write;
-        {
-            static SEEN: std::sync::Once = std::sync::Once::new();
-            SEEN.call_once(|| {
-                if std::env::var_os("SC320_TRACE").is_some() {
-                    solidcraft_geom::note!("ASSY_PATH buffered");
-                }
-            });
-        }
         let mut buffered = std::io::BufWriter::with_capacity(32 * 1024, &mut w);
         serde_json::to_writer(&mut buffered, records).map_err(|e| KernelError::Invalid(format!("import records: {e}")))?;
         buffered.flush().map_err(|e| KernelError::Invalid(format!("import records: {e}")))?;

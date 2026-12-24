@@ -526,11 +526,17 @@ std::thread_local! {
     static PREVIOUS_DOF: std::cell::RefCell<Option<PreviousDof>> = const { std::cell::RefCell::new(None) };
 }
 
-fn solve_without_repeating(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
+fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
+    let _work_span = solidcraft_profile::span("assembly", "joint.solution");
     let state = s.model.state();
+    let solve = || {
+        #[cfg(test)]
+        solve_counts::record(analysis);
+        joints::solve_holding_with_analysis(&s.doc, &state, held, analysis)
+    };
     if !held.is_empty() || analysis != joints::Analysis::DegreesOfFreedom || s.doc.assembly.joints.is_empty() || solidcraft_doc::progress::cancelled()
     {
-        return joints::solve_holding_with_analysis(&s.doc, &state, held, analysis);
+        return solve();
     }
     // A Weak keeps the allocation identity from being reused and does not keep the
     // design or geometry alive. A copy-on-write edit invalidates that identity.
@@ -544,15 +550,9 @@ fn solve_without_repeating(s: &Session, held: &joints::Held, analysis: joints::A
         }
     });
     if let Ok(Some(answer)) = hit {
-        if std::env::var_os("SC320_TRACE").is_some() {
-            solidcraft_geom::note!("SC320_HIT");
-        }
         return answer;
     }
-    if std::env::var_os("SC320_TRACE").is_some() {
-        solidcraft_geom::note!("SC320_MISS");
-    }
-    let answer = joints::solve_holding_with_analysis(&s.doc, &state, held, analysis);
+    let answer = solve();
     let keep = answer.errors.is_empty()
         && answer.conflicts.is_empty()
         && !answer.loop_work_ran_out
@@ -573,17 +573,6 @@ fn solve_without_repeating(s: &Session, held: &joints::Held, analysis: joints::A
         }
     });
     answer
-}
-
-fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
-    let _work_span = solidcraft_profile::span("assembly", "joint.solution");
-    #[cfg(test)]
-    solve_counts::record(analysis);
-    if std::env::var_os("SC320_UPDATE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        solve_without_repeating(s, held, analysis)
-    } else {
-        joints::solve_holding_with_analysis(&s.doc, &s.model.state(), held, analysis)
-    }
 }
 
 /// Solves the joints with `held` kept, with the report `analysis` asks for, and moves the design
@@ -3474,14 +3463,6 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(previous) = prior {
         let current = &s.doc.assembly.joints;
-        {
-            static SEEN: std::sync::Once = std::sync::Once::new();
-            SEEN.call_once(|| {
-                if std::env::var_os("SC320_TRACE").is_some() {
-                    solidcraft_geom::note!("ASSY_PATH deltas");
-                }
-            });
-        }
         let ordered = current.windows(2).all(|w| w[0].id < w[1].id);
         for (i, old) in previous.assembly.joints.iter().enumerate() {
             if old.kind == JointKind::Rigid || (old.captured.is_some() && old.base_values.is_some()) {
