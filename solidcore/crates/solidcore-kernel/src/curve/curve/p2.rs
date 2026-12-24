@@ -664,6 +664,23 @@ impl CurveKind {
 #[derive(Debug)]
 pub(crate) struct GeometryMark(CurveMemo);
 
+/// Not upstream: a curve's certified control points, piece by piece ([`Curve::pieces`]).
+#[derive(Clone, Copy)]
+pub(crate) enum CurvePieces<'c> {
+    Line(&'c Line),
+    Spline(crate::nurbs::nurbs_crv::CrvPieces<'c>),
+}
+
+impl CurvePieces<'_> {
+    /// [`Curve::piece_hull_points`] of the piece over `interval`.
+    pub(crate) fn hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
+        match self {
+            Self::Line(l) => l.segment_over(interval).map(Vec::from),
+            Self::Spline(s) => s.hull_points(interval),
+        }
+    }
+}
+
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:
 /// an edge, edge use, face or another curve).
 #[derive(Debug)]
@@ -1107,22 +1124,31 @@ impl Curve {
         }
     }
 
-    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose
-    /// first and last are the curve's points at `interval`'s ends, each with the error bound
-    /// of its coordinates: a line's two ends, the control points of the piece over
-    /// `interval` of a B-spline or of the B-spline an ellipse, hyperbola or parabola
-    /// evaluates ([`BSplineCurve::piece_hull_points`]). `None` for the other kinds and when
-    /// no such piece is certain.
+    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose first
+    /// and last are the curve's points at `interval`'s ends, each with the error bound of its
+    /// coordinates: a line's two ends, the control points of the piece over `interval` of a
+    /// B-spline or of the B-spline an ellipse, hyperbola or parabola evaluates
+    /// ([`CrvPieces::hull_points`](crate::nurbs::nurbs_crv::CrvPieces::hull_points)). `None`
+    /// for the other kinds and when no such piece is certain.
     #[must_use]
     pub fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
-        match &self.kind {
-            CurveKind::Line(l) => l.segment_over(interval).map(Vec::from),
-            CurveKind::BSpline(b) => b.piece_hull_points(interval),
-            CurveKind::Ellipse(e) => e.base().piece_hull_points(interval),
-            CurveKind::Hyperbola(h) => h.base().piece_hull_points(interval),
-            CurveKind::Parabola(p) => p.base().piece_hull_points(interval),
-            _ => None,
-        }
+        self.pieces()?.hull_points(interval)
+    }
+
+    /// Not upstream: [`Self::piece_hull_points`] for many pieces of one curve, what each
+    /// needs of the whole curve found once (#27212). `None` where no piece of the curve is
+    /// certain.
+    #[must_use]
+    pub(crate) fn pieces(&self) -> Option<CurvePieces<'_>> {
+        let spline = match &self.kind {
+            CurveKind::Line(l) => return Some(CurvePieces::Line(l)),
+            CurveKind::BSpline(b) => b,
+            CurveKind::Ellipse(e) => e.base(),
+            CurveKind::Hyperbola(h) => h.base(),
+            CurveKind::Parabola(p) => p.base(),
+            _ => return None,
+        };
+        spline.pieces().map(CurvePieces::Spline)
     }
 
     /// The B-spline (base) of the kinds derived from `SmBSplineCurve` (`SM_CAST_PTR`):
@@ -1776,6 +1802,19 @@ impl Curve {
         non_zero_tangents: bool,
         out: &mut [Vec3],
     ) -> Result<()> {
+        if let CurveKind::Line(l) = &self.kind {
+            let num_derivs = out
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| SolidError::curve(OP_EVAL, CurveFailure::NoEvaluationSlots))?;
+            // Charged first, as `Curve::evaluate` charges: a proof-work kernel stops (and stops
+            // its work) on an order past what it pays for. Then the order limit `Curve::evaluate`
+            // enforces, before anything is written.
+            self.charge_query_evaluation(k, num_derivs, non_zero_tangents)?;
+            crate::curve::check_eval_derivs(num_derivs, OP_EVAL)?;
+            l.evaluate_into(t, num_derivs, out);
+            return Ok(());
+        }
         let base = match &self.kind {
             CurveKind::BSpline(c) => Some(c),
             CurveKind::Hyperbola(c) => Some(c.base()),
@@ -6160,6 +6199,30 @@ mod tests {
                 opt_vectors: &vecs,
             };
             gs_on.solve_it(&req_on, &mut sols_on).unwrap();
+        }
+    }
+
+    #[test]
+    fn evaluate_into_line_matches_evaluate_bit_for_bit() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(
+            Point3::new(1.25, -2.5, 3.75),
+            Point3::new(11.25, 7.5, -6.25),
+            3,
+        ));
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            for nd in 0..=3 {
+                let want = line.evaluate(&k, t, nd, true, false).unwrap();
+                let mut got = vec![Vec3::new(99.0, 99.0, 99.0); nd + 1];
+                line.evaluate_into(&k, t, true, false, &mut got).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(
+                        [g.x.to_bits(), g.y.to_bits(), g.z.to_bits()],
+                        [w.x.to_bits(), w.y.to_bits(), w.z.to_bits()]
+                    );
+                }
+            }
         }
     }
 }
