@@ -10984,6 +10984,77 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(opened.model.state().bodies.len(), 2);
     }
 
+    /// A caller that goes on with the rebuild (the command line's `--in`) is told of the same
+    /// differences `doc.open` finds, and keeps the rebuilt bodies: a body of another size with
+    /// both volumes, a moved hole (the same volume), and a body no longer built. Nothing is said of
+    /// a rebuild that matches, nor against a model saved while its checks ran (#36738).
+    #[test]
+    fn a_rebuild_used_as_it_is_says_how_it_differs_from_the_saved_model() {
+        let block = |height: f64, hole: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"body_name": "Block", "length": 40, "width": 20, "height": height})).unwrap();
+            s.execute("solid.cylinder", &json!({"radius": 3, "height": 60, "base": [hole, 10, -5], "operation": "cut"})).unwrap();
+            s
+        };
+        let here = block(10.0, 10.0);
+        let said = |other: &Session| here.rebuilt_differently(&other.model.saved(&other.doc).unwrap());
+        assert_eq!(said(&here), Vec::<String>::new());
+
+        // 40 x 20 less the 3 mm hole, 20 and 10 mm tall: (800 - 9 pi) x height.
+        let taller = said(&block(20.0, 10.0));
+        let area = 800.0 - 9.0 * std::f64::consts::PI;
+        let volumes_said = |saved: f64| format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", saved * area, 10.0 * area);
+        let moved = said(&block(10.0, 15.0));
+        for (lines, saved) in [(&taller, 20.0), (&moved, 10.0)] {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("Block came out differently") && lines[0].ends_with("the rebuilt body is used"), "{lines:?}");
+            assert_eq!(lines[0].matches(&volumes_said(saved)).count(), 1, "{lines:?}");
+            assert_eq!(lines[0].matches("volume").count(), 1, "{lines:?}");
+        }
+
+        let mut extra = block(10.0, 10.0);
+        extra
+            .execute("solid.box", &json!({"body_name": "Ghost", "corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}))
+            .unwrap();
+        let gone = said(&extra);
+        assert_eq!(gone.len(), 1, "Block matches: {gone:?}");
+        assert!(gone[0].starts_with("Ghost ") && gone[0].ends_with("used without it"), "{gone:?}");
+        assert!(gone[0].contains("(it is no longer built; volume 125.000 mm³ saved)"), "{gone:?}");
+
+        // From a file: only the model of another build is read, never one this build takes.
+        let dir = tempfile::tempdir().unwrap();
+        let other = block(20.0, 10.0);
+        let stale = with_stale_model(dir.path(), "stale.sc", &here.doc, &other.model.saved(&other.doc).unwrap());
+        let read = solidcraft_io::read_stale_model(&std::fs::read(stale).unwrap()).unwrap();
+        assert_eq!(here.rebuilt_differently(&read), taller);
+        let current = here.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+        assert!(DesignContainerReader::new(Cursor::new(current.as_slice())).unwrap().has_model_cache());
+        assert!(solidcraft_io::read_stale_model(&current).is_none());
+
+        // A mesh body has its volumes in the line once: 10 x 20 x 40 saved, 10 x 20 x 30 rebuilt.
+        let mesh = |height: f64| {
+            let stl = dir.path().join("Cast.stl");
+            let mut solid = Session::default();
+            solid.execute("solid.box", &json!({"body_name": "Cast", "length": 10, "width": 20, "height": height})).unwrap();
+            solid.execute("file.export", &json!({"path": stl})).unwrap();
+            let mut s = Session::default();
+            s.execute("file.insert_mesh", &json!({"path": stl})).unwrap();
+            assert!(s.model.state().bodies.iter().all(|b| b.body.is_mesh()) && s.model.state().bodies.len() == 1);
+            s
+        };
+        let (rebuilt, saved) = (mesh(30.0), mesh(40.0));
+        let lines = rebuilt.rebuilt_differently(&saved.model.saved(&saved.doc).unwrap());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("volume 8000.000 mm³ saved, 6000.000 mm³ rebuilt"), "{lines:?}");
+        assert_eq!(lines[0].matches("volume").count(), 1, "{lines:?}");
+
+        let taller = block(20.0, 10.0);
+        let mut unchecked = taller.model.saved(&taller.doc).unwrap();
+        unchecked.records["unchecked"] = json!(true);
+        assert!(unchecked.is_unchecked());
+        assert_eq!(here.rebuilt_differently(&unchecked), Vec::<String>::new());
+    }
+
     /// A pattern copy with no material of its own takes its seed's. Kept as saved on open (a
     /// Remove feature and a base feature), it is no copy any more: it keeps the seed's material
     /// as its own, so the part's mass does not change; Undo gives the rebuilt copy, still
