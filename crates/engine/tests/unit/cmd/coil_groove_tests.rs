@@ -49,49 +49,67 @@ fn discs_cut_half_their_sweep() {
         (11.86, 1.36, 0.48, 2.127, 1.402, 60.0, -1.331_564_942_528_330_2e-5, 0.48),
     ];
     let mut failures = Vec::new();
-    for (mid, half, tall, pitch, turns, sector, hair, at) in cases {
-        let r: f64 = half + hair;
-        let start = -PI * turns;
-        let lift = pitch * start / TAU;
-        let (sin, cos) = (start.det_sin(), start.det_cos());
-        let top = pitch * turns / 2.0 + tall + 1.0 + pitch;
-        let s = &mut crate::session();
-        let sketch = |s: &mut Session, name: &str, z: f64, x: [f64; 3], y: [f64; 3], shape: &str, p: Value| {
-            run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": x, "y_dir": y}, "name": name}));
-            run(s, shape, p);
-            run(s, "sketch.finish", json!({}));
-        };
-        let up = [0.0, 0.0, 1.0];
-        let coil = |s: &mut Session, sketch: &str, body: &str| {
-            run(s, "solid.coil", json!({"sketch": sketch, "base": [0, 0, 0], "axis": "z", "pitch": pitch, "turns": turns, "body_name": body}));
-        };
-        let (left, right) = (mid - half, mid + half);
-        let block = json!({"p0": [left - 1.0, -top], "p1": [right + 1.0, top]});
-        sketch(s, "Block", 0.0, [1.0, 0.0, 0.0], up, "sketch.rectangle.two_point", block);
-        run(
-            s,
-            "solid.revolve",
-            json!({"sketch": "Block", "axis": {"origin": [0, 0, 0], "dir": up}, "angle": sector, "operation": "new", "body_name": "A"}),
-        );
-        run(s, "solid.move", json!({"bodies": ["A"], "axis": up, "angle": format!("{} deg", -sector / 2.0)}));
-        let groove = json!({"p0": [left, -tall], "p1": [right, tall]});
-        sketch(s, "Groove", lift, [cos, sin, 0.0], up, "sketch.rectangle.two_point", groove);
-        coil(s, "Groove", "G");
-        run(s, "solid.combine", json!({"target": "A", "tools": ["G"], "operation": "cut"}));
-        let before = volume(s);
-        let disc = json!({"center": [mid, 0], "radius": r});
-        sketch(s, "Disc", at + lift, [cos, sin, 0.0], [-sin, cos, 0.0], "sketch.circle.center", disc);
-        coil(s, "Disc", "B");
-        if let Err(e) = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})) {
-            failures.push(format!("{mid}: {e}"));
-            continue;
-        }
-        let took = before - volume(s);
+    for case in cases {
+        let (mid, half, _, pitch, _, sector, hair, _) = case;
+        let r = half + hair;
         let want = PI * r * r * pitch * sector / 360.0 / 2.0;
         let bound = 2.0 * (pitch * 1e-4) * 2.0 * r * mid * sector.to_radians();
-        if (took - want).abs() > bound {
-            failures.push(format!("{mid}: took {took} mm³, not {want} within {bound}"));
+        match disc_takes(case) {
+            Err(e) => failures.push(format!("{mid}: {e}")),
+            Ok(took) if (took - want).abs() > bound => failures.push(format!("{mid}: took {took} mm³, not {want} within {bound}")),
+            Ok(_) => {}
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #38396: the disc is 2e-5 mm wider than the groove, and the cut is refused. Done once more with
+/// the vertices beside the seam it loses every crossing and gives the part back whole, as 0.70.0
+/// did. That is no answer: the disc's path through the sector takes 0.735 mm³, counted along the
+/// screw at 400 radii and 240 angles.
+#[test]
+fn a_cut_that_loses_where_the_bodies_cross_is_refused() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let took = disc_takes((9.15, 1.53, 0.49, 0.85, 0.781, 120.0, 2e-5, 0.49));
+        assert!(took.as_ref().map_or(true, |took| (took - 0.735).abs() < 0.005), "{took:?}");
+    });
+}
+
+/// What the disc's sweep takes from the grooved ring sector (mm³), or why the cut is refused. The
+/// case as [`discs_cut_half_their_sweep`] lists it.
+fn disc_takes((mid, half, tall, pitch, turns, sector, hair, at): (f64, f64, f64, f64, f64, f64, f64, f64)) -> Result<f64, String> {
+    let r: f64 = half + hair;
+    let start = -PI * turns;
+    let lift = pitch * start / TAU;
+    let (sin, cos) = (start.det_sin(), start.det_cos());
+    let top = pitch * turns / 2.0 + tall + 1.0 + pitch;
+    let s = &mut crate::session();
+    let sketch = |s: &mut Session, name: &str, z: f64, x: [f64; 3], y: [f64; 3], shape: &str, p: Value| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": x, "y_dir": y}, "name": name}));
+        run(s, shape, p);
+        run(s, "sketch.finish", json!({}));
+    };
+    let up = [0.0, 0.0, 1.0];
+    let coil = |s: &mut Session, sketch: &str, body: &str| {
+        run(s, "solid.coil", json!({"sketch": sketch, "base": [0, 0, 0], "axis": "z", "pitch": pitch, "turns": turns, "body_name": body}));
+    };
+    let (left, right) = (mid - half, mid + half);
+    let block = json!({"p0": [left - 1.0, -top], "p1": [right + 1.0, top]});
+    sketch(s, "Block", 0.0, [1.0, 0.0, 0.0], up, "sketch.rectangle.two_point", block);
+    run(
+        s,
+        "solid.revolve",
+        json!({"sketch": "Block", "axis": {"origin": [0, 0, 0], "dir": up}, "angle": sector, "operation": "new", "body_name": "A"}),
+    );
+    run(s, "solid.move", json!({"bodies": ["A"], "axis": up, "angle": format!("{} deg", -sector / 2.0)}));
+    let groove = json!({"p0": [left, -tall], "p1": [right, tall]});
+    sketch(s, "Groove", lift, [cos, sin, 0.0], up, "sketch.rectangle.two_point", groove);
+    coil(s, "Groove", "G");
+    run(s, "solid.combine", json!({"target": "A", "tools": ["G"], "operation": "cut"}));
+    let before = volume(s);
+    let disc = json!({"center": [mid, 0], "radius": r});
+    sketch(s, "Disc", at + lift, [cos, sin, 0.0], [-sin, cos, 0.0], "sketch.circle.center", disc);
+    coil(s, "Disc", "B");
+    s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})).map_err(|e| e.to_string())?;
+    Ok(before - volume(s))
 }

@@ -264,6 +264,14 @@ pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> b
     settling_contacts_held(attempt, stands, |_, _| None)
 }
 
+/// Whether this thread's booleans put a vertex that splits an edge beside a seam of the other body
+/// beside it ([`SeamSplits::Between`]): the last answer [`settling_contacts`] asks for, after a
+/// refusal. For an attempt that holds that answer against more than it does the first.
+#[must_use]
+pub fn splits_beside_seams() -> bool {
+    CONTACTS.with(|c| c.borrow().seam_splits() == SeamSplits::Between)
+}
+
 /// How deep a dip is, in tolerances of the solve it is from, for an answer with the crossings beside
 /// it added to be held against it. No crossing is added between two shallower ones.
 const HELD: f64 = 100.0;

@@ -60,7 +60,10 @@ mod smlib {
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {
             solidcore_ops::session::settling_contacts_held(
-                || boolean_as_read(a, b, op),
+                || {
+                    boolean_as_read(a, b, op)
+                        .and_then(|made| if apart_after_a_refusal(made.as_ref(), &[a, b], op) { Err(not_met()) } else { Ok(made) })
+                },
                 |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
@@ -93,6 +96,34 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// Whether `made` is what `op` of `operands` gives where they share no volume, though the
+    /// operation was refused before and is done once more with its vertices beside the seams
+    /// ([`solidcore_ops::session::splits_beside_seams`], #38396). They met in the first try, and an
+    /// answer that lost every crossing of theirs is a valid body: a cut that takes nothing away, a
+    /// union with the volume of all its pieces, an intersection with nothing in it. A union that
+    /// [`lost_a_piece`] is no better. What cannot be measured, and a sheet, says nothing here.
+    fn apart_after_a_refusal(made: Option<&Body>, operands: &[&Body], op: BoolOp) -> bool {
+        // the volumes are integrated to 1e-8 of themselves, and more closely against each other
+        const SAME: f64 = 1e-9;
+        if !solidcore_ops::session::splits_beside_seams() {
+            return false;
+        }
+        let Some(made) = made else { return true };
+        let whole = match op {
+            BoolOp::Cut => operands.first().and_then(|a| a.measured_volume().ok()),
+            BoolOp::Union => operands.iter().map(|b| b.measured_volume().ok()).sum(),
+            BoolOp::Intersect => None,
+        };
+        let same = whole.zip(made.measured_volume().ok()).is_some_and(|(whole, v)| whole > 0.0 && v >= whole * (1.0 - SAME));
+        same || (op == BoolOp::Union && lost_a_piece(made, operands))
+    }
+
+    /// The refusal of an answer that is [`apart_after_a_refusal`]; the first refusal is returned
+    /// in its place.
+    fn not_met() -> KernelError {
+        KernelError::Failed("SMLib boolean: where the bodies cross was lost".into())
     }
 
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
@@ -306,7 +337,15 @@ mod smlib {
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
         let guarded = bodies.iter().any(|b| has_ball_face(b));
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
-        let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
+        let contacts = || {
+            solidcore_ops::session::settling_contacts(
+                || {
+                    union_all_as_read(bodies)
+                        .and_then(|made| if apart_after_a_refusal(Some(&made), bodies, BoolOp::Union) { Err(not_met()) } else { Ok(made) })
+                },
+                |r| stands(r.as_ref().map(Some)) && !lost(r),
+            )
+        };
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
         if lost(&made) { Err(lost_material()) } else { made }
     }

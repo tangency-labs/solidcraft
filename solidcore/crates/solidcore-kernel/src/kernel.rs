@@ -324,6 +324,12 @@ impl ContactReadings {
         }
     }
 
+    /// Where split points beside a seam are put.
+    #[must_use]
+    pub const fn seam_splits(&self) -> SeamSplits {
+        self.seam_splits
+    }
+
     /// Whether the vertex that splits an edge beside a seam goes on the seam ([`SeamSplits`]).
     /// Notes that it does.
     pub(crate) fn puts_on_seam(&self) -> bool {
