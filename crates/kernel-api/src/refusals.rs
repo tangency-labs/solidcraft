@@ -104,9 +104,10 @@ fn loose_face_numbers(faces: &[usize]) -> String {
 /// Why Repair Part cannot make a usable part (the application error's `Repair`).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum RepairRefusal {
-    /// A patch closed a flat sheet. Zero-based candidate shell and known pre-patch face indices.
-    #[error("Patch holes would double a loose sheet{} in shell {}. It encloses no volume. The part is unchanged.", loose_face_numbers(.faces), .shell.saturating_add(1))]
-    LooseFaces { shell: usize, faces: Vec<usize> },
+    /// Patches would only double a loose flat sheet: its faces as the part given to the repair
+    /// numbers them (zero-based), those of them it can tell.
+    #[error("Patch holes would double a loose sheet{}. It encloses no volume. The part is unchanged.", loose_face_numbers(.faces))]
+    LooseFaces { faces: Vec<usize> },
     /// The check passes: the part needs no repair.
     #[error("nothing to repair: SMLib takes the part, its check passes and it has no gaps or holes")]
     NothingToRepair,
