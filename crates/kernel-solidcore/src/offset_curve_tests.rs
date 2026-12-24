@@ -1321,6 +1321,96 @@ fn a_straight_offset_slanting_over_a_smooth_edge_is_square_and_as_far_on_both_fa
     assert_eq!(round, 20);
 }
 
+/// Measured straight, the straightest path to a point `d` away is longer than `d`, so an offset can
+/// leave the face where the one along the face still stays: it is cut where its own points leave.
+/// The cylinder R10 about z from the angle 0 to 1.4, 40 high, trimmed below by the plane z = 1.5 y:
+/// its slanted side is E(t) = (10 cos t, 10 sin t, 15 sin t). Offset into the face, its points run
+/// toward the straight side at the angle 0. The one on that side, (10, 0, z), is square to E'(t) =
+/// (-10 sin t, 10 cos t, 15 cos t) where z = 15 sin t + 10 tan t / 1.5, and is then
+/// d² = 200 (1 - cos t) + (10 tan t / 1.5)² from E(t). With d that of t = 0.8, 10.3816, the offset is
+/// cut at z = 17.6246 on that side: the part of the side from t = 0.8 on has one. Every point of it is
+/// on the cylinder and d from the side, no nearer to another part of it. Along the face the same
+/// distance is a shorter way in space: unrolled, 10 t √(1 + 2.25 cos² t) = 1.5 d cos t, t = 0.76308,
+/// so that offset starts further down the side, at z = 17.4063.
+#[test]
+fn a_straight_offset_is_cut_where_its_own_points_leave_the_face() {
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: 1.4 };
+    let sheet = extrude_sheet(&Plane::XY, &[vec![arc]], -5.0, 40.0).unwrap();
+    let at = |angle: f64, z: f64| Vec3::new(10.0 * angle.det_cos(), 10.0 * angle.det_sin(), z);
+    let side = |t: f64| at(t, 15.0 * t.det_sin());
+    let on = at(0.7, 25.0);
+    let slant = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, -1.5, 1.0)).unwrap());
+    let body = trim(&sheet, &slant, on).unwrap();
+    assert_eq!(body.record().faces.len(), 1);
+    let up = |t: f64| 10.0 * t.det_tan() / 1.5;
+    let d = (200.0 * (1.0 - 0.8f64.det_cos()) + up(0.8) * up(0.8)).sqrt();
+    let cut = side(0.8).z + up(0.8);
+    assert!((d - 10.3816).abs() < 1e-4 && (cut - 17.6246).abs() < 1e-4, "{d} {cut}");
+    for (measure, z) in [(OffsetMeasure::Straight, cut), (OffsetMeasure::Surface, 17.4063)] {
+        let from = OffsetFrom::Edge(side(1.0));
+        let o = offset_on_face_measured(&body, 0, from, d, on, TOL, false, measure).unwrap();
+        assert!(o.curves.len() == 1 && o.clipped, "{measure:?} {o:?}");
+        let (a, b) = ends(&o.curves[0]);
+        assert!([a, b].iter().any(|p| p.dist(at(0.0, z)) < 1e-3), "{measure:?} {a:?} {b:?}");
+        assert!(o.stopped_at.iter().any(|p| p.dist(at(0.0, z)) < 1e-3), "{measure:?} {o:?}");
+        if measure == OffsetMeasure::Straight {
+            for q in points(&o.curves[0], 16) {
+                assert!((q.x.det_hypot(q.y) - 10.0).abs() < 3e-4, "{q:?}");
+                let nearest = (0..=14000).map(|k| q.dist(side(k as f64 * 1e-4))).fold(f64::INFINITY, f64::min);
+                assert!((nearest - d).abs() < 3e-4, "{q:?}: {nearest}");
+            }
+        }
+    }
+}
+
+/// On a spline face each point of the straight offset is the distance from its source point and
+/// square to the source there. The cubic profile P(t) extruded 30 has on it the cubic
+/// S(t) = (P(t), 10 + 40 t), its control points the profile's raised by 10, 10 + 40/3, 10 + 80/3 and
+/// 50. From t = 0.1 to 0.4 it is offset 14 to the side the profile runs on to. Along the face the
+/// straightest path bends with the profile: at t = 0.1 its end is 13.829 from S in space and 0.858 out
+/// of the plane square to it.
+#[test]
+fn a_straight_offset_on_a_spline_face_is_square_and_as_far() {
+    let (body, cubic) = spline_sheet();
+    let Seg2::Cubic { p0, p1, p2, p3 } = cubic else { panic!() };
+    let profile = [p0, p1, p2, p3];
+    let up = |k: usize| 10.0 + 40.0 * k as f64 / 3.0;
+    let control: Vec<[f64; 3]> = profile.iter().enumerate().map(|(k, p)| [p.x, p.y, up(k)]).collect();
+    let on_profile = |t: f64| {
+        let w = [(1.0 - t).det_powi(3), 3.0 * t * (1.0 - t).det_powi(2), 3.0 * t * t * (1.0 - t), t.det_powi(3)];
+        profile.iter().zip(w).fold(Vec2::ZERO, |sum, (p, w)| sum + *p * w)
+    };
+    let source = |t: f64| Vec3::new(on_profile(t).x, on_profile(t).y, 10.0 + 40.0 * t);
+    let along = |t: f64| {
+        let w = [3.0 * (1.0 - t).det_powi(2), 6.0 * t * (1.0 - t), 3.0 * t * t];
+        let v = profile.windows(2).zip(w).fold(Vec2::ZERO, |sum, (p, w)| sum + (p[1] - p[0]) * w);
+        Vec3::new(v.x, v.y, 40.0).normalized().unwrap()
+    };
+    let curve = brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: control };
+    let from = [(curve, [0.1, 0.4])];
+    let toward = Vec3::new(on_profile(0.7).x, on_profile(0.7).y, 8.0);
+    let offset = |measure| offset_on_face_measured(&body, 0, OffsetFrom::Curves(&from), 14.0, toward, TOL, false, measure).unwrap();
+    // how far off the distance, and out of the plane square to the source, the points are at most
+    let off = |o: &FaceOffset| {
+        assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
+        let [t0, t1] = o.curves[0].1;
+        assert!((t0 - 0.1).abs() < 1e-9 && (t1 - 0.4).abs() < 1e-9, "on the source's own parameter: {t0} {t1}");
+        let trims = crate::iso::FaceTrims::new(&body, 0).unwrap();
+        let mut most = [0.0f64; 2];
+        for (i, q) in points(&o.curves[0], 30).into_iter().enumerate() {
+            let t = 0.1 + 0.3 * i as f64 / 30.0;
+            assert!(trims.uv_of(q, 3e-4).is_some_and(|uv| trims.contains(uv, [1e-6; 2])), "{t}: {q:?} is off the face");
+            let away = q - source(t);
+            most = [most[0].max((away.len() - 14.0).abs()), most[1].max(away.dot(along(t)).abs())];
+        }
+        most
+    };
+    let [far, square] = off(&offset(OffsetMeasure::Straight));
+    assert!(far < 3e-4 && square < 3e-4, "{far} {square}");
+    let [far, square] = off(&offset(OffsetMeasure::Surface));
+    assert!((far - 0.171).abs() < 1e-2 && (square - 0.858).abs() < 1e-2, "{far} {square}");
+}
+
 /// On a pocket's wall the offset goes where it does on a solid's outside: the wall is used against its
 /// surface's own normal, which its face alone has turned over. A block 60 x 60 x 20 with the profile
 /// (0, 0)-(20, 0), the quarter circle R10 about (20, 10), (30, 10)-(30, 30), (0, 30) cut through it. The
@@ -1380,7 +1470,7 @@ fn an_offset_on_a_pockets_walls_goes_to_the_side_picked() {
 /// where it leaves the floor over the side y = 0, at x = 4 - √5/4: the geodesics from the end at (4, 0)
 /// leave the floor's box, and what is left is √5 - 1/4 long. So on the bottom of the block that
 /// has that trapezoid on its outside, and the same with a line on the face there as the source, to the
-/// side of a point on the floor.
+/// side of a point on the floor. By either measure, on a plane.
 #[test]
 fn an_offset_from_a_slanted_side_goes_into_a_pockets_floor() {
     let corners = [[0.0, 0.0], [4.0, 0.0], [3.0, 2.0], [0.0, 2.0]].map(|[x, y]| Vec2::new(x, y));
@@ -1394,9 +1484,9 @@ fn an_offset_from_a_slanted_side_goes_into_a_pockets_floor() {
     let on = Vec3::new(1.0, 1.0, 5.0);
     for body in [&pocket, &tool] {
         let floor = face_at(body, on);
-        for tolerance in [TOL, 1e-6] {
+        for (tolerance, measure) in [TOL, 1e-6].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
             for from in [OffsetFrom::Edge(Vec3::new(3.5, 1.0, 5.0)), OffsetFrom::Curves(&side)] {
-                let o = offset_on_face(body, floor, from, 0.5, on, tolerance).unwrap();
+                let o = offset_on_face_measured(body, floor, from, 0.5, on, tolerance, false, measure).unwrap();
                 assert_eq!(o.curves.len(), 1, "{o:?}");
                 assert!(o.clipped && same_ends(ends(&o.curves[0]), want[0], want[1], 1e-3), "{tolerance} {o:?}");
                 assert!((length(&o.curves[0]) - (root - 0.25)).abs() < 2e-3, "{tolerance} {o:?}");
