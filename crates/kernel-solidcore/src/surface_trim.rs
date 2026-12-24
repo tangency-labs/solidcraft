@@ -595,9 +595,11 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
 /// [`ShortSides::Nearest`] none is looked for. Last, in words, what else is left free beside the
 /// other ([`left_short`], [`past_the_seam`]), which a feature of two surfaces shows as well.
 ///
-/// `onto_solid`: `b` is faces copied out of a solid, which end where its others go on. `a` is then
-/// always extended first, up to them, and refused where it doesn't reach: a face that ends and is
-/// continued to meet `a` is no longer the solid's there. And beside them nothing is left free.
+/// `onto_solid`: `b` is faces copied out of a solid, which end where its others go on. Of two that
+/// both stop short `a` is then always extended first, up to them, and refused where it doesn't
+/// reach: a face that ends and is continued to meet `a` is no longer the solid's there. (Where
+/// `a` crosses their surface and they alone stop short of `a`, they are still continued to it.)
+/// And beside them nothing is left free.
 pub fn mutual_trim_noted(
     a: &Body,
     b: &Body,
