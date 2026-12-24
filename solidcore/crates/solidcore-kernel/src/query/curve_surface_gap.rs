@@ -3527,7 +3527,6 @@ fn is_closed_round(
     surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,
 ) -> Result<bool> {
-    const GOLDEN: f64 = 0.618_033_988_749_894_8;
     use crate::nurbs::b_spline_surface::SurfParamType;
     for param in [SurfParamType::U, SurfParamType::V] {
         if crate::error::ignored(surface.is_closed(k, domain, param, None, false))?
@@ -3660,6 +3659,7 @@ pub fn curve_face_side_gap_bound(
     range: [f64; 2],
     floor: f64,
 ) -> Result<Option<f64>> {
+    const GOLDEN: f64 = 0.618_033_988_749_894_8;
     use crate::curve::curve::Curve;
     use crate::error::ignored;
 
