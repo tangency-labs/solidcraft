@@ -943,7 +943,15 @@ other side is the face itself. Such a run, proved within the intersection tolera
 (`are_coincident_maybe`, `intersect/curve_class/p7.rs`), and its end is where it leaves the seam,
 known to its tolerance, not a crossing of the seam (`runs_along_seam`,
 `proto_topology/p3.rs`): a drill whose wall passed within the tolerance of a cut ball's rim
-vertex on the seam was left open there (tangency-labs/solidcore#3339). The merged edge keeps the
+vertex on the seam was left open there (tangency-labs/solidcore#3339). A sheet's boundary edge has
+the same face on all its uses too, and two sheets on one plane run a copy of each one's edges
+against the other. The piece of such a run outside the other sheet ends where the two sheets' edges
+cross, at the same point as the piece inside. Where the other edge's crossing there is proved to a
+reach short of the capture distance, that alone fixes the point (`Along::Outside`): counted as a
+crossing of its own edge too, the piece made that point one with a corner 3.6e-4 along the edge, and
+the shell of a block with a slot turned 3.4° was refused (tangency-labs/solidcraft#38217). Where no
+such reach is proved, the copy reaches the capture distance as before; the edge's own curve still
+has the chords ("One point or two"). The merged edge keeps the
 intersection's curve, which can lie on the far side of the seam from the face, so its trim there is
 put back on the face's side (`trim_back_on_seam`, `boolean/merge/p2.rs`). The run was proved within
 the sum of the two edges' tolerances, so the moved trim is held to that sum, and the edge takes the
