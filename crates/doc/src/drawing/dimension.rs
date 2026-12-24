@@ -1604,6 +1604,40 @@ impl Document {
         Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.sees(b, way)?, on.sees(b, -way)?] })
     }
 
+    /// The one flat face `face` names, in the design's frame and exactly: the plane is the body's
+    /// planar face and the middle its area's centroid, never its mesh. What a tolerance zone is
+    /// described on (#36626). `None` for a face that isn't flat; an error says why it isn't found
+    /// as one face.
+    pub fn flat_face(&self, model: &Model, face: &ModelFace) -> std::result::Result<Option<FlatFace>, Status> {
+        let mut lookup = Lookup::new(self, model);
+        let (body, own_place) = lookup.body(&face.body, face.origin_feature, &face.path)?;
+        let state = Arc::clone(&lookup.state);
+        let b = state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let (found, _) = faces_named(b, &face.name);
+        let index = match *found.as_slice() {
+            [index] => index,
+            [] => return Err(lookup.lost_face(body, &face.name)),
+            _ => return Err(Status::Ambiguous(face_candidates(b, &found))),
+        };
+        let Some(plane) = b.body.planar_face(index) else { return Ok(None) };
+        let unmeasured = |why: &str| Status::Unmeasurable(format!("the middle of face `{}` can't be worked out: {why}", face.name));
+        let (_, centroid) = b.body.face_centroid(index).map_err(|e| unmeasured(&e.to_string()))?.ok_or_else(|| unmeasured("it has no area"))?;
+        // Where the world shows this copy: inside a flexible occurrence of a linked subassembly a
+        // part has a place of its own, which `body_frame_at` doesn't follow.
+        let frame = if face.path.is_empty() {
+            own_place
+        } else {
+            let placed = self.path_transform(self.model_body_component(b), &face.path);
+            let placed = placed.ok_or_else(|| Status::lost("the occurrence its body is placed through no longer exists"))?;
+            self.model_body_offset(b).map_or(placed, |offset| crate::mat_mul(&placed, offset))
+        };
+        Ok(Some(FlatFace {
+            middle: apply_point(&frame, plane.to_world(plane.to_local(centroid))),
+            normal: apply_vector(&frame, plane.normal()),
+            part: (body, face.path.clone(), index),
+        }))
+    }
+
     /// The cylinder `face` lies on (the pieces it was cut into, all on one), in the design's frame
     /// with a unit axis: what a bend note finds its bend by.
     pub fn face_cylinder(&self, model: &Model, face: &ModelFace) -> std::result::Result<Cylinder, Status> {
@@ -2121,6 +2155,24 @@ pub struct SeenCylinder {
     pub way: Vec3,
     /// Whether the silhouette `way`, then the one opposite, lies on the body's faces on the cylinder.
     pub on: [bool; 2],
+}
+
+/// A flat face as the model has it now ([`Document::flat_face`]), in the design's frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatFace {
+    /// The middle (centroid) of its area, a point of its plane.
+    pub middle: Vec3,
+    /// Its unit normal, out of the material.
+    pub normal: Vec3,
+    /// Which face it is: its body, the occurrences that place it, and its index.
+    part: (usize, Vec<u64>, usize),
+}
+
+impl FlatFace {
+    /// Whether `other` is the same face of the same placed body, whatever names found the two.
+    pub fn is(&self, other: &FlatFace) -> bool {
+        self.part == other.part
+    }
 }
 
 /// The cylinder a face lies on as the model has it now ([`Lookup::on_cylinder`]).
