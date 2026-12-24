@@ -973,6 +973,7 @@ pub struct ApiBackend {
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     calls: Arc<AtomicU64>,
+    left_behind: Arc<AtomicU64>,
     live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
@@ -995,6 +996,8 @@ impl ApiBackend {
         let handle = mcp.as_ref().map(AgentProcess::handle);
         let calls = Arc::new(AtomicU64::new(0));
         let worker_calls = calls.clone();
+        let left_behind = Arc::new(AtomicU64::new(0));
+        let worker_left_behind = left_behind.clone();
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (ev_tx, events) = channel::<Event>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1018,6 +1021,7 @@ impl ApiBackend {
                 wake,
                 cancel: stop,
                 calls: worker_calls,
+                left_behind: worker_left_behind,
                 no_reasoning: Default::default(),
                 no_stream_options: Default::default(),
                 no_cache_control: Default::default(),
@@ -1028,7 +1032,7 @@ impl ApiBackend {
         // No thread for the conversation (#26214): the start fails with the system's reason. The
         // refused work is dropped with the MCP server it was given, which ends that server.
         conversation.map_err(|e| e.to_string())?;
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, calls, live_note, mcp: handle })
+        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, calls, left_behind, live_note, mcp: handle })
     }
 }
 
@@ -1085,6 +1089,9 @@ impl ChatBackend for ApiBackend {
     fn tool_call(&self) -> Option<u64> {
         Some(self.calls.load(Ordering::SeqCst))
     }
+    fn call_left_behind(&self) -> Option<u64> {
+        Some(self.left_behind.load(Ordering::SeqCst)).filter(|call| *call > 0)
+    }
     fn pid(&self) -> Option<u32> {
         self.mcp.as_ref().and_then(ProcessHandle::pid)
     }
@@ -1133,6 +1140,8 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     /// The tool calls sent so far ([`ChatBackend::tool_call`]).
     calls: Arc<AtomicU64>,
+    /// The last call given up on ([`ChatBackend::call_left_behind`]); 0: none.
+    left_behind: Arc<AtomicU64>,
     /// Set once the endpoint refused tools together with a reasoning effort: later requests ask for none.
     no_reasoning: std::cell::Cell<bool>,
     /// Set once an OpenAI-compatible endpoint refused `stream_options`: later requests omit it.
@@ -1255,6 +1264,9 @@ impl Worker {
             if let Some(why) = why {
                 // Its late answer is skipped later (its id no longer matches).
                 if given_up.is_some() || method != "tools/call" {
+                    if given_up.is_some() {
+                        self.left_behind.store(self.calls.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
                     return Err(given_up.unwrap_or(why).into());
                 }
                 m.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id, "reason": why}}));
@@ -4725,6 +4737,7 @@ mod tests {
             wake: Arc::new(|| {}),
             cancel: Arc::new(AtomicBool::new(false)),
             calls: Arc::new(AtomicU64::new(0)),
+            left_behind: Arc::new(AtomicU64::new(0)),
             no_reasoning: Default::default(),
             no_stream_options: Default::default(),
             no_cache_control: Default::default(),
@@ -4758,6 +4771,7 @@ mod tests {
         let answer = worker.mcp_call("tools/call", json!({"name": "run_script", "arguments": {"source": "while (true) {}"}})).unwrap();
         assert_eq!(answer["content"][0]["text"], "rolled back", "{answer}");
         assert_eq!(answer["isError"], true, "{answer}");
+        assert_eq!(worker.left_behind.load(Ordering::SeqCst), 0, "it answered");
     }
 
     /// #39579: a call whose time is over is cancelled in the server as well.
@@ -4778,6 +4792,7 @@ mod tests {
         worker.cancel.store(true, Ordering::Relaxed);
         let short = Duration::from_millis(50);
         assert_eq!(worker.mcp_call_within("tools/call", json!({"name": "run_script"}), TOOL_TIMEOUT, short).unwrap_err(), CANCELLED);
+        assert_eq!(worker.left_behind.load(Ordering::SeqCst), 1, "the app hears that the server may still be in it");
         let start = std::time::Instant::now();
         assert_eq!(worker.mcp_call("tools/list", json!({})).unwrap_err(), CANCELLED);
         assert!(start.elapsed() < STOP_TIMEOUT / 2, "listing the tools has nothing to undo");

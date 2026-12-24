@@ -435,30 +435,31 @@ struct Undoable {
     /// Which call ([`backend::ChatBackend::tool_call`]).
     call: u64,
     checkpoint: u64,
+    /// The open design that holds the checkpoint (`Session::uid`); each numbers its own.
+    design: u64,
     /// The design as the call's latest request left it (`Session::design_revision`).
     revision: u64,
     /// Its requests that changed the design.
     steps: usize,
     /// Something else changed the design since the checkpoint.
     changed_meanwhile: bool,
-    /// Its way back was let through after Stop.
-    going_back: bool,
 }
 
 impl Undoable {
     /// Let the request with these `params` take the design back, or forget the checkpoint. Not
     /// when anyone else changed the design since: that change would go too. `expected_revision`
-    /// has the engine look once more as it runs.
+    /// has the engine look once more as it runs, on the design it runs on: no two designs share a
+    /// revision, so the same number in another design is refused there.
     fn go_back(&mut self, session: &mut solidcraft_engine::Session, params: &mut Value) -> bool {
         if params["params"]["forget"] == true {
             return true;
         }
-        self.changed_meanwhile |= session.design_revision() != self.revision;
+        // A script can work on a design in another tab: that one is looked at as the request runs.
+        self.changed_meanwhile |= session.uid == self.design && session.design_revision() != self.revision;
         if self.changed_meanwhile {
             return false;
         }
         params["params"]["expected_revision"] = json!(self.revision);
-        self.going_back = true;
         true
     }
 }
@@ -470,6 +471,7 @@ fn before_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) -
     let undoable = chat.turn.as_mut()?.call.as_mut();
     let mut held = false;
     if let Some(c) = undoable
+        && c.design == session.uid
         && session.checkpoints().any(|id| id == c.checkpoint)
     {
         held = true;
@@ -489,8 +491,9 @@ fn after_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, be
     let fresh = session.checkpoints().next_back().filter(|id| Some(*id) > newest);
     match turn.call.as_mut() {
         Some(c) if held && !session.checkpoints().any(|id| id == c.checkpoint) => {
+            // Gone back to, not forgotten: the design changed with it.
             let undone = c.steps;
-            let told = c.going_back && undone > 0;
+            let told = (chat.stopped || chat.steering) && undone > 0 && c.revision != now;
             turn.call = None;
             if told {
                 let text = if undone == 1 {
@@ -506,10 +509,14 @@ fn after_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, be
                 c.steps += 1;
                 c.revision = now;
             }
+            if held {
+                // It may have started a new design, which takes the checkpoints along.
+                c.design = session.uid;
+            }
         }
         _ => {
             if let Some(checkpoint) = fresh {
-                turn.call = Some(Undoable { call, checkpoint, revision: now, steps: 0, changed_meanwhile: false, going_back: false });
+                turn.call = Some(Undoable { call, checkpoint, design: session.uid, revision: now, steps: 0, changed_meanwhile: false });
             }
         }
     }
@@ -865,6 +872,9 @@ pub struct AgentChat {
     /// The chat's control endpoint: the port, and its requests.
     pub tools_port: Option<u16>,
     tools_rx: Option<Receiver<ControlRequest>>,
+    /// The latest finished message's call that had not gone back when it ended: refused if its
+    /// tools ask for that later ([`backend::ChatBackend::call_left_behind`]).
+    left_behind: Option<Undoable>,
     tools_tx: Option<Sender<ControlRequest>>,
     /// Settings → AI: the Add agent dialog and connection tests.
     pub settings: settings::State,
@@ -4210,6 +4220,9 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
         chat.turn_warning = Some(warning.clone());
         chat.notice(warning, false);
     }
+    if turn.call.is_some() {
+        chat.left_behind.clone_from(&turn.call);
+    }
     // Stopped in the middle of a script or batch that did not go back: say that its steps stay.
     if let Some(c) = turn.call.as_ref().filter(|c| c.steps > 0 && (chat.stopped || chat.steering)) {
         let text = if c.changed_meanwhile { tr!("ui.agent_chat_stopped_kept_changed") } else { tr!("ui.agent_chat_stopped_kept") };
@@ -4614,10 +4627,24 @@ fn pump_tools_for(
         // changed the design since, and nothing else changes it any more. Only for a backend that
         // knows which call it is on: an agent program's requests are judged as ever.
         let own_call = chat.backend.as_ref().and_then(|b| b.tool_call());
+        let to = gate::goes_back(&req.method, &req.params);
+        // A call given up on may undo its steps only now, in a later message even: there it would
+        // take away what was made since, so it is refused whether that message is stopped or not.
+        let left = chat.backend.as_ref().and_then(|b| b.call_left_behind());
+        let late = |c: &Undoable| Some(c.call) == left && Some(c.checkpoint) == to;
+        if chat.left_behind.as_ref().is_some_and(late) && !turn.call.as_ref().is_some_and(|c| Some(c.checkpoint) == to) {
+            refuse(req, format!("{} the message it belongs to has ended", solidcraft_control::NOT_RUN));
+            continue;
+        }
+        if let Some(c) = turn.call.as_mut().filter(|c| late(c))
+            && !c.go_back(session, &mut req.params)
+        {
+            refuse(req, format!("{} the design was changed in the meantime", solidcraft_control::NOT_RUN));
+            continue;
+        }
         let verdict = match verdict {
             gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if own_call.is_some() && (chat.stopped || chat.steering) => {
-                let checkpoint = gate::goes_back(&req.method, &req.params);
-                let call = turn.call.as_mut().filter(|c| Some(c.call) == own_call && Some(c.checkpoint) == checkpoint);
+                let call = turn.call.as_mut().filter(|c| Some(c.call) == own_call && Some(c.checkpoint) == to);
                 if !call.is_some_and(|c| c.go_back(session, &mut req.params)) {
                     refuse(req, format!("{} the user stopped the message", solidcraft_control::NOT_RUN));
                     continue;

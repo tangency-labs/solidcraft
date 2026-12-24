@@ -226,6 +226,11 @@ pub trait ChatBackend {
     fn tool_call(&self) -> Option<u64> {
         None
     }
+    /// The last of those calls it gave up on without an answer: its tools may still be in it, and
+    /// undo its steps long after the message ended.
+    fn call_left_behind(&self) -> Option<u64> {
+        None
+    }
     /// It is Claude Code's adapter, as its command said when it started (its read tools are on
     /// only then, [`super::acp::CLAUDE_ASK_TOOLS`]).
     fn claude_code(&self) -> bool {

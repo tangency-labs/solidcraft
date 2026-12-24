@@ -549,7 +549,17 @@ fn files_ask_an_endpoint_but_not_an_agent_program() {
 }
 
 /// A backend that sends its tool calls itself, as an endpoint's does; it is on this call.
-struct OwnCalls(Arc<std::sync::atomic::AtomicU64>);
+#[derive(Clone, Default)]
+struct OwnCalls {
+    call: Arc<std::sync::atomic::AtomicU64>,
+    left_behind: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl OwnCalls {
+    fn on(call: u64) -> Self {
+        Self { call: Arc::new(call.into()), ..Self::default() }
+    }
+}
 
 impl ChatBackend for OwnCalls {
     fn poll(&mut self) -> Vec<Event> {
@@ -561,7 +571,10 @@ impl ChatBackend for OwnCalls {
     fn answer_permission(&mut self, _: u64, _: Option<&str>) {}
     fn authenticate(&mut self, _: &str) {}
     fn tool_call(&self) -> Option<u64> {
-        Some(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        Some(self.call.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn call_left_behind(&self) -> Option<u64> {
+        Some(self.left_behind.load(std::sync::atomic::Ordering::SeqCst)).filter(|call| *call > 0)
     }
     fn shutdown(&mut self, _: bool) {}
 }
@@ -578,11 +591,11 @@ fn restore(checkpoint: &Value) -> Value {
 }
 
 /// A message whose endpoint runs a script that took its checkpoint and made `steps` boxes; the
-/// number of the call it is on, and that checkpoint.
-fn app_in_a_script(steps: usize) -> (SolveApp, Sender<ControlRequest>, Arc<std::sync::atomic::AtomicU64>, Value) {
+/// backend with the number of the call it is on, and that checkpoint.
+fn app_in_a_script(steps: usize) -> (SolveApp, Sender<ControlRequest>, OwnCalls, Value) {
     let (mut app, tx) = app_in_a_turn();
-    let call = Arc::new(std::sync::atomic::AtomicU64::new(1));
-    app.agent_chat.backend = Some(Box::new(OwnCalls(call.clone())));
+    let call = OwnCalls::on(1);
+    app.agent_chat.backend = Some(Box::new(call.clone()));
     app.agent_chat.running_kind = Some(agents::Kind::Api);
     app.preferences.ai_permissions = agents::Mode::All;
     let taken = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
@@ -648,12 +661,76 @@ fn a_stopped_script_can_run_nothing_else() {
         let batch = ask(&tx, "engine.batch", json!({"commands": [boxed(60.0), restore(&taken)]}));
         frame(&mut app);
         assert_eq!(batch.try_recv().unwrap()["ok"], false, "{mode:?}");
-        call.store(2, std::sync::atomic::Ordering::SeqCst);
+        call.call.store(2, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], false, "{mode:?}: another call");
-        call.store(1, std::sync::atomic::Ordering::SeqCst);
+        call.call.store(1, std::sync::atomic::Ordering::SeqCst);
         assert!(Arc::ptr_eq(&app.session.doc, &design), "{mode:?}: the design is as it was");
         assert_eq!(app.agent_chat.waiting(), 0, "{mode:?}: nothing asks after Stop");
         assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], true, "{mode:?}: its own way back is still open");
+        // Once: the same request again is nobody's.
+        app.run("solid.box", boxed(80.0)["params"].clone()).unwrap();
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], false, "{mode:?}: a second time");
+        assert_eq!(app.session.doc.features.len(), 1, "{mode:?}");
+    }
+}
+
+/// Each design numbers its own checkpoints: the script's number on another design, which has one
+/// of that number, takes nothing back there.
+#[test]
+fn a_stopped_script_cannot_go_back_in_another_design() {
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    cancel(&mut app);
+    let mut other = solidcraft_engine_app::session();
+    while other.checkpoint() < taken.as_u64().unwrap() {}
+    other.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    let own = std::mem::replace(&mut app.session, other);
+    let back = answered(&mut app, &tx, restore(&taken));
+    assert_eq!(back["ok"], false, "{back}");
+    assert_eq!(app.session.doc.features.len(), 1, "the other design keeps its box");
+    app.session = own;
+    assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], true, "its own design still goes back");
+    assert!(app.session.doc.features.is_empty());
+}
+
+/// A step that computed past the wait after Stop: the script asks to go back only once the next
+/// message runs, or was stopped too. It is refused in every mode; what was made since stays.
+#[test]
+fn a_script_left_behind_cannot_go_back_in_a_later_message() {
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        for stopped in [false, true] {
+            let (mut app, tx, call, taken) = app_in_a_script(1);
+            cancel(&mut app);
+            call.left_behind.store(1, std::sync::atomic::Ordering::SeqCst);
+            end_turn(&mut app);
+            app.preferences.ai_permissions = mode;
+            app.agent_chat.stopped = false;
+            app.agent_chat.state = Some(State::Busy);
+            start_turn(&mut app, "another box".into(), false, None, Vec::new());
+            app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+            if stopped {
+                cancel(&mut app);
+            }
+            let late = answered(&mut app, &tx, restore(&taken));
+            assert!(late["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{mode:?} {stopped}: {late}");
+            assert_eq!(app.session.doc.features.len(), 2, "{mode:?} {stopped}");
+            assert_eq!(app.agent_chat.waiting(), 0, "{mode:?} {stopped}: nothing asks");
+        }
+    }
+}
+
+/// A call whose time was over, in a message that goes on: it still goes back, unless the user
+/// changed the design meanwhile.
+#[test]
+fn a_script_past_its_time_goes_back_unless_the_user_changed_the_design() {
+    for changed in [false, true] {
+        let (mut app, tx, call, taken) = app_in_a_script(1);
+        call.left_behind.store(1, std::sync::atomic::Ordering::SeqCst);
+        call.call.store(2, std::sync::atomic::Ordering::SeqCst);
+        if changed {
+            app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+        }
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], !changed);
+        assert_eq!(app.session.doc.features.len(), if changed { 2 } else { 0 });
     }
 }
 
@@ -662,7 +739,7 @@ fn a_stopped_script_can_run_nothing_else() {
 fn a_stopped_script_cannot_go_back_to_the_users_checkpoint() {
     let (mut app, tx) = app_in_a_turn();
     let users = app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].clone();
-    app.agent_chat.backend = Some(Box::new(OwnCalls(Arc::new(std::sync::atomic::AtomicU64::new(1)))));
+    app.agent_chat.backend = Some(Box::new(OwnCalls::on(1)));
     app.agent_chat.running_kind = Some(agents::Kind::Api);
     app.preferences.ai_permissions = agents::Mode::All;
     assert_eq!(answered(&mut app, &tx, boxed(0.0))["ok"], true);
