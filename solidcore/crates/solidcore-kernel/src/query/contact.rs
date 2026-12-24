@@ -46,6 +46,7 @@ use crate::error::query::QueryFailure;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::{gamma, Verdict};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -2566,6 +2567,40 @@ fn prepared_extent_along(
     }
 }
 
+/// Project the affine plane about the shared origin before adding its
+/// parameter terms. Interval subtraction encloses the origin shift even
+/// for small parts authored at large coordinates.
+fn plane_trim_projection(plane: &Plane, uv: &Extent2d, origin: Point3, n: Vec3) -> Interval {
+    let project = |p: Vec3, origin: Point3| {
+        p.to_array()
+            .into_iter()
+            .zip(origin.to_array())
+            .zip(n.to_array())
+            .fold(Interval::ZERO, |sum, ((p, o), n)| {
+                sum.add(
+                    Interval::point(p)
+                        .sub(Interval::point(o))
+                        .mul(Interval::point(n)),
+                )
+            })
+    };
+    let at = plane.position();
+    let scale = plane.uv_scale();
+    let u = Interval {
+        lo: uv.min().x,
+        hi: uv.max().x,
+    }
+    .mul(Interval::point(scale.x));
+    let v = Interval {
+        lo: uv.min().y,
+        hi: uv.max().y,
+    }
+    .mul(Interval::point(scale.y));
+    project(at.origin(), origin)
+        .add(project(at.x_axis(), Point3::ZERO).mul(u))
+        .add(project(at.y_axis(), Point3::ZERO).mul(v))
+}
+
 /// On a plane, a projection has its extrema on the trimming loops. Map the
 /// corners of their certified UV box through the affine plane instead of using
 /// the face's wider stored parameter box or the toleranced 3D edge records.
@@ -2595,20 +2630,12 @@ fn depth_extent_along(
         let Some(uv) = certified_uv_trim_domain(k, body, face.face)? else {
             return prepared_extent_along(Some(k), prep, n);
         };
-        for (u, v) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
-            let uv = uv.evaluate(u, v);
-            let [p, du, dv] = plane.first_partials(uv);
-            let d = (p - prep.origin).dot(n);
-            let scale = (plane.position().origin() - prep.origin).length()
-                + du.length() * uv.x.abs()
-                + dv.length() * uv.y.abs();
-            let pad = gamma(32) * scale;
-            if !d.is_finite() || !pad.is_finite() {
-                return prepared_extent_along(Some(k), prep, n);
-            }
-            lo = lo.min(round_down(d - pad));
-            hi = hi.max(round_up(d + pad));
+        let range = plane_trim_projection(plane, &uv, prep.origin, n);
+        if !range.is_finite() {
+            return prepared_extent_along(Some(k), prep, n);
         }
+        lo = lo.min(range.lo);
+        hi = hi.max(range.hi);
     }
     Ok((lo <= hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
 }
@@ -3705,6 +3732,25 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.is_cancelled(), "{error}");
+    }
+
+    #[test]
+    fn a_distant_plane_trim_keeps_its_sub_ulp_projection() {
+        use crate::geom::vector2d::Vec2;
+
+        let origin = Point3::new(1e12, 0.0, 0.0);
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            origin,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let range = plane_trim_projection(&plane, &domain, origin, Vec3::X);
+        let reach = 1.0 / 2.0_f64.sqrt();
+        assert!(range.lo <= -reach && range.hi >= reach, "{range:?}");
+        assert!(range.hi - range.lo < 2.0 * reach + 1e-12, "{range:?}");
     }
 
     #[test]
