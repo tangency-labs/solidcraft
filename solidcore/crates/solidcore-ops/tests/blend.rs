@@ -27545,7 +27545,7 @@ fn a_rim_tangent_to_the_side_edge_is_still_refused() {
         .members;
     let refused = blend(&body, Blend::Round, &chain, &[1.0], &[], Corners::Filled);
     assert!(
-        matches!(refused, Err(Error::FaceClosesToPoint { at: Some(_) })),
+        matches!(refused, Err(Error::FaceClosesToPoint { at: Some(_), .. })),
         "{refused:?}"
     );
 }
