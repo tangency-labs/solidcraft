@@ -25,6 +25,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}
         run: |
-          # shellcheck disable=SC2016 # the backticks are Markdown
           gh api -X DELETE "$PR/labels/full-ci" > /dev/null
+          # shellcheck disable=SC2016 # the backticks are Markdown
           gh api -X POST "$PR/comments" -f body='We start the full tests once, after the review, so I took `full-ci` off. If you think this is ready for them, say so in a comment.' > /dev/null
