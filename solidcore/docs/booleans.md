@@ -1088,6 +1088,16 @@ What the port does today:
   highest (#37415); it was read as lying on the top over its whole length. A side whose first
   Bézier piece is the plane to rounding, and turns away in a later one, is still coincident at
   this edge.
+- **A side that starts flush and then crosses.** The same side meets the flat again further on, and
+  every solve takes one answer where the two meetings lie in one span. The crossings are read
+  from the profile's control points instead (`surface/surface/plane_crossings.rs`): for the lines
+  of the side on the flat, also for a side read back from a record as a B-spline surface
+  (`missed_wall_lines`), and for the side's cap edges on the flat's borders
+  (`side_crossings_left_out`). A single dip beside the side's edge is drawn as a dip, not taken for
+  the edge (`edge_along_face.rs`, "One dip"), and where a curve's two ends disagree whether it runs
+  in a face, a point between them decides. All of this is tried first
+  (`AddedCrossings::further`, `solidcore-ops/src/session.rs`): where the body made does not stand,
+  or is wrong at a dip, the operation is done again without it (#37415).
 - **Circles a hair less than tangent.** Two coplanar circles that overlap past touching by δ
   cross at two points `2√(2δ r1 r2 / (r1 ± r2))` apart (`2√(rδ)` for equal radii from
   outside), far beyond δ, while the circles stay within δ of each other between them; each
