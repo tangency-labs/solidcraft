@@ -43,6 +43,7 @@ pub mod browser_search;
 #[cfg(test)]
 mod browser_search_tests;
 mod brush_3d;
+mod cage_edit;
 pub mod canvas;
 mod card_resize;
 pub mod cli_link;
@@ -243,8 +244,6 @@ mod perf_big_tests;
 mod prompt_cards_tests;
 #[cfg(test)]
 mod scale_tests;
-#[cfg(test)]
-mod surface_clamp_tests;
 #[cfg(test)]
 mod surface_errors_tests;
 #[cfg(test)]
@@ -549,6 +548,7 @@ pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
 pub mod tspline_edit;
+mod tspline_rim;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -1111,6 +1111,9 @@ pub struct SolveApp {
     pub(crate) import_report: Option<import_report::Shown>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
+    /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
+    /// written on the worker (`control::handle_saving_off_thread`).
+    batch_save_caller: Option<save_job::BatchCaller>,
     /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
@@ -1575,6 +1578,8 @@ pub struct SolveApp {
     /// The language the installed font fallback chain is ordered for (`ui_kit::type_face::fallback_order`);
     /// changing `preferences.language` re-installs the fonts on the next frame.
     applied_fonts_language: String,
+    /// Whether the Japanese or the Chinese fallback leads, after the text on screen.
+    cjk_lead: fonts::CjkLead,
     /// The interface font the fonts were last set up with (`Prefs::ui_font`).
     applied_ui_font: String,
     /// The fonts installed include the system's fallback faces.
@@ -1712,6 +1717,7 @@ impl SolveApp {
             workshop: Default::default(),
             import_report: None,
             saving: None,
+            batch_save_caller: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
@@ -1934,6 +1940,7 @@ impl SolveApp {
             view_windows: view_windows::Windows::default(),
             window_title: Default::default(),
             applied_fonts_language: "en".into(),
+            cjk_lead: Default::default(),
             applied_ui_font: String::new(),
             applied_system_fonts: false,
         };
@@ -4517,6 +4524,7 @@ impl SolveApp {
             }
             return;
         }
+        let id = sketch3d::tool_command(self, id);
         if let Some(mut t) = tools::Tool::for_command(id) {
             if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
                 let name = self.session.doc.unique_name("Brush");
@@ -4944,6 +4952,14 @@ impl SolveApp {
                 if let Some(f) = self.session.doc.feature(id) {
                     use solidcraft_engine::doc::FeatureKind;
                     let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    // A loft with a section on a flat 3D sketch loop has an editor, which cannot
+                    // show that section yet (#32026): say so, and what edits it.
+                    if let FeatureKind::Loft { sections, .. } = &f.kind
+                        && sections.iter().any(|sec| !sec.loop_3d.is_empty())
+                    {
+                        self.set_status(tr!(language, "ui.loft_3d_loop_no_editor"), false);
+                        return;
+                    }
                     let kind = match &f.kind {
                         FeatureKind::Import { .. } => language.text("ui.feature_kind.import"),
                         FeatureKind::MeshImport { .. } => language.text("ui.feature_kind.mesh_import"),
@@ -6460,6 +6476,7 @@ impl SolveApp {
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
+        context_menu::refresh_extract_trial(self, ctx);
         if fresh_input {
             let typing = ctx.egui_wants_keyboard_input();
             if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
@@ -6595,6 +6612,9 @@ impl SolveApp {
             self.esc_handled = false;
         }
         self.step_view_animation(ctx);
+        // This window's own rings (a refused-faces list's row, Repair Part's face), asked while
+        // it was last drawn, as the main window's logic hands its own over.
+        refused_part::next_frame(self, ctx);
         ui_kit::install_keyboard_focus(ctx);
         if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             panel_runtime::reserve_host_input(self, ctx);
@@ -6876,6 +6896,7 @@ impl SolveApp {
         // The view's own dark or light only changes tokens, not egui's visuals: no restyle.
         solidcraft_theme::set_viewport_dark(self.preferences.viewport_theme.dark());
         solidcraft_theme::set_viewport_background(self.preferences.viewport_background_colours());
+        solidcraft_theme::set_classic_view(self.preferences.viewport_look == prefs::ViewportLook::Classic);
         if !self.styled || solidcraft_theme::is_dark() != self.ui.dark || solidcraft_theme::vision() != self.preferences.color_vision {
             solidcraft_theme::set_dark(self.ui.dark);
             solidcraft_theme::set_vision(self.preferences.color_vision);
@@ -6981,6 +7002,10 @@ impl SolveApp {
         // Last, over everything drawn: a plugin's tint over the panels, then its pass for the frame.
         #[cfg(not(target_arch = "wasm32"))]
         plugin_tint::end(self, ui.ctx());
+        // The fonts are shared by all windows, so the main one decides.
+        if !self.view_windows.is_child() {
+            self.cjk_lead.follow_painted_text(ui.ctx(), solidcraft_ui_text::effective_language(&self.preferences.language));
+        }
         self.frame_ms = now_ms() - t0;
         frame_watch::step(self, "the rest of the frame");
         render_workspace::displayed::finish(self, ui.ctx());
