@@ -7814,48 +7814,62 @@ mod tests {
         }
     }
 
-    /// #32919 with the sliver step: a base whose first span is 1e-7 wide gives a net the body
-    /// check would refuse. The base is the flat square [0, 1]² at z = 0, bilinear, with knots at
-    /// u = 1e-7 and v = 0.5, so every net point of the span u in [0, 1e-7] is within 1e-7 of the
-    /// row at u = 0. Under `Refuse` the net is made again without that span, from u = 1e-7 on, 0.25
-    /// off the square. An offset by 0.25 of that sheet kept whole, with its definition, is 0.5 from
-    /// the square; its composed net has the same sliver, so the face gets the kept sheet's own
-    /// offset, cut: 0.25 from the kept sheet. Under `KeepImplicit` both faces stay as they are, for
-    /// the writer.
+    /// #32919 with the sliver step: a base whose first span is a sliver gives a net the body check
+    /// would refuse. The base is the half cylinder of radius 5 about z, 10 tall (two quarter arcs,
+    /// weights 1, 1/√2, 1), its lines straight in two spans, z from 0 to 1e-7 over v in [0, 1e-4]
+    /// and on to 10 at v = 1: small in space, but wider in v than the 1e-6 a trim snaps to a knot
+    /// within. At the arcs' joint the sliver's side is a point to the check. Under `Refuse` the net
+    /// is made again without that span, from v = 1e-4 on, 0.25 off the cylinder. An offset by 0.25
+    /// of that sheet kept whole, with its definition, is 0.5 off the cylinder; its composed net has
+    /// the same sliver, so the face gets the kept sheet's own offset, cut: 0.25 from the kept sheet.
+    /// Under `KeepImplicit` both faces stay as they are, for the writer, and for the sliver: the
+    /// net of a surface of revolution, its circles turned, is not left there for its C0 knots
+    /// (`keep_implicit_gives_a_turned_face_its_circles_turned`).
     #[test]
     fn a_sliver_end_is_cut_for_a_thicken_and_left_to_the_writer_for_an_offset() {
-        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::math::CPoint;
         use crate::nurbs::srf_basic::Surface as Nurb;
         use crate::surface::offset_surface::OffsetSurface;
-        let h = 1.0e-7;
-        let mut kernel = Kernel::default();
-        let rows: Vec<Vec<CPoint>> = [0.0, h, 1.0]
+        let (h, rise) = (1.0e-4, 1.0e-7);
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        // the control points of the half circle, homogeneous
+        let arc = [
+            (5.0, 0.0, 1.0),
+            (5.0 * w, 5.0 * w, w),
+            (0.0, 5.0, 1.0),
+            (-5.0 * w, 5.0 * w, w),
+            (-5.0, 0.0, 1.0),
+        ];
+        let rows: Vec<Vec<CPoint>> = arc
             .iter()
-            .map(|&x| {
-                [0.0, 0.5, 1.0]
-                    .map(|y| CPoint::new(x, y, 0.0, NOW))
+            .map(|&(x, y, w)| {
+                [0.0, rise, 10.0]
+                    .map(|z| CPoint::new(x, y, z * w, w))
                     .to_vec()
             })
             .collect();
-        let knots = |t: f64| vec![0.0, 0.0, t, 1.0, 1.0];
-        let square = Surface::from(BSplineSurface::from_nurb(
-            Nurb::new(rows, 1, 1, knots(h), knots(0.5)).unwrap(),
-            false,
-        ));
-        let once = OffsetSurface::new(&kernel, 0.25, square, true, 0).unwrap();
+        let circle = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let half = Nurb::new(rows, 2, 1, circle, vec![0.0, 0.0, h, 1.0, 1.0]).unwrap();
+        let mut kernel = Kernel::default();
+        let base = Surface::from(BSplineSurface::from_nurb(half, false));
+        let once = OffsetSurface::new(&kernel, 0.25, base, true, 0).unwrap();
         let (kept, _) = certified_offset_surface(&kernel, &once, 1.0e-6).unwrap();
-        assert!(
-            domain_without_sliver_ends(&kernel, &kept, 1.0e-6)
-                .unwrap()
-                .is_some(),
-            "the whole net ends in a sliver"
-        );
         let twice = OffsetSurface::new(&kernel, 0.25, kept, true, 0).unwrap();
-        assert!(matches!(
-            first_base_offset(&kernel, &twice).unwrap(),
-            FirstBase::Composed(_)
-        ));
-        for (offset, z) in [(once, 0.25), (twice, 0.5)] {
+        let FirstBase::Composed(composed) = first_base_offset(&kernel, &twice).unwrap() else {
+            panic!("the offset of a kept sheet composes");
+        };
+        // each whole net ends in a sliver, and nothing before the sliver step leaves it implicit
+        for whole in [&once, &composed] {
+            assert!(is_turned(&kernel, whole.base_surface()).unwrap());
+            let (net, _, circle_joints) =
+                certified_offset_surface_with_joints(&kernel, whole, 1.0e-6).unwrap();
+            assert!(circle_joints);
+            let cut = domain_without_sliver_ends(&kernel, &net, 1.0e-6)
+                .unwrap()
+                .expect("the whole net ends in a sliver");
+            assert_eq!((cut.min().y, cut.max().y), (h, 1.0));
+        }
+        for (offset, moved) in [(once, 0.25), (twice, 0.5)] {
             for uncertifiable in [Uncertifiable::Refuse, Uncertifiable::KeepImplicit] {
                 let mut brep = Brep::new();
                 let (f, _) = add_face(&mut brep, Surface::from(offset.clone()));
@@ -7877,18 +7891,31 @@ mod tests {
                 if uncertifiable == Uncertifiable::KeepImplicit {
                     assert!(
                         matches!(sheet.kind(), SurfaceKind::OffsetSurface(_)),
-                        "{z}: left for the writer"
+                        "{moved}: left for the writer"
                     );
                     continue;
                 }
-                let from = sheet.natural_uv_domain_if_built().min().x;
-                assert!((from - h).abs() < 0.5 * h, "{z}: the net starts at {from}");
+                let from = sheet.natural_uv_domain_if_built().min().y;
+                assert!(
+                    (from - h).abs() < 1.0e-9,
+                    "{moved}: the net starts at {from}"
+                );
                 assert!(domain_without_sliver_ends(&kernel, &sheet, 1.0e-6)
                     .unwrap()
                     .is_none());
-                assert_eq!(sheet.offset_definition().unwrap().distance(), 0.25, "{z}");
-                let p = sheet.evaluate_point(&kernel, Vec2::new(0.5, 0.5)).unwrap();
-                assert!((p.z.abs() - z).abs() < 1.0e-6, "{z}: {p:?}");
+                assert_eq!(
+                    sheet.offset_definition().unwrap().distance(),
+                    0.25,
+                    "{moved}"
+                );
+                // the offset of a cylinder keeps the height: at v = 0.5, 0.4999 of the 0.9999 of v
+                // the second span takes from z = 1e-7 to 10
+                for (v, z) in [(h, rise), (0.5, 4.999_500), (1.0, 10.0)] {
+                    let p = sheet.evaluate_point(&kernel, Vec2::new(0.3, v)).unwrap();
+                    let off = (det::hypot(p.x, p.y) - 5.0).abs();
+                    assert!((off - moved).abs() < 2.0e-6, "{moved}: {off} at v = {v}");
+                    assert!((p.z - z).abs() < 2.0e-6, "{moved}: z = {} at v = {v}", p.z);
+                }
             }
         }
     }
