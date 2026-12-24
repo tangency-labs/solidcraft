@@ -4600,8 +4600,20 @@ fn a_letter_with_a_hook_past_its_foot_extrudes_as_one_body() {
 /// them, with the same faces.
 #[test]
 fn letters_saved_by_0_69_0_with_tight_curves_open_with_the_same_faces() {
+    let s = reopened_with_font("text-tight-curves-0.69.0.sc", "/tmp/sc-fonts/tight.otf", 2, &tight_font());
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let got = faces_and_volumes(&s);
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [15, 8], "{got:?}");
+    for ((_, volume), want) in got.iter().zip([tight_volume(TIGHT_M, 19.05), tight_volume(TIGHT_J, 5.0)]) {
+        assert!((volume - want).abs() < 1e-6 * want, "{volume} (want {want})");
+    }
+}
+
+/// The saved design `name`, opened without its saved bodies and with its `count` texts pointed
+/// from the font file `from` at `font`, so its sketches and bodies are made again.
+fn reopened_with_font(name: &str, from: &str, count: usize, font: &std::path::Path) -> Session {
     use std::io::{Read as _, Write as _};
-    let saved = std::fs::read(tight_font().with_file_name("text-tight-curves-0.69.0.sc")).unwrap();
+    let saved = std::fs::read(tight_font().with_file_name(name)).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
     let mut out = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut out);
@@ -4615,24 +4627,90 @@ fn letters_saved_by_0_69_0_with_tight_curves_open_with_the_same_faces() {
         entry.read_to_end(&mut data).unwrap();
         if name == "document.json" {
             let text = String::from_utf8(data).unwrap();
-            assert_eq!(text.matches(r#""/tmp/sc-fonts/tight.otf""#).count(), 2);
-            data = text.replace(r#""/tmp/sc-fonts/tight.otf""#, &json!(tight_font()).to_string()).into_bytes();
+            let from = json!(from).to_string();
+            assert_eq!(text.matches(&from).count(), count);
+            data = text.replace(&from, &json!(font).to_string()).into_bytes();
         }
         zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
         zip.write_all(&data).unwrap();
     }
     zip.finish().unwrap();
-    let path = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-tight-text-{}.sc", std::process::id()));
+    let path = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{}-{name}", std::process::id()));
     std::fs::write(&path, out.into_inner()).unwrap();
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     let _ = std::fs::remove_file(&path);
+    s
+}
+
+/// Two letters of `text-turned-curves.otf`, whose capitals are 720 units high, by Green's theorem
+/// over the outlines they were drawn with: A is one arch, and B an arch of 155649.6 with a loose
+/// bar of 59.31 by 60.6 beside its top.
+const TURNED_A: f64 = 177_408.0;
+const TURNED_B: f64 = 155_649.6 + 59.31 * 60.6;
+
+fn turned_font() -> std::path::PathBuf {
+    tight_font().with_file_name("text-turned-curves.otf")
+}
+
+/// The volume of `area` units of `text-turned-curves.otf`, `height` mm high and 3 mm deep.
+fn turned_volume(area: f64, height: f64) -> f64 {
+    area * (height / 720.0).det_powi(2) * 3.0
+}
+
+/// A letter's direction has no part in whether it extrudes (#39242). The smallest radius the kernel
+/// takes grows with a curve's box along the world's axes: A's curve passes upright and failed
+/// turned, or on a slanted sketch plane. B got its corner upright only.
+#[test]
+fn a_letter_with_a_tight_curve_extrudes_whatever_way_it_faces() {
+    // a plane whose normal leans the same way from all three axes
+    let (a, b, c) = (0.5_f64.sqrt(), 1.0 / 6.0_f64.sqrt(), 2.0 / 6.0_f64.sqrt());
+    let slanted = json!({"origin": [0, 0, 0], "x_dir": [a, -a, 0.0], "y_dir": [b, b, -c]});
+    for (letter, area, bodies) in [("A", TURNED_A, 1), ("B", TURNED_B, 2)] {
+        for (plane, angles) in [(json!("XY"), &[0, 5, 15, 30, 45, 60, 75, 90, 135, 200][..]), (slanted.clone(), &[0, 20, 45, 90][..])] {
+            for angle in angles {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": plane}));
+                run(&mut s, "sketch.text", json!({"text": letter, "at": [0, 0], "height": 12, "angle": angle, "font": turned_font()}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+                let got = faces_and_volumes(&s);
+                assert_eq!(got.len(), bodies, "{letter} at {angle} on {plane}: {got:?}");
+                let (volume, want) = (got.iter().map(|g| g.1).sum::<f64>(), turned_volume(area, 12.0));
+                assert!((volume - want).abs() < 1e-3 * want, "{letter} at {angle} on {plane}: {volume} (want {want})");
+            }
+        }
+    }
+}
+
+/// J and M are taken as drawn whatever way they face: no corner, and every face the font gives them.
+#[test]
+fn a_letter_taken_as_drawn_keeps_its_faces_when_it_is_turned() {
+    for (letter, height, area, faces) in [("J", 5.0, TIGHT_J, 8), ("M", 19.05, TIGHT_M, 15)] {
+        for angle in [15, 45, 100] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.text", json!({"text": letter, "at": [0, 0], "height": height, "angle": angle, "font": tight_font()}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+            let got = faces_and_volumes(&s);
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [faces], "{letter} at {angle}");
+            let want = tight_volume(area, height);
+            assert!((got[0].1 - want).abs() < 1e-6 * want, "{letter} at {angle}: {} (want {want})", got[0].1);
+        }
+    }
+}
+
+/// `text-turned-curves-0.71.0.sc` was saved by SolidCraft 0.71.0: 12 mm letters of
+/// `text-turned-curves.otf`, extruded 3 mm. A stands upright and built; an A and a B at 45 degrees
+/// were refused. All of them build now.
+#[test]
+fn turned_letters_0_71_0_refused_build_when_the_design_is_opened() {
+    let s = reopened_with_font("text-turned-curves-0.71.0.sc", "/tmp/sc-fonts/turned.otf", 3, &turned_font());
     assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
     let got = faces_and_volumes(&s);
-    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [15, 8], "{got:?}");
-    for ((_, volume), want) in got.iter().zip([tight_volume(TIGHT_M, 19.05), tight_volume(TIGHT_J, 5.0)]) {
-        assert!((volume - want).abs() < 1e-6 * want, "{volume} (want {want})");
-    }
+    assert_eq!(got.len(), 4, "{got:?}");
+    let (volume, want) = (got.iter().map(|g| g.1).sum::<f64>(), turned_volume(2.0 * TURNED_A + TURNED_B, 12.0));
+    assert!((volume - want).abs() < 1e-3 * want, "{volume} (want {want})");
 }
 
 #[test]
