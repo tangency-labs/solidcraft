@@ -2834,6 +2834,41 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
     }
 }
 
+/// A box holding a screw's axis off its centre, screwed about it. Where a face of the box stands
+/// abreast of the axis, the wall its level line sweeps starts tangent to that face, and the curve
+/// where the two meet runs along the box's edge, then turns off it at the touching point: it was
+/// not split there, its end bent over the first 1e-5 mm, and the union was refused. The volumes are the integral over the height and the radius
+/// of the arcs of the turned rectangle.
+#[test]
+fn a_box_screwed_about_an_axis_off_its_centre_is_built() {
+    let turned = |x: f64, y: f64, degrees: f64, pitch: f64| {
+        let tool = make_box([x, y, 0.0], [10.0, 6.0, 4.0]).unwrap();
+        let motion = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees * PI / 180.0,
+            rise: pitch * degrees / 360.0,
+        };
+        swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()))
+    };
+    let mut wrong = Vec::new();
+    for (x, y, degrees, pitch, expected) in [
+        (-1.0, -1.5, 30.0, 20.0, 447.855_53),
+        (-1.0, -1.5, 90.0, 20.0, 860.377_26),
+        (-1.0, -1.5, 200.0, 20.0, 1_616.303_75),
+        (-1.0, -1.5, 90.0, 4.0, 617.927_24),
+        (1.0, -1.5, 90.0, 20.0, 982.310_40),
+        (-5.0, -3.0, 90.0, 20.0, 734.834_60),
+    ] {
+        let made = turned(x, y, degrees, pitch);
+        println!("{x} {y} {degrees} {pitch}: {made:?}, expected {expected}");
+        if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-3) {
+            wrong.push((x, y, degrees, pitch));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// A ball turned about an axis that passes through it beside its centre: a stretch of the torus
 /// about the axis closed by the ball where it starts and where it ends, which meet between the
 /// two points where the axis leaves them. A ball centred on the axis sweeps itself.
