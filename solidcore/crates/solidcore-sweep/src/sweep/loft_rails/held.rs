@@ -119,7 +119,7 @@ impl HeldSections {
             .pieces
             .iter()
             .find(|p| v <= p.end)
-            .or(self.pieces.last())
+            .or_else(|| self.pieces.last())
             .ok_or_else(|| invalid("sections"))?;
         let point = |path: &Path| -> Result<[f64; 4]> {
             let p = path.place.eval(v, Side::Left)?;
