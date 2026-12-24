@@ -3003,6 +3003,18 @@ mod tests {
                 true,
             ),
             (
+                O::LoopGapOpen {
+                    face: None,
+                    beside: None,
+                    off: 2e-3,
+                    tolerance: 1e-3,
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::LoopGapPassLimit {
                     face: None,
                     limit: 64,
@@ -3014,18 +3026,6 @@ mod tests {
             ),
             (
                 O::LoopGapUncertified { face: None },
-                ErrorKind::Unsupported,
-                false,
-                false,
-                false,
-            ),
-            (
-                O::LoopGapOpen {
-                    face: None,
-                    beside: None,
-                    off: 2e-3,
-                    tolerance: 1e-3,
-                },
                 ErrorKind::Unsupported,
                 false,
                 false,
