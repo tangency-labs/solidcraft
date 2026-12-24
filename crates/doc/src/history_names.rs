@@ -12,8 +12,8 @@
 //! piece of `F2:top` bounded by the block's left wall and the slot's left wall. Pieces nothing
 //! around them tells apart are numbered (`#1`, `#2`): in the order along their definition where
 //! the feature says where each starts (exact; a sheet's hole wall along its sketch curve), else in
-//! the order of what they came from when that differs (exact), else by place (unverified). A face
-//! made of several (a
+//! the order of what they came from when that differs (exact), else by place (unverified), along the
+//! direction kept for pieces a feature refers to (see `piece_axes`). A face made of several (a
 //! coplanar join) takes one name and keeps the others as aliases: a reference to one of them is
 //! to a face that is no longer as it was picked, and finds nothing. A face a feature built from
 //! several of its own roles (a side drawn in collinear pieces) has each of them as a name
@@ -88,13 +88,13 @@ impl Names {
 
     /// Names worked out from geometry: the same names, none of them verified, pieces told apart
     /// by the faces around them (`adjacent`: pairs of faces sharing an edge), then numbered by
-    /// place (`centres`, see [`qualify_at`]).
-    pub(crate) fn unverified(names: Vec<String>, adjacent: &[(usize, usize)], centres: Option<&dyn Fn() -> Vec<Vec3>>) -> Names {
+    /// place (`place`, see [`qualify_at`]).
+    pub(crate) fn unverified(names: Vec<String>, adjacent: &[(usize, usize)], place: Option<ByPlace>) -> Names {
         let named = names
             .into_iter()
             .map(|name| Named { name: crate::naming::strip_piece(&name).to_string(), verified: false, ..Named::default() })
             .collect();
-        qualify_at(named, adjacent, centres)
+        qualify_at(named, adjacent, place)
     }
 
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
@@ -159,11 +159,11 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
-    let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
-    let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
+    let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, b, &centres)));
+    let names = qualify_at(named, &adjacent, by_place(&o.feature, b, &centres));
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
     Some(match lineage.pieces.as_deref() {
-        Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
+        Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, ByPlace { feature: &o.feature, body: b, centres: &centres }),
         None => names,
     })
 }
@@ -190,14 +190,14 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     };
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
-    let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
-    let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
+    let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, b, &centres)));
+    let names = qualify_at(named, &adjacent, by_place(&o.feature, b, &centres));
     if needed_centres.get() {
         return None;
     }
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
     let names = match lineage.pieces.as_deref() {
-        Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
+        Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, ByPlace { feature: &o.feature, body: b, centres: &centres }),
         None => names,
     };
     (!needed_centres.get()).then_some(names)
@@ -212,7 +212,7 @@ pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Line
     }
     let names = derive(b, o, lineage)?;
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
-    Some(symmetric_thicken_former_names(names, o, &lineage.history, &operands, &centres))
+    Some(symmetric_thicken_former_names(names, b, o, &lineage.history, &operands, &centres))
 }
 
 /// Before side-aware symmetric Thicken history, both skins were offsets, numbered
@@ -221,6 +221,7 @@ pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Line
 /// the ordinary naming cache.
 fn symmetric_thicken_former_names(
     mut names: Names,
+    b: &ModelBody,
     o: &NamingOrigin,
     history: &History,
     operands: &[OperandNames<'_>],
@@ -243,7 +244,7 @@ fn symmetric_thicken_former_names(
         })
         .collect();
     let Some(former) = former else { return names };
-    let former = qualify_at(former, &adjacency(history), by_place(&o.feature, centres));
+    let former = qualify_at(former, &adjacency(history), by_place(&o.feature, b, centres));
     for ((current, info), old) in names.faces.iter().zip(&mut names.info).zip(former.faces.iter()) {
         if old != current && !info.synonyms.contains(old) {
             info.synonyms.push(old.clone());
@@ -344,7 +345,7 @@ fn split_pieces(
     legacy: Option<&[String]>,
     pieces: &[Option<String>],
     fid: u64,
-    centres: &dyn Fn() -> Vec<Vec3>,
+    place: ByPlace,
 ) -> Names {
     if pieces.len() != names.faces.len() || parents.len() != names.faces.len() {
         return names;
@@ -374,9 +375,9 @@ fn split_pieces(
     // Pieces on one side of every field: numbered along their spread.
     let worked_out = std::cell::OnceCell::new();
     for (name, same) in renamed.into_iter().filter(|(_, same)| same.len() > 1) {
-        let at: &Vec<Vec3> = worked_out.get_or_init(centres);
-        let order =
-            if at.len() == faces.len() { crate::naming::along_spread(same.iter().filter_map(|i| Some((*i, *at.get(*i)?))).collect()) } else { same };
+        let at: &Vec<Vec3> = worked_out.get_or_init(place.centres);
+        let find = |face: &str| parents.iter().position(|(parent, _)| parent == face);
+        let order = place.order(at, &name, same, &find);
         for (k, i) in order.into_iter().enumerate() {
             if let Some(slot) = faces.get_mut(i) {
                 *slot = format!("{name}#{}", k + 1);
@@ -397,12 +398,12 @@ fn split_pieces(
 /// after its parent's former name this way, so a design saved then still finds it (#24956). The
 /// names are each one face's, as `qualify_at` numbers any it cannot tell apart; a stored name that
 /// still matches several faces asks for a reselection.
-fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], centres: Option<&dyn Fn() -> Vec<Vec3>>) -> Option<Vec<String>> {
+fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], place: Option<ByPlace>) -> Option<Vec<String>> {
     if named.iter().all(|n| n.former.is_none()) {
         return None;
     }
     let then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
-    Some(qualify_at(then, adjacent, centres).faces.as_ref().clone())
+    Some(qualify_at(then, adjacent, place).faces.as_ref().clone())
 }
 
 /// Whether `face` was built by this feature without roles (either from an unnamed tool operand or
@@ -473,7 +474,7 @@ impl<'a> OperandNames<'a> {
                         Arc::new(derive(body, o, &stage.lineage).unwrap_or_else(|| {
                             let names = crate::naming::geometric_names(body, o, body.body.face_count());
                             let centres = || crate::naming::face_centres(body).unwrap_or_default();
-                            Names::unverified(names, &crate::naming::mesh_adjacency(body), by_place(&o.feature, &centres))
+                            Names::unverified(names, &crate::naming::mesh_adjacency(body), by_place(&o.feature, body, &centres))
                         }))
                     })
                     .clone();
@@ -884,26 +885,48 @@ fn qualify(named: Vec<Named>, adjacent: &[(usize, usize)]) -> Names {
     qualify_at(named, adjacent, None)
 }
 
-/// How the pieces `f` splits a face into are numbered: by place (`centres`), else, for a feature
-/// saved before that (`Feature::kernel_piece_order`), as the build that saved it numbered them.
-pub(crate) fn by_place<'a>(f: &crate::Feature, centres: &'a dyn Fn() -> Vec<Vec3>) -> Option<&'a dyn Fn() -> Vec<Vec3>> {
-    (!f.kernel_piece_order).then_some(centres)
+/// What numbering the pieces of `body`'s faces by place needs.
+#[derive(Clone, Copy)]
+pub(crate) struct ByPlace<'a> {
+    /// The feature that made the body, which keeps the directions pieces were counted along.
+    feature: &'a crate::Feature,
+    body: &'a ModelBody,
+    /// Each face's centre.
+    centres: &'a dyn Fn() -> Vec<Vec3>,
 }
 
-/// [`qualify`], with `centres` giving each face's centre (worked out only when pieces tie): pieces
-/// that nothing else tells apart are numbered along their spread, not in the kernel's order,
-/// which can differ from one evaluation to the next (#3902). Without `centres`, in the kernel's
-/// order and by the faces they came from, as builds before that numbered them.
-fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&dyn Fn() -> Vec<Vec3>>) -> Names {
-    let by_place = centres.is_some();
-    let worked_out = std::cell::OnceCell::new();
-    // Tied pieces in the order of their spread; as they are when there are no centres.
-    let in_order = |tied: Vec<usize>| -> Vec<usize> {
-        let at: &Vec<Vec3> = worked_out.get_or_init(|| centres.map(|c| c()).unwrap_or_default());
-        if at.len() != named.len() {
-            return tied;
+impl ByPlace<'_> {
+    /// The faces `tied`, which share the name `pieces`, in the order they are numbered in: along the
+    /// directions the feature keeps for them ([`crate::Feature::piece_axes`]), else along their
+    /// spread. As they are where a centre is missing from `at`. `find` gives the face with a name.
+    fn order(&self, at: &[Vec3], pieces: &str, tied: Vec<usize>, find: &dyn Fn(&str) -> Option<usize>) -> Vec<usize> {
+        let Some(cs) = tied.iter().map(|i| Some((*i, *at.get(*i)?))).collect::<Option<Vec<_>>>() else { return tied };
+        let kept = self.feature.piece_axes.iter().find(|kept| kept.pieces == pieces);
+        match kept.and_then(|kept| crate::piece_axes::directions(kept, self.body, find)) {
+            Some(axes) => crate::naming::ordered_along(cs, axes),
+            None => crate::naming::along_spread(cs),
         }
-        crate::naming::along_spread(tied.into_iter().filter_map(|i| Some((i, *at.get(i)?))).collect())
+    }
+}
+
+/// How the pieces `f` splits a face of `body` into are numbered: by place, else, for a feature
+/// saved before that (`Feature::kernel_piece_order`), as the build that saved it numbered them.
+pub(crate) fn by_place<'a>(f: &'a crate::Feature, body: &'a ModelBody, centres: &'a dyn Fn() -> Vec<Vec3>) -> Option<ByPlace<'a>> {
+    (!f.kernel_piece_order).then_some(ByPlace { feature: f, body, centres })
+}
+
+/// [`qualify`], with `place` giving each face's centre (worked out only when pieces tie): pieces
+/// that nothing else tells apart are numbered along their spread, not in the kernel's order,
+/// which can differ from one evaluation to the next (#3902). Without `place`, in the kernel's
+/// order and by the faces they came from, as builds before that numbered them.
+fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], place: Option<ByPlace>) -> Names {
+    let by_place = place.is_some();
+    let worked_out = std::cell::OnceCell::new();
+    // Tied pieces named `pieces` in the order of their place; as they are when there are no centres.
+    let in_order = |pieces: &str, tied: Vec<usize>| -> Vec<usize> {
+        let Some(place) = &place else { return tied };
+        let at: &Vec<Vec3> = worked_out.get_or_init(place.centres);
+        place.order(at, pieces, tied, &|face| named.iter().position(|n| n.name == face))
     };
     let n = named.len();
     let mut bounds: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
@@ -994,9 +1017,9 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
                     let kind = named.get(i).and_then(|x| x.origins.as_deref()).unwrap_or_default().iter().map(|o| without_index(*o)).collect();
                     by_kind.entry(kind).or_default().push(i);
                 }
-                tied = by_kind.into_values().flat_map(&in_order).collect();
+                tied = by_kind.into_values().flat_map(|tied| in_order(&key, tied)).collect();
             } else {
-                tied = in_order(tied);
+                tied = in_order(&key, tied);
             }
             for (k, i) in tied.iter().enumerate() {
                 if let Some(slot) = names.get_mut(*i) {
@@ -1015,7 +1038,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
         seen.entry(name.clone()).or_default().push(i);
     }
     for (name, same) in seen.into_iter().filter(|(_, same)| same.len() > 1) {
-        for (k, i) in in_order(same).into_iter().enumerate() {
+        for (k, i) in in_order(&name, same).into_iter().enumerate() {
             if let Some(slot) = names.get_mut(i) {
                 *slot = format!("{name}#{}", k + 1);
             }

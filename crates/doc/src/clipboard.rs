@@ -777,6 +777,12 @@ impl crate::Feature {
         for n in &mut self.face_names {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
+        // The copy's pieces are counted as the original's are, so names copied with it find them.
+        for kept in &mut self.piece_axes {
+            for n in std::iter::once(&mut kept.pieces).chain(&mut kept.faces) {
+                *n = remap_topology(n, ids, bodies);
+            }
+        }
         for (i, n) in self.edge_names.iter_mut().enumerate() {
             let faces = frozen_faces.edges.get(i).map_or(frozen_faces, |body| frozen_faces.on(body));
             *n = remap_frozen_faces(n, ids, bodies, faces)?;
@@ -1125,6 +1131,28 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 #[cfg(test)]
 mod clone_tests {
     use super::*;
+
+    #[test]
+    fn the_way_pieces_are_counted_is_remapped_as_the_names_picked_on_them() {
+        let mut doc = crate::Document::new("Copy");
+        let plane = PlaneRef::Origin { name: "XY".into() };
+        let mirror = FeatureKind::Mirror { features: vec![], plane, bodies: vec![], combine: false, placements: vec![] };
+        let id = doc.add_feature(mirror, None).unwrap();
+        let feature = doc.feature_mut(id).unwrap();
+        let pieces = "F8:blend(F6:side:l4|F6:top)#[F6:top]";
+        feature.piece_axes = vec![crate::PieceAxis {
+            pieces: pieces.into(),
+            faces: ["F6:side:l1".into(), "F6:side:l2".into()],
+            along: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }];
+        feature.face_names = vec![format!("{pieces}#2")];
+        let ids = BTreeMap::from([(6, 16), (8, 18)]);
+        feature.remap_references_in_place(&ids, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let [kept] = feature.piece_axes.as_slice() else { panic!("{:?}", feature.piece_axes) };
+        assert_eq!(kept.pieces, "F18:blend(F16:side:l4|F16:top)#[F16:top]");
+        assert_eq!(kept.faces, ["F16:side:l1", "F16:side:l2"]);
+        assert_eq!(feature.face_names, [format!("{}#2", kept.pieces)]);
+    }
 
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {

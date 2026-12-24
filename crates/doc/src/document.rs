@@ -7249,6 +7249,14 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// The directions the pieces this feature numbered (`F8:top#2`) are counted along, for the
+    /// pieces another feature refers to (#38805): their numbers then stay when a change of a
+    /// dimension makes the pieces spread further along another axis. Read from the numbers the
+    /// pieces have, by the next command that pins body names or as the design opens, so storing
+    /// them renames nothing. Pieces without an entry are counted along the axis they spread
+    /// furthest along ([`crate::PieceAxis`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piece_axes: Vec<crate::PieceAxis>,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
     /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
@@ -10474,6 +10482,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            piece_axes: Vec::new(),
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
