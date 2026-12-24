@@ -458,13 +458,15 @@ pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<
     if let Some(view) = ids::decode(given).and_then(|id| d.view(id)) {
         return Ok(view.id);
     }
+    // Its label's words as the sheet prints them.
+    let words: &dyn Fn(&solidcraft_geom::cell::PaperText) -> std::borrow::Cow<'_, str> = &|text| crate::paper_words::resolve(&d.language, text);
     // Check every text form together: a name must not hide another view's label.
     let matches: Vec<_> = d
         .views
         .iter()
         .filter(|view| {
             view.saved_name().is_some_and(|name| name.trim() == given)
-                || view.called().is_some_and(|label| label.trim() == given)
+                || view.called(words).is_some_and(|label| label.trim() == given)
                 || view_label(d, view).trim() == given
         })
         .collect();
@@ -478,7 +480,7 @@ pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<
         .iter()
         .take(8)
         .map(|view| {
-            let label = view.saved_name().map(str::to_string).or_else(|| view.called()).unwrap_or_else(|| view_label(d, view));
+            let label = view.saved_name().map(str::to_string).or_else(|| view.called(words)).unwrap_or_else(|| view_label(d, view));
             format!("{label} ({})", ids::encode(view.id))
         })
         .collect();

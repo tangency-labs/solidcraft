@@ -230,15 +230,7 @@ fn a_title_is_the_description_or_else_the_name() {
     let read = |metadata: &Metadata| {
         let bracket =
             Component { name: "Bracket", metadata, properties: None, name_split: None, material: None, finish: None, mass: None, sheet_metal: None };
-        let values = Values {
-            drawing: &d,
-            sheet: 0,
-            component: Documented::Present(bracket),
-            model_units: None,
-            file_name: None,
-            answers: None,
-            parameters: None,
-        };
+        let values = Values { drawing: &d, sheet: 0, component: Documented::Present(bracket), model_units: None, file_name: None, answers: None };
         (values.text(&content), values.empty_fields(&content))
     };
     assert_eq!(read(&metadata), ("Bracket".to_string(), Vec::new()));

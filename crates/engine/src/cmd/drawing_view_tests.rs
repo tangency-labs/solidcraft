@@ -8091,7 +8091,7 @@ fn drawing_view_printed_and_saved_names_resolve_with_structural_labels() {
     let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
     view.label.as_mut().unwrap().letter = "B".into();
     view.name = "Cut through block".into();
-    assert_eq!(view.called().as_deref(), Some("B-B"));
+    assert_eq!(view.called(&|text| crate::paper_words::resolve("en", text)).as_deref(), Some("B-B"));
     s.doc_mut().put_drawing(Arc::new(d));
     for text in ["B-B", " Cut through block ", "Section of Front"] {
         assert_eq!(run(&mut s, INSPECT, json!({"view": text}))["view"], section["view"]);
