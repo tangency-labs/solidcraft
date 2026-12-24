@@ -5438,6 +5438,14 @@ fn a_joint_to_a_plane_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
 /// (20.32 mm) off the plane, not at 1 mm less 5.08 mm.
 #[test]
 fn a_joint_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
+    let s = joint_offset_beside_a_parameter();
+    let at = place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0));
+    assert!(near(at, Vec3::new(25.0, 5.0, 20.32)), "{at:?}");
+}
+
+/// An inch design with `w` at 0.2 in and PartA (a 10 mm cube) held on XY by a planar joint whose
+/// offset is `1 - w`.
+fn joint_offset_beside_a_parameter() -> Session {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "PartA", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
@@ -5447,7 +5455,55 @@ fn a_joint_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
     let part_a = occ(&s, "PartA");
     let r = run(&mut s, "joint.create", json!({"type": "planar", "a": {"plane": "XY"}, "b": {"occurrence": part_a, "face": [25, 5, 0]}, "offset": "1 - w"}));
     assert_eq!(r["conflicts"], json!([]));
-    let at = place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0));
+    s
+}
+
+/// A design saved before joint lengths read their bare number in the design's unit holds the part
+/// at the millimetre reading, 1 - 5.08 mm. Opening it places the part at the new reading, 20.32 mm,
+/// and says so; as this version saves it, nothing moves and nothing is said.
+#[test]
+fn opening_a_part_placed_at_the_millimetre_reading_says_it_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = joint_offset_beside_a_parameter();
+    let part_a = occ(&s, "PartA");
+    let name = s.doc.occurrences.iter().find(|o| o.id == part_a).unwrap().name.clone();
+    let open = |s: &mut Session, file: &str| {
+        let path = dir.path().join(file);
+        // The design as it stands, written without a save's refresh.
+        std::fs::write(&path, solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+        let path = path.to_str().unwrap();
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": path, "reuse_import": false}));
+        let said = reply["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+        (opened, said)
+    };
+    let (_, said) = open(&mut s, "now.sc");
+    assert!(!said.contains("placed elsewhere"), "{said}");
+    // As saved before: the bottom of the part at 1 - 5.08 = -4.08 mm.
+    let o = s.doc_mut().occurrences.iter_mut().find(|o| o.id == part_a).unwrap();
+    o.transform[3][2] += -4.08 - 20.32;
+    let (opened, said) = open(&mut s, "before.sc");
+    assert!(said.contains(&format!("{name} is placed elsewhere than where the design was saved")), "{said}");
+    let at = place(&opened, "PartA", Vec3::new(25.0, 5.0, 0.0));
+    assert!(near(at, Vec3::new(25.0, 5.0, 20.32)), "{at:?}");
+}
+
+/// `joint-offset-beside-parameter-0.68.0.sc` was saved by the SolidCraft 0.68.0 release CLI from
+/// [`joint_offset_beside_a_parameter`]: that release read the joint's `1 - w` in millimetres and
+/// saved PartA's bottom at -4.08 mm. Opened now, the part goes to 20.32 mm (0.8 in) and the open
+/// names it.
+#[test]
+fn a_part_placed_by_a_joint_in_a_design_saved_by_0_68_0_moves_to_the_new_reading_and_says_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-offset-beside-parameter-0.68.0.sc");
+    let saved = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+    let part = saved.occurrences.iter().find(|o| o.name.starts_with("PartA")).unwrap();
+    let saved_at = solidcraft_doc::apply_point(&part.transform, Vec3::new(25.0, 5.0, 0.0));
+    assert!((saved_at.z + 4.08).abs() < 1e-6, "0.68.0 saved the part at z {}", saved_at.z);
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": path.to_str().unwrap(), "reuse_import": false}));
+    let said = reply["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    assert!(said.contains(&format!("{} is placed elsewhere than where the design was saved", part.name)), "{said}");
+    let at = place(&opened, "PartA", Vec3::new(25.0, 5.0, 0.0));
     assert!(near(at, Vec3::new(25.0, 5.0, 20.32)), "{at:?}");
 }
 

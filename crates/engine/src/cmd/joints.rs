@@ -381,6 +381,27 @@ fn reexpressed(doc: &Document, st: &ModelState) -> Reexpressed {
         .collect()
 }
 
+/// What an open says of the parts the refresh that ends it moves because a joint length like
+/// `1 - w` now reads its bare number in the design's unit ([`joints::moving_after_open`]). The
+/// refresh's own steps on a copy: the expressed moves, the joints' expressions and couplings
+/// worked out again, then the placement solve. A design in millimetres, or without such a length,
+/// is not copied or solved.
+pub(crate) fn moving_after_open(doc: &Document, st: &ModelState) -> Vec<String> {
+    if !joints::reads_length_in_design_unit(doc) {
+        return Vec::new();
+    }
+    let mut trial = doc.clone();
+    let shifts = trial.expressed_move_shifts();
+    trial.apply_expressed_shifts(&shifts);
+    let changed = reexpressed(&trial, st);
+    set_reexpressed(&mut trial, changed);
+    let changed = recoupled(&trial, st);
+    set_recoupled(&mut trial, changed);
+    let solved = joints::solve_holding_with_analysis(&trial, st, &BTreeMap::new(), joints::Analysis::Placement);
+    trial.apply_joint_solution(&solved);
+    joints::moving_after_open(doc, &trial)
+}
+
 /// Store the offsets, angles, values and limits [`reexpressed`] worked out.
 fn set_reexpressed(doc: &mut Document, changed: Reexpressed) {
     for (i, (xy, o, a, q, limits)) in changed {

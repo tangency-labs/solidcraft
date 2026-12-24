@@ -1552,6 +1552,73 @@ fn design_length_scale(doc: &Document) -> Option<f64> {
     }
 }
 
+/// Whether what places the design's parts reads a length like `1 - w` whose bare number is in the
+/// design's unit, where it read millimetres before: a design in other units with such a joint
+/// offset, value or limit, coupling size, or move shift written as an expression.
+pub fn reads_length_in_design_unit(doc: &Document) -> bool {
+    if design_length_scale(doc).is_none() {
+        return false;
+    }
+    let expression = |e: &Option<String>| e.as_deref().is_some_and(|e| !crate::expr::is_literal(e));
+    let joints = doc.assembly.joints.iter().any(|j| {
+        let x = &j.exprs;
+        let length = |i: usize| !j.kind.is_angle(i);
+        expression(&x.offset_x)
+            || expression(&x.offset_y)
+            || expression(&x.offset)
+            || x.values.iter().enumerate().any(|(i, e)| length(i) && expression(e))
+            || x.limits.iter().enumerate().any(|(i, ends)| length(i) && ends.iter().any(expression))
+    });
+    let size = |s: &Size| matches!(s, Size::Expr(e) if !crate::expr::is_literal(e));
+    let links = doc.assembly.links.iter().filter_map(|l| l.coupling.as_ref()).any(|c| match c {
+        Coupling::Gear { ra, rb, .. } => size(ra) || size(rb),
+        Coupling::RackPinion { radius, .. } => size(radius),
+        Coupling::Screw { pitch, .. } => size(pitch),
+        Coupling::Cam(cam) => matches!(&cam.follower, cam::Follower::Roller { radius } if size(radius)),
+    });
+    let moves = doc.occurrences.iter().flat_map(|o| &o.expressed_moves).any(|m| m.translate.iter().chain(m.origin.iter()).any(expression));
+    joints || links || moves
+}
+
+/// What an open says of the parts that `saved`, a design as it opened, holds elsewhere than
+/// `placed`, the same design with its expressions worked out again and its joints solved, puts
+/// them. A design saved before joint lengths like `1 - w` read their bare number in the design's
+/// unit placed them by the millimetre reading; the refresh that ends the open moves them, and they
+/// must not move without a word. Nothing is said for a design in millimetres or without such a
+/// length ([`reads_length_in_design_unit`], which the caller asks first so as to solve nothing).
+pub fn moving_after_open(saved: &Document, placed: &Document) -> Vec<String> {
+    /// The most parts named one by one.
+    const NAMED: usize = 20;
+    if !reads_length_in_design_unit(saved) {
+        return Vec::new();
+    }
+    let before = occurrence_worlds(saved);
+    let after = occurrence_worlds(placed);
+    let moved = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-6);
+    let moving: Vec<&crate::Occurrence> = saved
+        .occurrences
+        .iter()
+        .zip(before.iter().zip(&after))
+        .filter(|(_, (a, b))| moved(a, b))
+        .map(|(o, _)| o)
+        .collect();
+    let mut said: Vec<String> = moving
+        .iter()
+        .take(NAMED)
+        .map(|o| {
+            format!(
+                "{} is placed elsewhere than where the design was saved: a joint length like `1 - w` now reads its bare number in the design's unit ({})",
+                o.name,
+                saved.units.trim()
+            )
+        })
+        .collect();
+    if moving.len() > NAMED {
+        said.push(format!("{} more parts are placed elsewhere for the same reason", moving.len() - NAMED));
+    }
+    said
+}
+
 /// Largest length a coupling takes (mm).
 const MAX_SIZE: f64 = 1e7;
 
