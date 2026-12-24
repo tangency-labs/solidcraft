@@ -179,6 +179,27 @@ fn cylinders_fanned_out_by_half_a_degree_join_whole_or_are_refused() {
     }
 }
 
+/// #38554: two equal rings 0.01 apart along their axis join whole or are refused. Joined, one of them
+/// can be lost, a strip at most 0.01 thick all the way round, which leaves a closed body. At each angle
+/// the two tubes' circles, of radius r and `d` apart, share `2 r² acos(d / 2r) - d / 2 sqrt(4 r² - d²)`,
+/// and by Pappus the whole is `2 pi R` times the two circles less that: 4.37 mm³ more than one ring.
+#[test]
+fn two_rings_a_hair_apart_join_whole_or_are_refused() {
+    let (big, r, d) = (9.4_f64, 3.7_f64, 0.01_f64);
+    let mut s = crate::session();
+    for (name, z) in [("B0", 0.0), ("B1", d)] {
+        s.execute("solid.torus", &json!({"center": [0, 0, z], "major": big, "minor": r, "operation": "new", "body_name": name})).unwrap();
+    }
+    let pi = std::f64::consts::PI;
+    let shared = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let want = 2.0 * pi * big * (2.0 * pi * r * r - shared);
+    assert!((want - 2.0 * pi * pi * big * r * r - 4.37).abs() < 0.01, "{want}");
+    if joined_or_as_before(&mut s, "B0", &["B1".to_owned()]) {
+        let got = volume(&s, "B0");
+        assert!((got - want).abs() < 1e-5 * want, "{got} against {want}");
+    }
+}
+
 /// The first two of these cylinders join whole, as in 0.70.0. So do all five with their axes in one
 /// plane exactly, and a wider fan: radius 2, length 20, 5 degrees apart, 527.035953 mm³ by the sum
 /// over rectangles [`FAN_VOLUME`] is made by.
