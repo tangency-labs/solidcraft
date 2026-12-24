@@ -1098,7 +1098,9 @@ An inward shell of a body with closed cavities is taken shell by shell
 (`offset_executive/by_shell.rs`): the outer shell's solid shelled by itself, a skin round each
 cavity, and the cavities emptied last. A body of several solids with a cavity in any of them is
 first taken apart (`solids_apart`), each solid shelled so on its own and the results united: the
-wall is measured inside the material, so one solid's does not depend on another.
+wall is measured inside the material, so one solid's does not depend on another. A solid the wall
+fills (no room by `shell_wall_room`) stays as it is; where the wall fills every solid, the shell is
+refused.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of

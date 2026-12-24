@@ -33,6 +33,7 @@ use crate::Result;
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::error::EntityRef;
 use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
+use crate::offset::wall_room::{shell_wall_room, WallRoom};
 use crate::topology::brep::p3::brep_copy_mapped;
 
 /// The bounded regions of `b` that are empty space.
@@ -226,12 +227,27 @@ fn solids_apart(k: &mut Kernel, b: &Brep, open: &[FaceId]) -> Result<Option<Vec<
     Ok((opened_in_all == open.len()).then_some(solids))
 }
 
+/// Whether an inward wall of `wall` from the faces of the solid `b` but `open` fills it: the
+/// room test ([`shell_wall_room`]) finds no point farther than the wall from all of them. A
+/// point it found but could not prove counts as room, and a face it cannot measure too, so the
+/// refusal of such a solid stands.
+fn fills(k: &mut Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<bool> {
+    Ok(matches!(
+        shell_wall_room(k, b, open, wall)?,
+        WallRoom::NotShown {
+            unproved: false,
+            ..
+        }
+    ))
+}
+
 /// `b` shelled with a wall inward (`options.offset.distance` < 0) shell by shell
 /// ([module](self)), `open` its faces left open. The material that stays is what lies within
 /// the wall of a face that stays: the outer shell's solid shelled by itself, and round each
 /// cavity a skin of the wall's thickness, as far as the outer solid reaches; the cavities stay
 /// empty. A body of several solids, one of them with a cavity, is shelled so solid by solid
-/// ([`solids_apart`]). `None` for a wall outward, a sheet's shell, a body without cavities or
+/// ([`solids_apart`]); a solid the wall fills ([`fills`]) stays as it is, unless it fills them
+/// all: then the first one's refusal stands. `None` for a wall outward, a sheet's shell, a body without cavities or
 /// with cavities this does not take ([`cavities`]), and an open face that is a cavity's wall:
 /// those shell as before. With it, the walls the solids' own shells left thicker than asked.
 ///
@@ -255,16 +271,35 @@ pub fn shell_by_shell(
         };
         let mut made: Option<Brep> = None;
         let mut thicker = Vec::new();
-        for (solid, open) in solids {
-            let (shelled, walls) = match shell_by_shell(k, &solid, options, &open)? {
-                Some(shelled) => shelled,
-                None => shell_brep_with_walls(k, &solid, options, &open)?,
+        // the first refusal of a solid with no room for the wall
+        let mut no_room = None;
+        let mut hollowed = false;
+        for (mut solid, open) in solids {
+            let shelled = match shell_by_shell(k, &solid, options, &open) {
+                Ok(None) => shell_brep_with_walls(k, &solid, options, &open).map(Some),
+                r => r,
+            };
+            let (shelled, walls) = match shelled {
+                Ok(Some(shelled)) => {
+                    hollowed = true;
+                    shelled
+                }
+                Ok(None) => return Ok(None),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e) if fills(k, &mut solid, &open, wall)? => {
+                    no_room.get_or_insert(e);
+                    (solid, Vec::new())
+                }
+                Err(e) => return Err(e),
             };
             thicker.extend(walls);
             made = Some(match made {
                 Some(made) => boolean(k, made, shelled, BooleanOperation::Union)?.result,
                 None => shelled,
             });
+        }
+        if let (false, Some(e)) = (hollowed, no_room) {
+            return Err(e);
         }
         return Ok(made.map(|made| (made, thicker)));
     }

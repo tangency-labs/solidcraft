@@ -3294,12 +3294,74 @@ fn a_body_in_two_pieces_shelled_inward_keeps_its_cavities_empty() {
     shells_to(&b, &[], 1.0, want, "a piece in the other's hollow");
 }
 
+/// A 20 block with a closed 4 cube cut from its middle and a piece beside it no thicker than two
+/// walls, wall 2: the block is hollowed round its cavity and the piece stays solid, as it does
+/// beside a block without a cavity. Shelled on its own, the piece was refused, and the body with
+/// it. A piece with a side open stays solid too. A body whose pieces the wall all fills is still
+/// refused, and stays unchanged.
+///
+/// Closed form: 8000 - 16^3 + 8^3 - 4^3 and the piece's own volume, 4652 with the 10 x 10 x 3
+/// plate.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_piece_the_wall_fills_stays_solid_beside_a_block_with_a_cavity() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let joined = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let hollow = || {
+        joined(
+            make_box([0.0; 3], [20.0; 3]).unwrap(),
+            make_box([8.0; 3], [4.0; 3]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+    };
+    let walled = 8000.0 - 4096.0 + 512.0 - 64.0;
+    let plate = |x: f64| make_box([x, 0.0, 0.0], [10.0, 10.0, 3.0]).unwrap();
+    for (what, piece, own) in [
+        ("a plate", plate(30.0), 300.0),
+        (
+            "a pin",
+            make_cylinder([35.0, 5.0, 0.0], 1.5, 10.0).unwrap(),
+            pi * 22.5,
+        ),
+        (
+            "a ball",
+            make_sphere([35.0, 5.0, 5.0], 1.5).unwrap(),
+            pi * 4.5,
+        ),
+    ] {
+        let b = joined(hollow(), piece, crate::BooleanOp::Union);
+        shells_to(&b, &[], 2.0, walled + own, what);
+    }
+    let b = joined(plate(-20.0), hollow(), crate::BooleanOp::Union);
+    shells_to(&b, &[], 2.0, walled + 300.0, "the plate first");
+    let b = joined(hollow(), plate(30.0), crate::BooleanOp::Union);
+    let side = face(&b, &order(&b), |x| (x.min.x - 40.0).abs() < 1e-6);
+    shells_to(&b, &[side], 2.0, walled + 300.0, "the plate's side open");
+    let solid = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let b = joined(solid, plate(30.0), crate::BooleanOp::Union);
+    let side = face(&b, &order(&b), |x| (x.min.x - 40.0).abs() < 1e-6);
+    shells_to(&b, &[side], 2.0, 8000.0 - 4096.0 + 300.0, "no cavity");
+
+    let thin = joined(
+        make_box([0.0; 3], [3.0; 3]).unwrap(),
+        make_box([1.0; 3], [1.0; 3]).unwrap(),
+        crate::BooleanOp::Subtract,
+    );
+    let b = joined(thin, plate(30.0), crate::BooleanOp::Union);
+    assert!(shell(&b, &order(&b), &[], -2.0).is_err());
+    assert!(rel(volume(&b), 326.0) < 1e-9, "the refused body changed");
+}
+
 /// A block made of two, with a closed cavity cut in it, shelled 1 inward with each of its sides
 /// open in turn: the side picked is the one that opens. The shell copies the body, and the copy
-/// numbers its faces afresh, so the open face is found through the copy's map.
+/// numbers its faces afresh, so the open face is found through the copy's map. The cavity is 1.5
+/// from the low side on each axis, so its skin runs into the wall there, and less of it stands
+/// free when the low side is shut: opening the side opposite gives another volume.
 ///
-/// Closed form, the 20 x 26 x 32 block with a 4 cube cut from its middle, x open: 16640 less
-/// 19 24 30, and the cavity's skin, 6^3 - 4^3; the others alike.
+/// Closed form, the 20 x 26 x 32 block with a 4 cube cut from it, x open at 20: 16640 less
+/// 19 24 30, the skin (a 6 cube, 0.5 of it in each wall) 5.5^3, and the cavity 4^3 out; x open
+/// at 0, the skin is 6 5.5 5.5; the others alike.
 #[test]
 fn a_block_with_a_cavity_opens_at_the_side_picked() {
     all_fixes();
@@ -3313,7 +3375,7 @@ fn a_block_with_a_cavity_opens_at_the_side_picked() {
         )
         .unwrap()
         .unwrap();
-        let cavity = make_box([8.0, 11.0, 14.0], [4.0; 3]).unwrap();
+        let cavity = make_box([1.5; 3], [4.0; 3]).unwrap();
         let b = crate::boolean::boolean(halves, cavity, crate::BooleanOp::Subtract)
             .unwrap()
             .unwrap();
@@ -3323,7 +3385,8 @@ fn a_block_with_a_cavity_opens_at_the_side_picked() {
         });
         let mut inner = size.map(|s| s - 2.0);
         inner[axis] += 1.0;
-        let want = 16640.0 - inner[0] * inner[1] * inner[2] + 216.0 - 64.0;
+        let skin = 5.5 * 5.5 * if at == 0.0 { 6.0 } else { 5.5 };
+        let want = 16640.0 - inner[0] * inner[1] * inner[2] + skin - 64.0;
         shells_to(&b, &[open], 1.0, want, &format!("side {side} open"));
     }
 }
