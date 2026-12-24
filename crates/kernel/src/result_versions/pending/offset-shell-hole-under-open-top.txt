@@ -1,0 +1,1 @@
+offset: a shell of a block with a round hole whose wall only just passes the open top makes the hollow on both sides of the hole, where most of it was left solid (#37585)
