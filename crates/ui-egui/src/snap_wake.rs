@@ -110,28 +110,36 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl crate::dialog
     }
     let options = [tr!("pick_snap.all"), tr!("pick_snap.centers"), tr!("pick_snap.middles"), tr!("pick_snap.ends")];
     host.show([Field::choice("point_snaps", tr!("pick_snap.filter"), &mut d.point_snap_filter, &options)]);
-    if visible_markers(app, Some(d)).next().is_some()
-        && let Some(chord) = Scope::PointPick.bindings().iter().find(|b| b.action == ModAction::KeepSnapPoints).and_then(|b| b.defaults.first())
-    {
-        let hint = if app.viewport.holding_points { tr!("pick_snap.held").to_string() } else { tr!("pick_snap.hold", key = &chord.shown_label()) };
+    let Some(chord) = Scope::PointPick.bindings().iter().find(|b| b.action == ModAction::KeepSnapPoints).and_then(|b| b.defaults.first()) else {
+        return;
+    };
+    let key = chord.shown_label();
+    if matches!(d.kind, Kind::Move { .. }) {
+        let label = tr!("pick_snap.through", key = &key);
+        host.show([Field::toggle("move_pick_through", &label, &mut d.move_pick_through)]);
+    }
+    if visible_markers(app, Some(d)).next().is_some() {
+        let hint = if app.viewport.holding_points { tr!("pick_snap.held").to_string() } else { tr!("pick_snap.hold", key = &key) };
         host.show([Field::hint("point_snap_help", &hint)]);
     }
 }
 
-/// Holding the point set in a placement lets the user reach it through other
-/// geometry. A fresh key release must restore ordinary visible-only picks.
+/// Keeping the markers visible is independent of picking through a body.
 pub(crate) fn holding(app: &SolveApp, keep: bool) -> bool {
     keep && app.preferences.snap_points
         && app.viewport.woken.revision == app.session.revision
         && app.dialog.as_ref().is_some_and(|d| placement(d) && takes(app, d) && visible_markers(app, Some(d)).next().is_some())
 }
 
-/// Move also uses Shift to add a body. The body in front is not what the
-/// user picked when a held marker reaches through it. Keep Shift-click on a
-/// face's own center available for body selection (#14205).
+/// In Move/Copy, Shift-click selects the body in front unless the user opts in (#14205).
+pub(crate) fn pick_through(app: &SolveApp) -> bool {
+    app.viewport.holding_points && app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, Kind::Move { .. }) || d.move_pick_through)
+}
+
+/// Even with pick-through enabled, Shift-click on a visible face centre selects the body.
 pub(crate) fn held_through(app: &SolveApp, hit: &Hit, hits: &[Hit], ray: Vec3) -> bool {
     let Hit::Vertex { body, point } = hit else { return false };
-    if !app.viewport.holding_points {
+    if !pick_through(app) {
         return false;
     }
     let in_front = hits.iter().find_map(|h| match h {

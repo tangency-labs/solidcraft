@@ -7281,7 +7281,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     crate::dialogs_frame::hash_picks(app, &mut h);
     // Where each woken point shows (a Move preview moves them), on which body and of what kind:
     // a hit of the same place on another body is another hit.
-    app.viewport.holding_points.hash(&mut h);
+    crate::snap_wake::pick_through(app).hash(&mut h);
     for (at, p) in crate::snap_wake::shown(app) {
         [at.x, at.y, at.z].map(f64::to_bits).hash(&mut h);
         p.body.hash(&mut h);
@@ -8296,7 +8296,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .fold(f32::INFINITY, f32::min);
     // A held marker directly under the pointer wins even if a vertex projects to
     // the same spot. Further away, keep the usual edge and point priorities.
-    let on_held = |dd: f32| app.viewport.holding_points && dd < crate::snap_wake::ON;
+    let through = crate::snap_wake::pick_through(app);
+    let on_held = |dd: f32| through && dd < crate::snap_wake::ON;
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()
         .filter(|(dd, h, kind)| {
@@ -8311,8 +8312,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 && cap.is_none()
                 && matches!(&bestf, Some((_, Hit::Face { body: front, .. })) if front == body);
             visible(*point, point_slack(body))
-                || (kept(*point)
-                    && (app.viewport.holding_points || inside_wall || (own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre)))
+                || (kept(*point) && (through || inside_wall || (own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre)))
         })
         // A sketch or construction point as near (within a point) normally comes first.
         .partition(|(dd, ..)| on_held(*dd) || *dd + 1.0 < point_near);

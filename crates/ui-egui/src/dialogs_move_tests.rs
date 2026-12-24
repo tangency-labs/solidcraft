@@ -4874,6 +4874,7 @@ fn held_rim_center_only_takes_priority_through_the_cylinder_wall() {
         let mut h = cylinder_picking_from();
         h.app.fit_view();
         h.settle();
+        h.app.dialog.as_mut().unwrap().move_pick_through = true;
         let Some(Sel::Edge { body, index, point }) = crate::dialogs::edge_sel(&h.app.session, Vec3::new(8., 0., z)) else { panic!("no rim at {z}") };
         h.app.viewport.hover = Some(crate::viewport::Hit::Edge { body, index, mid: point, point });
         crate::snap_wake::update(&mut h.app, &[], false, None);
@@ -4949,20 +4950,36 @@ fn move_picks_a_cylinder_axis_midpoint_and_filters_visible_targets() {
     assert!(matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(Vec3::new(0., 0., 20.)) < 1e-9), "{from:?}");
 }
 
-/// Only an explicit hold lets a pick reach the centre of a plate behind a second part.
+/// #14205: Shift-click picks the front body by default, even over a held marker.
+/// Reaching the point behind it requires both the Move option and the hold.
 #[test]
 fn holding_snap_points_reaches_a_target_behind_the_front_face() {
-    for hold in [false, true] {
+    for (through, hold) in [(false, true), (true, false), (true, true), (false, false)] {
         let mut h = holed_plate_picking_from();
-        h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body","body_name":"Cap"})).unwrap();
         h.settle();
+        assert!(!h.app.dialog.as_ref().unwrap().move_pick_through);
+        if through {
+            h.step(&json!({"click":{"handle":"dialog:Pick through bodies with Shift"}})).unwrap();
+            assert!(h.app.dialog.as_ref().unwrap().move_pick_through);
+        }
         h.app.viewport.hover = Some(face_hit(&h, Vec3::new(12., 15., 10.)));
         crate::snap_wake::update(&mut h.app, &[], false, None);
         let target = h.app.viewport.woken.points.iter().find(|p| p.kind == solidcraft_engine::snap::SnapKind::FaceCentre).unwrap().at;
         h.step(&json!({"click":{"world":[target.x,target.y,target.z]}, "shift":hold})).unwrap();
-        let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        let d = h.app.dialog.as_ref().unwrap();
+        let from = &d.inputs[1].items;
         let took_centre = matches!(from.as_slice(), [Sel::Vertex { body, point }] if body == "Body1" && point.dist(target) < 1e-9);
-        assert_eq!(took_centre, hold, "hold = {hold}, picked {from:?}");
+        assert_eq!(took_centre, through && hold, "through = {through}, hold = {hold}, picked {from:?}");
+        if hold {
+            let mut bodies = vec![Sel::Body { name: "Body1".into() }];
+            if !through {
+                bodies.push(Sel::Body { name: "Cap".into() });
+                assert_eq!(d.active, 1);
+                assert!(from.is_empty());
+            }
+            assert_eq!(d.inputs[0].items, bodies);
+        }
     }
 }
 

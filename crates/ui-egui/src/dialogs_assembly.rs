@@ -2181,6 +2181,17 @@ fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> O
 
 // ---- rows ----
 
+/// Keep the repair message beside the picks. Changing from a component to an
+/// alignment hides the snap controls and must not scroll the message out of view.
+pub(crate) fn joint_error_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return };
+    refresh_lost_sides(&app.session, f, &d.inputs);
+    for (i, line) in joint_error_lines(app, f).iter().enumerate() {
+        let target = format!("dialog:joint_error_{i}");
+        host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
+    }
+}
+
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
@@ -2236,11 +2247,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 if unground {
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
-            }
-            refresh_lost_sides(&app.session, f, inputs);
-            for (i, line) in joint_error_lines(app, f).iter().enumerate() {
-                let target = format!("dialog:joint_error_{i}");
-                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
