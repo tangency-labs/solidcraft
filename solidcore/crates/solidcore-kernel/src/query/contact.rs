@@ -261,12 +261,19 @@ impl GapPlacement {
         // TwoSum recovers the rounding of each translated coordinate. Include
         // the two displacements so the world witnesses meet the same precision
         // as the distance.
+        let coordinate_error = |local: f64, origin: f64, world: f64| {
+            let recovered = world - local;
+            ((local - (world - recovered)) + (origin - recovered)).abs()
+        };
         let displacement = |p: Point3, world: [f64; 3]| {
-            let p = p.to_array();
-            cad_geom::interval::norm3_upper(std::array::from_fn(|i| {
-                let recovered = world[i] - p[i];
-                ((p[i] - (world[i] - recovered)) + (self.origin[i] - recovered)).abs()
-            }))
+            let [px, py, pz] = p.to_array();
+            let [ox, oy, oz] = self.origin;
+            let [wx, wy, wz] = world;
+            cad_geom::interval::norm3_upper([
+                coordinate_error(px, ox, wx),
+                coordinate_error(py, oy, wy),
+                coordinate_error(pz, oz, wz),
+            ])
         };
         let [a, b] = [
             displacement(at[0], witness[0]),
