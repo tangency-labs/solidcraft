@@ -108,8 +108,9 @@ struct Refresh {
     /// changed since is dropped (showing it changes nothing).
     assembly: String,
     base: Arc<solidcraft_engine::doc::Document>,
-    /// The updated session paired with the linked files' disk stamps captured right before reading.
-    done: Receiver<Result<(Session, Vec<(u64, crate::linked_source::Stamp)>), String>>,
+    /// The updated session, the linked files' disk stamps captured right before reading, and the
+    /// command's reply.
+    done: Receiver<Result<(Session, Vec<(u64, crate::linked_source::Stamp)>, Value), String>>,
 }
 
 /// The edit in place of the tab shown, and one waiting for its part to open.
@@ -784,7 +785,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     let run = move || {
         // Capture disk stamps off the UI thread right before `component.update_links` reads files.
         let stamps = crate::linked_source::stamps_of(&mut scratch, track_stamps);
-        let r = scratch.execute("component.update_links", &json!({})).map(|_| (scratch, stamps)).map_err(|e| e.to_string());
+        let r = scratch.execute("component.update_links", &json!({})).map(|reply| (scratch, stamps, reply)).map_err(|e| e.to_string());
         let _ = tx.send(r);
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -815,7 +816,7 @@ fn take_refresh(app: &mut SolveApp) {
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tr!("ui.edit_in_place_refresh_stopped").to_string()),
     };
     let Some(r) = app.edit_in_place.refresh.take() else { return };
-    let (mut computed, stamps) = match result {
+    let (mut computed, stamps, reply) = match result {
         Ok(computed) => computed,
         Err(e) => {
             app.set_status(e, true);
@@ -862,6 +863,8 @@ fn take_refresh(app: &mut SolveApp) {
             .format("ui.command_done", &[("command", language.command("component.update_links", crate::command_label("component.update_links")))]),
         false,
     );
+    // As Update Links in the assembly's own tab: what it could not do is said.
+    crate::file_load::say_update_problems(app, &reply);
 }
 
 /// Finish Edit from the window (its button, the back button): a part with changes is saved
