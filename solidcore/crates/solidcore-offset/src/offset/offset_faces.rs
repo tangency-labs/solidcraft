@@ -137,6 +137,7 @@ use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::blend::identify_fillet::{identify_fillet, FilletIdentification, IdentifyFilletOptions};
+use crate::blend::past_opening::same_implicit;
 use crate::boolean::api_brep::boolean_union;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::CurveKind;
@@ -162,12 +163,15 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
-use crate::offset::offset_executive::p2::local_operation_simple;
+use crate::offset::offset_executive::p2::{
+    local_operation_simple, local_operation_simple_swallowing,
+};
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
+use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -185,6 +189,7 @@ use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, 
 mod holes;
 pub mod lumps;
 mod pockets;
+mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -3083,6 +3088,170 @@ fn inner_outlines(b: &Brep) -> Result<usize> {
     Ok(inner)
 }
 
+/// The holes and pins of a body, read before a move: the walls beside its inner outlines and its
+/// Euler number (`V - E + 2F - L`), which a hole right through takes 2 from.
+struct Holes {
+    /// The walls that are cylinders, and the cylinders behind a rounded or chamfered rim, each with
+    /// how many faces of the body are on it.
+    cylinders: Vec<(holes::Cylinder, usize)>,
+    /// The other walls, `None` for one on no plane or cone.
+    others: Vec<Option<Implicit>>,
+    euler: isize,
+}
+
+impl Holes {
+    /// Those of `b`, whose faces `moved` are to move: a wall that moves is not looked for after.
+    fn of(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<Self> {
+        let tol = b.tolerance();
+        let mut moving = Vec::new();
+        for &f in moved {
+            moving.extend(holes::cylinder_of(k, b, f, tol)?);
+        }
+        let (mut cylinders, mut others) = (Vec::new(), Vec::new());
+        let mut seen: BTreeSet<FaceId> = moved.iter().copied().collect();
+        for f in crate::topology::brep::p1::faces(b, None)? {
+            let outer = crate::topology::face::p2::outer_loops(b, f)?;
+            for l in crate::topology::face::p2::loops(b, f, false, None)? {
+                if outer.contains(&l) {
+                    continue;
+                }
+                let mut walls = BTreeSet::new();
+                for e in crate::topology::loopuse::loop_edges(b, l)?
+                    .into_iter()
+                    .flatten()
+                {
+                    walls.extend(edge::faces(b, e, None)?);
+                }
+                walls.remove(&f);
+                for &wall in &walls {
+                    if !seen.insert(wall) {
+                        continue;
+                    }
+                    let found = match holes::cylinder_of(k, b, wall, tol)? {
+                        Some(cylinder) => Some(cylinder),
+                        None => behind_rim(k, b, f, wall, &walls)?,
+                    };
+                    match found {
+                        Some(c) if moving.iter().any(|m| holes::same_cylinder(&c, m, tol)) => {}
+                        Some(c) => cylinders.push(c),
+                        None => others.push(flat_or_cone(k, b, wall)?),
+                    }
+                }
+            }
+        }
+        let there = cylinders_of(k, b)?;
+        let cylinders = cylinders
+            .into_iter()
+            .map(|c| (c, faces_on(&c, &there, tol)))
+            .collect();
+        let euler = euler_number(b)?;
+        Ok(Self {
+            cylinders,
+            others,
+            euler,
+        })
+    }
+
+    /// Whether one of them is gone from `b`, the body after the move: no face is on one of the
+    /// cylinders, or a hole right through is gone (the number is larger) and a wall has fewer faces
+    /// or is not found. A hole with all its wall there is no loss: a bore can come to open
+    /// through the side that moved, and a blind hole too, which makes the number smaller.
+    fn lost_in(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+        let tol = b.tolerance();
+        let fewer = euler_number(b)? > self.euler;
+        let there = cylinders_of(k, b)?;
+        let gone = self.cylinders.iter().any(|(wall, before)| {
+            let now = faces_on(wall, &there, tol);
+            now == 0 || (fewer && now < *before)
+        });
+        Ok(gone || (fewer && !self.others_in(k, b)?))
+    }
+
+    /// Whether the walls that are no cylinders are all in `b` where they were: then no hole is gone
+    /// that [`Self::lost_in`] does not tell of. One that moved, or that is on no plane or cone, is
+    /// not found.
+    fn others_in(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+        let mut there = Vec::new();
+        if !self.others.is_empty() {
+            for f in crate::topology::brep::p1::faces(b, None)? {
+                there.extend(flat_or_cone(k, b, f)?);
+            }
+        }
+        let tol = b.tolerance();
+        Ok(self.others.iter().all(|wall| {
+            wall.is_some_and(|w| there.iter().any(|now| same_implicit(&w, now, tol, 1.0)))
+        }))
+    }
+}
+
+/// The cylinder of each face of `b` that is on one.
+fn cylinders_of(k: &Kernel, b: &Brep) -> Result<Vec<holes::Cylinder>> {
+    let tol = b.tolerance();
+    let mut there = Vec::new();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        there.extend(holes::cylinder_of(k, b, f, tol)?);
+    }
+    Ok(there)
+}
+
+/// How many of the faces' cylinders `there` are the cylinder `wall`.
+fn faces_on(wall: &holes::Cylinder, there: &[holes::Cylinder], tol: f64) -> usize {
+    there
+        .iter()
+        .filter(|now| holes::same_cylinder(wall, now, tol))
+        .count()
+}
+
+/// The plane or cone face `f` lies on exactly, or `None` for a face on another surface.
+fn flat_or_cone(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    Ok(analytic_of(k, surface, b.tolerance())?
+        .filter(|a| a.exact && matches!(a.implicit, Implicit::Plane { .. } | Implicit::Cone { .. }))
+        .map(|a| a.implicit))
+}
+
+/// The cylinder behind `rim`, one of the faces `walls` beside an inner outline of `f`: a hole's rim
+/// that is rounded or chamfered has the hole's own wall, and nothing else, behind it. `None` for a
+/// flat wall, or one with other faces behind it.
+fn behind_rim(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    rim: FaceId,
+    walls: &BTreeSet<FaceId>,
+) -> Result<Option<holes::Cylinder>> {
+    if matches!(flat_or_cone(k, b, rim)?, Some(Implicit::Plane { .. })) {
+        return Ok(None);
+    }
+    let tol = b.tolerance();
+    let mut found: Option<holes::Cylinder> = None;
+    for g in neighbours(b, rim)? {
+        if g == f || walls.contains(&g) {
+            continue;
+        }
+        let Some(wall) = holes::cylinder_of(k, b, g, tol)? else {
+            return Ok(None);
+        };
+        if found.is_some_and(|c| !holes::same_cylinder(&c, &wall, tol)) {
+            return Ok(None);
+        }
+        found = Some(wall);
+    }
+    Ok(found)
+}
+
+/// `V - E + 2F - L` of `b`'s vertices, edges, faces and loops.
+fn euler_number(b: &Brep) -> Result<isize> {
+    use crate::topology::brep::p1;
+    let mut sum = p1::vertices(b, None)?.len() as isize - p1::edges(b, None)?.len() as isize;
+    for f in p1::faces(b, None)? {
+        sum += 2 - crate::topology::face::p2::loops(b, f, false, None)?.len() as isize;
+    }
+    Ok(sum)
+}
+
 /// Whether `e`, or the error of a stage it comes from, is an offset face's loops crossing.
 fn loops_crossed(e: &SolidError) -> bool {
     std::iter::successors(Some(e), |e| e.cause())
@@ -3115,7 +3284,7 @@ fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
 /// A point of face `f`'s surface, at the middle of the face's parameters, and the face's
 /// outward normal there: its surface's normal, turned with the face's use on the outside of
 /// the body; `None` without such a use or a normal.
-fn outward_normal(
+pub(crate) fn outward_normal(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -4127,9 +4296,9 @@ impl OffsetFacesExecutive {
         }
         let targets: Vec<Surface> = surfaces.clone();
         // The local operation takes the surfaces over, also when it fails.
-        local_operation_simple(k, b, &faces, surfaces)?;
+        let swallowed = local_operation_simple_swallowing(k, b, &faces, surfaces)?;
 
-        self.join_across_closed_walls(k, b, &targets, tol)
+        self.join_across_closed_walls(k, b, &targets, tol, swallowed)
     }
 
     /// Try the prepared screw operation transactionally. A refusal leaves the
@@ -4261,14 +4430,14 @@ impl OffsetFacesExecutive {
             .map(|(_, surface)| surface.clone())
             .collect::<Vec<_>>();
         let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
-        super::offset_executive::p2::local_operation_simple_for_thread(
+        let swallowed = super::offset_executive::p2::local_operation_simple_for_thread(
             k,
             body,
             &faces,
             surfaces,
             rounded_seam_joined,
         )?;
-        self.join_across_closed_walls(k, body, &targets, tol)
+        self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }
 
     /// The end of step 4 (fork 9504880, WR-566 addendum): the faces on the new surfaces collected, and the
@@ -4279,13 +4448,16 @@ impl OffsetFacesExecutive {
     /// other edge and vertex is kept. A face is on a new surface when it is a moved face
     /// ([`MARK_MOVED`]) lying on one ([`on_target`]): the fork's surface mark is on the
     /// moved faces' surfaces only, and a face that stayed may lie on the same plane. The
-    /// "moved no face" refusal is unchanged (any face on a new surface).
+    /// "moved no face" refusal is unchanged (any face on a new surface), but where the move took
+    /// one skin of the body over another whole (`swallowed`, #37378): a piece grown past the walls
+    /// of the hollow it lies in is inside the material, and no face of it is left.
     fn join_across_closed_walls(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         targets: &[Surface],
         tol: f64,
+        swallowed: bool,
     ) -> Result<()> {
         let mut moved_any = false;
         let mut is_target = Vec::new();
@@ -4310,7 +4482,7 @@ impl OffsetFacesExecutive {
                 }
             }
         }
-        if !moved_any {
+        if !moved_any && !swallowed {
             return Err(self.refuse(
                 OffsetFacesRefusal::NoEffect,
                 "the local operation reported success but moved no face onto its new surface",
@@ -5595,7 +5767,8 @@ impl OffsetFacesExecutive {
     /// rounds left where they are ([`TrimmedRounds::Stay`]). A lug's round tip made by joining a
     /// cylinder follows the lug's side; where it cannot be taken off (the sides meet far away, or
     /// a bore cuts it), or would take the tip past a hole in it, which would be gone, the moved side
-    /// cuts it instead. That failing too, the first try stands.
+    /// cuts it instead. That failing too, the first try stands, unless it was made without a hole of
+    /// the part ([`Holes::lost_in`]): that is no answer, and the second's refusal is given (#39074).
     ///
     /// # Errors
     ///
@@ -5609,13 +5782,23 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         self.inward = distance < 0.0;
         self.trimmed = TrimmedRounds::Follow;
-        let holes = inner_outlines(b)?;
-        // (`true`: made, but with a hole of the part gone)
+        let outlines = inner_outlines(b)?;
+        let holes = Holes::of(k, b, faces)?;
+        // Whether it was made with every hole of the part though it has fewer outlines: a hole that
+        // opened inside a round's face can open over the round's edge after the move, or the other
+        // way round.
+        let mut sound = false;
+        // (`true`: made, but with a hole gone or fewer outlines)
         let first = b.with_rollback(
             |b| {
                 self.offset_faces_editing(k, b, faces, distance)?;
                 let can_stay = self.trimmed == TrimmedRounds::Met && self.inward;
-                Ok(can_stay && inner_outlines(b)? < holes)
+                if !can_stay {
+                    return Ok(false);
+                }
+                let lost = holes.lost_in(k, b)?;
+                sound = !lost && holes.others_in(k, b)?;
+                Ok(lost || inner_outlines(b)? < outlines)
             },
             |r| matches!(r, Ok(false)),
         );
@@ -5636,16 +5819,17 @@ impl OffsetFacesExecutive {
             Result::is_ok,
         );
         self.trimmed = TrimmedRounds::Follow;
-        match second {
-            Err(e) if !e.is_unported_or_cancelled() => {}
-            r => return r,
+        match (second, first) {
+            (Err(e), Some(first)) if !e.is_unported_or_cancelled() => {
+                self.stand_by(first, refusal, reason, followed)
+            }
+            (Err(e), None) if sound && !e.is_unported_or_cancelled() => {
+                self.refusal = OffsetFacesRefusal::None;
+                self.reason.clear();
+                self.offset_faces_editing(k, b, faces, distance)
+            }
+            (r, _) => r,
         }
-        if let Some(first) = first {
-            return self.stand_by(first, refusal, reason, followed);
-        }
-        self.refusal = OffsetFacesRefusal::None;
-        self.reason.clear();
-        self.offset_faces_editing(k, b, faces, distance)
     }
 
     fn offset_faces_editing(
@@ -5702,11 +5886,43 @@ impl OffsetFacesExecutive {
             return self.move_without_features(k, b, &features, how, rounds, tol);
         }
 
+        if !picked.is_empty() {
+            // 1. The blends that follow, and the picked rounds.
+            return self.follow_with_picked(k, b, faces, picked, how, tol);
+        }
+        // (not in the fork) a move that is refused is made again from the body as it was, the
+        // holes through rounds filled first and drilled again after (`through_holes`)
+        match b.with_rollback(
+            |b| self.move_past_plain_holes(k, b, faces, distance, tol),
+            Result::is_ok,
+        ) {
+            // (not where rounds are left behind: with its hole filled the moved face would cut into a
+            // round the lug's tip rule is not for)
+            Err(e) if !e.is_unported_or_cancelled() && self.trimmed != TrimmedRounds::Stay => {
+                self.past_through_holes(k, b, distance, tol, e)
+            }
+            r => r,
+        }
+    }
+
+    /// Steps 1 to 6 for the moved `faces` by `distance`, no round picked.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::follow_with_picked`].
+    fn move_past_plain_holes(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<()> {
         // (not in the fork, #24675) with a plain hole opening on a moved plane, a move that
         // refuses is made again from the body as it was, the holes filled first and drilled
         // again after (`holes`); that failing too, the first refusal stands. (Not with a
         // picked round, solidcraft#23043: the move without holes knows no picked rounds.)
-        if picked.is_empty() && !Self::plain_holes(k, b, faces, tol)?.is_empty() {
+        if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
             let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
             let blends = self.collect(k, b, faces, tol)?;
             let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
@@ -5733,8 +5949,9 @@ impl OffsetFacesExecutive {
             };
         }
 
-        // 1. The blends that follow, and the picked rounds.
-        self.follow_with_picked(k, b, faces, picked, how, tol)
+        // 1. The blends that follow.
+        let how = Move::By { distance, tol };
+        self.follow_with_picked(k, b, faces, Vec::new(), how, tol)
     }
 
     /// Steps 1 to 6 for the moved `faces` and the `picked` rounds

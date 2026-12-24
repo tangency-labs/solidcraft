@@ -485,9 +485,8 @@ pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
     if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
         return Ok(None);
     }
-    let (joined, part) = joined(bodies)?;
+    let (joined, history) = joined(bodies)?;
     let counts: Vec<(usize, usize)> = bodies.iter().map(|b| (b.face_count(), b.edge_count())).collect();
-    let history = crate::history::of_part(&part, &counts);
     Ok(Some(joined.with_checked_history(Some(history), &counts)))
 }
 
@@ -500,8 +499,9 @@ pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
     }
 }
 
-/// The records of `bodies` side by side, as one body, and where its items come from.
-fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
+/// The records of `bodies` side by side, as one body, and its history over them. A face built fast
+/// stays unchecked: a join copies its stated bound and proves nothing.
+fn joined(bodies: &[Body]) -> Result<(Body, History)> {
     let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let part = part::compound(&records).map_err(|e| KernelError::Failed(format!("pieces: {e}")))?;
     // Each face's source, numbered as `compound` numbers the inputs: one after another.
@@ -511,9 +511,12 @@ fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
         .iter()
         .any(|b| b.face_sources().is_some())
         .then(|| std::sync::Arc::new(part.faces.iter().map(|&f| sources.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
-    let mut body = Body::from_record(part.brep.clone())?.with_face_sources(mapped);
+    let counts: Vec<(usize, usize)> = bodies.iter().map(|b| (b.face_count(), b.edge_count())).collect();
+    let history = crate::history::of_part(&part, &counts);
+    let unchecked = crate::rigor::unchecked_from(&history, &bodies.iter().collect::<Vec<_>>());
+    let mut body = Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(mapped);
     body.regularization_protected = bodies.iter().any(|b| b.regularization_protected);
-    Ok((body, part))
+    Ok((body, history))
 }
 
 /// Affine transform by a column-major 4x4 matrix (rotations, translations, reflections,
