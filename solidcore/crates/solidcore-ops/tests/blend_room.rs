@@ -3190,7 +3190,8 @@ fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
 }
 
 /// A blind hole straight up into a wall leaning over a floor, its mouth on the wall ending `inside`
-/// short of the edge of the foot's chamfer, over the bare floor or a low boss: the chamfer covers it, so
+/// short of the edge of the foot's chamfer, or past it by less than the tolerance, over the bare floor
+/// or a low boss: the chamfer covers it, so
 /// the part is the chamfer alone, the section and `d^2 sin(lean) / 2` more, in one shell. Points a
 /// little outside the hole's walls lie past such a chamfer, which had it kept open or refused.
 #[test]
@@ -3211,7 +3212,7 @@ fn a_chamfer_that_just_covers_a_blind_hole_up_into_the_wall_covers_it_whole() {
         ];
         let want = length * (600.0 + high * (25.0 + 5.0 * cos) + 0.5 * d * d * sin);
         for r in [0.2, 0.5] {
-            for inside in [4e-4, 4e-3, 0.02] {
+            for inside in [-2e-5, 2e-5, 4e-4, 4e-3, 0.02] {
                 for boss in [false, true] {
                     let what = format!("lean {lean}, radius {r}, inside {inside}, boss {boss}");
                     let u = d * cos - inside - r;

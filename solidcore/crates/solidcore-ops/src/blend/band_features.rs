@@ -556,28 +556,32 @@ fn covered(over: &[Vec<Option<PointClass>>]) -> Vec<bool> {
 }
 
 /// Which islands the blend closes: those [`covered`], and the holes with a run ([`Watched::run`])
-/// whose whole mouth and whole run are in material. The points over such a hole lie a little outside
-/// its walls, so a blend that ends just past its mouth leaves some of them clear and covers it still.
+/// that are filled with their whole run and mouth. The points over such a hole lie a little outside its
+/// walls, so a blend that ends just past its mouth leaves some of them clear and covers it still. One
+/// point before the mouth may be clear: a blend that ends at the mouth's edge to within tolerance
+/// leaves the one there clear, and one that ends further inside builds the hole open.
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
 fn closed(made: &Body, watch: &Watch, over: &[Vec<Option<PointClass>>]) -> Result<Vec<bool>> {
     let mut closed = covered(over);
-    let within = |sides: &[Option<PointClass>]| {
-        !sides.is_empty() && sides.iter().all(|s| *s == Some(PointClass::Inside))
+    let clear = |sides: &[Option<PointClass>]| {
+        let out = |s: &&Option<PointClass>| **s != Some(PointClass::Inside);
+        sides.iter().filter(out).count()
     };
-    let met = watch.mouths(made, within)?;
+    let met = watch.mouths(made, |mouth| mouth.len() > 1 && clear(mouth) <= 1)?;
     for (island, closed) in closed.iter_mut().enumerate() {
         if *closed || !met.get(island).copied().unwrap_or(false) {
             continue;
         }
-        let run: Vec<[f64; 3]> = watch
+        // (the hole itself, and its run out)
+        let hole: Vec<[f64; 3]> = watch
             .probes
             .iter()
-            .filter(|w| w.run && w.island == island)
+            .filter(|w| w.island == island && w.mouth.is_none())
             .map(|w| point(&w.probe))
             .collect();
-        *closed = within(&sides(made, &run)?);
+        *closed = clear(&sides(made, &hole)?) == 0;
     }
     Ok(closed)
 }
