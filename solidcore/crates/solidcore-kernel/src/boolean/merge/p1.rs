@@ -1204,6 +1204,18 @@ pub fn boolean_post_process_with_notifications(
     } else {
         relations.edges.clone()
     };
+    let btri = std::env::var("BTRI").is_ok(); // DIAG
+    if std::env::var("TD").is_ok() { // DIAG
+        for &e in &edges {
+            if brep.edge(e).is_err() { eprintln!("TD pp {e:?} gone"); continue; }
+            let (s, z) = edge::start_end_vertices(brep, e)?;
+            let at = |v: Option<VertexId>| v.and_then(|v| vertex::point(brep, v).ok().map(|p| (v, p, vertex::tolerance(brep, v).ok(), relations.mates.vertices.other(v))));
+            eprintln!("TD pp {e:?} mate {:?} faces {:?} tol {:?} {:?} -> {:?}", relations.mates.edges.other(e), edge::faces(brep, e, None)?, edge::tolerance(brep, e)?, at(s), at(z));
+            eprintln!("TD pp   topological {:?}", edge::is_topological_without_growth(k, brep, e).map(|t| t.is_topological));
+        }
+        for e in brep_edges(brep)? { if !edges.contains(&e) { eprintln!("TD pp unlisted {e:?} faces {:?} ends {:?}", edge::faces(brep, e, None)?, edge::start_end_vertices(brep, e)?); } }
+        eprintln!("TD pp vertices {:?}", relations.vertices);
+    }
     let mut endpoints = Vec::new();
     let mut endpoint_seen = HashSet::new();
     // WR-304: the edges checked so far, and those the merging below left with one face
@@ -1221,7 +1233,9 @@ pub fn boolean_post_process_with_notifications(
             if brep.edge(e).is_err() {
                 continue;
             }
-        } else if !check_all_edges && relations.mates.edges.other(e).is_none() {
+        } else if btri && brep.edge(e).is_err() {
+            continue;
+        } else if !btri && !check_all_edges && relations.mates.edges.other(e).is_none() {
             continue;
         }
         // WR-602 (the fork's tangency-labs/smlib@cac11ea): an edge of the fillet's input,
@@ -1379,7 +1393,8 @@ pub fn boolean_post_process_with_notifications(
     // gaps are covered once every deletion is done (`cover_joined_line_gaps`).
     let mut joined = Vec::new();
     for v in vertices {
-        if !check_all_edges && relations.mates.vertices.other(v).is_none() {
+        if btri && brep.vertex(v).is_err() { continue; }
+        if !btri && !check_all_edges && relations.mates.vertices.other(v).is_none() {
             continue;
         }
         // Upstream's stale-pointer sanity check, before either vertex query.

@@ -36821,8 +36821,11 @@ mod pinched_floor {
     /// degrees (its seam clear of every band) is 1.1e-7 of the volume off the unturned one; a
     /// wrong solid is off by more than 1e-4 (four faces more, 3.5 mm³ of 16230 at full size).
     ///
-    /// Turned 55 degrees at 1/50 it is still refused, as before
-    /// (`issue_36264_post_seam_0_13_degrees_past_the_rim_at_1_50_is_still_refused`).
+    /// tangency-labs/solidcraft#37331: turned 54.9 to 55.4 or 234.8 degrees the seam ends on the
+    /// foot a hair past the point where a rim runs tangentially into it, within the tolerance of
+    /// that rim (10 - 10 cos 0.13 degrees is 2.6e-5 at full size, 5.1e-7 at 1/50). The union has
+    /// the rim and the foot meet there and one smooth edge run on to the tangent point, and every
+    /// blend was refused.
     fn post_seam_turns_keep_the_unturned_solid(how: PostBlend) {
         all_fixes();
         let picks = [RIM_MINUS_Y, RIM_PLUS_Y, END_ARC, POST_FOOT];
@@ -36831,11 +36834,9 @@ mod pinched_floor {
             let reference = post_after_second_union(s, 0.0, how, &picks)
                 .unwrap_or_else(|e| panic!("{how:?} at scale {s}, unturned: {e}"));
             for turn in [
-                37.0, 55.0, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, -90.0,
+                37.0, 54.9, 55.0, 55.4, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, 234.8,
+                -90.0,
             ] {
-                if s != 1.0 && turn == 55.0 {
-                    continue; // refused: the test named above
-                }
                 match post_after_second_union(s, turn, how, &picks) {
                     Ok((v, faces))
                         if (v - reference.0).abs() < 1e-6 * reference.0 && faces == reference.1 => {
@@ -36847,37 +36848,6 @@ mod pinched_floor {
             }
         }
         assert!(wrong.is_empty(), "{how:?}:\n{}", wrong.join("\n"));
-    }
-
-    /// tangency-labs/solidcraft#36264, not fixed: turned 55 degrees the post's seam ends on its
-    /// foot at 90.13 degrees, 0.13 past the point where the `y = 10` rim runs tangentially into
-    /// it, 2.6e-5 mm off that rim at full size (10 - 10 cos 0.13 degrees) and 5.1e-7 mm at 1/50.
-    /// There every blend is refused at 1/50, as before; it is the one
-    /// cell of [`post_seam_turns_keep_the_unturned_solid`]'s grid not built. When it builds, move
-    /// it into the grid.
-    #[test]
-    fn issue_36264_post_seam_0_13_degrees_past_the_rim_at_1_50_is_still_refused() {
-        all_fixes();
-        for how in [
-            PostBlend::Chamfer(1.0),
-            PostBlend::ChamferSides(1.0, 0.5),
-            PostBlend::Chamfer(2.0),
-            PostBlend::Round(1.0),
-            PostBlend::Round(2.0),
-        ] {
-            let got = post_after_second_union(
-                1.0 / 50.0,
-                55.0,
-                how,
-                &[RIM_MINUS_Y, RIM_PLUS_Y, END_ARC, POST_FOOT],
-            );
-            assert!(
-                got.as_ref().is_err_and(
-                    |e| e.starts_with("a blend corner of this kind is not supported yet")
-                ),
-                "{how:?}: {got:?}"
-            );
-        }
     }
 
     #[test]

@@ -190,23 +190,55 @@ fn a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn() {
     }
 }
 
-/// #36264, not fixed: turned 55 degrees the post's seam ends on its foot 0.13 degrees past the
-/// point where the `y = 10` rim runs tangentially into it, 2.6e-5 mm off that rim, and the second
-/// Combine splits the rim there too, 0.022 mm before the point. Every blend of the four edges is
-/// refused, as 0.69.0 refuses it, with and without the tangent chain. When one builds, move it to
-/// [`a_blend_beside_a_post_joined_in_a_second_combine_ignores_its_seam`].
+/// #37331: a post whose seam ends on its foot a hair past the point where the `y = 10` rim runs
+/// tangentially into it (54.88 to 55.49 degrees), or the `y = -10` rim (234.8), blends as the
+/// unturned post does. The seam's end lies within the tolerance of the rim there, 2.6e-5 mm off
+/// it at 55 degrees and full size, and the second Combine has the rim and the foot meet in it:
+/// every blend was refused, with and without the tangent chain.
 #[test]
-fn a_blend_beside_a_post_whose_seam_ends_0_13_degrees_past_the_rim_is_still_refused() {
-    for (op, params) in [
-        ("solid.chamfer", json!({"distance": 1})),
-        ("solid.chamfer", json!({"distance": 1, "distance2": 0.5})),
-        ("solid.chamfer", json!({"distance": 2})),
-        ("solid.fillet", json!({"radius": 1})),
-        ("solid.fillet", json!({"radius": 2})),
-    ] {
-        for chain in [false, true] {
-            let got = post_joined_second(1.0, 55.0, op, params.clone(), chain);
-            assert!(got.is_err(), "{op} {params}, tangent chain {chain}: {got:?}");
+fn a_blend_beside_a_post_whose_seam_ends_a_hair_past_the_rim_ignores_it() {
+    for (op, size, second) in
+        [("solid.chamfer", 1.0, None), ("solid.chamfer", 1.0, Some(0.5)), ("solid.chamfer", 2.0, None), ("solid.fillet", 1.0, None), ("solid.fillet", 2.0, None)]
+    {
+        for (s, turns) in [(1.0, [54.9, 55.0, 234.8]), (1.0 / 50.0, [54.9, 55.4, 234.5])] {
+            let mut params = if op == "solid.fillet" { json!({"radius": size * s}) } else { json!({"distance": size * s}) };
+            if let Some(d) = second {
+                params["distance2"] = json!(d * s);
+            }
+            let unturned = post_joined_second(s, 0.0, op, params.clone(), false).unwrap_or_else(|e| panic!("{op} {params} at scale {s}, unturned: {e}"));
+            for turn in turns {
+                for chain in [false, true] {
+                    let got = post_joined_second(s, turn, op, params.clone(), chain);
+                    assert!(
+                        got.as_ref().is_ok_and(|&(v, f)| (v - unturned.0).abs() <= 1e-6 * unturned.0 && f == unturned.1),
+                        "{op} {params} at scale {s}, turned {turn}, tangent chain {chain}: {got:?}, unturned {unturned:?}"
+                    );
+                }
+            }
         }
+    }
+}
+
+/// #37331: the second Combine leaves the bar's 7 faces and its closed-form volume, 50 x 20 x 10
+/// and two discs of radius 10, 10 high, wherever the post's seam ends. Turned 54.97 to 55 degrees
+/// the seam runs 1.5e-5 to 2.5e-5 mm beside the bar's flat side, and a strip of that side 0.02 mm
+/// wide was left as a face of its own.
+#[test]
+fn a_post_whose_seam_runs_beside_the_bars_side_leaves_no_strip() {
+    for turn in [0.0, 54.9, 54.97, 54.98, 55.0, 55.01, 56.0] {
+        let mut x = crate::session();
+        run(&mut x, "solid.box", json!({"corner": [-25, -10, 0], "length": 50, "width": 20, "height": 10, "body_name": "Part"}));
+        run(&mut x, "solid.cylinder", json!({"base": [-25, 0, 0], "radius": 10, "height": 10, "body_name": "CL"}));
+        run(&mut x, "solid.cylinder", json!({"base": [25, 0, 0], "radius": 10, "height": 10, "body_name": "CR"}));
+        run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["CL", "CR"]}));
+        run(&mut x, "solid.cylinder", json!({"base": [25, 0, 0], "radius": 10, "height": 20, "body_name": "Post"}));
+        if turn != 0.0 {
+            run(&mut x, "solid.move", json!({"bodies": ["Post"], "axis": [0, 0, 1], "origin": [25, 0, 0], "angle": turn}));
+        }
+        run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["Post"]}));
+        let m = run(&mut x, "inspect.measure", json!({"bodies": ["Part"]}));
+        let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().expect("volume"), m["bodies"][0]["faces"].as_u64().expect("faces"));
+        let want = 10_000.0 + 2.0 * std::f64::consts::PI * 100.0 * 10.0;
+        assert!((v - want).abs() < 1e-3 && f == 7, "turned {turn}: {v} ({f} faces), expected {want} (7 faces)");
     }
 }
