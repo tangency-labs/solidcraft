@@ -160,13 +160,46 @@ impl FilletLaw {
     /// else is.
     ///
     /// Deviation from the fork: an edge interval or edge map that is not finite or has no
-    /// length is refused, where the fork returns no corners.
+    /// length is refused, where the fork returns no corners. And a jump no larger than rounding
+    /// makes between two spans as short as those beside the knot ([`slope_rounding`]) is no
+    /// corner, where the fork takes every jump over `1e-12` as one: a smooth law fitted in short
+    /// pieces ([`Self::along_arc_length`]) got a corner at one joint in ten.
     ///
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] for an edge interval or edge map that is not finite or
     /// has no length; those of the law curve's `GetKnots` and `Evaluate`.
     pub fn corner_parameters(&self, curve_interval: &Extent1d, reverse: bool) -> Result<Vec<f64>> {
+        self.corners_where(curve_interval, reverse, |_| true)
+    }
+
+    /// Not upstream: whether a corner of the law ([`Self::corner_parameters`]) lies within
+    /// `tol` of the edge parameter `t`. Only the knots there have their slopes evaluated: two
+    /// evaluations of the law curve at such a knot and none elsewhere, where
+    /// `corner_parameters` makes two at every knot. A trace asks this at each of its steps.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::corner_parameters`].
+    pub fn has_corner_within(
+        &self,
+        curve_interval: &Extent1d,
+        reverse: bool,
+        t: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        let near = self.corners_where(curve_interval, reverse, |at| (t - at).abs() <= tol)?;
+        Ok(!near.is_empty())
+    }
+
+    /// The corners of [`Self::corner_parameters`] whose edge parameter `wanted` takes; the
+    /// slopes at the other knots are not evaluated.
+    fn corners_where(
+        &self,
+        curve_interval: &Extent1d,
+        reverse: bool,
+        wanted: impl Fn(f64) -> bool,
+    ) -> Result<Vec<f64>> {
         for (ivl, what) in [
             (
                 curve_interval,
@@ -188,41 +221,65 @@ impl FilletLaw {
         let (knots, _) = law_curve.knots(None)?;
         let ivl = law_curve.natural_interval();
         let mut corners = Vec::new();
-        let mut previous: Option<f64> = None;
-        for &law_t in &knots {
-            let repeated = previous == Some(law_t);
-            previous = Some(law_t);
-            if repeated
-                || law_t <= ivl.min()
+        let degree = law_curve.degree()?;
+        let mut distinct = knots.clone();
+        distinct.dedup();
+        // each knot with a span on both sides of it
+        for spans in distinct.windows(3) {
+            let &[before, law_t, after] = spans else {
+                continue;
+            };
+            if law_t <= ivl.min()
                 || law_t >= ivl.max()
                 || law_t <= self.edge_map.min()
                 || law_t >= self.edge_map.max()
             {
                 continue;
             }
-            // slopes in the lower and the upper interval at the knot
-            let left = law_curve.evaluate(law_t, 1, false, false)?;
-            let right = law_curve.evaluate(law_t, 1, true, false)?;
-            let (Some(left), Some(right)) = (left.get(1), right.get(1)) else {
-                return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
-            };
-            let (d_left, d_right) = (left.x, right.x);
-            if (d_left - d_right).abs() <= EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()) {
-                continue;
-            }
             // the edge parameter of the knot (the inverse of the map in Evaluate)
             let t = (law_t - self.edge_map.min()) / map_length;
-            corners.push(if reverse {
+            let at = if reverse {
                 curve_interval.max() - t * curve_interval.length()
             } else {
                 curve_interval.min() + t * curve_interval.length()
-            });
+            };
+            if !wanted(at) {
+                continue;
+            }
+            // slopes in the lower and the upper interval at the knot
+            let left = law_curve.evaluate(law_t, 1, false, false)?;
+            let right = law_curve.evaluate(law_t, 1, true, false)?;
+            let (Some(radius), Some(left), Some(right)) = (left.first(), left.get(1), right.get(1))
+            else {
+                return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
+            };
+            let (radius, d_left, d_right) = (radius.x, left.x, right.x);
+            let rounding = slope_rounding(degree, radius, d_left, law_t - before)
+                + slope_rounding(degree, radius, d_right, after - law_t);
+            if (d_left - d_right).abs()
+                <= EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()) + rounding
+            {
+                continue;
+            }
+            corners.push(at);
         }
         if reverse {
             corners.reverse();
         }
         Ok(corners)
     }
+}
+
+/// How far rounding can take the slope of a law of `degree` at the end of a span of length
+/// `span`, where the radius is `radius` and the slope `slope`.
+///
+/// The slope there is `degree (Q - P) / span`, `P` and `Q` the control radii at that end. Both
+/// are at most `R = |radius| + |slope| span` in size, and each carries up to two roundings of
+/// half an epsilon from the sum that made it and as much again from its product in the
+/// evaluation: `2 epsilon R` each, `4 epsilon R` for the two.
+fn slope_rounding(degree: usize, radius: f64, slope: f64, span: f64) -> f64 {
+    let size = radius.abs() + slope.abs() * span;
+    4.0 * degree as f64 * f64::EPSILON * size / span
 }
 
 const OP_CORNERS: &str = "blend::fillet_standard_solver::p1::FilletLaw::corner_parameters";

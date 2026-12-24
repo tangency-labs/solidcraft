@@ -546,12 +546,17 @@ impl FilletLaw {
         };
         let mut pieces: Vec<[f64; 6]> = Vec::new();
         let mut knots: Vec<f64> = Vec::new();
+        // (the radius at a joint, one value for the pieces on both sides of it: read from each
+        // side it differs by the rounding of the edge's parameter, which would turn the law)
+        let mut joint: Option<f64> = None;
         for pair in cuts.windows(2) {
             let [a, b] = *pair else {
                 continue;
             };
-            let start = at(a, false)?;
+            let mut start = at(a, false)?;
+            start.s = joint.unwrap_or(start.s);
             let end = at(b, true)?;
+            joint = Some(end.s);
             if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
                 return Ok(None);
             }
@@ -628,7 +633,8 @@ fn fit_piece(
             return Ok(false);
         }
         let mid = start.t + 0.5 * h;
-        let (left, right) = (at(mid, true)?, at(mid, false)?);
+        let (left, mut right) = (at(mid, true)?, at(mid, false)?);
+        right.s = left.s;
         if !fit_piece(at, start, left, halvings + 1, pieces, knots)? {
             return Ok(false);
         }
