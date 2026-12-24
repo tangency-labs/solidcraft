@@ -409,10 +409,10 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
 
 /// [`blend_into_walls`]'s steps for the planned `columns` and the walls on `spheres`, on a copy
 /// of `snapshot`: the part without the walls, the blend there on the edges `picked` of
-/// `snapshot`, whose middles are `mids`, the walls given back. The body built and the faces the blend made, by index in its face list;
-/// `None` where a sweep or a boolean gives nothing, a wall on a sphere is not carried on, the
-/// edges are not found again along their whole length or the blend there is refused, or where an edge there runs on past
-/// `ends`, the picked edges' end points ([`run_no_further`]; not asked where `None`).
+/// `snapshot`, whose middles are `mids`, the walls given back. The body built and the faces the
+/// blend made, by index in its face list; `None` where a sweep or a boolean gives nothing, a wall
+/// on a sphere is not carried on, the edges are not found again along their whole length or the
+/// blend there is refused, or where an edge there runs on past `ends`, the picked edges' end points ([`run_no_further`]; not asked where `None`).
 #[allow(clippy::too_many_arguments)]
 fn build(
     snapshot: &Body,
@@ -578,8 +578,9 @@ fn build(
         .map(|c| c.tolerance)
         .chain(spheres.iter().map(|w| w.tolerance))
         .fold(0.0_f64, f64::max);
-    let picked_again = || -> Result<Option<Vec<usize>>> {
-        let samples = with_body("blend_into_walls", &without, |k, b| {
+    // the edges found, and whether the middles alone found all of them
+    let picked_again = |without: &Body| -> Result<Option<(Vec<usize>, bool)>> {
+        let samples = with_body("blend_into_walls", without, |k, b| {
             Ok(Ok::<_, Error>(edge_samples(k, b)?))
         })??;
         let (pieces, asked) = with_body("blend_into_walls", snapshot, |k, b| {
@@ -588,7 +589,7 @@ fn build(
                 picked_points(k, b, picked, columns)?,
             )))
         })??;
-        with_body("blend_into_walls", &without, |k, b| {
+        with_body("blend_into_walls", without, |k, b| {
             let native = b.edge_list().to_vec();
             let mut at = Vec::new();
             for m in mids {
@@ -609,6 +610,7 @@ fn build(
                     }
                 }
             }
+            let through_middles = at.len();
             for (i, &piece) in pieces.iter().enumerate() {
                 if piece && !at.contains(&i) {
                     at.push(i);
@@ -624,28 +626,78 @@ fn build(
                     return Ok(Ok(None));
                 }
             }
-            Ok(Ok(Some(at)))
+            let whole = at.len() == through_middles;
+            Ok(Ok(Some((at, whole))))
         })?
     };
-    let mut found = picked_again()?;
-    if let Some(at) = &found {
-        let whole = with_body("blend_into_walls", snapshot, |_, b| {
-            Ok(Ok::<_, Error>(end_points(b, picked)?))
-        })??;
-        let joined = with_body("blend_into_walls", &without, |k, b| {
-            let native = b.edge_list().to_vec();
-            let pieces: Vec<EdgeId> = at.iter().filter_map(|&i| native.get(i).copied()).collect();
-            Ok(Ok::<_, Error>(join_pieces(
-                k, b, &pieces, &whole, tolerance,
-            )?))
-        })??;
-        if joined {
-            found = picked_again()?;
-        }
-    }
-    let Some(at) = found else {
+    let Some((mut at, whole)) = picked_again(&without)? else {
         return Ok(None);
     };
+    // Where the middles found every piece, the round is built on them as they lie: a design saved
+    // with it has a face for each, which its later features name. The pieces are joined only where
+    // the middles missed one, or where the round on them as they lie is refused.
+    if whole {
+        let mut kept = Vec::new();
+        for b in &back {
+            kept.push(b.copy()?);
+        }
+        if let Some(l) = &leaning {
+            kept.push(l.copy()?);
+        }
+        match blend_and_give_back(
+            without.copy()?,
+            &at,
+            kept,
+            expect,
+            kind,
+            size,
+            options,
+            split,
+        ) {
+            Ok(Some(built)) => return Ok(Some(built)),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    let picked_ends = with_body("blend_into_walls", snapshot, |_, b| {
+        Ok(Ok::<_, Error>(end_points(b, picked)?))
+    })??;
+    let joined = with_body("blend_into_walls", &without, |k, b| {
+        let native = b.edge_list().to_vec();
+        let pieces: Vec<EdgeId> = at.iter().filter_map(|&i| native.get(i).copied()).collect();
+        Ok(Ok::<_, Error>(join_pieces(
+            k,
+            b,
+            &pieces,
+            &picked_ends,
+            tolerance,
+        )?))
+    })??;
+    if joined {
+        let Some((again, _)) = picked_again(&without)? else {
+            return Ok(None);
+        };
+        at = again;
+    } else if whole {
+        return Ok(None);
+    }
+    let kept = back.into_iter().chain(leaning).collect();
+    blend_and_give_back(without, &at, kept, expect, kind, size, options, split)
+}
+
+/// The last steps of [`build`]: the blend on the edges `at` of `without`, the part without its
+/// walls, and the walls' solids `back` joined on again.
+#[allow(clippy::too_many_arguments)]
+fn blend_and_give_back(
+    without: Body,
+    at: &[usize],
+    back: Vec<Body>,
+    expect: crate::body::Expect,
+    kind: Blend,
+    size: f64,
+    options: BlendOptions,
+    split: SplitEnds,
+) -> Result<Option<(Body, Vec<usize>)>> {
     let sizes = vec![size; at.len()];
     // the caller's judge is asked of the body it keeps, the walls given back ([`done`] below)
     let inner = BlendOptions {
@@ -656,7 +708,7 @@ fn build(
         &without,
         None,
         kind,
-        &at,
+        at,
         &sizes,
         &[],
         &[],
@@ -683,7 +735,7 @@ fn build(
     })??;
     // the part's material within each column given back
     let mut out = without;
-    for kept in back.into_iter().chain(leaning) {
+    for kept in back {
         let Some(joined) = crate::boolean::boolean(out, kept, BooleanOp::Union)? else {
             return Ok(None);
         };

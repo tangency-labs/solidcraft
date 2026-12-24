@@ -36,3 +36,25 @@ fn a_rim_round_0_71_0_left_partly_sharp_beside_a_post_opens_as_saved() {
     let before = PI * (2.0 / 3.0 * 8000.0 + 2000.0 - 125.0 / 3.0) + PI * 54.0;
     holds(&mut s, "rebuilt", before - 63.96385673449648, 1e-7);
 }
+
+/// `ball-post-whole-rim-round-0.71.0.sc`: a smaller ball of the same kind, whose whole rim 0.71.0
+/// did round, in seven faces, with the radius from the parameter `rim`. It builds again as the
+/// same seven faces, so nothing is said and the design is not marked changed, and with `rim` at
+/// eight tenths the body follows. Both volumes are the part's before the round, 69.48246874900997
+/// mm³, less what the round takes, integrated as above: 0.18344782037 and 0.11349716030 mm³.
+#[test]
+fn a_rim_round_0_71_0_built_whole_beside_a_post_rebuilds_and_follows_its_radius() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ball-post-whole-rim-round-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let whole = 69.29902092863531;
+    holds(&mut s, "shown as saved", whole, 1e-10);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty() && !s.is_dirty(), "{said}");
+    holds(&mut s, "built again", whole, 1e-10);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["faces"], 7, "{m}");
+    run(&mut s, "parameters.change", json!({"name": "rim", "expression": "0.286635769 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "with a smaller round", 69.3689715887092, 1e-10);
+}
