@@ -5669,9 +5669,8 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
-/// (not upstream) An inward shell refused after a chamfer beside curved faces was taken out of its
-/// inset (`curved_strip`, solidcraft#38322) is made again, all of the above, with these left in,
-/// as it was made before them.
+/// (not upstream) An inward shell leaves out of its inset the chamfers beside curved faces that
+/// close up in it (`curved_strip`, solidcraft#38322).
 ///
 /// # Errors
 ///
@@ -5686,22 +5685,9 @@ pub fn shell_brep_simple_reporting(
         return shell_trying_splits(kernel, original, options, faces);
     }
     kernel.curved_strips.take_out(true);
-    let first = shell_leaving_short_walls(kernel, original, options, faces);
-    match first {
-        Err(e) if kernel.curved_strips.take_out(false) && !e.is_cancelled() => {
-            shell_leaving_short_walls(kernel, original, options, faces).map_err(|again| {
-                if again.is_cancelled() {
-                    again
-                } else {
-                    e
-                }
-            })
-        }
-        made => {
-            kernel.curved_strips.take_out(false);
-            made
-        }
-    }
+    let made = shell_leaving_short_walls(kernel, original, options, faces);
+    kernel.curved_strips.take_out(false);
+    made
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the closed chamfers beside curved faces
