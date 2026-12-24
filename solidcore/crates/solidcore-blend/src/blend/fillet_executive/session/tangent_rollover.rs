@@ -1334,9 +1334,9 @@ fn rolled_end_unbuilt(
         return Ok(None);
     }
     // a convex round only: a concave one whose contact runs off over a sharp cliff is the cliff
-    // overflow's (its test builds edge uses' UV trims: asked on a copy)
-    let mut copy = target.clone_standing_for_self()?;
-    if !edge_bounds_material(&copy, inputs.edge)? || is_concave_edge(k, &mut copy, inputs.edge)? {
+    // overflow's (its test builds edge uses' UV trims: asked on the pass's copy)
+    let copy = tangency.concavity_copy(k, target)?;
+    if !edge_bounds_material(copy, inputs.edge)? || is_concave_edge(k, copy, inputs.edge)? {
         return Ok(None);
     }
     // a side so placed whose rail lies past its face all along the edge
