@@ -3000,3 +3000,66 @@ fn a_distance_angle_chamfer_too_large_for_a_leaning_boss_names_one_that_builds()
     run(&mut s, "solid.chamfer", chamfer(named));
     assert!(volume(&mut s) < before, "the chamfer of {named} takes from the boss");
 }
+
+/// A rounded rectangle's prism leaning 30 degrees towards 200 degrees, cut square to a boss 10
+/// high or standing on a slab as a post; one of its walls' edges at the height 10 is chamfered.
+fn leaning_prism(half: [f64; 2], corner: f64, post: bool) -> Session {
+    let mut s = Session::default();
+    let slab = |operation: &str| {
+        let mut slab = json!({"corner": [-60, -60, 0], "length": 120, "width": 120, "height": 10, "operation": operation});
+        if operation == "new" {
+            slab["body_name"] = json!("B");
+        }
+        slab
+    };
+    if post {
+        run(&mut s, "solid.box", slab("new"));
+    }
+    let plane = json!({
+        "origin": [18.793852415718167, 6.840402866513372, -34.64101615137755],
+        "x_dir": [0.878973312975219, 0.0, 0.4768709627114736],
+        "y_dir": [-0.08154973750721388, 0.9852692806486317, 0.15031328924161108],
+    });
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+    let [x, y] = half;
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-x, -y], "p1": [x, y], "radius": corner}));
+    run(&mut s, "sketch.finish", json!({}));
+    if post {
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 70, "operation": "join", "targets": ["B"]}));
+    } else {
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 120, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", slab("intersect"));
+    }
+    s
+}
+
+/// The kernel's estimate of the largest distance by an angle was named without building it: 0.737
+/// here, which is refused. The distance named builds.
+#[test]
+fn a_distance_angle_chamfer_refused_by_an_estimate_names_a_distance_that_builds() {
+    let mut s = leaning_prism([8.135399825651906, 9.079344604011641], 1.0, false);
+    let chamfer = |d: f64| json!({"edges": [[-5.42531787566249, 7.240435283078837, 10.0]], "distance": d, "angle": "45 deg"});
+    let e = s.execute("solid.chamfer", &chamfer(0.8)).unwrap_err().to_string();
+    let named: f64 = e
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {e}"));
+    assert!(named > 0.0 && named < 0.8, "{e}");
+    run(&mut s, "solid.chamfer", chamfer(named));
+}
+
+/// At the foot of a post leaning 30 degrees the wedge reaches 120 degrees on a round, though it is
+/// narrower on every flat wall: 60 degrees leaves no room there, and 59.9 a section longer than
+/// the slab. Both are refused for the angle (it took minutes to refuse them for the distance); 57
+/// builds.
+#[test]
+fn a_chamfer_angle_past_the_other_face_only_on_a_round_is_refused_for_the_angle() {
+    let mut s = leaning_prism([6.979380892335488, 4.727409559127796], 3.0, true);
+    let chamfer = |angle: &str| json!({"edges": [[-5.425317875662491, 2.8234346413671245, 10.0]], "distance": 0.4, "angle": angle, "flip": true});
+    for angle in ["60 deg", "59.9 deg"] {
+        let e = s.execute("solid.chamfer", &chamfer(angle)).unwrap_err().to_string();
+        assert!(e.contains("runs past the other face: below 59.8"), "{angle}: {e}");
+    }
+    run(&mut s, "solid.chamfer", chamfer("57 deg"));
+}

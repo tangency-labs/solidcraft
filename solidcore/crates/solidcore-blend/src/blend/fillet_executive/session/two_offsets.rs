@@ -2075,6 +2075,26 @@ impl FilletSession<'_> {
                     if ChamferDefinition::new(size, w).is_err() {
                         return Err(refused_size(id, size, w));
                     }
+                    // an angle a hair under that room has a section longer than the body is
+                    // across, whose two feet cannot both lie on it
+                    if let ChamferSize::DistanceAngle { distance, angle } = size {
+                        let options = crate::query::brep::BoundingBoxOptions::default();
+                        let across =
+                            crate::query::brep::calculate_bounding_box(k, &mut *target, options)?
+                                .size()
+                                .length();
+                        let chord = distance * det::sin(w) / det::sin(w + angle);
+                        if across > distance && chord > across {
+                            return Err(BlendRefusal::ChamferAngleTooLarge {
+                                edge: id,
+                                angle,
+                                largest: crate::math::PI
+                                    - w
+                                    - det::asin(distance * det::sin(w) / across),
+                            }
+                            .error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
+                        }
+                    }
                 }
             }
             measured.push((wedge, stationwise));

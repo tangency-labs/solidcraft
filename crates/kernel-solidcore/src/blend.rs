@@ -1208,8 +1208,9 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 ///
 /// By an angle the candidates are sampled, not proved ([`solidcore_ops::session::trying_sizes`]):
 /// near the largest that fits the proof takes seconds a strip, and the search builds about ten.
-/// The size found is then built again and proved, or the first that builds of 1, 2 and 5% below it;
-/// where none does, the search runs proved throughout.
+/// The first that builds and is proved of the sizes 1, 2 and 5% below the one found is the answer;
+/// where none does, the search runs proved throughout. The one found itself is not tried: that near
+/// the limit its proof ran half a minute to two minutes and failed.
 pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
     let a = attempts::begin("app.fit.chamfer_sides_max");
@@ -1233,7 +1234,7 @@ fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitS
     let tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
     if let Some((largest, _)) = tried.found {
         let step = solidcore_ops::fit_step(1.0);
-        for back in [1.0, 0.99, 0.98, 0.95] {
+        for back in [0.99, 0.98, 0.95] {
             let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
             if scale <= 0.0 {
                 break;
