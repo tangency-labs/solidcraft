@@ -1926,7 +1926,7 @@ pub struct Session {
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
-    /// An insert waits for SMLib's check of the parts it read and answers with what it found
+    /// An insert or an open waits for SMLib's check of the parts it read and answers with what it found
     /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
     answers_import_checks: bool,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
@@ -4290,17 +4290,19 @@ impl Session {
         self.background_checks
     }
 
-    /// Let `file.insert_step` wait for SMLib's check of the parts it read, which runs on after
-    /// the read (#17697), and name in its warnings each part the check finds needs repair. On by
+    /// Let `file.insert_step` and `doc.open` wait for SMLib's check of the parts they read, which
+    /// runs on after the read (#17697), so the next command works on the parts the check healed,
+    /// and name in the warnings of a file's import each part the check finds needs repair. On by
     /// default for a design's own session (scripts, the CLI, agents' commands and tests), off for
-    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert.
+    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert or
+    /// open. An open replaces the session's design, and with it this choice by the default.
     pub fn set_answers_import_checks(&mut self, on: bool) {
         self.answers_import_checks = on;
     }
 
-    /// Whether an insert answers with what SMLib's check of its parts found
+    /// Whether an insert or an open answers with what SMLib's check of its parts found
     /// ([`Session::set_answers_import_checks`]). Never while refreshes leave checks running
-    /// ([`Session::set_background_checks`]): a window's own insert shows at the speed of the read.
+    /// ([`Session::set_background_checks`]): a window's own insert or open shows at the speed of the read.
     pub fn answers_import_checks(&self) -> bool {
         self.answers_import_checks && !self.background_checks
     }
@@ -5906,9 +5908,44 @@ impl Session {
                     return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
                 }
             }
-            let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
-            if own_values(&k.sketch) == *before {
+            let Some(before) = solved_before.get(&r.id) else { continue };
+            // A sketch that failed keeps its last solved geometry, so its own values read as
+            // before. What the edit asked of it is the design's sketch with the new values, and
+            // the points placed by parameters are compared with where they were before the edit
+            // (#23248: a rectangle's corner placed by `E`, its rounds turning over, left `E`
+            // changed and the old solid standing). New values the sketch cannot even take (a
+            // point placed out of range, a dimension it refuses) are that error: a check that
+            // could not run lets nothing through.
+            let asked = || -> std::result::Result<_, String> {
+                let mut trial = self.doc.sketch(r.id).map_err(|e| e.to_string())?.clone();
+                let vals = self.doc.evaluation_values();
+                self.doc.apply_dimension_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                self.doc.apply_point_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                Ok((own_values(&trial), placed_points(&trial)))
+            };
+            // One whose new values could not be applied at all has no geometry in the model.
+            let Some(k) = r.state.sketch(r.id) else {
+                if !keep
+                    && r.error.is_some()
+                    && let Err(e) = asked()
+                {
+                    return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+                }
                 continue;
+            };
+            let failed = r.error.is_some() || !k.report.keeps_orientation();
+            if own_values(&k.sketch) == *before {
+                // A configuration is switched to anyway (#28994), as below.
+                if keep || !failed {
+                    continue;
+                }
+                match asked() {
+                    Err(e) => return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name))),
+                    Ok((v, p)) if v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was)) => continue,
+                    Ok(_) => {}
+                }
+                let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
+                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if !k.report.keeps_orientation() {
                 // A configuration is switched to anyway (#28994): the sketch keeps the shape it
@@ -8936,6 +8973,11 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     std::borrow::Cow::Owned(copy)
 }
 
+/// Where the points placed by parameters are (`SPoint::exprs`), by id.
+fn placed_points(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, (f64, f64)> {
+    sk.points.iter().filter(|p| p.exprs.is_some()).map(|p| (p.id.clone(), (p.pos.x, p.pos.y))).collect()
+}
+
 /// The values of a sketch's driving dimensions that come from parameters: what a value edit
 /// changes in it (as opposed to geometry it projects or links from upstream).
 fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, f64> {
@@ -9220,6 +9262,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        pieces_never_asked: _,
         joins_saved_as_one: _,
         weld_touches: _,
         body_name_log: _,

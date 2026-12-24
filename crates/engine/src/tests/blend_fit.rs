@@ -2399,6 +2399,23 @@ fn a_strip_round_beside_a_slot_saved_by_0_70_0_stays_as_saved() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
 }
 
+/// #39329: a boss of 30 on a disc of 40, 12 high, its top edge rounded 9 and then its foot 10.5, a
+/// little wider than the ledge, saved by 0.71.0. The foot's round touches the top's and rests on the
+/// ledge: 134161.263353 by the integral of `a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`
+/// in the kernel's tests. The design opens and rebuilds as saved.
+#[test]
+fn a_boss_foot_round_beside_a_rounded_top_saved_by_0_71_0_stays_as_saved() {
+    let want = 134_161.263_353;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boss-foot-round-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "rebuilt: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
+}
+
 /// A corner cut 3 x 3 with a slot across one edge, both edges chamfered 2.6 with every piece picked,
 /// then a hole drilled clear of them, saved by 0.70.0. 0.70.0 cut the interrupted edge's chamfer on
 /// through the material beside the slot (the strip chamfered whole, then slotted: 7670.252043944).
@@ -3661,4 +3678,70 @@ fn a_full_round_of_a_curved_rim_runs_past_its_rounded_corners() {
     let one = wall - (corner + down_the_end + over_the_round) - 18.897 * 0.429_204;
     let got = full_round_past_rounded_corners(&[0.0]);
     assert!((got - one).abs() < 0.3, "one corner: {got}, want {one}");
+}
+
+/// #38009: a 20 mm cube with a hole of radius 2 through it, 3 from the front, its top, left and
+/// right faces taken off, and a round of 1.5 on the front bottom edge, which reaches into the hole
+/// (y from 1). The hole's wall was taken as falling away from the round, patched over and then
+/// trimmed off, with the bottom and the back behind it: 416.335 mm² of 3 faces were left. It is
+/// refused, and the sheet keeps its four faces: front and back 20 × 20 each, the bottom 20 × 20
+/// less the hole, and the hole's wall 2π·2 × 20, together 1200 − 4π + 80π = 1200 + 76π.
+#[test]
+fn a_sheet_round_into_a_hole_with_three_faces_off_keeps_the_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, 3, -1], "radius": 2, "height": 22, "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[1, 19, 20], [0, 18, 18], [20, 18, 18]]}));
+    assert!(s.execute("solid.fillet", &json!({"edges": [[1, 0, 0]], "radius": 1.5, "body": "A"})).is_err());
+    let found = run(&mut s, "model.select", json!({"kind": "face"}));
+    let areas: Vec<f64> = found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 4, "{found}");
+    let total: f64 = areas.iter().sum();
+    assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
+}
+
+/// Beside #38009: a round that rightly uses up a small face still builds. A block 20 × 3 × 20 with
+/// its back face taken off, its front bottom edge rounded by the block's full depth of 3: the
+/// bottom (20 × 3) goes. Left are the front 20 × 17, the top 20 × 3, the two ends 3 × 20 less the
+/// corner 9 − 9π/4 each, and the round 20 × 3π/2: 340 + 60 + 102 + 4.5π + 30π = 502 + 34.5π.
+#[test]
+fn a_sheet_round_that_uses_up_a_narrow_face_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 3, "height": 20, "operation": "new", "body_name": "A"}));
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[1, 3, 18]]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 3, "body": "A"}));
+    let found = run(&mut s, "model.select", json!({"kind": "face"}));
+    let areas: Vec<f64> = found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 5, "{found}");
+    let total: f64 = areas.iter().sum();
+    assert!(rel(total, 502.0 + 34.5 * PI) < 1e-6, "{total}");
+}
+
+/// `open-block-round-by-hole-0.71.0.sc` was saved by SolidCraft 0.71.0 (`solidcraft-cli run
+/// --save`) from the cube and the round of #38009 above: the release built the round and kept
+/// three faces, 416.335 mm². Opened now, it is shown as saved, the rebuild says the sheet came out
+/// differently and keeps it, and Undo shows the round failed and the sheet's four faces, together
+/// 1200 + 76π as above.
+#[test]
+fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_rebuilt() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/open-block-round-by-hole-0.71.0.sc");
+    let areas = |s: &mut Session| -> Vec<f64> {
+        let found = run(s, "model.select", json!({"kind": "face"}));
+        found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect()
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = areas(&mut opened);
+    assert_eq!(saved.len(), 3, "shown as 0.71.0 saved it: {saved:?}");
+    assert!(rel(saved.iter().sum(), 416.335) < 1e-5, "{saved:?}");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(areas(&mut opened), saved, "kept as 0.71.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(feature_error(&opened, "Fillet1").is_some(), "{:?}", opened.model.results);
+    let rebuilt = areas(&mut opened);
+    assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
+    let total: f64 = rebuilt.iter().sum();
+    assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
