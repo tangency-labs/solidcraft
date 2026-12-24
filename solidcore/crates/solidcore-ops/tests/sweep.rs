@@ -759,6 +759,264 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
     );
 }
 
+/// A coil whose section is one closed cubic spline with its first span straight along the
+/// wall of a rod of radius 11 (#37418), coiled about the rod's axis at pitch 4 and bulging
+/// 1.5 into the rod (`s = -1`) or out of it (`s = 1`), at radius 11 + s x and height z: the
+/// straight span (0, 0) to (0, 1), then the cubics (0, 1) (0, 1.6) (1.5, 1.6) (1.5, 0.5) and
+/// (1.5, 0.5) (1.5, -0.6) (0, -0.6) (0, 0) in (x, z).
+///
+/// By hand: round the section, its area is `A = -∮ x dz` and its moment about the wall
+/// `M = -∮ x²/2 dz`; the straight span has x = 0. On the first cubic x = 1.5 (3t² - 2t³) and
+/// dz/dt = 1.8 - 3.6t - 1.5t², so ∫ x dz = 1.5 (-0.76) and ∫ x²/2 dz = 1.125 (-1481/2100).
+/// The second is its mirror in z = 0.5. So A = 2.28 and M = 2.25 · 1481/2100. A coil of
+/// angle θ that meets no turn of itself holds `θ ∫ r dA = θ (11 A + s M)` (Pappus). The coil
+/// outside the rod only touches it along the wall, and the coil inside lies within it.
+#[test]
+fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let section = |s: f64| {
+        let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 1.5, 1.5, 0.0, 0.0];
+        let z = [
+            0.0,
+            1.0 / 3.0,
+            2.0 / 3.0,
+            1.0,
+            1.6,
+            1.6,
+            0.5,
+            -0.6,
+            -0.6,
+            0.0,
+        ];
+        [Curve::Nurbs {
+            degree: 3,
+            points: x
+                .iter()
+                .zip(z)
+                .map(|(x, z)| [11.0 + s * x, 0.0, z, 1.0])
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+            ],
+        }]
+    };
+    let (area, moment) = (2.28, 2.25 * 1481.0 / 2100.0);
+    let rod = PI * 121.0 * 8.0;
+    for turns in [0.2, 0.9] {
+        for (s, op) in [
+            (-1.0, BooleanOp::Subtract),
+            (-1.0, BooleanOp::Intersect),
+            (1.0, BooleanOp::Union),
+        ] {
+            let coil = screw_sweep(&section(s), [0.0; 3], Z, 4.0, turns, None, 1e-5).unwrap();
+            let held = TAU * turns * (11.0 * area + s * moment);
+            let want = match op {
+                BooleanOp::Subtract => rod - held,
+                BooleanOp::Intersect => held,
+                BooleanOp::Union => rod + held,
+            };
+            let body = solidcore_ops::make_cylinder([0.0, 0.0, -1.5], 11.0, 8.0).unwrap();
+            let got = boolean(body, coil, op).unwrap().unwrap();
+            let got = got.volume(1e-9).unwrap();
+            assert!(
+                rel(got, want) < 1e-6,
+                "{turns} {s} {op:?}: {got}, want {want}"
+            );
+        }
+    }
+}
+
+/// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
+/// the other way where the check refuses the result.
+fn settled(
+    a: &Body,
+    b: &Body,
+    op: solidcore_ops::boolean::BooleanOp,
+) -> solidcore_ops::Result<Option<Body>> {
+    solidcore_ops::session::settling_contacts(
+        || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
+        |made| match made {
+            Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+            Ok(None) => true,
+            Err(_) => false,
+        },
+    )
+}
+
+/// A round wire coiled about a rod's axis so that it touches the rod's surface (#36481): wire
+/// radius 1 about radius 10 in a rod of radius 11 (inside, along one helix), and about radius 12
+/// (outside). A section square to the axis sweeps its area times its rise, so the wire's volume
+/// is π times its rise there; the join is the rod alone or the two together, the common part the wire
+/// or nothing.
+#[test]
+fn a_coil_that_touches_a_rod_joins_and_meets_it_by_closed_form() {
+    use solidcore_ops::boolean::BooleanOp;
+    let (pitch, height) = (4.0, 6.0);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Joined,
+    };
+    let rod_volume = PI * 121.0 * height;
+    // the wire's circle square to the axis, and in a plane through it (Pappus: its area times the
+    // way its middle goes about the axis)
+    for (turns, across) in [(0.2, true), (0.9, true), (0.2, false), (0.9, false)] {
+        let wire_volume = |middle: f64| {
+            if across {
+                PI * pitch * turns
+            } else {
+                PI * TAU * middle * turns
+            }
+        };
+        for (middle, op, want, faces) in [
+            (10.0, BooleanOp::Union, rod_volume, 3),
+            (10.0, BooleanOp::Subtract, rod_volume - wire_volume(10.0), 6),
+            (10.0, BooleanOp::Intersect, wire_volume(10.0), 3),
+            (12.0, BooleanOp::Union, rod_volume + wire_volume(12.0), 6),
+            (12.0, BooleanOp::Subtract, rod_volume, 3),
+            (12.0, BooleanOp::Intersect, 0.0, 0),
+        ] {
+            let normal = if across { Z } else { [1.0, 0.0, 0.0] };
+            let wire = [circle([0.0, middle, 0.0], normal, [0.0, 1.0, 0.0], 1.0)];
+            let coil = screw_sweep_with(&wire, [0.0; 3], Z, pitch, turns, &options).unwrap();
+            let rod = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 11.0, height).unwrap();
+            let case =
+                format!("{turns} turns about radius {middle}, across the axis {across}, {op:?}");
+            let made = settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let Some(made) = made else {
+                assert_eq!(want, 0.0, "{case}: nothing left");
+                continue;
+            };
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            let got = made.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * rod_volume,
+                "{case}: {got}, want {want}"
+            );
+            // no slivers along the contact: the rod's three faces, the wire's three, and at the
+            // most one more where the helix splits a wall
+            let found = made.to_record().unwrap().0.faces.len();
+            assert!(
+                (faces..=faces + 1).contains(&found),
+                "{case}: {found} faces, want {faces}"
+            );
+        }
+    }
+}
+
+/// #36481: whole turns of a round wire cut out of a rod they touch from inside. The check refuses
+/// what the exact helix of the contact gives here ("Bad Infinite Region"), and the cut is built
+/// from the contact as the general intersection traces it. By hand: the wire's section square to
+/// the axis rises `pitch * turns`, so the cut takes `pi r^2 pitch turns` from the rod.
+#[test]
+fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
+    use solidcore_ops::boolean::BooleanOp;
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Joined,
+    };
+    for (radius, height, middle, wire, pitch, turns) in [
+        (
+            7.255,
+            5.033135220057119,
+            5.58191073621677,
+            1.6730892637832295,
+            3.8049764179919383,
+            1.0,
+        ),
+        (
+            6.248,
+            11.020968660121204,
+            5.295787490238009,
+            0.9522125097619913,
+            3.5582718202986103,
+            2.0,
+        ),
+    ] {
+        let section = [circle([0.0, middle, 1.0], Z, [1.0, 0.0, 0.0], wire)];
+        let coil = screw_sweep_with(&section, [0.0; 3], Z, pitch, turns, &options).unwrap();
+        let rod = solidcore_ops::make_cylinder([0.0; 3], radius, height).unwrap();
+        let made = settled(&rod, &coil, BooleanOp::Subtract).unwrap().unwrap();
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{turns} turns: {}", report.text);
+        let want = PI * (radius * radius * height - wire * wire * pitch * turns);
+        let got = made.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{turns} turns: {got}, want {want}"
+        );
+    }
+}
+
+/// #36481: a coil whose section is a closed spline with a straight side of length 1 lying along
+/// the rod's wall. The two share a strip, not a line, so the exact helix of a touching contact is
+/// not for them: the answer, a refusal included, is the one the general intersection gives, which
+/// plain `boolean` asks for. That those are right is what
+/// [`a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut`] checks. By hand: the section's area is `A` and its first moment about its straight side
+/// `S` (Green's theorem over the three cubics), and Pappus gives the coil
+/// `2 pi turns (11 A -+ S)`.
+#[test]
+fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Joined,
+    };
+    let (radius, height, pitch) = (11.0, 8.0, 4.0);
+    let (area, moment) = (57.0 / 25.0, 4443.0 / 2800.0);
+    for turns in [0.2, 0.9] {
+        for inside in [true, false] {
+            let side = if inside { -1.0 } else { 1.0 };
+            let points = [
+                [0.0, 0.0],
+                [0.0, 1.0 / 3.0],
+                [0.0, 2.0 / 3.0],
+                [0.0, 1.0],
+                [0.0, 1.6],
+                [1.5, 1.6],
+                [1.5, 0.5],
+                [1.5, -0.6],
+                [0.0, -0.6],
+                [0.0, 0.0],
+            ]
+            .iter()
+            .map(|[off, z]| [0.0, radius + side * off, *z, 1.0])
+            .collect();
+            let section = [Curve::Nurbs {
+                degree: 3,
+                points,
+                knots: vec![
+                    0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+                ],
+            }];
+            let coil = screw_sweep_with(&section, [0.0; 3], Z, pitch, turns, &options).unwrap();
+            let want = TAU * turns * (radius * area + side * moment);
+            let got = coil.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{turns} turns, inside {inside}: the coil holds {got}, want {want}"
+            );
+            let rod = solidcore_ops::make_cylinder([0.0, 0.0, -1.5], radius, height).unwrap();
+            for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+                let case = format!("{turns} turns, inside {inside}, {op:?}");
+                let volume = |made: solidcore_ops::Result<Option<Body>>| {
+                    made.map(|b| b.map_or(0.0, |b| b.volume(1e-9).unwrap()))
+                };
+                let general = volume(boolean(rod.copy().unwrap(), coil.copy().unwrap(), op));
+                let got = volume(settled(&rod, &coil, op));
+                assert_eq!(
+                    got.as_ref().ok(),
+                    general.as_ref().ok(),
+                    "{case}: {got:?}, {general:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A fine thread's tooth cut from an annulus whose bore its flanks start on. The tooth is
 /// brep-bench's fine thread with sharp crests (a bar 0.9 wide screwed past a rod at pitch 1)
 /// seen in one half-plane: past radius 4.5 it is |ζ| ≤ 0.05 - acos(4.5 / ρ) / 2π about its
@@ -2392,6 +2650,7 @@ fn a_ruled_loft_between_circles_a_quarter_turn_apart_keeps_its_twist_when_asked(
     };
     let as_drawn = LoftOptions {
         align_circle_seams: false,
+        ..LoftOptions::default()
     };
     let hyperboloid = 500.0 * PI / 3.0;
     let b = loft_with(&[lower(), upper()], 1, true, as_drawn).unwrap();
@@ -2571,7 +2830,7 @@ fn square_end(weight: f64) -> LoftEnd {
 /// The valid solid `loft_with_ends` makes of `sections`.
 fn lofted(sections: &[Vec<Curve>], ends: [LoftEnd; 2]) -> Body {
     rig_fixes();
-    let b = loft_with_ends(sections, true, ends).unwrap();
+    let b = loft_with_ends(sections, true, ends, false).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     b
 }
@@ -2845,6 +3104,36 @@ fn a_loft_square_at_one_end_through_three_stacked_circles_is_the_cylinder() {
     assert!(rel(b.volume(1e-8).unwrap(), 25.0 * PI * 12.0) < 1e-9);
 }
 
+/// A loft square at both ends between circles of two radii has a crease of a few degrees along
+/// each of its circles' quarter points: the points between them leave faster. A plate across it is
+/// cut by it and joined to it all the same, and the join is larger than the cut by the loft.
+#[test]
+fn a_loft_square_at_both_ends_between_two_circles_cuts_and_joins_a_plate() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let ring = |z: f64, r: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)];
+    for [low, high, height] in [
+        [2.0, 4.5, 3.0],
+        [2.0, 6.0, 5.5],
+        [3.0, 1.0, 3.0],
+        [4.0, 1.5, 3.0],
+    ] {
+        let loft = || lofted(&[ring(0.0, low), ring(height, high)], [square_end(1.0); 2]);
+        let plate = || make_box([-30.0, -30.0, 1.0], [60.0, 60.0, 1.6]).unwrap();
+        let volume = |op| {
+            let made = boolean(plate(), loft(), op).unwrap().unwrap();
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{low} to {high}: {}", report.text);
+            made.volume(1e-8).unwrap()
+        };
+        let (cut, join) = (volume(BooleanOp::Subtract), volume(BooleanOp::Union));
+        let own = loft().volume(1e-8).unwrap();
+        assert!(
+            (join - cut - own).abs() < 1e-4,
+            "{low} to {high}: {join} - {cut} is not {own}"
+        );
+    }
+}
+
 /// Sections with a hole: the outline and the hole leave square to the plane alike, so two
 /// equal stacked frames make the box with its passage.
 #[test]
@@ -2970,7 +3259,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         [order(1.0, 2), order(1.0, 2)],
         [LoftEnd::Free, order(0.5, 3)],
     ] {
-        let (b, sources) = loft_sheet_with_ends(&stacked, ends).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         assert!(rel(b.area(1e-8).unwrap(), 280.0) < 1e-9, "{ends:?}");
         let mut sides: Vec<Vec<usize>> = sources.expect("traced");
@@ -2985,7 +3274,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
     let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
     let mut areas = Vec::new();
     for o in 1..=3 {
-        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2]).unwrap();
+        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2], false).unwrap();
         let solid = lofted(&flare, [order(1.0, o); 2]);
         let caps = 10.0 * 10.0 + 20.0 * 20.0;
         let area = sheet.area(1e-9).unwrap();
@@ -3000,7 +3289,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         "{areas:?}"
     );
     assert!(matches!(
-        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2]),
+        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2], false),
         Err(Error::Argument)
     ));
     for bad in [
@@ -3010,7 +3299,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         order(1.0, 4),
     ] {
         assert!(matches!(
-            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free]),
+            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free], false),
             Err(Error::Argument)
         ));
     }
@@ -3051,7 +3340,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         [sq(1.0, 2), sq(1.0, 2)],
         [sq(1.0, 3), LoftEnd::Free],
     ] {
-        let (b, sources) = loft_sheet_with_ends(&stacked, ends).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         assert!(rel(b.area(1e-8).unwrap(), want_area) < 1e-9, "{ends:?}");
         let (rec, _) = b.to_record().unwrap();
@@ -3100,7 +3389,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         ([sq(1.0, 3), LoftEnd::Free], Some(3), None),
         ([LoftEnd::Free, sq(1.0, 3)], None, Some(3)),
     ] {
-        let (b, sources) = loft_sheet_with_ends(&pair, ends).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&pair, ends, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         let (rec, _) = b.to_record().unwrap();
         assert_eq!(
@@ -3179,7 +3468,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
     }];
     let (spline_pair, spline_sources) =
-        loft_sheet_with_ends(&[spline_z0, spline_z50], [sq(1.0, 1), LoftEnd::Free]).unwrap();
+        loft_sheet_with_ends(&[spline_z0, spline_z50], [sq(1.0, 1), LoftEnd::Free], false).unwrap();
     assert!(spline_pair.check(CheckLevel::All).unwrap().is_valid());
     let (srec, _) = spline_pair.to_record().unwrap();
     assert_eq!(
@@ -3216,6 +3505,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     let (tilted, _) = loft_sheet_with_ends(
         &[quarter(0.0), tilted_wide_arc],
         [sq(1.0, 1), LoftEnd::Free],
+        false,
     )
     .unwrap();
     assert!(tilted.check(CheckLevel::All).unwrap().is_valid());
@@ -3250,7 +3540,8 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     assert_eq!(
         refusal_reason(loft_sheet_with_ends(
             &[straight, arc_z50.clone()],
-            [sq(1.0, 1), LoftEnd::Free]
+            [sq(1.0, 1), LoftEnd::Free],
+            false
         )),
         "an end square to its section needs planar sections"
     );
@@ -3267,7 +3558,8 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     assert_eq!(
         refusal_reason(loft_sheet_with_ends(
             &[non_planar, arc_z50],
-            [sq(1.0, 1), LoftEnd::Free]
+            [sq(1.0, 1), LoftEnd::Free],
+            false
         )),
         "an end square to its section needs planar sections"
     );
@@ -3282,7 +3574,8 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     assert_eq!(
         refusal_reason(loft_sheet_with_ends(
             &[quarter(0.0), shifted_arc_z0],
-            [sq(1.0, 1), LoftEnd::Free]
+            [sq(1.0, 1), LoftEnd::Free],
+            false
         )),
         "the next section's centre lies in the end section's plane: no side to leave to"
     );
@@ -3292,7 +3585,11 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         order: 1,
     };
     assert_eq!(
-        refusal_reason(loft_sheet_with_ends(&stacked, [drafted, LoftEnd::Free])),
+        refusal_reason(loft_sheet_with_ends(
+            &stacked,
+            [drafted, LoftEnd::Free],
+            false
+        )),
         "a drafted end needs a closed section"
     );
 }
@@ -3303,14 +3600,15 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
 fn a_loft_s_hostile_ends_are_refused() {
     rig_fixes();
     let stacked = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
-    let refused = |sections: &[Vec<Curve>], ends| loft_with_ends(sections, true, ends).is_err();
+    let refused =
+        |sections: &[Vec<Curve>], ends| loft_with_ends(sections, true, ends, false).is_err();
     assert!(matches!(
-        loft_with_ends(&stacked, true, [LoftEnd::Free; 2]),
+        loft_with_ends(&stacked, true, [LoftEnd::Free; 2], false),
         Err(Error::Argument)
     ));
     for weight in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(matches!(
-            loft_with_ends(&stacked, true, [square_end(weight), LoftEnd::Free]),
+            loft_with_ends(&stacked, true, [square_end(weight), LoftEnd::Free], false),
             Err(Error::Argument)
         ));
         assert!(refused(&stacked, [LoftEnd::Free, square_end(weight)]));
@@ -3322,7 +3620,8 @@ fn a_loft_s_hostile_ends_are_refused() {
             loft_with_ends(
                 &stacked,
                 true,
-                [LoftEnd::Square { weight: 1.0, order }, LoftEnd::Free]
+                [LoftEnd::Square { weight: 1.0, order }, LoftEnd::Free],
+                false
             ),
             Err(Error::Argument)
         ));
@@ -5144,7 +5443,7 @@ fn loft_end_frames_read_the_free_skin_at_its_ends() {
         curve: 0,
         fraction: 0.5,
     };
-    let [bottom, top] = loft_end_frames(&[square, circle], 1, true, [middle; 2]).unwrap();
+    let [bottom, top] = loft_end_frames(&[square, circle], 1, true, [middle; 2], false).unwrap();
     let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9);
     let chord = (20.0f64 * 20.0 + 80.0 * 80.0).sqrt();
     let up = [-20.0 / chord, 0.0, 80.0 / chord];
@@ -5190,7 +5489,7 @@ fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
         angle: -deg.to_radians(),
         strength,
     };
-    let folded = loft_leaving(&sections, 1, true, [leave(80.0, 2.9); 2]);
+    let folded = loft_leaving(&sections, 1, true, [leave(80.0, 2.9); 2], false);
     let reason = match folded {
         Err(Error::Refused { reason, .. }) => reason,
         other => panic!("{:?}", other.err()),
@@ -5199,7 +5498,7 @@ fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
         reason.contains("fold") && reason.contains("both"),
         "{reason}"
     );
-    let mild = loft_leaving(&sections, 1, true, [leave(20.0, 1.2); 2]).unwrap();
+    let mild = loft_leaving(&sections, 1, true, [leave(20.0, 1.2); 2], false).unwrap();
     assert!(mild.check(CheckLevel::All).unwrap().is_valid());
 }
 
@@ -5234,6 +5533,7 @@ fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
             1,
             true,
             [LoftLeave::default(); 2],
+            false,
         )
         .unwrap();
         assert!(
@@ -6772,7 +7072,7 @@ fn issue_33625_loft_volume_is_invariant_under_translation() {
     ];
     let mut base_leave: Option<(f64, f64)> = None;
     for &shift in &shifts {
-        let body = loft_leaving(&sections_at(shift), 3, true, leaves)
+        let body = loft_leaving(&sections_at(shift), 3, true, leaves, false)
             .unwrap_or_else(|e| panic!("loft_leaving shift={shift:?}: {e:?}"));
         let chk = body.check(CheckLevel::All).unwrap();
         assert!(
@@ -7155,4 +7455,54 @@ fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
     let mut breaks = knots.clone();
     breaks.dedup();
     assert_eq!(breaks.len(), 4, "{knots:?}");
+}
+
+/// #36318: a side of a closed profile that is a cubic spline of 200 control points along a
+/// straight line, one of them raised `h`: extruded, the wall follows the narrow bump. It came
+/// out as a plane, the bump lost, with nothing said. A control point raised `h` adds the area
+/// `h` times its basis function's integral, the span of its knots over 4 (`4 s / 4 = s` for
+/// knots `s` apart), so the volume grows by `h s` times the height.
+#[test]
+fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
+    rig_fixes();
+    let (n, length, height) = (200_usize, 8.0, 10.0);
+    let last = n - 3;
+    let step = length / last as f64;
+    let mut knots = vec![0.0; 3];
+    // (`length * i / last`, not `step * i`, whose last is not `length` to the bit)
+    knots.extend((0..=last).map(|i| length * i as f64 / last as f64));
+    knots.extend([length; 3]);
+    for h in [0.0, 0.3, 0.03] {
+        let points = (0..n)
+            .map(|i| {
+                let x = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                [x, if i == 71 { h } else { 0.0 }, 0.0, 1.0]
+            })
+            .collect();
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points,
+                knots: knots.clone(),
+            },
+            line([length, 0.0, 0.0], [length, -4.0, 0.0]),
+            line([length, -4.0, 0.0], [0.0, -4.0, 0.0]),
+            line([0.0, -4.0, 0.0], [0.0; 3]),
+        ];
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{h}");
+        assert_eq!(b.counts().unwrap()[0], 6, "{h}");
+        let want = (length * 4.0 + h * step) * height;
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-7, "{h}: {got}, not {want}");
+    }
 }

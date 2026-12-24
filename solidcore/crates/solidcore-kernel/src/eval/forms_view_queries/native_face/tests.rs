@@ -1807,3 +1807,88 @@ fn translated_collapsed_side_has_a_bounded_native_preimage_cover() {
     assert_eq!(bounds[1][0], 0.);
     assert!(bounds[1][1] >= r && bounds[1][1] < 2. * r, "{bounds:?}");
 }
+
+#[test]
+fn close_nurbs_native_uv_rejects_non_finite_and_inverted_natural_bounds() {
+    let EvalSurface::Nurbs(net) = EvalSurface::nurbs_closed(
+        [1, 1],
+        [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
+        [2, 2],
+        vec![
+            [0., 0., 0., 1.],
+            [0., 1., 0., 1.],
+            [1., 0., 0., 1.],
+            [1., 1., 0., 1.],
+        ],
+        [false, false],
+    ) else {
+        unreachable!()
+    };
+    let tile = Tile {
+        enclosed: None,
+        degree: [1, 1],
+        uv: [[0.0, 1.0], [0.0, 1.0]],
+        controls: vec![
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(1.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(0.0, 1.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(1.0, 1.0, 0.0), 1.0),
+        ],
+    };
+    let tiles = [tile];
+    let native = NativeJoin {
+        point: Vec3::new(0.5, 0.5, 0.0),
+        vertex_tolerance: 0.0,
+        edge_tolerances: [0.0, 0.0],
+        tiles: &tiles,
+    };
+    let endpoints = [
+        TrimEndpoint::from([0.25, 0.25]),
+        TrimEndpoint::from([0.75, 0.75]),
+    ];
+
+    for bad_domain in [
+        [[f64::NAN, 1.0], [0.0, 1.0]],
+        [[0.0, 1.0], [0.0, f64::NAN]],
+        [[1.0, 0.0], [0.0, 1.0]],
+    ] {
+        let mut curves = Vec::new();
+        let mut joins = Vec::new();
+        let mut output = JoinOutput {
+            curves: &mut curves,
+            joins: &mut joins,
+        };
+        let err = close_nurbs_native_uv(
+            endpoints,
+            &net,
+            &bad_domain,
+            &native,
+            Interval::point(2.0),
+            &mut output,
+            &mut 1000,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("raw tensor domain"),
+            "unexpected error for {bad_domain:?}: {err}"
+        );
+        assert!(curves.is_empty() && joins.is_empty());
+    }
+
+    let mut curves = Vec::new();
+    let mut joins = Vec::new();
+    let mut output = JoinOutput {
+        curves: &mut curves,
+        joins: &mut joins,
+    };
+    close_nurbs_native_uv(
+        endpoints,
+        &net,
+        &[[0.0, 1.0], [0.0, 1.0]],
+        &native,
+        Interval::point(2.0),
+        &mut output,
+        &mut 1000,
+    )
+    .unwrap();
+}
