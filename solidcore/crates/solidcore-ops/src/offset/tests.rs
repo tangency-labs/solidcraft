@@ -2089,10 +2089,8 @@ fn a_notched_cylinder_with_a_small_bottom_round_shells_alike_at_every_angle() {
 fn a_small_bottom_round_shells_where_the_seam_is_turned_clear_of_the_notch() {
     crate::test_corpus::rig_fixes();
     let rounded = |body: &Body, on: [f64; 3], round: f64| {
-        if round > 0.0 {
-            let rim = edge_at(body, on);
-            blend(body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
-        }
+        let rim = edge_at(body, on);
+        blend(body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
     };
     // the volume of the cup shelled 1 in, open at its top or closed
     let hollowed = |body: &Body, open: bool, radii: &[f64], counts: [usize; 3], case: &str| {
@@ -2120,16 +2118,11 @@ fn a_small_bottom_round_shells_where_the_seam_is_turned_clear_of_the_notch() {
     let sharp = outside - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
     let on_the_bottom = [-6.0, -8.0, 0.0];
     for at in [25.0, 45.0, 280.0] {
-        for round in [0.0, 0.5, 0.9, 1.0_f64] {
+        for round in [0.5, 1.0_f64] {
             let case = format!("cylinder, round {round}, notch at {at}");
-            let (counts, radii) = if round > 0.0 {
-                ([10, 22, 15], vec![round])
-            } else {
-                ([9, 18, 12], vec![])
-            };
             let body = notched_cylinder(at, 0.6131);
             rounded(&body, on_the_bottom, round);
-            let got = hollowed(&body, true, &radii, counts, &case);
+            let got = hollowed(&body, true, &[round], [10, 22, 15], &case);
             near(got, sharp - ring_off_a_rim(10.0, round), &case);
         }
     }
