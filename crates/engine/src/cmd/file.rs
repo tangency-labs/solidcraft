@@ -2722,17 +2722,17 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             Session::opened_validating(doc, saved, s.validation())
         }
         (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
-    }
-    .located_with(Some(path), checked.chain.clone());
+    };
+    // Another build's model taken as it is is never kept as this build's, even when it evaluated
+    // the features whose state a thinned file left out: its rebuild beside the window decides.
+    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    let opened = opened.located_with(Some(path), checked.chain.clone());
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
     if !kept_taken {
         read_stale(&mut file.stale, &mut unread);
     }
-    // Another build's model taken as it is is never kept as this build's, even when it evaluated
-    // the features whose state a thinned file left out: its rebuild beside the window decides.
-    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
     // The pieces a join of an older design split a body into, named as that design has them. One
     // taken as saved is looked at when its rebuild ends.
     let mut opened = opened;
@@ -2835,9 +2835,19 @@ impl OpenedEvaluation {
 
     /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor
     /// another build's: the caller does not ask for one), taken before anything changes it. Not one whose evaluation was cancelled: it may have been cut
-    /// short.
+    /// short. `opened` is not [`Session::located_with`] yet: that stores body names an older
+    /// design lacks in the design, and a model kept for the design with them is not taken for the
+    /// one its file has, so every open rebuilt it (#38967). The next open stores them again.
     pub(super) fn prepare(self, opened: &Session) -> Option<KeepOpened> {
         if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
+            return None;
+        }
+        // Which piece of a body a cut first split here kept its name is stored from this
+        // evaluation alone: a kept model does not say it.
+        let decides_piece = |r: &solidcraft_doc::FeatureResult| {
+            r.state.name_kept_by(r.id).is_some() && opened.doc.feature(r.id).is_some_and(|f| f.name_kept_by.as_ref().is_some_and(Vec::is_empty))
+        };
+        if opened.model.results.iter().any(decides_piece) {
             return None;
         }
         let (saved, pending) = saved_geometry_now(opened, &opened.doc)?;
@@ -4107,18 +4117,24 @@ impl Session {
         reuse: bool,
     ) -> solidcraft_io::Result<(Self, Vec<String>)> {
         let reuse = reuse && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none();
-        let (doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
+        let (mut doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
         let mut warnings: Vec<String> = super::design_link::component_link_open_warning(&doc, path)
             .into_iter()
             .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
             .collect();
         let kept = key.as_deref().and_then(|key| OpenedEvaluation::find(path, Some(key), false, false));
         let model = saved.as_ref().filter(|_| reuse).or_else(|| kept.as_ref()?.model.as_ref());
-        let opened = Self::opened_at_validating(doc, model, Some(path), validation);
-        if let Some(keep) = kept.and_then(|k| k.prepare(&opened)) {
+        // As [`Self::opened_at_validating`], the model to keep taken before the names are stored.
+        super::component_link::resolve_design_links(&mut doc, Some(path));
+        for warning in super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, super::component_link::LinkedRead::All) {
+            log::warn!("{path}: {warning}");
+        }
+        let opened = Self::opened_validating(doc, model, validation);
+        let keep = kept.and_then(|k| k.prepare(&opened));
+        let mut opened = opened.located(Some(path));
+        if let Some(keep) = keep {
             keep.write(&opened);
         }
-        let mut opened = opened;
         if opened.doc.pieces_named_before {
             // Only its pieces' names are taken from an older build's model (#37253).
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
@@ -10311,6 +10327,93 @@ Shape { geometry Box { size 2 2 2 } }",
         let changed = open(&path);
         assert!(changed.model.recomputed > 0, "another design is rebuilt");
         assert_eq!(volumes(&changed).len(), 1);
+    }
+
+    /// A design saved before its joined patterns were marked (#36370), or before its bodies' names
+    /// were stored (#6403), gets both as it opens. Its file has neither, and the next open still
+    /// takes the model kept for it, whichever way either opens it, with the same names (#38967).
+    /// Only where a cut decides as the design opens which piece keeps the name is it rebuilt each
+    /// time: a kept model does not say that.
+    #[test]
+    fn a_design_named_as_it_opens_opens_from_the_kept_model_the_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"length": 40, "width": 40, "height": 5, "name": "PlateBox", "body_name": "Plate"})),
+            (
+                "solid.pattern.rectangular",
+                json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 100, "join": true, "skip": [2], "name": "Row"}),
+            ),
+            ("solid.box", json!({"corner": [0, 100, 0], "length": 100, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar"})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let mut unmarked = (*s.doc).clone();
+        assert!(unmarked.find_feature("Row").unwrap().pattern_names_by_place);
+        unmarked.features.iter_mut().for_each(|f| f.pattern_names_by_place = false);
+        let mut rolled_back = unmarked.clone();
+        rolled_back.marker = Some(2);
+        let mut unnamed = unmarked.clone();
+        unnamed.features.iter_mut().for_each(|f| f.body_names.clear());
+        unnamed.reserved_body_names.clear();
+        let slot = json!({"corner": [30, 95, -5], "length": 10, "width": 20, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"});
+        s.execute("solid.box", &slot).unwrap();
+        let mut undecided = (*s.doc).clone();
+        let cut = undecided.features.last_mut().unwrap();
+        assert!(cut.name_kept_by.as_ref().is_some_and(|kept_by| !kept_by.is_empty()), "{:?}", cut.name_kept_by);
+        cut.name_kept_by = Some(Vec::new());
+
+        let open: fn(&str) -> Session = |path| {
+            let mut opened = Session::default();
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            opened
+        };
+        let in_steps: fn(&str) -> Session = |path| {
+            let steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
+            let mut opened = Session::default();
+            steps.finish(&mut opened).unwrap();
+            opened
+        };
+        let headless: fn(&str) -> Session =
+            |path| Session::opened_container_at(&std::fs::read(path).unwrap(), path, solidcraft_kernel::Validation::default(), true).unwrap().0;
+        let ways = [("open", open), ("in steps", in_steps), ("headless", headless)];
+        let longer = |s: &mut Session| {
+            let before = s.model.recomputed;
+            s.execute("timeline.edit", &json!({"feature": "Bar", "set": {"length": 120}})).unwrap();
+            s.model.recomputed - before
+        };
+        for (design, doc, taken) in
+            [("unmarked", &unmarked, true), ("rolled back", &rolled_back, true), ("unnamed", &unnamed, true), ("undecided", &undecided, false)]
+        {
+            let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, None).unwrap();
+            for (i, (first_way, first_open)) in ways.iter().enumerate() {
+                let path = dir.path().join(format!("{design} {i}.sc"));
+                std::fs::write(&path, &bytes).unwrap();
+                let path = path.to_str().unwrap();
+                let mut first = first_open(path);
+                assert!(first.model.recomputed > 0 && !first.is_dirty(), "{design}, {first_way}");
+                assert!(first.doc.find_feature("Row").unwrap().pattern_names_by_place, "{design}, {first_way}");
+                assert_ne!(first.doc.features, doc.features, "{design}, {first_way}: opening it stores something");
+                let mut last = None;
+                for (way, open) in ways {
+                    let again = open(path);
+                    assert_eq!(again.model.recomputed == 0, taken, "{design}, {first_way}, then {way}: {}", again.model.recomputed);
+                    assert!(!again.is_dirty(), "{design}, {first_way}, then {way}");
+                    assert_eq!(again.doc.features, first.doc.features, "{design}, {first_way}, then {way}");
+                    assert_eq!(again.doc.reserved_body_names, first.doc.reserved_body_names, "{design}, {first_way}, then {way}");
+                    assert_eq!(volumes(&again), volumes(&first), "{design}, {first_way}, then {way}");
+                    last = Some(again);
+                }
+                // A change after it evaluates the changed feature, not the whole design again.
+                if doc.marker.is_none() && taken {
+                    let mut again = last.unwrap();
+                    let evaluated = longer(&mut again);
+                    assert!(evaluated < doc.features.len(), "{design}, {first_way}: {evaluated}");
+                    assert_eq!(evaluated, longer(&mut first), "{design}, {first_way}");
+                    assert_eq!(volumes(&again), volumes(&first), "{design}, {first_way}");
+                }
+            }
+        }
     }
 
     /// A window opening a design another day's build saved (another source digest, commit and
