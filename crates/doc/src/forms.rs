@@ -1498,7 +1498,7 @@ mod tests {
             })),
         };
         let doc = crate::Document::default();
-        let model = SourceModel::new(&doc, 0, &state);
+        let model = SourceModel::new(&doc, 0, &state, &state);
         // The surface at the control `station` of the ring `ring` of an open tube of 16
         // columns, as a subdivision surface has it over a regular grid: 16 of the control, 4 of
         // each of the four beside it and 1 of each of the four across its faces, over 36.
@@ -1538,14 +1538,14 @@ mod tests {
             let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
             *r = 11.0;
         }
-        let error = bowed.rebuild(&SourceModel::new(&doc, 0, &wider)).err().unwrap().to_string();
+        let error = bowed.rebuild(&SourceModel::new(&doc, 0, &wider, &wider)).err().unwrap().to_string();
         assert!(error.contains("rail 1 passes section 1 at 1.000 mm from its outline: a rail touches every section, within 0.01 mm"), "{error}");
         // A rail that stops half-way, a rail whose sketch is gone, and two runs as one rail.
         let error = lofted(vec![sketch(9, &["back"])]).rebuild(&model).err().unwrap().to_string();
         assert!(error.contains("rail 1 does not reach section 2"), "{error}");
         let mut gone = state.clone();
         gone.sketches.truncate(2);
-        let error = bowed.rebuild(&SourceModel::new(&doc, 0, &gone)).err().unwrap().to_string();
+        let error = bowed.rebuild(&SourceModel::new(&doc, 0, &gone, &gone)).err().unwrap().to_string();
         assert!(error.contains("rail 1: the rail's sketch is missing"), "{error}");
         let error = lofted(vec![sketch(9, &["back", "bow"])]).rebuild(&model).err().unwrap().to_string();
         assert!(error.contains("rail 1 of a Form Loft is one open curve, and these curves make 2 separate runs"), "{error}");
