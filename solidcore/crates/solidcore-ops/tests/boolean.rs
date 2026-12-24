@@ -20540,7 +20540,7 @@ fn crossing_rounds_surface_distance(p: [f64; 3], c: f64, r: f64, include_fillets
     d
 }
 
-/// Checks exact Euler topology, expected face/edge/vertex counts, face surface kinds, and
+/// Checks exact Euler topology, exact expected face/edge/vertex counts, face surface kinds, and
 /// independent distances from every vertex of `out` to the intended analytic surfaces of the
 /// #37090 geometry.
 #[allow(clippy::disallowed_methods)] // independent exact surface oracle in test
@@ -20550,6 +20550,7 @@ fn assert_crossing_rounds_topology_and_surfaces(
     op: BooleanOp,
     c: f64,
     r: f64,
+    expected_union_counts: Option<[usize; 3]>,
 ) {
     let [faces, edges, vertices] = out.counts().unwrap();
     assert_eq!(
@@ -20577,27 +20578,20 @@ fn assert_crossing_rounds_topology_and_surfaces(
 
     match op {
         BooleanOp::Union => {
-            assert!(
-                curved_faces <= 2,
-                "{label}: union must have at most 2 curved overlap-notch faces, got {curved_faces}"
+            assert_eq!(
+                Some([faces, edges, vertices]),
+                expected_union_counts,
+                "{label}: unexpected union topology"
             );
-            assert!(
-                matches!(
-                    [faces, edges, vertices],
-                    [7, 15, 10] | [8, 18, 12] | [8, 19, 13] | [9, 20, 13]
-                ),
-                "{label}: unexpected union topology [F={faces}, E={edges}, V={vertices}]"
-            );
-            if exact_tangent {
-                assert_eq!(
-                    (planar_faces, curved_faces),
-                    (7, 0),
-                    "{label}: exact c=2r union must have 7 planar faces and 0 curved"
+            if delta > 1.05e-4 {
+                assert!(
+                    curved_faces <= 1,
+                    "{label}: union corner notch must have at most 1 curved face, got {curved_faces}"
                 );
+            } else {
                 assert_eq!(
-                    [faces, edges, vertices],
-                    [7, 15, 10],
-                    "{label}: exact c=2r union must be the 7-face chamfered cube"
+                    curved_faces, 0,
+                    "{label}: union in collapsed-notch regime must have 0 curved faces"
                 );
             }
         }
@@ -20747,6 +20741,7 @@ fn assert_crossing_rounds_topology_and_surfaces(
 #[test]
 fn crossing_rounds_near_chamfer_boolean_across_tolerance_band() {
     use solidcore_ops::blend::{blend, Blend, Corners};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
 
     let make_part = |c: f64, fillet_pt: [f64; 3]| -> Body {
         let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
@@ -20757,8 +20752,17 @@ fn crossing_rounds_near_chamfer_boolean_across_tolerance_band() {
         b
     };
 
-    for c in [
-        3.99985, 3.99988, 3.99989, 3.99990, 3.99991, 3.99992, 3.99993, 3.99994, 3.99995, 4.0,
+    for (c, union_counts) in [
+        (3.99985, [8, 19, 13]),
+        (3.99988, [8, 19, 13]),
+        (3.99989, [8, 19, 13]),
+        (3.99990, [8, 18, 12]),
+        (3.99991, [7, 15, 10]),
+        (3.99992, [7, 15, 10]),
+        (3.99993, [7, 15, 10]),
+        (3.99994, [7, 15, 10]),
+        (3.99995, [9, 20, 13]),
+        (4.0, [7, 15, 10]),
     ] {
         let v_u = 1000.0 - 5.0 * c * c;
         let v_r = (12.0 - c) * (4.0 - PI) - 4.0 / 3.0;
@@ -20785,7 +20789,14 @@ fn crossing_rounds_near_chamfer_boolean_across_tolerance_band() {
             );
             let rep = out.check(CheckLevel::All).unwrap();
             assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
-            assert_crossing_rounds_topology_and_surfaces(&label, &out, op, c, 2.0);
+            assert_crossing_rounds_topology_and_surfaces(
+                &label,
+                &out,
+                op,
+                c,
+                2.0,
+                (op == BooleanOp::Union).then_some(union_counts),
+            );
             let got = out.volume(1e-6).unwrap();
             assert!(
                 (got - want).abs() < 1e-4,
@@ -20800,40 +20811,53 @@ fn crossing_rounds_near_chamfer_boolean_across_tolerance_band() {
 #[test]
 fn crossing_rounds_near_chamfer_scaled_radii_and_analytic_cylinders() {
     use solidcore_ops::blend::{blend, Blend, Corners};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
 
-    for r in [0.5_f64, 1.0, 3.0] {
-        for delta in [1.0e-4_f64, 1.0e-5] {
-            let c = 2.0 * r - delta;
-            let make_part = |fillet_pt: [f64; 3]| -> Body {
-                let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
-                let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
-                blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
-                let fe = common::edge_at(&b, fillet_pt);
-                blend(&b, Blend::Round, &[fe], &[r], &[], Corners::Filled).unwrap();
-                b
-            };
-            let v_u = 1000.0 - 5.0 * c * c;
-            let v_r = (10.0 + r - c) * r * r * (1.0 - 0.25 * PI) - r * r * r / 6.0;
-            let v_i = v_u - 2.0 * v_r;
-            let mid = 0.5 * (c + 10.0);
+    for (r, delta, union_counts) in [
+        (0.5_f64, 1.0e-4_f64, [8, 18, 12]),
+        (0.5, 1.0e-5, [7, 15, 10]),
+        (1.0, 1.0e-4, [8, 18, 12]),
+        (1.0, 1.0e-5, [7, 15, 10]),
+        (3.0, 1.0e-4, [8, 18, 12]),
+        (3.0, 1.0e-5, [7, 15, 10]),
+    ] {
+        let c = 2.0 * r - delta;
+        let make_part = |fillet_pt: [f64; 3]| -> Body {
+            let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+            let ce = common::edge_at(&b, [0.0, 5.0, 0.0]);
+            blend(&b, Blend::Chamfer, &[ce], &[c], &[], Corners::Filled).unwrap();
+            let fe = common::edge_at(&b, fillet_pt);
+            blend(&b, Blend::Round, &[fe], &[r], &[], Corners::Filled).unwrap();
+            b
+        };
+        let v_u = 1000.0 - 5.0 * c * c;
+        let v_r = (10.0 + r - c) * r * r * (1.0 - 0.25 * PI) - r * r * r / 6.0;
+        let v_i = v_u - 2.0 * v_r;
+        let mid = 0.5 * (c + 10.0);
 
-            for (name, op, want) in [
-                ("intersect", BooleanOp::Intersect, v_i),
-                ("union", BooleanOp::Union, v_u),
-            ] {
-                let label = format!("r={r} delta={delta:.1e} {name}");
-                let out = boolean(make_part([0.0, 0.0, mid]), make_part([mid, 0.0, 0.0]), op)
-                    .unwrap_or_else(|e| panic!("{label} failed: {e:?}"))
-                    .unwrap_or_else(|| panic!("{label} empty"));
-                let rep = out.check(CheckLevel::All).unwrap();
-                assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
-                assert_crossing_rounds_topology_and_surfaces(&label, &out, op, c, r);
-                let got = out.volume(1e-6).unwrap();
-                assert!(
-                    (got - want).abs() < 1e-4,
-                    "{label}: volume {got:.6} vs {want:.6}"
-                );
-            }
+        for (name, op, want) in [
+            ("intersect", BooleanOp::Intersect, v_i),
+            ("union", BooleanOp::Union, v_u),
+        ] {
+            let label = format!("r={r} delta={delta:.1e} {name}");
+            let out = boolean(make_part([0.0, 0.0, mid]), make_part([mid, 0.0, 0.0]), op)
+                .unwrap_or_else(|e| panic!("{label} failed: {e:?}"))
+                .unwrap_or_else(|| panic!("{label} empty"));
+            let rep = out.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
+            assert_crossing_rounds_topology_and_surfaces(
+                &label,
+                &out,
+                op,
+                c,
+                r,
+                (op == BooleanOp::Union).then_some(union_counts),
+            );
+            let got = out.volume(1e-6).unwrap();
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{label}: volume {got:.6} vs {want:.6}"
+            );
         }
     }
 
@@ -20896,7 +20920,14 @@ fn crossing_rounds_near_chamfer_scaled_radii_and_analytic_cylinders() {
         .unwrap_or_else(|| panic!("{label} empty"));
         let rep = out.check(CheckLevel::All).unwrap();
         assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
-        assert_crossing_rounds_topology_and_surfaces(&label, &out, BooleanOp::Intersect, c, 2.0);
+        assert_crossing_rounds_topology_and_surfaces(
+            &label,
+            &out,
+            BooleanOp::Intersect,
+            c,
+            2.0,
+            None,
+        );
         let got = out.volume(1e-6).unwrap();
         assert!(
             (got - v_i).abs() < 1e-4,

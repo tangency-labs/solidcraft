@@ -760,14 +760,13 @@ fn faces_share_parameterization(
                 && optional_bspline_identical(&a.base().base, &b.base().base))
         }
         (SurfaceKind::BSpline(a), SurfaceKind::BSpline(b)) => Ok(bspline_surfaces_identical(a, b)),
-        (SurfaceKind::ProceduralBlend(a), SurfaceKind::ProceduralBlend(b)) => {
-            Ok(bspline_surfaces_identical(a.net(), b.net()) && a.same_definition(k, b)?)
-        }
         (SurfaceKind::BallPatch(a), SurfaceKind::BallPatch(b)) => {
             Ok(bspline_surfaces_identical(a.net(), b.net())
                 && vec3_identical(a.centre(), b.centre())
                 && f64_identical(a.radius(), b.radius()))
         }
+        // Other surface kinds (including ProceduralBlend, whose definition comparison uses
+        // tolerance-based `approx_eq`) conservatively decline UV-domain union.
         _ => Ok(false),
     }
 }

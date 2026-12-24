@@ -380,9 +380,7 @@ pub trait BrepGlue<O> {
     /// # Errors
     ///
     /// Those of `topology::brep::p3::collapse_closed_edge`.
-    fn collapse_closed_edge(&mut self, k: &mut Kernel, brep: O, edge: O) -> Result<()> {
-        self.delete_edge(k, brep, edge)
-    }
+    fn collapse_closed_edge(&mut self, k: &mut Kernel, brep: O, edge: O) -> Result<()>;
 }
 
 /// What the manager's topology intersector (`m_pTI`) provides to
@@ -807,7 +805,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     ci1.interval = Extent1d::from_min_max(t_m, ci1.interval.max());
                     ci2.interval = Extent1d::from_min_max(t_m, ci2.interval.max());
                     this_ivl = ci1.interval;
-                    self.apart_vertex_crossings = self.apart_vertex_crossings.saturating_sub(1);
                     crossing = classification1.curve().map(|c| (c, t_m));
                     let retry_domain = crossing_curve_domain(
                         geometry,
@@ -835,7 +832,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         retry_domain,
                         retry_along,
                     ))? {
-                        Ok(r) => start_pv = r.0,
+                        Ok(r) => {
+                            start_pv = r.0;
+                            if start_pv.is_some() {
+                                self.apart_vertex_crossings =
+                                    self.apart_vertex_crossings.saturating_sub(1);
+                            }
+                        }
                         Err(e) => start_failed = Some(e),
                     }
                 }
@@ -905,7 +908,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     ci1.interval = Extent1d::from_min_max(ci1.interval.min(), t_m);
                     ci2.interval = Extent1d::from_min_max(ci2.interval.min(), t_m);
                     this_ivl = ci1.interval;
-                    self.apart_vertex_crossings = self.apart_vertex_crossings.saturating_sub(1);
                     crossing = classification1.curve().map(|c| (c, t_m));
                     let retry_domain = crossing_curve_domain(
                         geometry,
@@ -933,7 +935,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         retry_domain,
                         retry_along,
                     ))? {
-                        Ok(r) => end_pv = r.0,
+                        Ok(r) => {
+                            end_pv = r.0;
+                            if end_pv.is_some() {
+                                self.apart_vertex_crossings =
+                                    self.apart_vertex_crossings.saturating_sub(1);
+                            }
+                        }
                         Err(e) => end_failed = Some(e),
                     }
                 }
@@ -2235,6 +2243,43 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut deleted_edges2: Vec<O> = Vec::new();
         let mut ret: Result<()> = Ok(());
 
+        // Not upstream (tangency-labs/solidcraft#37090): snapshot edges that are ALREADY
+        // closed self-loops at any proto-vertex endpoint BEFORE any vertex gluing runs, so the
+        // post-glue sweep never touches pre-existing small closed features of the input B-reps
+        // (cone tips, pins, holes, small rims), while still collapsing edges closed by gluing
+        // (even across multiple proto vertices) and self-loops newly created by
+        // `brep_make_edge_in_face`.
+        let mut preexisting_closed1: Vec<O> = Vec::new();
+        let mut preexisting_closed2: Vec<O> = Vec::new();
+        for &pv in &pvs {
+            let vds_slice = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .vertex_definitions();
+            for &vd in vds_slice {
+                for which in [1_i32, 2_i32] {
+                    if let Some(v) = self
+                        .vertex_def(vd)
+                        .ok_or(dangling("vertex definition is deleted"))?
+                        .final_vertex(which)
+                    {
+                        let list = if which == 1 {
+                            &mut preexisting_closed1
+                        } else {
+                            &mut preexisting_closed2
+                        };
+                        for e in brep.vertex_common_edges(v, v)? {
+                            if !list.contains(&e) {
+                                list.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut any_merged_ever1 = false;
+        let mut any_merged_ever2 = false;
+
         for &pv in &pvs {
             let mut vds: Vec<Option<VertexDefId>> = self
                 .proto_vertex(pv)
@@ -2416,18 +2461,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     };
                     let keep_second = on_seam(self, vd2, v2)? && !on_seam(self, vd1, v1)?;
                     let (keep, gone) = if keep_second { (v2, v1) } else { (v1, v2) };
-                    let merge_away = |s: &mut Self, deleted_v: &mut [Option<O>]| -> Result<()> {
-                        set_slot(deleted_v, jj, gone);
-                        if keep_second {
-                            s.vd_meta_mut(vd1)
+                    let mut merge_away =
+                        |s: &mut Self, deleted_v: &mut [Option<O>]| -> Result<()> {
+                            if which == 1 {
+                                any_merged_ever1 = true;
+                            } else {
+                                any_merged_ever2 = true;
+                            }
+                            set_slot(deleted_v, jj, gone);
+                            if keep_second {
+                                s.vd_meta_mut(vd1)
+                                    .ok_or(dangling("vertex definition is deleted"))?
+                                    .set_final_vertex(which, Some(keep));
+                            }
+                            s.vd_meta_mut(vd2)
                                 .ok_or(dangling("vertex definition is deleted"))?
-                                .set_final_vertex(which, Some(keep));
-                        }
-                        s.vd_meta_mut(vd2)
-                            .ok_or(dangling("vertex definition is deleted"))?
-                            .set_final_vertex(which, None);
-                        Ok(())
-                    };
+                                .set_final_vertex(which, None);
+                            Ok(())
+                        };
                     if edges.is_empty() {
                         if v1 != v2 {
                             brep.glue_vertices(k, self.which_brep(which), keep, gone, None)?;
@@ -2581,9 +2632,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
                 // Not upstream (tangency-labs/solidcraft#37090): after merging this proto
                 // vertex's vertices on side `which` onto the survivor `keep`, remove any
-                // short closed 1-edge loop remaining at `keep` (e.g. a self-loop edge
-                // imprinted between two definitions of this proto vertex, or a degenerate
-                // 1-edge face left after squeezing the other sides of a tiny face).
+                // short closed 1-edge loop remaining at `keep` that was either closed by this
+                // vertex merge (`any_merged && !preexisting_closed`) or newly imprinted as a
+                // self-loop by `brep_make_edge_in_face` (`is_imprinted_edge`). Pre-existing
+                // small real closed features of the input B-rep (cone tips, pins, holes,
+                // small rims) satisfy neither predicate and are left untouched.
                 if let Some(keep) = final_of(self, vd1, which)? {
                     let deleted_v = if which == 1 { &deleted_v1 } else { &deleted_v2 };
                     if !in_deleted(deleted_v, keep) {
@@ -2606,6 +2659,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             if deleted_e.contains(&edge)
                                 || brep.edge_other_vertex(edge, Some(keep))? != Some(keep)
                             {
+                                continue;
+                            }
+                            let (merged_on_side, preexisting_on_side) = if which == 1 {
+                                (any_merged_ever1, &preexisting_closed1)
+                            } else {
+                                (any_merged_ever2, &preexisting_closed2)
+                            };
+                            let closed_by_glue =
+                                merged_on_side && !preexisting_on_side.contains(&edge);
+                            let newly_imprinted = self.is_imprinted_edge(which, edge);
+                            if !(closed_by_glue || newly_imprinted) {
                                 continue;
                             }
                             let closed_pinch = is_closed_pinch_edge(&*brep, edge)?;
@@ -5162,6 +5226,10 @@ mod tests {
             self.deleted.push(edge);
             Ok(())
         }
+        fn collapse_closed_edge(&mut self, _k: &mut Kernel, _brep: H, edge: H) -> Result<()> {
+            self.deleted.push(edge);
+            Ok(())
+        }
         fn glue_vertices(
             &mut self,
             _k: &mut Kernel,
@@ -5482,6 +5550,41 @@ mod tests {
             mates.0,
             Some((vtx(0), vtx(2))),
             "mate of surviving vertex vtx(0) must remain intact"
+        );
+    }
+
+    #[test]
+    fn glue_post_sweep_preserves_preexisting_closed_edge_and_collapses_imprinted_self_loop() {
+        let mut k = Kernel::default();
+        let mut pool = Pool::with_length(1e-6);
+        pool.closed_loop = Some((vtx(7), vec![edg(2), edg(3)]));
+        let b = H(100, ClassObjectKind::Other);
+        let e = Brep::new();
+        let mut m = ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0).unwrap();
+        let p = Point3::new(0.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(p, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+        let r = H(50, ClassObjectKind::Region);
+        for (v1, v2) in [(vtx(7), vtx(2)), (vtx(8), vtx(3))] {
+            let mut vd =
+                VertexDefinition::new(&k, &pool, &region_pc(r), &region_pc(r), p, 1e-5, 1e-6, None)
+                    .unwrap();
+            vd.set_final_vertex(1, Some(v1));
+            vd.set_final_vertex(2, Some(v2));
+            let id = m.insert_vertex_definition(vd).unwrap();
+            m.add_vertex_definition(pv, id).unwrap();
+        }
+        // Only edg(3) was newly imprinted during this boolean; edg(2) is a pre-existing
+        // small closed edge at vtx(7) and must survive vertex gluing.
+        m.note_imprinted_edge(1, edg(3));
+
+        m.glue_coincident_brep_vertices(&mut k, &mut pool, &mut NoMates)
+            .unwrap();
+        assert_eq!(pool.glued, vec![(vtx(7), vtx(8))]);
+        assert_eq!(
+            pool.deleted,
+            vec![edg(3)],
+            "pre-existing closed edge edg(2) must be preserved while newly imprinted self-loop edg(3) is collapsed"
         );
     }
 
