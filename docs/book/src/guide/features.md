@@ -843,7 +843,10 @@ so a positive offset cuts more away; `at` is a world coordinate on a named plane
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it
 lists the area, the perimeter and the number of separate regions, and each region's area,
-perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
+perimeter, centroid and holes. Each region and each body's whole cut also give their second
+moments of area, for bending: `ixx_mm4`, `iyy_mm4` and `ixy_mm4`, about axes through the centroid
+along `x_axis` and `y_axis`. `x_axis` is the world's X as seen on the plane (its Y on a plane square
+to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
 

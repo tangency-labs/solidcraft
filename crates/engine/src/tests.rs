@@ -6653,6 +6653,72 @@ fn a_section_is_measured_from_the_exact_faces_and_shows_nothing() {
     assert_eq!(s.undo.len(), undo + 1, "only hiding the cube is an undo step");
 }
 
+/// The second moments of area of a section (#34014), about axes through the centroid, worked out
+/// by hand from its rectangles and circle: b h³ / 12 and π r⁴ / 4, moved by the parallel axis theorem.
+#[test]
+fn a_section_gives_its_second_moments_of_area() {
+    use std::f64::consts::PI;
+    let near = |got: &Value, want: &[f64], what: &str| {
+        for (v, w) in got.as_array().unwrap().iter().zip(want) {
+            assert!((v.as_f64().unwrap() - w).abs() < 1e-9 * w.abs().max(1e3), "{what}: {got} is not {want:?}");
+        }
+    };
+    let moments = |v: &Value| json!([v["second_moments"]["ixx_mm4"], v["second_moments"]["iyy_mm4"], v["second_moments"]["ixy_mm4"]]);
+    // The issue's block with its hole in the middle, at the origin and 100 m from it.
+    let circle = PI * 8f64.det_powi(4) / 4.0;
+    let drilled = [60.0 * 64000.0 / 12.0 - circle, 40.0 * 216000.0 / 12.0 - circle, 0.0];
+    for at in [0.0, 1e5] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [at, 0, 0], "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [at + 30.0, 20, 0], "radius": 8, "height": 25, "operation": "cut", "targets": ["Block"]}));
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 10}));
+        near(&r["x_axis"], &[1.0, 0.0, 0.0], "the X axis");
+        near(&r["y_axis"], &[0.0, 1.0, 0.0], "the Y axis");
+        near(&moments(&r["bodies"][0]), &drilled, "the block's cut");
+        near(&moments(&r["bodies"][0]["regions"][0]), &drilled, "its one region");
+        near(&r["bodies"][0]["centroid"], &[at + 30.0, 20.0, 10.0], "its centroid");
+
+        // Through the hole's axis: two 22 x 25 rectangles, their middles 38 apart.
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XZ", "at": 20}));
+        let (ixx, iyy) = (22.0 * 15625.0 / 12.0, 25.0 * 10648.0 / 12.0);
+        for region in r["bodies"][0]["regions"].as_array().unwrap() {
+            near(&moments(region), &[ixx, iyy, 0.0], "one wall");
+        }
+        near(&moments(&r["bodies"][0]), &[2.0 * ixx, 2.0 * (iyy + 550.0 * 19.0 * 19.0), 0.0], "both walls");
+        near(&r["bodies"][0]["centroid"], &[at + 30.0, 20.0, 12.5], "both walls' centroid");
+
+        // On a plane square to X the X axis is the world's Y.
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "YZ", "at": at + 5.0}));
+        near(&r["x_axis"], &[0.0, 1.0, 0.0], "the X axis on YZ");
+        near(&moments(&r["bodies"][0]), &[40.0 * 15625.0 / 12.0, 25.0 * 64000.0 / 12.0, 0.0], "the end's cut");
+
+        // The flat face left by really cutting the body there measures the same.
+        run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [at, 0, 10], "normal": [0, 0, 1]}}));
+        let lower = s.world_state().unwrap().bodies.iter().find(|b| b.body.exact_bounds().unwrap().max.z < 11.0).unwrap().name.clone();
+        let face = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": lower, "point": [at + 5.0, 5, 10]}]}));
+        let face = &face["area_moments"];
+        near(&json!([face["ixx_mm4"], face["iyy_mm4"], face["ixy_mm4"]]), &drilled, "the split body's face");
+    }
+    // An L of 30 x 10 and, above its left end, 10 x 20: its centroid is (11, 11), and seen from
+    // below its product of area changes sign.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 10], [10, 10], [10, 30], [0, 30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4}));
+    let ixx = 30.0 * 1000.0 / 12.0 + 300.0 * 36.0 + 10.0 * 8000.0 / 12.0 + 200.0 * 81.0;
+    let iyy = 10.0 * 27000.0 / 12.0 + 300.0 * 16.0 + 20.0 * 1000.0 / 12.0 + 200.0 * 36.0;
+    let ixy = 300.0 * 4.0 * -6.0 + 200.0 * -6.0 * 9.0;
+    for sign in [1.0, -1.0] {
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": {"origin": [0, 0, 2], "normal": [0, 0, sign]}}));
+        near(&moments(&r["bodies"][0]), &[ixx, iyy, sign * ixy], "the L");
+        near(&r["y_axis"], &[0.0, sign, 0.0], "the L's Y axis");
+    }
+    // A body named though the plane misses it has no centroid and no moments.
+    let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 50, "bodies": ["Body1"]}));
+    assert!(r["bodies"][0].get("second_moments").is_none() && r["bodies"][0].get("centroid").is_none(), "{r}");
+}
+
 /// The block the cut face tests cut: 60 x 40 x 25 with a radius 8 hole along Z at (30, 20).
 fn holed_block() -> Session {
     let mut s = Session::default();
