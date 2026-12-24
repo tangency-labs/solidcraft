@@ -47,3 +47,35 @@ fn a_round_0_69_0_made_in_two_faces_rebuilds_the_same_and_a_pin_still_ends_on_it
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &saved);
 }
+
+/// #33644: `corner-round-past-a-foot-round-refused-0.69.0.sc`, saved by SolidCraft 0.69.0
+/// (`solidcraft-cli run --allow-errors --save`), is an arm 5 high with a boss of radius 18 and height
+/// 20 about (-54, -90). The arm is 72 x 25 (y -65 to -40), and below it 36 x 25 (x -72 to -36) down
+/// to y = -90 and half the boss's circle. The boss's foot on the arm's top is rounded 5 (`Foot`), and
+/// the arm's inner corner (-36, -65) by the parameter `Corner` (`Inner corner`). That was 10, which
+/// built, and then 25 - sqrt(205) + 0.01, where the round's edge on the arm's side ends 0.01 past the
+/// point where the foot round starts. 0.69.0 refused it and saved the arm without it.
+///
+/// The arm is `5 (1800 + 900 + 162 pi)` and the boss above it `15 * 324 pi`. The foot round is cut off
+/// by the arm's sides, 18 to either side of the boss's axis: at `q` from the axis, 18 to 23, it is
+/// `5 - sqrt(25 - (23 - q)^2)` high and `2 asin(18 / q)` of a turn round, together 257.830087629585.
+/// The inner corner's round adds `(1 - pi / 4) r^2` along the arm's height; the foot round lies above it.
+///
+/// The design opens as saved, the note says that Arm came out differently, and Undo shows the round.
+#[test]
+fn a_corner_round_ending_past_a_foot_round_refused_by_0_69_0_builds_when_opened() {
+    let saved = 5.0 * (2700.0 + 162.0 * PI) + 15.0 * 324.0 * PI + 257.830087629585;
+    let radius = 25.0 - 205.0_f64.sqrt() + 0.01;
+    let rebuilt = saved + 5.0 * (1.0 - PI / 4.0) * radius * radius;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/corner-round-past-a-foot-round-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {} against {saved}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.name == "Inner corner" && r.error.is_some()), "0.69.0 refused the round");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Arm came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
+}
