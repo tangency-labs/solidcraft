@@ -3746,13 +3746,11 @@ impl SurfaceSheet {
             .joints
             .iter()
             .filter_map(|j| match &j.kind {
-                JointKind::Bend(bend) => [(&j.a, 1.0), (&j.b, -1.0)]
+                JointKind::Bend(bend) => [(&j.a, true), (&j.b, false)]
                     .into_iter()
                     .find(|(an, _)| an.panel == panel)
-                    // The bend's flat lies left of its anchor on panel `a`, right of it on `b`;
-                    // the edge's lies left of the edge, so the two face each other when opposed.
-                    .filter(|(an, side)| (an.dir * *side).dot(b - a) < 0.0)
-                    .and_then(|(an, _)| cad_geom::vec_geom::parallel_inside(a, b, an.origin, an.dir, bend.length))
+                    // The bend's flat lies left of its anchor on panel `a`, right of it on `b`.
+                    .and_then(|(an, left)| cad_geom::vec_geom::parallel_inside(a, b, an.origin, an.dir, bend.length, left))
                     .map(|inside| inside - bend.setback(t)),
                 _ => None,
             })
