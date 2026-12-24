@@ -2766,6 +2766,7 @@ mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
+mod cube_hair_notch_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
