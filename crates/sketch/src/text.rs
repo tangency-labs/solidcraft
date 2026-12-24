@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{ArcMap, Ring};
 
 use crate::fonts::fallback::{self, Han, Query};
 use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
@@ -1156,9 +1156,8 @@ pub(crate) fn lay_text_with_missing_in(
                 if let Some(how) = text_corners::corner_for(&upright, noise, height)?
                     && let Some(cut) = text_corners::cut(&upright, noise, how)
                 {
-                    let set = |p: Vec2| origin + dir * p.x + up * (p.y + rise);
-                    let turn = ArcMap::rigid(set);
-                    loops = cut.iter().map(|contour| contour.iter().map(|s| s.mapped(set, turn)).collect()).collect();
+                    let place = Rigid2::along_unit(dir, origin + up * rise);
+                    loops = cut.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
                 }
                 out.extend(loops.iter().flatten().filter_map(LinkGeom::from_seg));
                 // A font can give a glyph any number of points: stop where the link would be refused anyway.
