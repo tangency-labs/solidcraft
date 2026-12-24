@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_doc::expr;
 use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
 use solidcraft_sketch::CurveKind;
 
@@ -914,6 +915,12 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let history = bool_(p, "history").unwrap_or(false);
     let st = s.model.state();
     let (vals, perr) = s.doc.param_values();
+    // A parameter's own unit is that of the first parameter of its name, as
+    // `param_display_value` finds it, looked up without a search of the list per row.
+    let mut units: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for p in &s.doc.params {
+        units.entry(p.name.as_str()).or_insert(p.unit.as_str());
+    }
     let params: Vec<DocumentParam> = s
         .doc
         .params
@@ -922,7 +929,11 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             name: p.name.clone(),
             expression: p.expr.clone(),
             unit: p.unit.clone(),
-            value: vals.get(&p.name).map(|v| v.v),
+            value: vals.get(&p.name).map(|v| expr::round_reported(expr::reported_value(*v))),
+            display_value: vals.get(&p.name).map(|v| {
+                let unit = units.get(p.name.as_str()).copied().unwrap_or(p.unit.as_str());
+                expr::round_reported(expr::value_in_unit(*v, unit))
+            }),
             model: p.model,
             comment: p.comment.clone(),
             error: perr.get(&p.name).cloned(),
@@ -949,7 +960,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let r = s.model.result(f.id);
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
-                let note = r.and_then(solidcraft_doc::FeatureResult::info_note);
+                let note = r.and_then(|r| r.info_note(&s.doc));
                 let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
@@ -1146,7 +1157,7 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_kernel::points::{ClassifiedPoint as KernelPoint, PointNormalFace};
 
     let cmd = "inspect.classify_points";
-    let args: ClassifyPointsParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: ClassifyPointsParams = crate::schema::read(cmd, p)?;
     if args.body.is_empty() || args.body.len() > 512 {
         return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
     }
