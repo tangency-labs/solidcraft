@@ -3327,7 +3327,7 @@ mod tests {
     /// `v` in `[low, high]` from the profile of `off` (the true offset's points, against `off`'s
     /// meridian at its first angle as 50000 chords). Unlike [`distance_from_the_true_offset`] it
     /// measures a stretch of the profile only, away from where it touches the axis. The chords
-    /// are within `L^2 k / (8 n^2)` of the meridian, 2e-8 for the length `L < 8` and the
+    /// are within `L^2 k / (8 n^2)` of the meridian, under 4e-8 for the length `L < 13` and the
     /// curvature `k <= 4` of the profiles here.
     fn distance_to_the_offset_profile(
         s: &SurfOfRevolution,
@@ -3374,8 +3374,14 @@ mod tests {
     /// NURB it makes for it, measured from the axis through `origin`: a lazy line (no NURB yet)
     /// behind the axis, ahead of it and across it, from two axes; a line that ends on an axis a
     /// million along x, 1.2e-10 past it by rounding (the spacing of doubles there), within the
-    /// zero of its size; and a whole circle about `(-3, 0, 1)` in the x-z plane, behind the
-    /// axis with radius 1 and across it with radius 4.
+    /// zero of its size; a whole circle about `(-3, 0, 1)` in the x-z plane, behind the axis
+    /// with radius 1 and across it with radius 4; and arcs of the circle of radius 4, whose
+    /// whole circle crosses the axis, read over the arc alone: the half from 90 to 270 degrees
+    /// (`x <= -3`) behind, the same half mirrored about the axis (`x >= 3`) ahead, and the arc
+    /// from -60 to 60 degrees (`x` from -1 to 1) across. Each arc is read as constructed (the
+    /// constructor makes its NURB) and with its NURB made again. An arc reaches this without
+    /// its NURB only from a file read ([`Ellipse::empty`] filled); the half behind, built that
+    /// way about the origin and read from an axis 3 along x, must read the same.
     #[test]
     fn a_line_or_circle_generator_s_side_is_read_from_its_nurb() {
         let k = k();
@@ -3408,6 +3414,39 @@ mod tests {
         };
         assert_eq!(side(circle(1.0), Vec3::ZERO), -1.0);
         assert_eq!(side(circle(4.0), Vec3::ZERO), 1.0);
+        let arc = |centre: f64, from: f64, to: f64, again: bool| {
+            let span = Extent1d::from_min_max(from, to);
+            let centre = Vec3::new(centre, 0.0, 1.0);
+            let options = EllipseOptions::default();
+            let c = Ellipse::new_circle(&k, centre, Vec3::X, Vec3::Z, span, 4.0, &options);
+            let mut c = c.unwrap();
+            if again {
+                c.make_nurb(&k).unwrap();
+            }
+            Curve::from(c)
+        };
+        for again in [false, true] {
+            assert_eq!(
+                side(arc(-3.0, 90.0, 270.0, again), Vec3::ZERO),
+                -1.0,
+                "{again}"
+            );
+            assert_eq!(
+                side(arc(3.0, -90.0, 90.0, again), Vec3::ZERO),
+                1.0,
+                "{again}"
+            );
+            assert_eq!(
+                side(arc(-3.0, -60.0, 60.0, again), Vec3::ZERO),
+                1.0,
+                "{again}"
+            );
+        }
+        let mut read = Ellipse::empty(3);
+        read.set_radius(4.0);
+        read.set_step_interval(Extent1d::from_min_max(90.0, 270.0));
+        assert!(read.base().gw_nurb().is_none());
+        assert_eq!(side(Curve::from(read), Vec3::new(3.0, 0.0, 0.0)), -1.0);
     }
 
     /// The side a generator lies on is read from the whole generator, not from its ends and
@@ -3419,7 +3458,9 @@ mod tests {
     /// measured over a stretch away from the axis: the first over `t` in `[0.1, 0.4]` (`x` from
     /// -1 to -0.15), the second over `[0.05, 0.35]`, wholly ahead (`x` from 0.12 to 0.8). Read
     /// from the three points, the first took the side of +x and the second that of -x, and each
-    /// offset lay about 2 |d| from the true one there.
+    /// offset lay about 2 |d| from the true one there. A third profile is the half of the circle
+    /// of radius 4 about `(-3, 0, 1)` from 90 to 270 degrees, behind the axis though its whole
+    /// circle crosses it, measured from 100 to 260 degrees (its offset is the concentric arc).
     #[test]
     fn a_generator_s_side_is_read_between_its_ends_and_middle() {
         let k = k();
@@ -3435,25 +3476,44 @@ mod tests {
             let nurb = NurbCurve::new(net, 4, knots).unwrap();
             Curve::from(BSplineCurve::from_nurb(nurb, 4, false))
         };
+        let half = Ellipse::new_circle(
+            &k,
+            Vec3::new(-3.0, 0.0, 1.0),
+            Vec3::X,
+            Vec3::Z,
+            Extent1d::from_min_max(90.0, 270.0),
+            4.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
         let profiles = [
             (
                 "behind",
                 quartic([0.0, -4.0, 16.0 / 3.0, -4.0, 0.0]),
+                (0.0, 1.0),
                 0.1,
                 0.4,
             ),
             (
                 "on both sides",
                 quartic([-0.2, 3.8, -0.2 - 16.0 / 3.0, 3.8, -0.2]),
+                (0.0, 1.0),
                 0.05,
                 0.35,
             ),
+            (
+                "half circle behind",
+                Curve::from(half),
+                (90.0, 270.0),
+                100.0,
+                260.0,
+            ),
         ];
         let mut wrong = Vec::new();
-        for (name, profile, low, high) in &profiles {
+        for (name, profile, (start, end), low, high) in &profiles {
             for (from, to) in [(0.0, 360.0), (80.0, 170.0), (200.0, 260.0)] {
                 for swap in [false, true] {
-                    let domain = Extent2d::from_bounds(from, 0.0, to, 1.0);
+                    let domain = Extent2d::from_bounds(from, *start, to, *end);
                     let gen = profile.clone();
                     let mut s =
                         SurfOfRevolution::new(&k, gen, Vec3::ZERO, Vec3::X, Vec3::Y, domain, swap)
