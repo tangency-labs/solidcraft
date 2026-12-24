@@ -72,6 +72,7 @@ impl TextSnap {
     /// Whether these snaps were asked with the line on what it measures (no extension lines, so no
     /// reach and no part offset) and the pointer at `paper` has taken the line off it: then they are
     /// asked again there, once, as the line now has its extension lines.
+    #[allow(dead_code)]
     pub(crate) fn left_its_line(&self, paper: Vec2) -> bool {
         self.reach.is_none() && !self.lines.is_empty() && dimension_snap::line_moved_by(self.unit, paper - self.press) != Vec2::ZERO
     }

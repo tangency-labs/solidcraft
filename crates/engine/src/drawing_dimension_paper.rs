@@ -1021,7 +1021,9 @@ fn linear_dragged(
 }
 
 /// A line across two silhouettes or faces ([`across`]) dragged: on the side whose ends give an offset of
-/// that side's sign, as the layout picks the ends by the sign. Between them no offset draws it.
+/// that side's sign, as the layout picks the ends by the sign. When the pointer lies between the ends
+/// (e.g. pipe wall thickness along the middle of a long pipe), save `offset = 0.0` and the pointer in
+/// `TextPlace::At`, so [`across`] draws the dimension line straight through that position.
 fn across_dragged(
     a: [Vec2; 2],
     b: [Vec2; 2],
@@ -1035,7 +1037,13 @@ fn across_dragged(
         let (p, q, coords) = across_ends(a, b, direction, side).ok_or(NotDragged::NoPlace)?;
         linear_dragged(p, q, coords, place, sizes, drag, half)
     };
-    on_its_side(between, NotDragged::BetweenEnds)
+    if let Ok(found) = on_its_side(between, NotDragged::BetweenEnds) {
+        return Ok(found);
+    }
+    let pt = match drag {
+        Drag::Line(p) | Drag::Text(p) => p,
+    };
+    Ok((0.0, TextPlace::At([pt.x, pt.y])))
 }
 
 /// A layout turned round ([`dragged`]) on the first side, 1 then -1, whose offset (from `offset_on`
@@ -1426,10 +1434,40 @@ pub(crate) fn face_end_clearance(
 }
 
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`
-/// is on, so a positive one clears what it measures. `Aligned` runs straight across them.
+/// is on, so a positive one clears what it measures. When `offset == 0.0` and `place` lies strictly
+/// between the ends, place the dimension line straight across at that point (no overhanging extension lines).
 fn across(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, offset: f64, place: &TextPlace, text: Text) -> Option<Vec<Piece>> {
+    if offset.abs() <= 1e-9
+        && let Some(at) = at_of(place)
+        && let Some((p, q, coords)) = across_between(a, b, direction, at)
+    {
+        return Some(vec![linear(p, q, coords, 0.0, place, text)]);
+    }
     let (p, q, coords) = across_ends(a, b, direction, side_of(offset))?;
     Some(vec![linear(p, q, coords, offset, place, text)])
+}
+
+/// Projects two silhouette/face lines onto the line through `at` along `coords.unit`, when `at`
+/// lies between the lines' ends along `coords.normal`.
+fn across_between(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, at: Vec2) -> Option<(Vec2, Vec2, LineCoords)> {
+    let ([a0, a1], [b0, b1]) = (a, b);
+    let square = (a1 - a0).normalized().or_else(|| (b1 - b0).normalized()).map_or(b0 - a0, Vec2::perp);
+    let coords = LineCoords::forward(direction, square)?;
+    let target = coords.across(at);
+    let at_y = |[p, q]: [Vec2; 2]| -> Option<Vec2> {
+        let (tp, tq) = (coords.across(p), coords.across(q));
+        let (lo, hi) = (tp.min(tq), tp.max(tq));
+        if target < lo - 1e-3 || target > hi + 1e-3 {
+            return None;
+        }
+        let span = tq - tp;
+        if span.abs() <= 1e-9 {
+            return Some(p);
+        }
+        let t = ((target - tp) / span).clamp(0.0, 1.0);
+        Some(p + (q - p) * t)
+    };
+    Some((at_y(a)?, at_y(b)?, coords))
 }
 
 /// The ends a line across two silhouettes or faces (each from one end to the other) runs between: on

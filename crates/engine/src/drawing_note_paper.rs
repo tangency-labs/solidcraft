@@ -76,7 +76,62 @@ pub fn note_tips(s: &crate::Session, d: &Drawing, note: &Note, r: &Resolved, fra
     {
         tips.insert(0, frame.paper_map().apply(at));
     }
+    if tips.is_empty()
+        && let Some(view_id) = note.anchor.view()
+        && let Some(tip) = bolt_circle_note_tip(s, d, note, view_id, frame)
+    {
+        tips.push(tip);
+    }
     tips
+}
+
+/// For a plain-text diameter/radius note on a view (`Ø158`, `Ø158.00`, `R79`, `PCD Ø158`),
+/// returns the closest point on a matching `CentreCircle` circumference so `note_group` draws
+/// a real leader and arrowhead pointing straight to the bolt circle.
+fn bolt_circle_note_tip(s: &crate::Session, d: &Drawing, note: &Note, view_id: u64, frame: &ViewFrame) -> Option<Vec2> {
+    let text: String = note
+        .content
+        .0
+        .iter()
+        .filter_map(|p| match p {
+            solidcraft_geom::cell::Part::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_prefix("PCD").map(str::trim).unwrap_or(trimmed);
+    let (is_diam, num_str) = if let Some(rest) = trimmed.strip_prefix('Ø').or_else(|| trimmed.strip_prefix('⌀')) {
+        (true, rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix('R') {
+        (false, rest.trim())
+    } else {
+        return None;
+    };
+    let val: f64 = num_str.replace(',', ".").parse().ok()?;
+    let target_r = if is_diam { val * 0.5 } else { val };
+    let ids: Vec<u64> = d.centre_circles.iter().filter(|c| c.view == view_id).map(|c| c.id).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let resolved = s.doc.resolve_centre_circles(&s.model, d, &ids).ok()?;
+    let scale = d.resolve_view(view_id).ok().map_or(1.0, |v| v.scale.value.factor());
+    let note_pos = Vec2::new(note.at[0], note.at[1]);
+    let mut best: Option<(f64, Vec2)> = None;
+    for res in resolved {
+        let Some(circle) = res.circle else { continue };
+        if (circle.radius_mm - target_r).abs() > 0.05 {
+            continue;
+        }
+        let c_paper = frame.to_paper(circle.centre);
+        let r_paper = circle.radius_mm * scale;
+        let dir = (note_pos - c_paper).normalized().unwrap_or(Vec2::new(1.0, 1.0));
+        let tip = c_paper + dir * r_paper;
+        let dist = note_pos.dist(tip);
+        if best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, tip));
+        }
+    }
+    best.map(|(_, tip)| tip)
 }
 
 /// A leader's points as `items` ([`Leader::items`]) draw its line, its landing's end included, from

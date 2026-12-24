@@ -45,7 +45,7 @@ pub(crate) fn on_sheet(
         }
     }
     if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(view, edge)| markable(app, *view, edge)) {
-        edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
+        edge_pick::paint_hover(painter, at, edge.shape, &edge.stroke);
     }
 }
 

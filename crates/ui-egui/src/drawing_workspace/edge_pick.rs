@@ -21,7 +21,7 @@ use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
 /// (and the Dimension tool's preview, or a dragged dimension, laid out again).
-pub(crate) const RELAYOUT_PX: f64 = 1.0;
+pub(crate) const RELAYOUT_PX: f64 = 3.0;
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
 /// it is shaded before the click, as a sketch shades the curve under the pointer.
@@ -235,6 +235,27 @@ impl Picked {
         }
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
     }
+
+    /// Resolves a snapped point (`Endpoint`, `Midpoint`, or `Center`) on this edge into the exact
+    /// JSON corner reference accepted by `drawing.dimension.add`.
+    pub(super) fn snap_point(&self, app: &SolveApp, snap: SnapKind) -> Option<Value> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        match snap {
+            SnapKind::Center(_) => self.has_centre(app).then(|| self.centre()),
+            SnapKind::Midpoint(_) => Some(json!({"midpoint": self.edge()})),
+            SnapKind::Endpoint(paper_pt) => {
+                let Shape::Straight([a, b]) = self.shape else { return None };
+                let end_idx = usize::from(paper_pt.dist(b) < paper_pt.dist(a));
+                if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path, &[end_idx]) {
+                    let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
+                    return Some(json!({"edges": edges, "path": self.path}));
+                }
+                let line = app.session.doc.edge_line(&app.session.model, &pick, &self.path).ok()?;
+                let at = line.get(end_idx)?;
+                Some(json!({"point": [at.x, at.y, at.z], "path": self.path}))
+            }
+        }
+    }
 }
 
 /// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
@@ -309,9 +330,124 @@ pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked 
     Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ends: read.and_then(|r| r.ends), ..picked }
 }
 
+/// Paints an edge or circle hovered under the pointer with a subtle halo so it stands out before
+/// clicking, distinct from an already-picked edge ([`paint_picked`]).
+pub(super) fn paint_hover(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
+    let accent = Tokens::get().accent;
+    let halo = egui::Stroke::new(3.5, accent.gamma_multiply(0.20));
+    let core = egui::Stroke::new(1.5, accent);
+    paint_stroke(painter, at, shape, path, halo);
+    paint_stroke(painter, at, shape, path, core);
+}
+
+/// Key snap point detected on a hovered drawing edge, matching Inventor / Solid Edge glyphs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SnapKind {
+    Endpoint(Vec2),
+    Midpoint(Vec2),
+    Center(Vec2),
+}
+
+/// Returns the closest key snap point (endpoint, midpoint, or centre) on `shape` within
+/// `snap_radius` paper millimetres of `point`.
+pub(super) fn snap_on_shape(point: Vec2, shape: Shape, snap_radius: f64) -> Option<SnapKind> {
+    let radius = snap_radius.max(0.0);
+    let mut best: Option<(f64, SnapKind)> = None;
+    let mut consider = |pt: Vec2, kind: SnapKind| {
+        let d = point.dist(pt);
+        if d <= radius && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, kind));
+        }
+    };
+    match shape {
+        Shape::Straight([a, b]) => {
+            consider(a, SnapKind::Endpoint(a));
+            consider(b, SnapKind::Endpoint(b));
+            let mid = (a + b) * 0.5;
+            consider(mid, SnapKind::Midpoint(mid));
+        }
+        Shape::Round(centre) => {
+            consider(centre, SnapKind::Center(centre));
+        }
+        Shape::Other => {}
+    }
+    best.map(|(_, kind)| kind)
+}
+
+/// Paints a crisp CAD snap glyph (square = Endpoint, triangle = Midpoint, crosshair circle = Center)
+/// with a short label next to the cursor so the user knows exactly what point will be caught.
+pub(super) fn paint_snap_marker(painter: &egui::Painter, at: OnScreen, snap: SnapKind) {
+    let t = Tokens::get();
+    let accent = t.accent;
+    let bg = t.panel;
+    let border = egui::Stroke::new(2.0, accent);
+    let r = 5.0;
+    let (screen, label) = match snap {
+        SnapKind::Endpoint(p) => {
+            let s = at.screen(p);
+            let rect = egui::Rect::from_center_size(s, egui::vec2(r * 2.0, r * 2.0));
+            painter.rect_filled(rect, 0.0, bg);
+            painter.rect_stroke(rect, 0.0, border, egui::StrokeKind::Outside);
+            (s, "Endpoint")
+        }
+        SnapKind::Midpoint(p) => {
+            let s = at.screen(p);
+            let pts = vec![
+                egui::pos2(s.x, s.y - r - 1.0),
+                egui::pos2(s.x + r + 1.0, s.y + r),
+                egui::pos2(s.x - r - 1.0, s.y + r),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, bg, border));
+            (s, "Midpoint")
+        }
+        SnapKind::Center(p) => {
+            let s = at.screen(p);
+            painter.circle_filled(s, r, bg);
+            painter.circle_stroke(s, r, border);
+            painter.line_segment([egui::pos2(s.x - r - 2.0, s.y), egui::pos2(s.x + r + 2.0, s.y)], border);
+            painter.line_segment([egui::pos2(s.x, s.y - r - 2.0), egui::pos2(s.x, s.y + r + 2.0)], border);
+            (s, "Center")
+        }
+    };
+    let pos = egui::pos2(screen.x + r + 5.0, screen.y - r - 8.0);
+    let font = egui::FontId::proportional(t.font_small);
+    let galley = painter.layout_no_wrap(label.to_owned(), font, accent);
+    let text_bg = egui::Rect::from_min_size(pos - egui::vec2(3.0, 1.0), galley.size() + egui::vec2(6.0, 2.0));
+    painter.rect_filled(text_bg, 2.0, bg.gamma_multiply(0.9));
+    painter.galley(pos, galley, accent);
+}
+
+/// Paints an already-picked edge or circle with a crisp contrast rim, clear selection colour,
+/// and small endpoint / centre markers so picked geometry is unmistakable without looking thick.
+pub(super) fn paint_picked(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
+    let t = Tokens::get();
+    let rim = egui::Stroke::new(4.0, t.sel_edge_rim.gamma_multiply(0.45));
+    let core = egui::Stroke::new(2.0, t.sel_edge);
+    paint_stroke(painter, at, shape, path, rim);
+    paint_stroke(painter, at, shape, path, core);
+    match shape {
+        Shape::Straight([a, b]) => {
+            for pt in [at.screen(a), at.screen(b)] {
+                painter.circle_filled(pt, 2.5, t.sel_edge);
+                painter.circle_stroke(pt, 2.5, egui::Stroke::new(0.8, t.sel_edge_rim));
+            }
+        }
+        Shape::Round(centre) => {
+            let pt = at.screen(centre);
+            painter.circle_filled(pt, 2.5, t.sel_edge);
+            painter.circle_stroke(pt, 2.5, egui::Stroke::new(0.8, t.sel_edge_rim));
+        }
+        Shape::Other => {}
+    }
+}
+
 /// Paints a picked edge's stroke, so the picks show.
+#[allow(dead_code)]
 pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
-    let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
+    paint_picked(painter, at, shape, path);
+}
+
+fn paint_stroke(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2], stroke: egui::Stroke) {
     if let Shape::Straight([a, b]) = shape {
         painter.line_segment([at.screen(a), at.screen(b)], stroke);
         return;
@@ -345,16 +481,14 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
         .drawing_workspace
         .edge_hover
         .take()
-        // A miss is not kept: the view under the pointer may be drawn since, and picking again
-        // draws nothing ([`drawing_scene::line_shown_at`]). A line is kept only while the sheet is
-        // as drawn when it was picked.
+        // Cache both hits and misses while the pointer rests within `RELAYOUT_PX` and the sheet
+        // has not been redrawn; avoids rescanning every line on the view over empty paper.
         .filter(|h| {
             h.sheet == sheet
                 && h.revision == revision
                 && h.drawn == drawn
                 && h.flat == flat
                 && h.prefer_hidden == prefer_hidden
-                && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
     let looked_up = |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick(app, sheet, point, band, false) };

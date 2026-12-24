@@ -458,13 +458,16 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 own: view.settings.scale.is_some(),
                 sheet: if has_parent { None } else { drawing.own_scale(view.sheet) },
             };
-            (view.id, scale, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names)
+            let auto_marks = view.centre_marks.is_some();
+            let flat_body = settings.flat.as_ref().map(|of| of.body.clone());
+            (view.id, scale, display, from, inherited, flat_body, has_parent, exploded, base_direction, names, auto_marks)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat_body, has_parent, exploded, base_direction, (name, given_name), auto_marks)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
+    let flat = flat_body.is_some();
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
     let holes = app
         .session
@@ -473,6 +476,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
+    let mut toggle_auto_marks: Option<bool> = None;
+    let mut add_bend_notes = false;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
     let read = (scale, style, tangent, exploded, base_direction, name.clone());
@@ -536,6 +541,21 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let mut shown = edit.tangent == TangentEdges::Show;
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
             edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
+
+            let mut auto_on = auto_marks;
+            if ui_kit::checkbox(ui, "Automatic center marks & centerlines", &mut auto_on).changed() {
+                toggle_auto_marks = Some(auto_on);
+            }
+        } else if let Some(body) = &flat_body {
+            let count = app.session.doc.bend_notes.iter().filter(|n| !n.hidden && n.face.path.is_empty() && n.face.body == *body).count();
+            let label = if count > 0 {
+                format!("Bend notes: {count} active (add missing)")
+            } else {
+                "Add bend notes (UP/DOWN, angle, R)".to_string()
+            };
+            if ui_kit::button(ui, label.as_str(), Button::Normal).clicked() {
+                add_bend_notes = true;
+            }
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -627,6 +647,23 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             current_direction = Some(next);
             edit.read.4 = Some(next);
         }
+    }
+    if add_bend_notes
+        && let Some(body) = flat_body
+    {
+        if let Err(error) = app.run("sheet.bend_notes.add", json!({"body": body})) {
+            app.set_status(error, true);
+        }
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
+    }
+    if let Some(enabled) = toggle_auto_marks {
+        let params = json!({"view": ids::encode(view), "enabled": enabled});
+        if let Err(error) = app.run("drawing.auto_center_mark.set", params) {
+            app.set_status(error, true);
+        }
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
     }
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
@@ -847,10 +884,17 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionRole::Exact => 2,
         };
         let ends = [item.first_end, item.second_end].map(ends_choice);
-        let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
+        let shown = (
+            kind,
+            item.offset_mm,
+            usize::from(item.decimals),
+            reading_choice(&item.kind),
+            item.override_text.clone().unwrap_or_default(),
+            item.last_good,
+        );
         Some((shown, single, suffix, role, tolerance_fields(item.tolerance.as_ref(), kind == 2, units), ends, ends_shown(&item.kind)))
     });
-    let Some(((kind, offset, decimals, reading, text), single, suffix, role, tolerance, ends, ends_shown)) = placed else {
+    let Some(((kind, offset, decimals, reading, text, nominal_mm), single, suffix, role, tolerance, ends, ends_shown)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
@@ -882,6 +926,39 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
         ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+            let value_token = solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN;
+            let symbols = [
+                (value_token, "Value placeholder"),
+                ("Ø", "Diameter"),
+                ("°", "Degree"),
+                ("±", "Plus/Minus"),
+                ("R", "Radius"),
+                ("SR", "Spherical radius"),
+                ("SØ", "Spherical diameter"),
+                ("□", "Square"),
+                ("⌴", "Counterbore"),
+                ("⌵", "Countersink"),
+                ("↧", "Depth"),
+                ("⌖", "Position"),
+                ("⊥", "Perpendicularity"),
+                ("∥", "Parallelism"),
+                ("○", "Circularity"),
+                ("∠", "Angularity"),
+            ];
+            for (sym, tip) in symbols {
+                if ui.small_button(sym).on_hover_text(tip).clicked() {
+                    if sym == value_token {
+                        edit.text.push_str(value_token);
+                    } else if edit.text.trim().is_empty() {
+                        edit.text = format!("{sym}{value_token}");
+                    } else {
+                        edit.text.push_str(sym);
+                    }
+                }
+            }
+        });
         let mut ends_labels = vec![tr!("ui.drawing_panel.as_sheet")];
         ends_labels.extend(end_style_labels());
         let rows = [
@@ -919,6 +996,34 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
                     }
                     3 => {
                         ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                            for fit in ["H6", "H7", "H8", "H9", "h6", "h7", "h8", "g6", "f7", "js6", "k6", "m6", "n6", "p6"] {
+                                let selected = fields.first.trim() == fit;
+                                if ui.selectable_label(selected, fit).clicked() {
+                                    fields.first = fit.to_string();
+                                }
+                            }
+                        });
+                        if let Some(nom) = nominal_mm
+                            && kind != 2
+                            && let Some((upper_um, lower_um)) = iso286_deviations_um(nom, fields.first.trim())
+                        {
+                            let up = f64::from(upper_um) * 1e-3;
+                            let lo = f64::from(lower_um) * 1e-3;
+                            let max_mm = nom + up;
+                            let min_mm = nom + lo;
+                            ui.label(format!(
+                                "ISO 286: {up:+.3} / {lo:+.3} mm  →  ({max_mm:.3} / {min_mm:.3})"
+                            ));
+                            if ui.small_button("Insert limits into text (Inventor style)").clicked() {
+                                let value_token = solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN;
+                                edit.text = format!(
+                                    "{value_token} ({max_mm:.prec$} / {min_mm:.prec$})",
+                                    prec = edit.decimals.max(2)
+                                );
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1760,4 +1865,85 @@ fn clip_to_bytes(text: &mut String, most: usize) {
         let end = (0..=most).rev().find(|&at| text.is_char_boundary(at)).unwrap_or_default();
         text.truncate(end);
     }
+}
+
+/// ISO 286-2 upper and lower deviations in micrometres `(ES/es, EI/ei)` for common hole and shaft
+/// fit classes across nominal sizes `0 < d <= 500 mm`.
+fn iso286_deviations_um(nominal_mm: f64, fit: &str) -> Option<(i32, i32)> {
+    if !(nominal_mm.is_finite() && nominal_mm > 0.0 && nominal_mm <= 500.0) {
+        return None;
+    }
+    let band = if nominal_mm <= 3.0 {
+        0
+    } else if nominal_mm <= 6.0 {
+        1
+    } else if nominal_mm <= 10.0 {
+        2
+    } else if nominal_mm <= 18.0 {
+        3
+    } else if nominal_mm <= 30.0 {
+        4
+    } else if nominal_mm <= 50.0 {
+        5
+    } else if nominal_mm <= 80.0 {
+        6
+    } else if nominal_mm <= 120.0 {
+        7
+    } else if nominal_mm <= 180.0 {
+        8
+    } else if nominal_mm <= 250.0 {
+        9
+    } else if nominal_mm <= 315.0 {
+        10
+    } else if nominal_mm <= 400.0 {
+        11
+    } else {
+        12
+    };
+
+    // Standard IT6..IT9 values in micrometres for the 13 ISO 286 size steps (0..=500 mm).
+    let it6: [i32; 13] = [6, 8, 9, 11, 13, 16, 19, 22, 25, 29, 32, 36, 40];
+    let it7: [i32; 13] = [10, 12, 15, 18, 21, 25, 30, 35, 40, 46, 52, 57, 63];
+    let it8: [i32; 13] = [14, 18, 22, 27, 33, 39, 46, 54, 63, 72, 81, 89, 97];
+    let it9: [i32; 13] = [25, 30, 36, 43, 52, 62, 74, 87, 100, 115, 130, 140, 155];
+
+    let (upper, lower) = match fit {
+        "H6" => (it6[band], 0),
+        "H7" => (it7[band], 0),
+        "H8" => (it8[band], 0),
+        "H9" => (it9[band], 0),
+        "h6" => (0, -it6[band]),
+        "h7" => (0, -it7[band]),
+        "h8" => (0, -it8[band]),
+        "g6" => {
+            let es = [-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20][band];
+            (es, es - it6[band])
+        }
+        "f7" => {
+            let es = [-6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68][band];
+            (es, es - it7[band])
+        }
+        "js6" => {
+            let half = it6[band] / 2;
+            (half, -half)
+        }
+        "k6" => {
+            let ei = [0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5][band];
+            (ei + it6[band], ei)
+        }
+        "m6" => {
+            let ei = [2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23][band];
+            (ei + it6[band], ei)
+        }
+        "n6" => {
+            let ei = [4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40][band];
+            (ei + it6[band], ei)
+        }
+        "p6" => {
+            let ei = [6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68][band];
+            (ei + it6[band], ei)
+        }
+        _ => return None,
+    };
+    Some((upper, lower))
 }

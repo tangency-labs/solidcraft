@@ -355,7 +355,7 @@ impl Default for Page {
             parts_list: None,
             drawn_at: None,
             shown: None,
-            line_width: LineWidthDisplay::Paper,
+            line_width: LineWidthDisplay::Ideal,
             line_width_scale: 1.0,
         }
     }

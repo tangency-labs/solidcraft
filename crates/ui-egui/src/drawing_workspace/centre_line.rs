@@ -101,10 +101,10 @@ pub(crate) fn on_sheet(
         && view.is_none_or(|view| view == on)
         && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
     {
-        edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
+        edge_pick::paint_hover(painter, at, hole.shape, &hole.stroke);
     }
     for hole in draft.picks.iter().flat_map(|picks| &picks.holes) {
-        edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
+        edge_pick::paint_picked(painter, at, hole.shape, &hole.stroke);
     }
     app.drawing_workspace.centre_line = Some(draft);
 }

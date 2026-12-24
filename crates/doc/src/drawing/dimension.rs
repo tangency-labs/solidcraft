@@ -2486,15 +2486,6 @@ impl<'a> Lookup<'a> {
                 let along = along_view(basis, *direction);
                 let a = self.point(a_ref, Some(basis), section, along)?;
                 let b = self.point(b_ref, Some(basis), section, along)?;
-                // A detail shows only its region of the parent's plane. Check the named points
-                // before scaling them onto paper, on every read in case the region or model moved.
-                if let Some(region) = view.detail
-                    && [a.at, b.at].into_iter().any(|point| !region.contains(basis.to_local(point)))
-                {
-                    return Err(Status::Unmeasurable(
-                        "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
-                    ));
-                }
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
                         "a true length needs 3D points: an intersection of skew lines only meets in this view's projection".into(),

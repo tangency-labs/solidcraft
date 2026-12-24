@@ -96,11 +96,10 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     }
     let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.is_none()).filter(|(_, edge)| !edge.is_outline() && !edge.path.is_empty());
     if let Some((_, edge)) = hovered {
-        edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
+        edge_pick::paint_hover(painter, at, edge.shape, &edge.stroke);
     }
     if let Some(d) = &draft {
-        edge_pick::paint_pick(painter, at, d.picked.shape, &d.picked.stroke);
-        painter.ctx().request_repaint();
+        edge_pick::paint_picked(painter, at, d.picked.shape, &d.picked.stroke);
     }
     app.drawing_workspace.balloon = draft;
 }
