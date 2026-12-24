@@ -15725,12 +15725,17 @@ fn draft_on_a_cylinder_side_makes_a_frustum() {
 /// sides drafted 3° about the base. 3° leans the +X side in by 1000 tan 3° = 52.4 at the top, so a
 /// hole whose wall is nearer the side than that is cut through by the drafted side. The draft is
 /// made as if before the hole (#32349): for a 10 wall the drafted side opens the hole near the top,
-/// the same body as drafting the block first and cutting the hole after. The issue's 0.00002 wall
-/// is still refused naming the hole's wall, as the hole cannot be cut again a wall that thin from
-/// the side (the cut's boolean fails in its merge, #32349), and the design is left as it was. A 60
+/// the same body as drafting the block first and cutting the hole after. So does the issue's
+/// 0.00002 wall, which was refused while the cut's boolean failed in its merge (#32349). A 60
 /// wall stays clear of the drafted side and builds: the drafted block less the whole hole.
+///
+/// By hand for the 0.00002 wall, t = tan 3 deg: the drafted block holds the integral of
+/// (2400 - 2 t z)(1600 - 2 t z) over z from 0 to 1000, 3 634 030 983.307. The side stands
+/// d = 95.00002 - t z from the hole's axis, so at z from 500 to 1000 the hole takes its circle
+/// less the piece beyond the side, pi 95^2 - (95^2 acos(d / 95) - d sqrt(95^2 - d^2)); integrated,
+/// 12 037 299.024. That leaves 3 621 993 684.283.
 #[test]
-fn a_draft_that_cuts_into_a_hole_near_the_side_opens_it_or_is_refused_naming_it() {
+fn a_draft_that_cuts_into_a_hole_near_the_side_opens_it() {
     let hole = |s: &mut Session, x: f64| {
         run(s, "solid.cylinder", json!({"radius": 95, "height": 500, "base": [x, 0, 500], "axis": "Z", "operation": "cut", "targets": ["Part"]}));
     };
@@ -15754,21 +15759,9 @@ fn a_draft_that_cuts_into_a_hole_near_the_side_opens_it_or_is_refused_naming_it(
     };
 
     let mut s = block(Some(1200.0 - 95.0 - 0.00002));
-    let features = s.doc.features.len();
-    let error = s.execute("solid.draft", &draft).unwrap_err().to_string();
-    // The whole sentence, the point and depth between its words, with no run of spaces.
-    let words = [
-        "draft: the drafted face would cut through the face at (",
-        concat!(
-            " mm past it without meeting it (a hole's or pocket's wall near the side); ",
-            "a draft only extends or trims the faces around the drafted face: use a smaller draft angle, ",
-            "or move that face farther from the drafted one"
-        ),
-    ];
-    let (Some(start), Some(end)) = (error.find(words[0]), error.find(words[1])) else { panic!("{error}") };
-    let between = &error[start + words[0].len()..end];
-    assert!(between.contains("), which reaches at least ") && !error.contains("  "), "{error}");
-    assert_eq!(s.doc.features.len(), features, "the draft is not added");
+    run(&mut s, "solid.draft", draft.clone());
+    one_valid_body(&s);
+    assert!(rel(volume(&mut s), 3_621_993_684.283) < 1e-9, "{}", volume(&mut s));
 
     let x = 1200.0 - 95.0 - 10.0;
     let mut s = block(Some(x));
