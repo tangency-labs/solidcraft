@@ -3086,17 +3086,24 @@ fn inner_outlines(b: &Brep) -> Result<usize> {
     Ok(inner)
 }
 
-/// The holes and pins of a body, read before a move: the walls beside its inner outlines and its
-/// Euler number (`V - E + 2F - L`), which a hole right through takes 2 from.
+/// The holes and pins of a body, read before a move: the walls beside its inner outlines (`None` for
+/// one that is no cylinder) and its Euler number (`V - E + 2F - L`), which a hole right through
+/// takes 2 from.
 struct Holes {
     walls: Vec<Option<holes::Cylinder>>,
     euler: isize,
 }
 
 impl Holes {
-    fn of(k: &Kernel, b: &Brep) -> Result<Self> {
+    /// Those of `b`, whose faces `moved` are to move: a wall that moves is not looked for after.
+    fn of(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<Self> {
+        let tol = b.tolerance();
+        let mut moving = Vec::new();
+        for &f in moved {
+            moving.extend(holes::cylinder_of(k, b, f, tol)?);
+        }
         let mut walls = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<FaceId> = moved.iter().copied().collect();
         for f in crate::topology::brep::p1::faces(b, None)? {
             let outer = crate::topology::face::p2::outer_loops(b, f)?;
             for l in crate::topology::face::p2::loops(b, f, false, None)? {
@@ -3108,8 +3115,14 @@ impl Holes {
                     .flatten()
                 {
                     for wall in edge::faces(b, e, None)? {
-                        if wall != f && seen.insert(wall) {
-                            walls.push(holes::cylinder_of(k, b, wall, b.tolerance())?);
+                        if wall == f || !seen.insert(wall) {
+                            continue;
+                        }
+                        let wall = holes::cylinder_of(k, b, wall, tol)?;
+                        if !wall.is_some_and(|w| {
+                            moving.iter().any(|m| holes::same_cylinder(&w, m, tol))
+                        }) {
+                            walls.push(wall);
                         }
                     }
                 }
@@ -3119,26 +3132,27 @@ impl Holes {
         Ok(Self { walls, euler })
     }
 
-    /// Whether `b`, the body after the move, surely has them all: as many handles, and each wall
-    /// still there. An outline can go without its hole: a hole that opened inside a round's face
-    /// opens over the round's edge. A wall that is no cylinder is not looked for, and counts as gone.
-    fn all_in(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+    /// Whether one of them is gone from `b`, the body after the move: it has another number of
+    /// handles, or no face on a wall that was a cylinder.
+    fn lost_in(&self, k: &Kernel, b: &Brep) -> Result<bool> {
         if euler_number(b)? != self.euler {
-            return Ok(false);
+            return Ok(true);
         }
+        let tol = b.tolerance();
         let mut there = Vec::new();
         for f in crate::topology::brep::p1::faces(b, None)? {
-            there.extend(holes::cylinder_of(k, b, f, b.tolerance())?);
+            there.extend(holes::cylinder_of(k, b, f, tol)?);
         }
-        let stays = |wall: &holes::Cylinder| {
-            there
-                .iter()
-                .any(|now| holes::same_cylinder(wall, now, b.tolerance()))
-        };
         Ok(self
             .walls
             .iter()
-            .all(|wall| wall.as_ref().is_some_and(stays)))
+            .flatten()
+            .any(|wall| !there.iter().any(|now| holes::same_cylinder(wall, now, tol))))
+    }
+
+    /// Whether every wall is a cylinder, so [`Self::lost_in`] tells of each of them.
+    fn all_told(&self) -> bool {
+        self.walls.iter().all(Option::is_some)
     }
 }
 
@@ -5668,7 +5682,7 @@ impl OffsetFacesExecutive {
     /// cylinder follows the lug's side; where it cannot be taken off (the sides meet far away, or
     /// a bore cuts it), or would take the tip past a hole in it, which would be gone, the moved side
     /// cuts it instead. That failing too, the first try stands, unless it was made without a hole of
-    /// the part ([`Holes::all_in`]): that is no answer, and the second's refusal is given (#39074).
+    /// the part ([`Holes::lost_in`]): that is no answer, and the second's refusal is given (#39074).
     ///
     /// # Errors
     ///
@@ -5683,17 +5697,22 @@ impl OffsetFacesExecutive {
         self.inward = distance < 0.0;
         self.trimmed = TrimmedRounds::Follow;
         let outlines = inner_outlines(b)?;
-        let holes = Holes::of(k, b)?;
-        // whether it was made with every hole of the part, where it has fewer outlines
+        let holes = Holes::of(k, b, faces)?;
+        // Whether it was made with every hole of the part though it has fewer outlines: a hole that
+        // opened inside a round's face can open over the round's edge after the move, or the other
+        // way round.
         let mut sound = false;
-        // (`true`: made, but with fewer outlines)
+        // (`true`: made, but with a hole gone or fewer outlines)
         let first = b.with_rollback(
             |b| {
                 self.offset_faces_editing(k, b, faces, distance)?;
                 let can_stay = self.trimmed == TrimmedRounds::Met && self.inward;
-                let fewer = can_stay && inner_outlines(b)? < outlines;
-                sound = fewer && holes.all_in(k, b)?;
-                Ok(fewer)
+                if !can_stay {
+                    return Ok(false);
+                }
+                let lost = holes.lost_in(k, b)?;
+                sound = !lost && holes.all_told();
+                Ok(lost || inner_outlines(b)? < outlines)
             },
             |r| matches!(r, Ok(false)),
         );
