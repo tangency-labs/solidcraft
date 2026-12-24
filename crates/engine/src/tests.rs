@@ -2435,6 +2435,7 @@ mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
 mod leaning_loft_shell_saved;
+mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
