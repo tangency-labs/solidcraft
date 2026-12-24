@@ -3816,7 +3816,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
-        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+        if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
             continue;
@@ -4936,9 +4936,10 @@ mod header_report_tests {
     }
 
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
-    /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
-    /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
-    /// folder.
+    /// how `model.sdf` names its meshes (relative to it unless chosen otherwise) and whether the
+    /// bodies collide as simple shapes (off unless ticked), then offers the model's name with no
+    /// `.sdf` ending and no file type: the name given is the model's folder, with `model.sdf` and
+    /// `model.config` in it and the meshes in its `meshes/` folder.
     #[test]
     fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
         let mut h = crate::scenario::Harness::new();
@@ -4950,15 +4951,19 @@ mod header_report_tests {
         }));
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         h.app.session.doc_mut().name = "Bracket".into();
-        // The menu item opens the dialog, gravity on; its Export button asks for the folder.
-        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+        // The menu item opens the dialog, gravity on, files named relative to model.sdf and meshes
+        // as collisions; its Export button asks for the folder.
+        let export_with = |h: &mut crate::scenario::Harness, form: crate::dialogs_sdf::SdfExport| {
             run_file_row(&mut h.app, "file.export_sdf");
-            let Some(crate::dialogs::Kind::SdfExport(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
-            assert!(form.gravity, "gravity is on unless unticked");
+            let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
+            assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
             h.app.dialog = None;
-            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport { gravity }).unwrap();
+            crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);
             h.settle();
+        };
+        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+            export_with(h, crate::dialogs_sdf::SdfExport { gravity, ..crate::dialogs_sdf::SdfExport::default() });
         };
         export(&mut h, false);
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
@@ -4977,6 +4982,19 @@ mod header_report_tests {
         export(&mut h, true);
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(!sdf.contains("<gravity>"), "{sdf}");
+
+        // Mesh paths "model:// and file://" and Simple collision shapes ticked: model.sdf names
+        // the meshes model://Bracket/…, model_file_uris.sdf beside it file:// and the folder's
+        // full path, and the box collides as a box, not as its mesh.
+        let both = crate::dialogs_sdf::SdfExport { mesh_paths: 3, simple_collisions: true, ..crate::dialogs_sdf::SdfExport::default() };
+        export_with(&mut h, both);
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<uri>model://Bracket/meshes/"), "{sdf}");
+        let collision = sdf.split("<collision ").nth(1).unwrap_or_default();
+        assert!(collision.contains("<box><size>") && !collision.contains("<mesh>"), "{sdf}");
+        let file_uris = std::fs::read_to_string(folder.join("model_file_uris.sdf")).unwrap();
+        assert!(file_uris.contains("<uri>file://") && file_uris.contains("/Bracket/meshes/"), "{file_uris}");
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL, and no collision mesh");
 
         // A refused export says why on the status line: a regular file where the folder goes.
         std::fs::remove_dir_all(&folder).unwrap();

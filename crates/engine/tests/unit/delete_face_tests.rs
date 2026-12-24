@@ -369,3 +369,88 @@ fn a_pick_that_heals_alone_adds_no_faces() {
     let id = r["feature"].as_u64().unwrap();
     assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
 }
+
+/// A 100 x 80 x 10 plate under z = 0 and on it a block 30 deep and 20 high, 60 long at its foot
+/// and `top` long at its top, its two ends sloping alike, with the block's whole foot rounded 5.
+fn block_with_a_rounded_foot(top: f64) -> Session {
+    let mut s = crate::session();
+    let half = top / 2.0;
+    run(&mut s, "solid.box", json!({"corner": [-50, -40, -10], "length": 100, "width": 80, "height": 10, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 0], [30, 0], [half, 20], [-half, 20], [-30, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 30, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 0], [-30, 0, 0], [0, -15, 0], [0, 15, 0]], "radius": 5}));
+    s
+}
+
+/// The faces of the body "P" that are cylinders of radius 5.
+fn rounds_of_5(s: &mut Session) -> usize {
+    let listed = run(s, "model.faces", json!({"body": "P"}));
+    let round = |f: &&Value| f["surface_type"] == "cylinder" && f["cylinder"]["radius"].as_f64().is_some_and(|r| (r - 5.0).abs() < 1e-9);
+    listed["faces"].as_array().into_iter().flatten().filter(round).count()
+}
+
+/// #38553: one of the rounds along the foot of a block with two sloping ends, the one under an
+/// end, was refused ("status 1001"), while the same part read from STEP healed. The slope cuts
+/// the round of the wall beside it in an arc of an ellipse, which has to run on down to the plate.
+///
+/// The ends rise 20 over 15, so they are the planes `0.8 |x| + 0.6 z = 24`. The rounds, by the
+/// height z, with `c = sqrt(10z - z^2)`: along the 60 long walls the round reaches `5 - c` from
+/// the wall, up to z = 5. Under an end its axis is at |x| = 32.5, z = 5, it reaches |x| = 32.5 - c,
+/// and it touches the slope at z = 2. Where two rounds meet, the part has what is in both.
+///
+/// - No end round left: the sharp part, 80000 + (60 + 30) / 2 * 20 * 30 = 107000, and along each
+///   wall the round between the slopes, the integral of `2 (30 - 0.75z)(5 - c)` over z from 0 to
+///   5. The two walls together: 2687.5 - 656.25 pi.
+/// - Each end round adds the integral of `(2.5 + 0.75z - c)(40 - 2c)` over z from 0 to 2:
+///   1925/3 - 656.25 atan(4/3), or 33.1292.
+#[test]
+fn one_round_under_a_sloping_end_of_a_block_comes_off() {
+    let walls = 107_000.0 + 2_687.5 - 656.25 * std::f64::consts::PI;
+    let end = 1_925.0 / 3.0 - 656.25 * cad_geom::det::atan(4.0 / 3.0);
+    // The middle of an end round: from its axis, half way between square to the slope and down.
+    let (x, z) = (32.5 - 5.0_f64.sqrt(), 5.0 - 2.0 * 5.0_f64.sqrt());
+    let near = |s: &mut Session, want: f64, what: &str| {
+        let v = volume(s, "P");
+        assert!((v - want).abs() < 1e-8 * want, "{what}: {v} vs {want}");
+    };
+    for side in [1.0, -1.0] {
+        let mut s = block_with_a_rounded_foot(30.0);
+        near(&mut s, walls + 2.0 * end, "all four rounds");
+        assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (15, 4), "side {side}");
+        run(&mut s, "face.delete", json!({"faces": [[side * x, 0, z]], "body": "P"}));
+        near(&mut s, walls + end, "one end round off");
+        assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3), "side {side}: the other rounds stay");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
+        assert_eq!(measured["bodies"][0]["closed"], json!(true), "{measured}");
+        // the other end's round then comes off too
+        run(&mut s, "face.delete", json!({"faces": [[-side * x, 0, z]], "body": "P"}));
+        near(&mut s, walls, "both end rounds off");
+        assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (13, 2), "side {side}");
+    }
+}
+
+/// Beside #38553, as before it: all four rounds of the sloping block come off together, and one
+/// round of a block with upright ends comes off alone. With `c = sqrt(10z - z^2)` a round
+/// reaches `5 - c` from its wall at the height z, so the block with three rounds left is
+/// the integral of `(60 + 5 - c)(30 + 2 (5 - c))` over z from 0 to 5 and its rest above:
+/// 80000 + 36000 + 150 (25 - 25 pi / 4) + 2 (625 / 3 - 62.5 pi).
+#[test]
+fn all_rounds_of_a_sloping_block_and_one_of_an_upright_block_come_off() {
+    let (x, z) = (32.5 - 5.0_f64.sqrt(), 5.0 - 2.0 * 5.0_f64.sqrt());
+    let h = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut s = block_with_a_rounded_foot(30.0);
+    run(&mut s, "face.delete", json!({"faces": [[x, 0, z], [-x, 0, z], [0, 15.0 + h, h], [0, -15.0 - h, h]], "body": "P"}));
+    let v = volume(&mut s, "P");
+    assert!((v - 107_000.0).abs() < 1e-3, "all four off: {v}");
+    assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (11, 0));
+
+    let mut s = block_with_a_rounded_foot(60.0);
+    run(&mut s, "face.delete", json!({"faces": [[30.0 + h, 0, h]], "body": "P"}));
+    let pi = std::f64::consts::PI;
+    let want = 116_000.0 + 150.0 * (25.0 - 6.25 * pi) + 2.0 * (625.0 / 3.0 - 62.5 * pi);
+    let v = volume(&mut s, "P");
+    assert!((v - want).abs() < 1e-3, "upright: {v} vs {want}");
+    assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3));
+}
