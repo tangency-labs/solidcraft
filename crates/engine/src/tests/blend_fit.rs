@@ -3319,3 +3319,57 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
         }
     }
 }
+
+/// #36152: a wall 2 mm thick, from radius 20 to 22 about Y, over 80 degrees and 50 high, its top
+/// corners at the angles of `corners` (degrees) rounded by 10, then both edges of its upper rim
+/// rounded by 1, half the wall.
+fn full_round_past_rounded_corners(corners: &[f64]) -> f64 {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-22, 0], "p1": [-20, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Y", "angle": "80 deg", "operation": "new"}));
+    // on the middle of the wall, radius 21
+    let picks: Vec<[f64; 3]> = corners.iter().map(|a| [-21.0 * a.to_radians().det_cos(), 50.0, 21.0 * a.to_radians().det_sin()]).collect();
+    run(&mut s, "solid.fillet", json!({"edges": picks, "radius": 10}));
+    let (sin, cos) = (40f64.to_radians().det_sin(), 40f64.to_radians().det_cos());
+    run(&mut s, "solid.fillet", json!({"edges": [[-20.0 * cos, 50.0, 20.0 * sin], [-22.0 * cos, 50.0, 22.0 * sin]], "radius": 1}));
+    let state = s.model.state();
+    let body = &state.bodies.first().unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    volume(&mut s)
+}
+
+/// The wall is (80/360)·π·(22² − 20²)·50 = 2932.153.
+///
+/// A corner round, at distance s from the end face, takes h(s) = 10 − √(100 − (10 − s)²) off the
+/// height, across the wall's run along that face's radius, w(s) = √(484 − s²) − √(400 − s²):
+/// ∫₀¹⁰ h·w ds = 43.356.
+///
+/// The rim's full round takes two corners of radius 1 along the middle of the wall (r = 21).
+/// - Over the top arc the walls meet the top square: 2·(1 − π/4) = 0.42920 per mm (Pappus,
+///   centroid at r = 21).
+/// - Down an end face the walls are circles of 22 and 20: 0.23086 + 0.19910 = 0.42996 per mm,
+///   over 40.
+/// - Over a corner round the spine is (s, y) = (10 − 9 sin a, 40 + 9 cos a) on r = 21, 14.533
+///   long, and the walls meet the round's face at 90° ∓ asin(s/21 · sin a). A corner of angle θ
+///   loses cot(θ/2) − (π − θ)/2; the two summed along the spine are 6.369. The section's
+///   centroid is 0.2234 inside the face, so 0.777 further from the corner's axis than the
+///   spine: 0.777·π/2 more path at 0.44, 0.54.
+///
+/// The top arc runs from asin(10/21) = 28.437° off a rounded end: 21 mm of radius times that
+/// angle's rest.
+#[test]
+fn a_full_round_of_a_curved_rim_runs_past_its_rounded_corners() {
+    let wall = 80.0 / 360.0 * PI * 84.0 * 50.0;
+    let (corner, down_the_end, over_the_round) = (43.356, 40.0 * 0.429_96, 6.369 + 0.54);
+    // both corners: the arc left between them is 80 − 2 · 28.437 degrees, 8.476 mm
+    let both = wall - 2.0 * (corner + down_the_end + over_the_round) - 8.476 * 0.429_204;
+    let got = full_round_past_rounded_corners(&[0.0, 80.0]);
+    assert!((got - both).abs() < 0.3, "both corners: {got}, want {both}");
+    // one corner: the arc runs on to the square end at 80 degrees, 18.897 mm, and nothing is
+    // rounded down that end
+    let one = wall - (corner + down_the_end + over_the_round) - 18.897 * 0.429_204;
+    let got = full_round_past_rounded_corners(&[0.0]);
+    assert!((got - one).abs() < 0.3, "one corner: {got}, want {one}");
+}
