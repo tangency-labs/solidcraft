@@ -127,7 +127,9 @@ pub use stub::process::{
 pub use stub::query;
 /// The stub build's checks of a feature's results, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
-pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
+pub use stub::validation::{
+    KeptCheck, NotedFolds, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, noted_folds, validating, validating_recorded,
+};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,

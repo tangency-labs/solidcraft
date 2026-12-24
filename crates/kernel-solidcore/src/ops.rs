@@ -522,6 +522,16 @@ fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
 /// planes, a circle becomes an ellipse); any other matrix or body goes through SMLib's transform.
 /// Either way the result's faces and edges are the body's, in its history.
 pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
+    let moved = transformed_by(body, m)?;
+    // A sweep that may fold back through itself says so wherever it is used (#38767).
+    Ok(match crate::validation::Unchecked::moved(body) {
+        Some(swept) => Body { unchecked: Some(std::sync::Arc::new(swept)), ..moved },
+        None => moved,
+    })
+}
+
+/// [`transform_matrix`], what `body`'s own steps left for its check not carried over.
+fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "transform_matrix");
     if m.iter().flatten().any(|x| !x.is_finite()) {
         return Err(KernelError::Invalid("non-finite transform".into()));
