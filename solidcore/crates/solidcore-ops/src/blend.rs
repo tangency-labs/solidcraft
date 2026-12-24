@@ -3734,7 +3734,8 @@ fn blend_impl_tried(
     }
     // (not upstream, #38112) mitred equal chamfers of a corner whose third edge was chamfered
     // before: what the concave one's fill lacks past that earlier flat, planned on the body as
-    // it is now and joined on once they are made ([`fill_past_flat`])
+    // it is now and joined on once they are made ([`fill_past_flat`]). With such a fill both are
+    // made on a copy, installed at the end: a stop between them leaves `body` as it came in
     let past_flats = if kind == Blend::Chamfer
         && corners == Corners::Filled
         && setbacks.is_empty()
@@ -3742,7 +3743,12 @@ fn blend_impl_tried(
     {
         fill_past_flat::plan(body, order, edges, sizes)?
     } else {
-        Vec::new()
+        None
+    };
+    let given = body;
+    let (body, order) = match &past_flats {
+        Some(planned) => (&planned.body, planned.order.as_ref()),
+        None => (body, order),
     };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
@@ -3844,17 +3850,23 @@ fn blend_impl_tried(
         },
         made => made,
     };
-    if let (Ok(blended), false) = (&made, past_flats.is_empty()) {
-        match crate::attempts::run_opt("ops.blend.fill_past_flat", || {
-            fill_past_flat::join(body, blended, &past_flats, options)
+    if let (Ok(blended), Some(planned)) = (&made, &past_flats) {
+        let failed = crate::session::failed_so_far();
+        let made = match crate::attempts::run_opt("ops.blend.fill_past_flat", || {
+            fill_past_flat::join(body, blended, &planned.fills, options)
         }) {
-            Ok(Some(filled)) => return Ok(filled),
+            Ok(Some(filled)) => filled,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
             }
             // the chamfers as they were made
-            Ok(None) | Err(_) => {}
-        }
+            Ok(None) | Err(_) => {
+                crate::session::failure_back(failed);
+                blended.clone()
+            }
+        };
+        planned.install(given)?;
+        return Ok(made);
     }
     let Err(Error::TooLarge {
         size: estimate,

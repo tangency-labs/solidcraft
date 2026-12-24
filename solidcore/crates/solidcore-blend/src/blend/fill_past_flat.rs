@@ -291,6 +291,33 @@ fn past_end(
     Ok(stands_clear(k, b, &made, own, [w.edge, convex], picks, tol)?.then_some(made))
 }
 
+/// The faces of `piece`, `fill`'s tetrahedron as a body, that lie on the two chamfers' flats and
+/// carry them on: the two at its edge from where they meet on the floor up to where they meet
+/// the earlier flat. The other two lie on the floor and on the earlier flat's plane.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+pub fn on_chamfers(piece: &Brep, fill: &FillPastFlat) -> Result<Vec<FaceId>> {
+    let [_, low, _, top] = fill.corners;
+    let mut nearest: Option<(f64, EdgeId)> = None;
+    for &e in piece.edge_list() {
+        let (Some(s), Some(t)) = (edge::start_vertex(piece, e)?, edge::end_vertex(piece, e)?)
+        else {
+            continue;
+        };
+        let (s, t) = (vertex::point(piece, s)?, vertex::point(piece, t)?);
+        let off = |p: Point3, q: Point3| (s - p).length() + (t - q).length();
+        let gap = off(low, top).min(off(top, low));
+        if nearest.is_none_or(|(least, _)| gap < least) {
+            nearest = Some((gap, e));
+        }
+    }
+    match nearest {
+        Some((_, e)) => edge::faces(piece, e, None),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// `w`'s outward normal on `face`, one of its two.
 fn normal_on(w: &StraightWedge, face: FaceId) -> Option<Vec3> {
     w.faces

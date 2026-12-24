@@ -2821,3 +2821,89 @@ fn a_stepped_block_s_foot_chamfer_ends_on_a_wider_earlier_chamfer() {
         assert_eq!(counts, [11, 27, 18], "at {d}");
     }
 }
+
+/// Every face that lies on a chamfer made now is in `Blended::made`, the fill's too. On
+/// [`stepped_block`] the foot's flat faces along (0, -1, 1), the front's along (1, 0, 1) and the
+/// upright's along (1, -1, 0), and no other face does. The fill's tetrahedron has one face on each
+/// new flat, sharing an edge with it, so each stays one face.
+#[test]
+fn a_stepped_block_s_chamfers_past_an_earlier_chamfer_are_all_reported_as_made() {
+    all_fixes();
+    let foot = ([20.0, 15.0, 10.0], [0.0, -1.0, 1.0]);
+    let upright = ([40.0, 15.0, 17.5], [1.0, -1.0, 0.0]);
+    let front = ([40.0, 7.5, 10.0], [1.0, 0.0, 1.0]);
+    for (first, second) in [(upright, [foot, front]), (front, [foot, upright])] {
+        for d in [2.0_f64, 1.5] {
+            let b = stepped_block();
+            let chamfered = |edges: &[usize], d: f64| {
+                blend(&b, Blend::Chamfer, edges, &[d], &[], Corners::Filled).unwrap()
+            };
+            chamfered(&[edge_at(&b, first.0)], 2.0);
+            let picked = second.map(|(p, _)| edge_at(&b, p));
+            let made = chamfered(&picked, d).made;
+            let order = b.own_order();
+            for (p, along) in second {
+                let on: Vec<usize> = (0..order.faces.len())
+                    .filter(|&f| {
+                        let n = b.face_plane_normal(&order, f).unwrap().unwrap().value;
+                        let dot = n[0] * along[0] + n[1] * along[1] + n[2] * along[2];
+                        // the cosine to `along`, whose square length is 2
+                        dot > 0.0 && (dot * dot / 2.0 - 1.0).abs() < 1e-9
+                    })
+                    .collect();
+                assert_eq!(on.len(), 1, "{p:?} at {d}: {on:?}");
+                assert!(
+                    on.iter().all(|f| made.contains(f)),
+                    "{p:?}: {on:?} {made:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A stop anywhere in the second call of
+/// [`a_stepped_block_s_foot_chamfer_runs_on_past_an_earlier_chamfer_to_the_mitre`] leaves the block
+/// as it came in, with the first chamfer only. The fill is joined on last, so a stop at one of the
+/// last polls falls after the chamfers themselves are made. The polls are counted on a second run,
+/// when what the first left to reuse is there.
+#[test]
+fn a_stop_while_a_stepped_block_s_corner_is_filled_leaves_the_block_unchanged() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    all_fixes();
+    let run = |token: &CancelToken| {
+        let b = stepped_block();
+        let upright = edge_at(&b, [40.0, 15.0, 17.5]);
+        blend(&b, Blend::Chamfer, &[upright], &[2.0], &[], Corners::Filled).unwrap();
+        let picked = [[20.0, 15.0, 10.0], [40.0, 7.5, 10.0]].map(|p| edge_at(&b, p));
+        let before = (b.volume(1e-12).unwrap().to_bits(), b.counts().unwrap());
+        let made = cancel::within(token, || {
+            blend(&b, Blend::Chamfer, &picked, &[2.0], &[], Corners::Filled)
+        });
+        let after = (b.volume(1e-12).unwrap().to_bits(), b.counts().unwrap());
+        (made.map(|_| ()), before, after)
+    };
+    let mut polls = 0;
+    let mut whole = None;
+    for _ in 0..2 {
+        let counted = CancelToken::after_polls(u64::MAX);
+        let (made, _, after) = run(&counted);
+        made.unwrap();
+        polls = counted.polls().unwrap();
+        whole = Some(after);
+    }
+    assert!(polls > 10, "{polls} polls");
+    let last = polls - 9;
+    let mut stopped_late = 0;
+    for at in (0..30).map(|i| 1 + polls * i / 30).chain(last..=polls) {
+        let (made, before, after) = run(&CancelToken::after_polls(at));
+        match made {
+            Err(Error::Cancelled) => {
+                assert_eq!(after, before, "stopped at poll {at} of {polls}: changed");
+                stopped_late += usize::from(at >= last);
+            }
+            Ok(()) => assert_eq!(Some(after), whole, "poll {at} of {polls}"),
+            Err(e) => panic!("poll {at} of {polls}: {e:?}"),
+        }
+    }
+    assert!(stopped_late > 0, "no stop among the last of {polls} polls");
+}

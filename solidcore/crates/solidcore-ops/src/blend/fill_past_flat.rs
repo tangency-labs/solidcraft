@@ -13,19 +13,48 @@ use crate::boolean::boolean_with;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, PointClass, Result};
 
+/// The fills a blend's chamfers lack, and the copy of its body that the chamfers and the fills
+/// are made on: a stop at any point of either leaves the body as it came in.
+pub(super) struct Planned {
+    /// The copy.
+    pub(super) body: Body,
+    /// The caller's order on the copy, where it gave one.
+    pub(super) order: Option<crate::Order>,
+    /// The fills, at least one.
+    pub(super) fills: Vec<FillPastFlat>,
+    /// How often the body had been open to change when it was copied.
+    seen: u64,
+}
+
+impl Planned {
+    /// Puts the copy, chamfered, in the place of `body`, the one it was made of.
+    ///
+    /// # Errors
+    /// [`Error::ChangedMeanwhile`], `body` untouched, where another call changed it meanwhile.
+    pub(super) fn install(&self, body: &Body) -> Result<()> {
+        if body.take_from_unchanged(&self.body, self.seen) {
+            Ok(())
+        } else {
+            Err(Error::ChangedMeanwhile)
+        }
+    }
+}
+
 /// The fills the equal chamfers of `body`'s edges `edges` (through `order`, or the body's own
-/// edge order) lack past earlier flats, `sizes` one distance for all or one an edge. None for
-/// arguments the chamfer refuses (the refusal is its own), and none where the plan fails (the
-/// chamfers stay as they are made). `body` is unchanged.
+/// edge order) lack past earlier flats, `sizes` one distance for all or one an edge. `None` where
+/// there is none, for arguments the chamfer refuses (the refusal is its own), and where the plan
+/// fails, what it failed with forgotten: the planner asks more of the edges than a chamfer does
+/// (that each bounds material, which a sheet's do not), so its failure refuses nothing and the
+/// chamfers stay as they are made. `body` is unchanged.
 ///
 /// # Errors
-/// A stop.
+/// A stop; [`Error::ChangedMeanwhile`] where another call changed `body` meanwhile.
 pub(super) fn plan(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
     sizes: &[f64],
-) -> Result<Vec<FillPastFlat>> {
+) -> Result<Option<Planned>> {
     let each: Vec<f64> = match sizes {
         &[one] => vec![one; edges.len()],
         each => each.to_vec(),
@@ -34,31 +63,44 @@ pub(super) fn plan(
         || each.len() != edges.len()
         || !each.iter().all(|d| d.is_finite() && *d > 0.0)
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
+    let failed = crate::session::failed_so_far();
     match plan_on_copy(body, order, edges, &each) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(Vec::new()),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::failure_back(failed);
+            Ok(None)
+        }
         planned => planned,
     }
 }
 
-/// [`plan`] on a copy of `body`, `each` the distance of each edge.
+/// `body` copied, with `order` on the copy and how often the body had been open to change.
+fn copied(body: &Body, order: Option<&crate::Order>) -> Result<(Body, Option<crate::Order>, u64)> {
+    Ok(match order {
+        Some(o) => {
+            let (copy, order, seen) = body.copy_counted_with_order(o)?;
+            (copy, Some(order), seen)
+        }
+        None => {
+            let (copy, seen) = body.copy_counted()?;
+            (copy, None, seen)
+        }
+    })
+}
+
+/// [`plan`] on a copy of `body`, `each` the distance of each edge. Where it finds a fill, the
+/// chamfers get a copy of their own: planning may have built trims on the first.
 fn plan_on_copy(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
     each: &[f64],
-) -> Result<Vec<FillPastFlat>> {
-    let (copy, order) = match order {
-        Some(o) => {
-            let (copy, order) = body.copy_with_order(o)?;
-            (copy, Some(order))
-        }
-        None => (body.copy()?, None),
-    };
-    let planned = with_body("blend_fill_past_flat", &copy, |k, b| {
-        let all = order
+) -> Result<Option<Planned>> {
+    let (copy, copy_order, planned_on) = copied(body, order)?;
+    let fills = with_body("blend_fill_past_flat", &copy, |k, b| {
+        let all = copy_order
             .as_ref()
             .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| all.get(i).copied()).collect();
@@ -66,12 +108,26 @@ fn plan_on_copy(
             Some(picked) => kernel::plan(k, b, &picked, each).map(Some),
             None => Ok(None),
         }
-    })?;
-    Ok(planned.unwrap_or_default())
+    })?
+    .unwrap_or_default();
+    if fills.is_empty() {
+        return Ok(None);
+    }
+    let (copy, copy_order, seen) = copied(body, order)?;
+    if seen != planned_on {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Planned {
+        body: copy,
+        order: copy_order,
+        fills,
+        seen,
+    }))
 }
 
 /// The chamfered `body` with each of `fills` joined on, and `blended` with its faces' indices on
-/// the result. `None`, `body` untouched, where a fill does not lie as planned (against the floor
+/// the result, with those of a fill's own faces that carry a chamfer on and are not one with it
+/// after the join. `None`, `body` untouched, where a fill does not lie as planned (against the floor
 /// and the earlier flat's plane, open air between them) or its join makes or loses a solid.
 ///
 /// # Errors
@@ -102,6 +158,17 @@ pub(super) fn join(
     tag_step_end_faces(&out, &blended.made)?;
     for fill in fills {
         let piece = make_tetrahedron(fill.corners.map(a3))?;
+        let on_chamfers = with_body("blend_fill_past_flat", &piece, |_, b| {
+            let on = kernel::on_chamfers(b, fill)?;
+            let faces = b.face_list().iter().enumerate();
+            Ok(Ok::<_, Error>(
+                faces
+                    .filter(|(_, f)| on.contains(f))
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>(),
+            ))
+        })??;
+        tag_step_end_faces(&piece, &on_chamfers)?;
         let Some(joined) = boolean_with(out, piece, BooleanOp::Union, options.contract)? else {
             return Ok(None);
         };
