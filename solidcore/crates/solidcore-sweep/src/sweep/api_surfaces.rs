@@ -275,9 +275,7 @@ pub fn create_loft_primitive(
     for net in &nets {
         refuse_crossing_walls(k, net, &nets, near)?;
     }
-    for &face in &skin.side_faces {
-        crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &skin.brep, face)?;
-    }
+    refuse_folded_wall(k, &skin)?;
     Ok(skin)
 }
 
@@ -577,10 +575,22 @@ fn skin_primitive(
     )?;
     // Not upstream: the flat side walls are their planes (WR-782).
     crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
-    for &face in &skin.side_faces {
-        crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &skin.brep, face)?;
-    }
+    refuse_folded_wall(k, &skin)?;
     Ok(skin)
+}
+
+/// Refuses a skin whose only side wall folds or crosses itself (#33629). A wall with others beside
+/// it is left to [`refuse_crossing_walls`]: a step whose corner moves past the wall below it turns
+/// its edge round, so that wall folds, though the outline never crosses itself.
+///
+/// # Errors
+///
+/// Those of [`crate::sweep::skin_flat_walls::check_skin_face_unfolded`].
+fn refuse_folded_wall(k: &Kernel, skin: &SkinPrimitive) -> Result<()> {
+    match skin.side_faces.as_slice() {
+        &[face] => crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &skin.brep, face),
+        _ => Ok(()),
+    }
 }
 
 /// [`skin_primitive`] with every side wall still the B-spline it is made as.
