@@ -540,6 +540,56 @@ fn many_tolerances_on_one_feature_with_many_links_each_read_on_its_face() {
     assert!(read.pmi.tolerances.iter().filter(|t| t.name.starts_with('N')).all(|t| t.items == *first), "each on the face of datum A");
 }
 
+/// Many targets, features, sizes and tolerances can share one datum, so a line has the start of its
+/// letters only, and a datum with more letters than that is listed and not read: a small file could
+/// fill the memory otherwise (Codex on #38945).
+#[test]
+fn a_datum_with_letters_without_end_is_listed_by_their_start() {
+    let datum = "#216=DATUM('A','',#17,.F.,'A');";
+    let most = "L".repeat(NAME_LEN);
+    let read = edited(&[(datum, &format!("#216=DATUM('A','',#17,.F.,'{most}');"))]);
+    assert_eq!(read.not_read, Vec::<String>::new());
+    assert_eq!(read.pmi.datums[0].label, most, "read as the file has it");
+    assert_eq!(read.pmi.tolerances[1].datums[0].label, most);
+
+    let letters = "L".repeat(1_000);
+    let records = [
+        "#300=PLACED_DATUM_TARGET_FEATURE('T','point',#17,.T.,'1');",
+        "#301=SHAPE_ASPECT_RELATIONSHIP('','',#300,#216);",
+        "#302=PLACED_DATUM_TARGET_FEATURE('T','point',#17,.T.,'2');",
+        "#303=SHAPE_ASPECT_RELATIONSHIP('','',#302,#216);",
+        &format!("#304=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#304,'{letters}');"),
+        "#305=SHAPE_ASPECT_RELATIONSHIP('','',#304,#216);",
+        "#306=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#306,'diameter');",
+        "#307=SHAPE_ASPECT_RELATIONSHIP('','',#306,#216);",
+        "#308=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#306,#211,#208);",
+        "#309=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#306,#310);",
+        "#310=SHAPE_DIMENSION_REPRESENTATION('',(#311),#9);",
+        "#311=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(8.),#5)REPRESENTATION_ITEM('nominal value'));",
+        &format!("#312=FLATNESS_TOLERANCE('{letters}','',#224,#300);"),
+        END,
+    ];
+    let read = edited(&[(datum, &format!("#216=DATUM('A','',#17,.F.,'{letters}');")), (END, &records.join("\n"))]);
+    let start = &letters[..NAME_LEN];
+    assert_eq!(
+        read.not_read,
+        [
+            format!("datum {start} (#214): its letters are too long to read"),
+            format!("datum target {start}1 (#300): datum targets are not brought in yet"),
+            format!("datum target {start}2 (#302): datum targets are not brought in yet"),
+            format!("dimension #304 (datum {start}): a size named `{start}` (diameter and radius are read)"),
+            format!("datum {start} (#306): its letters are too long to read"),
+            format!("tolerance `F2` (#231): it names datum {start}: its letters are too long to read"),
+            format!("tolerance `F3` (#238): it names datum {start}: its letters are too long to read"),
+            format!("tolerance `F4` (#246): it names datum {start}: its letters are too long to read"),
+            format!("tolerance `{start}` (#312): #300 names no face, edge or vertex"),
+        ]
+    );
+    assert_eq!(read.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(read.pmi.dimensions.iter().map(|d| (d.value, d.datum.as_deref())).collect::<Vec<_>>(), [(8.0, None)]);
+    assert_eq!(tolerance_names(&read), ["F1"]);
+}
+
 /// #38934: a file whose PMI is only drawn says how much there is, whether callouts hold the
 /// drawings or, as older files have it, the drawings stand alone.
 #[test]

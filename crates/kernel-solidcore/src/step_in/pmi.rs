@@ -58,7 +58,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         }
     }
     for t in by_id.tolerances {
-        let what = format!("tolerance `{}`", t.name);
+        let what = format!("tolerance `{}`", clip(&t.name));
         if let Some(items) = map(&t.items, &what, &mut not_read) {
             pmi.tolerances.push(PmiTolerance { items, ..t });
         }
@@ -252,7 +252,6 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
     let mut not_read = Vec::new();
     let mut pmi = StepPmi::default();
     let named = |kind: &'static str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e));
-    let str_at = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_str).unwrap_or("").to_owned();
     let ref_at = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_ref_id);
     // Each shape aspect's items, in the order their usages were written.
     let mut usages: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -298,40 +297,45 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
                 Some("ADVANCED_FACE") => Ok(PmiItem::Face(PmiFace { body: 0, face: *id as usize })),
                 Some("EDGE_CURVE") => Ok(PmiItem::Edge(PmiEdge { body: 0, edge: *id as usize })),
                 Some("VERTEX_POINT") => Ok(PmiItem::Vertex(PmiVertex { body: 0, vertex: *id as usize })),
-                other => Err(format!("#{id} is a {} (not a face, edge or vertex)", other.unwrap_or("missing entity"))),
+                other => Err(format!("#{id} is a {} (not a face, edge or vertex)", clip(other.unwrap_or("missing entity")))),
             })
             .collect()
     };
 
-    let datum_label = |feature: u64| -> Option<String> {
-        related.get(&feature)?.iter().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM").map(|e| str_at(e, 4)))
-    };
+    let datum_of = |feature: u64| related.get(&feature).into_iter().flatten().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM"));
+    let datum_letters = |feature: u64| datum_of(feature).map(|d| d.params().get(4).and_then(Param::as_str).unwrap_or(""));
     for (id, f) in &ex.entities {
         // Alone or as one record of several (a datum feature that is also a group or a size). A
         // `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` alone is read with the dimensions.
         if !f.has("DATUM_FEATURE") {
             continue;
         }
-        let name = || f.record("SHAPE_ASPECT").unwrap_or(f.params()).first().and_then(Param::as_str).unwrap_or("").to_owned();
-        let label = datum_label(*id).unwrap_or_else(name);
+        let name = || f.record("SHAPE_ASPECT").unwrap_or(f.params()).first().and_then(Param::as_str).unwrap_or("");
+        let label = datum_letters(*id).unwrap_or_else(name);
         match items(*id) {
             _ if label.is_empty() => not_read.push(format!("datum feature #{id}: it has no datum letters")),
-            Ok(items) => pmi.datums.push(PmiDatum { label, items }),
+            _ if too_long(label) => not_read.push(format!("{}: {TOO_LONG}", record_words("datum", &clip(label), *id))),
+            Ok(items) => pmi.datums.push(PmiDatum { label: label.to_owned(), items }),
             Err(why) => not_read.push(format!("datum {label}: {why}")),
         }
     }
     for (id, t) in ex.entities.iter().filter(|(_, t)| is_datum_target(t)) {
         // The target's number: its own attribute, after the four every shape aspect has.
         let number = t.record("DATUM_TARGET").filter(|_| t.is_complex()).map_or(t.params().get(4), <[Param]>::first);
-        let target = datum_label(*id).unwrap_or_default() + number.and_then(Param::as_str).unwrap_or("");
+        let target = clip(datum_letters(*id).unwrap_or("")) + &clip(number.and_then(Param::as_str).unwrap_or(""));
         not_read.push(format!("{}: datum targets are not brought in yet", record_words("datum target", &target, *id)));
     }
 
     for (id, e) in ex.entities.iter().filter(|(_, e)| is_dimension(e)) {
-        let datum = e.records.iter().any(|r| r.name.ends_with("_WITH_DATUM_FEATURE")).then(|| datum_label(*id)).flatten();
-        let what = datum.as_ref().map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {label})"));
-        match dimension(ex, *id, e, &items, &related, datum) {
-            Ok(d) => pmi.dimensions.push(d),
+        let datum = e.records.iter().any(|r| r.name.ends_with("_WITH_DATUM_FEATURE")).then(|| datum_letters(*id)).flatten();
+        let what = datum.map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {})", clip(label)));
+        let long = datum.filter(|label| too_long(label));
+        match dimension(ex, *id, e, &items, &related, datum.filter(|_| long.is_none()).map(str::to_owned)) {
+            Ok(d) => {
+                // The size reads without the datum on it, which has a line of its own.
+                not_read.extend(long.map(|label| format!("{}: {TOO_LONG}", record_words("datum", &clip(label), *id))));
+                pmi.dimensions.push(d);
+            }
             Err(why) => not_read.push(format!("{what}: {why}")),
         }
     }
@@ -342,7 +346,7 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
             Ok(t) => pmi.tolerances.push(t),
             Err(why) => {
                 let name = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params()).first().and_then(Param::as_str).unwrap_or("");
-                let name = if name.is_empty() { String::new() } else { format!("`{name}`") };
+                let name = if name.is_empty() { String::new() } else { format!("`{}`", clip(name)) };
                 not_read.push(format!("{}: {why}", record_words("tolerance", &name, *id)));
             }
         }
@@ -592,9 +596,22 @@ fn modifiers(params: &[Param]) -> (Option<PmiMaterial>, Vec<String>) {
     (kept, lost)
 }
 
+/// The most characters of a name from the file in a message, and the most letters a datum is read
+/// with (SolidCraft's own have one or two).
+const NAME_LEN: usize = 60;
+
+/// Why a datum with more letters than [`NAME_LEN`] is left out. Many features, sizes and tolerances
+/// can share one datum and each keeps its letters, so a small file could fill the memory. Cut, two
+/// datums could become one.
+const TOO_LONG: &str = "its letters are too long to read";
+
+fn too_long(letters: &str) -> bool {
+    letters.chars().nth(NAME_LEN).is_some()
+}
+
 /// The start of a name from the file, for a message.
 fn clip(name: &str) -> String {
-    name.chars().take(60).collect()
+    name.chars().take(NAME_LEN).collect()
 }
 
 /// Why a tolerance with the conditions `lost` is left out.
@@ -696,7 +713,7 @@ fn dimension(
     let size_of = |name: Option<&str>| match name {
         Some("diameter") => Ok(PmiSize::Diameter),
         Some("radius") => Ok(PmiSize::Radius),
-        other => Err(format!("a size named `{}` (diameter and radius are read)", other.unwrap_or(""))),
+        other => Err(format!("a size named `{}` (diameter and radius are read)", clip(other.unwrap_or("")))),
     };
     let kind = if e.is_complex() { "" } else { e.name() };
     let measured = match kind {
@@ -720,7 +737,8 @@ fn dimension(
             } else if p.first().and_then(Param::as_str) == Some("linear distance") {
                 PmiMeasured::Distance { from, to }
             } else {
-                return Err(format!("a location named `{}` (linear distance is read)", p.first().and_then(Param::as_str).unwrap_or("")));
+                let name = clip(p.first().and_then(Param::as_str).unwrap_or(""));
+                return Err(format!("a location named `{name}` (linear distance is read)"));
             }
         }
         "ANGULAR_SIZE" => return Err("the angle of one feature is not read yet".into()),
@@ -778,7 +796,7 @@ fn dimension(
                 let word = |at: usize| range.params().get(at).and_then(Param::as_str).unwrap_or("").to_owned();
                 fit = Some(PmiFit { deviation: word(0), grade: word(2) });
             }
-            other => return Err(format!("a tolerance range {other}")),
+            other => return Err(format!("a tolerance range {}", clip(other))),
         }
     }
     Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum })
@@ -843,14 +861,15 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, items: &Items) ->
                 .and_then(|d| ex.get(d))
                 .filter(|d| d.name() == "DATUM")
                 .and_then(|d| d.params().get(4).and_then(Param::as_str))
-                .ok_or("a datum compartment of a common datum or no datum (one datum each is read)")?
-                .to_owned();
+                .ok_or("a datum compartment of a common datum or no datum (one datum each is read)")?;
+            if too_long(label) {
+                return Err(format!("it names datum {}: {TOO_LONG}", clip(label)));
+            }
             let (material, lost) = modifiers(c.params().get(5..).unwrap_or(&[]));
             if !lost.is_empty() {
-                let label = clip(&label);
                 return Err(cannot_keep(&lost.iter().map(|m| format!("{m} on datum {label}")).collect::<Vec<_>>()));
             }
-            datums.push(PmiDatumRef { label, material });
+            datums.push(PmiDatumRef { label: label.to_owned(), material });
         }
     }
     let name = gt.first().and_then(Param::as_str).unwrap_or("").to_owned();
