@@ -169,7 +169,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(n), Some(h), Some(pt)) = (&turns, &height, &pitch)
         && p.get("height_measure").and_then(Value::as_str).is_none_or(|m| matches!(m.to_ascii_lowercase().as_str(), "center_line" | "centre_line"))
         && let (Ok(n), Ok(h), Ok(pt)) = (
-            s.doc.eval(n, Kind::Unitless),
+            crate::cmd::features::typed_value(&s.doc, n, Kind::Unitless),
             built_length(s, &s.doc.with_design_unit(h, Kind::Length)),
             built_length(s, &s.doc.with_design_unit(pt, Kind::Length)),
         )
@@ -531,7 +531,7 @@ impl EmbossPlacement {
     fn place(&self, s: &Session, regions: Vec<cad_values::Region2>) -> Result<Vec<cad_values::Region2>> {
         let cmd = "solid.emboss";
         let now = |e: &Option<Expr>, kind: Kind| match e {
-            Some(e) => s.doc.eval(&s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
+            Some(e) => crate::cmd::features::typed_value(&s.doc, &s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
             None => Ok(0.0),
         };
         let shift = cad_values::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
