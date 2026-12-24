@@ -210,10 +210,11 @@ fn draft_fields(ui: &mut egui::Ui, doc: &Document, draft: &mut Draft, clicked: &
 /// One note.
 fn note_fields(ui: &mut egui::Ui, doc: &Document, note: &DesignNote, clicked: &mut Option<Act>) {
     if !note.request.is_empty() {
-        ui_kit::text(ui, &format!("“{}”", note.request), ui_kit::Text::Hint("design_note_request"));
+        ui_kit::text(ui, &format!("“{}”", note.request), ui_kit::Text::Note("design_note_request"));
     }
     if !note.text.is_empty() {
-        ui_kit::text(ui, &note.text, ui_kit::Text::Hint("design_note_text"));
+        // (a hint would show the same words again in a tooltip, over the features under it)
+        ui_kit::text(ui, &note.text, ui_kit::Text::Report("design_note_text", false));
     }
     for (label, ids) in
         [(tr!("ui.design_notes_added"), &note.added), (tr!("ui.design_notes_edited"), &note.edited), (tr!("ui.design_notes_about"), &note.about)]
