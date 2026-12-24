@@ -14291,7 +14291,8 @@ fn top_level_consumers_on_saved_component_pattern_copy_and_new_component_pattern
     );
     run(&mut s, "timeline.compute_all", json!({}));
     assert_no_timeline_errors(&s, "after new component pattern");
-    let fresh_mb = s.model.state().body("FreshPin_1").unwrap();
+    let st = s.model.state();
+    let fresh_mb = st.body("FreshPin_1").unwrap();
     assert_eq!(s.doc.model_body_component(fresh_mb), bracket_comp);
     assert!(!fresh_mb.transferred);
     assert_box_near(placed_body_box(&s, "FreshPin_1", &[occ1]), ([22.0, 0.0, 0.0], [28.0, 6.0, 10.0]), "occ1 FreshPin_1");
