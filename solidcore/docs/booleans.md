@@ -71,7 +71,10 @@ preparation and union tail. A union of two solids of the list, one with a ball's
 less volume than the larger of them lost material, and one the validity check fails does not show
 what it holds. Neither goes on to the next level (`Largest`, ops `Error::UnionHoldsLess`): a list of
 up to eight bodies is united one at a time in other orders, leaving out each pair that failed
-(`List::in_another_order`, at most 24 unions of two), and is refused where no order holds.
+(`List::in_another_order`, at most 24 unions of two). Where no order holds, the list is united level
+by level as it stands, and the result is kept only if it is valid and holds all the bodies and
+nothing else at the middles of an 8 by 8 by 8 grid over each body's box and its own
+(`List::in_levels_if_whole`). Otherwise the list is refused.
 
 **Out**, each with its own page:
 - Surface/surface intersection, its curves and their certification: [ssi.md](ssi.md).

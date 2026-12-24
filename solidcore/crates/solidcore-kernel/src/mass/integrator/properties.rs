@@ -2014,6 +2014,30 @@ pub fn falls_short(holds: f64, whole: f64, share: f64) -> bool {
     holds < whole * (1.0 - share)
 }
 
+/// The middles of the `n` by `n` by `n` equal cells of the exact box of `b`, which makes its
+/// missing trim curves.
+///
+/// # Errors
+/// Those of the box.
+pub fn box_grid(k: &Kernel, b: &mut Brep, n: u32) -> Result<Vec<Point3>> {
+    let bbox = qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
+    let (from, size) = (bbox.min(), bbox.size());
+    let at = |i: u32| (f64::from(i) + 0.5) / f64::from(n);
+    let mut points = Vec::new();
+    for x in 0..n {
+        for y in 0..n {
+            for z in 0..n {
+                points.push(Point3::new(
+                    from.x + size.x * at(x),
+                    from.y + size.y * at(y),
+                    from.z + size.z * at(z),
+                ));
+            }
+        }
+    }
+    Ok(points)
+}
+
 /// Refuses a body with a region the kernel is unsure of ([`region_material`]): the guard
 /// of every measure that must not read `UNSURE` as void, in front of the API's
 /// computations (the estimated mass properties; ops' volume and orientation test).

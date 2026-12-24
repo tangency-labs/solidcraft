@@ -8101,8 +8101,8 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
 
 /// #38366: four quarters of a ball of radius 3, two of them cut from a ball turned about x, all
 /// turned about y. They fill the ball, 36 pi, and the join has always built it. Two of them
-/// joined on the way can come back holding less than one, and the list is then to be joined in
-/// another order, not refused.
+/// joined on the way can come back as a body that shows nothing of what it holds, in every order.
+/// The whole join is then to be kept, as it holds all four, not refused.
 #[test]
 fn four_quarters_of_a_ball_join_to_the_whole_ball() {
     let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_quarters_join.json")).unwrap();

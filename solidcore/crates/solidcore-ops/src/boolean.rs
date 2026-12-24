@@ -29,7 +29,9 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::{brep_volume_default, falls_short, no_unsure_region};
+use solidcore::mass::integrator::properties::{
+    box_grid, brep_volume_default, falls_short, no_unsure_region,
+};
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -1085,7 +1087,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
         let mut again = Vec::new();
-        if expect.solid() && breps.len() <= REORDERED_BODIES && breps.iter().any(has_ball_face) {
+        if expect.solid() && breps.iter().any(has_ball_face) {
             for b in &breps {
                 again.push(brep_copy(k, b)?);
             }
@@ -1097,28 +1099,19 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
             booleans: &booleans,
         };
         let mut refused = None;
-        let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
-            let level = crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                union_step(wk, a, b, expect.solid(), &booleans)
-            })?;
-            // (`why` ends this order: the kernel's error only carries that out)
-            level
-                .into_iter()
-                .collect::<Result<Vec<_>>>()
-                .map_err(|why| {
-                    refused = Some(why);
-                    SolidError::port_invariant(
-                        "union_all",
-                        "a union of two holds less than one of them",
-                    )
-                })
-        });
+        let united = list.in_levels(k, breps, expect.solid(), &mut refused);
         let done = if let Some(why) = refused {
             // the union of solids is the same set in whichever order it is made
             let mut unions = REORDERED_UNIONS;
             let bodies: Vec<&Brep> = again.iter().collect();
-            list.in_another_order(k, None, &bodies, &mut unions)?
-                .unwrap_or(Done::Refused(why))
+            let mut done = None;
+            if bodies.len() <= REORDERED_BODIES {
+                done = list.in_another_order(k, None, &bodies, &mut unions)?;
+            }
+            if done.is_none() {
+                done = list.in_levels_if_whole(k, &bodies)?;
+            }
+            done.unwrap_or(Done::Refused(why))
         } else {
             match united? {
                 Some(r) => list.finished(k, r)?,
@@ -1149,6 +1142,56 @@ struct List<'a> {
 }
 
 impl List<'_> {
+    /// The union of `breps` level by level. With `checked`, a union of two that loses material
+    /// ([`Largest`]) ends it, and `refused` says why.
+    fn in_levels(
+        &self,
+        k: &mut Kernel,
+        breps: Vec<Brep>,
+        checked: bool,
+        refused: &mut Option<Error>,
+    ) -> KernelResult<Option<Brep>> {
+        sm::union_all_breps_with(k, breps, |kernel, pairs| {
+            let level = crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
+                union_step(wk, a, b, checked, self.booleans)
+            })?;
+            // (`refused` ends this order: the kernel's error only carries that out)
+            level
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .map_err(|why| {
+                    *refused = Some(why);
+                    SolidError::port_invariant(
+                        "union_all",
+                        "a union of two holds less than one of them",
+                    )
+                })
+        })
+    }
+
+    /// The union of `bodies` level by level whatever its unions of two hold, `None` unless the
+    /// result stands and is shown to be that of all of them ([`holds_all`]). A union of two on the
+    /// way can come back as a body that says nothing of what it holds, and the next one still
+    /// put it right: four quarters of a ball, two of them turned (tangency-labs/solidcraft#38366).
+    fn in_levels_if_whole(&self, k: &mut Kernel, bodies: &[&Brep]) -> KernelResult<Option<Done>> {
+        let mut breps = Vec::new();
+        for b in bodies {
+            breps.push(brep_copy(k, b)?);
+        }
+        let done = match self.in_levels(k, breps, false, &mut None) {
+            Ok(Some(united)) => self.finished(k, united),
+            Ok(None) => return Ok(None),
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(Done::Body(union, outward)) if holds_all(k, &union, bodies)? => {
+                Ok(Some(Done::Body(union, outward)))
+            }
+            Err(e) if stopped(&e) => Err(e),
+            _ => Ok(None),
+        }
+    }
+
     /// `r`, the union of the whole list, under its contract.
     fn finished(&self, k: &mut Kernel, mut r: Brep) -> KernelResult<Done> {
         // a pairwise boolean can build geometry the check refuses (#26689), which the
@@ -1216,6 +1259,63 @@ impl List<'_> {
         }
         Ok(None)
     }
+}
+
+/// How many cells each side of a body's box is divided into for [`holds_all`].
+const GRID: u32 = 8;
+
+/// Whether `union` is the union of `pieces`, as far as points tell: of the middles of the cells of
+/// each body's box, none inside a piece lies outside `union`, none inside `union` lies outside
+/// every piece, and in every piece one at least is found inside both. It is asked only of a
+/// union that would be refused otherwise, so a point missed can keep no more than was built before.
+fn holds_all(k: &mut Kernel, union: &Brep, pieces: &[&Brep]) -> KernelResult<bool> {
+    for piece in pieces {
+        let points = grid_of(k, piece)?;
+        let kept = materials(k, union, &points);
+        let mut found = false;
+        for (own, kept) in materials(k, piece, &points).into_iter().zip(kept) {
+            if own == Some(true) {
+                if kept == Some(false) {
+                    return Ok(false);
+                }
+                found = found || kept == Some(true);
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    let points = grid_of(k, union)?;
+    let mut extra: Vec<bool> = materials(k, union, &points)
+        .into_iter()
+        .map(|m| m == Some(true))
+        .collect();
+    for piece in pieces {
+        for (extra, own) in extra.iter_mut().zip(materials(k, piece, &points)) {
+            *extra = *extra && own == Some(false);
+        }
+    }
+    Ok(!extra.contains(&true))
+}
+
+/// The points of [`box_grid`] of `b`, each with the body's zone tolerance.
+fn grid_of(k: &mut Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut copy = brep_copy(k, b)?;
+    let points = box_grid(k, &mut copy, GRID)?;
+    Ok(points.into_iter().map(|p| ([p.x, p.y, p.z], tol)).collect())
+}
+
+/// Whether each of `points` lies in material of `b`: `None` on its boundary, and where the kernel
+/// does not say.
+fn materials(k: &Kernel, b: &Brep, points: &[([f64; 3], f64)]) -> Vec<Option<bool>> {
+    locate_points_with_tolerances(k, b, points)
+        .into_iter()
+        .map(|l| match l {
+            Ok(Located::InRegion { material, .. }) => material,
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether `e` ends the work, rather than answering for the bodies.
