@@ -3043,3 +3043,33 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
         assert!((exact_volume(&s) - want).abs() < 0.01, "{} vs {want}", exact_volume(&s));
     }
 }
+
+/// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
+/// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
+/// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the
+/// 0.70.0 release, in three pieces: it opens as saved, says that it came out differently, and Undo
+/// shows it with its bend.
+#[test]
+fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
+    let mut s = bend_of(1.0, 0.33, 10.0);
+    let hole = |x: f64, r: f64| json!({"radius": r, "height": 51, "base": [x, 3.441, -10], "axis": "Z", "operation": "cut"});
+    run(&mut s, "solid.cylinder", hole(30.0, 2.19));
+    let one = exact_volume(&s);
+    let rebuilt = match s.execute("solid.cylinder", &hole(34.945, 2.76)) {
+        Ok(_) => 8319.935,
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            one
+        }
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-loses-a-bend-0.70.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 6751.0534;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
+}
