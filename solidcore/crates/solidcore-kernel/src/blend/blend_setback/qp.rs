@@ -219,8 +219,7 @@ fn dual_start(gm: &[f64], g: &[f64], n: usize) -> Result<Option<DualState>> {
 }
 
 /// `sm_SbDualQP`'s steps from `st`, over the rows `C y >= b` (`C` `m x n`, row-major); `rounding`
-/// takes a row as violated only past its own rounding bound ([`violation`]). `parts`: what the rows
-/// are made of, where known: the same rows are picked, with fewer of them summed.
+/// takes a row as violated only past its own rounding bound ([`violation`]).
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // the fork's one function
 fn dual_run(
     st: &mut DualState,
@@ -230,7 +229,6 @@ fn dual_run(
     m: usize,
     tol: f64,
     rounding: bool,
-    parts: Option<&Parts>,
     steps: &mut usize,
 ) -> Result<QpOutcome> {
     let DualState {
@@ -262,27 +260,36 @@ fn dual_run(
         *b = 0.0;
         (cs, sn)
     };
-    // the rows a scan sums: all of them, or those `parts` leaves
-    let mut left: Vec<usize> = (0..m).collect();
+    let all: Vec<usize> = (0..m).collect();
+    // the most violated rows of the last scan of all, and its least value
+    let (mut near, mut last) = (Vec::new(), 0.0);
+    let short = rounding && m > 2 * SHORTLIST;
     let max_steps = 50 * (m + n) + 1000;
     for _ in 0..max_steps {
         if super::attempt_stopped() {
             return Err(super::attempt_stop_error());
         }
         *steps = steps.saturating_add(1);
-        if let Some(parts) = parts {
-            parts.can_be_worst(b, y, n, tol, &mut left)?;
-        }
         let mut p = m;
-        let mut worst = -tol;
-        for four in left.chunks(LANES) {
-            let values = scan_rows(cm, b, y, four, n, rounding)?;
-            for (&i, &s) in four.iter().zip(&values) {
-                if s < worst {
-                    worst = s;
-                    p = i;
-                }
+        if short {
+            // the shortlist's worst, while it is not far less violated than the worst of all was
+            let mut worst = -tol;
+            pick(cm, b, y, n, rounding, &near, &mut worst, &mut p, |_, _| {})?;
+            if !(worst < FAR_LESS * last) {
+                p = m;
             }
+        }
+        if p == m {
+            let mut violated = Vec::new();
+            let mut worst = -tol;
+            pick(cm, b, y, n, rounding, &all, &mut worst, &mut p, |s, i| {
+                if short && s < -tol {
+                    violated.push((s, i));
+                }
+            })?;
+            last = worst;
+            near.clear();
+            near.extend(first_violated(violated, SHORTLIST).iter().map(|v| v.1));
         }
         if p == m {
             return Ok(QpOutcome::Solved(y.clone()));
@@ -433,7 +440,48 @@ pub(super) fn dual_qp(
     let Some(mut st) = dual_start(gm, g, n)? else {
         return Ok(QpOutcome::NotDefinite);
     };
-    dual_run(&mut st, cm, b, n, m, tol, rounding, None, &mut 0)
+    dual_run(&mut st, cm, b, n, m, tol, rounding, &mut 0)
+}
+
+/// How many of the most violated rows a scan of all of them leaves for the next steps to pick
+/// from, beside a curved face, where there are more than twice as many.
+///
+/// A corner there can hold tens of thousands of rows, and a step moves `y` by one of them: a scan
+/// of all before every step was nearly all of the time. Any violated row is a right one to add
+/// (the method ends at the programme's one solution, or proves there is none, whichever it
+/// takes), and `y` is only given back after a scan of all rows finds none violated. The order
+/// the rows join in is not a full scan's, so the solution's last digits are not either.
+const SHORTLIST: usize = 1024;
+
+/// The share of the last full scan's worst violation below which the shortlist's worst is not
+/// picked and all rows are scanned again: a step for a row hardly violated is nearly wasted.
+const FAR_LESS: f64 = 0.1;
+
+/// The first row of `of` with the least value under `worst` into `p`, and its value into `worst`;
+/// each row's value is told to `seen`.
+#[allow(clippy::too_many_arguments)] // the programme, the rows and the pick so far
+fn pick(
+    cm: &[f64],
+    b: &[f64],
+    y: &[f64],
+    n: usize,
+    rounding: bool,
+    of: &[usize],
+    worst: &mut f64,
+    p: &mut usize,
+    mut seen: impl FnMut(f64, usize),
+) -> Result<()> {
+    for four in of.chunks(LANES) {
+        let values = scan_rows(cm, b, y, four, n, rounding)?;
+        for (&i, &s) in four.iter().zip(&values) {
+            seen(s, i);
+            if s < *worst {
+                *worst = s;
+                *p = i;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The rows a scan sums side by side ([`scan_rows`]).
@@ -500,116 +548,6 @@ fn scan_rows(
     Ok(out)
 }
 
-/// How a row is made: the sum of three vectors its group shares, each times the row's own weight.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Made {
-    /// The group, as its [`QpRows`] numbers it.
-    pub group: usize,
-    pub weights: [f64; 3],
-}
-
-/// The working set's rows by the vectors they are made of. Many rows share the same three, so
-/// the three products of each group with `y` give every row's value to within a proven error, for
-/// a fraction of the work of summing the rows; only those that can be the most violated by that
-/// are then summed.
-#[derive(Default)]
-struct Parts {
-    /// Each group's index in `vectors`, by its number.
-    at: std::collections::BTreeMap<usize, usize>,
-    /// Three vectors of `n` a group, one after the other.
-    vectors: Vec<f64>,
-    rows: Vec<Option<Made>>,
-}
-
-impl Parts {
-    /// The next row of the working set.
-    fn push(&mut self, rows: &impl QpRows, made: Option<Made>) -> Result<()> {
-        let made = match made {
-            Some(Made { group, weights }) => {
-                let next = self.at.len();
-                let index = *self.at.entry(group).or_insert(next);
-                if index == next {
-                    rows.vectors(group, &mut self.vectors)?;
-                }
-                Some(Made {
-                    group: index,
-                    weights,
-                })
-            }
-            None => None,
-        };
-        self.rows.push(made);
-        Ok(())
-    }
-
-    /// The rows, in order, that can have the least value under `-tol` at `y`, into `left`.
-    ///
-    /// A row's value `s` as [`scan_rows`] sums it is `c . y - b` to within `(2 n + 3) eps A`,
-    /// `A = sum_f |c_f y_f| + |b|` (the sum's rounding, and with `rounding` the bound added to
-    /// it). Its estimate here is `sum_k w_k (v_k . y) - b`, each `v_k . y` to within
-    /// `n eps |v_k| . |y|`, and `c_f` is `sum_k w_k v_kf` to within `8 eps sum_k |w_k v_kf|`
-    /// (its three products, two sums and the scaling, in the row and in `w`). So the two differ by
-    /// less than `(3 n + 20) eps B`, `B = sum_k |w_k| (|v_k| . |y|) + |b| >= A` to rounding; four
-    /// times `(n + 16)` leaves room for `B`'s own. Numbers too small to hold add far less than
-    /// the `1e-150` parts ([`QpRows::row_made`] gives no weights where a row's are extreme). A
-    /// row whose estimate is no number is left in, as is one not known to be made of vectors.
-    fn can_be_worst(
-        &self,
-        b: &[f64],
-        y: &[f64],
-        n: usize,
-        tol: f64,
-        left: &mut Vec<usize>,
-    ) -> Result<()> {
-        let y_size = y.iter().fold(0.0, |s, v| s + v.abs());
-        let slop = 4.0 * (n + 16) as f64 * f64::EPSILON;
-        let tiny = 1.0e-150 * (1.0 + y_size);
-        let mut products = Vec::with_capacity(self.at.len());
-        for three in self.vectors.chunks_exact((3 * n).max(1)) {
-            let (v0, rest) = three.split_at_checked(n).ok_or_else(past_table)?;
-            let (v1, v2) = rest.split_at_checked(n).ok_or_else(past_table)?;
-            let (mut sum, mut size) = ([0.0; 3], [0.0; 3]);
-            for (((&x0, &x1), &x2), &yf) in v0.iter().zip(v1).zip(v2).zip(y) {
-                let t = [x0 * yf, x1 * yf, x2 * yf];
-                for ((s, z), tk) in sum.iter_mut().zip(size.iter_mut()).zip(t) {
-                    *s += tk;
-                    *z += tk.abs();
-                }
-            }
-            products.push((sum, size));
-        }
-        let mut limit = -tol;
-        let mut least = Vec::with_capacity(self.rows.len());
-        for (row, &bi) in self.rows.iter().zip(b) {
-            let Some(Made { group, weights }) = *row else {
-                least.push(f64::NEG_INFINITY);
-                continue;
-            };
-            let (sum, size) = el(&products, group)?;
-            let (mut value, mut bound) = (-bi, bi.abs());
-            for ((w, s), z) in weights.iter().zip(sum).zip(size) {
-                value += w * s;
-                bound += w.abs() * z;
-            }
-            let err = slop * bound + tiny;
-            let (lo, hi) = (value - err, value + err);
-            if hi.is_finite() {
-                limit = smin(limit, hi);
-            }
-            least.push(lo);
-        }
-        left.clear();
-        for (i, &lo) in least.iter().enumerate() {
-            // (not `<=`: an estimate that is no number leaves its row in)
-            let above = lo > limit;
-            if !above {
-                left.push(i);
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Row `i`'s slack `C_i y - b_i` past its own rounding bound: the slack plus
 /// `(n + 1) eps (sum_k |C_ik y_k| + |b_i|)`, the bound of its dot product's rounding. Negative
 /// only where the row is violated by more than its rounding can account for.
@@ -644,18 +582,6 @@ pub(super) trait QpRows {
     /// `None` denotes a skipped slot; its scratch contents are unspecified. A present
     /// row has exactly as many coefficients as the programme has unknowns.
     fn row(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<f64>>;
-
-    /// [`QpRows::row`], and what the row is made of where that is known and its weights are of
-    /// ordinary size: the coefficients are then the group's three vectors
-    /// ([`QpRows::vectors`]) times the weights, summed, to within `8 eps` of their terms' sizes.
-    fn row_made(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<(f64, Option<Made>)>> {
-        Ok(self.row(slot, scratch)?.map(|b| (b, None)))
-    }
-
-    /// Append group `group`'s three vectors, one after the other.
-    fn vectors(&self, _group: usize, _out: &mut Vec<f64>) -> Result<()> {
-        Err(past_table())
-    }
 
     /// The first `most` of [`QpRows::violated`] in the order of slack, then slot.
     fn most_violated(
@@ -852,7 +778,6 @@ fn dual_qp_source_inner(
     let mut sc: Vec<f64> = Vec::new();
     let mut sb: Vec<f64> = Vec::new();
     let mut row = Vec::new();
-    let mut parts = Parts::default();
     // A planar programme continues its dual state over each block of rows to choose the next
     // block, as the curved one does; its answer (and a verdict of no solution) comes from a
     // fresh start on the rows taken, as solving each block afresh gives it. The continued
@@ -863,18 +788,7 @@ fn dual_qp_source_inner(
     for _ in 0..200 {
         let mut violated = rows.most_violated(&y, tol, &taken, native, BLOCK)?;
         if violated.is_empty() && !native && !fresh {
-            match fresh_run(
-                gm,
-                g,
-                &sc,
-                &sb,
-                n,
-                set.len(),
-                tol,
-                &parts,
-                &mut state,
-                stats,
-            )? {
+            match fresh_run(gm, g, &sc, &sb, n, set.len(), tol, &mut state, stats)? {
                 // the same bits: the scan just made is the one the fresh answer's would be
                 QpOutcome::Solved(next) if same_bits(&next, &y) => {}
                 QpOutcome::Solved(next) => {
@@ -891,8 +805,7 @@ fn dual_qp_source_inner(
         for &(_, i) in &violated {
             *el_mut(&mut taken, i)? = true;
             set.push(i);
-            let (b, made) = rows.row_made(i, &mut row)?.ok_or_else(past_table)?;
-            parts.push(rows, made)?;
+            let b = rows.row(i, &mut row)?.ok_or_else(past_table)?;
             if row.len() != n {
                 return Err(past_table());
             }
@@ -910,7 +823,6 @@ fn dual_qp_source_inner(
             set.len(),
             tol,
             native,
-            Some(&parts),
             &mut stats.steps,
         )?;
         // the first block's run, from the start, is a fresh start's on its rows
@@ -918,18 +830,7 @@ fn dual_qp_source_inner(
         match outcome {
             QpOutcome::Solved(next) => y = next,
             other if native || fresh => return Ok(other),
-            _ => match fresh_run(
-                gm,
-                g,
-                &sc,
-                &sb,
-                n,
-                set.len(),
-                tol,
-                &parts,
-                &mut state,
-                stats,
-            )? {
+            _ => match fresh_run(gm, g, &sc, &sb, n, set.len(), tol, &mut state, stats)? {
                 QpOutcome::Solved(next) => {
                     y = next;
                     fresh = true;
@@ -957,7 +858,6 @@ fn fresh_run(
     n: usize,
     m: usize,
     tol: f64,
-    parts: &Parts,
     state: &mut DualState,
     stats: &mut QpStats,
 ) -> Result<QpOutcome> {
@@ -965,17 +865,7 @@ fn fresh_run(
         return Ok(QpOutcome::NotDefinite);
     };
     *state = start;
-    dual_run(
-        state,
-        cm,
-        b,
-        n,
-        m,
-        tol,
-        false,
-        Some(parts),
-        &mut stats.steps,
-    )
+    dual_run(state, cm, b, n, m, tol, false, &mut stats.steps)
 }
 
 #[cfg(test)]

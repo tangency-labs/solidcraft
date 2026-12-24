@@ -14,7 +14,7 @@
 //! certificate ([`super::certify::certified_convex`]).
 
 use super::certify::{affine_fundamentals, t_make, t_nonneg, t_pieces, t_scale, AffinePatch};
-use super::qp::{first_violated, Made, QpRows};
+use super::qp::{first_violated, QpRows};
 use super::{el, el_mut, el_ref, past_table, smax, smin, tensor_elevate, Tensor};
 use crate::error::Result;
 use crate::geom::vector3d::sqrt;
@@ -116,14 +116,6 @@ impl SectorPatch {
             .and_then(|n| n.checked_add(start))
             .ok_or_else(past_table)?;
         self.pcf.get(start..end).ok_or_else(past_table)
-    }
-
-    /// How many piece coefficients it has: each one's rows share their three free runs.
-    fn groups(&self) -> Result<usize> {
-        el_ref(&self.pc0, 0)?
-            .len()
-            .checked_mul(self.coefficients)
-            .ok_or_else(past_table)
     }
 
     /// Coefficient `i` of affine piece `piece` of curvature component `k`, for each of the
@@ -375,14 +367,6 @@ fn every_direction(
         - inside;
     let big = (inside.abs() + magnitude[0] + magnitude[1] + magnitude[2]) * (1.0 + 1.0e-12);
     (lo > 0.0 && turn > -1.0 && low.is_finite() && big.is_finite()).then_some((low, big))
-}
-
-/// A sector row as built: its right-hand side, the largest free coefficient it was divided by and
-/// what it is made of ([`QpRows::row_made`]).
-struct Built {
-    b: f64,
-    size: f64,
-    made: Option<Made>,
 }
 
 impl SectorRows {
@@ -651,11 +635,11 @@ impl SectorRows {
         native: bool,
         scratch: &mut Vec<f64>,
     ) -> Result<(f64, f64)> {
-        let Some(built) = self.build(slot, scratch)? else {
+        let Some((b, largest)) = self.build(slot, scratch)? else {
             return Ok((f64::INFINITY, 0.0));
         };
-        let mut slack = -built.b;
-        let mut size = built.b.abs();
+        let mut slack = -b;
+        let mut size = b.abs();
         for (&c, &yf) in scratch.iter().zip(y) {
             let term = c * yf;
             slack += term;
@@ -666,22 +650,17 @@ impl SectorRows {
         if native {
             slack += (y.len() + 1) as f64 * f64::EPSILON * size;
         }
-        Ok((slack, built.size))
+        Ok((slack, largest))
     }
 
-    /// Slot `slot`'s row, its coefficients into `scratch`.
-    fn build(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<Built>> {
-        // the patch, and the piece coefficients of the patches before it
-        let mut before = 0_usize;
-        let mut found = None;
-        for patch in &self.patches {
-            if slot >= patch.start && slot < patch.end {
-                found = Some(patch);
-                break;
-            }
-            before = before.checked_add(patch.groups()?).ok_or_else(past_table)?;
-        }
-        let patch = found.ok_or_else(past_table)?;
+    /// Slot `slot`'s row, its coefficients into `scratch`: its right-hand side and the largest free
+    /// coefficient the two were divided by.
+    fn build(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<(f64, f64)>> {
+        let patch = self
+            .patches
+            .iter()
+            .find(|patch| slot >= patch.start && slot < patch.end)
+            .ok_or_else(past_table)?;
         self.rows_built.set(self.rows_built.get().saturating_add(1));
         let local = slot.checked_sub(patch.start).ok_or_else(past_table)?;
         let directions = patch.weights.len();
@@ -721,17 +700,7 @@ impl SectorRows {
         for rf in scratch {
             *rf /= dmax;
         }
-        // past these the weights or the vectors may have lost digits to underflow, or overflow
-        let ordinary = (1.0e-140..1.0e140).contains(&dmax) && patch.tame && patch.side.abs() == 1.0;
-        let made = ordinary.then_some(Made {
-            group: before.checked_add(coefficient).ok_or_else(past_table)?,
-            weights: w.map(|wk| patch.side * wk / dmax),
-        });
-        Ok(Some(Built {
-            b: (-cst + patch.inside) / dmax,
-            size: dmax,
-            made,
-        }))
+        Ok(Some(((-cst + patch.inside) / dmax, dmax)))
     }
 }
 
@@ -769,30 +738,7 @@ impl QpRows for SectorRows {
     }
 
     fn row(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<f64>> {
-        Ok(self.row_made(slot, scratch)?.map(|(b, _)| b))
-    }
-
-    fn vectors(&self, group: usize, out: &mut Vec<f64>) -> Result<()> {
-        let mut first = 0_usize;
-        for patch in &self.patches {
-            let own = patch.groups()?;
-            if let Some(local) = group.checked_sub(first).filter(|&g| g < own) {
-                let piece = local
-                    .checked_div(patch.coefficients)
-                    .ok_or_else(past_table)?;
-                let i = local
-                    .checked_rem(patch.coefficients)
-                    .ok_or_else(past_table)?;
-                out.extend_from_slice(patch.free_runs(self.free, piece, i)?);
-                return Ok(());
-            }
-            first = first.checked_add(own).ok_or_else(past_table)?;
-        }
-        Err(past_table())
-    }
-
-    fn row_made(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<(f64, Option<Made>)>> {
-        Ok(self.build(slot, scratch)?.map(|r| (r.b, r.made)))
+        Ok(self.build(slot, scratch)?.map(|(b, _)| b))
     }
 }
 
@@ -1563,38 +1509,38 @@ mod tests {
         assert!(cut > 10, "{cut} lists longer than asked for");
     }
 
-    /// A programme solved from the vectors its rows share takes the steps, and comes to the last
-    /// bit of the answer, of one that sums every row it holds at every step.
+    /// Beside a curved face the steps pick from a shortlist: the programme comes to the solution
+    /// that a scan of every row before each step comes to (there is one: it is strictly convex),
+    /// which meets every row, or is refused where that is.
     #[test]
-    fn rows_known_by_their_vectors_are_solved_as_summed_ones() {
+    fn a_shortlist_comes_to_the_one_solution() {
         use super::super::qp::{dual_qp_source, QpOutcome, QpStats};
 
-        let (mut solved, mut refused) = (0, 0);
+        let (mut solved, mut refused, mut most) = (0, 0, 0);
         for seed in 1..=12_u64 {
-            for room in [0.05, 1.0, 4.0] {
+            for room in [0.05, 1.0, 2.0, 4.0] {
                 let (rows, gm, g) = random_programme(seed, room);
-                for native in [false, true] {
-                    let mut stats = [QpStats::default(); 2];
-                    let known =
-                        dual_qp_source(&gm, &g, &rows, g.len(), 1e-13, native, &mut stats[0])
-                            .unwrap();
-                    let exact = ExactRows(&rows);
-                    let summed =
-                        dual_qp_source(&gm, &g, &exact, g.len(), 1e-13, native, &mut stats[1])
-                            .unwrap();
-                    assert_eq!(stats[0].steps, stats[1].steps);
-                    assert_eq!(stats[0].peak_rows_held, stats[1].peak_rows_held);
-                    match (known, summed) {
-                        (QpOutcome::Solved(a), QpOutcome::Solved(b)) => {
-                            let bits =
-                                |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
-                            assert_eq!(bits(a), bits(b));
-                            solved += 1;
-                        }
-                        (a, b) => {
-                            assert_eq!(a, b);
-                            refused += 1;
-                        }
+                let mut solve = |native| {
+                    let mut stats = QpStats::default();
+                    let outcome =
+                        dual_qp_source(&gm, &g, &rows, g.len(), 1e-13, native, &mut stats).unwrap();
+                    most = most.max(stats.peak_rows_held);
+                    outcome
+                };
+                match (solve(true), solve(false)) {
+                    (QpOutcome::Solved(a), QpOutcome::Solved(b)) => {
+                        let gap = a
+                            .iter()
+                            .zip(&b)
+                            .fold(0.0, |m, (x, y)| smax(m, (x - y).abs()));
+                        assert!(gap < 1e-9, "seed {seed}, room {room}: {gap} apart");
+                        let taken = vec![false; rows.slot_count()];
+                        assert!(rows.violated(&a, 1e-13, &taken, true).unwrap().is_empty());
+                        solved += 1;
+                    }
+                    (a, b) => {
+                        assert_eq!(a, b, "seed {seed}, room {room}");
+                        refused += 1;
                     }
                 }
             }
@@ -1603,6 +1549,8 @@ mod tests {
             solved > 5 && refused > 5,
             "{solved} solved, {refused} refused"
         );
+        // more than twice the shortlist, so it was used
+        assert!(most > 2048, "at most {most} rows held");
     }
 
     #[test]
