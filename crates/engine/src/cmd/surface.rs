@@ -10465,6 +10465,74 @@ mod tests {
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "{}", area(&s, "Floor"));
     }
 
+    /// A 10 x 6 sheet in XY with a slit 0.4 wide (x = 5 to 5.4) and 3 deep running in from its
+    /// top side.
+    fn slit_sheet(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let points = json!([[0, 0], [10, 0], [10, 6], [5.4, 6], [5.4, 3], [5, 3], [5, 6], [0, 6]]);
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "profiles": [0], "body_name": "B"}));
+    }
+
+    /// The slit sheet's right side taken on to x = 11 keeps the slit: 11 x 6 - 0.4 x 3 = 64.8,
+    /// eight edges. The slit is narrower than the spacing of the points read along the top side,
+    /// and was filled (66, four edges).
+    fn slit_is_kept(s: &Session, what: &str) {
+        let st = s.world_state().unwrap();
+        assert_eq!(st.body("B").unwrap().body.edge_count(), 8, "{what}");
+        assert!((area(s, "B") - 64.8).abs() < 1e-9, "{what}: {}", area(s, "B"));
+    }
+
+    #[test]
+    fn extending_a_sheet_keeps_a_narrow_slit_in_another_side() {
+        let up_to = json!({"origin": [11, 0, 0], "normal": [1, 0, 0]});
+        for asked in
+            [json!({"up_to": up_to}), json!({"distance": 1}), json!({"distance": 1, "mode": "tangent"}), json!({"distance": 1, "mode": "curvature"})]
+        {
+            let mut s = Session::default();
+            slit_sheet(&mut s);
+            let mut p = asked.clone();
+            p["body"] = json!("B");
+            p["edges"] = json!([[10, 3, 0]]);
+            run(&mut s, "surface.extend", p);
+            slit_is_kept(&s, &asked.to_string());
+        }
+    }
+
+    /// A mutual trim's `extend` brings the slit sheet, 1 short of a wall at x = 11, up to it.
+    /// The wall keeps its part above the sheet: 10 along y x 5 = 50.
+    #[test]
+    fn mutual_trim_extending_a_sheet_keeps_its_narrow_slit() {
+        let mut s = Session::default();
+        slit_sheet(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"sketch": "W", "points": [[11, -2], [11, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let wall = json!({"sketch": "W", "curves": ["l1"], "distance": 10, "direction": "symmetric", "body_name": "Wall"});
+        run(&mut s, "surface.extrude", wall);
+        let trim = json!({"body": "B", "keep": [1, 1, 0], "with": "Wall", "keep_with": [11, 1, 3], "extend": true});
+        run(&mut s, "surface.trim", trim);
+        slit_is_kept(&s, "trim");
+        assert!((area(&s, "Wall") - 50.0).abs() < 1e-9, "{}", area(&s, "Wall"));
+    }
+
+    /// `surface-extend-slit-0.70.0.sc`: the slit sheet's right side extended up to x = 11, saved
+    /// by SolidCraft 0.70.0, which filled the slit (66). It opens as saved, the rebuild says it
+    /// came out differently and keeps it, and Undo shows the slit kept.
+    #[test]
+    fn a_slit_filled_by_an_extension_saved_by_0_70_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-slit-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "B") - 66.0).abs() < 1e-9, "shown as saved: {}", area(&s, "B"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&s, "B") - 66.0).abs() < 1e-9, "kept as saved: {}", area(&s, "B"));
+        run(&mut s, "edit.undo", json!({}));
+        slit_is_kept(&s, "rebuilt");
+    }
+
     /// The issue's loft (#32917): a sheet through four fit-point splines (x 0…100, y 0…120)
     /// and a flat wall at x = 50 longer than it (y −10…130, z ±30). The sheet is continued
     /// straight past y = 0 and y = 120 to cut the wall, which keeps its whole length below the
