@@ -1863,7 +1863,9 @@ impl SurfaceIntersector<'_> {
     /// curve that starts beside it does not close.
     ///
     /// A start point the curve leaves the side at stays: moved, the curve would end short of
-    /// the side.
+    /// the side. One it leaves at a small angle, short of the line by less than the tolerance,
+    /// is moved, and a trace that comes to it ends there as at any other start point: gone past,
+    /// the curve would end twice within the tolerance (tangency-labs/solidcraft#38881).
     pub(crate) fn put_starts_on_knot_lines(&mut self, k: &Kernel) -> Result<()> {
         self.knot_line_starts.clear();
         let lines = self.trace_knot_lines(k)?;
@@ -1992,7 +1994,8 @@ impl SurfaceIntersector<'_> {
     }
 
     /// Drops the start points [`SurfaceIntersector::put_starts_on_knot_lines`] moved that lie
-    /// on one of the curves found, `curves_3d`: the traces do not end at them.
+    /// on one of the curves found, `curves_3d`: a trace that only touches the side may go on past
+    /// them.
     pub(super) fn drop_found_knot_line_starts(
         &mut self,
         k: &Kernel,
@@ -4429,10 +4432,6 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     for &start in starts.iter().rev() {
         // Skip pPrev1 if it's the same as m_pStartPoint.
         if prev1 == v.intersector().start_point {
-            continue;
-        }
-        // Not upstream: a start point on a knot line is a stop of the trace already
-        if v.intersector().knot_line_starts.contains(&start) {
             continue;
         }
         let p1 = need_prev()?;

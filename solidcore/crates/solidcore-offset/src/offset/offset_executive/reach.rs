@@ -3970,10 +3970,11 @@ enum Slack {
     Attained,
     /// Within a sixteenth of the value attained, or the tolerance where that is more: for a
     /// moved torus's move, its meeting with a plane, and any torus's meeting with a curved
-    /// surface beside it, proved piece by piece on its quartic. Those bounds too are only
+    /// surface beside it, proved piece by piece on its quartic; and for a quadric moved
+    /// beside a kept net, its move there and their meeting. Those bounds too are only
     /// lengths to extend by, and a ring's edge is as far from its moved surfaces all along
-    /// it, so halving on to the tolerance halves every piece down to [`MAX_INTERVALS`] as
-    /// well.
+    /// it, as a spring's edge is from its moved wall, so halving on to the tolerance halves
+    /// every piece down to [`MAX_INTERVALS`] as well.
     Part,
 }
 
@@ -4987,42 +4988,51 @@ pub fn local_extension_reach_across(
                 found.ok_or_else(uncertified)
             };
             // a moved net's move is bounded by the meetings on it, below
-            let shift_of =
-                |c: &Exact, face: Option<FaceId>, bounds: &mut EdgeBounds| -> Result<Option<f64>> {
-                    match c {
-                        Exact::Plane(t) => hull(&|x| plane_distance(x, *t)).map(Some),
-                        Exact::Quadric(q) | Exact::Torus(q) => {
-                            // a circle about a cone's axis is as far from it all round
-                            let circle = coaxial_circle(b, e, q)?;
-                            let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                                Ok(match circle {
-                                    Some(circle) => coaxial_shift(circle, q),
-                                    None => quadric_distance_piece(over.0, mid.0, dt, q),
-                                })
-                            };
-                            let surfaces = exact_bits(c);
-                            let of = EdgeQuantity::Shift(face);
-                            // a torus's move to within a part of it ([`Slack::Part`])
-                            let slack = if matches!(c, Exact::Torus(_)) {
-                                Slack::Part
-                            } else {
-                                Slack::Tolerance
-                            };
-                            Ok(Some(
-                                pieces_to(&piece, slack, bounds, of, surfaces.as_deref())?.0,
-                            ))
-                        }
-                        Exact::Net(_) => Ok(None),
+            let shift_of = |c: &Exact,
+                            beside_net: bool,
+                            face: Option<FaceId>,
+                            bounds: &mut EdgeBounds|
+             -> Result<Option<f64>> {
+                match c {
+                    Exact::Plane(t) => hull(&|x| plane_distance(x, *t)).map(Some),
+                    Exact::Quadric(q) | Exact::Torus(q) => {
+                        // a circle about a cone's axis is as far from it all round
+                        let circle = coaxial_circle(b, e, q)?;
+                        let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                            Ok(match circle {
+                                Some(circle) => coaxial_shift(circle, q),
+                                None => quadric_distance_piece(over.0, mid.0, dt, q),
+                            })
+                        };
+                        let surfaces = exact_bits(c);
+                        let of = EdgeQuantity::Shift(face);
+                        // a torus's move, and a quadric's along a net (a spring's wall
+                        // along its flank), to within a part of it ([`Slack::Part`])
+                        let slack = if beside_net || matches!(c, Exact::Torus(_)) {
+                            Slack::Part
+                        } else {
+                            Slack::Tolerance
+                        };
+                        Ok(Some(
+                            pieces_to(&piece, slack, bounds, of, surfaces.as_deref())?.0,
+                        ))
                     }
-                };
+                    Exact::Net(_) => Ok(None),
+                }
+            };
+            let other = match radial {
+                Some(_) => Some(class_of(b, other_face)?),
+                None => None,
+            };
             let mut net_moved = false;
             if own_moved {
-                match shift_of(&own, own_face, bounds)? {
+                let beside_net = matches!(other, Some(Exact::Net(_)));
+                match shift_of(&own, beside_net, own_face, bounds)? {
                     Some(shift) => found.shift = found.shift.max(shift),
                     None => net_moved = true,
                 }
             }
-            if radial.is_none() {
+            let Some(other) = other else {
                 // a moved net's move is bounded by its meetings with its neighbours; across a
                 // seam the face meets itself, its own surface on both sides, so the seam adds
                 // no meeting to bound (#22809: a drafted extrusion's closed side), but a lamina
@@ -5031,10 +5041,10 @@ pub fn local_extension_reach_across(
                     return Err(uncertified());
                 }
                 continue;
-            }
-            let other = class_of(b, other_face)?;
+            };
             if other_moved {
-                match shift_of(&other, other_face, bounds)? {
+                let beside_net = matches!(own, Exact::Net(_));
+                match shift_of(&other, beside_net, other_face, bounds)? {
                     Some(shift) => found.shift = found.shift.max(shift),
                     None => net_moved = true,
                 }
@@ -5340,7 +5350,13 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    match pieces(&piece, bounds, pair, surfaces.as_deref()) {
+                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
                         Err(err) if reach_uncertified(&err) => {
                             let flat = Implicit::Plane {
                                 origin: plane.point,
@@ -5368,11 +5384,13 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    // a moved net's reach to within the move ([`Slack::Attained`]); a kept
+                    // one's, beside a moved quadric (a spring's flank beside its wall, their
+                    // edge a helix), to within a part of the reach ([`Slack::Part`])
                     let slack = if net_moved {
                         Slack::Attained
                     } else {
-                        Slack::Tolerance
+                        Slack::Part
                     };
                     match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
                         Err(err) if reach_uncertified(&err) => match coaxial(q, n, bounds)? {
@@ -8909,6 +8927,48 @@ mod tests {
         let (tight, many) = ask(Slack::Tolerance, &mut EdgeBounds::default());
         assert!(tight <= reach && tight >= 0.5 - 1e-9, "{tight}");
         assert!(many > 8 * pieces, "{many} against {pieces}");
+    }
+
+    /// A wall moved beside a kept net, their edge as far from their meeting all along it (a
+    /// spring's wall beside its flank; here a rim beside the ring's tube as its bare net),
+    /// is bounded to within a part of the reach ([`Slack::Part`]), from either face, not
+    /// halved on to the tolerance ([`MAX_INTERVALS`] pieces). The wall grown by 0.5 meets
+    /// the tube of radius 3 at `√(3² - 0.5²)` over its middle, `3 - √8.75` along the axis and
+    /// 0.5 across it from the rim.
+    #[test]
+    fn a_wall_moved_beside_a_net_is_bounded_to_a_part_of_the_reach() {
+        let mut k = Kernel::default();
+        let (b, ring, walls) = ringed_cylinder(&mut k);
+        let nets: Vec<(FaceId, Surface)> = ring.iter().map(|&f| (f, bare_net(&k, &b, f))).collect();
+        let kept: Vec<(FaceId, &Surface)> = nets.iter().map(|(f, s)| (*f, s)).collect();
+        let grown = Surface::from(
+            crate::primitive::api_primitives::create_cylinder_surface(
+                &k,
+                Point3::new(0.0, 0.0, -12.0),
+                10.5,
+                24.0,
+            )
+            .unwrap(),
+        );
+        let moved: Vec<(FaceId, &Surface)> = walls.iter().map(|&f| (f, &grown)).collect();
+        let along = 3.0 - 8.75_f64.sqrt();
+        let want = (0.25 + along * along).sqrt();
+        for f in [walls[0], ring[0]] {
+            let mut held = EdgeBounds::default();
+            let fu = faceuse_of(&b, f);
+            let found = local_extension_reach(&k, &b, fu, &moved, &kept, 1e-3, &mut held)
+                .unwrap()
+                .unwrap();
+            assert!(found.reach >= want - 1e-9, "{found:?} against {want}");
+            assert!(within(found.reach, want), "{found:?} against {want}");
+            let slacks: Vec<_> = held
+                .held
+                .iter()
+                .filter(|((_, of), _)| matches!(of, EdgeQuantity::Meeting(..)))
+                .map(|(_, bound)| bound.on.last().copied())
+                .collect();
+            assert!(slacks.contains(&Some(2)), "{slacks:?}");
+        }
     }
 
     /// A ball on a block with no ring beside it moves without a proof of any face it does not
