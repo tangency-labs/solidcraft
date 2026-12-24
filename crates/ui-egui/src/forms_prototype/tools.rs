@@ -24,6 +24,9 @@ pub(super) struct State {
     counts: [usize; 2],
     chain: Vec<([usize; 2], f64, Vec3)>,
     preview: Option<(u64, usize, usize, bool, Vec<Vec<Vec3>>)>,
+    /// Set when the ribbon starts a tool: its options (Whole edge loop, Position) are scrolled
+    /// into view the next time the card draws them.
+    reveal_options: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -37,6 +40,7 @@ impl Default for State {
             counts: [1, 1],
             chain: Vec::new(),
             preview: None,
+            reveal_options: false,
         }
     }
 }
@@ -88,6 +92,7 @@ fn toggle(app: &mut SolveApp, mode: Mode) {
 /// The FORM tab's Insert Form Edge (`points` false) or Insert Form Points button.
 pub(super) fn toggle_insert(app: &mut SolveApp, points: bool) {
     toggle(app, if points { Mode::Points } else { Mode::Edge });
+    app.forms_prototype.tools.reveal_options = active(app);
 }
 pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     ui.horizontal_wrapped(|ui| {
@@ -115,6 +120,15 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
 }
 
 pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
+    let start = ui.cursor().min;
+    show_option_rows(app, ui, compact);
+    let shown = egui::Rect::from_min_max(start, egui::pos2(ui.max_rect().right(), ui.cursor().min.y));
+    if std::mem::take(&mut app.forms_prototype.tools.reveal_options) {
+        // Started from the ribbon: the options may be below the card's fold.
+        ui.scroll_to_rect(shown, None);
+    }
+}
+fn show_option_rows(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     loop_preview::poll(app);
     let at_cursor = loop_position::at_cursor(app);
     if app.forms_prototype.tools.mode == Mode::Edge
@@ -343,7 +357,7 @@ pub(super) fn point_count_for_test(app: &SolveApp) -> usize {
 pub(super) fn wait_for_worker(app: &mut SolveApp) {
     loop_preview::wait_for_worker(app);
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     loop_preview::in_flight(app)
 }
@@ -703,6 +717,7 @@ mod tests {
 
     #[test]
     fn a_loop_at_the_cursor_is_chosen_previewed_and_inserted_in_the_panel_and_the_view() {
+        // Form mode has one layout, the shared card, so only the refined case varies.
         for refined in [false, true] {
             let mut h = crate::scenario::Harness::new();
             // Tall enough that the full panel shows the tool's options without scrolling.
@@ -787,8 +802,8 @@ mod tests {
                 h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
             }
             look_down(&mut h);
-            crate::test_support::click(&mut h, "forms_insert_edge");
-            crate::test_support::click(&mut h, "forms_insert_whole_loop");
+            settled_click(&mut h, "forms_insert_edge");
+            settled_click(&mut h, "forms_insert_whole_loop");
             h.app.forms_prototype.tools.loop_position.choice = 1;
             h.app.forms_prototype.tools.loop_position.distance = "3 mm".into();
             until(&mut h, "the edge curves", curves::current);
@@ -807,8 +822,8 @@ mod tests {
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         h.app.run("form.prototype.refine", json!({"faces":[1],"counts":[2,2]})).unwrap();
         look_down(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_edge");
-        crate::test_support::click(&mut h, "forms_insert_whole_loop");
+        settled_click(&mut h, "forms_insert_edge");
+        settled_click(&mut h, "forms_insert_whole_loop");
         h.app.forms_prototype.tools.loop_position.choice = 1;
         until(&mut h, "the edge curves", curves::current);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
@@ -850,8 +865,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         look_down(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_edge");
-        crate::test_support::click(&mut h, "forms_insert_whole_loop");
+        settled_click(&mut h, "forms_insert_edge");
+        settled_click(&mut h, "forms_insert_whole_loop");
         h.app.forms_prototype.tools.loop_position.choice = 1;
         h.app.forms_prototype.tools.loop_position.distance = "25 %".into();
         until(&mut h, "the edge curves", curves::current);
@@ -883,7 +898,9 @@ mod tests {
         h.app.run("form.prototype.undo", json!({})).unwrap();
         until(&mut h, "the edge curves", curves::current);
 
-        // The click does not outlive the tool being put away.
+        // The click does not outlive the tool being put away. The clicks on the panel come while the
+        // curves are held back, so every other worker answers first.
+        crate::forms_prototype::settle(&mut h);
         let pending = curves::pending_for_test(&mut h.app);
         h.frame_with(crate::test_support::pointer(pos, true));
         h.frame_with(crate::test_support::pointer(pos, false));
@@ -967,9 +984,9 @@ mod tests {
         assert_eq!(app.forms_prototype.tools.chain.len(), 2);
         assert_eq!(app.forms_prototype.tools.chain.last().unwrap().0, curves::nearest(&app, &projection, b).unwrap().0);
 
-        assert!(undo_insert_point_key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE));
+        assert!(take_back_pick_key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE));
         assert_eq!(app.forms_prototype.tools.chain, first);
-        assert!(undo_insert_point_key(&mut app, egui::Key::Z, egui::Modifiers::COMMAND));
+        assert!(take_back_pick_key(&mut app, egui::Key::Z, egui::Modifiers::COMMAND));
         assert!(curve::empty(&app));
         assert!(active(&app));
         assert!(!undo_insert_point(&mut app));
