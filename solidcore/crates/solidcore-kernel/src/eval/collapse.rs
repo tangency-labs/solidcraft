@@ -1099,9 +1099,37 @@ fn derive(p: usize, knots: &[f64], pts: &[Hom]) -> Option<(Vec<Hom>, Vec<f64>)> 
     Some((out, inner))
 }
 
+/// The control points a B-spline of degree `p` on `knots` over `n` points is read from at `t`,
+/// as the first one's index and their count, the knots they stand on, and `t` on the knot range:
+/// the `p + 1` points of `t`'s span, on its `2 p + 2` knots. Every derivative at `t` comes from
+/// these alone (a derivative's control point `i` from the points `i` and `i + 1`, and its span is
+/// the spline's own), by the same operations as from the whole spline. All the points and knots
+/// where the span is not a plain one ([`de_boor`] then answers for the whole spline, or refuses).
+fn support(p: usize, knots: &[f64], n: usize, t: f64) -> (usize, usize, &[f64], f64) {
+    let near = || {
+        if !super::spline::basis_check(p, n, knots) {
+            return None;
+        }
+        let at = onto_knots(knots, p, n, t)?;
+        let first = knots.get(p + 1..n)?.partition_point(|x| *x <= at);
+        let own = knots.get(first..first.checked_add(2 * p + 2)?)?;
+        let inside = *own.get(p)? <= at && at <= *own.get(p + 1)?;
+        inside.then_some((first, p + 1, own, at))
+    };
+    near().unwrap_or((0, n, knots, t))
+}
+
 /// The `i`-th derivative at `t` of the homogeneous B-spline of degree `p` on `knots` over
-/// `pts`, with its rounding: zero past its degree.
+/// `pts`, with its rounding: zero past its degree. Only the points `t` reads are differentiated
+/// ([`support`]).
 fn derivative_at(p: usize, knots: &[f64], pts: &[Hom], i: usize, t: f64) -> Result<Hom, Off> {
+    let (first, count, own, at) = support(p, knots, pts.len(), t);
+    let near = pts.get(first..first + count).ok_or(Off::Malformed)?;
+    derivative_of(p, own, near, i, at)
+}
+
+/// [`derivative_at`] over all of `pts`.
+fn derivative_of(p: usize, knots: &[f64], pts: &[Hom], i: usize, t: f64) -> Result<Hom, Off> {
     if i > p {
         return Ok(Hom::default());
     }
@@ -1220,12 +1248,15 @@ pub fn certified_partials(
             let [ku, kv] = n.knots();
             let ctrl = n.ctrl();
             let off = |o: Off| off_message(o, uv);
+            // the part of the net the partials at (u, v) are read from
+            let (u_first, u_count, ku, u) = support(pu, ku, nu, u);
+            let (v_first, v_count, kv, v) = support(pv, kv, nv, v);
             let mut a = [[Hom::default(); MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
             for i in 0..=MAX_PARTIAL_ORDER {
                 // Each v-column's i-th u-derivative at u: a homogeneous curve in v.
-                let line: Vec<Hom> = (0..nv)
+                let line: Vec<Hom> = (v_first..v_first + v_count)
                     .map(|l| {
-                        let col: Vec<Hom> = (0..nu)
+                        let col: Vec<Hom> = (u_first..u_first + u_count)
                             .map(|k| {
                                 ctrl.get(l * nu + k)
                                     .copied()
