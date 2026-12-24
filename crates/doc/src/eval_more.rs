@@ -3888,7 +3888,8 @@ pub(super) fn surface_sheet_join(
         [body] if body != "*" => Some(body.as_str()),
         _ => None,
     };
-    let rim_candidate = single.is_some()
+    let rim_candidate = f.sheet_rim_join
+        && single.is_some()
         && matches!(f.kind, FeatureKind::Extrude { thin: None, .. })
         && matches!(profiles, ProfileSel::LinkedFaces { links } if !links.is_empty()
             && links.iter().all(|id| ss.sketch.links.iter().any(|link| &link.id == id && link.auto_face && !link.lost)));

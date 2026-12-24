@@ -7331,6 +7331,10 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// A new face Join may extend a sheet's panel instead of making a solid extrusion.
+    /// Earlier joins keep their solid faces: later sketches can name the extrusion cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet_rim_join: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -10562,6 +10566,7 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
+            sheet_rim_join: false,
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,

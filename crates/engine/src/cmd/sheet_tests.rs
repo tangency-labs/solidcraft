@@ -10999,6 +10999,27 @@ fn flat_face_points(s: &Session) -> Vec<(usize, cad_values::Vec3, cad_values::Ve
         .collect()
 }
 
+fn check_pulled_blank(s: &mut Session, width: f64) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let f = flat(s);
+    assert_eq!(f["outline"].as_array().unwrap().len(), 1);
+    for (i, length) in [width, 60.0, 2.5].into_iter().enumerate() {
+        assert!((f["flat_size_mm"][i].as_f64().unwrap() - length).abs() < 1e-6);
+    }
+    assert!((flat_area(&f) - width * 60.0).abs() < 1e-6);
+    assert!((volume(s) - width * 60.0 * 2.5).abs() < 1e-5);
+    let export = run(s, "sheet.export_dxf", json!({"layers":"roles"}));
+    let text = export["dxf"].as_str().unwrap();
+    let file = solidcraft_io::read_dxf_file(text).unwrap();
+    assert!(file.entities().iter().any(|e| {
+        let DxfShape::Line(a, b) = e.geometry() else { return false };
+        file.layer(e.layer()).unwrap().name() == "OUTLINE"
+            && (a.x - width).abs() < 1e-6
+            && (b.x - width).abs() < 1e-6
+            && (a.dist(*b) - 60.0).abs() < 1e-6
+    }));
+}
+
 /// Pulling a straight rim out changes the folded solid, developed blank
 /// and exported outline together, including after edit and reopen (#4713).
 #[test]
@@ -11007,32 +11028,12 @@ fn press_pull_extends_the_blank_and_the_dxf() {
     base(&mut s, 100.0, 60.0);
     run(&mut s, "parameters.add", json!({"name":"rim_growth","expression":"8 mm"}));
     run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,30,1.25],"distance":"rim_growth"}));
-    let check = |s: &mut Session, width: f64| {
-        let f = flat(s);
-        assert_eq!(f["outline"].as_array().unwrap().len(), 1);
-        for (i, length) in [width, 60.0, 2.5].into_iter().enumerate() {
-            assert!((f["flat_size_mm"][i].as_f64().unwrap() - length).abs() < 1e-6);
-        }
-        assert!((flat_area(&f) - width * 60.0).abs() < 1e-6);
-        assert!((volume(s) - width * 60.0 * 2.5).abs() < 1e-5);
-        let export = run(s, "sheet.export_dxf", json!({"layers":"roles"}));
-        let text = export["dxf"].as_str().unwrap();
-        let file = solidcraft_io::read_dxf_file(text).unwrap();
-        assert!(file.entities().iter().any(|e| {
-            let DxfShape::Line(a, b) = e.geometry() else { return false };
-            file.layer(e.layer()).unwrap().name() == "OUTLINE"
-                && (a.x - width).abs() < 1e-6
-                && (b.x - width).abs() < 1e-6
-                && (a.dist(*b) - 60.0).abs() < 1e-6
-        }));
-    };
-    check(&mut s, 108.0);
+    check_pulled_blank(&mut s, 108.0);
     run(&mut s, "parameters.change", json!({"name":"rim_growth","expression":"13 mm"}));
-    check(&mut s, 113.0);
+    check_pulled_blank(&mut s, 113.0);
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     reopened.refresh();
-    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
-    check(&mut reopened, 113.0);
+    check_pulled_blank(&mut reopened, 113.0);
 
     // The extended rim has to be a real sheet edge. Its flange develops
     // exactly as on a plate made this width from the outset.
@@ -11049,35 +11050,77 @@ fn press_pull_extends_the_blank_and_the_dxf() {
     assert!((area - grown_area).abs() < 1e-5 && (solid - grown_solid).abs() < 1e-5);
 }
 
-/// A saved rim Join used to keep the unextended sheet and refuse export.
-/// The old key triggers the usual rebuild. The resaved state opens directly.
+/// Saved with the 0.70.0 CLI: a second pull depends on the cap of the first,
+/// or a 4 mm through-hole depends on the top of the extended strip (#4713).
+/// Opening either as a fixed body would preserve its volume but break the edit.
 #[test]
-fn press_pull_replays_a_stale_flat_from_the_warned_join() {
+fn press_pull_older_dimensions_still_drive_the_saved_body() {
+    for (file, extra) in [("press-pull-twice-0.70.0.sc", 3.0 * 88.0), ("press-pull-hole-0.70.0.sc", -4.0 * PI)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("expected an editable model"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path":path}));
+        let expected = |pull: f64| ((81.0 + pull) * 88.0 + extra) * 2.5;
+        assert!((volume(&mut s) - expected(14.106)).abs() < 1e-4, "{file}");
+        let warnings = s.settle_recheck(true);
+        assert!(warnings.is_empty(), "{file}: {warnings:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}");
+        run(&mut s, "parameters.change", json!({"name":"rim_growth","expression":"16 mm"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}");
+        assert!((volume(&mut s) - expected(16.0)).abs() < 1e-4, "{file}");
+    }
+}
+
+#[test]
+fn press_pull_twice_on_the_same_end_keeps_the_flat_and_the_link() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "parameters.add", json!({"name":"rim_growth","expression":"8 mm"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,30,1.25],"distance":"rim_growth"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[108,30,1.25],"distance":3}));
+    check_pulled_blank(&mut s, 111.0);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    check_pulled_blank(&mut reopened, 111.0);
+    run(&mut reopened, "parameters.change", json!({"name":"rim_growth","expression":"13 mm"}));
+    check_pulled_blank(&mut reopened, 116.0);
+}
+
+#[test]
+fn press_pull_twice_on_a_rim_shortened_by_a_corner_cut() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    rectangle_tool(&mut s, "Corner", [90.0, 40.0], [110.0, 70.0]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Corner","operation":"cut","through_all":true,"direction":"symmetric"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,20,1.25],"distance":8}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[108,20,1.25],"distance":3}));
+    let area = 100.0 * 60.0 - 10.0 * 20.0 + 11.0 * 40.0;
+    assert!((flat_area(&flat(&mut s)) - area).abs() < 1e-6);
+    assert!((volume(&mut s) - area * 2.5).abs() < 1e-5);
+    run(&mut s, "sheet.export_dxf", json!({}));
+}
+
+/// Only new face joins opt into extending the panel. The feature itself
+/// distinguishes the two results, without invalidating all saved joins.
+#[test]
+fn press_pull_keeps_the_saved_choice_on_rebuild_and_reopen() {
     use solidcraft_doc::Model;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
-    let mut old = serde_json::to_value(&s.model.state().surface_sheets[0]).unwrap();
     run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[0,30,1.25],"distance":8}));
-    old["altered_by"] = json!(s.doc.features.last().unwrap().name);
-    let mut cache = s.model.saved(&s.doc).unwrap();
-    let last = cache.records["features"].as_array_mut().unwrap().last_mut().unwrap();
-    let state = last["state"].as_u64().unwrap() as usize;
-    last["warning"] = json!("obsolete sheet");
-    let sheet = cache.records["states"][state]["surface_sheets"][0].as_u64().unwrap() as usize;
-    cache.records["surface_sheets"][sheet] = old;
-    // A warning alone never invalidates a result. Simulate the old key.
-    assert_eq!(Model::adopt(&s.doc, &cache).unwrap().last_recomputed, 0);
-    cache.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = json!("0000000000000000");
-    assert!(Model::adopt(&s.doc, &cache).is_err());
-    // The saved model from another build remains available for comparison.
-    let shown = Model::adopt_from_another_build(&s.doc, &cache).unwrap();
-    assert_eq!(shown.last_recomputed, 0);
-    assert!(shown.state().surface_sheets[0].flat_matches_body().is_err());
-    let mut restored = Session::opened((*s.doc).clone(), Some(&cache));
-    assert!((flat_area(&flat(&mut restored)) - 108.0 * 60.0).abs() < 1e-6);
-    run(&mut restored, "sheet.export_dxf", json!({}));
-    let resaved = restored.model.saved(&restored.doc).unwrap();
-    assert_eq!(Model::adopt(&restored.doc, &resaved).unwrap().last_recomputed, 0);
+    assert!(s.doc.features.last().unwrap().sheet_rim_join);
+    let saved = s.model.saved(&s.doc).unwrap();
+    assert_eq!(Model::adopt(&s.doc, &saved).unwrap().last_recomputed, 0);
+    let mut legacy = (*s.doc).clone();
+    legacy.features.last_mut().unwrap().sheet_rim_join = false;
+    assert!(Model::adopt(&legacy, &saved).is_err());
+    let mut old = Session::new(legacy);
+    old.refresh();
+    assert!((volume(&mut old) - 108.0 * 60.0 * 2.5).abs() < 1e-5);
+    assert!(old.model.state().surface_sheets[0].flat_matches_body().is_err());
+    let saved = old.model.saved(&old.doc).unwrap();
+    assert_eq!(Model::adopt(&old.doc, &saved).unwrap().last_recomputed, 0);
+    let mut reopened = Session::opened((*old.doc).clone(), Some(&saved));
+    assert!(reopened.execute("sheet.export_dxf", &json!({})).is_err());
 }
 
 /// Thickening a broad skin is still unsupported. A rim join on a second

@@ -625,6 +625,37 @@ fn edge_of_bend(
 }
 
 impl SurfaceSheet {
+    /// The next sketch on the moved wall must find the same source line.
+    /// Only the staged sheet changes. The base sketch itself stays put.
+    pub(crate) fn carry_rim_lines(&mut self, panel: usize, strip: &cad_geom::profile::ExteriorStrip) {
+        let r = root(&self.sheet, &self.recipes, panel);
+        let Some(source) = self.sheet.panels.get(r) else { return };
+        let mut wall = None;
+        for (key, id, a, b) in &mut self.sketch_curves {
+            if *key != source.name {
+                continue;
+            }
+            if let Some(moved) = strip.moved_edge(*a, *b) {
+                if wall.is_some() {
+                    return;
+                }
+                wall = Some((id, a, b, moved));
+            } else {
+                strip.extend_neighbour(a, b);
+            }
+        }
+        // A corner cut can shorten the only surviving wall. A notch can leave
+        // two walls with this same name, which must not move as one.
+        let Some((id, a, b, moved)) = wall else { return };
+        let same = self.parts.iter().flatten().filter(|face| {
+            matches!(&face.part, SheetPart::Rim { panel, edge: RimEdge::Sketch { curve } }
+                if *panel == source.name && curve == id)
+        });
+        if same.take(2).count() == 1 {
+            (*a, *b) = moved;
+        }
+    }
+
     /// The rim of panel `panel` along the line through `origin` along the unit `dir` (its chart),
     /// or beside it within `band` (a bend's anchor lies inside the edge its flange was drawn on,
     /// by its position's setback), as the sheet reports it ([`SheetPart::Rim`]): the nearest

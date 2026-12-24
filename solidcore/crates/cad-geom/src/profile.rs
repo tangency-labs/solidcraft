@@ -296,6 +296,52 @@ pub fn area_change_matches(before: &[Region2], after: &[Region2], expected: f64,
     expected.is_finite() && (delta - expected).abs() <= tol * expected.abs().max(1.0)
 }
 
+/// A strip added along a straight boundary and the motion of its two corners.
+#[derive(Clone, Debug)]
+pub struct ExteriorStrip {
+    /// The added material in profile coordinates.
+    pub region: Region2,
+    /// The area expected from joining the strip without overlap.
+    pub area: f64,
+    ends: [Vec2; 2],
+    step: Vec2,
+    tol: f64,
+}
+
+impl ExteriorStrip {
+    /// If the strip rests on the segment, return just the moved interval
+    /// in the segment's direction. A cut may have shortened it at either end.
+    #[must_use]
+    pub fn moved_edge(&self, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+        let d = (b - a).normalized()?;
+        let on = |p: Vec2| {
+            (p - a).cross(d).abs() <= self.tol
+                && (p - a).dot(d) >= -self.tol
+                && (p - b).dot(d) <= self.tol
+        };
+        let [p, q] = self.ends;
+        if !on(p) || !on(q) {
+            return None;
+        }
+        let (p, q) = if (q - p).dot(d) > 0.0 { (p, q) } else { (q, p) };
+        Some((p + self.step, q + self.step))
+    }
+
+    /// Extend a neighbouring segment only where it continues straight on.
+    pub fn extend_neighbour(&self, a: &mut Vec2, b: &mut Vec2) {
+        let corner = |p: Vec2| self.ends.iter().any(|q| p.dist(*q) <= self.tol);
+        let extends = |v: Vec2| {
+            v.normalized()
+                .is_some_and(|d| d.dot(self.step) > 0.0 && d.cross(self.step).abs() <= self.tol)
+        };
+        match (corner(*a), corner(*b)) {
+            (true, false) if extends(*a - *b) => *a += self.step,
+            (false, true) if extends(*b - *a) => *b += self.step,
+            _ => {}
+        }
+    }
+}
+
 /// The footprint and area added to a profile by extending a rectangular side of its prism.
 ///
 /// The prism runs from zero to `depth` along the z axis of `frame`. The side is a loop
@@ -313,7 +359,7 @@ pub fn exterior_strip(
     plane: &cad_values::Plane,
     span: (f64, f64),
     tol: f64,
-) -> Option<(Region2, f64)> {
+) -> Option<ExteriorStrip> {
     let (lo, hi) = span;
     let distance = hi - lo;
     if !(tol.is_finite()
@@ -402,13 +448,16 @@ pub fn exterior_strip(
     if !added.is_finite() || added <= 0.0 {
         return None;
     }
-    Some((
-        Region2 {
+    Some(ExteriorStrip {
+        region: Region2 {
             outer,
             holes: Vec::new(),
         },
-        added,
-    ))
+        area: added,
+        ends: [a, b],
+        step,
+        tol,
+    })
 }
 
 /// Most boundary segment pairs [`regions_apart`] compares before it gives up (and says no).
@@ -2439,10 +2488,29 @@ mod tests {
                     exterior_strip(outline, &Rigid3::IDENTITY, 2.0, &side, &plane, span, 1e-7)
                 };
                 let interval = |d: f64| (d.min(0.0), d.max(0.0));
-                let (strip, area) = extend(interval(offset)).unwrap();
-                assert_eq!(area, 6.0);
-                assert_eq!(strip.outer.signed_area(), area);
-                assert!(strip.contains(Vec2::new(x + offset / 2.0, 2.0)));
+                let strip = extend(interval(offset)).unwrap();
+                assert_eq!(strip.area, 6.0);
+                assert_eq!(strip.region.outer.signed_area(), strip.area);
+                assert!(strip.region.contains(Vec2::new(x + offset / 2.0, 2.0)));
+                let carry = |mut a, mut b| {
+                    strip.extend_neighbour(&mut a, &mut b);
+                    (a, b)
+                };
+                let a = Vec2::new(x, 1.0);
+                let b = Vec2::new(x, 3.0);
+                let moved = Vec2::new(x + offset, 1.0);
+                let far = Vec2::new(x + offset, 3.0);
+                assert_eq!(strip.moved_edge(a, b), Some((moved, far)));
+                assert_eq!(strip.moved_edge(b, a), Some((far, moved)));
+                let along = Vec2::new(4.0 - x, 1.0);
+                assert_eq!(carry(along, a), (along, moved));
+                assert_eq!(carry(a, along), (moved, along));
+                let diagonal = Vec2::new(4.0 - x, 2.0);
+                assert_eq!(carry(a, diagonal), (a, diagonal));
+                let longer = Vec2::new(x, 4.0);
+                assert_eq!(strip.moved_edge(a, longer), Some((moved, far)));
+                assert_eq!(strip.moved_edge(a, diagonal), None);
+                assert_eq!(strip.moved_edge(a, Vec2::new(x, 2.0)), None);
                 assert!(extend(interval(-offset)).is_none());
                 assert!(extend((-1.0, 2.0)).is_none());
                 assert!(extend((0.0, 0.0)).is_none());

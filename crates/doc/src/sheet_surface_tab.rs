@@ -53,19 +53,17 @@ impl SurfaceSheet {
         if !span.0.is_finite() || !span.1.is_finite() || !finite_plane(plane) {
             return err("Press Pull needs a finite distance and face plane.");
         }
-        let mut strips = std::collections::BTreeMap::<usize, (Vec<Region2>, f64)>::new();
+        let mut strips = std::collections::BTreeMap::<usize, Vec<_>>::new();
         for face in regions {
             let mut matches = panels.iter().filter_map(|(p, frame, own)| {
                 solidcraft_feature_sheet_metal::route::rim_strip(face, plane, span, frame, self.thickness, own).map(|strip| (*p, strip))
             });
-            let Some((p, (strip, area))) = matches.next() else { return Ok(None) };
+            let Some((p, strip)) = matches.next() else { return Ok(None) };
             // The panel chart can run out of range even for a valid extrusion distance.
-            if matches.next().is_some() || !profile_in_range(&strip) {
+            if matches.next().is_some() || !profile_in_range(&strip.region) {
                 return Ok(None);
             }
-            let (profiles, total) = strips.entry(p).or_default();
-            profiles.push(strip);
-            *total += area;
+            strips.entry(p).or_default().push(strip);
         }
         if strips.is_empty() {
             return Ok(None);
@@ -74,9 +72,14 @@ impl SurfaceSheet {
         // Check clearance in the folded part even when the edit was made unfolded.
         out.unfolded = false;
         let mut added = 0.0;
-        for (p, (strip, area)) in strips {
-            added += area;
-            if out.tab_on(p, &strip).is_err() {
+        for (p, extensions) in strips {
+            let mut profiles = Vec::with_capacity(extensions.len());
+            for strip in extensions {
+                out.carry_rim_lines(p, &strip);
+                added += strip.area;
+                profiles.push(strip.region);
+            }
+            if out.tab_on(p, &profiles).is_err() {
                 return Ok(None);
             }
         }

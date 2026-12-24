@@ -35,7 +35,7 @@ pub fn rim_strip(
     panel: &Rigid3,
     thickness: f64,
     material: &Region2,
-) -> Option<(Region2, f64)> {
+) -> Option<cad_geom::profile::ExteriorStrip> {
     if !face.holes.is_empty() {
         return None;
     }
