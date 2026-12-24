@@ -474,7 +474,7 @@ fn details_preference_and_analysis_hud_policies_are_independent() {
 }
 
 /// #39158: the Thickness card shows its whole colour key as it opens, the row of the thickest walls
-/// too, in a window with room for it. In a low window it scrolls, and stays inside the view.
+/// too, in a window with room for it. In a low window it scrolls. It never covers the navigation bar.
 #[test]
 fn the_thickness_card_shows_its_whole_key_where_there_is_room() {
     for (height, whole) in [(900, true), (420, false)] {
@@ -491,9 +491,9 @@ fn the_thickness_card_shows_its_whole_key_where_there_is_room() {
         let last = crate::scenario::rect_of(&format!("details:key:{}", rows - 1)).unwrap();
         let body = crate::scenario::rect_of("details:body").unwrap();
         let card = crate::scenario::rect_of("viewport_status:card").unwrap();
-        let viewport = h.app.viewport.layout.as_ref().unwrap().viewport;
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
         assert_eq!(last.bottom() <= body.bottom() + 1.0, whole, "{height}: the last of {rows} rows {last:?} in {body:?}");
-        assert!(card.bottom() <= viewport.bottom(), "{height}: {card:?} in {viewport:?}");
+        assert!(bar.is_positive() && card.bottom() <= bar.top(), "{height}: {card:?} over {bar:?}");
     }
 }
 

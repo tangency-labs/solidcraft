@@ -372,14 +372,18 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     let focus = app.viewport_status.focus_field.clone();
     let session_uid = app.session.uid;
     let mut edits = Vec::new();
+    // Down to the navigation bar, when that stands at the bottom.
+    let navigation = app.viewport.layout.as_ref().map(|layout| layout.navigation);
+    let floor =
+        navigation.filter(|bar| bar.is_positive() && bar.center().y > free.center().y).map_or(free.bottom(), |bar| bar.top().min(free.bottom()));
     let key_contents = |ui: &mut egui::Ui, id: &str| {
         if let Some((_, description)) = descriptions.iter().find(|(owner, _)| owner == id) {
             // A list of findings or values can be long and scrolls in part of the view. Settings and a
             // colour key are short, and a key cut off leaves a colour unexplained (#39158): they get
-            // all the room below the pill, less the card's lower margin and a gap.
+            // the room below the pill, less the card's lower margin and a gap.
             let part = free.height() * 0.6;
             let listed = !description.findings.is_empty() || !description.readout.is_empty();
-            let below = free.bottom() - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
+            let below = floor - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
             let max_height = if listed { part } else { part.max(below) };
             ui.push_id(session_uid, |ui| {
                 edits.extend(ui_kit::details(ui, id, description, max_height, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
