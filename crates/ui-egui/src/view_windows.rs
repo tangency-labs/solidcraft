@@ -34,7 +34,7 @@ pub(crate) struct Windows {
     choices: Vec<WindowChoice>,
     foreign_views: Vec<(WindowId, DesignView)>,
     strip_order: std::collections::BTreeMap<u64, Vec<u64>>,
-    clean: std::collections::BTreeSet<(u64, WindowId)>,
+    pub(crate) clean: std::collections::BTreeSet<(u64, WindowId)>,
     root_placement: Option<WindowPlacement>,
     pending_root_placement: Option<(u64, WindowPlacement)>,
     pending_child_placements: std::collections::BTreeSet<(u64, WindowId)>,
@@ -117,7 +117,7 @@ pub(crate) fn shows_tool(app: &SolveApp) -> bool {
     app.view_windows.shows_tool(app.docs.current_tab())
 }
 
-fn viewport_id(tab: u64, id: WindowId) -> ViewportId {
+pub(crate) fn viewport_id(tab: u64, id: WindowId) -> ViewportId {
     ViewportId::from_hash_of(("solidcraft-view-window", tab, id))
 }
 
@@ -876,6 +876,12 @@ pub(crate) fn show_clean(app: &mut SolveApp, ui: &mut Ui) {
     crate::view_tiles::focus_pressed(app);
     app.resolve_fit(ui.ctx());
     documents::sync_linked_active(app);
+    // Search commands opened by its key; without a ribbon there is no closed field to draw.
+    if crate::shortcut_box::open_here(app) {
+        crate::shortcut_box::show(app, ui.ctx());
+    } else {
+        crate::shortcut_box::dismiss_elsewhere(app, ui.ctx());
+    }
 }
 
 pub(crate) fn child_options(app: &SolveApp) -> WindowOptions {
@@ -1562,6 +1568,10 @@ fn overlay_bar(app: &mut SolveApp, ui: &mut Ui, id: WindowId, canvas: egui::Rect
 
 fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome, had_dialog: bool, panel_context: PanelContext<'_>) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    // Each drawing of this window asks for its rings again, as the main window's does
+    // ([`crate::refused_part::next_frame`], run in this window's logic).
+    app.viewport.refused_ring_drawn = true;
+    app.viewport.refused_ring_next.clear();
     if is_clean(app) {
         let tab = app.docs.current_tab();
         if app.view_windows.child_tool_owner(tab) == Some(id) {
@@ -1843,6 +1853,12 @@ impl Host {
     }
 }
 
+/// The view state of the `i`th view window, the one its own passes swap in (for tests).
+#[cfg(test)]
+pub(crate) fn host_viewport_mut(app: &mut SolveApp, i: usize) -> Option<&mut crate::viewport::ViewportState> {
+    app.view_windows.hosts.get_mut(i).map(|host| &mut host.viewport)
+}
+
 /// Called only after every child has restored its temporary root app state.
 /// Hidden hosts retain their pictures; removed ownership releases the old mapping.
 pub(crate) fn retain_picture_slots(app: &mut SolveApp) -> Vec<u64> {
@@ -1863,6 +1879,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
     let open_windows = documents::view_window_ids(app);
     app.view_windows.tool_owner.retain(|tab, id| open_windows.contains(&(*tab, *id)));
     app.view_windows.clean.retain(|(tab, id)| if *id == 0 { app.docs.tab_open(*tab) } else { open_windows.contains(&(*tab, *id)) });
+    crate::shortcut_box::retain_window(app, &open_windows);
     let root = app.docs.active_tab();
     let root_home = app.home.open;
     let mut old = std::mem::take(&mut app.view_windows.hosts);
