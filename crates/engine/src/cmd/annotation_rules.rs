@@ -10,14 +10,15 @@
 //! surface, a datum that isn't found, a standard the rule isn't listed for), its answer is
 //! "unchecked", never a mismatch.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg, on_body_tolerance};
 use cad_geom::loop_lines::{foot, parallel};
 use cad_geom::vector::direction_between;
-use solidcraft_doc::Mat;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
+use solidcraft_doc::{Document, Mat};
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
 use solidcraft_geom::{PlaneGeom, Vec2Geom};
 use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
@@ -455,29 +456,35 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
     }
     let sketch = &now.sketch;
     let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
-    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok()?;
+    let (shown, frame) = shown_on(s, plane)?;
     match *kind {
-        ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => Some(Shape::Diameter(round_axis(s, plane, sketch, &frame, c))),
-        ConstraintKind::LinearDiameter { p, l, .. } => Some(Shape::Diameter(centre_line_axis(s, plane, sketch, &frame, p, l))),
+        ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => {
+            Some(Shape::Diameter(round_axis(s, &shown, plane, sketch, &frame, c)))
+        }
+        ConstraintKind::LinearDiameter { p, l, .. } => Some(Shape::Diameter(centre_line_axis(s, &shown, plane, sketch, &frame, p, l))),
         _ => {
-            let (along, ends) = width(s, plane, sketch, kind, &frame)?;
-            ends.iter().all(|(_, faces)| !faces.is_empty()).then_some(Shape::Width(along))
+            let (along, ends) = width(s, &shown, plane, sketch, kind, &frame)?;
+            // Through the part, not straight from the plane: the faces and axes it is judged against are
+            // where the design has the part, and it can be shown turned from there.
+            let [(first, _), _] = &ends;
+            let way = solidcraft_doc::apply_vector(&first.placed, solidcraft_doc::apply_vector(&first.own, along));
+            ends.iter().all(|(_, faces)| !faces.is_empty()).then_some(Shape::Width(way))
         }
     }
 }
 
-/// `direction`, of `plane`'s frame, in the design's. A plane on a view or a construction plane is in
-/// its component's frame, and a face's is kept as found in the design's.
-fn placed(s: &Session, plane: &AnnotationPlane, direction: Vec3) -> Vec3 {
-    match plane.on {
-        PlaneSource::Plane { .. } => solidcraft_doc::apply_vector(&s.doc.component_transform(plane.component), direction),
-        PlaneSource::Face { .. } => direction,
-    }
+/// The design with each part where it is shown, also after a move that isn't captured yet, and
+/// `plane`'s own plane there: what the plane's sketch is found again on
+/// ([`super::sketch_project::refresh_detail`]).
+pub(super) fn shown_on<'a>(s: &'a Session, plane: &AnnotationPlane) -> Option<(Cow<'a, Document>, Plane)> {
+    let shown = super::sketch_project::placed_candidate(s, &s.doc);
+    let frame = shown.annotation_plane_frame(&shown.evaluation_values(), &s.model.state(), plane).ok()?;
+    Some((shown, frame))
 }
 
 /// The axis, in the design's frame, of the round edge of the model that curve `c` of `plane`'s sketch
 /// shows. `None` where the model gives none: a sphere's outline is a circle and no edge.
-fn round_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, c: usize) -> Option<Vec3> {
+fn round_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, c: usize) -> Option<Vec3> {
     let curve = sketch.curves.get(c)?;
     let link = sketch.link(curve.link.as_deref()?)?;
     let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
@@ -495,7 +502,9 @@ fn round_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Pla
     // have the axis itself then, looked up below.
     let circle = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. });
     if circle && !link.frozen && an_edge() {
-        return Some(placed(s, plane, frame.normal()));
+        // Through the part, as the way a width runs in [`size`].
+        let own = solidcraft_doc::mat_inverse(&into_plane(s, shown, plane, link, body)?)?;
+        return Some(solidcraft_doc::apply_vector(&placed(s, link, body)?, solidcraft_doc::apply_vector(&own, frame.normal())));
     }
     let of_edge = model_edge(s, sketch, link, body, c).and_then(|edge| s.doc.exact_axis(&s.model, Reference::Edge(&edge)));
     if let Some((_, axis)) = of_edge {
@@ -511,34 +520,37 @@ fn round_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Pla
 /// The axis, in the design's frame, of the round face or edge that point `p` of `plane`'s sketch is
 /// projected from, where line `l` there shows that axis: what a diameter from `p` about `l` is round
 /// about. `None` where the line lies elsewhere, or nothing round is at the point.
-fn centre_line_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, p: usize, l: usize) -> Option<Vec3> {
+fn centre_line_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, p: usize, l: usize) -> Option<Vec3> {
     let (a, b) = super::sketch::line_pts(sketch, l)?;
     let link = sketch.link(sketch.points.get(p)?.link.as_deref()?)?;
     let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
-    let own = own_place(s, link, body)?;
-    let seen = into_plane(s, plane, link, &own)?;
+    let own = solidcraft_doc::mat_inverse(&placed(s, link, body)?)?;
+    let seen = into_plane(s, shown, plane, link, body)?;
     let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
     let along = direction_between(frame.to_world(a).into(), frame.to_world(b).into())?;
-    let shown = |(at, axis): &(Vec3, Vec3)| {
+    let drawn = |(at, axis): &(Vec3, Vec3)| {
         let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, *at)));
         let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, *axis));
         directions_parallel(axis.into(), along, PARALLEL_ANGLE) && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
     };
     let of_face = model_face(s, link, body).and_then(|face| s.doc.exact_axis(&s.model, Reference::Face(&face)));
     let of_edge = |curve: usize| s.doc.exact_axis(&s.model, Reference::Edge(&model_edge(s, sketch, link, body, curve)?));
-    of_face.into_iter().chain(ending_at(sketch, link, p).filter_map(of_edge)).find(shown).map(|(_, axis)| axis)
+    of_face.into_iter().chain(ending_at(sketch, link, p).filter_map(of_edge)).find(drawn).map(|(_, axis)| axis)
 }
 
-/// One end of a distance: a point of a body in the body's own place, where the kernel reads it, and
-/// the way there from the design's frame.
+/// One end of a distance: a point of a body in the body's own place, where the kernel reads it.
 pub(super) struct End<'a> {
     link: &'a Link,
     pub body: &'a str,
+    /// The way there from the frame the plane's sketch is projected in, its component's.
     pub own: Mat,
+    /// The way from there into the design's frame, where the directions of faces and edges are read.
+    placed: Mat,
     pub at: Vec3,
 }
 
-/// A distance on a plane as the exact model has it, its directions in the design's frame.
+/// A distance on a plane as the exact model has it, its directions in the frame the plane's sketch is
+/// projected in, its component's.
 pub(super) struct Span<'a> {
     /// The way it runs.
     pub along: Vec3,
@@ -557,16 +569,17 @@ enum Taken {
     Line(usize),
 }
 
-/// The way the distance `kind` runs, in the design's frame, and each of its two ends with the flat
-/// faces square to that way there.
+/// The way the distance `kind` runs, in the frame [`Span`] gives it in, and each of its two ends with
+/// the flat faces square to that way there.
 fn width<'a>(
     s: &Session,
+    shown: &Document,
     plane: &AnnotationPlane,
     sketch: &'a Sketch,
     kind: &ConstraintKind,
     frame: &Plane,
 ) -> Option<(Vec3, [(End<'a>, Vec<usize>); 2])> {
-    let Span { along, ends, .. } = span(s, plane, sketch, kind, frame)?;
+    let Span { along, ends, .. } = span(s, shown, plane, sketch, kind, frame)?;
     Some((
         along,
         ends.map(|end| {
@@ -583,8 +596,7 @@ pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow
         return Vec::new();
     }
     let kind = now.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| &c.kind);
-    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok();
-    let ends = kind.zip(frame).and_then(|(kind, frame)| width(s, plane, &now.sketch, kind, &frame));
+    let ends = kind.zip(shown_on(s, plane)).and_then(|(kind, (shown, frame))| width(s, &shown, plane, &now.sketch, kind, &frame));
     let mut out = Vec::new();
     for (end, faces) in ends.into_iter().flat_map(|(_, ends)| ends) {
         let face = |index| s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok();
@@ -593,26 +605,37 @@ pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow
     out
 }
 
-/// The way from the design's frame into the own place of `body`, on the placement `link` reads.
-fn own_place(s: &Session, link: &Link, body: &str) -> Option<Mat> {
+/// The way from the own place of `body` into the design's frame, on the placement `link` reads.
+fn placed(s: &Session, link: &Link, body: &str) -> Option<Mat> {
     let state = s.model.state();
-    solidcraft_doc::mat_inverse(&s.doc.body_frame_at(state.body(body)?, link_path(link)).ok()?)
+    s.doc.body_frame_at(state.body(body)?, link_path(link)).ok()
 }
 
-/// The way from the own place of the body `link` reads, whose inverse is `own`, into the frame that
-/// `plane`'s sketch is projected in, its component's.
-fn into_plane(s: &Session, plane: &AnnotationPlane, link: &Link, own: &Mat) -> Option<Mat> {
+/// The way from the own place of `body`, which `link` reads, into the frame that `plane`'s sketch is
+/// projected in, its component's. A link with a placement of its own keeps the one it was read at;
+/// any other reads the part where it is in `shown`.
+fn into_plane(s: &Session, shown: &Document, plane: &AnnotationPlane, link: &Link, body: &str) -> Option<Mat> {
+    let doc: &Document = if link.placement.is_some() { &s.doc } else { shown };
+    let state = s.model.state();
+    // A frozen link still has the placement it was read at when that is gone: nothing is there then.
+    let at = doc.body_frame_at(state.body(body)?, link_path(link)).ok()?;
     if let Some(seen) = link.placement.as_ref().and_then(|placement| placement.seen) {
         return Some(seen);
     }
-    let component = solidcraft_doc::mat_inverse(&s.doc.component_transform(plane.component))?;
-    Some(solidcraft_doc::mat_mul(&component, &solidcraft_doc::mat_inverse(own)?))
+    Some(solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&doc.component_transform(plane.component))?, &at))
 }
 
-/// The distance `kind` measures on `plane`, whose sketch as the model has it now is `sketch` and
-/// whose frame is `frame`. `None` for another dimension, or one with an end that isn't told on a model
-/// face, edge or corner.
-pub(super) fn span<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, kind: &ConstraintKind, frame: &Plane) -> Option<Span<'a>> {
+/// The distance `kind` measures on `plane`, whose sketch as the model has it now is `sketch`, with the
+/// design and the plane's frame as [`shown_on`] gives them. `None` for another dimension, or one with
+/// an end that isn't told on a model face, edge or corner.
+pub(super) fn span<'a>(
+    s: &Session,
+    shown: &Document,
+    plane: &AnnotationPlane,
+    sketch: &'a Sketch,
+    kind: &ConstraintKind,
+    frame: &Plane,
+) -> Option<Span<'a>> {
     let taken = match *kind {
         ConstraintKind::Distance { p, q, .. } | ConstraintKind::DistanceX { p, q, .. } | ConstraintKind::DistanceY { p, q, .. } => {
             [Taken::Point(p), Taken::Point(q)]
@@ -635,14 +658,8 @@ pub(super) fn span<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch,
         }),
         _ => false,
     };
-    let [a, b] = taken.map(|taken| end(s, plane, sketch, frame, dir, taken));
-    Some(Span {
-        along: placed(s, plane, frame.dir_to_world(dir)),
-        through: placed(s, plane, frame.normal()),
-        beside: placed(s, plane, frame.dir_to_world(dir.perp())),
-        one_edge,
-        ends: [a?, b?],
-    })
+    let [a, b] = taken.map(|taken| end(s, shown, plane, sketch, frame, dir, taken));
+    Some(Span { along: frame.dir_to_world(dir), through: frame.normal(), beside: frame.dir_to_world(dir.perp()), one_edge, ends: [a?, b?] })
 }
 
 /// The point of the model that `taken`, one end of a distance along `dir` on `plane`, stands for, by
@@ -654,14 +671,15 @@ pub(super) fn span<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch,
 /// - Of any other edge it is the end that projects onto the measured point.
 /// - A corner, an edge seen end on, and a square edge that isn't found by name, are where they were
 ///   picked.
-fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Plane, dir: Vec2, taken: Taken) -> Option<End<'a>> {
+fn end<'a>(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Plane, dir: Vec2, taken: Taken) -> Option<End<'a>> {
     let link = match taken {
         Taken::Point(p) => sketch.points.get(p)?.link.as_deref()?,
         Taken::Line(l) => sketch.curves.get(l)?.link.as_deref()?,
     };
     let link = sketch.links.iter().find(|l| l.id == link)?;
     let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return None };
-    let own = own_place(s, link, body)?;
+    let seen = into_plane(s, shown, plane, link, body)?;
+    let own = solidcraft_doc::mat_inverse(&seen)?;
     let square = |curve: &usize| super::sketch::line_pts(sketch, *curve).is_some_and(|(a, b)| parallel([a, b], [Vec2::default(), dir.perp()]));
     let (across, others): (Vec<usize>, Vec<usize>) = match taken {
         Taken::Line(l) => (vec![l], Vec::new()),
@@ -670,7 +688,6 @@ fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Pla
     let at = match taken {
         Taken::Point(p) if across.is_empty() && !others.is_empty() => {
             let measured = sketch.point(p)?;
-            let seen = into_plane(s, plane, link, &own)?;
             let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
             let here = |corner: &Vec3| frame.to_local(solidcraft_doc::apply_point(&seen, *corner)).dist(measured) <= reach;
             others.iter().filter_map(|curve| edge_points(s, sketch, link, body, *curve)?.ends).flatten().find(here)?
@@ -679,10 +696,10 @@ fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Pla
             // A pick on one of several placements keeps its point in the body's own place, any other in
             // the frame of the plane's component.
             Some(_) => *at,
-            None => solidcraft_doc::apply_point(&own, solidcraft_doc::apply_point(&s.doc.component_transform(plane.component), *at)),
+            None => solidcraft_doc::apply_point(&own, *at),
         }),
     };
-    Some(End { link, body, own, at })
+    Some(End { link, body, own, placed: placed(s, link, body)?, at })
 }
 
 /// The curves of `link` in `sketch` with an end at point `p`.
@@ -722,7 +739,8 @@ fn model_edge(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usiz
     Some(ModelEdge { body: body.to_owned(), origin_feature, name: name.clone(), path: link_path(link).to_vec() })
 }
 
-/// The flat faces at `end` that are square to `along`, a direction of the design's frame.
+/// The flat faces at `end` that are square to `along`, a direction of the frame [`End::own`] starts
+/// from.
 fn flat_faces_at(s: &Session, end: &End<'_>, along: Vec3) -> Vec<usize> {
     let state = s.model.state();
     let Some(b) = state.body(end.body) else { return Vec::new() };
