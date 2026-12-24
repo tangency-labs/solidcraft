@@ -40619,6 +40619,147 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
     }
 }
 
+/// #32351: the top round leaves a 0.00002-wide annulus beside the bore.
+#[test]
+fn cone_boss_round_beside_bore_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let plate = make_cylinder([0.0; 3], 40.0, 8.0).unwrap();
+    let boss = make_cone([0.0, 0.0, 8.0], 20.0, 14.6, 24.0).unwrap();
+    let body = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let bore = make_cylinder([0.0, 0.0, -1.0], 12.19998, 34.0).unwrap();
+    let body = boolean(body, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let top = edge_at(&body, [8.76, 11.68, 32.0]);
+    blend(&body, Blend::Round, &[top], &[3.0], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("top round beside bore: {error:#?}"));
+    let foot = edge_at(&body, [12.0, 16.0, 8.0]);
+    blend(&body, Blend::Round, &[foot], &[4.0], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("boss foot round: {error:#?}"));
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    // Analytic volume supplied with the issue: frustum and plate less the bore,
+    // with the two circular meridian segments revolved about the boss axis.
+    let expected = 48156.68581723936;
+    let actual = volume(&body);
+    assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
+
+    // The unbored solid's volume: the value above plus the bore, pi * 12.19998^2 * 32.
+    let unbored = 63_119.665_576_098_45;
+    let mut failures = Vec::new();
+    for (turned, far, scale, gap, hole_first) in [
+        (false, false, 1.0, 0.000_03, true),
+        (false, true, 1.0, 0.000_02, true),
+        (true, false, 1.0, 0.000_02, true),
+        (true, true, 1.0, 0.000_02, true),
+        (false, true, 1000.0, 0.000_02, false),
+        (false, true, 1000.0, 0.000_03, false),
+    ] {
+        let case =
+            format!("turned={turned} far={far} scale={scale} gap={gap} hole_first={hole_first}");
+        // Rigid motions keep the volume, and the gap is absolute: it does not scale.
+        let bore_radius = 12.2 * scale - gap;
+        let expected =
+            unbored * scale * scale * scale - PI * bore_radius * bore_radius * 32.0 * scale;
+        let _ = solidcore_ops::session::take_failure_detail();
+        let _ = solidcore_ops::session::take_check_findings();
+        match bored_cone_boss(turned, far, scale, bore_radius, hole_first) {
+            Ok(body) => {
+                let report = body.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("{case}: {report}"));
+                }
+                if body.solid_count().unwrap() != 1 {
+                    failures.push(format!("{case}: not one solid"));
+                }
+                // 1e-11 of the volume is far under what the gap itself sweeps along the
+                // bore (2 pi * 12.2 * 0.00002 * 32 = 0.049 at scale 1, 1e-6 of the volume;
+                // 49000 at scale 1000, 1e-9 of it), so a bore drawn onto the round's edge
+                // would show.
+                let actual = volume(&body);
+                if rel(actual, expected) >= 1e-11 {
+                    failures.push(format!("{case}: volume {actual}, not {expected}"));
+                }
+            }
+            Err(error) => failures.push(format!(
+                "{case}: {error}: {:?}, check: {:?}",
+                solidcore_ops::session::take_failure_detail(),
+                solidcore_ops::session::take_check_findings()
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #32351: the plate with the cone boss, both rounds and the bore, in either order, built
+/// where `turned` and `far` put it.
+fn bored_cone_boss(
+    turned: bool,
+    far: bool,
+    scale: f64,
+    bore_radius: f64,
+    hole_first: bool,
+) -> Result<Body, String> {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    // Rows are the images of the axes and the translation is the last row. The turn
+    // composes two 3-4-5 rotations.
+    let mut motion = solidcore::Transform::IDENTITY;
+    if turned {
+        motion.m[0] = [0.6, 0.8, 0.0, 0.0];
+        motion.m[1] = [-0.48, 0.36, 0.8, 0.0];
+        motion.m[2] = [0.64, -0.48, 0.6, 0.0];
+    }
+    if far {
+        motion.m[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    }
+    let plate = make_cylinder([0.0; 3], 40.0 * scale, 8.0 * scale).unwrap();
+    let boss = make_cone(
+        [0.0, 0.0, 8.0 * scale],
+        20.0 * scale,
+        14.6 * scale,
+        24.0 * scale,
+    )
+    .unwrap();
+    let bore = make_cylinder([0.0, 0.0, -scale], bore_radius, 34.0 * scale).unwrap();
+    for operand in [&plate, &boss, &bore] {
+        operand.transform(&motion.m).unwrap();
+    }
+    let cut = |body: Body, bore: Body| -> Result<Body, String> {
+        boolean(body, bore, BooleanOp::Subtract)
+            .map_err(|error| format!("bore: {error:?}"))?
+            .ok_or_else(|| "bore: nothing left".to_owned())
+    };
+    let round = |body: &Body, point: [f64; 3], radius: f64| -> Result<(), String> {
+        let at = motion.transform_point(Vec3::from_array(point.map(|v| v * scale)));
+        blend(
+            body,
+            Blend::Round,
+            &[edge_at(body, at.to_array())],
+            &[radius * scale],
+            &[],
+            Corners::Filled,
+        )
+        .map(|_| ())
+        .map_err(|error| format!("round {radius}: {error:?}"))
+    };
+    let (top, foot) = ([8.76, 11.68, 32.0], [12.0, 16.0, 8.0]);
+    let body = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    if hole_first {
+        let body = cut(body, bore)?;
+        round(&body, top, 3.0)?;
+        round(&body, foot, 4.0)?;
+        Ok(body)
+    } else {
+        round(&body, foot, 4.0)?;
+        round(&body, top, 3.0)?;
+        cut(body, bore)
+    }
+}
+
 /// A triangular prism with its sharp upright edge rounded by a radius that grows or shrinks along
 /// it, shelled inward with that round open: as made it builds whichever end the larger radius is
 /// at, and to the same volume. The walls' ends at the round are trimmed at each corner of the

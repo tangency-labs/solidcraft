@@ -903,6 +903,9 @@ thread_local! {
     /// The kernel's own statement of the last error a call on this thread failed with
     /// ([`take_failure_detail`]).
     static DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// What the last validity check to refuse a result on this thread found
+    /// ([`take_check_findings`]).
+    static FINDINGS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// The call running on this thread ([`current_call`]).
     static CURRENT: Cell<Option<&'static str>> = const { Cell::new(None) };
     /// The code of the last failed call on this thread ([`take_failure_code`]).
@@ -1104,6 +1107,21 @@ pub fn current_call() -> Option<String> {
 #[must_use]
 pub fn take_failure_detail() -> Option<String> {
     DETAIL.with(std::cell::RefCell::take)
+}
+
+/// The failure lines of the last validity check that refused a result on this thread, for a
+/// diagnostic ([`Error::NotSolidBecause`] names only the test). Taken: the next call returns
+/// `None` until a check refuses again, so take it before a call to drop an older one. A call may
+/// try several constructions, so this can be a refusal the call went on to recover from.
+#[must_use]
+pub fn take_check_findings() -> Option<String> {
+    FINDINGS.with(std::cell::RefCell::take)
+}
+
+/// Keeps what a validity check that refused a result found ([`take_check_findings`]).
+pub(crate) fn keep_findings(lines: &[String]) {
+    // (a thread being torn down keeps nothing)
+    let _ = FINDINGS.try_with(|f| f.replace(Some(lines.join("; "))));
 }
 
 /// What the last call on this thread that failed failed with, as stable data

@@ -499,8 +499,11 @@ fn half_ends<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Resul
 /// runs along, where its two ends say. An end classified to a half is on it; an end at a
 /// vertex is on each half that vertex ends (the split vertex ends both). The interval
 /// runs along the one half both its ends are on. `None` where the ends leave it open: an
-/// end on neither half (in a face, say), both ends at vertices of both halves (a closed
-/// edge), or ends on different halves (a curve that doubles back past the split).
+/// end on neither half (in a face, say), ends on different halves (a curve that doubles
+/// back past the split), or any ends when the old edge was closed. The two halves of a
+/// closed edge share both their vertices, and an end at the edge's own vertex, where its
+/// parameter range starts and ends, is on both halves but is classified to only one of
+/// them, by its parameter: it may name the half the interval does not run along (#32351).
 fn half_between<O: ClassObject>(
     start: &PointClassification<O>,
     end: &PointClassification<O>,
@@ -513,6 +516,9 @@ fn half_between<O: ClassObject>(
             _ => false,
         };
     let [first, second] = halves;
+    if second.1.iter().all(|v| v.is_some() && first.1.contains(v)) {
+        return None;
+    }
     match (
         on(start, first) && on(end, first),
         on(start, second) && on(end, second),
@@ -5915,6 +5921,82 @@ mod tests {
             many <= 6 * few.max(1),
             "{few} polls for 8 intervals, {many} for 32"
         );
+    }
+
+    /// #32351: a curve runs once round a cylinder's rim, a closed edge, in two intervals that
+    /// meet a third of the way round. Their other ends are at the rim's own vertex, which is
+    /// on the rim at both ends of its parameter range, and each is classified with the
+    /// parameter of the other interval's side. The split at the meeting point leaves two
+    /// pieces with the same two vertices; each interval is on the piece its middle is on,
+    /// not on the piece its end's parameter names.
+    #[test]
+    fn splitting_a_closed_edge_puts_each_interval_on_the_piece_it_runs_along() {
+        let mut k = Kernel::default();
+        let mut brep = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            12.2,
+            32.0,
+        )
+        .expect("cylinder");
+        brep.set_editing_enabled(true);
+        let rim = crate::topology::brep::p1::edges(&brep, None)
+            .expect("edges")
+            .into_iter()
+            .find(|&e| {
+                let start = topo_edge::start_vertex(&brep, e).expect("vertex");
+                start.is_some() && start == topo_edge::end_vertex(&brep, e).expect("vertex")
+            })
+            .expect("a rim");
+        let span = topo_edge::interval(&brep, rim).expect("interval");
+        let curve = topo_edge::curve(&brep, rim)
+            .expect("curve")
+            .expect("a curve")
+            .copy(&k)
+            .expect("copy");
+        let meet = span.evaluate(1.0 / 3.0);
+        let mut geo = EditedBox {
+            brep,
+            curve,
+            records: crate::topology::topology::NotifyRecords::default(),
+            attributes: crate::geom::attribute::AttributeStore::default(),
+        };
+        let whole = T::Entity(EntityRef::Edge(rim));
+        let mut cc = CurveClassification::<T>::new(&k);
+        cc.set_curve(Some(T::Curve), false);
+        cc.set_size(&k, 2).expect("size");
+        let pieces = [(span.min(), meet), (meet, span.max())];
+        for (i, (from, to)) in pieces.into_iter().enumerate() {
+            let ivl = cc.at_mut(i).expect("interval");
+            ivl.interval = Extent1d::from_min_max(from, to);
+            let (start, end) = if i == 0 {
+                (span.max(), meet)
+            } else {
+                (meet, span.min())
+            };
+            for pc in [&mut ivl.start, &mut ivl.mid, &mut ivl.end] {
+                pc.set_class_object(PointClassType::Edge, Some(whole));
+            }
+            ivl.start.set_t_param(start, false);
+            ivl.end.set_t_param(end, false);
+        }
+
+        cc.merge_point_class_mut(&mut k, &mut geo, 1, None, None)
+            .expect("merge");
+
+        for (i, (from, to)) in pieces.into_iter().enumerate() {
+            let Some(T::Entity(EntityRef::Edge(piece))) = cc.at(i).expect("interval").mid.object()
+            else {
+                panic!("interval {i} is on no edge");
+            };
+            let on = topo_edge::interval(&geo.brep, piece).expect("interval");
+            assert!(
+                (on.min() - from).abs() < 1e-9 && (on.max() - to).abs() < 1e-9,
+                "interval {i}, {from} to {to}, is on the piece from {} to {}",
+                on.min(),
+                on.max()
+            );
+        }
     }
 
     /// The curve `(x1 - len (1 - t), curv (len (1 - t))^2 / 2, 1)` over `[0, 1]`: a parabola
