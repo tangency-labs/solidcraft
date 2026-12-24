@@ -857,6 +857,7 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
             && let Ok(part) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
+            notes.extend(carried_on(&faces, &part.face_origin));
             return Ok((part, notes));
         }
         if (left_out.is_empty() && !open_shell) || left_out.len() >= faces.len() || rounds >= MAX_LEFT_OUT_ROUNDS {
@@ -904,7 +905,15 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         log::debug!(target: "step", "item #{item}: its faces not stitched ({e})");
         refused
     })?;
+    notes.extend(carried_on(&faces, &part.face_origin));
     Ok((part, notes))
+}
+
+/// The note for the splines carried on in the faces `returned`, of those read one by one, an edge
+/// two faces share counted once.
+fn carried_on(faces: &[solidcore_step::topology::FaceRead], returned: &[u64]) -> Option<Note> {
+    let carried: Vec<(u64, f64)> = faces.iter().filter(|f| returned.contains(&f.face)).flat_map(|f| f.carried.iter().copied()).collect();
+    solidcore_step::topology::carried_note(&carried).map(Note::Repaired)
 }
 
 /// A refusal of SMLib's that names a face of the record it was given by its index there
