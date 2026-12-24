@@ -2227,7 +2227,8 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
     // Every body's names are read below: work out the ones not known yet on all cores first
     // (each body's names are its own, whichever thread works them out).
     naming::warm_names(st.bodies.iter().filter(|b| !b.body.is_mesh()));
-    match locate_in(st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()), name, Some(p)) {
+    let solids = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh());
+    match misnamed_round(solids.clone(), name, p, locate_in(solids, name, Some(p))) {
         // A rib's number another face holds now is not the saved face (#33935).
         Ok(hit) if !hit.on_point => Some(renumbered_rib_face(st, name, p, &hit).unwrap_or(hit)),
         Ok(hit) => Some(hit),
@@ -2364,6 +2365,89 @@ fn numbered_sphere_parts(names: &Names, parts: &[impl AsRef<str>]) -> Option<Vec
         }
     }
     Some(candidates)
+}
+
+/// How far, in mm, a point picked on a round may lie from the same round as another version of
+/// SolidCraft fits it.
+const ROUND_REFIT_TOL: f64 = 1e-3;
+
+/// What the name of a piece of a round finds, `found`, checked against its saved point `p`.
+///
+/// Builds before #36528 could name a face beside a round as a piece of the round: the side of a
+/// post as piece 6 of the round of its rim (`F4:blend(F1:bottom|F1:side)#[…]#6`), or the round of
+/// its foot as the piece beside the boss (`F4:blend(F1:bottom|F1:side)#[F2:side]`). Such a face has
+/// its own name now, and the saved name finds nothing, or a real piece of the round. The saved
+/// point still lies on the face that was picked, and a point picked on a round is never on a face
+/// the round was made between: the round leaves such a face where it touches it. So when the
+/// point is exactly on one face, which is no round and which only features of the saved name made,
+/// that face is the one that was saved.
+///
+/// A name whose face holds the point stands. So does the very name of a face, or of a piece that
+/// keeps its number, where the point does not say otherwise: an edit moved the face, and the name
+/// follows it. Any other face the name finds is a guess: the feature asks for the face again,
+/// unless the point is on no other face and is within [`ROUND_REFIT_TOL`] of the found one, or a
+/// face of the name, which has no number, is still around the found one.
+fn misnamed_round<'a>(
+    bodies: impl Iterator<Item = (usize, &'a ModelBody)>,
+    name: &str,
+    p: Vec3,
+    found: Result<FaceHit, Miss>,
+) -> Result<FaceHit, Miss> {
+    let Some(wanted) = crate::persistent_name::FaceName::parse(name).ok().filter(is_round_piece) else { return found };
+    let number = |n: &str| n.rsplit_once('#').map(|(_, number)| number).filter(|number| !number.starts_with('[')).map(str::to_owned);
+    let features = wanted.features();
+    let mut at_point: Vec<(FaceHit, bool)> = Vec::new();
+    let (mut fits, mut likely) = (false, false);
+    for (body, b) in bodies {
+        let names = naming::names(b);
+        if let Ok(hit) = found
+            && hit.body == body
+        {
+            let still_around = || crate::history_names::qualifier_status(&names, hit.face, name, "").is_some_and(|s| s.matched > 0);
+            likely = (number(name).is_none() && still_around())
+                || b.body.point_lies_on_face(hit.face, p, ROUND_REFIT_TOL).is_ok_and(|point| point.is_some());
+            fits = match crate::history_names::matches_read(&names, hit.face, name, Some(&wanted)) {
+                // The number of a piece can be another piece's now; a name without one can't.
+                Some(Match::Exact) if number(name).is_none() => return found,
+                Some(Match::Exact) => true,
+                // Faces around it still tell the piece apart, and its number is still a piece's.
+                Some(Match::Piece) => names.faces.get(hit.face).is_some_and(|own| number(own) == number(name)),
+                _ => false,
+            };
+        }
+        for (face, point) in faces_at_saved_point(b, p) {
+            // The found face itself holds the point.
+            if found.is_ok_and(|hit| (hit.body, hit.face) == (body, face)) {
+                return found;
+            }
+            let own = names.faces.get(face).and_then(|own| crate::persistent_name::FaceName::parse(own).ok());
+            let beside = own.is_some_and(|own| round_of(&own).is_none() && own.features().iter().all(|f| features.contains(f)));
+            at_point.push((FaceHit { body, face, point, verified: names.verified(face), on_point: true }, beside));
+        }
+    }
+    match at_point.as_slice() {
+        &[(hit, true)] => Ok(hit),
+        _ if fits => found,
+        [] if likely => found,
+        _ => found.and(Err(Miss::Several)),
+    }
+}
+
+/// The round a face is, or that a shell's inner wall was offset from.
+fn round_of(name: &crate::persistent_name::FaceName) -> Option<&crate::persistent_name::FaceName> {
+    let mut face = name;
+    while let crate::persistent_name::Base::Inner { offsets, .. } = &face.base {
+        face = offsets;
+    }
+    face.is_blend().then_some(face)
+}
+
+/// Whether a face name is a piece of a round, told apart by the faces around it or by a number, or
+/// a shell's inner wall of one.
+fn is_round_piece(name: &crate::persistent_name::FaceName) -> bool {
+    use crate::persistent_name::Suffix;
+    let piece = |n: &crate::persistent_name::FaceName| n.suffixes.iter().any(|s| matches!(s, Suffix::Piece(_) | Suffix::Numbered(_)));
+    round_of(name).is_some_and(|round| piece(round) || piece(name))
 }
 
 /// The features whose faces a face numbered among feature `fid`'s (`F7:face:2`) may be on body
@@ -2658,7 +2742,7 @@ pub(crate) fn locate_offset_face_on_body(doc: &crate::Document, st: &ModelState,
 /// by a face of a different body that inherited the same name.
 pub(crate) fn locate_owned_face(st: &ModelState, body: &str, name: &str, p: Vec3) -> Option<FaceHit> {
     let owner = st.bodies.iter().enumerate().find(|(_, b)| b.name == body && !b.body.is_mesh())?;
-    locate_in(std::iter::once(owner), name, Some(p)).ok()
+    misnamed_round(std::iter::once(owner), name, p, locate_in(std::iter::once(owner), name, Some(p))).ok()
 }
 
 /// [`locate_face_on_body`] with the recovery of a thread's face: a round side (cylinder or cone) saved by
@@ -3229,7 +3313,8 @@ fn locate_face_on_body_with(st: &ModelState, body: Option<&str>, name: &str, p: 
     if let Some(i) = body.and_then(|n| st.bodies.iter().position(|b| b.name == n))
         && let Some(b) = st.bodies.get(i).filter(|b| !b.body.is_mesh())
     {
-        match locate_in(std::iter::once((i, b)), name, Some(p)) {
+        let one = std::iter::once((i, b));
+        match misnamed_round(one.clone(), name, p, locate_in(one, name, Some(p))) {
             Ok(hit) => return Some(hit),
             Err(Miss::Several) => return None,
             Err(Miss::Gone) => {}
@@ -3810,7 +3895,8 @@ pub fn faces_with_stem(b: &ModelBody, name: &str) -> Vec<usize> {
 
 /// [`locate_face`] on one body.
 pub(crate) fn locate_on(body: &ModelBody, name: &str, p: Vec3) -> Option<FaceHit> {
-    locate_in(std::iter::once((0, body)), name, Some(p)).ok()
+    let one = std::iter::once((0, body));
+    misnamed_round(one.clone(), name, p, locate_in(one, name, Some(p))).ok()
 }
 
 /// Find a saved manual Project face in its body. Older designs can name a numbered piece of
@@ -3821,7 +3907,8 @@ pub(crate) fn locate_projected_face(body: &ModelBody, name: &str, p: Vec3) -> Op
     if body.body.is_mesh() {
         return None;
     }
-    match locate_in(std::iter::once((0, body)), name, Some(p)) {
+    let one = std::iter::once((0, body));
+    match misnamed_round(one.clone(), name, p, locate_in(one, name, Some(p))) {
         // As [`locate_face`]: a rib's number another face holds now is not the saved face.
         Ok(hit) if !hit.on_point => Some(match rib_faces_at(body, name, p, true).as_slice() {
             [(face, point)] if differs_in_shape(body, hit.face, body, *face) => (*face, *point),

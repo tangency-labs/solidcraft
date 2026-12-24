@@ -1554,3 +1554,103 @@ fn a_numbered_face_of_a_mirrored_rib_is_found_at_its_saved_point() {
     let gone = format!("F{}:face:999", mirror["feature"]);
     assert_eq!(found_face(&s, &gone, at), Some(now));
 }
+
+/// A 40 x 30 x 10 block, its top edges at x = 40 and x = 0 rounded 2 mm, the round at x = 40 cut in
+/// two by a slot (x from 35, y 14 to 16, 5 deep), and `Copy`, an Offset of 0 mm of the face at
+/// `pick`, whose saved name is then `saved`.
+fn copy_beside_a_round(pick: [f64; 3], saved: &str) -> Value {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 30, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10], [0, 15, 10]], "radius": 2}));
+    let slot = json!({"corner": [35, 14, 5], "length": 30, "width": 2, "height": 10, "operation": "cut", "targets": ["Body1"]});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "surface.offset", json!({"faces": [pick], "distance": 0, "body": "Body1", "body_name": "Copy", "name": "Copied"}));
+    no_errors(&s);
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let copied = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Copied").unwrap();
+    assert!(copied["face_names"][0].is_string(), "{copied}");
+    copied["face_names"] = json!([saved]);
+    doc
+}
+
+fn copy_area(s: &Session) -> f64 {
+    let state = s.model.state();
+    solidcraft_kernel::measure(&state.body("Copy").unwrap().body).unwrap().area
+}
+
+/// Names 0.70.0 could give the top of [`copy_beside_a_round`]'s block, as pieces of the round beside
+/// it: a number alone finds nothing now, and one with faces around it finds a piece of the round.
+const TOP_NAMED_AFTER_ITS_ROUND: [&str; 3] = ["F2:blend(F1:+x|F1:+z)#3", "F2:blend(F1:+x|F1:+z)#[F1:+y,F3:+y]#3", "F2:blend(F1:+x|F1:+z)#[F1:+y]"];
+
+/// [`copy_beside_a_round`] without the copy, so that one face only is at each point.
+fn block_with_rounds() -> Session {
+    let mut doc = copy_beside_a_round([20.0, 15.0, 10.0], "F1:+z");
+    doc["features"].as_array_mut().unwrap().retain(|f| f["name"] != "Copied");
+    reopened_from(&doc)
+}
+
+/// #36528: 0.70.0 could name a face beside a round as a numbered piece of that round. Once the face
+/// has its own name, the saved point says which face was picked: the top between the two rounds
+/// less the slot, 36 x 30 - 3 x 2 mm², not a piece of a round, pi / 2 x 2 x 14 mm² = 44.0 mm².
+#[test]
+fn a_face_saved_as_a_piece_of_the_round_beside_it_is_found_at_its_saved_point() {
+    let mut s = block_with_rounds();
+    for saved in TOP_NAMED_AFTER_ITS_ROUND {
+        let copied = reopened_from(&copy_beside_a_round([20.0, 15.0, 10.0], saved));
+        assert!((copy_area(&copied) - 1074.0).abs() < 1e-6, "{saved}: {}", copy_area(&copied));
+        assert_eq!(found_face(&s, saved, [20.0, 15.0, 10.0]).as_deref(), Some("F1:+z"));
+    }
+    // A shell's inner wall is named after the wall it was offset from: 1 mm below the top.
+    run(&mut s, "solid.shell", json!({"faces": [[20, 15, 0]], "body": "Body1", "thickness": 1}));
+    no_errors(&s);
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    let inner = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).find(|n| n.ends_with(":inner(F1:+z)")).unwrap();
+    for name in TOP_NAMED_AFTER_ITS_ROUND {
+        let saved = inner.replace("F1:+z", name);
+        assert_eq!(found_face(&s, &saved, [20.0, 15.0, 9.0]).as_deref(), Some(inner), "{saved}");
+    }
+}
+
+/// The saved point decides only where it can: a name that still fits is followed as before, and
+/// where neither the name nor the point says which face it was, it has to be picked again.
+#[test]
+fn a_numbered_piece_of_a_round_is_never_guessed() {
+    let [_, saved, _] = TOP_NAMED_AFTER_ITS_ROUND;
+    let piece = "F2:blend(F1:+x|F1:+z)#[F1:+y,F3:+y]";
+    let half = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let on_round = [38.0 + half, 22.0, 8.0 + half];
+    let mut s = block_with_rounds();
+    assert_eq!(found_face(&s, saved, on_round).as_deref(), Some(piece));
+    // On the edge of the top and a side, and on the round of the other edge.
+    assert_eq!(found_face(&s, saved, [20.0, 0.0, 10.0]), None);
+    assert_eq!(found_face(&s, saved, [2.0 - half, 15.0, 8.0 + half]), None);
+    // A longer block takes the round 10 mm on, and its old point is inside the block, on no face.
+    // The piece's own name follows it. A number that no piece has any more does not say that it was
+    // this piece.
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "50 mm"}));
+    no_errors(&s);
+    assert_eq!(found_face(&s, piece, on_round).as_deref(), Some(piece));
+    assert_eq!(found_face(&s, saved, on_round), None);
+}
+
+/// `post-side-named-after-its-rim-round-0.70.0.sc` was saved by SolidCraft 0.70.0: a 20 x 20 mm
+/// post with a side boss whose foot is rounded 4 mm, both rims rounded 2 mm, and `Copy`, an Offset
+/// of 0 mm of the post's side, which 0.70.0 named as piece 6 of the rims' round (#36528). Opened
+/// in a window and rebuilt, the copy is still the side.
+#[test]
+fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/post-side-named-after-its-rim-round-0.70.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = copy_area(&s);
+    s.settle_recheck(true);
+    no_errors(&s);
+    assert!((copy_area(&s) - saved).abs() < 1e-3, "opened: {} mm², saved {saved} mm²", copy_area(&s));
+    let mut rebuilt = crate::session();
+    run(&mut rebuilt, "doc.open", json!({"path": path.to_string_lossy()}));
+    run(&mut rebuilt, "timeline.compute_all", json!({}));
+    no_errors(&rebuilt);
+    assert!((copy_area(&rebuilt) - saved).abs() < 1e-3, "rebuilt: {} mm², saved {saved} mm²", copy_area(&rebuilt));
+}
