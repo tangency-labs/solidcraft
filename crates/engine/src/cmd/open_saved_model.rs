@@ -2271,7 +2271,11 @@ mod tests {
         s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
         s.execute("solid.box", &json!({"body_name": "Block", "corner": [100, 0, 0], "length": 10, "width": 20, "height": 30})).unwrap();
         s.execute("solid.fillet", &json!({"edges": [[110, 10, 30]], "radius": 2})).unwrap();
-        s.execute("parameters.change", &json!({"name": width, "expression": "-10"})).unwrap();
+        // A width the sketch cannot take: `parameters.change` refuses it, so it is set in the design.
+        let mut doc = (*s.doc).clone();
+        doc.change_param(&width, "-10", None, None).unwrap();
+        s.set_doc(doc);
+        s.refresh();
         let failed = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
         assert_eq!(failed(&s), 2, "the sketch and its extrusion");
         let mut shown = Session::with_model(s.doc.clone(), solidcraft_doc::Visibility::default(), s.model.clone());
