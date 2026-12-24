@@ -302,6 +302,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BOUNDARY_CONTRACT)
         .output(output_schema_for::<crate::schema::select::BoundaryResult>)
         .params("body?: world body name, faces?: face indices of it (default: the selected faces, else the last selected body), holes?: bool, add?: bool → selects the edges that bound exactly one face of the set (exact topology), outer loops only unless holes (a hole: a walk of the faces' inner loops only); a body alone gives its free edges → selected, body, edges, loops, holes_left"),
+    CommandSpec::new("select.tangent_faces", "Select Tangent Faces", crate::checked!("select.tangent_faces", select_tangent_faces))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&TANGENT_FACES_CONTRACT)
+        .output(output_schema_for::<crate::schema::select::TangentFacesResult>)
+        .params("body?: world body name and faces?: face indices of it, together (default: the selected faces), add?: bool → selects those faces and every face that runs on from them smoothly, across edges whose two faces meet tangentially all along (exact surfaces), stopping at sharp edges → selected, body, faces"),
     CommandSpec::new("select.clear", "Clear Selection", crate::checked!("select.clear", select_clear))
         .any_part()
         .icon("select")
@@ -381,6 +388,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 const SELECT_SET_CONTRACT: TypedContract<SelectSetParams> = TypedContract::new();
 const SELECT_FILTER_CONTRACT: TypedContract<SelectFilterParams> = TypedContract::new();
 const BOUNDARY_CONTRACT: TypedContract<crate::schema::select::BoundaryParams> = TypedContract::new();
+const TANGENT_FACES_CONTRACT: TypedContract<crate::schema::select::TangentFacesParams> = TypedContract::new();
 const SELECT_CLEAR_CONTRACT: TypedContract<SelectClearParams> = TypedContract::new();
 const SELECT_ALL_CONTRACT: TypedContract<SelectAllParams> = TypedContract::new();
 const SELECT_INVERT_CONTRACT: TypedContract<SelectInvertParams> = TypedContract::new();
@@ -4193,6 +4201,57 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
     let result =
         crate::schema::select::BoundaryResult { selected, body: name, edges, loops: kept.len(), holes_left: left.len(), param_warnings: Vec::new() };
     reply(CMD, result)
+}
+
+/// `select.tangent_faces`: a set of faces with every face that runs on from them smoothly, on the
+/// body's exact surfaces (#18097). See [`crate::schema::select::TangentFacesParams`].
+fn select_tangent_faces(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.tangent_faces";
+    let request: crate::schema::select::TangentFacesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let (name, picked): (String, Vec<usize>) = match (request.body, request.faces) {
+        (Some(body), Some(faces)) => (body, faces),
+        (None, None) => {
+            let mut selected = s.selection.iter().filter_map(|x| match x {
+                Sel::Face { body, index, .. } => Some((body, *index)),
+                _ => None,
+            });
+            let (body, first) = selected.next().ok_or_else(|| bad(CMD, "select a face, or give body and faces"))?;
+            let mut faces = vec![first];
+            for (other, index) in selected {
+                if other != body {
+                    return Err(bad(CMD, "select faces of one body"));
+                }
+                faces.push(index);
+            }
+            (body.clone(), faces)
+        }
+        _ => return Err(bad(CMD, "give body and faces together")),
+    };
+    let state = s.world_state()?;
+    let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+    if body.body.is_mesh() {
+        return Err(bad(CMD, format!("`{name}` is a mesh body: tangent faces are found on solid and surface bodies")));
+    }
+    if picked.is_empty() {
+        return Err(bad(CMD, "faces is empty"));
+    }
+    let count = body.body.face_count();
+    if let Some(i) = picked.iter().find(|i| **i >= count) {
+        return Err(bad(CMD, format!("no face {i} of `{name}`")));
+    }
+    let faces = solidcraft_kernel::tangent_face_chain_of_faces(&body.body, &picked, solidcraft_geom::TANGENT_CHAIN)?;
+    drop(state);
+    // A face already selected stays as it was picked (its pick point is part of the selection).
+    let items: Vec<Value> = faces
+        .iter()
+        .map(|f| match s.selection.iter().find(|x| matches!(x, Sel::Face { body, index, .. } if *body == name && index == f)) {
+            Some(kept) => json!(kept),
+            None => json!({"type": "face", "body": name, "index": f}),
+        })
+        .collect();
+    let set = select_set(s, &json!({"items": items, "add": request.add.unwrap_or(false)}))?;
+    let selected = set.get("selected").and_then(Value::as_u64).unwrap_or_default() as usize;
+    reply(CMD, crate::schema::select::TangentFacesResult { selected, body: name, faces, param_warnings: Vec::new() })
 }
 
 /// The closed walks round the boundary of a face set: each boundary edge (one use in the set) is

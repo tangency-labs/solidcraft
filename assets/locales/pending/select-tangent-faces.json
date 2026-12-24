@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.select.tangent_faces": "Select Tangent Faces"
+  },
+  "ar": {
+    "cmd.select.tangent_faces": "تحديد الوجوه المماسية"
+  },
+  "he": {
+    "cmd.select.tangent_faces": "בחירת פאות משיקות"
+  },
+  "ja": {
+    "cmd.select.tangent_faces": "接する面を選択"
+  },
+  "vi": {
+    "cmd.select.tangent_faces": "Chọn các bề mặt tiếp tuyến"
+  },
+  "zh": {
+    "cmd.select.tangent_faces": "选择相切面"
+  },
+  "de": {
+    "cmd.select.tangent_faces": "Tangentiale Flächen auswählen"
+  },
+  "ko": {
+    "cmd.select.tangent_faces": "접하는 면 선택"
+  }
+}

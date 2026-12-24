@@ -1660,6 +1660,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
+        v.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -4939,6 +4940,24 @@ mod tests {
         let faces: Vec<usize> =
             h.app.session.selection.iter().filter_map(|s| if let Sel::Face { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(faces, [1, 2, 3, 4, 5]);
+    }
+
+    /// #18097: a face's menu offers Select Tangent Faces right under Select Boundary, and running it
+    /// on one wall of a block with a rounded upright edge selects that wall, the round and the next
+    /// wall.
+    #[test]
+    fn the_face_menu_selects_tangent_faces() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":2})).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"face","body":"A","point":[6,0,5]}]})).unwrap();
+        let menu = items(&h.app, &Target::Viewport);
+        let at = menu.iter().position(|i| i.id == "select.boundary").expect("a face offers Select Boundary");
+        let item = menu.get(at + 1).expect("a row under it");
+        assert_eq!((item.id.as_str(), item.label.as_ref(), item.enabled), ("select.tangent_faces", "Select Tangent Faces", true));
+        run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        let faces = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { body, .. } if body == "A")).count();
+        assert_eq!((faces, h.app.session.selection.len()), (3, 3));
     }
 
     /// #20660: a point's distance from a construction line offers Toggle Radius / Diameter; the

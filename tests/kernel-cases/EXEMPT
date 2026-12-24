@@ -625,6 +625,7 @@ select.parallel_edges             the selection; crates/engine/src/cmd/edit_test
 select.same_look                  the selection
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
+select.tangent_faces              the selection; crates/engine/src/cmd/edit_tests.rs::select_tangent_faces_runs_round_rounded_walls_and_stops_at_sharp_edges
 selection.delete                  deletes what is selected through the commands that own each kind
 selection.get                     reads the selection, read only; crates/engine/src/cmd/edit_tests.rs
 settings.profile.apply            settings profiles: preferences saved, applied and shared

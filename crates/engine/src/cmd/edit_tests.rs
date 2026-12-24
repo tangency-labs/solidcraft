@@ -4641,6 +4641,68 @@ fn select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes() {
 }
 
 #[cfg(feature = "solidcore")]
+/// #18097: one wall of a block with rounded upright edges selects its four walls and four rounds,
+/// not the top or bottom they meet at sharp edges; the top runs on into nothing. The picked face
+/// keeps its pick point, `add` keeps the rest of the selection, and a bad call is refused with the
+/// selection as it was.
+#[test]
+fn select_tangent_faces_runs_round_rounded_walls_and_stops_at_sharp_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name":"Block", "length":40, "width":20, "height":10}));
+    run(&mut s, "solid.fillet", json!({"edges":[[0,0,5],[40,0,5],[40,20,5],[0,20,5]], "radius":3}));
+    assert!(s.execute("select.tangent_faces", &json!({})).is_err(), "nothing selected");
+    let history = (s.undo.len(), s.redo.len());
+    let pick = |s: &mut Session, point: Value| {
+        run(s, "select.set", json!({"items":[{"type":"face","body":"Block","point":point}]}));
+        match s.selection.first() {
+            Some(Sel::Face { index, .. }) => *index,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (top, bottom) = (pick(&mut s, json!([20, 10, 10])), pick(&mut s, json!([20, 10, 0])));
+    let wall = pick(&mut s, json!([12, 0, 4]));
+    let picked = s.selection.clone();
+
+    let r = run(&mut s, "select.tangent_faces", json!({}));
+    assert_eq!((r["selected"].as_u64(), r["body"].as_str()), (Some(8), Some("Block")), "{r}");
+    let faces: Vec<u64> = r["faces"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!((faces.len(), faces.first()), (8, Some(&(wall as u64))), "{r}");
+    assert!(!faces.contains(&(top as u64)) && !faces.contains(&(bottom as u64)), "{r}");
+    assert_eq!(s.selection.len(), 8);
+    assert!(s.selection.contains(&picked[0]), "the wall stays as it was picked: {:?}", s.selection);
+    assert_eq!(history, (s.undo.len(), s.redo.len()), "selecting is not an undo step");
+
+    // Again changes nothing: the eight are the whole run.
+    assert_eq!(run(&mut s, "select.tangent_faces", json!({}))["selected"], 8);
+
+    let r = run(&mut s, "select.tangent_faces", json!({"body":"Block", "faces":[top]}));
+    assert_eq!((r["selected"].as_u64(), &r["faces"]), (Some(1), &json!([top])), "sharp edges all round: {r}");
+    let r = run(&mut s, "select.tangent_faces", json!({"body":"Block", "faces":[wall], "add":true}));
+    assert_eq!(r["selected"], 9, "{r}");
+
+    let selected = s.selection.clone();
+    for params in [
+        json!({"body":"Block"}),
+        json!({"faces":[top]}),
+        json!({"body":"Missing", "faces":[0]}),
+        json!({"body":"Block", "faces":[]}),
+        json!({"body":"Block", "faces":[u64::MAX]}),
+        json!({"body":"Block", "faces":[-1]}),
+        json!({"body":"Block", "faces":[top], "extra":true}),
+        json!({"body":"Block", "faces":[top], "add":"yes"}),
+        json!([]),
+    ] {
+        assert!(s.execute("select.tangent_faces", &params).is_err(), "{params}");
+        assert_eq!(s.selection, selected, "{params}");
+    }
+
+    // Faces of two bodies are refused, as Select Boundary refuses them.
+    run(&mut s, "solid.box", json!({"body_name":"Other", "corner":[60,0,0], "length":5, "width":5, "height":5}));
+    run(&mut s, "select.set", json!({"items":[{"type":"face","body":"Block","index":wall},{"type":"face","body":"Other","index":0}]}));
+    assert!(s.execute("select.tangent_faces", &json!({})).is_err(), "two bodies");
+}
+
+#[cfg(feature = "solidcore")]
 /// #18094: one rim edge of a pocket selects the pocket's rim, the loop of the flat top face that
 /// holds the edge, from the exact topology; `face` picks another of the edge's faces, and a call
 /// that names no edge, half an edge, a face the edge doesn't bound or an unknown key is refused
