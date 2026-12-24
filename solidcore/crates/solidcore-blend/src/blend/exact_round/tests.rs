@@ -220,6 +220,117 @@ fn a_wall_tip_round_is_built_at_every_radius_far_from_the_origin() {
     }
 }
 
+/// A clamped spline's point at `t`, by de Boor.
+fn spline_at(knots: &[f64], row: &[[f64; 4]], t: f64) -> [f64; 4] {
+    let p = knots.len() - row.len() - 1;
+    let k = (p..row.len()).rev().find(|&k| knots[k] <= t).unwrap_or(p);
+    let mut d: Vec<[f64; 4]> = row[k - p..=k].to_vec();
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let (lo, hi) = (knots[j + k - p], knots[j + 1 + k - r]);
+            let a = (t - lo) / (hi - lo);
+            d[j] = std::array::from_fn(|i| (1.0 - a) * d[j - 1][i] + a * d[j][i]);
+        }
+    }
+    d[p]
+}
+
+/// How far a tip's patch is from the ball that touches both sides of the tip
+/// (`docs/generic-blend.md` §3.3): the largest distance over the patch is `h - (r - sqrt(r^2 -
+/// w^2))`, `2 w` between the ball's two contacts on the profile and `h` the crest's height over
+/// the line through them. The wave of `solidcore-ops/tests/blend.rs`, its crest at x = 22.5
+/// symmetric.
+#[test]
+fn a_tip_s_patch_is_as_far_from_the_ball_as_the_docs_say() {
+    use super::wall_tips::{wall_round, WallRim, Watch};
+    let kernel = Kernel::new(&crate::kernel::KernelOptions::default());
+    let watch = Watch::new(&kernel);
+    let knots: Vec<f64> = [0.0; 3]
+        .into_iter()
+        .chain((0..=24).map(f64::from))
+        .chain([24.0; 3])
+        .collect();
+    let points: Vec<Vec<V3>> = (0..27)
+        .map(|i| {
+            let x = 60.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 72.0;
+            let y = 8.0 * det::sin(2.0 * std::f64::consts::PI * x / 30.0);
+            vec![[x, y, 0.0], [x, y, -10.0]]
+        })
+        .collect();
+    let ends = [points[0][0], points[26][0]];
+    let wall = Surface::Spline {
+        u_knots: knots,
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points,
+    };
+    let plane = |origin: V3, u_axis: V3, v_axis: V3| Surface::Plane {
+        origin,
+        u_axis,
+        v_axis,
+    };
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let cap = plane([0.0; 3], x, y);
+    let (left, right) = (plane([0.0; 3], y, z), plane([60.0, 0.0, 0.0], y, z));
+    for radius in [3.0, 5.0, 8.5] {
+        let round = wall_round(
+            &watch,
+            &WallRim {
+                cap: &cap,
+                cap_outward: true,
+                wall: &wall,
+                ends,
+                cap_along: true,
+                end_planes: [&left, &right],
+                radius,
+                tolerance: 1e-7,
+            },
+        )
+        .unwrap();
+        // the crest at x = 22.5 is at t = 9
+        let tip = round
+            .pieces
+            .iter()
+            .find(|p| p.tip() && p.domain[1][0] < 9.0 && p.domain[1][1] > 9.0)
+            .unwrap();
+        let Surface::RationalSpline {
+            v_knots,
+            homogeneous,
+            ..
+        } = &tip.net
+        else {
+            panic!("a rational net")
+        };
+        // the net's point at (u, t): its three rows' at t, a quadratic across
+        let at = |u: f64, t: f64| -> V3 {
+            let [a, b, c] = [0, 1, 2].map(|i| spline_at(v_knots, &homogeneous[i], t));
+            let h: [f64; 4] = std::array::from_fn(|i| {
+                (1.0 - u) * (1.0 - u) * a[i] + 2.0 * u * (1.0 - u) * b[i] + u * u * c[i]
+            });
+            [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+        };
+        let [from, to] = tip.domain[1];
+        let top = at(0.0, 9.0);
+        let centre = [top[0], top[1], top[2] - radius];
+        let mut furthest = 0.0_f64;
+        for i in 0..=32 {
+            for j in 0..=64 {
+                let t = from + (to - from) * f64::from(j) / 64.0;
+                let p = at(f64::from(i) / 32.0, t);
+                furthest = furthest.max((norm(sub(p, centre)) - radius).abs());
+            }
+        }
+        let (p, q, crest) = (at(1.0, from), at(1.0, to), at(1.0, 9.0));
+        let w = 0.5 * norm(sub(q, p));
+        let h = 0.5 * (p[1] + q[1]) - crest[1];
+        let far = h - (radius - (radius * radius - w * w).sqrt());
+        assert!(far > 0.0 && far < h, "r {radius}: {far} of {h}");
+        assert!(
+            (furthest - far).abs() < 1e-6,
+            "r {radius}: {furthest}, not {far}"
+        );
+    }
+}
+
 /// A hole's spline edge that dips under the outer edge between its evenly spaced points crosses
 /// it: `y = (t - 1/16)^2 - 1/1024` over `x = t` is above 0 at every eighth and below it between.
 /// Lifted clear of the edge it holds.

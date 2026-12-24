@@ -5427,64 +5427,6 @@ fn blend_routes(
         other => other,
     };
     let blended = match blended {
-        // (not upstream, tangency-labs/solidcraft#37583) a constant round along a wall pushed
-        // out of a flat face, refused because the wall bends tighter than the ball at its tips:
-        // the round up to the ball that touches both sides of each tip, and a patch tangent to
-        // all it meets over the tip ([`exact_round::wall_tips`])
-        Err(
-            refused @ Error::TooLarge {
-                why:
-                    Some(
-                        RoomReason::BallDoesNotFit
-                        | RoomReason::BallsFold
-                        | RoomReason::OffsetCollapses,
-                    ),
-                ..
-            },
-        ) if kind == Blend::Round
-            && in_turn == InTurn::No
-            && corners == Corners::Filled
-            && setbacks.is_empty()
-            && edge_turns.is_empty()
-            && each
-                .iter()
-                .zip(each.iter().skip(1))
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-            && exact_round::wall_tips::may_be_rims(body, order, edges) =>
-        {
-            let Some(&radius) = each.first() else {
-                return Err(refused);
-            };
-            let note = crate::session::note();
-            match crate::attempts::run_opt("ops.blend.wall_tips", || {
-                exact_round::wall_tips::try_wall_tips(
-                    body,
-                    order,
-                    edges,
-                    radius,
-                    options.contract,
-                    options.judge,
-                )
-            }) {
-                Ok(Some(made)) => {
-                    return Ok(Blended {
-                        dropped: vec![false; edges.len()],
-                        holes: Vec::new(),
-                        made,
-                    });
-                }
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e);
-                }
-                Ok(None) | Err(_) => {
-                    crate::session::note_back(note);
-                    Err(room_past_wall_tips(body, order, edges, radius, refused)?)
-                }
-            }
-        }
-        other => other,
-    };
-    let blended = match blended {
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
         // between flat faces and the part falls away past its ends, the blend is carried on
@@ -5904,7 +5846,7 @@ fn blend_routes(
         }
         other => other,
     };
-    match blended {
+    let blended = match blended {
         // (not upstream) an outside and an inside round that overrun each other, one side
         // first. Bands that overlap on the wall between two edges closed on themselves (a low
         // round step's top edge and its foot) have no free ends to cross past, so
@@ -5958,6 +5900,63 @@ fn blend_routes(
                     crate::session::note_back(note);
                     crate::session::failure_back(failed);
                     Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    match blended {
+        // (not upstream, tangency-labs/solidcraft#37583) a constant round along a wall pushed
+        // out of a flat face, refused because the wall bends tighter than the ball at its tips:
+        // the round up to the ball that touches both sides of each tip, and a patch tangent to
+        // all it meets over the tip ([`exact_round::wall_tips`]). Tried after every route above,
+        // so whatever one of them builds keeps its result
+        Err(
+            refused @ Error::TooLarge {
+                why:
+                    Some(
+                        RoomReason::BallDoesNotFit
+                        | RoomReason::BallsFold
+                        | RoomReason::OffsetCollapses,
+                    ),
+                ..
+            },
+        ) if kind == Blend::Round
+            && in_turn == InTurn::No
+            && corners == Corners::Filled
+            && setbacks.is_empty()
+            && edge_turns.is_empty()
+            && each
+                .iter()
+                .zip(each.iter().skip(1))
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && exact_round::wall_tips::may_be_rims(body, order, edges) =>
+        {
+            let Some(&radius) = each.first() else {
+                return Err(refused);
+            };
+            let note = crate::session::note();
+            match crate::attempts::run_opt("ops.blend.wall_tips", || {
+                exact_round::wall_tips::try_wall_tips(
+                    body,
+                    order,
+                    edges,
+                    radius,
+                    options.contract,
+                    options.judge,
+                )
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    Err(room_past_wall_tips(body, order, edges, radius, refused)?)
                 }
             }
         }

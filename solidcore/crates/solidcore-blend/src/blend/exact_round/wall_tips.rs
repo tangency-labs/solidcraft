@@ -28,6 +28,10 @@
 //! the profile turns one way about V over the tip, `m . (V - P) > 0`. That is a polynomial in t
 //! and is proved by its Bernstein coefficients ([`faces_apex`]).
 //!
+//! It is no ball's. Its section at t is a quarter of an ellipse about the centre `(V, -r)` of the
+//! ball that touches both sides, with semi-axes r and |P - V|, so it is furthest from that ball on
+//! the wall, by `| |P - V| - r |` (`docs/generic-blend.md` §3.3 gives it in the bend's shape).
+//!
 //! **Ends.** The rim ends on planes square to the cap, at any angle to the rim. The profile is
 //! carried on past its ends with its tangent and curvature, tips there included (a crest the
 //! end cuts off), and the round is what those planes leave of it. A plane's section crosses
