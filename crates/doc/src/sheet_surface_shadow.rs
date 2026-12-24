@@ -26,7 +26,7 @@
 //! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain};
+use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
@@ -973,7 +973,7 @@ pub(crate) fn shadow(
             let mut along = vec![on(a).ok_or_else(unread)?];
             along.extend(samples.iter().filter(|(t, _)| *t > a && *t < b));
             along.push(on(b).ok_or_else(unread)?);
-            spread_ends(&mut along, on).ok_or_else(unread)?;
+            spread_ends(&mut along, r.join(), on).ok_or_else(unread)?;
             let pts: Vec<Vec3> = along.into_iter().map(|(_, p)| p).collect();
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
@@ -1179,15 +1179,15 @@ fn walk_chain(
 }
 
 /// Moves the point next to either end of a piece halfway, along the edge, to the point after it,
-/// where that one is more than three times as far on. The spline through the piece's points
-/// ([`curve_through`]) takes them as evenly spaced: from `a`, `b`, `c` it leaves along
-/// `4 b - 3 a - c`, which is straight back where `b` is that near `a`, and the curve would run
-/// past its end and double back. That happens where a corner the piece is cut at falls just
-/// beside one of the edge's samples. `on` gives the edge's point at a parameter.
-fn spread_ends(along: &mut [(f64, Vec3)], on: impl Fn(f64) -> Option<(f64, Vec3)>) -> Option<()> {
+/// where it is within `join` of that end: a corner the piece is cut at fell on one of the edge's
+/// samples, and the two are one point of the outline. A point further on stays, for the outline
+/// has to pass through it: a curve that misses it can leave the rim outside the cut. What the
+/// curve does between the end and such a point is [`unhook_ends`]'s. `on` gives the edge's point
+/// at a parameter.
+fn spread_ends(along: &mut [(f64, Vec3)], join: f64, on: impl Fn(f64) -> Option<(f64, Vec3)>) -> Option<()> {
     for _ in 0..2 {
         if let [a, b, c, ..] = along
-            && b.1.dist(c.1) > 3.0 * a.1.dist(b.1)
+            && a.1.dist(b.1) <= join
         {
             *b = on(0.5 * (a.0 + c.0))?;
         }
@@ -1309,7 +1309,11 @@ fn cycle_to_segs(
     let segs: Vec<Seg2> = runs
         .iter()
         .flat_map(|run| match run {
-            Run::Points(v) => curve_through(v),
+            Run::Points(v) => {
+                let mut segs = curve_through(v);
+                unhook_ends(&mut segs);
+                segs
+            }
             Run::Exact(segs) => segs.clone(),
         })
         .collect();

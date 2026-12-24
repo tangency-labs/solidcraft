@@ -2611,6 +2611,52 @@ fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// Slanted holes of radius 1.5 through a bend, their axis on the bend line y = 46 or 0.01 mm
+/// beside it. The plate is 100 x 50 x 2 with a flange up at y = 50 (inner radius 2, K 0.5). It
+/// holds 100 (46 + h - 4) 2 mm^3 flat, h the flange's height, and 100 pi/4 (4^2 - 2^2) in the
+/// bend: 17342.4778 mm^3 for h = 40 and 10542.4778 for h = 6. Before #31849 the holes at y = 46 left
+/// 17287.6487 and 10520.5500.
+///
+/// The cut is square through the thickness, so every fibre that meets the cylinder goes. The flat
+/// fibre at (x, y) holds z in 0 .. 2. The bend's fibre at the angle u holds y = 46 + r sin u,
+/// z = 4 - r cos u, r in 2 .. 4. With (a, 0, c) the unit axis, the cylinder is
+/// 2 sqrt(1.5^2 - (y - y0)^2) / |c| wide in x at (y, z), round x = 60 + (z - 8) a / c. What a fibre's
+/// line along x loses is the reach of those widths over the fibre. Summed over y in the flat, at
+/// 2 mm^3 per mm^2, and over u in the bend, at (4^2 - 2^2) / 2 = 6 mm^3 per radian and mm of x
+/// (Simpson), the holes take 54.7487, 54.8380 and 54.9287 mm^3 at y0 = 45.99, 46 and 46.01, and
+/// 21.9301 mm^3 on the 6 mm flange. The outline is fitted through points, its fold in the bend in
+/// steps of 1 mm, which leaves about 0.01 mm^3.
+#[test]
+fn slanted_holes_centred_on_the_bend_line_are_cut() {
+    let steep = [-0.866_025_4, 0.0, -0.5];
+    let upright = [0.277_172_3, 0.0, -0.960_820_2];
+    for (y, height, axis, whole, hole) in [
+        (45.99, "40 mm", steep, 17_342.477_8, 54.748_7),
+        (46.0, "40 mm", steep, 17_342.477_8, 54.838_0),
+        (46.01, "40 mm", steep, 17_342.477_8, 54.928_7),
+        (46.0, "6 mm", upright, 10_542.477_8, 21.930_1),
+    ] {
+        let mut s = session();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "S2", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "2 mm", "gap": "2 mm", "active": true}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 2]], "angle": "90 deg", "height": height}));
+        let before = exact_volume(&s);
+        assert!((before - whole).abs() < 1e-3, "y={y} {height}: {before} vs {whole}");
+        run(&mut s, "solid.cylinder", json!({"base": [60, y, 8], "radius": 1.5, "height": 60, "axis": axis, "operation": "cut"}));
+        let took = before - exact_volume(&s);
+        assert!((took - hole).abs() < 0.02, "y={y} {height}: {took} vs {hole}");
+        let measure = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measure["bodies"][0]["closed"], json!(true), "{measure}");
+    }
+}
+
 /// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet
 /// of the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then
 /// a circle of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter
