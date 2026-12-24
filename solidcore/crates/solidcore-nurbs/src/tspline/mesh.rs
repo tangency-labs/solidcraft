@@ -8,6 +8,9 @@
 //! edge passing straight through, a T-junction, a crossing, or one of the four outer
 //! corners), and at least one edge on every index line. A *vertex* is a point on both a column
 //! edge and a row edge; every vertex carries a control point.
+//!
+//! The grid also carries the frame count of each of its sides, which the T-spline built on it
+//! sets (the frames of [`super`]'s module notes); transposing the grid moves them with the sides.
 
 use super::{invalid, Dir, SplineError, SplineResult};
 use crate::parameter_line::check_knots;
@@ -40,6 +43,10 @@ pub struct IndexRect {
 pub(crate) struct Grid {
     pub(crate) s: Vec<f64>,
     pub(crate) t: Vec<f64>,
+    /// The frame lines beyond the domain on each side, S0, S1, T0, T1 (the module notes of
+    /// [`super`]): set by the T-spline built on the grid ([`super::TSpline::with_frames`]); a bare
+    /// mesh has none.
+    pub(crate) frames: [usize; 4],
     /// Row edge `(i, j)–(i+1, j)` at `j·(ns−1) + i`.
     h: Vec<bool>,
     /// Column edge `(i, j)–(i, j+1)` at `i·(nt−1) + j`.
@@ -73,6 +80,7 @@ impl Grid {
             v: vec![false; ns * (nt - 1)],
             s,
             t,
+            frames: [0; 4],
         })
     }
 
@@ -130,7 +138,10 @@ impl Grid {
     /// The first `count` index lines a ray from `(i, j)` crosses (2003 §3: the knots of a
     /// blending function are read off rays cast from its anchor). Along s it crosses columns
     /// carrying an edge at row `j`; along t, rows carrying an edge at column `i`. Nearest
-    /// first; a ray that leaves the mesh repeats the boundary line (clamped ends).
+    /// first; a ray that leaves the mesh repeats the boundary line (clamped ends). Through a
+    /// sheet side that line is the outermost frame line. A side with no frame lines is one to be
+    /// joined, where the ray's exit continues into the neighbour; a grid of one chart has no
+    /// neighbour, so there too the ray repeats its last line.
     pub(crate) fn ray(
         &self,
         i: usize,
@@ -163,6 +174,43 @@ impl Grid {
             }
         }
         out
+    }
+
+    /// Whether the ray of [`Grid::ray`] leaves the grid before it has crossed `count` lines, and so
+    /// repeats the last line. Through a sheet side that is the clamped end the knots have. Through a
+    /// side with no frame lines the exit is reported: an atlas's knots lie beyond it, in the
+    /// neighbour, and an extended chart grows until no function that meets its chart exits through
+    /// a cut side (the `atlas` module notes).
+    pub(crate) fn ray_exits(
+        &self,
+        i: usize,
+        j: usize,
+        dir: Dir,
+        forward: bool,
+        count: usize,
+    ) -> bool {
+        let (start, last) = dir.pick((i, self.ns() - 1), (j, self.nt() - 1));
+        let hit = |x: usize| match dir {
+            Dir::S => self.on_column(x, j),
+            Dir::T => self.on_row(i, x),
+        };
+        let mut found = 0;
+        let mut x = start;
+        while found < count {
+            let next = if forward {
+                (x < last).then(|| x + 1)
+            } else {
+                x.checked_sub(1)
+            };
+            let Some(n) = next else {
+                return true;
+            };
+            x = n;
+            if hit(x) {
+                found += 1;
+            }
+        }
+        false
     }
 
     /// The local knot vector (as line indices) of a degree-`p` blending function anchored at
@@ -257,12 +305,16 @@ impl Grid {
         Ok(())
     }
 
-    /// The grid transposed (s ↔ t), so row operations can reuse column code.
+    /// The grid transposed (s ↔ t), so row operations can reuse column code. The frame counts
+    /// go with their sides: `[f[S0], f[S1], f[T0], f[T1]]` becomes `[f[T0], f[T1], f[S0], f[S1]]`,
+    /// so transposing twice gives them back.
     pub(crate) fn transposed(&self) -> Grid {
         let (ns, nt) = (self.ns(), self.nt());
+        let [s0, s1, t0, t1] = self.frames;
         let mut g = Grid {
             s: self.t.clone(),
             t: self.s.clone(),
+            frames: [t0, t1, s0, s1],
             h: vec![false; (nt - 1) * ns],
             v: vec![false; nt * (ns - 1)],
         };
@@ -453,7 +505,11 @@ impl TMesh {
     /// §2, after Li, Zheng, Sederberg, Hughes, Scott 2012): from each interior T-junction a face
     /// extension runs in the direction of the missing edge across `⌈p/2⌉` perpendicular lines
     /// carrying an edge there, and an edge extension the other way across `⌊p/2⌋` of them.
-    /// `p` is the degree along the extension.
+    /// `p` is the degree along the extension. Points on the mesh's border are skipped: the border
+    /// of a plain T-spline's grid is the sheet's side all round. An atlas's extensions are read on
+    /// its extended charts, where a joined side is inside the copy and the copy's border is the
+    /// sheet's side or a cut whose points lie inside their own chart's copy; a point on a join is
+    /// never a T-junction, since a line that meets a join crosses it (the `atlas` module notes).
     pub fn extensions(&self, degree: [usize; 2]) -> Vec<Extension> {
         let g = &self.grid;
         let (ns, nt) = (g.ns(), g.nt());
@@ -521,6 +577,36 @@ impl TMesh {
                     .find_map(|y| covered.get(y * ns + e.at).copied().flatten())
             })
             .and_then(|k| ext.get(k).copied())
+    }
+}
+
+impl TMesh {
+    /// Every extension along s that meets an extension along t, with it (Scott, Li, Sederberg,
+    /// Hughes 2012, §2): the pairs [`TMesh::is_analysis_suitable`] forbids, each once.
+    pub(crate) fn conflict_pairs(&self, degree: [usize; 2]) -> Vec<(Extension, Extension)> {
+        let ns = self.grid.ns();
+        let ext = self.extensions(degree);
+        let mut covered: Vec<Vec<usize>> = vec![Vec::new(); ns * self.grid.nt()];
+        for (k, e) in ext.iter().enumerate().filter(|(_, e)| e.dir == Dir::S) {
+            for x in e.range[0]..=e.range[1] {
+                if let Some(c) = covered.get_mut(e.at * ns + x) {
+                    c.push(k);
+                }
+            }
+        }
+        let mut out: Vec<(Extension, Extension)> = Vec::new();
+        for t in ext.iter().filter(|e| e.dir == Dir::T) {
+            for y in t.range[0]..=t.range[1] {
+                for &k in covered.get(y * ns + t.at).into_iter().flatten() {
+                    if let Some(&s) = ext.get(k) {
+                        if !out.contains(&(s, *t)) {
+                            out.push((s, *t));
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

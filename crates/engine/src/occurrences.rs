@@ -170,6 +170,23 @@ impl VisibilityIndex {
 /// The bodies' names in the placed design, by body and placement ([`Session::placed_body_names`]).
 pub(crate) type PlacedNames = std::collections::HashMap<(String, Vec<u64>), String>;
 
+/// What marks bodies by their placed names: hidden, locked, drawn see-through (percent).
+pub(crate) struct BodyMarks {
+    pub hidden: Vec<String>,
+    pub locked: Vec<String>,
+    pub opacity: std::collections::BTreeMap<String, u8>,
+}
+
+impl BodyMarks {
+    pub(crate) fn of(v: &Visibility) -> Self {
+        BodyMarks { hidden: v.hidden_bodies.clone(), locked: v.locked_bodies.clone(), opacity: v.opacity.bodies().clone() }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hidden.is_empty() && self.locked.is_empty() && self.opacity.is_empty()
+    }
+}
+
 /// How much of their own opacity the bodies drawn below 100% keep ([`Session::display_opacity`]),
 /// by name in the placed design.
 pub(crate) struct OpacityCache {
@@ -513,6 +530,33 @@ impl Session {
         self.forget_display_of(&gone);
     }
 
+    /// The names the design before a delete (`doc`, with its model `state`) placed the bodies `gone`
+    /// under, each given with the deleted feature that made it, for [`Session::forget_deleted_bodies`]. Found from the
+    /// placements, as [`Session::made_bodies`] has no body that was not in the model at the delete
+    /// (its feature suppressed, say). A body whose name a feature still holds is left out.
+    pub(crate) fn placed_names_of_deleted(
+        &self,
+        (doc, state): (&solidcraft_doc::Document, &solidcraft_doc::ModelState),
+        gone: &[(u64, String)],
+    ) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        if gone.is_empty() || doc.occurrences.is_empty() {
+            return out;
+        }
+        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)).collect();
+        let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
+        for (feature, name) in gone.iter().filter(|(_, name)| !held.contains(name)) {
+            by_component.entry(doc.body_component(name, *feature)).or_default().push(name);
+        }
+        let names = solidcraft_doc::WorldNames::new(doc, state);
+        for (component, path, _) in doc.placements() {
+            for body in by_component.get(&component).into_iter().flatten() {
+                out.insert(names.name(body, component, &path));
+            }
+        }
+        out
+    }
+
     /// The same for bodies a Remove took out and placements a delete took, whose names their own
     /// features or components still list: only a body that is there now keeps its name.
     pub(crate) fn forget_removed_bodies(&mut self, mut gone: std::collections::BTreeSet<String>) {
@@ -725,39 +769,50 @@ impl Session {
         out
     }
 
-    /// A copy of the placement `from` placed at `to` shows hidden what `from` shows hidden
-    /// (#25107): each body hidden itself under `from` (`before`: the names then, `hidden`: the
-    /// hidden ones) hides its copy, which `body` and `occurrence` name in the copy (`None`: not
-    /// copied).
-    pub(crate) fn hide_copied_bodies(
+    /// A copy of the placement `from` placed at `to` is marked as `from` is (#25107): each body
+    /// hidden, locked or drawn see-through itself under `from` (`before`: the names then, `marks`:
+    /// what marks them) marks its copy so, which `body` and `occurrence` name in the copy (`None`:
+    /// not copied).
+    pub(crate) fn mark_copied_bodies(
         &mut self,
         before: &PlacedNames,
-        hidden: &[String],
+        marks: &BodyMarks,
         (from, to): (&[u64], &[u64]),
         body: impl Fn(&str) -> Option<String>,
         occurrence: impl Fn(u64) -> Option<u64>,
     ) {
-        if hidden.is_empty() {
+        if marks.is_empty() {
             return;
         }
         let after = self.placed_body_names();
-        let mut hid = false;
+        let mut opacity = (*self.visibility.opacity).clone();
+        let (mut hid, mut changed) = (false, false);
         for ((source, path), world) in before {
             let Some(rest) = path.strip_prefix(from) else { continue };
-            if !hidden.contains(world) {
+            let percent = marks.opacity.get(world).copied();
+            if !marks.hidden.contains(world) && !marks.locked.contains(world) && percent.is_none() {
                 continue;
             }
             let Some(copy) = body(source) else { continue };
             let Some(rest) = rest.iter().map(|o| occurrence(*o)).collect::<Option<Vec<u64>>>() else { continue };
             let path = [to, &rest].concat();
-            if let Some(name) = after.get(&(copy, path))
-                && !self.visibility.hidden_bodies.contains(name)
-            {
+            let Some(name) = after.get(&(copy, path)) else { continue };
+            if marks.hidden.contains(world) && !self.visibility.hidden_bodies.contains(name) {
                 self.visibility.hidden_bodies.push(name.clone());
                 hid = true;
             }
+            if marks.locked.contains(world) && !self.visibility.locked_bodies.contains(name) {
+                self.visibility.locked_bodies.push(name.clone());
+            }
+            if let Some(percent) = percent.filter(|p| opacity.body(name) != *p) {
+                opacity.set_body(name, percent);
+                changed = true;
+            }
         }
-        if hid {
+        if changed {
+            self.visibility.opacity = opacity.into();
+        }
+        if hid || changed {
             self.refresh_display();
         }
     }

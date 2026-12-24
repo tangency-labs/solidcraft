@@ -34,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] =
             "split?: bool (split the part into two bodies at the parting plane, one for each side; default false); ",
             "body_names?: [name on the normal's side, name on the other side] (with split; default `<body> (pos)`, `<body> (neg)`); ",
             "body? (default: the only body). ",
-            "Walls are planes along the plane's normal and cylinders and cones around it; planes across it, rounds cut through ",
+            "Walls are planes along the plane's normal and cylinders and cones around it; tops and bottoms (planes facing along it), rounds cut through ",
             "their axis by the plane (natural draft), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
             "lean back toward the plane by more than 0.01° (undercuts), holes and inside rounds not square to the plane, and faces with less than the angle ",
             "are refused, grouped by why and by the feature that made them, with what to do (a Fillet's rounds go after the draft). ",
@@ -50,7 +50,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     super::features::check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     // Angles evaluate to radians.
-    let degrees = s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
+    let degrees = crate::cmd::features::typed_value(&s.doc, &angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
     if !(degrees.is_finite() && degrees > 0.0 && degrees < 45.0) {
         return Err(bad(cmd, "`angle` must be more than 0 deg and less than 45 deg"));
     }
@@ -136,6 +136,12 @@ impl Session {
     /// a flat-back pattern, drafted whole, with nothing to split. False when either can't be
     /// read, or the plane crosses the body or misses it. `editing`, the Parting Draft being
     /// edited: its body is read as it was before it (a split renamed it).
+    ///
+    /// `plane` is read as it is, in the active component's frame: it must already be mapped, as
+    /// the command maps a construction plane of another (moved) component before it records it
+    /// (`construction_planes_in_frame`). A raw name of another component's construction plane is
+    /// read in that component's own frame, which is not where the view shows it; a plane picked
+    /// in the view goes through [`Session::parting_draft_flat_back_shown`].
     pub fn parting_draft_flat_back(&self, plane: &Value, body: Option<&str>, editing: Option<u64>) -> bool {
         let Ok(plane) = super::features::plane_param_named(self, Some(plane), "solid.parting_draft", "plane") else { return false };
         let (vals, _) = self.doc.param_values();
