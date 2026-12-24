@@ -44,6 +44,7 @@ use super::eliminated_strip::neighbour;
 use super::isolated;
 use super::p2::ShellOptions;
 use super::short_wall::{self, PastSide, Section};
+use super::step_gaps::LoopGaps;
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection};
 use crate::error::{EntityRef, Result};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
@@ -362,6 +363,7 @@ pub(super) fn cavity(
     options: ShellOptions,
     open: &[FaceId],
     recharted_shell_triangles: bool,
+    loop_gaps: LoopGaps,
     pieces: Vec<Piece>,
 ) -> Result<Option<Brep>> {
     let doing_boolean = k.context.doing_boolean();
@@ -374,6 +376,7 @@ pub(super) fn cavity(
             options,
             open,
             recharted_shell_triangles,
+            loop_gaps,
             &walls,
         )?;
         let mut holes = Vec::with_capacity(pieces.len());

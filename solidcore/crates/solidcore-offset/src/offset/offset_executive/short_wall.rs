@@ -35,18 +35,34 @@
 //!
 //! **Where that piece is wall already**, it is no part of the outline and leaving it out loses
 //! nothing: its arc can lie past the inset of a side on the body's outside, within `d` of a flat
-//! side, or inside a round hole grown by `d`, or in several of these together ([`covered`]). Nor
-//! is it lost where a part of the arc that nothing holds ends where the hole meets another wall
+//! or round wall, inside a round hole grown by `d`, inside a pocket, or at a pocket's corner, or
+//! in several of these together ([`covered`]). At a corner of the void between two flat sides the
+//! moved sides meet in a point, so what lies between the ends of their two strips is wall up to
+//! there: a kite, the `d` by `d` square where the corner is square ([`kite`]). At a rounded
+//! corner the round wall's own strip lies between the two. At a corner of the material the two
+//! strips overlap, and nothing is added.
+//!
+//! **Over which heights.** The piece stands between the caps of the hole's wall, moved: from
+//! `d` above the underside of a closed plate, from the opening itself where that side is open,
+//! and from `d` below its floor where the hole is blind. It is missing only as high as the side
+//! beyond the corner stands, moved too: under the moved floor of a blind pocket the hole's circle
+//! is whole. A wall covers it if it stands over those heights, and it goes on for `d` below its
+//! own floor (or above its own ceiling), where the
+//! moved floor is ([`stretches`]). Which end is up plays no part: a cap moves against its normal.
+//!
+//! Nor is the piece lost where a part of the arc that nothing holds ends where the hole meets another wall
 //! in an edge: the offset reaches it from there. Only past a straight side of the pocket is this
 //! judged; anything else stays refused.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
+use super::consumed::plane;
 use super::eliminated_strip::neighbour;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::Result;
+use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -137,16 +153,84 @@ impl Section {
         }
     }
 
-    /// How far `x` lies past a side's line, out of the material, or inside a hole's circle: into
-    /// the wall of a section already inset.
+    /// How far `x` lies past a side's line, out of the material, inside a hole's circle or
+    /// outside a boss's: into the wall of a section already inset.
     fn past(self, x: P2) -> f64 {
         match self {
             Self::Line { n, c } => dot(n, x) - c,
-            Self::Circle { at, r, .. } => {
+            Self::Circle { at, r, out } => {
                 let apart = sub(x, at);
-                r - dot(apart, apart).sqrt()
+                let inside = r - dot(apart, apart).sqrt();
+                if out > 0.0 {
+                    -inside
+                } else {
+                    inside
+                }
             }
         }
+    }
+
+    /// Where `x` stands along it: the length along the line, a quarter turn on from its normal,
+    /// or the angle round the circle.
+    fn along(self, x: P2) -> f64 {
+        match self {
+            Self::Line { n, .. } => dot([-n[1], n[0]], x),
+            Self::Circle { at, .. } => det::atan2(x[1] - at[1], x[0] - at[0]),
+        }
+    }
+
+    /// The point of it at `along` ([`Self::along`]).
+    fn point(self, along: f64) -> P2 {
+        match self {
+            Self::Line { n, c } => [c * n[0] - along * n[1], c * n[1] + along * n[0]],
+            Self::Circle { at, r, .. } => {
+                let (sin, cos) = det::sin_cos(along);
+                [at[0] + r * cos, at[1] + r * sin]
+            }
+        }
+    }
+
+    /// The length `tol` as a step of [`Self::along`].
+    fn step(self, tol: f64) -> f64 {
+        match self {
+            Self::Line { .. } => tol,
+            Self::Circle { r, .. } => tol / r,
+        }
+    }
+
+    /// Whether the span `[from, to]` of [`Self::along`], widened by `slack`, holds `along`: on a
+    /// circle in any turn of it.
+    fn spans(self, [from, to]: [f64; 2], along: f64, slack: f64) -> bool {
+        match self {
+            Self::Line { .. } => along >= from - slack && along <= to + slack,
+            Self::Circle { .. } => {
+                (along - (from - slack)).rem_euclid(2.0 * PI) <= to - from + 2.0 * slack
+            }
+        }
+    }
+
+    /// The span from the point `a` over `mid` to `b`, in either order; `None` where it is no
+    /// longer than `tol`.
+    fn span(self, a: P2, mid: P2, b: P2, tol: f64) -> Option<[f64; 2]> {
+        let (from, to) = (self.along(a), self.along(b));
+        let span = match self {
+            Self::Line { .. } => [from.min(to), from.max(to)],
+            Self::Circle { .. } => {
+                let (ends, half) = (sub(a, b), sub(a, mid));
+                if dot(ends, ends).sqrt() <= tol && dot(half, half).sqrt() > tol {
+                    // all the way round
+                    [from, from + 2.0 * PI]
+                } else {
+                    let sweep = (to - from).rem_euclid(2.0 * PI);
+                    if (self.along(mid) - from).rem_euclid(2.0 * PI) < sweep {
+                        [from, from + sweep]
+                    } else {
+                        [to, to + 2.0 * PI - sweep]
+                    }
+                }
+            }
+        };
+        (span[1] - span[0] > self.step(tol)).then_some(span)
     }
 
     /// The middle of each piece the crossings with `others` cut it into; of a line, only of the
@@ -226,14 +310,24 @@ impl Section {
 
 /// Whether the shell loses nothing by leaving out the piece of the hole's circle (radius `r`
 /// about `at`) beyond the line `n . x = c`, on the side `n . x <= c`. Each of `covers` is a
-/// convex region of wall, the points past all its sections ([`Section::past`]).
+/// region of wall, the points past all its sections ([`Section::past`]); what is void in
+/// `outline` already is held as well.
 ///
 /// The arc is cut at every line and circle of the covers. A run of it that no cover holds has
 /// to end at one of `leads`, where the offset builds the hole's wall from another wall. With no
 /// such run, the whole piece between the arc and the line has to be held, alone or together:
 /// what no cover holds would be bounded by pieces of the arc, of the line and of the covers' own
 /// lines and circles, so each such piece has to lie more than `tol` inside a cover.
-fn covered(at: P2, r: f64, n: P2, c: f64, covers: &[Vec<Section>], leads: &[P2], tol: f64) -> bool {
+fn covered(
+    at: P2,
+    r: f64,
+    n: P2,
+    c: f64,
+    covers: &[Vec<Section>],
+    outline: Option<&Outline>,
+    leads: &[P2],
+    tol: f64,
+) -> bool {
     let arc = Section::Circle { at, r, out: -1.0 };
     let chord = Section::Line { n, c };
     let Some([end, _]) = arc.crossings(chord) else {
@@ -243,10 +337,19 @@ fn covered(at: P2, r: f64, n: P2, c: f64, covers: &[Vec<Section>], leads: &[P2],
         covers
             .iter()
             .any(|cover| cover.iter().all(|s| s.past(m) > tol))
+            || outline.is_some_and(|o| o.void(m, tol))
     };
+    // where a wall stands the void ends, so the pieces are cut there too
+    let walls = outline.map_or(&[][..], |o| o.walls.as_slice());
     let curves: Vec<Section> = [arc, chord]
         .into_iter()
         .chain(covers.iter().flatten().copied())
+        .chain(
+            walls
+                .iter()
+                .map(|w| w.section)
+                .filter(|s| s.past(at).abs() < r),
+        )
         .collect();
 
     // angles along the piece, from one of its ends on the line: it is even about `-n`
@@ -326,6 +429,281 @@ fn on_circle(at: P2, r: f64, n: P2, h: f64) -> Option<[P2; 2]> {
     }
     let foot = [at[0] + h * n[0], at[1] + h * n[1]];
     Some([half, -half].map(|s| [foot[0] - s * n[1], foot[1] + s * n[0]]))
+}
+
+/// An edge of a wall on a flat cap across it: where the wall starts or ends in height.
+#[derive(Clone, Copy, Debug)]
+struct Rim {
+    /// The part of the wall's section it runs over ([`Section::along`]).
+    span: [f64; 2],
+    height: f64,
+    /// The height the cap is at once moved into the material.
+    moved: f64,
+}
+
+/// An edge along the walls where one of them ends sideways.
+#[derive(Clone, Copy, Debug)]
+struct Corner {
+    at: P2,
+    /// The wall beyond it, as it is and moved; `None` where that is no plane or cylinder.
+    beyond: Option<[Section; 2]>,
+}
+
+/// A wall of the body, all the connected faces on one plane or cylinder.
+struct Standing {
+    section: Section,
+    rims: Vec<Rim>,
+    corners: Vec<Corner>,
+    /// The parts of its section over which it covers the piece ([`stretches`]).
+    stretches: Vec<[f64; 2]>,
+}
+
+/// A part of a wall between two neighbouring ends of its rims, and the pairs of rims it stands
+/// between there, from the lowest up: none in a gap of the wall, and `None` where the rims don't
+/// pair up or two are at one height.
+struct Storeys {
+    part: [f64; 2],
+    pairs: Option<Vec<[Rim; 2]>>,
+}
+
+/// The wall of `section` read along it: seen up the wall, its `rims` start it and end it in turn.
+fn storeys(section: Section, rims: &[Rim], tol: f64) -> Vec<Storeys> {
+    let step = section.step(tol);
+    let round = matches!(section, Section::Circle { .. });
+    let mut cuts: Vec<f64> = rims
+        .iter()
+        .flat_map(|rim| rim.span)
+        .map(|u| if round { u.rem_euclid(2.0 * PI) } else { u })
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|b, a| *b - *a <= step);
+    let turn = cuts.first().filter(|_| round).map(|a| a + 2.0 * PI);
+    let ends = cuts.iter().skip(1).copied().chain(turn);
+    cuts.iter()
+        .zip(ends)
+        .filter(|&(&a, b)| b - a > step)
+        .map(|(&a, b)| {
+            let mid = 0.5 * (a + b);
+            let mut here: Vec<Rim> = rims
+                .iter()
+                .copied()
+                .filter(|rim| section.spans(rim.span, mid, 0.0))
+                .collect();
+            here.sort_by(|p, q| p.height.total_cmp(&q.height));
+            let apart = here
+                .iter()
+                .zip(here.iter().skip(1))
+                .all(|(p, q)| q.height - p.height > tol);
+            let floors = here.iter().step_by(2);
+            let tops = here.iter().skip(1).step_by(2);
+            let pairs = (apart && floors.len() == tops.len())
+                .then(|| floors.zip(tops).map(|(&low, &high)| [low, high]).collect());
+            Storeys {
+                part: [a, b],
+                pairs,
+            }
+        })
+        .collect()
+}
+
+/// The parts of the wall of `section` that are wall over all the heights `[from, to]`, once the
+/// caps it ends at in `rims` are moved: past a floor or a ceiling it goes on as far as that
+/// moves, and an edge at the underside or the top of the body is where it ends.
+fn stretches(section: Section, rims: &[Rim], [from, to]: [f64; 2], tol: f64) -> Vec<[f64; 2]> {
+    let step = section.step(tol);
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for Storeys { part, pairs } in storeys(section, rims, tol) {
+        let [a, b] = part;
+        if !pairs.iter().flatten().any(|[low, high]| {
+            low.height.min(low.moved) <= from + tol && high.height.max(high.moved) >= to - tol
+        }) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if a - last[1] <= step => last[1] = b,
+            _ => out.push([a, b]),
+        }
+    }
+    // the one that ends where the first starts, a turn on, is one with it
+    if let (Section::Circle { .. }, [first, .., last]) = (section, out.as_slice()) {
+        if first[0] + 2.0 * PI - last[1] <= step {
+            let joined = [last[0], first[1] + 2.0 * PI];
+            out.pop();
+            if let Some(start) = out.first_mut() {
+                *start = joined;
+            }
+        }
+    }
+    out
+}
+
+/// What lies within `d` of the part `[low, high]` of a flat wall, on either side of it.
+fn strip(n: P2, c: f64, [low, high]: [f64; 2], d: f64) -> Vec<Section> {
+    let t = [-n[1], n[0]];
+    vec![
+        Section::Line { n, c: c - d },
+        Section::Line {
+            n: n.map(|v| -v),
+            c: -(c + d),
+        },
+        Section::Line { n: t, c: low },
+        Section::Line {
+            n: t.map(|v| -v),
+            c: -high,
+        },
+    ]
+}
+
+/// What lies within `d` of the part `[from, to]` of a round wall, on either side of it, between
+/// the rays from its axis through its ends. More than half a turn is given in three pieces that
+/// overlap, since two rays only bound less.
+fn bands(at: P2, r: f64, [from, to]: [f64; 2], d: f64, tol: f64) -> Vec<Vec<Section>> {
+    let mut ring = vec![Section::Circle {
+        at,
+        r: r + d,
+        out: -1.0,
+    }];
+    if r - d > tol {
+        ring.push(Section::Circle {
+            at,
+            r: r - d,
+            out: 1.0,
+        });
+    }
+    let sweep = to - from;
+    if sweep >= 2.0 * PI - tol / r {
+        return vec![ring];
+    }
+    let parts = if sweep <= 0.9 * PI {
+        vec![[from, to]]
+    } else {
+        [0.0, 0.25, 0.5]
+            .map(|s| [from + s * sweep, from + (s + 0.5) * sweep])
+            .to_vec()
+    };
+    parts
+        .into_iter()
+        .map(|[a, b]| {
+            let ((sa, ca), (sb, cb)) = (det::sin_cos(a), det::sin_cos(b));
+            let rays = [[-sa, ca], [sb, -cb]].map(|n| Section::Line { n, c: dot(n, at) });
+            ring.iter().copied().chain(rays).collect()
+        })
+        .collect()
+}
+
+/// The end `q` of a flat wall on the line `n . x = c`, the unit direction `into` the wall from
+/// there, and all the corners of that wall.
+struct End<'a> {
+    n: P2,
+    c: f64,
+    q: P2,
+    into: P2,
+    corners: &'a [Corner],
+}
+
+/// The wall beyond the strips of two flat sides at the corner of the void they share: the kite
+/// between the ends of the strips and the moved sides, which meet in a point. `None` where they
+/// share no such corner, or where one of the moved sides ends before it reaches that point.
+fn kite(a: &End<'_>, b: &End<'_>, d: f64, tol: f64, parallel: f64) -> Option<Vec<Section>> {
+    let apart = sub(a.q, b.q);
+    if dot(apart, apart).sqrt() > tol
+        || cross(a.n, b.n).abs() <= parallel
+        || dot(a.n, b.into) <= 0.0
+        || dot(b.n, a.into) <= 0.0
+    {
+        return None;
+    }
+    let [first, second] = [a, b].map(|e| Section::Line { n: e.n, c: e.c - d });
+    let [tip, _] = first.crossings(second)?;
+    for (end, line) in [(a, first), (b, second)] {
+        for corner in end.corners {
+            let away = sub(corner.at, end.q);
+            if dot(away, away).sqrt() <= tol {
+                continue;
+            }
+            let [beyond, moved] = corner.beyond?;
+            let turn = cross(end.n, beyond.normal(corner.at));
+            let reached = if turn.abs() <= parallel {
+                // tangent there: that end moves along the normal
+                corner.at
+            } else {
+                line.meet(moved, turn)?
+            };
+            let left = dot(sub(reached, tip), end.into);
+            if left.is_nan() || left <= tol {
+                return None;
+            }
+        }
+    }
+    let beyond = |e: &End<'_>| Section::Line {
+        n: e.into.map(|v| -v),
+        c: -dot(e.into, e.q),
+    };
+    Some(vec![first, second, beyond(a), beyond(b)])
+}
+
+/// Every wall of a body whose other faces are all flat and across the walls: its section at any
+/// height is bounded by these walls alone.
+struct Outline {
+    walls: Vec<Standing>,
+}
+
+impl Outline {
+    /// Whether `m` is void over all the heights of the piece: seen from it in some direction,
+    /// the first wall stands over those heights and has its void on this side, or there is
+    /// none. Nothing at any height crosses the way there.
+    fn void(&self, m: P2, tol: f64) -> bool {
+        (0..8).any(|i| {
+            let (sin, cos) = det::sin_cos(0.3 + 0.25 * PI * f64::from(i));
+            self.sees_void(m, [cos, sin], tol)
+        })
+    }
+
+    /// [`Self::void`] along the unit direction `dir`; `false` where the way passes the end of a
+    /// wall, or grazes a round one, so close that it isn't clear what it meets.
+    fn sees_void(&self, m: P2, dir: P2, tol: f64) -> bool {
+        let across = [-dir[1], dir[0]];
+        let ray = Section::Line {
+            n: across,
+            c: dot(across, m),
+        };
+        // how far along the way an end is passed, and a wall met
+        let mut passed = f64::INFINITY;
+        let mut met: Vec<(f64, bool, bool)> = Vec::new();
+        for wall in &self.walls {
+            let s = wall.section;
+            let step = s.step(tol);
+            if let Section::Circle { at, r, .. } = s {
+                if (ray.past(at).abs() - r).abs() <= tol {
+                    return false;
+                }
+            }
+            for x in wall.rims.iter().flat_map(|rim| rim.span) {
+                let v = sub(s.point(x), m);
+                let ahead = dot(v, dir);
+                if cross(dir, v).abs() <= tol && ahead >= -tol {
+                    passed = passed.min(ahead);
+                }
+            }
+            for x in ray.crossings(s).into_iter().flatten() {
+                let ahead = dot(sub(x, m), dir);
+                if !ahead.is_finite() || ahead < -tol {
+                    continue;
+                }
+                let u = s.along(x);
+                if wall.rims.iter().any(|rim| s.spans(rim.span, u, step)) {
+                    let stands = wall.stretches.iter().any(|&part| s.spans(part, u, 0.0));
+                    met.push((ahead, dot(s.normal(x), dir) < 0.0, stands));
+                }
+            }
+        }
+        let first = met.iter().map(|w| w.0).fold(f64::INFINITY, f64::min);
+        if first <= tol || (passed.is_finite() && passed <= first + tol) {
+            return false;
+        }
+        met.retain(|w| w.0 <= first + tol);
+        met.is_empty() || (met.iter().all(|w| w.1) && met.iter().any(|w| w.2))
+    }
 }
 
 /// The wall's section between its two corners.
@@ -677,7 +1055,8 @@ impl PastSide {
 /// hole that already meets that side has an edge with it, and its wall is trimmed there: an edge
 /// of the piece of its wall across `p`, or of another piece on the same cylinder. Nor is there
 /// one where the piece of the hole's circle past a straight side is wall already, or reached
-/// from another wall the hole meets (the module notes); the faces of `unmoved` are the openings, which are wall of nothing.
+/// from another wall the hole meets (the module notes); the faces of `unmoved` are the openings,
+/// which are wall of nothing.
 ///
 /// # Errors
 ///
@@ -752,14 +1131,44 @@ pub(super) fn cut_open(
         unmoved,
         base,
         reach,
+        d,
     };
-    let covers = walls.covers(hole, d, at, r)?;
-    let leads = walls.leads(hole, d, parallel)?;
-    Ok(cut.filter(|_| !covered(at, r, n, c, &covers, &leads, tol)))
+    // Past the ends of the side, moved, the hole's circle is whole and nothing is missing there.
+    let heights = match (walls.heights(hole_face, hole)?, walls.heights(side, next)?) {
+        (Some([low, high]), Some([from, to])) if from.max(low) < to.min(high) - tol => {
+            Some([from.max(low), to.min(high)])
+        }
+        (hole_heights, _) => hole_heights,
+    };
+    let Covers {
+        mut regions,
+        more,
+        outline,
+    } = walls.covers(hole, heights, at, r, parallel)?;
+    let leads = walls.leads(hole, parallel)?;
+    // By the walls' own strips first: a lead is where one of them ends, and a region that goes
+    // on past it would leave the open part of the arc ending short of it.
+    if covered(at, r, n, c, &regions, None, &leads, tol) {
+        return Ok(None);
+    }
+    regions.extend(more);
+    let whole = covered(at, r, n, c, &regions, outline.as_ref(), &leads, tol);
+    Ok(cut.filter(|_| !whole))
 }
 
-/// What it takes to read the walls round a piece of a hole's circle, over the heights `reach`
-/// above `base`.
+/// What is wall round a piece of a hole's circle once the body is inset, each region the points
+/// past all its sections.
+struct Covers {
+    /// Past the body's outside, along its flat walls and in its round holes.
+    regions: Vec<Vec<Section>>,
+    /// Along its other round walls, at the walls' ends and at the pockets' corners.
+    more: Vec<Vec<Section>>,
+    /// What is void already, where the body's walls tell it.
+    outline: Option<Outline>,
+}
+
+/// What it takes to read the walls round a piece of a hole's circle in a body inset by `d`. The
+/// hole's edge beside the piece stands over the heights `reach` above `base`.
 struct Walls<'a, F> {
     k: &'a Kernel,
     b: &'a Brep,
@@ -770,6 +1179,7 @@ struct Walls<'a, F> {
     unmoved: &'a [FaceId],
     base: Point3,
     reach: [f64; 2],
+    d: f64,
 }
 
 impl<F: Fn(FaceId) -> Result<Option<Section>>> Walls<'_, F> {
@@ -778,120 +1188,188 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Walls<'_, F> {
         [(q - self.origin).dot(x), (q - self.origin).dot(y)]
     }
 
-    /// The regions that are wall once inset by `d`, of those that reach the disc of radius `r`
-    /// about `at`: what lies past a side on the body's outside or in a round hole other than
-    /// `own`, grown, and what is within `d` of a flat side.
-    fn covers(&self, own: Section, d: f64, at: P2, r: f64) -> Result<Vec<Vec<Section>>> {
+    /// The heights the wall `own` that face `f` is part of stands over beside the piece: between
+    /// its caps, once moved, taken all along it. `None` where its other edges are not all on such
+    /// caps, or don't tell its height.
+    fn heights(&self, f: FaceId, own: Section) -> Result<Option<[f64; 2]>> {
         let tol = self.b.tolerance();
+        let [low, high] = self.reach;
+        let Some((wall, _)) = self.standing(f, own)? else {
+            return Ok(None);
+        };
+        let Some(pairs) = storeys(own, &wall.rims, tol)
+            .into_iter()
+            .map(|s| s.pairs)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let [from, to] = pairs
+            .into_iter()
+            .flatten()
+            .filter(|[floor, top]| floor.height < high - tol && top.height > low + tol)
+            .fold(
+                [f64::INFINITY, f64::NEG_INFINITY],
+                |[a, b], [floor, top]| [a.min(floor.moved), b.max(top.moved)],
+            );
+        Ok((from.is_finite() && to.is_finite()).then_some([from, to]))
+    }
+
+    /// The regions that are wall once the body is inset, of those that reach the disc of radius
+    /// `r` about `at`, over the heights `heights`: what lies past a side on the body's outside
+    /// or in a round hole other than `own`, grown, what is within `d` of a wall, and the kites
+    /// at the pockets' corners. Without `heights` a wall has to stand, unmoved, over the whole
+    /// edge beside the piece.
+    fn covers(
+        &self,
+        own: Section,
+        heights: Option<[f64; 2]>,
+        at: P2,
+        r: f64,
+        parallel: f64,
+    ) -> Result<Covers> {
+        let (tol, d) = (self.b.tolerance(), self.d);
+        let [_, _, v] = self.axes;
         let faces: Vec<FaceId> = self.b.faces().ids().collect();
         let mut sections = Vec::new();
         // a side is judged to be on the outside by planes and cylinders along `v` alone
         let mut prismatic = true;
+        // and what is void by walls along `v` and caps across it alone
+        let mut upright = true;
         for &f in &faces {
             self.k
                 .check_cancelled("offset::offset_executive::short_wall")?;
             if let Some(s) = (self.of)(f)? {
                 sections.push((f, s));
             } else {
-                let surface = face2::surface(self.b, f)?;
-                prismatic &= matches!(
-                    surface.and_then(AnalyticSupport::of),
-                    Some(AnalyticSupport::Plane { .. })
-                );
+                let cap = plane(self.b, f)?;
+                prismatic &= cap.is_some();
+                upright &= cap.is_some_and(|p| p.normal.cross(v).length() <= self.slack);
             }
         }
         let mut points = Vec::new();
         for id in self.b.vertices().ids() {
             points.push(self.flat(vertex::point(self.b, id)?));
         }
-        let mut found = Vec::new();
-        let mut add = |cover: Vec<Section>| {
-            if cover.iter().all(|s| s.past(at) > -r) {
-                found.push(cover);
-            }
+        let covers_nothing = |s: Section| {
+            s.same(own, tol, self.slack)
+                || sections
+                    .iter()
+                    .any(|&(g, t)| self.unmoved.contains(&g) && t.same(s, tol, self.slack))
         };
+
+        let mut found = Vec::new();
+        for &(_, s) in &sections {
+            let Section::Line { n, c } = s else { continue };
+            let outside = prismatic
+                && points.iter().all(|&p| dot(n, p) <= c + tol)
+                && sections.iter().all(|&(_, t)| match t {
+                    Section::Line { .. } => true,
+                    Section::Circle { at, r, .. } => dot(n, at) + r <= c + tol,
+                });
+            if outside && !covers_nothing(s) {
+                found.push(vec![Section::Line { n, c: c - d }]);
+            }
+        }
+
+        let mut walls = Vec::new();
+        let mut seen: BTreeSet<FaceId> = BTreeSet::new();
         for &(f, s) in &sections {
-            let open = sections
-                .iter()
-                .any(|&(g, t)| self.unmoved.contains(&g) && t.same(s, tol, self.slack));
-            if open || s.same(own, tol, self.slack) {
+            if seen.contains(&f) {
                 continue;
             }
-            match s {
-                Section::Line { n, c } => {
-                    let outside = prismatic
-                        && points.iter().all(|&p| dot(n, p) <= c + tol)
-                        && sections.iter().all(|&(_, t)| match t {
-                            Section::Line { .. } => true,
-                            Section::Circle { at, r, .. } => dot(n, at) + r <= c + tol,
-                        });
-                    if outside {
-                        add(vec![Section::Line { n, c: c - d }]);
+            if let Some((mut wall, faces)) = self.standing(f, s)? {
+                seen.extend(faces);
+                if heights.is_none() {
+                    for rim in &mut wall.rims {
+                        rim.moved = rim.height;
                     }
-                    // within `d` of the face on either side, over its own width
-                    if let Some(ends) = self.ends(f, s)? {
+                }
+                wall.stretches = stretches(s, &wall.rims, heights.unwrap_or(self.reach), tol);
+                walls.push(wall);
+            } else {
+                upright = false;
+            }
+        }
+
+        let mut more = Vec::new();
+        let mut ends = Vec::new();
+        for wall in &walls {
+            let s = wall.section;
+            if covers_nothing(s) {
+                continue;
+            }
+            for &part in &wall.stretches {
+                let [from, to] = part.map(|u| s.point(u));
+                match s {
+                    Section::Line { n, c } => {
+                        found.push(strip(n, c, part, d));
                         let t = [-n[1], n[0]];
-                        let low = ends
-                            .iter()
-                            .map(|&q| dot(t, q))
-                            .fold(f64::INFINITY, f64::min);
-                        let high = ends
-                            .iter()
-                            .map(|&q| dot(t, q))
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        let between = ends.iter().any(|&q| {
-                            let u = dot(t, q);
-                            u > low + tol && u < high - tol
-                        });
-                        if high - low > tol && !between {
-                            add(vec![
-                                Section::Line { n, c: c - d },
-                                Section::Line {
-                                    n: n.map(|v| -v),
-                                    c: -(c + d),
-                                },
-                                Section::Line { n: t, c: low },
-                                Section::Line {
-                                    n: t.map(|v| -v),
-                                    c: -high,
-                                },
-                            ]);
+                        for (q, into) in [(from, t), (to, t.map(|v| -v))] {
+                            ends.push(End {
+                                n,
+                                c,
+                                q,
+                                into,
+                                corners: &wall.corners,
+                            });
+                        }
+                    }
+                    Section::Circle {
+                        at: centre,
+                        r: radius,
+                        out,
+                    } => {
+                        more.extend(bands(centre, radius, part, d, tol));
+                        // a post standing in the hole would have a vertex inside the circle
+                        let empty = out < 0.0
+                            && part[1] - part[0] >= 2.0 * PI - s.step(tol)
+                            && points.iter().all(|&p| {
+                                let apart = sub(p, centre);
+                                dot(apart, apart).sqrt() >= radius - tol
+                            });
+                        if empty {
+                            found.extend(s.inset(d, tol).map(|grown| vec![grown]));
                         }
                     }
                 }
-                Section::Circle {
-                    at: centre,
-                    r: radius,
-                    out,
-                } => {
-                    // a post standing in the hole would have a vertex inside the circle
-                    let empty = out < 0.0
-                        && points.iter().all(|&p| {
-                            let apart = sub(p, centre);
-                            dot(apart, apart).sqrt() >= radius - tol
-                        });
-                    if empty && self.ends(f, s)?.is_some_and(|ends| ends.is_empty()) {
-                        if let Some(grown) = s.inset(d, tol) {
-                            add(vec![grown]);
-                        }
-                    }
+                // within `d` of its ends: the strips of two walls that go on from each other
+                // there only touch, on the line between them
+                for at in [from, to] {
+                    more.push(vec![Section::Circle {
+                        at,
+                        r: d,
+                        out: -1.0,
+                    }]);
                 }
             }
         }
-        Ok(found)
+        for (i, a) in ends.iter().enumerate() {
+            self.k
+                .check_cancelled("offset::offset_executive::short_wall")?;
+            for b in ends.iter().skip(i + 1) {
+                more.extend(kite(a, b, d, tol, parallel));
+            }
+        }
+        let reaches = |cover: &Vec<Section>| cover.iter().all(|s| s.past(at) > -r);
+        found.retain(reaches);
+        more.retain(reaches);
+        Ok(Covers {
+            regions: found,
+            more,
+            outline: upright.then_some(Outline { walls }),
+        })
     }
 
-    /// The points of the edges along `v` where the wall of face `f`, of section `wall`, ends
-    /// sideways; none for a cylinder that goes all the way round. `None` where it does not stand
-    /// whole over the heights `reach`: each other edge has to lie on a plane across `v`, at or
-    /// beyond one of them.
-    fn ends(&self, f: FaceId, wall: Section) -> Result<Option<Vec<P2>>> {
+    /// The wall that face `f`, of section `section`, is part of, with its edges, and its faces;
+    /// the stretches are left to the caller. `None` where an edge of it is neither along `v` nor
+    /// on a flat cap across `v`, or lies on more than two faces.
+    fn standing(&self, f: FaceId, section: Section) -> Result<Option<(Standing, Vec<FaceId>)>> {
         let (b, tol) = (self.b, self.b.tolerance());
         let [_, _, v] = self.axes;
-        let [from, to] = self.reach;
         let mut faces = vec![f];
-        let mut ends = Vec::new();
-        let [mut low, mut high] = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut rims = Vec::new();
+        let mut corners = Vec::new();
         let mut at = 0;
         while let Some(&face) = faces.get(at) {
             self.k
@@ -908,38 +1386,79 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Walls<'_, F> {
                 if faces.contains(&other) {
                     continue;
                 }
-                if (self.of)(other)?.is_some_and(|s| s.same(wall, tol, self.slack)) {
+                let beyond = (self.of)(other)?;
+                if beyond.is_some_and(|s| s.same(section, tol, self.slack)) {
                     faces.push(other);
                     continue;
                 }
-                let surface = face2::surface(b, other)?;
-                match surface.and_then(AnalyticSupport::of) {
-                    Some(AnalyticSupport::Plane { placement, .. })
-                        if placement.z_axis().cross(v).length() <= self.slack =>
-                    {
-                        let height = (placement.origin() - self.base).dot(v);
-                        if height > from + tol && height < to - tol {
-                            return Ok(None);
-                        }
-                        low = low.min(height);
-                        high = high.max(height);
+                let cap = plane(b, other)?.filter(|p| p.normal.cross(v).length() <= self.slack);
+                if let Some(cap) = cap {
+                    let Some([p, mid, q]) = self.three_points(e)? else {
+                        return Ok(None);
+                    };
+                    let Some(span) = section.span(p, mid, q, tol) else {
+                        continue;
+                    };
+                    let height = (cap.origin - self.base).dot(v);
+                    let moves = if self.unmoved.contains(&other) {
+                        0.0
+                    } else {
+                        self.d * cap.normal.dot(v).signum()
+                    };
+                    rims.push(Rim {
+                        span,
+                        height,
+                        moved: height - moves,
+                    });
+                    continue;
+                }
+                match ruling(b, e)? {
+                    Some((q, along, _)) if along.cross(v).length() <= self.slack => {
+                        let still = self.unmoved.contains(&other);
+                        corners.push(Corner {
+                            at: self.flat(q),
+                            beyond: beyond.and_then(|s| {
+                                let moved = if still { s } else { s.inset(self.d, tol)? };
+                                Some([s, moved])
+                            }),
+                        });
                     }
-                    _ => match ruling(b, e)? {
-                        Some((q, along, _)) if along.cross(v).length() <= self.slack => {
-                            ends.push(self.flat(q));
-                        }
-                        _ => return Ok(None),
-                    },
+                    _ => return Ok(None),
                 }
             }
         }
-        Ok((low <= from + tol && high >= to - tol).then_some(ends))
+        let wall = Standing {
+            section,
+            rims,
+            corners,
+            stretches: Vec::new(),
+        };
+        Ok(Some((wall, faces)))
+    }
+
+    /// The start, the middle and the end of edge `e` in the section; `None` for an edge without
+    /// a curve of its own.
+    fn three_points(&self, e: EdgeId) -> Result<Option<[P2; 3]>> {
+        let Some(curve) = edge::curve(self.b, e)? else {
+            return Ok(None);
+        };
+        if matches!(curve.kind(), CurveKind::Composite(_)) {
+            return Ok(None);
+        }
+        let over = edge::interval(self.b, e)?;
+        let at = |t: f64| Ok::<P2, SolidError>(self.flat(curve.evaluate_point(self.k, t)?));
+        let points = [at(over.min())?, at(over.mid())?, at(over.max())?];
+        Ok(points
+            .iter()
+            .flatten()
+            .all(|x| x.is_finite())
+            .then_some(points))
     }
 
     /// The points where the offset of the hole `own` meets another moved wall it has an edge
     /// with, on any piece of its wall, the edges at that point reaching over `reach`.
-    fn leads(&self, own: Section, d: f64, parallel: f64) -> Result<Vec<P2>> {
-        let (b, tol) = (self.b, self.b.tolerance());
+    fn leads(&self, own: Section, parallel: f64) -> Result<Vec<P2>> {
+        let (b, tol, d) = (self.b, self.b.tolerance(), self.d);
         let [_, _, v] = self.axes;
         let Some(grown) = own.inset(d, tol) else {
             return Ok(Vec::new());
@@ -1249,7 +1768,7 @@ mod tests {
             }]
         };
         let part = |covers: &[Vec<Section>], leads: &[P2]| {
-            covered([0.0, 1.0], 2.0, [0.0, 1.0], 0.0, covers, leads, 1e-6)
+            covered([0.0, 1.0], 2.0, [0.0, 1.0], 0.0, covers, None, leads, 1e-6)
         };
         assert!(part(&[disc(-1.0), disc(1.0)], &[]));
         assert!(!part(&[disc(-1.0)], &[]));
@@ -1268,6 +1787,193 @@ mod tests {
         let x = 1.75_f64.sqrt();
         assert!(!part(&[below(-0.5)], &[[-x, -0.5]]));
         assert!(part(&[below(-0.5)], &[[-x, -0.5], [x, -0.5]]));
+    }
+
+    fn line(n: P2, c: f64) -> Section {
+        Section::Line { n, c }
+    }
+
+    fn holds(cover: &[Section], x: P2) -> bool {
+        cover.iter().all(|s| s.past(x) > 0.0)
+    }
+
+    /// Two sides of a pocket that meet at `turn` in the origin, one along x, moved by 2.7: they meet
+    /// at 2.7 / sin(turn / 2) from it, straight away from the void. The kite ends there, and beside
+    /// the ends of both strips. Round a corner of the material there is none.
+    #[test]
+    fn the_wall_past_a_pockets_corner_is_the_kite_between_its_strips() {
+        for turn in [PI / 3.0, PI / 2.0, 2.0 * PI / 3.0] {
+            let (sin, cos) = det::sin_cos(turn);
+            let end = |n: P2, into: P2| End {
+                n,
+                c: 0.0,
+                q: [0.0, 0.0],
+                into,
+                corners: &[],
+            };
+            let a = end([0.0, 1.0], [1.0, 0.0]);
+            let b = end([sin, -cos], [cos, sin]);
+            let cover = kite(&a, &b, 2.7, 1e-6, 1e-3).unwrap();
+            let (half_sin, half_cos) = det::sin_cos(0.5 * turn);
+            let out = |far: f64| [-far * half_cos, -far * half_sin];
+            let tip = 2.7 / half_sin;
+            assert!(holds(&cover, out(0.997 * tip)), "{turn}");
+            assert!(!holds(&cover, out(1.003 * tip)), "{turn}");
+            // beside it are the strips of the two sides
+            assert!(holds(&cover, [-0.01, -2.57]), "{turn}");
+            assert!(!holds(&cover, [0.01, -2.57]), "{turn}");
+
+            let c = end([0.0, -1.0], [1.0, 0.0]);
+            let e = end([-sin, cos], [cos, sin]);
+            assert!(kite(&c, &e, 2.7, 1e-6, 1e-3).is_none(), "{turn}");
+        }
+    }
+
+    /// The side along x from the corner at the origin is 1.3 long and turns down there by `turn`,
+    /// round a corner of the material. Moved by 2.7 that end is at 1.3 - 2.7 tan(turn / 2): -1.4 for
+    /// a quarter turn, before the point (-2.7, -2.7) where the side meets the one along y, and -3.38
+    /// for a third of a turn, past it, so that point is no corner of the wall.
+    #[test]
+    fn a_pockets_corner_that_a_short_side_no_longer_reaches_has_no_kite() {
+        for (turn, stands) in [(PI / 2.0, true), (2.0 * PI / 3.0, false)] {
+            let (sin, cos) = det::sin_cos(turn);
+            let corners = [Corner {
+                at: [1.3, 0.0],
+                beyond: Some([
+                    line([sin, cos], 1.3 * sin),
+                    line([sin, cos], 1.3 * sin - 2.7),
+                ]),
+            }];
+            let a = End {
+                n: [0.0, 1.0],
+                c: 0.0,
+                q: [0.0, 0.0],
+                into: [1.0, 0.0],
+                corners: &corners,
+            };
+            let b = End {
+                n: [1.0, 0.0],
+                c: 0.0,
+                q: [0.0, 0.0],
+                into: [0.0, 1.0],
+                corners: &[],
+            };
+            assert_eq!(kite(&a, &b, 2.7, 1e-6, 1e-3).is_some(), stands, "{turn}");
+            assert_eq!(kite(&b, &a, 2.7, 1e-6, 1e-3).is_some(), stands, "{turn}");
+        }
+    }
+
+    /// A quarter round of radius 1.3 at a pocket's corner, and three quarters of a turn, moved in:
+    /// what is within 3.5 of the axis between the rays through the round's ends.
+    #[test]
+    fn the_wall_round_a_rounded_corner_lies_between_its_ends() {
+        let quarter = bands([0.0, 0.0], 1.3, [PI, 1.5 * PI], 2.2, 1e-6);
+        assert_eq!(quarter.len(), 1);
+        assert!(holds(&quarter[0], [-2.0, -2.0]));
+        assert!(!holds(&quarter[0], [-2.6, -2.6]));
+        assert!(!holds(&quarter[0], [-2.0, 0.1]));
+        assert!(!holds(&quarter[0], [0.1, -2.0]));
+
+        let most = bands([0.0, 0.0], 3.4, [0.0, 1.5 * PI], 1.7, 1e-6);
+        for i in 0..24 {
+            let along = (f64::from(i) + 0.5) * PI / 12.0;
+            let (sin, cos) = det::sin_cos(along);
+            let held = |r: f64| most.iter().any(|c| holds(c, [r * cos, r * sin]));
+            assert_eq!(held(5.03), along < 1.5 * PI, "{along}");
+            assert_eq!(held(1.77), along < 1.5 * PI, "{along}");
+            assert!(!held(5.17) && !held(1.63), "{along}");
+        }
+    }
+
+    /// A blind hole whose floor at 7.4 moves down to 3.5 in a plate up to 14.6, open at the top:
+    /// it covers from 3.9 up, the plate's floor moved, but not from 2.3. The same upside down. A flat
+    /// side that such a hole takes a piece out of covers beside that piece.
+    #[test]
+    fn a_wall_covers_from_its_moved_floor_and_beside_a_gap() {
+        let hole = Section::Circle {
+            at: [0.0, 0.0],
+            r: 2.6,
+            out: -1.0,
+        };
+        let rim = |span: [f64; 2], height: f64, moved: f64| Rim {
+            span,
+            height,
+            moved,
+        };
+        let all = [1.0, 1.0 + 2.0 * PI];
+        let up = [rim(all, 7.4, 3.5), rim(all, 14.6, 14.6)];
+        assert_eq!(stretches(hole, &up, [3.9, 14.6], 1e-6).len(), 1);
+        assert!(stretches(hole, &up, [2.3, 14.6], 1e-6).is_empty());
+        let down = [rim(all, 7.2, 11.1), rim(all, 0.0, 0.0)];
+        assert_eq!(stretches(hole, &down, [0.0, 10.7], 1e-6).len(), 1);
+        assert!(stretches(hole, &down, [0.0, 12.3], 1e-6).is_empty());
+
+        // over the angle 0, in one piece
+        let part = [5.63, 7.17];
+        let arc = [rim(part, 0.0, 3.9), rim(part, 14.6, 14.6)];
+        let found = stretches(hole, &arc, [3.9, 14.6], 1e-6);
+        assert_eq!(found.len(), 1);
+        assert!((found[0][0] - 5.63).abs() < 1e-9 && (found[0][1] - 7.17).abs() < 1e-9);
+
+        let side = line([0.0, 1.0], 0.0);
+        let notched = [
+            rim([0.0, 10.4], 0.0, 3.9),
+            rim([0.0, 3.3], 14.6, 14.6),
+            rim([3.3, 6.2], 7.4, 3.5),
+            rim([6.2, 10.4], 14.6, 14.6),
+        ];
+        let found = stretches(side, &notched, [3.9, 14.6], 1e-6);
+        assert_eq!(found, [[0.0, 3.3], [6.2, 10.4]]);
+    }
+
+    /// A square pocket of side 10 with a round post of radius 1 in its middle: void between the
+    /// two, not in the post or beyond the sides, and nowhere where the walls stand too low.
+    #[test]
+    fn what_a_pocket_leaves_open_is_void() {
+        let outline = |top: f64| {
+            let post = Section::Circle {
+                at: [5.0, 5.0],
+                r: 1.0,
+                out: 1.0,
+            };
+            // each side's length runs a quarter turn on from its normal, into the pocket
+            let sides = [
+                (line([0.0, 1.0], 0.0), [-10.0, 0.0]),
+                (line([1.0, 0.0], 0.0), [0.0, 10.0]),
+                (line([0.0, -1.0], -10.0), [0.0, 10.0]),
+                (line([-1.0, 0.0], -10.0), [-10.0, 0.0]),
+                (post, [0.0, 2.0 * PI]),
+            ];
+            let walls = sides
+                .into_iter()
+                .map(|(section, span)| {
+                    let rims = vec![
+                        Rim {
+                            span,
+                            height: 0.0,
+                            moved: 1.0,
+                        },
+                        Rim {
+                            span,
+                            height: top,
+                            moved: top,
+                        },
+                    ];
+                    Standing {
+                        section,
+                        stretches: stretches(section, &rims, [1.0, 9.0], 1e-6),
+                        rims,
+                        corners: Vec::new(),
+                    }
+                })
+                .collect();
+            Outline { walls }
+        };
+        let whole = outline(9.0);
+        assert!(whole.void([2.0, 5.0], 1e-6));
+        assert!(whole.void([9.0, 9.0], 1e-6));
+        assert!(!whole.void([5.2, 5.0], 1e-6));
+        assert!(!outline(8.0).void([2.0, 5.0], 1e-6));
     }
 
     /// Two convex corners are a strip of the neighbours' wedge, two reentrant ones the end of a
