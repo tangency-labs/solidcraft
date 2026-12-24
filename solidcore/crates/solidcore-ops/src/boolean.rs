@@ -708,7 +708,7 @@ struct WitnessCheck {
 }
 
 /// The witness checks held across a boolean so an empty answer can be verified, and the second
-/// operand's boundary points, which verify an answer that is the first operand whole.
+/// operand's vertices, which verify an answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
 impl Witnesses {
@@ -732,16 +732,16 @@ impl Witnesses {
         }
         let tool = match op {
             BooleanOp::Union => Vec::new(),
-            BooleanOp::Subtract | BooleanOp::Intersect => held_points(k, b)?,
+            BooleanOp::Subtract | BooleanOp::Intersect => vertices(k, b)?,
         };
         Ok(Self(held, tool))
     }
 
-    /// Not upstream (tangency-labs/solidcraft#37976): a boundary point of the second operand
-    /// strictly inside the material of `result`, a difference or an intersection that holds no face but
+    /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
+    /// inside the material of `result`, a difference or an intersection that holds no face but
     /// the first operand's own (their slots are those below `primary_orig_slots`; the merge
     /// gives a face it copies in or splits off a new one). Every point of the second operand's
-    /// boundary lies on the result's boundary or outside it, so such a point shows the
+    /// boundary lies on the result's boundary or outside it, so such a vertex shows the
     /// operands met and the merge took none of it: a ring cut by a coil that touched its bore
     /// came back whole. A result with any other face is not looked at, so a cut that made one
     /// pays nothing.
@@ -927,8 +927,8 @@ impl Held {
     }
 }
 
-/// The points of `b`'s boundary that [`Held`] and [`Witnesses`] look for, each with its zone tolerance: its
-/// vertices, and the middle of each closed edge. A cylinder has only its seam's two
+/// The points of `b`'s boundary that [`Held`] and [`Witnesses`] look for, each with its zone
+/// tolerance: its vertices, and the middle of each closed edge. A cylinder has only its seam's two
 /// vertices, and where those lie on the other operand nothing else would tell that the cylinder
 /// was lost (#37969).
 fn held_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
