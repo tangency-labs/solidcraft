@@ -772,6 +772,10 @@ pub struct FilletSolver {
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
+    /// Not upstream (#16948): the sharp edges each rail rides partway, as the rails' judgement
+    /// took them (`RailsFit::rides_edge`), where its caller asks for rides. The rollover recovery
+    /// rides these and no other.
+    pub ridden_edges: [Vec<EdgeId>; 2],
     /// Not upstream (solidcore-native): whether the solver's edge is a piece of an edge split
     /// where its ball's contact crosses a tangent seam ([`crate::blend::contact_crossings`]),
     /// in the session that builds those pieces (`FilletSession::set_seam_split`). Only there
@@ -919,6 +923,7 @@ impl FilletSolver {
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
             rolled_edges: [None, None],
+            ridden_edges: [Vec::new(), Vec::new()],
             seam_split: false,
             edgeuses: [None, None],
             executive: None,
