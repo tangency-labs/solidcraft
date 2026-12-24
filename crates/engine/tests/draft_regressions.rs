@@ -36,3 +36,36 @@ fn a_drafted_notch_saved_by_0_67_1_says_it_came_out_differently() {
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 22.495725), "rebuilt: {rebuilt}");
 }
+
+/// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave
+/// without a message (#38852):
+///
+/// - `taper-slots-crossing-0.71.0.sc`: a sharp comb outline leaning out, whose slots close on the
+///   way up. 0.71.0 let their walls run through each other, 267,639.080 mm³ for 246,989.621.
+/// - `taper-round-past-a-side-0.71.0.sc`: a comb outline with rounds leaning in, whose sections
+///   part on the way up, 35,708.301 mm³ for 1,318.596.
+///
+/// Both right volumes were also worked out without the kernel, from the outline moved in or out
+/// step by step. Opened now, each is shown and kept as saved with a message that it came out
+/// differently; Undo shows the right body.
+#[test]
+fn tapered_extrudes_saved_wrong_by_0_71_0_open_as_saved_and_say_so() {
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    for (file, was, right) in
+        [("taper-slots-crossing-0.71.0.sc", 267_639.0797328142, 246_989.621), ("taper-round-past-a-side-0.71.0.sc", 35_708.30100975355, 1_318.596)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let shown = volume(&opened);
+        assert!(near(shown, was), "{file}: shown as saved at first: {shown}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("B came out differently"), "{file}: {said}");
+        let kept = volume(&opened);
+        assert!(near(kept, was), "{file}: kept as saved: {kept}");
+        run(&mut opened, "edit.undo", json!({}));
+        let rebuilt = volume(&opened);
+        assert!(near(rebuilt, right), "{file}: rebuilt: {rebuilt}");
+    }
+}
