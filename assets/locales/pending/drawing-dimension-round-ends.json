@@ -1,0 +1,61 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.round_end": "Round edge end",
+    "ui.drawing_dimension_tool.round_end.centre": "Center",
+    "ui.drawing_dimension_tool.round_end.far": "Far side",
+    "ui.drawing_dimension_tool.round_end.near": "Near side",
+    "ui.drawing_dimension_tool.side_missing": "The arc doesn't reach that side."
+  },
+  "en-GB": {
+    "ui.drawing_dimension_tool.round_end.centre": "Centre"
+  },
+  "ar": {
+    "ui.drawing_dimension_tool.round_end": "نهاية الحافة المستديرة",
+    "ui.drawing_dimension_tool.round_end.centre": "المركز",
+    "ui.drawing_dimension_tool.round_end.far": "الجانب البعيد",
+    "ui.drawing_dimension_tool.round_end.near": "الجانب القريب",
+    "ui.drawing_dimension_tool.side_missing": "القوس لا يصل إلى ذلك الجانب."
+  },
+  "de": {
+    "ui.drawing_dimension_tool.round_end": "Ende an Rundkante",
+    "ui.drawing_dimension_tool.round_end.centre": "Mittelpunkt",
+    "ui.drawing_dimension_tool.round_end.far": "Ferne Seite",
+    "ui.drawing_dimension_tool.round_end.near": "Nahe Seite",
+    "ui.drawing_dimension_tool.side_missing": "Der Bogen reicht nicht bis zu dieser Seite."
+  },
+  "he": {
+    "ui.drawing_dimension_tool.round_end": "קצה בקשת",
+    "ui.drawing_dimension_tool.round_end.centre": "מרכז",
+    "ui.drawing_dimension_tool.round_end.far": "הצד הרחוק",
+    "ui.drawing_dimension_tool.round_end.near": "הצד הקרוב",
+    "ui.drawing_dimension_tool.side_missing": "הקשת אינה מגיעה לצד הזה."
+  },
+  "ja": {
+    "ui.drawing_dimension_tool.round_end": "円形エッジ側の端",
+    "ui.drawing_dimension_tool.round_end.centre": "中心",
+    "ui.drawing_dimension_tool.round_end.far": "遠い側",
+    "ui.drawing_dimension_tool.round_end.near": "近い側",
+    "ui.drawing_dimension_tool.side_missing": "円弧はその側に届きません。"
+  },
+  "ko": {
+    "ui.drawing_dimension_tool.round_end": "원형 모서리의 끝점",
+    "ui.drawing_dimension_tool.round_end.centre": "중심",
+    "ui.drawing_dimension_tool.round_end.far": "먼 쪽",
+    "ui.drawing_dimension_tool.round_end.near": "가까운 쪽",
+    "ui.drawing_dimension_tool.side_missing": "호가 그쪽까지 닿지 않습니다."
+  },
+  "vi": {
+    "ui.drawing_dimension_tool.round_end": "Đầu trên cạnh tròn",
+    "ui.drawing_dimension_tool.round_end.centre": "Tâm",
+    "ui.drawing_dimension_tool.round_end.far": "Phía xa",
+    "ui.drawing_dimension_tool.round_end.near": "Phía gần",
+    "ui.drawing_dimension_tool.side_missing": "Cung không chạm tới phía đó."
+  },
+  "zh": {
+    "ui.drawing_dimension_tool.round_end": "圆边上的端点",
+    "ui.drawing_dimension_tool.round_end.centre": "圆心",
+    "ui.drawing_dimension_tool.round_end.far": "远侧",
+    "ui.drawing_dimension_tool.round_end.near": "近侧",
+    "ui.drawing_dimension_tool.side_missing": "圆弧未延伸到该侧。"
+  }
+}
