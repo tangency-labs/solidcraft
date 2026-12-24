@@ -3466,7 +3466,7 @@ fn write(
     // Worked out once, for every part of the save.
     let own_file = s.saves_own_file(path);
     s.own_file_save = Some(own_file);
-    let saved = write_design(s, cmd, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
+    let saved = write_design(s, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
     s.own_file_save = None;
     if saved.is_ok() {
         s.saved_to_another_file = !own_file;
@@ -3478,7 +3478,6 @@ fn write(
 #[allow(clippy::too_many_arguments)]
 fn write_design(
     s: &mut Session,
-    cmd: &str,
     path: &str,
     format: &str,
     compression: &str,
