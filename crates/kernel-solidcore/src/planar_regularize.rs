@@ -178,9 +178,15 @@ pub(crate) fn merge_edges(body: &Body, eligible: &[usize]) -> Result<Option<(Bod
     if r.counts().map_err(failed)?.first() == Some(&body.face_count()) {
         return Ok(None);
     }
+    // (#34749) A merge SMLib's check refuses is not kept: the body stays as the operation made
+    // it, as for an ambiguous point above. Joining two planar faces of the #20595 loft shelled
+    // at 5 mm fitted the joined edge's trim with a bend too sharp for test #13, and the refusal
+    // took the whole shell with it.
+    // Pinned by `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (5 mm).
     let check = r.check(solidcraft_smlib::CheckLevel::All).map_err(failed)?;
     if !check.is_valid() {
-        return Err(failed(format!("SMLib's check refuses the result: {check}")));
+        log::debug!(target: "smlib", "planar regularization not kept, SMLib's check refuses the merge: {check}");
+        return Ok(None);
     }
     let (merged, or) = crate::native::body_from_smlib_ordered(&r)?;
     let or = or.ok_or_else(|| failed("the result's record is numbered unlike SMLib's body"))?;

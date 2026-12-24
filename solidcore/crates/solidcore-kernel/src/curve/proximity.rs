@@ -860,6 +860,16 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
     Ok(Some(pieces))
 }
 
+/// (#34749 review) Whether `curve` has no jump over `[a, b]`: a line has none, a B-spline by
+/// [`spline_piece_connected`]. `false` for a kind without a hull.
+fn connected_over(curve: &Curve, a: f64, b: f64) -> Result<bool> {
+    match form(curve) {
+        Some(Form::Line(_)) => Ok(true),
+        Some(Form::Spline(c, _)) => spline_piece_connected(c, a, b),
+        None => Ok(false),
+    }
+}
+
 impl Curve {
     /// Proves that two native curves have no common point. Each parameter rectangle
     /// is discarded only when outward native hull boxes separate it on a coordinate axis.
@@ -1025,6 +1035,40 @@ impl Curve {
             ends: [first, last],
             rounding,
         }))
+    }
+
+    /// Not upstream (#34749 review): the sine of the least angle at which this curve over `own` and
+    /// `other` over `theirs` leave the point both have at an end of those stretches (`true`: at the
+    /// start of the stretch), 1 for a quarter turn or more. It holds for every pair of their
+    /// tangents, by the cones that hold them ([`Curve::tangent_cone`]), and so for the directions
+    /// in which any two of their points are seen from that point: a point of `other` a distance `d`
+    /// from it lies at least `d` times that sine from this curve. `None` where a stretch has no
+    /// cone, or the two cones meet, or a stretch jumps: the cone holds the direction from one of
+    /// its points to another only where the curve runs between them.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub fn leaving_sine(
+        &self,
+        ([a, b], starts): ([f64; 2], bool),
+        other: &Self,
+        ([c, d], others_starts): ([f64; 2], bool),
+    ) -> Result<Option<f64>> {
+        if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
+            return Ok(None);
+        }
+        let (Some(own), Some(theirs)) = (self.tangent_cone(a, b)?, other.tangent_cone(c, d)?)
+        else {
+            return Ok(None);
+        };
+        let away = |cone: &TangentCone, starts: bool| if starts { cone.axis } else { -cone.axis };
+        let between = angle(away(&own, starts), away(&theirs, others_starts));
+        let least = (between - own.half_angle - theirs.half_angle) * (1.0 - gamma(8)) - gamma(8);
+        if least.is_nan() || least <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(det::sin(least.min(0.5 * std::f64::consts::PI))))
     }
 
     /// The parameters to cut `[a, b]` at so that each piece has one hull (a line whole, a
@@ -2312,6 +2356,85 @@ mod tests {
     use crate::curve::ellipse::{Ellipse, EllipseOptions};
     use crate::curve::line::Line;
     use crate::math::Point3;
+
+    /// (#34749 review) The sine two curves leave a common point at bounds how far a point of the one
+    /// lies from the other. A line from the origin along x and a parabola from there, up at a slope
+    /// of 1/10 that only grows: the bound is at most the least slope's sine, 0.0995, and every point
+    /// of the parabola lies at least its distance from the origin times the bound off the line. Read
+    /// the other way along the line, away from the parabola, the two part at a quarter turn or more;
+    /// and from a parabola that starts along the line there is no bound.
+    #[test]
+    fn two_curves_leave_a_common_point_at_least_at_their_bounded_sine() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let parabola = |slope: f64| {
+            let points = [[0.0, 0.0], [1.0, slope], [2.0, 2.0 * slope + 0.3]];
+            let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let net = NurbCurve::new(points, 2, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(net, 3, false))
+        };
+        let line = Curve::from(Line::from_points(
+            Point3::ZERO,
+            Point3::new(2.0, 0.0, 0.0),
+            3,
+        ));
+        let along = line.natural_interval();
+        let along = [along.min(), along.max()];
+        let rising = parabola(0.1);
+        let sine = |own: bool, other: &Curve| {
+            let leaving = line.leaving_sine((along, own), other, ([0.0, 1.0], true));
+            leaving.unwrap()
+        };
+
+        let least = sine(true, &rising).expect("they part");
+        let slope = 0.1 / 1.01_f64.sqrt();
+        assert!((0.9 * slope..=slope).contains(&least), "{least} {slope}");
+        for i in 1..=50 {
+            let p = rising.evaluate_point(&k, f64::from(i) / 50.0).unwrap();
+            assert!(p.y >= least * p.distance(Point3::ZERO), "{p:?}");
+        }
+        assert_eq!(sine(false, &rising), Some(1.0), "to opposite sides");
+        assert_eq!(sine(true, &parabola(0.0)), None, "one along the other");
+    }
+
+    /// (#34749 review) Two curves have no leaving angle where one of them jumps. The spline runs
+    /// up from the origin to `(0, 1)`, jumps to `(1, 0)`, on the line along x, and runs up again to
+    /// `(1, 10)`. Its tangents all lie within 12 degrees of a quarter turn from the line, so without
+    /// the check for a jump the angle was given as one of 0.98 in sine, which puts `(1, 0)` that
+    /// far off the line it lies on. The first piece alone does leave the line, and so do two pieces
+    /// that meet at such a knot.
+    #[test]
+    fn a_curve_that_jumps_has_no_leaving_angle() {
+        use crate::nurbs::math::CPoint;
+
+        let line = Curve::from(Line::from_points(
+            Point3::ZERO,
+            Point3::new(10.0, 0.0, 0.0),
+            3,
+        ));
+        let along = line.natural_interval();
+        let along = ([along.min(), along.max()], true);
+        let two_pieces = |second_from: [f64; 2]| {
+            let points = [[0.0, 0.0], [0.0, 1.0], second_from, [1.0, 10.0]];
+            let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
+            let knots = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+            Curve::from(BSplineCurve::from_data(3, 3, 5, 1, &points, &knots).unwrap())
+        };
+        let jumps = two_pieces([1.0, 0.0]);
+        let whole = ([0.0, 1.0], true);
+        assert_eq!(line.leaving_sine(along, &jumps, whole).unwrap(), None);
+        assert_eq!(jumps.leaving_sine(whole, &line, along).unwrap(), None);
+        let start = line
+            .leaving_sine(along, &jumps, ([0.0, 0.25], true))
+            .unwrap();
+        assert!(start.is_some_and(|s| s > 0.99), "{start:?}");
+        let joined = line.leaving_sine(along, &two_pieces([0.0, 1.0]), whole);
+        let joined = joined.unwrap();
+        assert!(joined.is_some_and(|s| s > 0.9), "{joined:?}");
+    }
 
     #[test]
     fn subnormal_split_rounding_cannot_prove_crossing_curves_disjoint() {

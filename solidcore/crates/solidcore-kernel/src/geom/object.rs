@@ -1129,6 +1129,49 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 1);
     }
 
+    /// A trial edit that ran but is not kept (an offset's seam mating, rolled back by its own
+    /// snapshot, #34749 review) delivers none of its observer calls, and the same edit kept
+    /// delivers them. Made with no scope, as the seam pass made it before, the call reaches the
+    /// observer at once, whatever becomes of the edit: the first assertion.
+    #[test]
+    fn a_trial_edit_publishes_its_observer_calls_only_when_kept() {
+        let mut k = Kernel::default();
+        let log: Log = Arc::default();
+        k.context.set_user_notify_callback(Some(Box::new(Recorder {
+            tag: 1,
+            log: log.clone(),
+        })));
+        let curve = ObjectRef {
+            type_code: crate::curve::curve::p2::LINE_TYPE,
+            key: ObjectKey(1),
+        };
+        let edit = |k: &mut Kernel, outcome: bool| {
+            notify(
+                Some(&mut k.context),
+                NotifyOperation::PostEdit,
+                curve,
+                Some(curve),
+                None,
+                None,
+            );
+            outcome
+        };
+        assert!(!edit(&mut k, false));
+        assert_eq!(log.lock().unwrap().len(), 1, "no scope: delivered at once");
+        log.lock().unwrap().clear();
+        let refused = Context::with_notifications_kept_if(&mut k, |k| edit(k, false), |kept| *kept);
+        assert!(!refused);
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "a refused trial reaches no observer"
+        );
+        let kept = Context::with_notifications_kept_if(&mut k, |k| edit(k, true), |kept| *kept);
+        assert!(kept);
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), 1, "a kept trial is delivered");
+        assert_eq!(l[0].1, NotifyOperation::PostEdit);
+    }
+
     #[test]
     fn temporary_change_value_restores() {
         let mut b = 5.0;

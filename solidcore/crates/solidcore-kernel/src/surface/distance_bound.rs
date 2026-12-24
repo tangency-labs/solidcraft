@@ -35,7 +35,7 @@ use crate::math::Point3;
 use crate::nurbs::knots::BEZIER_POLL_MASK;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll;
-use crate::offset::construction::bernstein::Bernstein2;
+use crate::offset::construction::bernstein::{Bernstein2, Bounded};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::p3::definition_bound;
 use crate::{Result, SolidError};
@@ -53,6 +53,10 @@ pub struct Piece {
     pub h: [Bernstein2; 4],
     /// The bound on every coefficient's error.
     pub err: f64,
+    /// The bound of the first three alone where the surface has no weights, all of `W` one exactly:
+    /// what `err` allows for a weight counts with the piece's distance from the origin, and with the
+    /// inverse of its size in the derivatives (#34749).
+    pub unweighted: Option<f64>,
     /// The certified lower bound of the piece's distance from the point.
     pub lower: f64,
     /// Its subdivision depth.
@@ -82,15 +86,44 @@ impl Ord for Piece {
 
 impl Piece {
     /// The piece with its bound, the coefficients `h` within `err` each, over `uv`.
+    #[cfg(test)]
     fn new(h: [Bernstein2; 4], err: f64, depth: usize, uv: [f64; 4]) -> Result<Self> {
+        Self::with(h, (err, None), depth, uv)
+    }
+
+    /// The piece with its bound, the coefficients `h` within `err` each, over `uv`; `unweighted` as
+    /// the piece holds it.
+    fn with(
+        h: [Bernstein2; 4],
+        (err, unweighted): (f64, Option<f64>),
+        depth: usize,
+        uv: [f64; 4],
+    ) -> Result<Self> {
         let lower = hull_bound(&h, err)?;
         Ok(Self {
             h,
             err,
+            unweighted,
             lower,
             depth,
             uv,
         })
+    }
+
+    /// The two errors after halvings that round `count` times, on coefficients of at most `largest`;
+    /// weights that are all one stay so, as a halving takes the mean of two.
+    fn errors_after(&self, count: usize, largest: f64) -> (f64, Option<f64>) {
+        let more = |err: f64| err + gamma(count) * (largest + err);
+        (more(self.err), self.unweighted.map(more))
+    }
+
+    /// Its four coordinates, each with its own error.
+    pub(crate) fn bounded(&self) -> [Bounded; 4] {
+        let (of_x, of_w) = self
+            .unweighted
+            .map_or((self.err, self.err), |err| (err, 0.0));
+        let [x, y, z, w] = self.h.clone();
+        [(x, of_x), (y, of_x), (z, of_x), (w, of_w)].map(|(f, err)| Bounded { f, err })
     }
 
     /// The box of its Euclidean control points about the point, each coordinate widened
@@ -133,6 +166,36 @@ impl Piece {
         Ok((least - slack, most + slack))
     }
 
+    /// Its halves along `u` (or `v`): one de Casteljau level, its rounding as in [`Self::quarters`].
+    pub(crate) fn halves(&self, along_u: bool) -> Result<[Self; 2]> {
+        let size = |h: &Bernstein2| h.max_abs_coefficient();
+        let largest = self.h.iter().map(size).fold(0.0_f64, f64::max);
+        let degrees = self.h.each_ref().map(Bernstein2::degrees);
+        let degree = degrees.map(|(du, dv)| if along_u { du } else { dv });
+        let degree = degree.into_iter().fold(0, usize::max);
+        let err = self.errors_after(2 * degree + 2, largest);
+        let split = |h: &Bernstein2| {
+            if along_u {
+                h.split_u(0.5)
+            } else {
+                h.split_v(0.5)
+            }
+        };
+        let [(x0, x1), (y0, y1), (z0, z1), (w0, w1)] = self.h.each_ref().map(split);
+        let [u0, u1, v0, v1] = self.uv;
+        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let (low, high) = if along_u {
+            ([u0, um, v0, v1], [um, u1, v0, v1])
+        } else {
+            ([u0, u1, v0, vm], [u0, u1, vm, v1])
+        };
+        let depth = self.depth + 1;
+        Ok([
+            Self::with([x0, y0, z0, w0], err, depth, low)?,
+            Self::with([x1, y1, z1, w1], err, depth, high)?,
+        ])
+    }
+
     /// Its four quarters: one de Casteljau level each way, which adds the rounding of a
     /// convex combination per level (`gamma` of twice the degree plus two) of the largest
     /// coefficient.
@@ -143,7 +206,7 @@ impl Piece {
             .map(Bernstein2::max_abs_coefficient)
             .fold(0.0_f64, f64::max);
         let (du, dv) = self.h[3].degrees();
-        let err = self.err + gamma(2 * (du + dv) + 4) * (largest + self.err);
+        let err = self.errors_after(2 * (du + dv) + 4, largest);
         let split = |h: &Bernstein2| {
             let (l, r) = h.split_u(0.5);
             let (ll, lr) = l.split_v(0.5);
@@ -158,10 +221,10 @@ impl Piece {
         let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
         let depth = self.depth + 1;
         Ok([
-            Self::new([x0, y0, z0, w0], err, depth, [u0, um, v0, vm])?,
-            Self::new([x1, y1, z1, w1], err, depth, [u0, um, vm, v1])?,
-            Self::new([x2, y2, z2, w2], err, depth, [um, u1, v0, vm])?,
-            Self::new([x3, y3, z3, w3], err, depth, [um, u1, vm, v1])?,
+            Self::with([x0, y0, z0, w0], err, depth, [u0, um, v0, vm])?,
+            Self::with([x1, y1, z1, w1], err, depth, [u0, um, vm, v1])?,
+            Self::with([x2, y2, z2, w2], err, depth, [um, u1, v0, vm])?,
+            Self::with([x3, y3, z3, w3], err, depth, [um, u1, vm, v1])?,
         ])
     }
 }
@@ -937,8 +1000,11 @@ impl BezierPatches {
         }
         let mut err = 0.0_f64;
         let p_size = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        // (a net without weights has none made by an extraction either: they are one)
+        let mut unweighted = true;
         for prow in patch.rows() {
             for q in prow {
+                unweighted &= q.w == NOW;
                 if q.z == NOZ {
                     return Err(SolidError::Unsupported {
                         operation: OP,
@@ -957,6 +1023,11 @@ impl BezierPatches {
             }
         }
         // the form's error in H and in W, carried through the translation
+        let mut of_x = if unweighted {
+            (err + self.form_err) * (1.0 + gamma(4))
+        } else {
+            f64::INFINITY
+        };
         err += self.form_err * (1.0 + p_size) * (1.0 + gamma(2));
         let [cx, cy, cz, cw] = c;
         let h = [
@@ -973,10 +1044,22 @@ impl BezierPatches {
                 .iter()
                 .map(Bernstein2::max_abs_coefficient)
                 .fold(0.0_f64, f64::max);
-            err += gamma(4 * (2 * (pu + pv) + 4)) * (largest + err);
+            let more = gamma(4 * (2 * (pu + pv) + 4));
+            err += more * (largest + err);
+            of_x += more * (largest + of_x);
             h.map(|x| x.restrict(a0, a1, b0, b1))
         };
-        Piece::new(h, err, 0, rectangle(knots, part))
+        let [x, y, z, mut w] = h;
+        if unweighted {
+            // (a restriction rounds the sum of one's shares)
+            w = Bernstein2::new(pu, pv, vec![1.0; w.coefficients().len()])?;
+        }
+        Piece::with(
+            [x, y, z, w],
+            (err, unweighted.then_some(of_x)),
+            0,
+            rectangle(knots, part),
+        )
     }
 }
 
@@ -1312,6 +1395,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// #34749: halves along `u` cut along `v` are the quarters: the same coefficients over the same
+    /// rectangles, the rounding of both levels added to the error.
+    #[test]
+    fn halves_of_halves_are_the_quarters() {
+        let net = |f: fn(f64, f64) -> f64| {
+            let at = |i: i32| (f64::from(i / 4), f64::from(i % 4));
+            let c = (0..12).map(at).map(|(i, j)| f(i, j)).collect();
+            Bernstein2::new(2, 3, c).unwrap()
+        };
+        let h = [
+            net(|i, j| 3.0 * i + 0.1 * j),
+            net(|i, j| 2.0 * j - 0.3 * i * j),
+            net(|i, j| 0.7 * i * i - 0.2 * j * j),
+            net(|i, j| 1.0 + 0.1 * i + 0.05 * j),
+        ];
+        let whole = Piece::new(h, 1e-15, 0, [0.0, 2.0, 1.0, 5.0]).unwrap();
+        let halves = whole.halves(true).unwrap();
+        let twice = halves.iter().flat_map(|p| p.halves(false).unwrap());
+        for (half, quarter) in twice.zip(whole.quarters().unwrap()) {
+            assert_eq!(half.h, quarter.h);
+            assert_eq!(half.uv, quarter.uv);
+            assert!(half.err > whole.err);
         }
     }
 
