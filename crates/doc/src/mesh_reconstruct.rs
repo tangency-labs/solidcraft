@@ -5,13 +5,12 @@
 //! progress as one bar through the fitter's stages and stops on Cancel at the fitter's next check.
 //!
 //! The solid must have the mesh's shape (#36372): once built, it is measured against the mesh both ways
-//! ([`stray`]), and one that has left it is refused, with how far and where.
+//! ([`mesh_shape::stray`]), and one that has left it is refused, with how far and where.
 
+use cad_geom::mesh_shape::{self, Stray};
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
 use solidcraft_geom::Mesh;
-use solidcraft_geom::compare::TriangleTree;
-use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES, MeshTolerance};
@@ -64,175 +63,27 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
     Ok(Reconstructed { body, surface_faces: fitted.brep.surface_faces(), facet_faces: fitted.brep.facet_faces(), tolerance: fitted.tolerance })
 }
 
-/// Where a solid leaves its mesh by most: how far (mm), and the point.
-struct Stray {
-    distance: f64,
-    at: Vec3,
-}
-
-/// Where `body` is off the mesh `source`, or the mesh off it, by more than `tolerance` and what a curved face
-/// stands off the facets it was fitted to ([`chords`]). Both surfaces are taken at the corners and the middles of
-/// their triangles, each measured to the nearest point of the other, so a hole filled, a boss lost and a face
-/// bulging or left out are all found.
+/// Where `body` is off the mesh `source` it was fitted to, or the mesh off it, by more than `tolerance`, a quarter of it
+/// for the body's own chord mesh, and what a round stands off the facets that are chords of it
+/// ([`mesh_shape::stray`]).
 ///
 /// # Errors
 /// The body does not mesh, or the work was cancelled.
 fn stray(body: &Body, source: &Mesh, tolerance: f64) -> Result<Option<Stray>, KernelError> {
-    let fine = tolerance / 4.0;
-    let made = body.mesh(&MeshTolerance::chord(fine))?;
-    let (on_mesh, on_solid) = (TriangleTree::new(source), TriangleTree::new(&made));
-    let past = |distance: f64, chord: f64, at: Vec3| (distance > tolerance + fine + chord).then_some(Stray { distance, at });
-    // the mesh's middles: how far each is off the solid, and whether it is on a curved face there
-    let flat = flat_faces(&made);
-    let middles = on_threads(source.triangles.len(), |t| {
-        let at = middle(source, t)?;
-        let (distance, on) = on_solid.nearest(at)?;
-        let face = *made.tri_face.get(on as usize)?;
-        Some((distance, at, !flat.get(face as usize).copied().unwrap_or(false)))
-    })?;
-    let chords = chords(source, &middles.iter().map(|m| m.is_some_and(|(_, _, curved)| curved)).collect::<Vec<_>>());
-    let mut off: Vec<Stray> =
-        middles.iter().zip(&chords.own).filter_map(|(m, &chord)| m.and_then(|(distance, at, _)| past(distance, chord, at))).collect();
-    // the mesh's own corners are on the part: only a facet's middle stands off a curved face
-    let mut used = vec![false; source.positions.len()];
-    source.triangles.iter().flatten().for_each(|&v| used.get_mut(v as usize).into_iter().for_each(|u| *u = true));
-    off.extend(
-        on_threads(source.positions.len(), |v| {
-            let at = *source.positions.get(v).filter(|_| used.get(v) == Some(&true))?;
-            past(on_solid.nearest(at).map_or(f64::INFINITY, |(d, _)| d), 0.0, at)
-        })?
-        .into_iter()
-        .flatten(),
-    );
-    // the solid's corners, then its middles
-    let corners = made.positions.len();
-    off.extend(
-        on_threads(corners + made.triangles.len(), |i| {
-            let at = if i < corners { *made.positions.get(i)? } else { middle(&made, i - corners)? };
-            let (distance, facet) = on_mesh.nearest(at)?;
-            past(distance, chords.near.get(facet as usize).copied().unwrap_or(0.0), at)
-        })?
-        .into_iter()
-        .flatten(),
-    );
-    Ok(off.into_iter().max_by(|a, b| a.distance.total_cmp(&b.distance)))
+    let made = body.mesh(&MeshTolerance::chord(tolerance * mesh_shape::CHORD))?;
+    mesh_shape::stray(source, &made, tolerance, &OnThreads).map_err(|_| KernelError::Failed("measuring the reconstructed solid cancelled".into()))
 }
 
-/// The middle of the mesh's triangle `t`.
-fn middle(mesh: &Mesh, t: usize) -> Option<Vec3> {
-    let [a, b, c] = mesh.tri(mesh.triangles.get(t)?)?;
-    Some((a + b + c) / 3.0)
-}
+/// The kernel's pool for the measurement, which stops on Cancel before its next piece.
+struct OnThreads;
 
-/// `of` for each index below `count`, worked out on the pool.
-///
-/// # Errors
-/// The work was cancelled.
-fn on_threads<T: Send>(count: usize, of: impl Fn(usize) -> Option<T> + Sync) -> Result<Vec<Option<T>>, KernelError> {
-    const CHUNK: usize = 4096;
-    let watching = solidcraft_kernel::watch::current();
-    let starts: Vec<usize> = (0..count).step_by(CHUNK).collect();
-    let parts = solidcraft_kernel::map_on_threads(&starts, 16, |&start| {
-        let mut out = Vec::with_capacity(CHUNK.min(count - start));
-        for i in start..count.min(start + CHUNK) {
-            if i % 64 == 0 && watching.as_ref().is_some_and(|w| w.cancelled()) {
-                return None;
-            }
-            out.push(of(i));
-        }
-        Some(out)
-    });
-    let mut all = Vec::with_capacity(count);
-    for part in parts {
-        all.extend(part.flatten().ok_or_else(|| KernelError::Failed("measuring the reconstructed solid cancelled".into()))?);
+impl mesh_shape::Pieces for OnThreads {
+    fn map<R: Send>(&self, count: usize, piece: impl Fn(usize) -> R + Sync) -> Option<Vec<R>> {
+        let watching = solidcraft_kernel::watch::current();
+        let all: Vec<usize> = (0..count).collect();
+        let parts = solidcraft_kernel::map_on_threads(&all, 16, |&i| (!watching.as_ref().is_some_and(|w| w.cancelled())).then(|| piece(i)));
+        parts.into_iter().map(Option::flatten).collect()
     }
-    Ok(all)
-}
-
-/// Whether each face of a solid's mesh is flat: one normal at every corner.
-fn flat_faces(made: &Mesh) -> Vec<bool> {
-    let mut faces: Vec<(Option<Vec3>, bool)> = Vec::new();
-    for (corners, &face) in made.triangles.iter().zip(&made.tri_face) {
-        let face = face as usize;
-        if faces.len() <= face {
-            faces.resize(face + 1, (None, true));
-        }
-        for n in corners.iter().filter_map(|&i| made.normals.get(i as usize)) {
-            let (first, flat) = &mut faces[face];
-            *flat &= first.get_or_insert(*n).dot(*n) > 1.0 - 1e-12;
-        }
-    }
-    faces.into_iter().map(|(_, flat)| flat).collect()
-}
-
-/// The sharpest bend between two facets still taken for one curved face's (degrees): the eight sides of the coarsest
-/// round a mesh is likely to hold bend 45.
-const SMOOTH_BEND: f64 = 50.0;
-
-/// How far a solid may stand off each facet of its mesh by design: a coarse mesh's facets are chords of the curved face
-/// they came from.
-struct Chords {
-    /// Off the facet's own middle.
-    own: Vec<f64>,
-    /// Off the facet or one that shares a corner with it: the rim of a flat end follows the round beside it.
-    near: Vec<f64>,
-}
-
-/// The [`Chords`] of `source`, given which facets have their middle on a `curved` face of the solid. How far they stand
-/// off goes by the mesh alone, so a fitted surface that bulges past what the facets say is not excused by itself. Where two facets `h` wide bend by `b` along the edge they share, the arc through them turns at
-/// most `2 b` in either, and stands at most `h / 2 * tan(b / 2)` off its middle; `h` is the narrower one's, since a
-/// wide plane running into a fillet is no part of its arc. Bends across a facet's edges add up (a sphere's facet
-/// has three).
-fn chords(source: &Mesh, curved: &[bool]) -> Chords {
-    use std::collections::HashMap;
-    // corners by their place: a file may repeat a point for each facet that has it
-    let mut places: HashMap<[u64; 3], u32> = HashMap::new();
-    let mut place = |p: Vec3| {
-        let next = places.len() as u32;
-        *places.entry([p.x, p.y, p.z].map(|c| (c + 0.0).to_bits())).or_insert(next)
-    };
-    // each facet's corners by place, its unit normal and twice its area; None for one with no area
-    let facets: Vec<Option<([u32; 3], Vec3, f64)>> = source
-        .triangles
-        .iter()
-        .map(|t| {
-            let [a, b, c] = source.tri(t)?;
-            let across = (b - a).cross(c - a);
-            let area = across.length();
-            (area > 0.0).then(|| ([a, b, c].map(&mut place), across / area, area))
-        })
-        .collect();
-    let mut sides: HashMap<[u32; 2], (usize, f64)> = HashMap::new();
-    let mut own = vec![0.0; facets.len()];
-    let smooth = cad_geom::det::cos(SMOOTH_BEND.to_radians());
-    for (t, (corners, facet)) in source.triangles.iter().zip(&facets).enumerate() {
-        let (Some(points), Some(([a, b, c], normal, area))) = (source.tri(corners), facet) else { continue };
-        let [pa, pb, pc] = points;
-        for (from, to, length) in [(a, b, (pb - pa).length()), (b, c, (pc - pb).length()), (c, a, (pa - pc).length())] {
-            let wide = area / length;
-            let Some((other, its)) = sides.insert([*from.min(to), *from.max(to)], (t, wide)) else { continue };
-            let Some(Some((_, across, _))) = facets.get(other) else { continue };
-            let cos = normal.dot(*across);
-            if cos < smooth {
-                continue;
-            }
-            // tan(b / 2) from cos b
-            let chord = 0.5 * wide.min(its) * ((1.0 - cos).max(0.0) / (1.0 + cos)).sqrt();
-            for t in [t, other] {
-                if curved.get(t) == Some(&true) {
-                    own[t] += chord;
-                }
-            }
-        }
-    }
-    let mut at_place = vec![0.0f64; places.len()];
-    for (facet, chord) in facets.iter().zip(&own) {
-        for &v in facet.iter().flat_map(|(corners, ..)| corners) {
-            at_place[v as usize] = at_place[v as usize].max(*chord);
-        }
-    }
-    let near = facets.iter().map(|f| f.iter().flat_map(|(corners, ..)| corners).map(|&v| at_place[v as usize]).fold(0.0, f64::max)).collect();
-    Chords { own, near }
 }
 
 /// The steps of the one progress bar Reconstruct shows: the fitter's stages one after another, so
@@ -357,31 +208,6 @@ mod tests {
             let longer = stray(&round(10.0, 20.05), &source, 0.01).unwrap().unwrap();
             assert!((longer.distance - 0.05).abs() < 1e-9, "{sides} sides: {}", longer.distance);
         }
-    }
-
-    /// (#36372) The allowance for chords goes by the mesh's bends, not by the solid: two wide planes meeting at a
-    /// shallow angle are two flat faces, and each is held to the tolerance, while the same two facets in the middle of a
-    /// curved face are chords of it. A box's edges are too sharp to be either.
-    #[test]
-    fn a_wide_plane_beside_a_shallow_slope_is_held_to_the_tolerance() {
-        // two strips 100 wide and 10 long, bending by 10 degrees along the edge x = 0, and a square step at the end
-        let slope = 10.0f64.to_radians();
-        let far = [100.0 * slope.det_cos(), -100.0 * slope.det_sin()];
-        let rows = [[-100.0, 0.0], [0.0, 0.0], far, [far[0] - 10.0 * slope.det_sin(), far[1] - 10.0 * slope.det_cos()]];
-        let mut mesh = Mesh::default();
-        for [x, z] in rows {
-            mesh.positions.extend([Vec3::new(x, 0.0, z), Vec3::new(x, 10.0, z)]);
-        }
-        for i in [0u32, 2, 4] {
-            mesh.triangles.extend([[i, i + 2, i + 3], [i, i + 3, i + 1]]);
-        }
-        assert!(chords(&mesh, &[false; 6]).near.iter().all(|&c| c == 0.0));
-        let Chords { own: bent, near } = chords(&mesh, &[true, true, true, true, false, false]);
-        // an arc turning 20 degrees in 100 mm stands 50 tan(5) off its chord's middle
-        let expected = 50.0 * (slope / 2.0).det_tan();
-        let bends = |t: usize| t == 0 || t == 3;
-        assert!(bent.iter().enumerate().all(|(t, c)| (c - if bends(t) { expected } else { 0.0 }).abs() < 1e-9), "{bent:?} against {expected}");
-        assert!(near.iter().all(|c| (c - expected).abs() < 1e-9 || *c == 0.0) && near.iter().filter(|c| **c > 0.0).count() > 2, "{near:?}");
     }
 
     /// The bar only moves forward through the stages, whatever their counts, and ends full.

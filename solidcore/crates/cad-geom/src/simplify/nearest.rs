@@ -1,6 +1,7 @@
 //! How far a point lies from a triangle mesh: a box hierarchy over the triangles and the closest
-//! point of a triangle. Display only: a level's error says how coarse it is drawn, and
-//! [`MeshDistance`] serves previews; neither decides anything a model depends on.
+//! point of a triangle. A level's error says how coarse it is drawn, and [`MeshDistance`] serves previews;
+//! neither decides anything a model depends on. What a mesh body itself measures goes by it too
+//! ([`crate::mesh_shape`]): its mesh is all the shape it has.
 
 use std::cmp::Ordering;
 
@@ -167,6 +168,42 @@ impl Bvh {
         Bvh { nodes, order }
     }
 
+    /// The item nearest `p`, and how far it is: `far` says that of an item, never less than its box's gap. The nearer
+    /// box is searched first, so a point near the surface looks at few items.
+    fn nearest(&self, p: Vec3, far: impl Fn(u32) -> f64) -> Option<(f64, u32)> {
+        let gap = |n: usize| {
+            self.nodes
+                .get(n)
+                .map_or(f64::INFINITY, |node| node.bounds.gap(p))
+        };
+        let mut best = (f64::INFINITY, None);
+        let mut stack = vec![(gap(0), 0usize)];
+        while let Some((near, n)) = stack.pop() {
+            if near >= best.0 {
+                continue;
+            }
+            let Some(node) = self.nodes.get(n) else {
+                continue;
+            };
+            let first = node.first as usize;
+            if node.count > 0 {
+                let items = self.order.get(first..first + node.count as usize);
+                for &i in items.unwrap_or(&[]) {
+                    let distance = far(i);
+                    if distance < best.0 {
+                        best = (distance, Some(i));
+                    }
+                }
+            } else {
+                let (left, right) = ((gap(first), first), (gap(first + 1), first + 1));
+                let left_first = left.0 <= right.0;
+                stack.push(if left_first { right } else { left });
+                stack.push(if left_first { left } else { right });
+            }
+        }
+        best.1.map(|i| (best.0, i))
+    }
+
     /// Calls `item` with every item in a leaf whose box, and every box above it, `enter` accepts.
     pub(super) fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
         let mut stack = vec![0usize];
@@ -194,7 +231,8 @@ impl Bvh {
 }
 
 /// How far points lie from a triangle mesh, for previews (a dragged part's welds turning red
-/// when they no longer meet the parts they join): never a model decision.
+/// when they no longer meet the parts they join) and for what a mesh body itself measures
+/// ([`crate::mesh_shape`]): never a decision about an exact body.
 #[derive(Clone, Debug, Default)]
 pub struct MeshDistance {
     positions: Vec<Vec3>,
@@ -205,14 +243,22 @@ pub struct MeshDistance {
 impl MeshDistance {
     /// Over the triangles of `mesh`.
     pub fn new(mesh: &cad_mesh::Mesh) -> MeshDistance {
+        MeshDistance::of(mesh, |_| true)
+    }
+
+    /// Over the triangles of `mesh` whose index `keep` accepts.
+    pub fn of(mesh: &cad_mesh::Mesh, keep: impl Fn(usize) -> bool) -> MeshDistance {
         let boxes: Vec<Aabb3> = mesh
             .triangles
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(i, t)| {
                 let mut b = Aabb3::EMPTY;
-                t.iter()
-                    .filter_map(|&i| mesh.positions.get(i as usize))
-                    .for_each(|p| b.add(*p));
+                if keep(i) {
+                    t.iter()
+                        .filter_map(|&i| mesh.positions.get(i as usize))
+                        .for_each(|p| b.add(*p));
+                }
                 b
             })
             .collect();
@@ -225,19 +271,23 @@ impl MeshDistance {
 
     /// How far `p` lies from the mesh; infinite for a mesh with no triangle.
     pub fn measure(&self, p: Vec3) -> f64 {
+        self.nearest(p)
+            .map_or(f64::INFINITY, |(distance, _)| distance)
+    }
+
+    /// How far `p` lies from the mesh, and the index in the mesh of the triangle it is nearest; `None` for a mesh with
+    /// no triangle.
+    pub fn nearest(&self, p: Vec3) -> Option<(f64, u32)> {
         let at = |i: u32| self.positions.get(i as usize).copied();
-        let best = std::cell::Cell::new(f64::INFINITY);
-        self.bvh.visit(
-            |b| b.gap(p) < best.get(),
-            |t| {
-                if let Some(&[a, b, c]) = self.triangles.get(t as usize)
-                    && let (Some(a), Some(b), Some(c)) = (at(a), at(b), at(c))
-                {
-                    best.set(best.get().min(closest_on_triangle(p, a, b, c).dist(p)));
-                }
-            },
-        );
-        best.get()
+        self.bvh.nearest(p, |t| {
+            if let Some(&[a, b, c]) = self.triangles.get(t as usize)
+                && let (Some(a), Some(b), Some(c)) = (at(a), at(b), at(c))
+            {
+                closest_on_triangle(p, a, b, c).dist(p)
+            } else {
+                f64::INFINITY
+            }
+        })
     }
 }
 
