@@ -46,22 +46,27 @@ fn a_cut_where_a_spline_touches_then_crosses_refused_by_0_70_0_builds_when_its_d
 /// the part under the crossing and a sliver beside the touch. With "Certify geometry" off, as here and
 /// in the app, 0.70.0 refused its first way to build it and took the certified one, which gives the
 /// sliver a fourth face; the first way stands now, with three. The kernel's result version makes the
-/// open rebuild the design rather than take the saved bodies for its own, and it says what changed.
+/// open rebuild the design; it says what changed and keeps the saved bodies, and Undo shows the rebuilt.
 ///
 /// The side is the cubic Bezier of heights `Y` over `L = 29.14922832757453`, so what lies below
 /// y = 0 is `0.5 L` times the integral of `max(-y, 0)`: 0.258897408 in both.
 #[test]
-fn a_sliver_beside_a_touch_built_by_0_70_0_says_it_came_out_differently() {
+fn a_sliver_beside_a_touch_built_by_0_70_0_is_kept_as_saved() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-touch-then-cross-sliver-0.70.0.sc");
     solidcraft_kernel::rigor::following_designs(|| {
         let mut s = Session::default();
         let reply = run(&mut s, "doc.open", json!({"path": path})).to_string();
         assert_eq!(refusal(&s), None);
         assert!(reply.contains("P came out differently") && reply.contains("4 faces saved, 3 rebuilt"), "{reply}");
-        let m = run(&mut s, "inspect.measure", json!({}));
-        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
-        assert!((volume - 0.258897408).abs() < 1e-8, "{m}");
-        let faces: Vec<_> = m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap(), b["faces"].as_u64().unwrap())).collect();
-        assert!(faces.len() == 2 && faces.contains(&("P", 3)) && faces.contains(&("P (1)", 5)), "{faces:?}");
+        for (when, sliver) in [("kept as saved", 4), ("after Undo", 3)] {
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - 0.258897408).abs() < 1e-8, "{when}: {m}");
+            let faces: Vec<_> = m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap(), b["faces"].as_u64().unwrap())).collect();
+            assert!(faces.len() == 2 && faces.contains(&("P", sliver)) && faces.contains(&("P (1)", 5)), "{when}: {faces:?}");
+            if sliver == 4 {
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
     });
 }
