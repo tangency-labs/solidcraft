@@ -1390,6 +1390,23 @@ fn a_linked_design_that_went_through_0_69_2_comes_in_with_its_body_once() {
     crate::wait_for_kept_designs();
 }
 
+/// The copies the older version patterned from its kept body come into an assembly once each too,
+/// the second where that version moved it.
+#[test]
+fn a_linked_design_with_copies_of_the_kept_body_has_each_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+        s.execute("solid.move", &json!({"bodies": ["Block (2)"], "translate": [0, 0, 7]})).unwrap();
+    });
+    let mut s = Session::default();
+    let reply = s.execute("component.insert_design", &json!({"path": path})).unwrap();
+    let mut at: Vec<_> = placed(&mut s).into_iter().map(|(_, volume, low)| (volume, low)).collect();
+    at.sort();
+    assert_eq!(at, [(6_000_000, [0, 0, 0]), (6_000_000, [0, 40_000, 7_000]), (6_000_000, [0, 80_000, 0])], "{reply}");
+    crate::wait_for_kept_designs();
+}
+
 /// A linked design with two bodies of one shape in one place, made on purpose, keeps both.
 #[test]
 fn a_linked_design_with_two_equal_bodies_keeps_both() {
