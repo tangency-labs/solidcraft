@@ -1,0 +1,1 @@
+blend: where a combine would give one body back whole although a point of a face proves it wrong, the edges the bodies share are read once more, the shortest last: some come out cut or joined that came back unchanged, others are refused (#38141)

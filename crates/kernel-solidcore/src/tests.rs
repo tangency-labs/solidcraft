@@ -3295,6 +3295,45 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #38141: a disc ramped along the floor of a screwed groove, up to 1e-4 wider than the
+/// groove, takes the half of its sweep below the floor: `pi r^2` times half its rise over the
+/// sector's 30 degrees. At 5e-6 and 1e-5 the part came back uncut, with no error;
+/// at 5e-6, half the tolerance, it may be refused. The
+/// disc's width past the groove takes under 1e-3 of that more.
+#[test]
+fn a_disc_a_hair_wider_than_a_screwed_groove_is_cut_out_of_it() {
+    let (inner, outer, half) = (9.680638456021594, 13.769695881784383, 1.9593416240348198);
+    let (middle, width, high, lead, turns) = (12.049, 1.159572859528498, 0.30465925996406107, 3.633, 0.412);
+    let (x, y) = (Vec3::new(0.2686680881338935, -0.96323281631103, 0.0), Vec3::new(0.96323281631103, 0.2686680881338935, 0.0));
+    let lift = lead * x.y.det_atan2(x.x) / (2.0 * PI);
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let from = -PI / 12.0;
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::new(from.det_cos(), from.det_sin(), 0.0), y: Vec3::Z };
+    let whole = revolve(&xz, &[rect(inner, outer, -half, half)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 6.0).unwrap().pop().unwrap();
+    let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x, y: Vec3::Z };
+    let groove = sweep_helix(&section, &rect(middle - width, middle + width, -high, high), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+    let grooved = boolean(&whole, &groove, BoolOp::Cut).unwrap().unwrap();
+    let before = measure(&grooved).unwrap().volume;
+    let taken = PI * width * width * lead / 24.0;
+    for past in [5e-6, 1e-5, 2e-5, 1e-4] {
+        let floor = Plane { origin: Vec3::new(0.0, 0.0, lift - high), x, y };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(middle, 0.0), width + past), holes: Vec::new() };
+        let ramp = sweep_helix(&floor, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        let made = match boolean(&grooved, &ramp, BoolOp::Cut) {
+            Ok(made) => made.unwrap(),
+            // within the tolerance of the groove's own walls: refused, never left uncut
+            Err(_) if past < 1e-5 => continue,
+            Err(e) => panic!("{past} past: {e}"),
+        };
+        crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{past} past: {e}"));
+        let got = before - measure(&made).unwrap().volume;
+        assert!(rel(got, taken) < 2e-3, "{past} past: {got} taken, not {taken}");
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
@@ -5347,6 +5386,14 @@ fn test_issue_19602_tilted_jamb_block_cylinder_cut() {
     assert!(r.is_ok(), "{r:?}");
     let solid = r.unwrap().expect("cut should produce a non-empty solid");
     assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+    // The volume the two share, integrated over 1500 x 1500 cells of (y, z), is 202.910: main
+    // cut it out right, but gave the whole cylinder, 508.938, as what they have in common.
+    let taken = measure(&block).unwrap().volume - measure(&solid).unwrap().volume;
+    assert!(rel(taken, 202.910) < 1e-4, "{taken}");
+    if let Ok(common) = boolean(&block, &arch, BoolOp::Intersect) {
+        let common = common.map_or(0.0, |b| measure(&b).unwrap().volume);
+        assert!(rel(common, 202.910) < 1e-4, "{common}");
+    }
 }
 
 #[test]
