@@ -561,8 +561,11 @@ pub(super) fn blend_into_walls(
             let mut pieces = c.half_spaces.iter().flat_map(|h| &h.pieces);
             pieces.any(|p| matches!(p, WallPiece::Arc { .. }))
         };
-        if no_room && !columns.iter().any(|c| c.leaves_no_room() && !round(c)) {
-            return Ok(Ok(None));
+        if no_room {
+            columns.retain(|c| !round(c));
+            if !columns.iter().any(WallColumn::leaves_no_room) {
+                return Ok(Ok(None));
+            }
         }
         // (SolidCraft #18424) the order: the picked edges of the planned faces first, on
         // the part without the walls (each set that meets in corners a blend of its own),
