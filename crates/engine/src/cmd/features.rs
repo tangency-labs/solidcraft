@@ -6771,7 +6771,8 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         spacing_list: &direction.spacing_list,
         copy_at_end: direction.copy_at_end,
     };
-    let row = solidcraft_doc::pattern_row(&vals, given, alignment).map_err(|e| bad(cmd, format!("direction {k}: {e}")))?;
+    let show = |v| super::sketch_modify::length_shown(&s.doc, v, || format!("{v} mm"));
+    let row = solidcraft_doc::pattern_row_shown(&vals, given, alignment, &show).map_err(|e| bad(cmd, format!("direction {k}: {e}")))?;
     if direction.count.is_none() {
         direction.count = Some(row.count.to_string().into());
     }

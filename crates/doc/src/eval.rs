@@ -1952,6 +1952,15 @@ pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
     DocError::Invalid(format!("{} has no closed profiles{where_open}", ss.name))
 }
 
+/// A length of `v` mm for a message, in the design's own length unit: `25.4` reads `1 in` in an inch design. A
+/// millimetre design keeps the text `as_mm` gives.
+fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> String {
+    match doc.design_length(v) {
+        (unit, text) if unit != "mm" => text,
+        _ => as_mm(),
+    }
+}
+
 /// A length in mm, without trailing zeros.
 pub(crate) fn show_mm(v: f64) -> String {
     let s = format!("{v:.6}");
@@ -27943,6 +27952,16 @@ pub fn pattern_row(
     given: PatternRowValues<'_>,
     alignment: solidcraft_sketch::PatternAlignment,
 ) -> Result<PatternRow> {
+    pattern_row_shown(vals, given, alignment, &|v| format!("{v} mm"))
+}
+
+/// [`pattern_row`], each length in a refusal written by `show` (a length in mm, with its unit).
+pub fn pattern_row_shown(
+    vals: &BTreeMap<String, Value>,
+    given: PatternRowValues<'_>,
+    alignment: solidcraft_sketch::PatternAlignment,
+    show: &dyn Fn(f64) -> String,
+) -> Result<PatternRow> {
     use crate::PatternDistance as D;
     let PatternRowValues { distance, count, spacing, extent, spacing_list, copy_at_end } = given;
     let missing = |what: &str| DocError::Invalid(format!("the pattern's {what} is missing"));
@@ -27976,7 +27995,8 @@ pub fn pattern_row(
             let tol = 1e-9 * extent.max(1.0);
             if step > reach + tol {
                 let what = if centred { "half its extent" } else { "its extent" };
-                return Err(DocError::Invalid(format!("the pattern's spacing ({step} mm) is longer than {what} ({extent} mm)")));
+                let (step, extent) = (show(step), show(extent));
+                return Err(DocError::Invalid(format!("the pattern's spacing ({step}) is longer than {what} ({extent})")));
             }
             let sides = if centred { 2 } else { 1 };
             let fit = ((reach + tol) / step).floor();
@@ -28497,7 +28517,7 @@ fn source_pattern_transforms(
             };
             let row1 = match reference1 {
                 Some(end) => reference_row(end, d1, count(count1)?)?,
-                None => pattern_row(vals, values1, *alignment)?,
+                None => pattern_row_shown(vals, values1, *alignment, &|v| length_shown(doc, v, || format!("{v} mm")))?,
             };
             // A second direction without the values its distance type uses is left out, as one
             // without a count or a spacing always was.
@@ -28519,7 +28539,9 @@ fn source_pattern_transforms(
                     (reference_row(end, d, count(c)?)?, d)
                 }
                 (_, Some(_), _) => return Err(DocError::Invalid("the second reference needs a direction and quantity".into())),
-                (Some(d), None, _) if complete => (pattern_row(vals, values2, *alignment2)?, unit_dir(d, "second")?),
+                (Some(d), None, _) if complete => {
+                    (pattern_row_shown(vals, values2, *alignment2, &|v| length_shown(doc, v, || format!("{v} mm")))?, unit_dir(d, "second")?)
+                }
                 _ => (PatternRow { count: 1, step: 0.0, end: None, gaps: Vec::new() }, Vec3::Y),
             };
             if row1.count.saturating_mul(row2.count) > MAX_INSTANCES {
@@ -28599,7 +28621,8 @@ fn source_pattern_transforms(
                 (None, Some(s)) => {
                     let s = val(vals, s, Kind::Length)?;
                     if !s.is_finite() || s < -1e-6 || s > total * (1.0 + 1e-5) + 1e-6 {
-                        return Err(DocError::Invalid(format!("the start point must lie on the path (0…{total:.3} mm)")));
+                        let end = length_shown(doc, total, || format!("{total:.3} mm"));
+                        return Err(DocError::Invalid(format!("the start point must lie on the path (0…{end})")));
                     }
                     Some(s.clamp(0.0, total))
                 }
@@ -28631,17 +28654,18 @@ fn source_pattern_transforms(
             // the features sit carry on straight past its ends; a start point still refuses a
             // station off them.
             let closed = chain_closed(&segs, total);
+            let path_long = || length_shown(doc, total, || format!("{total:.3} mm"));
             if !last.is_finite() {
-                return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
+                return Err(DocError::Invalid(format!("the instances run past the end of the path ({} long)", path_long())));
             }
             // Measured from the path's start or a start point, the copies stay between its ends:
             // a negative spacing runs them back toward the start, never past it.
             if !closed && !measured {
                 if last > total * (1.0 + 1e-5) + 1e-6 {
-                    return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
+                    return Err(DocError::Invalid(format!("the instances run past the end of the path ({} long)", path_long())));
                 }
                 if last < -1e-6 {
-                    return Err(DocError::Invalid(format!("the instances run past the start of the path ({total:.3} mm long)")));
+                    return Err(DocError::Invalid(format!("the instances run past the start of the path ({} long)", path_long())));
                 }
             }
             let station = |d: f64| if closed { wrap_along(d, total) } else { d };
@@ -28671,6 +28695,7 @@ fn source_pattern_transforms(
                     step,
                     n,
                     end,
+                    &|v| length_shown(doc, v, || format!("{v:.3} mm")),
                 )?);
                 return Ok(out);
             }
@@ -28865,12 +28890,13 @@ fn straight_spaced_copies(
     step: f64,
     n: usize,
     end: Option<f64>,
+    show: &dyn Fn(f64) -> String,
 ) -> Result<Vec<Mat>> {
     use solidcraft_geom::chord_step::{ChordStepError, chord_copies};
     let copies = chord_copies(|d| Some(point(d)), |d| Some(tangent(d)), normal, orient, from, step, n, end).map_err(|e| {
         DocError::Invalid(match (e, end) {
             (ChordStepError::TooTight, _) => "straight spacing: the path turns too tightly for the spacing".into(),
-            (ChordStepError::PastEnd, Some(end)) => format!("the instances run past the end of the path ({end:.3} mm long)"),
+            (ChordStepError::PastEnd, Some(end)) => format!("the instances run past the end of the path ({} long)", show(end)),
             (ChordStepError::PastEnd, None) => "the instances run past the end of the path".into(),
             (ChordStepError::Invalid, _) => "straight spacing: the path could not be followed".into(),
         })
