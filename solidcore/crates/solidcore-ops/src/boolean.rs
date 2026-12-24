@@ -230,7 +230,7 @@ pub fn refuting_point(
             BooleanOp::Subtract => in_a && !in_b,
         };
         // on a boundary, the result there on either side of it
-        let sides = match (material_at(of_a), material_at(of_b)) {
+        let sides = match (material_at(*of_a), material_at(*of_b)) {
             (Some(in_a), Some(in_b)) => [made(in_a, in_b); 2],
             (None, Some(in_b)) if matches!(of_a, PointLocation::OnBoundary) => {
                 [made(true, in_b), made(false, in_b)]
@@ -261,7 +261,7 @@ pub fn refuting_point(
 
 /// Whether a body has material at a point located in it: `None` on its boundary, or where that is
 /// not told.
-const fn material_at(location: &PointLocation) -> Option<bool> {
+const fn material_at(location: PointLocation) -> Option<bool> {
     match location {
         PointLocation::Inside => Some(true),
         PointLocation::Outside => Some(false),
