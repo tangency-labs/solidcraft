@@ -7412,7 +7412,7 @@ impl OffsetGeometryCreation {
                 // plane parallel to a cone's axis cuts it along: a neighbour's surface cuts it
                 // once on each side, as far from the old vertex on the one as on the other,
                 // and only the side tells the two apart.
-                let mut on_side = Vec::with_capacity(cuts_of_face.len());
+                let mut on_side = Vec::new();
                 if let Some((old, into_curved)) = curved_side {
                     for sol in &cuts_of_face {
                         let at = |t: f64| -> Result<bool> {
