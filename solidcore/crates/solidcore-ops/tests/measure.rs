@@ -292,6 +292,7 @@ fn a_box_bounds_class_and_counts() {
 /// is `over` + 3.5 |d.z|, about 0.014, above the top plane, and so outside. The ray meets the
 /// top plane only after it has passed the rim, beyond the radius.
 #[test]
+#[allow(clippy::disallowed_methods)] // the ray's closed form, not ops geometry
 fn a_point_above_a_turned_top_is_outside_though_its_ray_passes_the_rim() {
     all_fixes();
     let axis = [2.0, -1.0, 3.0];
