@@ -14,7 +14,6 @@ mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
-use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::section_measure;
 use solidcore_ops::prism::{
@@ -2045,7 +2044,7 @@ fn a_drilled_box_moved_is_the_prism_it_was() {
     let drilled = |r: f64| {
         let stock = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
         let cutter = make_cylinder([10.0, 10.0, -1.0], r, 12.0).unwrap();
-        boolean(stock, cutter, BooleanOp::Subtract)
+        solidcore_ops::boolean::boolean(stock, cutter, BooleanOp::Subtract)
             .unwrap()
             .unwrap()
     };
@@ -3832,7 +3831,9 @@ fn a_section_of_a_drilled_block_is_measured_exactly() {
     all_fixes();
     let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
     let drill = make_cylinder([20.0, 15.0, -5.0], 8.0, 40.0).unwrap();
-    let body = boolean(block, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let body = solidcore_ops::boolean::boolean(block, drill, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
     let at = |z: f64| Plane {
         origin: Vec3::new(0.0, 0.0, z),
         ..Plane::XY
