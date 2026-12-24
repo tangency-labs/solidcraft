@@ -3426,6 +3426,39 @@ mod tests {
         assert_eq!(link_shadow_pieces(&near), None);
     }
 
+    /// The way back carries where a motion ends to where it starts through the same points, and two
+    /// halves of it are the whole.
+    #[test]
+    fn a_motion_taken_back_and_in_halves() {
+        let (point, axis) = ([1.0, -2.0, 0.5], unit([0.3, -0.5, 0.8]).unwrap());
+        let p = [4.0, 1.0, -2.0];
+        for motion in [
+            Motion::Slide {
+                by: [1.0, 2.0, 3.0],
+            },
+            Motion::Turn {
+                point,
+                axis,
+                angle: 1.1,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle: 1.1,
+                rise: 0.7,
+            },
+        ] {
+            let end = motion.at(p, 1.0);
+            for t in [0.0, 0.3, 0.5, 1.0] {
+                let off = sub(motion.back().at(end, t), motion.at(p, 1.0 - t));
+                assert!(norm(off) < 1e-13, "{motion:?} {t}: {off:?}");
+            }
+            let half = motion.half();
+            let off = sub(half.at(half.at(p, 1.0), 1.0), end);
+            assert!(norm(off) < 1e-13, "{motion:?}: {off:?}");
+        }
+    }
+
     /// Which faces of a torus face nowhere toward its axis, by its own angles: a round (the
     /// outer half, the solid inside the tube) and a fillet (the inner half, the solid outside it),
     /// not the other way about, nor a face that crosses from one half to the other or is the
