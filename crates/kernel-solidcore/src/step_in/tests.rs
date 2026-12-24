@@ -7640,6 +7640,25 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(kept[2] > 1000, "the cavity's face: {kept:?}");
 }
 
+/// A ring of an elliptic tube (half-axes 1 and 0.6 mm, 3 mm from the axis) as two half-turn
+/// faces on one closed rational spline surface, each closed round the tube on a seam it uses
+/// twice. The seam runs half a turn round the tube from where the spline starts, once below and
+/// once above it. 0.69.1 read a trim one period off the spline's knots, and the ring came in
+/// closed with 32.3996 or 30.8401 mm³. By Pappus it has 2π · 3 · π · 1 · 0.6 mm³.
+#[test]
+fn an_elliptic_ring_whose_seam_is_opposite_its_splines_start_keeps_its_volume() {
+    let want = 3.6 * std::f64::consts::PI * std::f64::consts::PI;
+    for text in [
+        include_str!("../../../../tests/step-regressions/elliptic_ring_seam_opposite_spline_start.step"),
+        include_str!("../../../../tests/step-regressions/elliptic_ring_seam_opposite_spline_start_above.step"),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
 /// A sector of a cylinder (radius 5, height 10) about z, `sweep` radians from `start` on the
 /// wall's frame: a pie slice of the cylinder, its two sides through the axis.
 fn cylinder_sector(start: f64, sweep: f64) -> String {

@@ -8906,6 +8906,74 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// What stands up on a carried face (the kernel's [`solidcore::blend::carried_face::Raised`]):
+/// the edges of its feet by index, their outlines, and the bores that run down through it past the
+/// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Raised {
+    /// The edges of its feet on the face.
+    pub rims: Vec<usize>,
+    /// Its feet's outlines there.
+    pub feet: Vec<solidcore_record::Region2>,
+    /// The bores' outlines there.
+    pub bores: Vec<solidcore_record::Region2>,
+}
+
+/// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
+/// but not what the edge `picked` runs round: the faces and edges indexed by `order`.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the faces or the edges; the kernel's refusals; those of
+/// [`Body::copy_with_order`].
+pub fn raised_ordered(
+    body: &Body,
+    order: &crate::Order,
+    c: &CarriedFace,
+    picked: usize,
+) -> Result<Raised> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("raised", &copy, |k, b| {
+        let (Some(&face), Some(&e)) = (mapped.faces.get(c.face), mapped.edges.get(picked)) else {
+            return Ok(Err(Error::Argument));
+        };
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let carried = solidcore::blend::carried_face::CarriedFace {
+            face,
+            origin: v(c.origin),
+            along: v(c.along),
+            across: v(c.across),
+            outline: c.outline,
+            length: c.length,
+            ends: c.ends,
+            depth: c.depth,
+            reach: c.reach,
+            other_side: c.other_side,
+            other: None,
+            other_turns: None,
+        };
+        let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
+        Ok(raised
+            .rims
+            .iter()
+            .map(|r| mapped.edges.iter().position(|g| g == r))
+            .collect::<Option<Vec<_>>>()
+            .map(|rims| Raised {
+                rims,
+                feet: raised
+                    .feet
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                bores: raised
+                    .bores
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+            })
+            .ok_or(Error::Exception))
+    })?
+}
+
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
 /// that face on (the kernel's [`solidcore::blend::carried_face::CarriedLoop`], its faces by
 /// index): the slab is `outline` in the frame (`origin`, `x`, `y`) extruded from `depth[0]` to
@@ -11455,6 +11523,21 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
+    law_corners_or_as_before(body, || {
+        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    })
+}
+
+/// [`fillet_variable_chain_from_section`]'s one attempt.
+fn fillet_variable_chain_once(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
         return Err(Error::Argument);
@@ -11530,6 +11613,52 @@ enum VariableStart {
 
 #[allow(clippy::too_many_arguments)] // the plain call's, the contract and the section
 fn fillet_variable_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    start: VariableStart,
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    contract: Contract,
+    section: RoundSection,
+) -> Result<()> {
+    law_corners_or_as_before(body, || {
+        fillet_variable_once(
+            body, order, edge, start, degree, knots, radii, contract, section,
+        )
+    })
+}
+
+/// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its
+/// radius law that the angle test on the round's curves does not see (a jump of the law's slope
+/// too slight for it), `attempt` again with such corners left to that test, as before: the
+/// round built smoothly across the corner, a little off its balls there. That answer, its
+/// result or its refusal, is then the fillet's. The split does not yet build every such corner:
+/// a corner 0.04 mm from the end of a 40 mm edge (1.5 to 2.99854 to 3, at 0.999) left a face on no
+/// piece, where the round as before builds. A cancellation, a fuel limit
+/// or a body changed meanwhile ends it at once.
+fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+    use solidcore::blend::fillet_standard_solver::touch_circle::{
+        law_only_corners_found, with_law_corners_as_before,
+    };
+    let before = law_only_corners_found();
+    // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
+    // result only on the body still so
+    let edits = body.edits_now();
+    let made = attempt();
+    match made {
+        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
+        Err(_) if law_only_corners_found() == before => made,
+        Err(_) => {
+            crate::body::expecting_unchanged(body, edits, || with_law_corners_as_before(&attempt))
+        }
+    }
+}
+
+/// [`fillet_variable_impl`]'s one attempt.
+#[allow(clippy::too_many_arguments)] // [`fillet_variable_impl`]'s
+fn fillet_variable_once(
     body: &Body,
     order: Option<&crate::Order>,
     edge: usize,
