@@ -55,6 +55,8 @@ fn corner() -> ModelPoint {
         edges: vec!["e".into(), "f".into()],
         centre: false,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     })
 }
@@ -470,7 +472,7 @@ fn an_angle_is_drawn_at_the_point_its_lines_meet() {
 fn a_radial_dimensions_arrows_sit_on_its_rim() {
     let hole = DimensionKind::Radial { edge: edge(), diameter: true };
     let circle = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
-    let tips = parts(&drawn(hole, 10.0, &circle, "Ã˜12.00", "1:2")).1;
+    let tips = parts(&drawn(hole, 10.0, &circle, "⌀12.00", "1:2")).1;
     assert_eq!(tips.len(), 2);
     assert!(tips.iter().all(|t| close(t.len(), 3.0)), "at 1:2: {tips:?}");
     assert!(close((tips[0] + tips[1]).len(), 0.0), "opposite: {tips:?}");
@@ -1163,7 +1165,7 @@ fn a_rounds_printed_leader_reaches_the_arrow_past_a_wide_label() {
     }
 }
 
-/// A sphere is drawn as its label says: SÃ˜ as a whole circle's diameter, an arrow each side of its
+/// A sphere is drawn as its label says: S⌀ as a whole circle's diameter, an arrow each side of its
 /// contour; SR as a radius, one arrow on the middle of the arc it reads on.
 #[test]
 fn a_spheres_size_is_drawn_as_its_label_says() {
@@ -1173,7 +1175,7 @@ fn a_spheres_size_is_drawn_as_its_label_says() {
         parts(&laid(&dimension(sphere(), 10.0, TextPlace::Centred), &r, &view_at("1:1")).unwrap().group).1
     };
     let whole = [[0.0, 0.0], [10.0, 0.0], [-10.0, 0.0], [10.0, 0.0]];
-    let tips = lay(&whole, "SÃ˜20.00", LabelKind::SphericalDiameter);
+    let tips = lay(&whole, "S⌀20.00", LabelKind::SphericalDiameter);
     assert!(tips.len() == 2 && close((tips[0] + tips[1]).len(), 0.0), "opposite, on the contour: {tips:?}");
     let m = 10.0 * FRAC_1_SQRT_2;
     let dome = [[0.0, 0.0], [10.0, 0.0], [m, m], [0.0, 10.0]];
@@ -1677,8 +1679,8 @@ fn a_text_of_two_lines_stands_clear_of_its_line() {
     assert!(close(texts[1].origin.y, 10.0 + SIZES.gap), "{texts:?}");
 }
 
-/// The marks a dimension needs are in the built-in font: its Ã˜, its Â° and its R are set as they read,
-/// and the fonts it names hold each glyph. A character no font has is said and keeps the lines.
+/// The bundled fonts set ⌀, ° and R as they read, even when the prefix and number use different
+/// faces. A character no font has is reported and keeps the lines.
 #[test]
 fn the_marks_are_found_in_the_font_and_a_missing_glyph_is_reported() {
     let circle = DimensionKind::Radial { edge: edge(), diameter: true };
@@ -1686,10 +1688,10 @@ fn the_marks_are_found_in_the_font_and_a_missing_glyph_is_reported() {
     let angle = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: false };
     let lines = [[0.0, 0.0], [30.0, 0.0], [0.0, 0.0], [20.0, 20.0]];
     let radius = DimensionKind::Radial { edge: edge(), diameter: false };
-    for (kind, points, text) in [(circle.clone(), &points, "\u{d8}12.00"), (angle, &lines, "45.00\u{b0}"), (radius, &points, "R6.00")] {
+    for (kind, points, text) in [(circle.clone(), &points, "⌀12.00"), (angle, &lines, "45.00\u{b0}"), (radius, &points, "R6.00")] {
         let on = laid(&dimension(kind, 10.0, TextPlace::Centred), &read(points, text), &view_at("1:1")).unwrap();
         assert_eq!(on.why, None, "{text}");
-        assert_eq!(runs(&on.group)[0].text, text);
+        assert_eq!(runs(&on.group).iter().map(|run| run.text.as_str()).collect::<String>(), text);
         let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
         scene.add_fonts(on.fonts);
         scene.validate().unwrap();
@@ -1708,11 +1710,11 @@ fn a_cylinder_is_dimensioned_across_its_silhouettes() {
     // A shaft along X, radius 5, from x = 0 to 40: the end on a positive offset's side is the one
     // furthest along the line's normal.
     let silhouettes = [[0.0, 5.0], [40.0, 5.0], [0.0, -5.0], [40.0, -5.0]];
-    let tips = parts(&drawn(cylinder(), 10.0, &silhouettes, "Ã˜10.00", "1:1")).1;
+    let tips = parts(&drawn(cylinder(), 10.0, &silhouettes, "⌀10.00", "1:1")).1;
     assert_eq!(tips.len(), 2);
     assert!(close((tips[0].y - tips[1].y).abs(), 10.0) && close(tips[0].x, tips[1].x), "{tips:?}");
     // Along X the line's normal is -x: a positive offset is left of the shaft's left end.
-    let out = |offset: f64| parts(&drawn(cylinder(), offset, &silhouettes, "Ã˜10.00", "1:1")).1[0].x;
+    let out = |offset: f64| parts(&drawn(cylinder(), offset, &silhouettes, "⌀10.00", "1:1")).1[0].x;
     assert!(close(out(10.0), -10.0) && close(out(-10.0), 50.0), "{} {}", out(10.0), out(-10.0));
 
     let side = || Silhouette { face: face(), side: SilhouetteSide::Near };
@@ -2057,7 +2059,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let turned = box_centre(&after(&fillet, &arc, Drag::Line(p)));
     assert!(close(turned.normalized().unwrap().dot(p.normalized().unwrap()), 1.0) && close(turned.len(), 15.0), "{turned:?}");
     let ball = dimension(DimensionKind::Sphere { face: face() }, 10.0, TextPlace::Centred);
-    let whole = Resolved { label: Some(LabelKind::SphericalDiameter), ..read(&[[0.0, 0.0], [10.0, 0.0], [-10.0, 0.0], [10.0, 0.0]], "SÃ˜20.00") };
+    let whole = Resolved { label: Some(LabelKind::SphericalDiameter), ..read(&[[0.0, 0.0], [10.0, 0.0], [-10.0, 0.0], [10.0, 0.0]], "S⌀20.00") };
     assert!(box_centre(&after(&ball, &whole, Drag::Text(p))).dist(p) < 1e-9);
 
     // A chain's members share one line, through the point; their numbers sit on it.
@@ -2259,27 +2261,28 @@ fn iso_129_1_stacked_deviations_and_limits_lay_out_in_smaller_stacked_runs() {
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
 
-    // Limits with Ã˜ indicator prefix: Ã˜ at TEXT_MM, upper limit above lower limit.
+    // Limits with ⌀ indicator prefix: ⌀ at TEXT_MM, upper limit above lower limit.
     let limits = Resolved {
         label: Some(LabelKind::Diameter),
-        tolerance: Some(ResolvedTolerance::Limits { before: "Ã˜".into(), upper: "12.018".into(), lower: "12.000".into(), after: String::new() }),
-        ..read(&points, "Ã˜12.018/Ã˜12.000")
+        tolerance: Some(ResolvedTolerance::Limits { before: "⌀".into(), upper: "12.018".into(), lower: "12.000".into(), after: String::new() }),
+        ..read(&points, "⌀12.018/⌀12.000")
     };
     let on = laid(&d, &limits, &view_at("1:1")).unwrap();
     let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
     assert_eq!(runs.len(), 3, "{runs:?}");
-    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("Ã˜", "12.018", "12.000"));
+    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("⌀", "12.018", "12.000"));
     assert!(runs[1].origin.x > runs[0].origin.x && runs[1].origin.y > runs[2].origin.y);
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
 
     // Inline fit code renders on one baseline and validates cleanly.
-    let fit = Resolved { tolerance: Some(ResolvedTolerance::Inline("H7".into())), ..read(&points, "Ã˜12.00 H7") };
+    let fit = Resolved { tolerance: Some(ResolvedTolerance::Inline("H7".into())), ..read(&points, "⌀12.00 H7") };
     let on = laid(&d, &fit, &view_at("1:1")).unwrap();
     let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].text, "Ã˜12.00 H7");
+    assert_eq!(runs.len(), 2);
+    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str()), ("⌀", "12.00 H7"));
+    assert!(close(runs[0].origin.y, runs[1].origin.y));
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
@@ -2439,6 +2442,8 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
             edges: vec!["F1:rim_a".into()],
             centre: true,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         }),
         b: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
@@ -2447,6 +2452,8 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
             edges: vec!["F1:rim_b".into()],
             centre: true,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         }),
         direction: LinearDirection::Horizontal,
@@ -2632,6 +2639,8 @@ fn linear_extension_lines_start_past_hole_centre_mark_ends() {
             origin_feature: 1,
             edges: vec![edge.into()],
             centre,
+            extreme: None,
+            extreme_along: None,
             end_of_first: None,
             path: Vec::new(),
         })
