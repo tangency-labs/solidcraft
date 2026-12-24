@@ -294,6 +294,8 @@ thread_local! {
     pub(crate) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many points the comparison put to them.
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many features the last rebuild taken on this thread evaluated here (tests read it).
+    static TAKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An edge of either body held otherwise than the other's in its place, with a point off all the
@@ -435,11 +437,14 @@ fn body_tolerance(body: &solidcraft_kernel::Body) -> f64 {
 
 /// `what` and, when the volumes differ, both of them.
 fn with_volume(what: String, saved: &ModelBody, rebuilt: &ModelBody) -> String {
-    let volume = |b: &ModelBody| solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume);
     match (volume(saved), volume(rebuilt)) {
         (Some(x), Some(y)) if (x - y).abs() > 1e-6 * x.abs().max(y.abs()).max(1.0) => format!("{what}; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
         _ => what,
     }
+}
+
+fn volume(b: &ModelBody) -> Option<f64> {
+    solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume)
 }
 
 fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
@@ -664,6 +669,40 @@ fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, 
         }
     }
     said
+}
+
+impl Session {
+    /// What came out differently in this design as this build rebuilt it, against `saved`, the
+    /// model another build saved in its file, for a caller that goes on with the rebuild (the
+    /// command line's `--in`), where `doc.open` keeps the saved bodies ([`keep_saved_model`]). To
+    /// be asked before anything changes the design. One line for each body, with its volumes also
+    /// when they are the same, and one for each sheet's press-in hardware; none when everything
+    /// matches, or when `saved` was saved while its checks ran ([`SavedModel::is_unchecked`]),
+    /// which no rebuild is compared with.
+    pub fn rebuilt_differently(&self, saved: &SavedModel) -> Vec<String> {
+        if saved.is_unchecked() {
+            return Vec::new();
+        }
+        let Ok(saved) = saved.final_state() else { return Vec::new() };
+        let rebuilt = self.model.state();
+        let changes = differing(&saved, &rebuilt);
+        let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
+        let hardware = hardware_differing(&saved, &rebuilt, &self.doc, &bodies);
+        let line = |(body, why, _): &(&ModelBody, Option<String>, bool)| {
+            let why = why.as_deref().unwrap_or_default();
+            let now = rebuilt.body(&body.name);
+            let volumes = match (volume(body), now.and_then(volume)) {
+                // `why` has them where they differ, and always for a mesh.
+                _ if why.contains(" mm³ rebuilt") => String::new(),
+                (Some(x), Some(y)) => format!("; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
+                (Some(x), None) => format!("; volume {x:.3} mm³ saved"),
+                (None, _) => String::new(),
+            };
+            let used = if now.is_some() { "the rebuilt body is used" } else { "the design is used without it" };
+            format!("{} came out differently when this version of SolidCraft rebuilt the design ({why}{volumes}): {used}", body.name)
+        };
+        changes.iter().map(line).chain(hardware).collect()
+    }
 }
 
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
@@ -1234,6 +1273,9 @@ pub struct Recheck {
     on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// The other build's model the design opened with, which this rebuild is compared with.
     saved: Option<Arc<SavedModel>>,
+    /// The model that says how the design's pieces were named ([`super::piece_names`]): `saved`, or
+    /// one that no body is kept from, as a model saved while its checks ran is.
+    names: Option<Arc<SavedModel>>,
     /// Set when the design was edited before the rebuild of it as it opened had ended.
     early: Option<Arc<Early>>,
     /// Bodies the rebuild of the design as it opened found different from what it showed, and how,
@@ -1300,7 +1342,25 @@ struct Rebuilt {
     /// What came out differently in the sheets' press-in hardware, when no body is kept as saved
     /// ([`hardware_differing`]; [`keep_saved_model`] says it otherwise).
     hardware: Vec<String>,
+    /// The later steps to check of a join whose pieces the saved model doesn't say the names of
+    /// ([`super::piece_names`]).
+    to_check: Vec<String>,
     kept: Option<KeptDesign>,
+    /// What the refresh that takes it evaluates again ([`taken_ahead`]).
+    ahead: Option<solidcraft_doc::Model>,
+}
+
+/// The refresh the window takes `model` with ([`Session::take_model`]), run first on the rebuild's
+/// thread: the model it leaves, whose results the window's own then takes instead of evaluating.
+/// The rebuild only evaluates the design; the refresh also puts the parts where the rebuilt
+/// geometry has their joints, patterns and mirrors, and a feature that reads where a part is
+/// placed is built again there, with those after it (#37961). `None` where it keeps every result.
+fn taken_ahead(doc: Arc<Document>, model: &solidcraft_doc::Model) -> Option<solidcraft_doc::Model> {
+    let mut on = Session::with_model(doc, solidcraft_doc::Visibility::default(), model.clone());
+    on.refresh();
+    let same =
+        on.model.results.len() == model.results.len() && on.model.results.iter().zip(&model.results).all(|(a, b)| Arc::ptr_eq(&a.state, &b.state));
+    (!same).then_some(on.model)
 }
 
 /// A design with its bodies kept as saved.
@@ -1332,7 +1392,24 @@ impl Recheck {
         shown: Arc<ModelState>,
         validation: solidcraft_kernel::Validation,
     ) -> Option<Arc<Recheck>> {
-        Recheck::start_after(doc, saved.map(Arc::new), None, shown, validation)
+        let saved = saved.map(Arc::new);
+        Recheck::start_after(doc, saved.clone(), saved, None, shown, validation)
+    }
+
+    /// [`Recheck::start`] with no model to keep a body from: `names` only says how the design's
+    /// pieces were named.
+    pub(crate) fn start_named(
+        doc: Arc<Document>,
+        names: Option<Arc<SavedModel>>,
+        shown: Arc<ModelState>,
+        validation: solidcraft_kernel::Validation,
+    ) -> Option<Arc<Recheck>> {
+        Recheck::start_after(doc, None, names, None, shown, validation)
+    }
+
+    /// The model that says how the design's pieces were named, for a rebuild started in this one's place.
+    pub(crate) fn names(&self) -> Option<Arc<SavedModel>> {
+        self.names.clone()
     }
 
     /// [`Recheck::start`], for a design edited (`early`) before its first rebuild ended: with no
@@ -1340,6 +1417,7 @@ impl Recheck {
     fn start_after(
         doc: Arc<Document>,
         saved: Option<Arc<SavedModel>>,
+        names: Option<Arc<SavedModel>>,
         early: Option<Arc<Early>>,
         shown: Arc<ModelState>,
         validation: solidcraft_kernel::Validation,
@@ -1349,6 +1427,7 @@ impl Recheck {
         let on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Default::default();
         let display: Arc<RebuiltDisplay> = Arc::default();
         let (watched, design, ended, slot, against) = (progress.clone(), doc.clone(), on_end.clone(), done.clone(), saved.clone());
+        let named = names.clone();
         let edited = early.clone();
         let drawn = display.clone();
         let rebuild = move || {
@@ -1364,6 +1443,9 @@ impl Recheck {
             let kept = against.as_ref().and_then(|saved| saved.up_to_first_changed(&design)).filter(|kept| !evaluates_an_import_again(&design, kept));
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
+            let mut opened = opened;
+            // The pieces a join split a body into, named as the saved design has them.
+            let to_check = solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, named.as_deref()));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
             let design = opened.doc;
             let model = opened.model;
@@ -1391,7 +1473,9 @@ impl Recheck {
                     KeptDesign { doc: (*on.doc).clone(), model: on.model, said, first }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
-                Rebuilt { model, realigned, differs, refused, hardware, kept }
+                let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
+                let ahead = solidcraft_doc::progress::watch(watched.clone(), || taken_ahead(taken, of));
+                Rebuilt { model, realigned, differs, refused, hardware, to_check, kept, ahead }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             let state = rebuilt.as_ref().map(|r| r.kept.as_ref().map_or(&r.model, |kept| &kept.model).state());
@@ -1421,7 +1505,7 @@ impl Recheck {
             }
         };
         let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
-        Some(Arc::new(Recheck { doc, saved, early, progress, done, display, on_end, told: Vec::new(), waiting: Mutex::new(Some(waiting)) }))
+        Some(Arc::new(Recheck { doc, saved, names, early, progress, done, display, on_end, told: Vec::new(), waiting: Mutex::new(Some(waiting)) }))
     }
 
     /// This rebuild, not started yet, with what one before it found (see [`Recheck::told`]).
@@ -1509,6 +1593,7 @@ impl Session {
     /// they were (the rebuild is of the design as it is now).
     fn take_realigned(&mut self, realigned: Arc<Document>) {
         let clean = !self.document_differs();
+        self.take_piece_names(&realigned);
         // The undo and redo steps taken before now hold the imports as they were read: each one
         // that still holds an import exactly so takes it realigned, so taking the step never
         // brings the old body numbering back (nor makes a design with nothing unsaved unsaved).
@@ -1554,6 +1639,40 @@ impl Session {
         }
     }
 
+    /// The names of the pieces joins split bodies into are settled ([`super::piece_names`]), in the undo
+    /// and redo steps too, so what to check is said once.
+    fn pieces_named(&mut self) {
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.pieces_named_before) {
+            Arc::make_mut(&mut step.doc).pieces_named_before = false;
+        }
+        if !self.doc.pieces_named_before {
+            return;
+        }
+        let saved = Arc::ptr_eq(&self.saved, &self.doc);
+        self.doc_mut().pieces_named_before = false;
+        if saved {
+            self.saved = self.doc.clone();
+        }
+    }
+
+    /// Take the names of the pieces joins split bodies into, stored in `from`, this design as the
+    /// rebuild beside the window has it ([`super::piece_names`]), into the design and its undo and
+    /// redo steps, so no step brings the other names back.
+    fn take_piece_names(&mut self, from: &Document) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            let mut doc = (*step.doc).clone();
+            if super::piece_names::take(&mut doc, from) {
+                step.doc = Arc::new(doc);
+                step.evaluated = None;
+            }
+        }
+        let mut doc = (*self.doc).clone();
+        if super::piece_names::take(&mut doc, from) {
+            self.set_doc(doc);
+            self.commit_design_token();
+        }
+    }
+
     /// Take the rebuild of a design that opened as another build's saved model, once it has
     /// ended (with `wait`, waiting for it): the design's model becomes this build's, and what
     /// came out differently is said, per body and the feature that made it. Against the saved
@@ -1573,7 +1692,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: rebuilt, realigned, differs, refused, hardware, kept } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: rebuilt, realigned, differs, refused, hardware, to_check, kept, ahead } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -1584,6 +1703,11 @@ impl Session {
         // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
         if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
+            if let Some(realigned) = &realigned {
+                self.take_piece_names(realigned);
+            }
+            // The next rebuild settles the names of the pieces the edit made, of a join it switched
+            // on; those stored now are not looked at again.
             // Edited meanwhile: what was worked out is of the design before the edit, and is not
             // taken. It is rebuilt again as it is now; of the bodies that came out differently,
             // those the edit leaves as they were are still kept as saved ([`keep_edited`]).
@@ -1593,8 +1717,9 @@ impl Session {
                 Some(Arc::new(Early { saved, opened: recheck.doc.clone(), rebuilt: state, bodies, refused }))
             });
             if early.is_some() {
-                self.recheck = Recheck::start_after(self.doc.clone(), None, early, self.model.state(), self.validation());
-                return if wait { self.settle_recheck(true) } else { Vec::new() };
+                self.recheck = Recheck::start_after(self.doc.clone(), None, None, early, self.model.state(), self.validation());
+                let later = if wait { self.settle_recheck(true) } else { Vec::new() };
+                return to_check.into_iter().chain(later).collect();
             }
             // With no saved model to keep one from, what came out differently is said.
             let mut told = recheck.told.clone();
@@ -1604,8 +1729,10 @@ impl Session {
                 }
             }
             self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
-            return if wait { self.settle_recheck(true) } else { Vec::new() };
+            let later = if wait { self.settle_recheck(true) } else { Vec::new() };
+            return to_check.into_iter().chain(later).collect();
         }
+        self.pieces_named();
         log::info!("the design rebuilt beside the window is taken ({} bodies)", rebuilt.state().bodies.len());
         if let Some(realigned) = realigned {
             // Its imports' body names as this version's reader numbers them: the design as an
@@ -1628,7 +1755,7 @@ impl Session {
                 self.set_doc(doc);
                 self.commit_design_token();
             }
-            self.take_model(model);
+            self.take_model(model, ahead.as_ref());
             self.kept_watch.unedited(first);
             if self.read_only && clean {
                 self.saved = self.doc.clone();
@@ -1638,11 +1765,11 @@ impl Session {
                 self.undo.push(before);
                 self.trim_undo_history();
             }
-            return said;
+            return said.into_iter().chain(to_check).collect();
         }
-        // The rebuild's results become the model's (on the design as it is now: every result is
-        // reused).
-        self.take_model(rebuilt);
+        // The rebuild's results become the model's (on the design as it is now: nothing is
+        // evaluated here).
+        self.take_model(rebuilt, ahead.as_ref());
         if self.read_only && clean {
             self.saved = self.doc.clone();
             self.forget_dirty_answer();
@@ -1662,6 +1789,7 @@ impl Session {
             })
             .chain(told)
             .chain(hardware)
+            .chain(to_check)
             .collect()
     }
 
@@ -1669,12 +1797,22 @@ impl Session {
     /// the refresh alone, waiting for the checks of any feature it builds as the rebuild did. An
     /// evaluation of its own before the refresh made two passes over the timeline on the
     /// window's thread when the rebuild kept no placement-only proof (a construction axis, say).
-    fn take_model(&mut self, mut model: solidcraft_doc::Model) {
+    /// What the refresh would evaluate, the rebuild's thread has (`ahead`, [`taken_ahead`]).
+    fn take_model(&mut self, mut model: solidcraft_doc::Model, ahead: Option<&solidcraft_doc::Model>) {
         model.set_validation(self.validation());
         self.model = model;
+        #[cfg(test)]
+        let before = self.model.recomputed;
+        let offered = self.model.primed_count();
+        if let Some(ahead) = ahead {
+            self.model.prime_also(ahead);
+        }
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
         self.background_checks = background;
+        self.model.unprime_after(offered);
+        #[cfg(test)]
+        TAKING.with(|n| n.set(self.model.recomputed - before));
     }
 }
 
@@ -1682,7 +1820,7 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::{PROBES, SOLVES, difference};
+    use super::{PROBES, SOLVES, TAKING, difference};
     use crate::Session;
     use std::sync::Arc;
 
@@ -1795,6 +1933,80 @@ mod tests {
         let said = shown.settle_recheck(true);
         assert!(said.is_empty(), "the extrusion is the same: {said:?}");
         assert!((first_x(&shown) - here).abs() < 1e-9, "solved again by this build");
+    }
+
+    /// #37961: taking the rebuild evaluates nothing on the window's thread where a sketch no
+    /// longer builds: the features after it are taken as rebuilt, and so are they at the next
+    /// refresh, though the cache has no room for them (a design of many bodies).
+    #[test]
+    fn taking_the_rebuild_of_a_design_with_a_failed_sketch_evaluates_nothing() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = s
+            .execute(
+                "sketch.draw.dimensioned",
+                &json!({"command": "sketch.rectangle.center", "params": {"center": [0, 0], "corner": [20, 10]}, "dimensions": {"width": 40, "height": 20}}),
+            )
+            .unwrap();
+        let width = drawn["dimensions"]["width"]["param"].as_str().unwrap().to_string();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Block", "corner": [100, 0, 0], "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[110, 10, 30]], "radius": 2})).unwrap();
+        s.execute("parameters.change", &json!({"name": width, "expression": "-10"})).unwrap();
+        let failed = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!(failed(&s), 2, "the sketch and its extrusion");
+        let mut shown = Session::with_model(s.doc.clone(), solidcraft_doc::Visibility::default(), s.model.clone());
+        shown.recheck = super::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
+        assert!(shown.settle_recheck(true).is_empty(), "the same bodies");
+        assert_eq!(TAKING.with(std::cell::Cell::get), 0, "every result is reused");
+        assert_eq!(failed(&shown), 2);
+        *shown.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let before = shown.model.recomputed;
+        shown.refresh();
+        assert_eq!((shown.model.recomputed - before, shown.model.last_restored), (0, 0), "nor at the next refresh");
+    }
+
+    /// #37961: a part whose joint puts it elsewhere on the rebuilt geometry than where the file
+    /// has it (an older version left it there) is moved as the rebuild is taken. The feature that
+    /// reads where it is placed is built there on the rebuild's thread, not on the window's.
+    #[test]
+    fn taking_a_rebuild_whose_joints_move_a_part_evaluates_nothing() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            s.execute("component.create", &json!({"name": name, "grounded": name == "A"})).unwrap();
+            s.execute("solid.box", &json!({"body_name": name, "corner": [x, 0, 0], "length": 10, "width": 10, "height": 10})).unwrap();
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        }
+        s.execute(
+            "joint.create",
+            &json!({"type": "rigid", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 0]}}),
+        )
+        .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join", "keep_tools": true})).unwrap();
+        let sizes = |s: &Session| -> Vec<(String, f64, [f64; 3])> {
+            s.model
+                .state()
+                .bodies
+                .iter()
+                .map(|b| solidcraft_kernel::measure(&b.body).map(|m| (b.name.clone(), m.volume, [m.bbox.max.x, m.bbox.max.y, m.bbox.max.z])).unwrap())
+                .collect()
+        };
+        let want = sizes(&s);
+        let mut doc = (*s.doc).clone();
+        doc.occurrences.iter_mut().find(|o| o.name.starts_with('B')).unwrap().transform[3][0] += 5.0;
+        // The model of the design as the file has it, evaluated and not refreshed: as an open shows it.
+        let mut shown = Session::opened(doc, None);
+        shown.mark_saved();
+        assert_ne!(format!("{:?}", sizes(&shown)), format!("{want:?}"), "the combine reads where B is");
+        shown.recheck = super::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
+        shown.settle_recheck(true);
+        assert_eq!(TAKING.with(std::cell::Cell::get), 0, "built on the rebuild's thread");
+        assert_eq!(shown.model.primed_count(), 0, "nothing is offered any more");
+        for (now, was) in sizes(&shown).iter().zip(&want) {
+            assert_eq!(now.0, was.0);
+            assert!((now.1 - was.1).abs() < 1e-6 && now.2.iter().zip(&was.2).all(|(a, b)| (a - b).abs() < 1e-6), "{now:?} {was:?}");
+        }
     }
 
     /// A Combine that built when the design was saved and fails now, where the saved body has the
