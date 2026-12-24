@@ -368,7 +368,9 @@ pub enum OverHoles<B> {
 /// `blend` made on that body, and what it adds, less the holes' own columns straight out of their
 /// faces, joined to `body`: the blend as it is without the holes, less the holes. A hole at an
 /// angle to its face, or no deeper than the kernel reads it, has no such column, and is refused
-/// where the blend builds. `found`: the edge's faces, as [`super::carried_faces`] gives them;
+/// where the blend builds. Where a face ends so near the contact line that the blend is as good as
+/// level with it there ([`Raised::ledge`]), what can't be built this way is left to [`carry_on`],
+/// whose blend then has no ledge. `found`: the edge's faces, as [`super::carried_faces`] gives them;
 /// `size`: the body's size.
 ///
 /// # Errors
@@ -388,6 +390,21 @@ pub fn blend_over_holes<O: CarryOnOps>(
     if !faces.iter().any(|(_, r)| r.short) || faces.iter().all(|(_, r)| r.lids.is_empty()) {
         return Ok(OverHoles::No);
     }
+    let ledge = faces.iter().any(|(_, r)| r.ledge);
+    match over_holes(ops, body, &faces, size, blend) {
+        Ok(OverHoles::Refused) | Err(_) if !ledge => Ok(OverHoles::No),
+        out => out,
+    }
+}
+
+/// The steps of [`blend_over_holes`] on `faces`, each with what [`CarryOnOps::raised`] says of it.
+fn over_holes<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    faces: &[(&CarriedFace, Raised)],
+    size: f64,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
     let plane = |c: &CarriedFace| Plane {
         origin: v(c.origin),
         x: v(c.along),
@@ -397,7 +414,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     let mut closed: Option<O::Body> = None;
     for (c, raised) in faces.iter().filter(|(_, r)| !r.lids.is_empty()) {
         let lids = ops
-            .extrude(&plane(c), &raised.lids, -LID * c.contact, 0.0)
+            .extrude(&plane(c), &raised.lids, -LID * c.contact[0], 0.0)
             .map_err(failed(what))?;
         for lid in &lids {
             let next = ops

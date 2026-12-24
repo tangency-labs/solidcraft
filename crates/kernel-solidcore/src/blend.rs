@@ -509,7 +509,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+                        concave_rolling_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -697,7 +697,13 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, false, blend)).0
+}
+
+/// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
+/// it ([`solidcore_ops::blend_over_holes`]).
+fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, true, blend)).0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -776,8 +782,9 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
 /// ([`solidcore_ops::carry_on`]) on this body's operations. Where no face builds and the blend with
 /// one carried on was refused for a pin or hole it would remove, that refusal: it names what is in
-/// the way, which the blend's own first failure may not.
-fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+/// the way, which the blend's own first failure may not. `rolls`: whether the blend is a round of
+/// radius `reach` ([`concave_rolling_round`]).
+fn carried_on_round(body: &Body, pick: Vec3, reach: f64, rolls: bool, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
@@ -790,30 +797,19 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     }
     let rec = Faces::of(body)?;
     let steps = CarryOn { body, faces: Some((&rec, e)) };
-    let built = |c: solidcore_ops::Carried<Body>| if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() };
     // A face that ends before the round does, with a hole in it or beside it: the round as it is
     // without the hole, less the hole (solidcraft#39498).
-    let without_holes = |closed: &Body| blend(closed).or_else(|e| carried_on_faces(closed, pick, reach, &blend)?.ok_or(e));
-    match solidcore_ops::blend_over_holes(&steps, body, &found, body.size(), without_holes) {
-        Ok(solidcore_ops::OverHoles::Built(c)) => return Ok(Some(built(c))),
-        Ok(solidcore_ops::OverHoles::Refused) => return Ok(None),
-        Ok(solidcore_ops::OverHoles::No) => {}
-        Err(f) => return Err(carried_on_failure(failed_step(f))),
+    if rolls {
+        match solidcore_ops::blend_over_holes(&steps, body, &found, body.size(), &blend) {
+            Ok(solidcore_ops::OverHoles::Built(c)) => {
+                return Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() }));
+            }
+            Ok(solidcore_ops::OverHoles::Refused) => return Ok(None),
+            Ok(solidcore_ops::OverHoles::No) => {}
+            Err(f) => return Err(carried_on_failure(failed_step(f))),
+        }
     }
     carried_on_found(body, (&found, &rec, e), blend)
-}
-
-/// [`carried_on_round`] on a body whose faces beside the edge have no holes in them: the recipe
-/// ([`solidcore_ops::carry_on`]) alone.
-fn carried_on_faces(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
-    let [e] = picked.as_slice() else { return Ok(None) };
-    let Some(form) = body.ops_body() else { return Ok(None) };
-    let Ok(found) = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *e, reach) else { return Ok(None) };
-    if found.is_empty() {
-        return Ok(None);
-    }
-    carried_on_found(body, (&found, &Faces::of(body)?, *e), blend)
 }
 
 /// The recipe [`solidcore_ops::carry_on`] on `body`'s edge `e` with its carried faces `found`.

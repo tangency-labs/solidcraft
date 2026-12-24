@@ -8159,7 +8159,7 @@ fn the_faces_a_round_is_carried_on_past_are_the_kernels() {
 
 /// The same L with a square hole of 2 through its leg, out of the face x = 20 round (20, 30, 5).
 /// Both faces beside the inner edge are 20 wide. A round of 6 touches them 6 off the edge, on the
-/// faces; one of 25 past their ends. The hole is open on its own face alone, where its lid is 2 %
+/// faces; one of 20.1 just past their ends and one of 25 well past. The hole is open on its own face alone, where its lid is 2 %
 /// wider than it is: 2.04 square.
 #[test]
 fn a_face_beside_a_round_says_where_it_ends_and_what_closes_its_holes() {
@@ -8203,17 +8203,27 @@ fn a_face_beside_a_round_says_where_it_ends_and_what_closes_its_holes() {
     .unwrap();
     let inner = nearest_edge(&b, [20.0, 20.0, 5.0]);
     let order = b.own_order();
-    for (radius, short) in [(6.0, false), (25.0, true)] {
+    for (radius, short, ledge) in [(6.0, false, false), (20.1, true, false), (25.0, true, true)] {
         let found = solidcore_ops::carried_faces(&b, inner, radius).unwrap();
         assert_eq!(found.len(), 2);
         for c in &found {
-            assert!((c.contact - radius).abs() < 1e-9, "{c:?}");
+            let [contact, level] = c.contact;
+            assert!((contact - radius).abs() < 1e-9, "{c:?}");
+            // a round of 1 is 0.0001 high 0.0141418 before its contact line
+            assert!(
+                (radius - level - 0.014_141_8 * radius).abs() < 1e-6 * radius,
+                "{c:?}"
+            );
             let raised = solidcore_ops::raised_ordered(&b, &order, c, inner).unwrap();
             let wall = Vec3::new(c.along[0], c.along[1], c.along[2])
                 .cross(Vec3::new(c.across[0], c.across[1], c.across[2]))
                 .x
                 > 0.5;
-            assert_eq!(raised.short, short, "{radius}, {wall}");
+            assert_eq!(
+                (raised.short, raised.ledge),
+                (short, ledge),
+                "{radius}, {wall}"
+            );
             assert!(raised.feet.is_empty() && raised.bores.is_empty());
             let holes = usize::from(wall);
             assert_eq!((raised.open.len(), raised.lids.len()), (holes, holes));

@@ -9377,8 +9377,9 @@ pub struct CarriedFace {
     pub depth: [f64; 2],
     /// How far to either side of its plane the face's outline is to be carried.
     pub reach: f64,
-    /// How far from the edge's line a round of the radius asked touches the face's plane.
-    pub contact: f64,
+    /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
+    /// from it the round is as good as level with that plane.
+    pub contact: [f64; 2],
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane: `1.0` or `-1.0`.
     pub other_side: f64,
@@ -9557,6 +9558,8 @@ pub struct Raised {
     pub lids: Vec<solidcore_record::Region2>,
     /// Whether the face ends before the round's contact line somewhere along the edge.
     pub short: bool,
+    /// Whether a round kept over the face alone would end in a ledge there.
+    pub ledge: bool,
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
@@ -9626,6 +9629,7 @@ pub fn raised_ordered(
                     .map(solidcore_convert::record_region2)
                     .collect(),
                 short: raised.short,
+                ledge: raised.ledge,
             })
             .ok_or(Error::Exception))
     })?

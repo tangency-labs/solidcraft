@@ -78,8 +78,9 @@ pub struct CarriedFace {
     /// far to either side of the plane the face's outline is to be carried: four times the
     /// body's diagonal and the radius together, past everything the round can touch.
     pub reach: f64,
-    /// How far from the edge's line a round of the radius asked touches the face's plane.
-    pub contact: f64,
+    /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
+    /// from it the round stands less than [`LEDGE`] of its radius over that plane.
+    pub contact: [f64; 2],
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane (`1.0` or `-1.0`): against the other face's outward normal, the edge being
     /// concave.
@@ -551,7 +552,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             ends: [at_start, at_end],
             depth: [-reach, 0.0],
             reach,
-            contact: radius * half_tan,
+            contact: [radius * half_tan, radius * (half_tan - level_within())],
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
@@ -581,6 +582,9 @@ pub struct Raised {
     /// Whether the face ends before the round's contact line ([`CarriedFace::contact`]) somewhere
     /// along the edge: the round itself rolls on over what the face ends at there.
     pub short: bool,
+    /// Whether it ends so far before it that a round kept over the face alone would end in a ledge
+    /// higher than [`LEDGE`] of its radius.
+    pub ledge: bool,
 }
 
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
@@ -657,11 +661,20 @@ fn lid(outline: &Loop2) -> Result<Region2> {
 /// still hold it.
 const ENDS_ON_IT: f64 = 1e-6;
 
-/// Whether the face of `c` whose outer loop is `outline` ends before the round's contact line
+/// The highest ledge, as a share of a round's radius, that counts as none.
+pub const LEDGE: f64 = 1e-4;
+
+/// How far from its contact line, as a share of its radius, a round stands [`LEDGE`] of the radius
+/// over the plane it touches.
+fn level_within() -> f64 {
+    (LEDGE * (2.0 - LEDGE)).sqrt()
+}
+
+/// Whether the face of `c` whose outer loop is `outline` ends nearer than `reach` to the edge's line
 /// somewhere between the slab's two ends ([`Raised::short`]).
-fn ends_short(c: &CarriedFace, outline: &Loop2) -> bool {
+fn ends_short(c: &CarriedFace, outline: &Loop2, reach: f64) -> bool {
     const STEPS: u32 = 32;
-    let across = -c.other_side * c.contact * (1.0 - ENDS_ON_IT);
+    let across = -c.other_side * reach * (1.0 - ENDS_ON_IT);
     let [start, end] = c.ends;
     let (from, to) = (start * across, c.length + end * across);
     (0..STEPS).any(|i| {
@@ -696,7 +709,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     for (i, &count) in loops.edge_counts.iter().enumerate() {
         let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
         if i == 0 {
-            out.short = ends_short(c, &foot_outline(k, b, c, &rim)?);
+            let outline = foot_outline(k, b, c, &rim)?;
+            let [contact, level] = c.contact;
+            out.short = ends_short(c, &outline, contact);
+            out.ledge = level > 0.0 && ends_short(c, &outline, level);
         }
         if i == 0 || rim.is_empty() || rim.iter().any(|&(e, _)| e == picked) {
             continue;
@@ -754,6 +770,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         return Ok(Raised {
             lids: out.lids,
             short: out.short,
+            ledge: out.ledge,
             ..Raised::default()
         });
     }
