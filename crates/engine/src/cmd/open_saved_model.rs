@@ -166,7 +166,7 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// The area, volume or centre of mass that differs between bodies `a` and `b` whose corners, edges and faces lie in
 /// the same places, said in plain words. Only the faces that are not the same surface in the same
 /// place in the order are measured, and none where all of those are planes, cylinders, cones,
-/// spheres and tori, which cannot fold between the same edges. A body that cannot be measured is
+/// spheres and tori, which cannot fold between the same edges, and the body is one shell. A body that cannot be measured is
 /// not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
@@ -183,10 +183,22 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// differ over the whole: for a solid the volume that may differ, for a sheet the area, each times
 /// the body's reach (no point of it is farther from its centre than its box's diagonal). A sheet's
 /// centre also moves with its faces, by up to `tol`.
+///
+/// In a body of more than one shell, one of them can be turned inside out with every face where it
+/// was (#39455). Only the volume tells, so there it is compared whatever the faces are.
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
+    use solidcraft_kernel::MassMeasure;
+    let volume_tol = |ma: &MassMeasure, mb: &MassMeasure| tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
+    let other_volume = |ma: &MassMeasure, mb: &MassMeasure| {
+        ((ma.volume - mb.volume).abs() > volume_tol(ma, mb))
+            .then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
+    };
     let [of_a, of_b] = other_surfaces(a, b, tol);
     if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
-        return None;
+        if a.shell_count() < 2 {
+            return None;
+        }
+        return other_volume(&solidcraft_kernel::measure_mass(a).ok()?, &solidcraft_kernel::measure_mass(b).ok()?);
     }
     let area = |x: &solidcraft_kernel::Body, faces: &[usize]| faces.iter().map(|i| x.face_area(*i).ok().flatten()).sum::<Option<f64>>();
     let (area_a, area_b) = (area(a, &of_a)?, area(b, &of_b)?);
@@ -199,15 +211,14 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
         return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
     }
     let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
-    let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
-    if (ma.volume - mb.volume).abs() > volume_tol {
-        return Some(format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume));
+    if let Some(changed) = other_volume(&ma, &mb) {
+        return Some(changed);
     }
     let reach = ma.bbox.min.dist(ma.bbox.max).max(mb.bbox.min.dist(mb.bbox.max));
     let least = |x: f64, y: f64| x.abs().min(y.abs());
     // (a sheet has no volume, and its centre is its area's)
     let centre_tol = match least(ma.volume, mb.volume) {
-        volume if volume > 0.0 => volume_tol / volume * reach,
+        volume if volume > 0.0 => volume_tol(&ma, &mb) / volume * reach,
         _ => tol + area_tol / least(ma.area, mb.area) * reach,
     };
     let at = |p: solidcraft_kernel::api::record::Vec3| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
@@ -2690,6 +2701,36 @@ mod tests {
             let why = difference(x, Some(y)).expect("a dome of another height");
             assert!(why.starts_with("its face through"), "{why}");
         }
+    }
+
+    /// #39455: a STEP model of two boxes, 10 x 10 x 5 and 10 x 10 x 7, 3 apart. With the first one's
+    /// faces turned round it reads as 700 - 500 mm³, every face, edge and corner where it was.
+    #[test]
+    fn a_shell_turned_inside_out_is_said_by_the_volume() {
+        let whole = include_str!("../tests/fixtures/step-two-boxes-one-model.step");
+        let first = whole.find("=CLOSED_SHELL").expect("a shell");
+        let turned: String = whole
+            .split_inclusive('\n')
+            .scan(0, |at, line| {
+                let face = *at < first && (line.contains("=ADVANCED_FACE") || line.contains("=FACE_OUTER_BOUND"));
+                *at += line.len();
+                Some(if face { line.replace(",.T.)", ",.F.)") } else { line.to_string() })
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            let path = dir.path().join("boxes.step");
+            std::fs::write(&path, text).unwrap();
+            let mut s = Session::default();
+            s.execute("file.insert_step", &json!({"path": path})).unwrap();
+            s.model.state()
+        };
+        let (whole, again, turned) = (read(whole), read(whole), read(&turned));
+        let [whole, again, turned] = [&whole, &again, &turned].map(|state| &state.bodies[0]);
+        assert_eq!(whole.body.shell_count(), 2);
+        assert_eq!(difference(whole, Some(again)), None);
+        assert_eq!(difference(turned, Some(whole)).as_deref(), Some("volume 200.000 mm³ saved, 1200.000 mm³ rebuilt"));
+        assert_eq!(difference(whole, Some(turned)).as_deref(), Some("volume 1200.000 mm³ saved, 200.000 mm³ rebuilt"));
     }
 
     /// A block 8 x 4 x 10 whose top side is a straight line, or a control point spline along it whose
