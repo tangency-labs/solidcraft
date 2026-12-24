@@ -302,11 +302,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
 fn arc_end_now(scratch: &Session, params: &Value, out: &mut Value) {
     let Some(before) = out.get("end").and_then(|end| serde_json::from_value::<[f64; 2]>(end.clone()).ok()) else { return };
     let Some(arc) = out["curves"].get(0).and_then(Value::as_str).map(str::to_owned) else { return };
-    let Ok(id) = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned") else { return };
-    let Ok(mut sketch) = super::sketch_store::read(&scratch.doc, id).cloned() else { return };
-    if super::solve_current(&mut sketch, &scratch.doc).is_err() {
-        return;
-    }
+    let Some(sketch) = solved_now(scratch, params) else { return };
     let Some(end) = sketch.resolve_point(&format!("{arc}.end")).and_then(|point| sketch.point(point)) else { return };
     let given = params.get("end").and_then(|end| serde_json::from_value::<[f64; 2]>(end.clone()).ok());
     let Some(reply) = out.as_object_mut() else { return };
@@ -324,6 +320,20 @@ fn arc_end_now(scratch: &Session, params: &Value, out: &mut Value) {
         }
         None => {}
     }
+}
+
+/// The target sketch solved as it is now: the drawing sheet's while one is edited, else the
+/// model's. None when it cannot be read or solved.
+fn solved_now(scratch: &Session, params: &Value) -> Option<crate::sketch::Sketch> {
+    let cmd = "sketch.draw.dimensioned";
+    if scratch.sheet_sketching() {
+        let entry = super::sketch_store::sheet_target(scratch, params, cmd).ok()?;
+        return Some(scratch.drawing(cmd).ok()?.solve_sheet_sketch(&scratch.doc, entry.sketch).ok()?.sketch);
+    }
+    let id = super::sketch_store::target(scratch, params, cmd).ok()?;
+    let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
+    super::solve_current(&mut sketch, &scratch.doc).ok()?;
+    Some(sketch)
 }
 
 /// Whether the arc the creator drew (the one entity named) is stored reversed: drawn clockwise.

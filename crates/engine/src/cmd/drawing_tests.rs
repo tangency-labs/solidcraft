@@ -4681,6 +4681,30 @@ fn sheet_batch_dimensioned_creation_respects_paper_units_and_owner() {
     }
 }
 
+/// #38824: a centre arc drawn with a radius on a drawing sheet says where it ends with that radius,
+/// as one in a model sketch does, and warns only when that is not the end given.
+#[test]
+fn sheet_centre_arc_with_a_radius_says_where_it_ends() {
+    for (end, warns) in [([0, 20], false), ([0, 10], true)] {
+        let (mut s, drawing, sketch, _) = sheet_editor();
+        let out = run(
+            &mut s,
+            "sketch.draw.dimensioned",
+            json!({
+                "command": "sketch.arc.center_point", "params": {"center": [0, 0], "start": [10, 0], "end": end, "connect": false},
+                "dimensions": {"radius": 20}
+            }),
+        );
+        let arc = out["curves"][0].as_str().unwrap();
+        let drawn = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+        let at = drawn.point(drawn.resolve_point(&format!("{arc}.end")).unwrap()).unwrap();
+        for (told, is) in [(&out["end"][0], at.x), (&out["end"][1], at.y)] {
+            assert!((told.as_f64().unwrap() - is).abs() < 1e-6, "{end:?}: {out}");
+        }
+        assert_eq!(out.get("warnings").is_some(), warns, "{end:?}: {out}");
+    }
+}
+
 /// Wrong target and unadmitted record families never borrow active model geometry.
 #[test]
 fn sheet_batch_modify_refuses_foreign_owner_and_unpersisted_families_atomically() {
