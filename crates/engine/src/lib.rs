@@ -82,6 +82,7 @@ pub mod title_block_text;
 pub mod usage;
 pub mod view;
 mod view_context;
+pub mod view_pmi;
 pub mod weld_beads;
 
 use solidcraft_geom::prelude::*;

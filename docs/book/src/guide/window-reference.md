@@ -143,6 +143,22 @@ or Canvases folder to show every body, sketch or canvas in it, or to hide them a
 show; **Show All Bodies** / **Hide All Bodies**, **Show All Sketches** / **Hide All Sketches** and
 **Show All Canvases** / **Hide All Canvases** in the folder's menu do the same.
 
+### Named views
+
+**New Named View**, in the menu of the Named Views folder, keeps the camera under a name. Double-click a
+view to go back to it.
+
+A view can also keep which PMI it shows: the dimensions, feature control frames and datums on the
+model's annotation planes. Show and hide them as you want to see them, using the eyes in the
+Annotations folder, then right-click the view and tick **Include PMI**. Restoring the view shows
+these items again and hides the other PMI, in one undo step. **Update to Current View** takes the
+camera and the PMI that show now.
+
+A view only points at its PMI. Two views can show the same dimension, a change to it shows in both,
+and deleting a view deletes no PMI. Notes, weld symbols and sections are not part of it. To show
+everything of a kind again, use **Show Dimensions**, **Show Frames** or **Show Datums** in the menu of the
+Annotations folder.
+
 ### Opening and closing rows
 
 Right-click the design or a component and choose

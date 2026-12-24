@@ -1393,7 +1393,7 @@ fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
     h.frames(3);
     assert!(crate::scenario::handle_at("row:Annotations").is_none(), "no annotations, no folder");
     let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
-    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap()["id"].clone();
     h.frames(3);
     assert!(crate::scenario::handle_at("row:Annotations").is_some(), "{:?}", crate::browser::drawn_rows());
     assert!(crate::scenario::handle_at("row:Front").is_some());
@@ -1407,6 +1407,26 @@ fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
     click(&mut h, "eye:Annotations");
     assert!(h.app.session.folder_hidden("c0/annotations"));
     assert!(!h.app.session.doc.annotations.planes[0].hidden, "the folder's eye leaves each plane's own");
+    click(&mut h, "eye:Annotations");
+
+    // A datum and a dimension can be hidden one by one, as restoring a named view does (#36554).
+    h.app.run("view.apply", json!({"view": "front"})).unwrap();
+    h.app.follow_view_request(false);
+    let links = h.app.run("sketch.project", json!({"sketch": plane, "refs": [{"edge": [40, 0, 0], "body": "Box"}]})).unwrap();
+    let line = links["links"][0]["curves"][0].clone();
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": [line], "text_at": [40, -20]})).unwrap();
+    h.frames(3);
+    let dimensions = || crate::dim_view::model_drawn().into_iter().map(|(plane, id, _)| (plane, id)).collect::<Vec<_>>();
+    let drawn = dimensions();
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:[A]");
+    assert_eq!(h.app.session.visibility.hidden_folders, [format!("c0/annotations/datums/{datum}")]);
+    assert_eq!((h.app.session.undo.len(), dimensions()), (steps + 1, drawn.clone()), "the datum's own eye, one undo step");
+    let key = format!("c0/annotations/dimensions/{plane}/{}", drawn[0].1);
+    h.app.run("browser.visibility", json!({"tree_folders": [key], "visible": false})).unwrap();
+    h.frames(3);
+    assert!(dimensions().is_empty(), "the dimension is left out of the view");
 }
 
 /// A double-click on an annotation plane's row enters Annotate mode on it, and its row reads
