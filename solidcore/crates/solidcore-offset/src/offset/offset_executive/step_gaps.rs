@@ -716,9 +716,25 @@ fn raise_is_clear(
 /// definition rather than exact. A bound taken through that net (`NetSurface::of_exact` when
 /// the offset is exact) does not hold the net's gap to the definition, so a trim or a seam is
 /// not sized through it.
+///
+/// The bound is worked out on evaluation copies, and those of a swept wall or of a corner's patch
+/// are plain nets that only remember they were fitted (`Surface::net_is_fitted`), so the bound
+/// would take them for exact. A blend that is evaluated by its definition
+/// ([`SurfaceKind::ProceduralBlend`]) stays one in its copy and has no exact net there: its offset
+/// is bounded from the definition itself (`NetSurface::of_definition_offset`, #20432), or not at
+/// all, so the fit of its net does not count here. A plain net that keeps a blend's definition
+/// beside it is a net, and refused where it is fitted.
+///
+/// Pinned by `no_bridge_is_taken_through_a_fitted_base`,
+/// `a_bridge_on_a_blends_offset_is_bounded_by_its_definition` and
+/// `a_coiled_rounded_square_with_a_chamfered_rim_shells_three_millimetres` (solidcore-ops), which
+/// is refused at a gap on its chamfer's offset where the chamfer counts as fitted.
 pub(super) fn fitted_base(s: &Surface) -> bool {
     match s.kind() {
-        SurfaceKind::OffsetSurface(off) => off.base_surface().net_is_fitted(),
+        SurfaceKind::OffsetSurface(off) => {
+            let base = off.base_surface();
+            !matches!(base.kind(), SurfaceKind::ProceduralBlend(_)) && base.net_is_fitted()
+        }
         _ => false,
     }
 }
@@ -7370,6 +7386,57 @@ mod tests {
         };
         assert!(taken(&bare), "through an exact net");
         assert!(!taken(&swept), "through a fitted net");
+    }
+
+    /// (#20432, #34749) A blend evaluated by its definition has a fitted net too, but its offset is
+    /// never bounded through it: a straight line along a round's offset is proved on it, from the
+    /// round itself or an evaluation copy, which is still the round. The same round's net alone,
+    /// marked as fitted, is refused, and so is its evaluation copy, which has no definition left;
+    /// unmarked, it is taken, so the mark alone refuses it.
+    #[test]
+    fn a_bridge_on_a_blends_offset_is_bounded_by_its_definition() {
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::procedural_sweep::ProceduralSweep;
+        let (k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        assert!(round.bound() > 0.0);
+        let bare = Surface::from(round.net().copy());
+        let round = Surface::from(round);
+        let copy = round.clone_for_evaluation().unwrap();
+        for s in [&round, &copy] {
+            assert!(matches!(s.kind(), SurfaceKind::ProceduralBlend(_)) && s.net_is_fitted());
+        }
+        let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let line = |a, b| BSplineCurve::create_line_segment(3, a, b).unwrap();
+        // (any sweep: only the mark it leaves on the net counts here)
+        let (sweep, _) = ProceduralSweep::create_path_exact(
+            &line(at(0.0, 0.0, 0.0), at(0.0, 0.0, 4.0)),
+            &line(at(0.0, 0.0, 0.0), at(0.0, 4.0, 0.0)),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let mut marked = bare.clone();
+        marked.set_sweep_definition(sweep);
+        let marked_copy = marked.clone_for_evaluation().unwrap();
+        for s in [&marked, &marked_copy] {
+            assert!(matches!(s.kind(), SurfaceKind::BSpline(_)) && s.net_is_fitted());
+        }
+        assert!(!bare.net_is_fitted());
+        let taken = |base: &Surface| {
+            let s = Surface::from(OffsetSurface::new(&k, 0.5, base.clone(), true, 0).unwrap());
+            let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let on = |u: f64| s.evaluate_point(&k, domain.evaluate(u, 0.4)).unwrap();
+            let (a, b) = (on(0.3), on(0.6));
+            // a line of the round's cylinder (radius 2 about (x, 2, 2)), moved by 0.5
+            let axis = det::hypot(a.y - 2.0, a.z - 2.0);
+            assert!(((axis - 2.0).abs() - 0.5).abs() < 1.0e-9, "{a:?}");
+            assert!(det::hypot(a.y - b.y, a.z - b.z) < 1.0e-9 && (a.x - b.x).abs() > 1.0);
+            chord_on_surface(&k, &s, &domain, &line(a, b), 1.0e-5, true).unwrap()
+        };
+        assert!(taken(&round), "a round by its definition");
+        assert!(taken(&copy), "its evaluation copy");
+        assert!(taken(&bare), "its net, taken for exact");
+        assert!(!taken(&marked), "a fitted net");
+        assert!(!taken(&marked_copy), "a fitted net's evaluation copy");
     }
 
     /// Review r4674266697: of a plane's sections through both ends, one held by the plane
