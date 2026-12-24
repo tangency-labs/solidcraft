@@ -4,7 +4,6 @@
 //! is solidcore's (`geom::affine_fit`, `geom::form_pipe::sweep`) operation for operation, and
 //! those modules call these, so the two give the same bits.
 
-use crate::det;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub};
 
 /// A direction whose length is not above this has no direction for [`frame`].
@@ -194,7 +193,8 @@ pub fn minimal_frames(
     if closed {
         let arrived = transport(up, previous, start).map_err(FramesRefused::Transport)?;
         let first_up = out.first().ok_or(FramesRefused::Empty)?[0];
-        let correction = det::atan2(dot(start, cross(arrived, first_up)), dot(arrived, first_up));
+        let correction =
+            crate::det::atan2(dot(start, cross(arrived, first_up)), dot(arrived, first_up));
         let (first, last) = points
             .first()
             .zip(points.last())
@@ -214,7 +214,10 @@ pub fn minimal_frames(
             walked += distance;
             let angle = correction * walked / total;
             let [u, v, tangent] = *frame;
-            let up = add(scaled(u, det::cos(angle)), scaled(v, det::sin(angle)));
+            let up = add(
+                scaled(u, crate::det::cos(angle)),
+                scaled(v, crate::det::sin(angle)),
+            );
             *frame = [up, cross(tangent, up), tangent];
         }
     }
@@ -504,7 +507,7 @@ mod tests {
         let mut worst = 0.0_f64;
         for i in 0..200 {
             let eps = 1.5e-5 + f64::from(i) * 1.3e-7;
-            let b = unit([det::sin(eps), 0.0, -det::cos(eps)]).unwrap();
+            let b = unit([crate::det::sin(eps), 0.0, -crate::det::cos(eps)]).unwrap();
             assert!(dot([0.0, 0.0, 1.0], b) >= -1.0 + 1e-10, "{eps}");
             let carried = transport(u, [0.0, 0.0, 1.0], b).unwrap();
             let expected = unit([s * b[2], s, -s * b[0]]).unwrap();
