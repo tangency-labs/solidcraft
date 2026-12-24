@@ -364,7 +364,9 @@ mod tests {
         let weights: Vec<f64> = (0..=100)
             .map(|i| held.at(f64::from(i) / 100.0).unwrap()[0][0][3])
             .collect();
-        assert!(weights.windows(2).all(|w| w[0] <= w[1]), "{weights:?}");
+        // between the two equal weights they are 1 to rounding
+        let rising = weights.windows(2).all(|w| w[0] <= w[1] + 1e-12);
+        assert!(rising, "{weights:?}");
     }
 
     /// A weight far below its neighbour's is still there at its own section.
