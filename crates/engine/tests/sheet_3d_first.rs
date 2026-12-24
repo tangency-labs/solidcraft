@@ -36,7 +36,8 @@ fn base(s: &mut Session, points: &[[f64; 2]]) {
 
 /// The separate solids of the design, whichever bodies hold them.
 fn parts(s: &Session) -> Vec<Body> {
-    let lumps = s.model.state().bodies.iter().flat_map(|b| b.body.lumps().unwrap_or_else(|e| panic!("{}: {e}", b.name)));
+    let state = s.model.state();
+    let lumps = state.bodies.iter().flat_map(|b| b.body.lumps().unwrap_or_else(|e| panic!("{}: {e}", b.name)));
     lumps.filter(|b| b.material_region_count() > 0).collect()
 }
 
@@ -252,7 +253,8 @@ fn check_3_perforation_stays_on_its_panel_and_moves_past_a_bend_by_the_bends_len
         let same = |h: &[f64; 3], g: &[f64; 3]| (0..3).all(|i| (h[i] - g[i]).abs() <= 1e-9);
         p.iter().filter(|h| !q.iter().any(|g| same(h, g))).copied().collect()
     };
-    assert_eq!([missing(&plate, &plate_after), missing(&plate_after, &plate)], [vec![], vec![]], "the plate holds the pattern, so its holes stay");
+    let moved = [missing(&plate, &plate_after), missing(&plate_after, &plate)].concat();
+    assert_eq!(moved, Vec::<[f64; 3]>::new(), "the plate holds the pattern, so its holes stay");
     // The wall hangs down from the plate, so its holes move up, toward the bend. A row may pass into the bend at
     // the top or come in at the bottom, so the two are compared over the heights both have holes at.
     let moved: Vec<[f64; 3]> = wall.iter().map(|[x, y, z]| [*x, *y, z + FRAC_PI_2 * 2.0 * 0.25]).collect();
@@ -262,7 +264,8 @@ fn check_3_perforation_stays_on_its_panel_and_moves_past_a_bend_by_the_bends_len
     let both = |h: &[[f64; 3]]| -> Vec<[f64; 3]> { h.iter().filter(|[.., z]| (low..=high).contains(z)).copied().collect() };
     let (moved, after) = (both(&moved), both(&wall_after));
     assert!(moved.len() > 10, "rows of the wall at both: {}", moved.len());
-    assert_eq!([missing(&moved, &after), missing(&after, &moved)], [vec![], vec![]], "the holes past the bend move by the change in its length");
+    let apart = [missing(&moved, &after), missing(&after, &moved)].concat();
+    assert_eq!(apart, Vec::<[f64; 3]>::new(), "the holes past the bend move by the change in its length");
 }
 
 /// Check 4. A flat wall 60 wide and an arc over it, `rise` high, both 100 long, ripped along both edges they
