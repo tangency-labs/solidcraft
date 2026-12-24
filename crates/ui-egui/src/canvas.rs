@@ -569,6 +569,15 @@ fn stored_plane(d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 /// edge (#20233) alone places the plane: the axis, so the angle box stands beside it.
 fn anchor_item(app: &SolveApp, d: &Dialog) -> Option<Sel> {
     let items = &d.inputs.first()?.items;
+    // With groups the handle sits on the active group's edges, and edits its radius (#30473).
+    let grouped: Vec<Sel>;
+    let items = if d.fillet_groups.on() && matches!(d.kind, Kind::Fillet { chamfer: false, .. }) {
+        let groups = &d.fillet_groups;
+        grouped = items.iter().filter(|x| groups.group_of(x) == Some(groups.active())).cloned().collect();
+        &grouped
+    } else {
+        items
+    };
     let first = match items.first() {
         Some(first) => first.clone(),
         None if matches!(d.kind, Kind::AnglePlane { .. }) => d.inputs.get(1)?.items.first()?.clone(),
@@ -3563,8 +3572,15 @@ fn one_size_blend(d: &Dialog) -> bool {
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
 /// that fits, once a preview of the same picks and options was refused with it (#18722). A typed
 /// size is not limited: the window then names the size that fits and offers it.
-fn blend_drag_cap(app: &SolveApp, d: &Dialog) -> Option<f64> {
-    one_size_blend(d).then(|| app.preview.largest_fit()).flatten().and_then(solidcraft_engine::kernel::BlendFit::length_mm)
+pub(crate) fn blend_drag_cap(app: &SolveApp, d: &Dialog) -> Option<f64> {
+    let cap = one_size_blend(d).then(|| app.preview.largest_fit()).flatten().and_then(solidcraft_engine::kernel::BlendFit::length_mm)?;
+    // With groups the refusal is about one group's edge: only that group's radius is capped.
+    // Where it cannot be told which group that is, none is held to it.
+    if d.fillet_groups.on() {
+        let group = crate::dialogs_fillet_groups::refused_group(d, &app.session, app.preview.error.as_deref().unwrap_or_default(), Some(cap))?;
+        return (group == d.fillet_groups.active()).then_some(cap);
+    }
+    Some(cap)
 }
 
 /// While the arrow `arrow` is dragged, notes the value it writes (under `left`). Afterwards, a

@@ -101,6 +101,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
             *focused = response.has_focus();
+            if let Some(field) = kit::last_value_field(ui.ctx()) {
+                crate::dialogs_fillet_groups::note_field(ui.ctx(), id, field);
+            }
             return entered;
         }
         Accessory::HoleChoices { label, selected, options, preview } => {

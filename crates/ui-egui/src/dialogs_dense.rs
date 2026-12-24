@@ -1055,6 +1055,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
+    let mut group_asked = None;
     match &mut d.kind {
         Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
@@ -1398,7 +1399,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             let mut between = d.extra.contains_key("between_faces");
             let two_faces = matches!(selection::items(&d.inputs, 0), [Sel::Face { .. }, Sel::Face { .. }]);
-            if !*chamfer && fillet_type(&d.extra) != FULL_ROUND && (between || two_faces) {
+            if !*chamfer && !d.fillet_groups.on() && fillet_type(&d.extra) != FULL_ROUND && (between || two_faces) {
                 render(host, [Field::toggle("between_faces", "ui.fillet_between_faces", &mut between).with_help(tr!("ui.fillet_between_faces_tip"))]);
                 if between {
                     d.extra.insert("between_faces".into(), json!(true));
@@ -1407,13 +1408,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 }
             }
             let mut rtype = fillet_type(&d.extra);
+            // Edges in groups at their own radii take a constant round and nothing else (#30473).
+            let group_on = d.fillet_groups.on();
             if !*chamfer {
                 let previous = rtype;
                 // The Type row lists the section types; how a constant round meets its faces,
                 // tangent (the circular round) or curvature continuous, is the Continuity row's.
                 let labels = FILLET_SHOWN_TYPES.map(|k| fillet_choices().nth(k).map_or("Constant radius", |(label, _)| label));
                 let mut shown = shown_fillet_type(rtype);
-                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
+                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip")).enabled(!group_on)]);
                 let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
                 if picked != shown_type_index(rtype) {
                     rtype = picked;
@@ -1423,7 +1426,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     let note = tr!("ui.fillet_continuity_curvature_note");
                     let levels = fillet_levels(level);
                     let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
+                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
+                        render(host, [field.enabled(!group_on)])
+                    });
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if previous != rtype {
@@ -1452,13 +1457,19 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             };
             if full_round {
                 render(host, [Field::hint("full_round_order", tr!("ui.fillet_full_round_tip"))]);
-            } else {
+            } else if !group_on {
                 enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+            }
+            if !*chamfer {
+                let blocked = crate::dialogs_fillet_groups::blocker_of(&d.extra, &d.inputs);
+                let (entered, asked) = crate::dialogs_fillet_groups::rows(&app.session, host, &mut d.fillet_groups, radius, blocked);
+                enter |= entered;
+                group_asked = Some(asked);
             }
             // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
             // the canvas box follow.
             let mut editing = host.value_has_focus().then_some(0usize);
-            if !*chamfer && rtype == 0 {
+            if !*chamfer && rtype == 0 && !group_on {
                 fillet_fit_rows(app, host, &mut d.extra);
                 if !between {
                     enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
@@ -1493,11 +1504,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut sheet_corners = d.sheet_corners && !full_round && !between;
             let mut options = Vec::new();
             if !full_round && !between {
-                options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")));
+                options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).enabled(!group_on).with_help(tr!("ui.fillet_options_tip")));
                 if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
-                    options.push(
-                        Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).with_help(tr!("ui.sheet_panel_corners_tip")),
-                    );
+                    let corners = Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).enabled(!group_on);
+                    options.push(corners.with_help(tr!("ui.sheet_panel_corners_tip")));
                 }
             }
             if !*chamfer && !full_round {
@@ -1670,6 +1680,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, host),
+    }
+    if let Some(asked) = group_asked {
+        crate::dialogs_fillet_groups::finish(d, &app.session, asked);
     }
     reverse_row(d, host);
     fixed_plane_rows(app, d, host);
