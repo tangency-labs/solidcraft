@@ -138,7 +138,7 @@ pub(super) fn heal(body: &Body, faces: &[usize]) -> Result<Closed> {
     let healed = gap.build(&plan)?;
     match checked_locally(body, &healed) {
         Ok(None) => Ok(Closed::Healed(Box::new(healed))),
-        Err(e) if stopped() => Err(e),
+        Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => Err(e),
         Ok(Some(_)) | Err(_) => Ok(Closed::Not),
     }
 }

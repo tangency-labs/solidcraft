@@ -180,7 +180,8 @@ impl RoundWall {
         if radius.is_nan() || radius <= tol {
             return None;
         }
-        if n.cross(axis).length() * radius * (1.0 + self.slope.abs()) <= 0.1 * tol {
+        // the rim's far side is a diameter from `start`, where the circle meets the plane
+        if 2.0 * n.cross(axis).length() * radius * (1.0 + self.slope.abs()) <= 0.1 * tol {
             let at = self.angle(start)?;
             let sweep = if whole { TAU } else { sweep };
             let forward = turn > 0.0;

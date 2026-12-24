@@ -781,7 +781,7 @@ fn cut_by_closing_plane(body: &Body, faces: &[usize], refused: KernelError) -> R
         Ok(Closed::Healed(healed)) => Ok(healed.inherit_split_lines(&[body])),
         // An open gap's refusal names the faces to add.
         Ok(Closed::Refused(why)) if !refused.to_string().contains(OPEN_GAP) => Err(why),
-        Err(e) if stopped() => Err(e),
+        Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => Err(e),
         Ok(Closed::Refused(_) | Closed::Not) | Err(_) => Err(refused),
     }
 }
