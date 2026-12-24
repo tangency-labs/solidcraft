@@ -37,7 +37,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
 use crate::geom::context::Context;
@@ -176,6 +176,79 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
+    crossings: AddedCrossings,
+}
+
+/// The crossings of a plane that a curve's solve left out and that are read from the curve's
+/// control points instead (`surface::surface::plane_crossings`, not upstream,
+/// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
+/// they added any. An operation whose result is refused with them is done again without. A clone
+/// notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct AddedCrossings {
+    left_out: bool,
+    added: Arc<AtomicBool>,
+    dips: Arc<Mutex<Vec<Dip>>>,
+}
+
+/// A place where a curve of one body that goes through a plane of the other, by a crossing that was
+/// added, is farthest from that plane between two crossings: the pieces of the bodies there are to
+/// lie on the side it is on ([`AddedCrossings::dips`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dip {
+    /// The point of the curve.
+    pub at: [f64; 3],
+    /// How many times the tolerance of the solve it is away from the plane.
+    pub tolerances: f64,
+}
+
+impl AddedCrossings {
+    /// Such crossings stay left out, as the solve left them.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// As these, with a record of its own.
+    #[must_use]
+    pub fn watched(&self) -> Self {
+        Self {
+            left_out: self.left_out,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that some crossing was added.
+    pub fn note(&self) {
+        self.added.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes where the curves a crossing was added to are farthest from the plane.
+    pub fn note_dips(&self, dips: &[Dip]) {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(dips);
+    }
+
+    /// Where the curves a crossing was added to are farthest from the plane, between each two of
+    /// their crossings.
+    #[must_use]
+    pub fn dips(&self) -> Vec<Dip> {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl ContactReadings {
@@ -191,6 +264,26 @@ impl ContactReadings {
             reading,
             ..Self::default()
         }
+    }
+
+    /// These readings, adding crossings as `crossings` says and noting them there.
+    #[must_use]
+    pub fn with_crossings(self, crossings: &AddedCrossings) -> Self {
+        Self {
+            crossings: crossings.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the crossings a curve's solve left out.
+    #[must_use]
+    pub const fn crossings(&self) -> &AddedCrossings {
+        &self.crossings
+    }
+
+    /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
+    pub(crate) const fn adds_crossings(&self) -> bool {
+        !self.crossings.left_out
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.

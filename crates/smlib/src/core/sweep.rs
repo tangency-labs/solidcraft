@@ -1017,7 +1017,7 @@ fn screw_call<T>(
     law: Option<&[(f64, f64)]>,
     tolerance: f64,
     join_spline_walls: bool,
-    run: impl FnOnce(&[solidcore_ops::sweep::Curve], &solidcore_ops::sweep::ScrewSweepOptions<'_>) -> solidcore_ops::Result<T>,
+    run: impl Fn(&[solidcore_ops::sweep::Curve], &solidcore_ops::sweep::ScrewSweepOptions<'_>) -> solidcore_ops::Result<T>,
 ) -> Result<T> {
     if !screw_ok(origin, pitch, turns, tolerance) {
         return Err(Error::Argument);
