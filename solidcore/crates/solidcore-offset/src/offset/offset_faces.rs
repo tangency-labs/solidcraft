@@ -4134,16 +4134,18 @@ impl OffsetFacesExecutive {
         } else {
             Vec::new()
         };
-        let blend = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<PutBack> {
+        let once = |k: &mut Kernel, b: &mut Brep, keep: bool, past_gaps: bool| -> Result<PutBack> {
             let mut session = FilletSession::new(k, b)?;
             let status = session
                 .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
                 .and_then(|()| {
                     session.set_keep_features_in_fills(keep);
+                    session.set_run_on_past_gaps(past_gaps);
                     session.do_fillet(k)
                 });
             let info = session.error_info();
             let (code, comment) = (info.code, info.comment.clone());
+            let crossed_gap = session.crossed_gap();
             drop(session);
             if status.is_ok() {
                 stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
@@ -4153,7 +4155,36 @@ impl OffsetFacesExecutive {
                 code,
                 comment,
                 lost: None,
+                crossed_gap,
             })
+        };
+        // (not in the fork, tangency-labs/solidcraft#37597) Where the blends end at a groove the
+        // move opened across them and do not go back so, they run on past it.
+        let blend = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<PutBack> {
+            let whole = |b: &Brep, made: &PutBack| -> Result<bool> {
+                Ok(made.status.is_ok()
+                    && (!closed || crate::topology::brep::p2::is_closed_manifold(b)?))
+            };
+            let before = b.snapshot()?;
+            let first = once(k, b, keep, false)?;
+            if !first.crossed_gap
+                || matches!(&first.status, Err(e) if e.is_unported_or_cancelled())
+                || whole(b, &first)?
+            {
+                return Ok(first);
+            }
+            let after = std::mem::take(b);
+            b.restore(before);
+            match once(k, b, keep, true) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(PutBack { status: Err(e), .. }) if e.is_unported_or_cancelled() => {
+                    return Err(e)
+                }
+                Ok(made) if whole(b, &made)? => return Ok(made),
+                _ => {}
+            }
+            *b = after;
+            Ok(first)
         };
         let made = if watched.is_empty() && !open {
             blend(k, b, false)?
@@ -4165,6 +4196,7 @@ impl OffsetFacesExecutive {
             code,
             comment,
             lost,
+            crossed_gap: _,
         } = made;
         if let Some((what, at)) = lost {
             return Err(self.refuse(
@@ -4229,6 +4261,9 @@ struct PutBack {
     comment: String,
     /// The pin or hole the blends took out ("boss" or "hole", the middle of its rim).
     lost: Option<(&'static str, crate::math::Point3)>,
+    /// A blend ends at, or runs on past, a gap in one of its faces
+    /// ([`FilletSession::crossed_gap`]).
+    crossed_gap: bool,
 }
 
 /// (not in the fork) The followed blends put back on `b` by `blend` with none of `watched`
