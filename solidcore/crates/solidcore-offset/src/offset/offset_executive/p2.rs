@@ -2520,11 +2520,12 @@ impl OffsetExecutive {
             // cpp:965: the stitch status is only asserted. (Not upstream) the merged offset of
             // a sheet with a rim that is thickened is stitched once and not widened
             // ([`stitch_merged_offset`]); every other one is stitched as upstream's.
-            if self.create_offset_solid() && has_rim(original)? {
-                stitch_merged_offset(kernel, &mut result, false)?;
+            let stitched = if self.create_offset_solid() && has_rim(original)? {
+                stitch_merged_offset(kernel, &mut result, false)
             } else {
-                crate::error::ignore_status(stitch::stitch_into_solid(kernel, &mut result))?;
-            }
+                stitch::stitch_into_solid(kernel, &mut result).map(|_| ())
+            };
+            crate::error::ignore_status(stitched)?;
             // (not upstream, solidcraft#33641) a rounded inset keeps the regions that are
             // cavity, as the extended one does (WR-667): where an edge's tube or a face's
             // offset crosses the planes' offsets beyond a corner of the body (a hole's offset
