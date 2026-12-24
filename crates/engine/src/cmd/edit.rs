@@ -5845,6 +5845,28 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("tolerance").or_insert_with(|| json!(tolerance));
     }
+    // The Ruled Surface window has no input for the handles of the far edge: an edit that names
+    // none keeps them while the strip hangs off the same edges. There is a list of them for each
+    // edge, so on other edges they would shape another curve: that edit is refused, not made
+    // without them.
+    if let FeatureKind::SurfaceRuled { far, .. } = &old.kind
+        && !far.is_empty()
+        && cid == "surface.ruled"
+        && params.get("far").is_none()
+    {
+        if !super::surface::ruled_on_same_edges(s, &old, &params) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{} has handles on its far edge, which fit only the edges it was made on: make a new Ruled Surface for other edges, or give `far` for them (`null` for no handles)",
+                    old.name
+                ),
+            ));
+        }
+        if let Some(parameters) = params.as_object_mut() {
+            parameters.insert("far".into(), json!(far));
+        }
+    }
     // The Unfold window has no input for the fixed point: an edit that names none keeps it while
     // the body is the same. `fixed: null` takes it away.
     if let FeatureKind::SheetUnfold { body, refold: false, fixed: Some(fixed) } = &old.kind

@@ -1365,6 +1365,39 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, pick_frame(s, kind))
 }
 
+/// Whether `params` hang the ruled strip `old` off the edges it has: the same body, and its picks,
+/// in order, on the same edges, wherever along them they are.
+pub(super) fn ruled_on_same_edges(s: &Session, old: &solidcraft_doc::Feature, params: &Value) -> bool {
+    let FeatureKind::SurfaceRuled { body, edges, shown_pick, .. } = &old.kind else { return false };
+    if str_(params, "body") != Some(&**body) {
+        return false;
+    }
+    let was: Vec<cad_values::Vec3> = edges.iter().map(|p| p.0).collect();
+    let picks: Vec<cad_values::Vec3> = params.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    if picks == was {
+        return true;
+    }
+    let state = s.model.state_before(old.id);
+    let Some(source) = state.body(body) else { return false };
+    // A pick is where the body is shown from the strip's component; one of a strip saved before
+    // that (`shown_pick`) is where the body is modelled.
+    let component = s.placed_document().component_transform(old.component);
+    let frames = s.body_frames();
+    let from_shown = frames
+        .iter()
+        .find(|(_, own, _)| own == &**body)
+        .and_then(|(_, _, m)| solidcraft_doc::mat_inverse(m))
+        .map_or(solidcraft_doc::IDENTITY, |inverse| solidcraft_doc::mat_mul(&inverse, &component));
+    let on = |points: &[cad_values::Vec3], frame: &solidcraft_doc::Mat| -> Option<Vec<usize>> {
+        points
+            .iter()
+            .map(|p| solidcraft_kernel::comb_edge_near(&source.body, solidcraft_doc::apply_point(frame, *p)).ok().flatten().map(|(_, edge)| edge))
+            .collect()
+    };
+    let had = on(&was, if *shown_pick { &from_shown } else { &solidcraft_doc::IDENTITY });
+    had.is_some() && had == on(&picks, &from_shown)
+}
+
 /// `names` with the names of another placement of the active component's bodies (`Sheet (Part:2)`,
 /// a copy of the part) as the bodies' own names. A feature of that component makes its result in
 /// it, so every placement shows the result where it shows the bodies. The names stay as given,

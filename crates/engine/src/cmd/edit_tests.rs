@@ -6789,6 +6789,67 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
 }
 
 #[test]
+fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
+    // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to
+    // (0, 2, 25). The strip on it has two handles on its far edge, 6 mm behind the sheet.
+    let mut s = Session::default();
+    for (plane, name, points) in [("XY", "S1", json!([[0, 0], [8, 6], [22, 3], [32, 0]])), ("Up", "S2", json!([[0, 2], [9, 9], [21, 6], [32, 3]]))] {
+        if plane == "Up" {
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Up"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
+    let handles = json!([[[8, -6, 8], [8, -6, 17]]]);
+    let (left, right) = (json!([0, 1, 12.5]), json!([32, 1.5, 12.5]));
+    let strip = json!({"body": "Skin", "edges": [left], "distance": 4, "mode": "normal"});
+    let mut shaped = strip.clone();
+    shaped["far"] = handles.clone();
+    shaped["body_name"] = json!("Strip");
+    shaped["name"] = json!("Strip1");
+    let id = run(&mut s, "surface.ruled", shaped)["feature"].as_u64().unwrap();
+    let area = |s: &Session| s.world_state().unwrap().body("Strip").unwrap().measure().unwrap().area;
+    let far = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::SurfaceRuled { far, .. } => json!(far),
+        other => panic!("{other:?}"),
+    };
+    let made = area(&s);
+    let edit = |s: &mut Session, params: &Value| {
+        s.execute("timeline.redefine", &json!({"feature": "Strip1", "command": "surface.ruled", "params": params})).map_err(|e| e.to_string())
+    };
+
+    // As the window sends it, picked where it was and elsewhere along the same edge.
+    let mut elsewhere = strip.clone();
+    elsewhere["edges"] = json!([[0, 0.4, 5]]);
+    for params in [&strip, &elsewhere] {
+        edit(&mut s, params).unwrap();
+        assert_eq!(far(&s), handles, "{params}");
+        assert!((area(&s) - made).abs() < 1e-6, "{params}: {made} mm² became {}", area(&s));
+    }
+    let mut wider = strip.clone();
+    wider["distance"] = json!(6);
+    edit(&mut s, &wider).unwrap();
+    assert_eq!(far(&s), handles, "a new distance keeps them");
+    edit(&mut s, &strip).unwrap();
+
+    // On another edge they fit nothing: refused, and the strip is as it was.
+    let mut other = strip.clone();
+    other["edges"] = json!([right]);
+    let refused = edit(&mut s, &other).unwrap_err();
+    assert!(refused.contains("handles on its far edge"), "{refused}");
+    assert!((area(&s) - made).abs() < 1e-6);
+    // `null` takes them away: the far edge is the default one, and the strip much smaller.
+    let mut plain = strip.clone();
+    plain["far"] = Value::Null;
+    edit(&mut s, &plain).unwrap();
+    assert_eq!(far(&s), json!([]));
+    assert!(area(&s) < made - 50.0, "{} mm² without the handles, {made} mm² with them", area(&s));
+}
+
+#[test]
 fn redefining_an_extrude_keeps_what_its_window_has_no_control_for() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
