@@ -828,6 +828,10 @@ pub fn remove_extending_neighbours_capping_round_ends(
     remove_extended_feature_capped(body, order, faces, false, distance, &caps)
 }
 
+/// One try of [`remove_extending_neighbours_retrying`], by its place in their order: the healed
+/// body and its history, or `None` where that try does not close the loop.
+pub type ExtensionTry<'a> = dyn Fn(&usize) -> Option<(Body, History)> + Sync + 'a;
+
 /// [`remove_extending_neighbours`], and where solidcore's own distance leaves the patch open
 /// (a long round's loop extends a curved neighbour round past where it meets the others),
 /// [`remove_extending_neighbours_by`] a quarter, a sixteenth and a sixty-fourth of the body's
@@ -838,38 +842,62 @@ pub fn remove_extending_neighbours_capping_round_ends(
 /// try that fails is followed by a shorter one, one that does not close ends the search. `None`
 /// where no try closes the loop; a try that fails is passed over like one that does not close.
 ///
+/// The four tries without caps share nothing (each edits a copy of `body`), so `first` makes
+/// them: given their places in that order and the try itself, it answers with what the first
+/// place that closes the loop gives, made in turn (`places.iter().find_map(attempt)`) or beside
+/// each other.
+///
 /// # Errors
 /// [`Error::Cancelled`] when the work is cancelled; the error of the body's box.
 pub fn remove_extending_neighbours_retrying(
     body: &Body,
     order: &Order,
     faces: &[usize],
+    first: impl FnOnce(&[usize], &ExtensionTry<'_>) -> Option<(Body, History)>,
 ) -> Result<Option<(Body, History)>> {
     let passed_over = |e: Error| match e {
         Error::Cancelled => Err(e),
         _ if crate::cancel::is_cancelled() => Err(Error::Cancelled),
-        _ => Ok(None),
+        _ => Ok(()),
     };
-    if let Some(removed) = remove_extending_neighbours(body, order, faces).or_else(passed_over)? {
+    // (the box read once, by the first try that needs it)
+    let shorter: std::sync::OnceLock<Result<[f64; 3]>> = std::sync::OnceLock::new();
+    let shorter = || {
+        shorter
+            .get_or_init(|| {
+                read_body("remove_extending_neighbours_retrying", body, |k, b| {
+                    solidcore::blend::feature_executive::shorter_ext_dists(k, b)
+                })
+            })
+            .clone()
+    };
+    let attempt = |&place: &usize| {
+        let removed = match place.checked_sub(1) {
+            None => remove_extending_neighbours(body, order, faces),
+            Some(i) => match shorter() {
+                Ok(distances) => {
+                    let d = *distances.get(i)?;
+                    remove_extending_neighbours_by(body, order, faces, d)
+                }
+                Err(_) => return None,
+            },
+        };
+        removed.ok().flatten()
+    };
+    if let Some(removed) = first(&[0, 1, 2, 3], &attempt) {
         return Ok(Some(removed));
     }
-    let shorter = read_body("remove_extending_neighbours_retrying", body, |k, b| {
-        solidcore::blend::feature_executive::shorter_ext_dists(k, b)
-    })?;
-    for d in shorter {
-        if let Some(removed) =
-            remove_extending_neighbours_by(body, order, faces, d).or_else(passed_over)?
-        {
-            return Ok(Some(removed));
-        }
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
     }
+    let shorter = shorter()?;
     for d in [None].into_iter().chain(shorter.map(Some)) {
         match remove_extending_neighbours_capping_round_ends(body, order, faces, d) {
             Ok(Some(removed)) => return Ok(Some(removed)),
             // no round end to cap, or capped it does not close: a shorter distance changes
             // neither
             Ok(None) => return Ok(None),
-            Err(e) => passed_over(e).map(drop)?,
+            Err(e) => passed_over(e)?,
         }
     }
     Ok(None)
