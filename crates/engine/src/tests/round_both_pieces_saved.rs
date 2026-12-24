@@ -1,4 +1,5 @@
-//! A round that ran on over a piece of the edge nobody picked, in a design saved by 0.69.0.
+//! Rounds along an edge a hole parts in two, or almost does: designs saved by 0.69.0, and the hole
+//! just clear of the edge.
 
 use super::*;
 
@@ -49,4 +50,22 @@ fn a_round_that_filled_a_nicking_hole_in_0_69_0_keeps_it_when_rebuilt() {
     assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
     assert!((volume(&mut s) - 39945.7276).abs() < 1e-3, "rebuilt with the hole: {}", volume(&mut s));
+}
+
+/// The same part with the hole's axis 1.002 from the wall, so 0.002 clear of it: the foot is one
+/// edge, and the round runs over the hole's mouth and keeps the hole open, as in 0.70.0.
+///
+/// By hand, as above but with no nick and radius `r`: 39900, less 3 pi, plus 30 r^2 (1 - pi/4), less
+/// the integral over u from 0.002 to 2.002 of (r - sqrt(r^2 - (r - u)^2)) 2 sqrt(1 - (u - 1.002)^2).
+#[test]
+fn a_round_over_a_hole_just_clear_of_the_wall_keeps_the_hole() {
+    for (radius, by_hand) in [(3.0, 39945.7416), (5.0, 40044.8048), (5.776, 40096.9596)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -40, -12], "length": 30, "width": 65, "height": 12, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 25, "height": 22, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 3.4, "base": [10, -1.002, -3], "axis": [0, 0, 1], "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 0]], "radius": radius}));
+        let built = volume(&mut s);
+        assert!((built - by_hand).abs() < 1e-3, "{radius}: {built} against {by_hand}");
+    }
 }

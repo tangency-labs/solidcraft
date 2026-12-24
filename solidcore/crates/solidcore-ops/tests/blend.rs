@@ -32717,6 +32717,10 @@ fn wall_with_hole_beside(off: f64, top: f64) -> (Body, Vec<usize>) {
 ///
 /// The nick is 1.7e-4 mm^2 at 0.998, so the hole's height moves the volume by less than 4e-4
 /// between the heights here.
+///
+/// A hole clear of the wall is an island in the floor, which the round alone is refused for losing
+/// ([`a_concave_round_that_would_fill_a_hole_in_its_band_is_refused`]): the application builds
+/// that round, and its own tests check it.
 #[test]
 fn a_round_beside_a_hole_that_nicks_the_wall_keeps_the_hole() {
     use solidcore_ops::PointClass::Outside;
@@ -32731,13 +32735,9 @@ fn a_round_beside_a_hole_that_nicks_the_wall_keeps_the_hole() {
         (0.998, 2.0, 3.0, 39_945.7274),
         (0.995, 0.4, 5.0, 40_044.7712),
         (0.99, 0.4, 3.0, 39_945.7027),
-        // clear of the wall, as before
-        (1.002, 0.4, 3.0, 39_945.7416),
-        (1.002, 0.4, 5.0, 40_044.8048),
-        (1.002, 0.4, 5.776, 40_096.9596),
     ] {
         let (b, foot) = wall_with_hole_beside(off, top);
-        assert_eq!(foot.len(), if off < 1.0 { 2 } else { 1 }, "{off}");
+        assert_eq!(foot.len(), 2, "{off}");
         blend(&b, Blend::Round, &foot, &[radius], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("{off} {top} {radius}: {e:?}"));
         b.check_solid().unwrap();

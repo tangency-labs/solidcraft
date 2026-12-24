@@ -15,7 +15,7 @@
 
 use solidcore::blend::fill_past_rim::Piece;
 use solidcore::blend::past_opening::{edges_through, join_run_on, plan, PastOpening, Support};
-use solidcore::blend::round_into_wall::end_points;
+use solidcore::blend::round_into_wall::{end_points, is_an_end};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -319,7 +319,7 @@ pub(super) fn round_past_opening(
     // that was not picked stays sharp, so where a picked edge now runs on past the opening into
     // one, the round is not built here
     for q in run_to {
-        if ends.iter().any(|&p| (p - q).length() <= tolerance) {
+        if is_an_end(q, &ends, tolerance) {
             continue;
         }
         let mut within = false;
