@@ -47,6 +47,7 @@ mod link_reads_cache;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
+pub(super) use extract::same_shape;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -3249,13 +3250,22 @@ fn evaluate_parsed_design(
     if settle_unchanged && READING.with(|reading| reading.borrow().nested_changed) != nested_changed_before {
         return Err(EngineError::Other(SETTLE_NESTED_CHANGED.into()));
     }
+    // The pieces a join of an older design split a body into, named as that design has them.
+    let mut to_check = Vec::new();
+    if part.doc.pieces_named_before {
+        let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
+        to_check = super::piece_names::settle(&mut part, stale.as_ref());
+    }
+    // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
+        && to_check.is_empty()
         && let Some((cache, key)) = store
         && part.model.results.iter().all(|r| r.error.is_none())
         && let Some((model, pending)) = super::file::saved_geometry_now(&part, &part.doc)
     {
         super::file::write_import_cache(&cache, key, &part.doc, model, pending, &json!({}));
     }
+    load_warnings.extend(to_check.into_iter().map(|note| format!("{design_name}: {note}")));
     let as_designed = configuration.is_none();
     if let Some(selected) = configuration {
         if let Some(row) = selected.row {
@@ -4846,8 +4856,11 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
             return Err(bad(cmd, format!("give either {key} or {k}, not both")));
         }
         let m = matrix.or(to_matrix).ok_or_else(|| bad(cmd, "matrix"))?;
-        let (numbers, kept) =
-            super::component::matrix::with_exprs(m, |e| s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()), cmd)?;
+        let (numbers, kept) = super::component::matrix::with_exprs(
+            m,
+            |e| crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()),
+            cmd,
+        )?;
         let tolerance = super::component::matrix::tolerance(p, cmd)?;
         let transform = super::component::matrix::rigid(&numbers, tolerance, cmd)?;
         if !solidcraft_doc::is_placement(&transform) {
@@ -4876,7 +4889,9 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
     };
     let axis = super::component::move_vector(p, "axis", cad_values::Vec3::Z, false, cmd)?;
     let angle = match p.get("angle") {
-        Some(Value::String(e)) => s.doc.eval(e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?,
+        Some(Value::String(e)) => {
+            crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?
+        }
         None => 0.0,
         Some(value) => value.as_f64().ok_or_else(|| bad(cmd, "angle must be a number or angle expression"))?,
     };
