@@ -6028,6 +6028,7 @@ fn hairpin_accepted() -> (Session, Value) {
         json!({"route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
     );
     assert!(cold["shape"]["followed_accepted"].is_null(), "{cold}");
+    assert!(cold["shape"].get("displacement").is_none(), "{cold}");
     assert!(
         cold["solved_interference"]["samples"].as_array().unwrap().iter().all(|sample| sample["parts"]
             .as_array()
@@ -6062,11 +6063,36 @@ fn hairpin_accepted() -> (Session, Value) {
 fn an_accepted_installation_follows_through_save_and_reopen() {
     let (mut s, checked) = hairpin_accepted();
     assert_eq!(checked["shape"]["followed_accepted"], json!(true), "{checked}");
+    // The one cable's displacement from where it was accepted: the farthest any accepted
+    // point lies from a pose's shape, the reply naming the pose it moved farthest at. The
+    // fold swings between the poses - the displacement is real, not zero.
+    let displacement = checked["shape"]["displacement"].as_object().expect("the displacement is read");
+    assert!(displacement["max_mm"].as_f64().is_some_and(|d| d > 0.5), "the fold moves: {checked}");
+    assert!(displacement["sample"].as_u64().is_some(), "the pose is named: {checked}");
     let samples = checked["solved_interference"]["samples"].as_array().unwrap();
     let verdict = |sample: &Value, part: &str| sample["parts"].as_array().unwrap().iter().find(|p| p["part"] == part).unwrap().clone();
     for sample in samples {
         assert_eq!(verdict(sample, "Mirror block:1")["result"], "overlap", "{checked}");
         assert_eq!(verdict(sample, "Side block:1")["result"], "no_overlap", "{checked}");
+    }
+    // The 60 mm cable cannot reach a wall 1,012 mm below its anchors. Adding that wall
+    // must not switch back to the cold fold and lose the overlap on the mirror side.
+    let far = run(
+        &mut s,
+        "route.check",
+        json!({
+            "route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"],
+            "joint": "Turn", "from": 0, "to": 0, "samples": 2,
+            "wall": {"occurrence": "A:1", "point": [0, 0, -1000], "normal": [0, 0, 1]}
+        }),
+    );
+    assert_eq!(far["shape"]["followed_accepted"], true, "{far}");
+    assert_eq!(far["shape"]["displacement"], checked["shape"]["displacement"], "{far}");
+    for i in 0..2 {
+        assert_eq!(far["shape"]["wall"][i]["result"], "free", "{far}");
+        let sample = &far["solved_interference"]["samples"][i];
+        assert_eq!(verdict(sample, "Mirror block:1")["result"], "overlap", "{far}");
+        assert_eq!(verdict(sample, "Side block:1")["result"], "no_overlap", "{far}");
     }
     // The Cable body follows the accepted installation too: at the symmetric pose it lies on
     // the mirror side, where its cold rebuild of the same route stands on neither.
@@ -6226,18 +6252,44 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     );
     let wall = leaned["shape"]["wall"].as_array().unwrap();
     assert_eq!(wall[0]["result"], "contact", "{leaned}");
-    let at = wall[0]["at"].as_array().unwrap();
-    for (got, want) in at.iter().zip([3.89, 16.11, 12.0]) {
-        assert!((got.as_f64().unwrap() - want).abs() < 0.05, "{leaned}");
+    // A touch is a stretch whose ends meet: from and to the same point, the derived one.
+    for end in ["from", "to"] {
+        let at = wall[0][end].as_array().unwrap();
+        for (got, want) in at.iter().zip([3.89, 16.11, 12.0]) {
+            assert!((got.as_f64().unwrap() - want).abs() < 0.05, "{leaned}");
+        }
     }
+    assert_eq!(wall[0]["at"], wall[0]["from"], "{leaned}");
+    assert_eq!(wall[0]["at"], wall[0]["to"], "{leaned}");
     let parts = leaned["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
     assert_eq!(parts[0]["result"], "no_overlap", "{leaned}");
-    // Deeper into the swing the cable would take the wall along a stretch: said so, never
-    // passed off as clear.
+    // At −2° this plane blocks only two adjacent nodes (one 10π/160 mm step).
+    // Their free arms still bend away from the plane at lift-off. There is
+    // no resolved stretch: the old >0.5 mm straight required end moments.
     assert_eq!(wall[2]["result"], "unsupported", "{leaned}");
-    assert!(wall[2]["reason"].as_str().is_some_and(|why| why.contains("along a stretch")), "{leaned}");
-    let unbuilt = leaned["solved_interference"]["samples"][2]["unbuilt"].as_str().unwrap_or_default();
-    assert!(unbuilt.contains("along a stretch"), "{leaned}");
+    assert!(wall[2]["reason"].as_str().is_some_and(|s| s.contains("stretch")), "{leaned}");
+    assert_eq!(leaned["shape"]["samples"][2]["result"], "wall_refused", "{leaned}");
+    assert!(leaned["shape"]["samples"][2].get("tightest_mm").is_none());
+    assert_eq!(leaned["solved_interference"]["samples"][2]["unbuilt"], wall[2]["reason"], "{leaned}");
+
+    // Same swing and sample, with the wall another 2.5 mm into the bow.
+    // Now there is a real interval, both ends on the centreline plane.
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let closer = json!({"occurrence":"A:1", "point":[4.0*inv,20.0-4.0*inv,12.0], "normal":[-inv,inv,0.0]});
+    let leaned = run(&mut s, "route.check", json!({"route":"Hinge cable", "od":2, "wall":closer, "joint":"Turn", "from":0, "to":-2, "samples":3}));
+    let wall = leaned["shape"]["wall"].as_array().unwrap();
+    assert_eq!(wall[2]["result"], "contact", "{leaned}");
+    let from = wall[2]["from"].as_array().unwrap();
+    let to = wall[2]["to"].as_array().unwrap();
+    let at = wall[2]["at"].as_array().unwrap();
+    for end in [from, to, at] {
+        let past = (end[0].as_f64().unwrap() + 20.0 - end[1].as_f64().unwrap()) * inv;
+        assert!((past - 3.0).abs() < 1e-6, "{leaned}");
+    }
+    let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
+    let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
+    let apart = (dx * dx + dy * dy).sqrt();
+    assert!(apart > 0.5, "a stretch taken, not a touch: {apart}, {leaned}");
 }
 
 /// The wall anchored to the moving arm: the cable leans on it at rest, the arm swings it away,
@@ -6259,24 +6311,68 @@ fn the_cable_leaves_the_wall_as_its_part_moves_away() {
     }
 }
 
-/// A dip the cable would take along a stretch of the wall is refused with the reason, at every
-/// level of the reply: the wall's own report, the shape's per-pose result, and the overlap
-/// check's unbuilt. Never a silent clear.
+/// A dip the cable would take along a stretch of the wall: the cable lies along it, the
+/// reply naming the stretch's two ends. (On the plane-wall branch this pose was refused -
+/// "one touch cannot hold it"; the interval holds it now.)
 #[test]
-fn a_deep_parallel_dip_is_refused_not_pretended() {
+fn a_deep_parallel_dip_is_held_along_the_wall() {
     let mut s = r20_wall_demo();
     let inv = std::f64::consts::FRAC_1_SQRT_2;
-    let deep = json!({"occurrence": "A:1", "point": [3.0 * inv, 20.0 - 3.0 * inv, 12.0], "normal": [-inv, inv, 0.0]});
+    // The surface wall 4 mm past the chord (the centreline's 3 mm, the od's radius counted):
+    // the free arc's bulge dips deep along a stretch, and the cable comes to lie along it.
+    let held = json!({"occurrence": "A:1", "point": [4.0 * inv, 20.0 - 4.0 * inv, 12.0], "normal": [-inv, inv, 0.0]});
     let checked = run(
         &mut s,
         "route.check",
-        json!({"route": "Hinge cable", "od": 2, "wall": deep, "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+        json!({"route": "Hinge cable", "od": 2, "wall": held, "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
     );
     let wall = checked["shape"]["wall"].as_array().unwrap();
-    assert!(wall.iter().all(|w| w["result"] == "unsupported" && w["reason"].as_str().is_some_and(|r| r.contains("along a stretch"))), "{checked}");
-    assert!(checked["shape"]["samples"].as_array().unwrap().iter().all(|s| s["result"] == "wall_refused"), "{checked}");
-    let unbuilt = checked["solved_interference"]["samples"][0]["unbuilt"].as_str().unwrap_or_default();
-    assert!(unbuilt.contains("along a stretch"), "{checked}");
+    assert!(wall.iter().all(|w| w["result"] == "contact"), "{checked}");
+    // The stretch spans the dip, its two ends named, every node between resting on the wall.
+    let from = wall[0]["from"].as_array().unwrap();
+    let to = wall[0]["to"].as_array().unwrap();
+    // At rest the dip is symmetric. Halfway along the cable is on the
+    // bisector, 3 mm past the chord, but the cable bows in the wall's plane.
+    let at = wall[0]["at"].as_array().unwrap();
+    assert!((at[0].as_f64().unwrap() - 3.0 * inv).abs() < 1e-6, "{checked}");
+    assert!((at[1].as_f64().unwrap() - (20.0 - 3.0 * inv)).abs() < 1e-6, "{checked}");
+    let chord_z = (from[2].as_f64().unwrap() + to[2].as_f64().unwrap()) / 2.0;
+    assert!((at[2].as_f64().unwrap() - 12.0).abs() > (chord_z - 12.0).abs(), "{checked}");
+    let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
+    let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
+    let spread = (dx * dx + dy * dy).sqrt();
+    assert!(spread > 5.0, "the stretch spans the dip: {spread}, {checked}");
+}
+
+#[test]
+fn a_taut_cable_cannot_cross_a_rounded_wall_between_nodes() {
+    let mut s = arm();
+    // The cable is as long as its chord. It has no slack to clear a cylinder whose axis
+    // comes closer than 2.5 mm (0.5 mm wall radius plus 2 mm cable radius).
+    let check = |y: f64| {
+        json!({
+            "anchors": [{"occurrence": "A:1", "point": [0, 0, 20]}, {"occurrence": "B:1", "point": [320, 0, 20]}],
+            "current_pose": true, "lengths": [320], "od": 4, "solved_against": ["A:1"],
+            "wall": {"occurrence": "A:1", "point": [161, y, 0], "normal": [0, 0, 1], "radius": 0.5}
+        })
+    };
+    let clear = run(&mut s, "route.check", check(2.6));
+    assert_eq!(clear["shape"]["samples"][0]["result"], "solved", "{clear}");
+    assert_eq!(clear["shape"]["wall"][0]["result"], "free", "{clear}");
+    // At y = 2.4 the nearest nodes (x = 160 and 162) are still 2.6 mm from the axis,
+    // but the midpoint cuts 0.1 mm into the wall. No body can be checked at this pose.
+    let hit = run(&mut s, "route.check", check(2.4));
+    let sample = &hit["shape"]["samples"][0];
+    let wall = &hit["shape"]["wall"][0];
+    assert_eq!(sample["result"], "wall_refused", "{hit}");
+    assert_eq!(wall["result"], "unsupported", "{hit}");
+    assert!(wall["reason"].as_str().is_some_and(|why| !why.is_empty()), "{hit}");
+    assert_eq!(sample["reason"], wall["reason"], "{hit}");
+    assert_eq!(hit["routed_mm"], json!([null]), "{hit}");
+    let overlap = &hit["solved_interference"];
+    assert_eq!(overlap["undecided"], 1, "{hit}");
+    assert_eq!(overlap["samples"][0]["unbuilt"], wall["reason"], "{hit}");
+    assert_eq!(overlap["samples"][0]["parts"], json!([]), "{hit}");
 }
 
 /// The R20 hinge with a rounded wall grazing its arc's midpoint from the concave side: a
@@ -6309,13 +6405,24 @@ fn a_rounded_wall_touches_and_props_the_cables_bend() {
     let samples = checked["shape"]["wall"].as_array().unwrap();
     // At rest the wall grazes: the arm has not yet swung the cable into it.
     assert_eq!(samples[0]["result"], "free", "{checked}");
-    // Mid-swing the cable leans: the touch's bend keeps the wall's own 10 mm (8 mm rounding +
-    // the OD4 cable's 2), to the solver's own measure.
+    // Mid-swing the cable leans. A touch's bend keeps the wall's own 10 mm (8 mm rounding +
+    // the OD4 cable's 2), to the solver's own measure; a stretch's does not claim it — the
+    // wall props the contact's own length, the free arcs leaving it bend as they must, their
+    // lift-off bend their own.
     let contacts: Vec<&Value> = samples.iter().filter(|w| w["result"] == "contact").collect();
     assert!(!contacts.is_empty(), "{checked}");
     for touch in &contacts {
+        let from = touch["from"].as_array().unwrap();
+        let to = touch["to"].as_array().unwrap();
+        let meets =
+            (from[0].as_f64().unwrap() - to[0].as_f64().unwrap()).abs() < 1e-9 && (from[1].as_f64().unwrap() - to[1].as_f64().unwrap()).abs() < 1e-9;
+        if !meets {
+            continue;
+        }
         let bend = touch["bend_mm"].as_f64().unwrap();
         assert!(bend >= 10.0 * 0.95, "a touch bent tighter than the wall props: {bend}, {checked}");
+        assert_eq!(touch["at"], touch["from"], "{checked}");
+        assert_eq!(touch["at"], touch["to"], "{checked}");
     }
     // Deeper into the swing the dip deepens past one touch: said so, each way it comes out.
     for w in samples.iter() {
@@ -6324,11 +6431,8 @@ fn a_rounded_wall_touches_and_props_the_cables_bend() {
     }
 }
 
-/// The hairpin's fold against a rounded wall: a small rounding (0.5 mm, the cable's 2 mm on
-/// top) touches the fold at its tip — one point, the fold's own bend standing (7.5 mm, well
-/// above the rounding's 2.5) — where a rounding the fold would wrap around (7 mm, 9 mm with
-/// the cable) is a contact interval, refused with the reason. One fold, two honest answers:
-/// what a point touch can hold, and what only an interval can.
+/// The hairpin can touch a small rounding at its tip. It cannot wrap the larger rounding
+/// without changing which way it runs around the cylinder.
 #[test]
 fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
     let mut s = r20_hinge(0.0);
@@ -6362,18 +6466,79 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
         json!({"route": "Hairpin", "od": 4, "wall": wall(0.5), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
     );
     let samples = touched["shape"]["wall"].as_array().unwrap();
+    assert_eq!(samples[0]["result"], "contact", "{touched}");
     assert_eq!(samples[1]["result"], "contact", "{touched}");
     let bend = samples[1]["bend_mm"].as_f64().unwrap();
     assert!((2.5 * 0.95..10.0).contains(&bend), "the fold's own bend at the touch: {bend}, {touched}");
-    // The big rounding: the fold would wrap it — a contact interval, refused with the reason.
-    let wrapped = run(
+    // At −15° the free fold winds clockwise around the R9 centreline cylinder. Even
+    // ignoring the clamp directions, the shortest path on this side is two tangents and
+    // the arc between them (23.526 + 33.044 + 4.931 mm). Leaving the plane cannot help:
+    // projection along the cylinder axis only shortens a path.
+    let (sin, cos) = 15f64.to_radians().det_sin_cos();
+    let r = 7.0 + 2.0;
+    let (cx, cy) = (tip[0].as_f64().unwrap(), tip[1].as_f64().unwrap() - (r - 0.1));
+    let (ax, ay) = (-cx, 10.0 - cy);
+    let (bx, by) = (30.0 * sin - cx, 30.0 * cos - cy);
+    let (da, db) = (ax.det_hypot(ay), bx.det_hypot(by));
+    let sweep = std::f64::consts::TAU - (by.det_atan2(bx) - ay.det_atan2(ax));
+    let arc = r * (sweep - (r / da).det_acos() - (r / db).det_acos());
+    let shortest = (da * da - r * r).sqrt() + arc + (db * db - r * r).sqrt();
+    assert!(shortest > 60.0, "the wrap needs {shortest} mm");
+    let refused = run(
         &mut s,
         "route.check",
         json!({"route": "Hairpin", "od": 4, "wall": wall(7.0), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
     );
+    assert_eq!(refused["shape"].get("tightest"), Some(&Value::Null), "{refused}");
+    assert_eq!(refused["routed_mm"], json!([null, null]), "{refused}");
+    for i in 0..2 {
+        let sample = &refused["shape"]["samples"][i];
+        let wall = &refused["shape"]["wall"][i];
+        assert_eq!(sample["result"], "wall_refused", "{refused}");
+        assert_eq!(wall["result"], "unsupported", "{refused}");
+        assert!(wall["reason"].as_str().is_some_and(|why| why.contains("wrap")), "{refused}");
+        assert_eq!(sample["reason"], wall["reason"], "{refused}");
+        assert!(sample.get("tightest_mm").is_none(), "{refused}");
+        assert!(wall.get("bend_mm").is_none(), "{refused}");
+        assert_eq!(refused["solved_interference"]["samples"][i]["unbuilt"], wall["reason"], "{refused}");
+    }
+}
+
+#[test]
+fn the_hinge_cable_wraps_a_rounded_wall_at_rest() {
+    let mut s = r20_hinge(0.0);
+    // The R17 wall plus the OD2 cable's radius puts the centreline on R18. Move the
+    // wall 0.05 mm into the free R20 arc at its midpoint, along the radius there.
+    let off = (18.0 - 0.05) * std::f64::consts::FRAC_1_SQRT_2;
+    let axis = [4.142 - off, 15.858 + off, 12.0];
+    let wall = json!({"occurrence": "A:1", "point": axis, "normal": [0, 0, 1], "radius": 17});
+    let wrapped =
+        run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "wall": wall, "joint": "Turn", "from": 0, "to": 0, "samples": 2}));
     let samples = wrapped["shape"]["wall"].as_array().unwrap();
-    assert!(samples.iter().all(|w| w["result"] == "unsupported"), "{wrapped}");
-    assert!(samples[1]["reason"].as_str().is_some_and(|r| r.contains("along a stretch")), "{wrapped}");
+    assert_eq!(samples.len(), 2, "{wrapped}");
+    for (i, w) in samples.iter().enumerate() {
+        assert_eq!(w["result"], "contact", "pose {i} holds the wrap: {wrapped}");
+        let from = w["from"].as_array().unwrap();
+        let to = w["to"].as_array().unwrap();
+        let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
+        let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
+        let apart = (dx * dx + dy * dy).sqrt();
+        assert!(apart > 0.5, "pose {i} takes a wrap, not a touch: {apart}, {wrapped}");
+        assert_eq!(wrapped["shape"]["samples"][i]["result"], "solved", "{wrapped}");
+        assert!(w["bend_mm"].as_f64().is_some_and(|bend| bend > 0.0), "{wrapped}");
+        for end in [from, to] {
+            let radius = (end[0].as_f64().unwrap() - axis[0]).det_hypot(end[1].as_f64().unwrap() - axis[1]);
+            assert!((radius - 18.0).abs() < 0.05, "pose {i} leaves the wall at R{radius}: {wrapped}");
+        }
+        // Halfway round this circular wrap is on the cylinder and equidistant
+        // from the two ends. Their average would lie inside it.
+        let at = w["at"].as_array().unwrap();
+        let radius = (at[0].as_f64().unwrap() - axis[0]).det_hypot(at[1].as_f64().unwrap() - axis[1]);
+        assert!((radius - 18.0).abs() < 1e-6, "{wrapped}");
+        let distance =
+            |end: &[Value]| (at[0].as_f64().unwrap() - end[0].as_f64().unwrap()).det_hypot(at[1].as_f64().unwrap() - end[1].as_f64().unwrap());
+        assert!((distance(from) - distance(to)).abs() < 1e-6, "{wrapped}");
+    }
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
@@ -7599,4 +7764,71 @@ fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
         assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "after {view} and Undo");
         run(&mut s, "edit.redo", json!({}));
     }
+}
+
+/// Undo of the step that made the view just shown brings back the placements of the view shown
+/// before it: the list names that view, and Redo names the view it brings back.
+#[test]
+fn undo_names_the_view_it_brings_back_when_the_view_last_shown_is_gone() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let low = view(&mut s, "Low", 20);
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    let extra = view(&mut s, "Extra", 70);
+    run(&mut s, "explode.show", json!({"view": "Extra"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(1), "Extra is gone");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "Low's placements are back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra, "Extra's placements are back");
+}
+
+/// Undo can restore the id of a view that has been deleted since (the step before its deletion
+/// kept it as the view shown). The list then names the view that matches the placements, as it did
+/// before the id was restored, and not nothing.
+#[test]
+fn undo_to_a_step_that_kept_a_deleted_view_as_shown_still_names_the_view_that_matches() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let _a = view(&mut s, "A", 20);
+    let b = view(&mut s, "B", 20);
+    run(&mut s, "explode.show", json!({"view": "A"}));
+    run(&mut s, "explode.delete", json!({"view": "A"}));
+    view(&mut s, "C", 70);
+    run(&mut s, "explode.show", json!({"view": "B"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], b);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(1), "C is gone, A was deleted");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], b, "B still places the parts as shown");
+}
+
+/// Finishing the edit of a sketch that is not the last feature folds its steps into one that Undo
+/// takes back; the step keeps the view shown when the edit began, also when two views place
+/// alike, and does not fall back to the first of them.
+#[test]
+fn undo_of_an_edited_earlier_sketch_names_the_view_shown_when_the_edit_began() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, 20]}]}))["view"].clone()
+    };
+    let first = view(&mut s, "First");
+    let second = view(&mut s, "Second");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 2, "operation": "new", "body_name": "Slab"}));
+    run(&mut s, "explode.show", json!({"view": "First"}));
+    run(&mut s, "explode.show", json!({"view": "Second"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "sketch.edit", json!({"sketch": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [105, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let shown = run(&mut s, "explode.list", json!({}))["shown"].clone();
+    assert_eq!(shown, second, "the view shown when the edit began, not the first that places alike ({first})");
 }

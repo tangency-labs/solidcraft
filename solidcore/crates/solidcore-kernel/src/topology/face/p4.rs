@@ -3293,6 +3293,7 @@ fn loop_sample_uv_point(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Po
 pub fn assert_test_face37(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     use crate::geom::point_set::PointContainment;
     use crate::query::r#loop::{contains_uv_point, lacks_uv_trim, WindingHull};
+    const INNER_LOOP_INDEX_THRESHOLD: usize = 8;
 
     // locals
     let loops = super::p2::loops(b, f, false, None)?;
@@ -3313,7 +3314,9 @@ pub fn assert_test_face37(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     // (not upstream) the loops' winding hulls, none without the memos, and which loops
     // lack a UV trim: only such a loop may have a trim made (and its edge edited) when
     // it is sampled or walked, so the hulls are taken again after that before they are
-    // read
+    // read. With more than 8 inner loops, a 2D UV SpatialIndex over conservatively padded
+    // inner-loop hulls prunes inner-loop pairs from O(L²) to O(L log L) while visiting
+    // every non-excluded candidate in exact ascending loop order.
     let use_hulls = k.memoize_curve_caches;
     let hulls_of = |b: &Brep| -> Vec<(Option<WindingHull>, bool)> {
         loops
@@ -3323,6 +3326,8 @@ pub fn assert_test_face37(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     };
     let mut hulls: Vec<(Option<WindingHull>, bool)> =
         if use_hulls { hulls_of(&*b) } else { Vec::new() };
+    let mut hull_index: Option<crate::topology::brep::validation::spatial::SpatialIndex> = None;
+    let mut cached_nat_domain: Option<Option<Extent2d>> = None;
     let mut stale = false;
     let may_build = |hulls: &[(Option<WindingHull>, bool)], i: usize| {
         hulls.get(i).is_none_or(|&(_, lacking)| lacking)
@@ -3350,35 +3355,101 @@ pub fn assert_test_face37(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
             return Ok(false);
         }
 
+        if stale {
+            hulls = hulls_of(&*b);
+            hull_index = None;
+            cached_nat_domain = None;
+            stale = false;
+        }
+
         // (not upstream) whether the sample is on a side of the surface's natural
         // domain, as the walk first tests it: only a sample off the sides is excluded
         let on_domain_side = if use_hulls {
-            on_natural_domain_side(k, b, f, sample_uv).unwrap_or(true)
+            let nat_domain = *cached_nat_domain.get_or_insert_with(|| {
+                let face = b.face(f).ok()?;
+                let surface = face.surface.as_ref()?.clone_for_evaluation().ok()?;
+                surface.natural_uv_domain_with_nurb(k).ok()
+            });
+            on_natural_domain_side_cached(k, b, f, sample_uv, zone_tol_3d, uv_tol, nat_domain)
+                .unwrap_or(true)
         } else {
             true
         };
 
         // no InnerLoop may lie inside another InnerLoop
-        for (jj, &other) in loops.iter().enumerate().skip(1) {
-            if jj == ii {
-                continue;
+        let mut fallback_start: Option<usize> = Some(1);
+        if use_hulls
+            && !on_domain_side
+            && num_loops > INNER_LOOP_INDEX_THRESHOLD + 1
+            && sample_uv.x.is_finite()
+            && sample_uv.y.is_finite()
+        {
+            let q_pad = 2e-6 * (1.0 + sample_uv.x.abs().max(sample_uv.y.abs()));
+            if q_pad.is_finite() {
+                let index = hull_index.get_or_insert_with(|| build_winding_hull_index(&hulls));
+                let query = crate::geom::extent3d::Extent3d::from_point(Point3::new(
+                    sample_uv.x,
+                    sample_uv.y,
+                    0.0,
+                ));
+                let candidates = index.boxes_in_box(&query, q_pad);
+                fallback_start = None;
+                for slot in candidates {
+                    let jj = slot + 1;
+                    if jj == ii {
+                        continue;
+                    }
+                    let Some(&other) = loops.get(jj) else {
+                        continue;
+                    };
+                    let excluded = hulls
+                        .get(jj)
+                        .and_then(|&(h, _)| h)
+                        .is_some_and(|h| h.excludes(sample_uv, on_domain_side));
+                    if excluded {
+                        continue;
+                    }
+                    let inside = contains_uv_point(k, b, other, None, sample_uv, uv_tol)?
+                        .containment
+                        == PointContainment::Inside;
+                    stale |= may_build(&hulls, jj);
+                    if inside {
+                        return Ok(false);
+                    }
+                    if stale {
+                        // A walk lazily built a trim and may have altered hulls; finish the
+                        // remaining inner loops via the direct scan after refreshing hulls.
+                        fallback_start = Some(jj + 1);
+                        break;
+                    }
+                }
             }
-            if stale {
-                hulls = hulls_of(&*b);
-                stale = false;
-            }
-            let excluded = hulls
-                .get(jj)
-                .and_then(|&(h, _)| h)
-                .is_some_and(|h| h.excludes(sample_uv, on_domain_side));
-            if excluded {
-                continue;
-            }
-            let inside = contains_uv_point(k, b, other, None, sample_uv, uv_tol)?.containment
-                == PointContainment::Inside;
-            stale |= use_hulls && may_build(&hulls, jj);
-            if inside {
-                return Ok(false);
+        }
+
+        if let Some(start) = fallback_start {
+            for (jj, &other) in loops.iter().enumerate().skip(start) {
+                if jj == ii {
+                    continue;
+                }
+                if stale {
+                    hulls = hulls_of(&*b);
+                    hull_index = None;
+                    cached_nat_domain = None;
+                    stale = false;
+                }
+                let excluded = hulls
+                    .get(jj)
+                    .and_then(|&(h, _)| h)
+                    .is_some_and(|h| h.excludes(sample_uv, on_domain_side));
+                if excluded {
+                    continue;
+                }
+                let inside = contains_uv_point(k, b, other, None, sample_uv, uv_tol)?.containment
+                    == PointContainment::Inside;
+                stale |= use_hulls && may_build(&hulls, jj);
+                if inside {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -3387,15 +3458,64 @@ pub fn assert_test_face37(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     Ok(true)
 }
 
+/// Conservatively padded 2D UV box for `WindingHull` matching `WindingHull::excludes`'s
+/// `1e-6 * (1 + span + max(|lo|, |hi|) + |x|)` tolerance (factor 2× on both stored box and
+/// query margin so IEEE-754 rounding never drops a non-excluded hull). Non-finite hulls
+/// return `None` so `SpatialIndex` treats them as unbounded.
+fn winding_hull_box(
+    h: crate::query::r#loop::WindingHull,
+) -> Option<crate::geom::extent3d::Extent3d> {
+    let (lo, hi) = h.bounds();
+    if !(lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()) {
+        return None;
+    }
+    let pad_u = 2e-6 * (1.0 + (hi.x - lo.x) + lo.x.abs().max(hi.x.abs()));
+    let pad_v = 2e-6 * (1.0 + (hi.y - lo.y) + lo.y.abs().max(hi.y.abs()));
+    let (min_x, max_x) = (lo.x - pad_u, hi.x + pad_u);
+    let (min_y, max_y) = (lo.y - pad_v, hi.y + pad_v);
+    (min_x.is_finite()
+        && max_x.is_finite()
+        && min_y.is_finite()
+        && max_y.is_finite()
+        && min_x <= max_x
+        && min_y <= max_y)
+        .then(|| crate::geom::extent3d::Extent3d::from_bounds(min_x, min_y, 0.0, max_x, max_y, 0.0))
+}
+
+/// Builds a 2D UV `SpatialIndex` over inner loops `hulls[1..]`.
+fn build_winding_hull_index(
+    hulls: &[(Option<crate::query::r#loop::WindingHull>, bool)],
+) -> crate::topology::brep::validation::spatial::SpatialIndex {
+    crate::topology::brep::validation::spatial::SpatialIndex::new(
+        hulls
+            .iter()
+            .skip(1)
+            .map(|&(h, _)| h.and_then(winding_hull_box)),
+    )
+}
+
 /// Not upstream: whether `uv` lies on a side of the natural domain of face `f`'s
 /// surface at the UV tolerance `SmLoop::ContainsUVPoint` maps the face's tolerance to
-/// there (its first test, on a copy of the surface as it takes one); `None` where a
-/// step fails (the walk then returns that failure itself).
-fn on_natural_domain_side(k: &Kernel, b: &Brep, f: FaceId, uv: Point2) -> Option<bool> {
+/// there (its first test, reusing the cached natural domain and already-mapped `uv_tol`
+/// when `face.tolerance` matches `zone_tol_3d`); `None` where a step fails (the walk then
+/// returns that failure itself).
+fn on_natural_domain_side_cached(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv: Point2,
+    zone_tol_3d: f64,
+    uv_tol: f64,
+    natural_domain: Option<Extent2d>,
+) -> Option<bool> {
+    let domain = natural_domain?;
     let face = b.face(f).ok()?;
-    let surface = face.surface.as_ref()?.clone_for_evaluation().ok()?;
-    let domain = surface.natural_uv_domain_with_nurb(k).ok()?;
-    let tol_uv = crate::surface::surface::p1::map_to_2d(k, face.tolerance, uv, &surface).ok()?;
+    let tol_uv = if face.tolerance.to_bits() == zone_tol_3d.to_bits() {
+        uv_tol
+    } else {
+        let surface = face.surface.as_ref()?.clone_for_evaluation().ok()?;
+        crate::surface::surface::p1::map_to_2d(k, face.tolerance, uv, &surface).ok()?
+    };
     Some(domain.point_boundaries(uv, tol_uv) != 0)
 }
 
@@ -4151,5 +4271,150 @@ mod tests {
             "a near-axial line through a cylinder seam is a point:\n{}",
             report.join("\n")
         );
+    }
+
+    #[test]
+    fn assert_test_face37_indexed_matches_unindexed_multi_hole_valid_nested_and_unbounded() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use std::collections::BTreeSet;
+
+        let mut k = Kernel::default();
+        // Outer square [0, 100]^2 + 4x4 = 16 disjoint inner holes (> threshold 8).
+        let mut curves = Vec::new();
+        let add_rect = |curves: &mut Vec<Curve>, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            for w in pts.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        };
+        add_rect(&mut curves, 0.0, 0.0, 100.0, 100.0);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let cx = 12.5 + 25.0 * f64::from(ix);
+                let cy = 12.5 + 25.0 * f64::from(iy);
+                add_rect(&mut curves, cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0);
+            }
+        }
+        let mut base = create_planar_faces(&mut k, &curves).unwrap();
+        let f = base.face_list()[0];
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut base).unwrap();
+        let loops = super::super::p2::loops(&base, f, false, None).unwrap();
+        assert_eq!(loops.len(), 17);
+
+        let check_both = |b: &Brep, expected: bool, label: &str| {
+            let k_fast = Kernel {
+                memoize_curve_caches: true,
+                ..Kernel::default()
+            };
+            let mut b_fast = b.clone_standing_for_self().unwrap();
+            let r_fast = assert_test_face37(&k_fast, &mut b_fast, f).unwrap();
+
+            let k_full = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            let mut b_full = b.clone_standing_for_self().unwrap();
+            let r_full = assert_test_face37(&k_full, &mut b_full, f).unwrap();
+
+            assert_eq!(r_fast, expected, "{label} (indexed)");
+            assert_eq!(r_full, expected, "{label} (unindexed)");
+        };
+
+        // 1. All 16 holes disjoint -> pass.
+        check_both(&base, true, "disjoint 16 holes");
+
+        // 2. Drop UV trims on hole #12 -> exercises unbounded hull + mid-walk stale refresh.
+        let mut missing_trims = base.clone_standing_for_self().unwrap();
+        for eu in loopuse::loop_edgeuses(&missing_trims, loops[12]).unwrap() {
+            missing_trims.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            if let Some(m) = eu1::mate(&missing_trims, eu).unwrap() {
+                missing_trims.edgeuse_mut(m).unwrap().uv_trim_curve = None;
+            }
+        }
+        check_both(&missing_trims, true, "missing trims on hole 12");
+
+        // 3. Shrink & shift hole #15 strictly inside hole #14 -> fail identically.
+        let mut nested = base.clone_standing_for_self().unwrap();
+        let center_of = |b: &Brep, l: LoopId| {
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut n = 0usize;
+            for v in loopuse::loop_vertices(b, l).unwrap().into_iter().flatten() {
+                let p = b.vertex(v).unwrap().point;
+                sx += p.x;
+                sy += p.y;
+                n += 1;
+            }
+            (sx / n as f64, sy / n as f64)
+        };
+        let (cx14, cy14) = center_of(&nested, loops[14]);
+        let (cx15, cy15) = center_of(&nested, loops[15]);
+        let scale = 0.4;
+        let eus15 = loopuse::loop_edgeuses(&nested, loops[15]).unwrap();
+        let mut moved_verts = BTreeSet::new();
+        for &eu in &eus15 {
+            let e = eu1::edge(&nested, eu).unwrap().unwrap();
+            for v in nested.edge(e).unwrap().vertices {
+                if moved_verts.insert(v) {
+                    let p = nested.vertex(v).unwrap().point;
+                    let nx = cx14 + (p.x - cx15) * scale;
+                    let ny = cy14 + (p.y - cy15) * scale;
+                    nested.vertex_mut(v).unwrap().point = Point3::new(nx, ny, p.z);
+                }
+            }
+        }
+        for &eu in &eus15 {
+            let e = eu1::edge(&nested, eu).unwrap().unwrap();
+            let [v0, v1] = nested.edge(e).unwrap().vertices;
+            let p0 = nested.vertex(v0).unwrap().point;
+            let p1 = nested.vertex(v1).unwrap().point;
+            let seg = Curve::from(create_line_segment(p0, p1).unwrap());
+            let ivl = seg.natural_interval();
+            let edge_rec = nested.edge_mut(e).unwrap();
+            edge_rec.curve = Some(seg);
+            edge_rec.interval = ivl;
+            for u in nested.edge(e).unwrap().edgeuses.clone() {
+                nested.edgeuse_mut(u).unwrap().uv_trim_curve = None;
+            }
+        }
+        // Keep hole #14's UV trims while hole #15 rebuilds inside it.
+        let _ = Axis2Placement::IDENTITY;
+        check_both(&nested, false, "hole 15 nested inside hole 14");
+
+        // 4. Non-finite UV trim control point on hole #14 (forces unbounded hull) with hole #15
+        //    still nested inside hole #14 -> both indexed & unindexed agree.
+        let mut with_nan = nested.clone_standing_for_self().unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut with_nan).unwrap();
+        let eu14 = loopuse::loop_edgeuses(&with_nan, loops[14]).unwrap()[0];
+        if let Some(trim) = with_nan.edgeuse_mut(eu14).unwrap().uv_trim_curve.as_mut() {
+            if let crate::curve::curve::CurveKind::BSpline(bs) = trim.kind_mut() {
+                if let Some(nurb) = bs.nurb.as_mut() {
+                    if let Some(cp) = nurb.cpts_mut().first_mut() {
+                        cp.x = f64::NAN;
+                    }
+                }
+            }
+        }
+        let k_fast = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let mut b_fast = with_nan.clone_standing_for_self().unwrap();
+        let r_fast = assert_test_face37(&k_fast, &mut b_fast, f).unwrap();
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut b_full = with_nan.clone_standing_for_self().unwrap();
+        let r_full = assert_test_face37(&k_full, &mut b_full, f).unwrap();
+        assert_eq!(r_fast, r_full, "NaN hull parity");
     }
 }
