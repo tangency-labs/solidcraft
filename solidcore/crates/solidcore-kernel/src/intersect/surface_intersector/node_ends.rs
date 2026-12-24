@@ -1088,7 +1088,7 @@ pub(crate) fn end_at_nodes(
             Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
         )
     };
-    let ends = crossing_ends(k, curves_3d, &crossing)?;
+    let ends = crossing_ends(k, curves_3d, crossing)?;
     for ii in 0..curves_3d.len() {
         if !crossing(ii) {
             continue;
