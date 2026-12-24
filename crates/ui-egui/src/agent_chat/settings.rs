@@ -571,7 +571,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
                 let response =
                     crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr!("ui.ai_toolbar_button"), &mut app.preferences.ai_toolbar_button))
-                        .backing_on_hover_text(tr!("ui.ai_toolbar_button_note"));
+                        .backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), tr!("ui.ai_toolbar_button_note")));
                 solidcraft_ui_registry::publish_handle("prefs:ai_toolbar_button", response.rect.center());
             });
             if cfg!(target_arch = "wasm32") {
@@ -1164,6 +1164,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     ui.add_space(t.space_4);
                                     let filter_w = (t.space_24 * 8.5 + t.space_4).min(ui.available_width().max(t.space_24 * 5.0));
                                     let popup_w = filter_w.clamp(240.0, 300.0);
+                                    let mut visible_models_changed = false;
                                     let filter_resp = ui_kit::settings_control_width(ui, filter_w, |ui| {
                                         ui_kit::dropdown_menu_with_close_behavior(
                                             ui,
@@ -1178,6 +1179,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     .clicked()
                                                 {
                                                     app.preferences.agent_visible_models.remove(&entry.id);
+                                                    visible_models_changed = true;
                                                 }
                                                 ui.separator();
                                                 if known.is_empty() {
@@ -1196,6 +1198,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                                 } else {
                                                                     list.push(id.clone());
                                                                 }
+                                                                visible_models_changed = true;
                                                             }
                                                         }
                                                     });
@@ -1219,6 +1222,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                             list.push(trimmed);
                                                         }
                                                         draft.clear();
+                                                        visible_models_changed = true;
                                                     }
                                                 });
                                                 solidcraft_ui_registry::publish_rect(
@@ -1228,6 +1232,9 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             },
                                         )
                                     });
+                                    if visible_models_changed {
+                                        super::sync_visible_model_selection(app, &entry.id);
+                                    }
                                     solidcraft_ui_registry::publish_target(&format!("prefs:ai_visible_models:{}", entry.id), filter_resp.rect);
                                     filter_resp.backing_on_hover_text(tr!("ui.ai_visible_models_tip"));
                                 });
@@ -1526,6 +1533,7 @@ pub(super) fn remove_agent(app: &mut SolveApp, id: &str) {
         app.preferences.agent_permissions.remove(id);
         app.preferences.agent_always_allow.remove(id);
         app.preferences.agent_model_cache.remove(id);
+        app.preferences.agent_visible_models.remove(id);
         app.preferences.agent_config_cache.remove(id);
         app.preferences.agent_config_values.remove(id);
         app.preferences.agent_service_tiers.remove(id);

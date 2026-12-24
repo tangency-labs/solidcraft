@@ -1,7 +1,7 @@
 //! How far a point lies from a triangle mesh: a box hierarchy over the triangles and the closest
-//! point of a triangle. A level's error says how coarse it is drawn, and [`MeshDistance`] serves previews;
-//! neither decides anything a model depends on. What a mesh body itself measures goes by it too
-//! ([`crate::mesh_shape`]): its mesh is all the shape it has.
+//! point of a triangle. A display level's error says how coarse it is drawn. [`MeshDistance`]
+//! serves previews and native mesh bodies, whose triangles are their geometry: what such a body
+//! itself measures goes by it ([`crate::mesh_shape`]).
 
 use std::cmp::Ordering;
 
@@ -230,8 +230,7 @@ impl Bvh {
     }
 }
 
-/// How far points lie from a triangle mesh, for previews (a dragged part's welds turning red
-/// when they no longer meet the parts they join) and for what a mesh body itself measures
+/// How far points lie from a triangle mesh, for previews or bodies defined by their own facets
 /// ([`crate::mesh_shape`]): never a decision about an exact body.
 #[derive(Clone, Debug, Default)]
 pub struct MeshDistance {
