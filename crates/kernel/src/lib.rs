@@ -388,6 +388,12 @@ impl FilletOverflowScope {
     pub fn kept_edges(&self) -> bool {
         true
     }
+
+    /// Whether a fillet made meanwhile left a ride on an edge out: never, no fillet is made.
+    #[must_use]
+    pub fn left_a_ride(&self) -> bool {
+        false
+    }
 }
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
