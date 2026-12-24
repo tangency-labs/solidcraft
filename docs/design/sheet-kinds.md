@@ -189,10 +189,11 @@ Six things.
    cones, which all have a formula for their flat, and never got past them.
 3. **The compiler says no.** The masters, the solid's builder and the flat are three crates. The solid's
    builder doesn't depend on the flat, and `cargo xtask layers` fails the build if that changes. Calling
-   the flat from the solid is then an error, not a matter for review.
+   the flat from the solid is then an error, not a matter for review. The kernel can flatten curves too, so
+   the same check lists every kernel call the masters and the solid's builder may make.
 4. **No shape gets a route of its own.** The solid's builder is handed surfaces it can offset, trim and sew,
-   and is never told what kind they are. It has no way to ask "is this a cylinder?", so a fix for tubes alone
-   can't be written there. A plane, a tube, a sphere and a pumpkin slice go through the same lines. A shape
+   and is never told what kind they are. If its source asks "is this a cylinder?", `cargo xtask layers`
+   fails, so a fix for tubes alone can't land there. A plane, a tube, a sphere and a pumpkin slice go through the same lines. A shape
    that fails is fixed for every shape, in the routine they share, or it is refused and stays on the list.
    Fast routes for planes, tubes and cones may come after step 60, for speed only: the shared routine already
    builds the shape, a test shows both give the same solid, and taking the fast route out changes nothing but
@@ -207,14 +208,14 @@ The checks' expected numbers change only in a change that does nothing else and 
 
 | | Check | Main today (0.70.0) |
 |---|---|---|
-| 1 | Two panels cut from spheres, sharing a curved edge that is ripped: two solids of the volume worked out by hand, no flat, the warning | Refused: "a body with no face that is a plane, a cylinder or a cone" |
+| 1 | Two panels cut from spheres, sharing a curved edge that is ripped: two solids of the volume worked out by hand, no flat, the warning. The same with two free-form lofted panels, which no formula describes | Refused: "a body with no face that is a plane, a cylinder or a cone" |
 | 2 | A closed tube, R30 outside, 2 mm, 100 mm long: 36,442.5 mm³, with the warning. Slit by the user, it unfolds | A slit nobody asked for, 36,249.1 mm³, no message |
 | 3 | K-factor changed from 0.25 to 0.5: no panel, bend, cut or corner of the 3D part moves. Perforation doesn't move on the panel it is anchored to, and past a bend it moves by the change in that bend's length: 0.785 mm for 90°, 2 mm thick. (Fold and Jog bend a blank of a drawn size, so there the part does move) | Perforation holes move up to 9.8 mm |
 | 4 | A 1 mm rip between a flat and a curved wall, five radii and angles: 1 mm where the metal is closest | Down to 0.39 mm |
 | 5 | Two walls that run through each other: refused, naming both | Built, no message |
 | 6 | Two flanges in a slot too narrow for their flat: built, with the note. One of them ripped off, the note goes | Built, no message |
 | 7 | The masters read back from a built part: every panel a surface with its own place in space, every shared edge once, with its attribute | A panel a later feature adds has no place of its own: it "lies where its joints fold it" |
-| 8 | Every sheet part in the test suite, built with the flat's crate swapped for one that fails when called: every solid the same | None can build |
+| 8 | Every sheet part of the kernel rig that has a volume worked out by hand and doesn't ask for its flat (36 of them), built with the flat failing at every call: every volume the same | None can build |
 
 ## The rule
 
