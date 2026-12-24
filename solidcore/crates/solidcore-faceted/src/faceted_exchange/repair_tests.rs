@@ -1141,6 +1141,117 @@ fn a_strip_far_from_the_origin_is_told_by_the_rounding_of_its_corners() {
 }
 
 #[test]
+fn a_strip_whose_facets_are_part_over_a_tenth_of_a_micrometre_high_goes_whole() {
+    // The edge's corners rounded to four decimals or so: of the strip's five facets [4, 5, 10] is
+    // 0.05 µm high and the others 0.3 to 0.4 µm. Taken for faces beside the strip, those four
+    // were split and paired in place of the real ones, and the mesh did not close.
+    let (mut points, sides_of_box) = cuboid([0.0; 3], [30.0, 20.0, 10.0]);
+    points.extend([
+        [6.0, -0.0002, 10.0003],
+        [9.0, -0.0003, 9.9999],
+        [18.0, 0.0, 10.000_05],
+    ]);
+    let strip: [Tri; 5] = [[10, 9, 8], [4, 8, 9], [4, 9, 5], [4, 5, 10], [8, 4, 10]];
+    let flat = |t: &Tri| no_area(&points, *t);
+    assert_eq!(strip.iter().filter(|t| flat(t)).count(), 1);
+    let mut triangles: Vec<Tri> = sides_of_box
+        .into_iter()
+        .filter(|t| *t != [4, 5, 6] && *t != [0, 5, 4])
+        .collect();
+    triangles.extend([[4, 8, 6], [8, 9, 6], [9, 10, 6], [10, 5, 6]]);
+    triangles.extend([[8, 4, 0], [9, 8, 0], [5, 9, 0]]);
+    triangles.extend(strip);
+    let r = repaired(&points, &triangles);
+    // Each corner is at most 0.3 µm off the top (600 mm²) and off the front (300 mm²).
+    assert_solid(&r, 6000.0, 0.27);
+    assert_eq!(r.report.slivers_removed, 5, "{:?}", r.report);
+    assert_eq!(r.report.facets_unhooked, 0, "{:?}", r.report);
+}
+
+#[test]
+fn a_low_facet_joins_a_strip_along_its_line_and_off_it_keeps_the_strip_in() {
+    // Corner 2 is 1.2 µm on from corner 1. Both facets beside the strip's [0, 1, 2] are under
+    // 1 µm high: [1, 2, 3], whose corner 3 is 0.5 µm off the line, is of the strip; [2, 1, 4], a
+    // thin facet of a face, runs 7 mm away from it (1.2 µm x sin 45° = 0.85 µm high).
+    let points = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0012, 0.0, 0.0],
+        [10.0024, 0.0005, 0.0],
+        [15.0, 5.0, 0.0],
+    ];
+    let tris: [Tri; 3] = [[0, 1, 2], [1, 2, 3], [2, 1, 4]];
+    let height = |t: Tri| least_height(&points, t).unwrap().0;
+    assert!(tris[1..]
+        .iter()
+        .all(|t| (SLIVER..SAME_CORNER).contains(&height(*t))));
+    let go = &|| Ok(());
+    assert_eq!(
+        strip_facets(&points, &tris, go).unwrap(),
+        [true, true, false]
+    );
+    // Whether [2, 1, 4] is of the strip or of a face is not certain, so nothing is taken out.
+    let mut left = tris.to_vec();
+    let taken = take_out_strips(&points, &mut left, &mut Vec::new(), go).unwrap();
+    assert_eq!((taken, left), ((0, 0, 0), tris.to_vec()));
+}
+
+#[test]
+fn no_strip_goes_where_one_with_a_crowded_edge_has_to_stay() {
+    let go = &|| Ok(());
+    let (mut points, with_a_strip) = box_with_a_strip();
+    let first = points.len() as u32;
+    // Apart from the box: a facet of no area with `along` other facets on its long side.
+    points.extend([[50.0, 0.0, 0.0], [51.0, 0.0, 0.0], [53.0, 0.0, 0.0]]);
+    points.extend((0..5).map(|i| [50.0, f64::from(i), 9.0]));
+    let mesh = |along: u32| -> Vec<Tri> {
+        let more = (0..along).map(|i| [first, first + 2, first + 3 + i]);
+        let flat = [[first, first + 1, first + 2]];
+        with_a_strip
+            .iter()
+            .copied()
+            .chain(flat)
+            .chain(more)
+            .collect()
+    };
+    // With none it stays alone; with five, more than two solids have, the box's strip stays too.
+    for (along, goes) in [(0, true), (5, false)] {
+        let mut tris = mesh(along);
+        let taken = take_out_strips(&points, &mut tris, &mut Vec::new(), go).unwrap();
+        assert_eq!(taken.0 > 0, goes, "{along}");
+        assert_eq!(tris != mesh(along), goes, "{along}");
+        assert!(tris.contains(&[first, first + 1, first + 2]), "{along}");
+    }
+}
+
+#[test]
+fn a_fin_that_taking_a_strip_out_leaves_back_to_back_goes() {
+    // A box with a facet of its side missing and a fin on its edge 4-5 out to corner 9, one side
+    // of the fin split at corner 8 and a facet of no area over the split. With that gone and the
+    // other side split too, the fin is two pairs of facets back to back. Left in, they took the
+    // place of the faces on the edge: 6080 mm³.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [30.0, 20.0, 10.0]);
+    points.extend([[6.0, 0.0, 10.0], [15.0, -8.0, 18.0]]);
+    triangles.retain(|t| *t != [3, 4, 7]);
+    triangles.extend([[4, 5, 9], [4, 9, 8], [8, 9, 5], [4, 8, 5]]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 6000.0, 1e-9);
+    assert_eq!(
+        (
+            r.report.facets_doubled,
+            r.report.slivers_removed,
+            r.report.triangles_removed,
+            r.report.holes_filled,
+            r.report.triangles_after,
+        ),
+        // The top's and the front's facet on the edge are split at corner 8: 12 and 2 more.
+        (4, 1, 5, 1, 14),
+        "{:?}",
+        r.report
+    );
+}
+
+#[test]
 fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
     let go = &|| Ok(());
     // Two fans over one straight edge of 40,000 stretches, one split at every even corner and
@@ -1161,7 +1272,7 @@ fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
     let mut splits = Vec::new();
     let taken = take_out_strips(&points, &mut tris, &mut splits, go).unwrap();
     // Every even side is split, and every odd one but the two of one stretch at the ends.
-    assert_eq!(taken, (n as usize - 1, fans - 2));
+    assert_eq!(taken, (n as usize - 1, fans - 2, 0));
     assert_eq!(tris.len(), 2 * n as usize);
     assert_eq!(splits.len(), 2 * (fans - 2));
     let uses = edge_uses(&tris);
@@ -1202,7 +1313,7 @@ fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
         let mut tris = mesh.clone();
         let mut splits = Vec::new();
         let taken = take_out_strips(points, &mut tris, &mut splits, go).unwrap();
-        assert_eq!((taken, tris), ((0, 0), mesh));
+        assert_eq!((taken, tris), ((0, 0, 0), mesh));
         assert!(splits.is_empty());
     }
 }

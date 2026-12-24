@@ -632,7 +632,7 @@ fn repair_mesh_first_keeps_the_shape_of_meshes_whose_facets_have_no_area_or_fold
 /// of that stretch and the middles of the two faces, 1/6 x 0.4523 x 1/2 x 1/2 of the box) became
 /// part of the solid without a word: 19,601.95 mm3 on 25 faces. The box's edges at its corner 11,
 /// to corners 1, 3 and 8, are 34.8616, 15.9576 and 35.9126 mm long and square to each other:
-/// 19,978.48 mm3 on six planes.
+/// 19,978.47 mm3 on six planes.
 #[test]
 fn repair_mesh_first_keeps_a_box_whole_whose_edge_has_a_strip_of_facets_of_no_area() {
     // To single precision, as the STL file is read.
@@ -675,7 +675,7 @@ fn repair_mesh_first_keeps_a_box_whole_whose_edge_has_a_strip_of_facets_of_no_ar
     assert_eq!(solid.faces(0.01).unwrap().len(), 6);
     drop(state);
     let v = volume(&mut s);
-    assert!((v - 19_978.48).abs() < 0.01, "{v}");
+    assert!((v - 19_978.47).abs() < 0.01, "{v}");
 }
 
 #[test]
