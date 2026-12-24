@@ -742,17 +742,22 @@ jobs:
             schedule) gpu=true ;;
             workflow_dispatch) if [ "$RELEASE_GATE" != true ]; then gpu=true; fi ;;
           esac
-          # The kernel's loopback tests: when the native checks test a kernel crate.
+          # The kernel's loopback tests: when the native checks test a kernel crate. Not on a pull
+          # request: its batch runs them before it lands (12-14 to 12-23 December 2026: the only failure
+          # in 5 of 2,274 pull request runs).
           loopback=false
-          if [ "$native" = true ]; then
+          if [ "$native" = true ] && [ "$EVENT_NAME" != pull_request ]; then
             case "$full $packages " in
               true\ *|*" solidcraft-kernel "*|*" solidcraft-kernel-solidcore "*) loopback=true ;;
             esac
           fi
-          # SolidCore checks: all of them where SolidCore is tested; an approved pull request's pushes
-          # run the lint alone.
+          # SolidCore checks: all of them wherever the batch, main or a hand-started run tests SolidCore.
+          # A pull request's full run leaves the wasm compile, cargo-deny and the publish dry run (like
+          # the doctests and the build on its own, below) to its batch; its pushes run the lint alone.
           solidcore_checks=
-          if [ "$solidcore" = true ]; then
+          if [ "$solidcore" = true ] && [ "$EVENT_NAME" = pull_request ]; then
+            solidcore_checks='["fmt and clippy", "kernel rig"]'
+          elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
           elif [ "$solidcore_lint" = true ]; then
             solidcore_checks='["fmt and clippy"]'
@@ -2247,7 +2252,11 @@ jobs:
           # solidcore/** changed on an approved pull request, in a merge group or on main.
           if [ "$SOLIDCORE_RUN" = true ]; then
             test "$SOLIDCORE_TESTS" = success
-            test "$SOLIDCORE_STANDALONE" = success
+            if [ "$EVENT_NAME" = pull_request ]; then
+              test "$SOLIDCORE_STANDALONE" = skipped
+            else
+              test "$SOLIDCORE_STANDALONE" = success
+            fi
           fi
           # The kernel rig: its own summary passes when the plan selected no area.
           if [ "$RIG_RUN" = true ]; then
@@ -2332,7 +2341,8 @@ jobs:
   solidcore-standalone:
     name: SolidCore builds on its own
     needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.solidcore == 'true') }}
+    # Not on a pull request: its batch runs this before it lands.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
     env:
@@ -2638,7 +2648,8 @@ jobs:
   solidcore-tests-extras:
     name: SolidCore tests (doctests and solids report)
     needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.solidcore == 'true') }}
+    # Not on a pull request: its batch runs this before it lands.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     defaults:
@@ -2708,7 +2719,9 @@ jobs:
           EXTRAS: ${{ needs.solidcore-tests-extras.result }}
         run: |
           echo "build=$BUILD shards=$SHARDS extras=$EXTRAS"
-          test "$BUILD" = success && test "$SHARDS" = success && test "$EXTRAS" = success
+          test "$BUILD" = success && test "$SHARDS" = success
+          # A pull request leaves the doctests and the solids report to its batch.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then test "$EXTRAS" = skipped; else test "$EXTRAS" = success; fi
       # Every SolidCore job passed on a fixed commit (a merge group, a batch, main): keep the result
       # under its key, for a later run with exactly the same solidcore/ tree and CI (Select checks).
       - name: Keep the passing result
