@@ -3045,6 +3045,21 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
+    // A patch's 3D loops picked anew, or saved before their curves were: their curves now.
+    if let FeatureKind::Patch { sketch: Some(sketch), profiles_3d, loops_3d, .. } = &nf.kind {
+        let same = matches!(&f.kind, FeatureKind::Patch { sketch: Some(was), profiles_3d: had, .. } if was == sketch && had == profiles_3d);
+        let named = loops_3d.len() == profiles_3d.len() && loops_3d.iter().zip(profiles_3d).all(|(l, i)| l.names(sketch.0, *i));
+        if !profiles_3d.is_empty() && (!named || !same || sets_path(set, "profiles_3d")) {
+            s.flush_deferred_edits();
+            if s.model.state().sketch(sketch.0).is_some() {
+                super::features::stable_patch_loops(s, &mut nf.kind);
+            } else if !same && s.doc.feature_index(sketch.0).is_some_and(|si| s.doc.marker.is_some_and(|m| si >= m)) {
+                // Rolled back: the loops there now can't be read. The same ones sent again keep
+                // the curves they have.
+                return Err(picks_past_marker(cmd, &f.name, "3D loops"));
+            }
+        }
+    }
     if !nf.kind.same_frame_inputs(&f.kind) {
         s.flush_deferred_edits();
         let st = s.model.state_before(id);
@@ -5379,10 +5394,17 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
 /// A loft saved before its sections were spaced by points on them (`measured_spacing`, #33625)
 /// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
 /// an edit moves only what it changes. Making the loft again gives it the new spacing.
+/// The speeds its ends above g0 leave circles at (`measured_ends`, #38055) are kept the same way.
 pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     match (before, after) {
-        (FeatureKind::Loft { measured_spacing: was, .. }, FeatureKind::Loft { measured_spacing, .. })
-        | (FeatureKind::SurfaceLoft { measured_spacing: was, .. }, FeatureKind::SurfaceLoft { measured_spacing, .. }) => *measured_spacing = *was,
+        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. })
+        | (
+            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, .. },
+            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, .. },
+        ) => {
+            *measured_spacing = *spacing;
+            *measured_ends = *ends;
+        }
         _ => {}
     }
 }
@@ -5604,6 +5626,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("allow_open").or_insert_with(|| json!(true));
+    }
+    // Nor `stays_surface`: a redefine keeps a closed result the surface body it was.
+    if let FeatureKind::Stitch { stays_surface: true, .. } = &old.kind
+        && cid == "surface.stitch"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("stays_surface").or_insert_with(|| json!(true));
     }
     // A stored length is sent through the command again, which reads a bare number in the
     // design's units; a stored bare number is millimetres, so say so.
@@ -6593,6 +6622,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             && was == &*plane
         {
             *normal = *kept;
+        }
+        // A cut by sketch curves keeps how it cuts a spline through an edit: one saved with an
+        // edge per span keeps them, and so what is built on them.
+        if let (FeatureKind::SplitFace { sketch: Some(_), whole_curves: was, .. }, FeatureKind::SplitFace { whole_curves, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *whole_curves = *was;
+        }
+        if let (FeatureKind::SurfaceTrim { curves: Some(was), .. }, FeatureKind::SurfaceTrim { curves: Some(now), .. }) = (&old.kind, &mut kind) {
+            now.whole_curves = was.whole_curves;
         }
         // A split by a sketch saved before a closed 3D curve cut only where it lies keeps its
         // whole sweep, and so the pieces built on, until an edit gives it a direction.
