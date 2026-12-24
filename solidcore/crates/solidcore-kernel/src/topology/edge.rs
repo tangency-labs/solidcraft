@@ -79,6 +79,7 @@
 //!   crossing line can lie 0.013 mm from its other branch, the two within 2e-5 between them: read
 //!   there, the cylinder's outside wall was taken for the inside one, and an Intersect kept the
 //!   whole cylinder (solidcraft#38174). Along the rest of the line they part by up to 3e-4.
+//!   Where no point shows them apart, the answer says so ([`RadialSector::crossed_back`]).
 //! - **Surface identity.** Upstream compares `SmSurface*` pointers (the target of
 //!   `GetUVTrimCurveOfSurface`, `IsSeam(const SmSurface&)`, `IsTopological`'s two
 //!   surfaces). A port face owns its surface, so a surface is named by the face holding
@@ -778,6 +779,12 @@ pub struct RadialSector {
     /// faces, not a face found to coincide with the classified face. The surface gate
     /// `faces_coincide` (WR-755) does not apply to it.
     pub zero_sector: bool,
+    /// Not upstream (solidcraft#38675): every point of the edge that gave this sector was read
+    /// past a second crossing of the faces, on the other side than they leave the edge on, and
+    /// none showed them more than the tolerance apart before it. It is the right side of faces
+    /// that only touch and the wrong one of faces that cross in a hairpin, and the edge does not
+    /// tell which: a caller that can read the face at another edge should.
+    pub crossed_back: bool,
 }
 
 /// An error a caller treats as a failed status: unported dependencies and
@@ -918,7 +925,10 @@ pub fn find_radial_sector_between(
                 continue;
             };
             if beyond.is_none() && side == SideRead::CrossedBack {
-                beyond = Some(sector);
+                beyond = Some(RadialSector {
+                    crossed_back: true,
+                    ..sector
+                });
             } else if beyond.is_none() || side == SideRead::Parted {
                 return Ok(sector);
             }
@@ -972,6 +982,7 @@ fn sector_of_class(
             class,
             RadialSectorClass::ZeroSector | RadialSectorClass::ZeroSectorMate
         ),
+        crossed_back: false,
     }))
 }
 
