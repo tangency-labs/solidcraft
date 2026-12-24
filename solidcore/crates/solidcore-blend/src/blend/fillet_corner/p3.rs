@@ -1596,7 +1596,10 @@ impl FilletCorner {
                                                        // there: each blend shrinks to the vertex, so on each face its rails
                                                        // meet at the vertex itself (not where the rails, run on past it,
                                                        // cross), and the corner has no patch
-                        let mut pinched = !is_chamfer_corner;
+                                                       // A chamfer of constant offsets shrinks as a round does (#37786); one of
+                                                       // constant width does not.
+                        let mut pinched =
+                            !is_chamfer_corner || solver_eus.iter().all(|&eu| constant_offsets(eu));
                         for &eu in solver_eus {
                             if !pinched {
                                 break;

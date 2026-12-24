@@ -35678,6 +35678,38 @@ fn a_second_diagonals_round_after_the_first_shrinks_to_the_crossing_of_two_cross
     assert!(at_5 < at_3 && at_3 < bare, "{bare} {at_3} {at_5}");
 }
 
+/// #37786: the four crease pieces of [`crossed_cylinders`] chamfered in one blend. A chamfer runs
+/// on constant offsets, so it narrows to the crossing as a round does, and the corner there is the
+/// pinch. This was refused with "Fillet Corner Error: Unable to Make Topology". The pieces meet
+/// at the crossing alone and the part is the same along both diagonals, so four pieces take away
+/// twice what one diagonal's two do.
+#[test]
+fn four_crease_chamfers_shrink_to_the_crossing_of_two_crossed_cylinders() {
+    all_fixes();
+    for size in [0.1, 1.0, 3.0] {
+        let taken = |pieces: usize| {
+            let (body, creases) = crossed_cylinders();
+            let before = volume(&body);
+            let edges = &creases[..pieces];
+            let made = blend(&body, Blend::Chamfer, edges, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|error| panic!("{size}, {pieces} pieces: {error:?}"));
+            assert_eq!(made.dropped, vec![false; pieces], "{size}");
+            body.check_solid().unwrap();
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{size}, {pieces} pieces: {check:?}");
+            assert_eq!(body.solid_count().unwrap(), 1, "{size}");
+            assert!(vertex_lies_at(&body, [0.0, 18.0, 0.0]), "{size}");
+            before - volume(&body)
+        };
+        let (diagonal, all) = (taken(2), taken(4));
+        assert!(diagonal > 0.0, "{size}: {diagonal}");
+        assert!(
+            (all - 2.0 * diagonal).abs() < 1e-4 * all,
+            "{size}: four pieces {all}, one diagonal {diagonal}"
+        );
+    }
+}
+
 /// #35160: the crossing of `four_crease_rounds_shrink_to_the_crossing_of_two_crossed_cylinders`
 /// asked to be set back 2: the setback corner is built there, as before the pinch, not the
 /// pinch's vertex the setback corner's edge loop cannot use. The blend builds a valid solid or

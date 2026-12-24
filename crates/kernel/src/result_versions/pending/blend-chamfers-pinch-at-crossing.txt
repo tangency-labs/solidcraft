@@ -1,0 +1,1 @@
+blend: chamfers that all shrink to the vertex where they meet end there with no corner patch, as rounds do (#37786)
