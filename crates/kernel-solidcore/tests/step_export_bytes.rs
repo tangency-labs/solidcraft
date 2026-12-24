@@ -173,13 +173,19 @@ const NO_READ_BACK: &[&str] = &[];
 /// a placement a few 1e-16 off those. Line by line that is three entities fewer (the placement's
 /// point and two directions) and one different (the surface); every other entity is the same text
 /// after the renumbering.
+/// Both `rod_doubled_edge.step` exports move with #33582, which gives a spline a tangent at a point
+/// where its first derivative is zero, for the steps that ask for one. Measured as the exports' text
+/// just before and just after it: of the 1750 lines only line #8, the uncertainty, differs,
+/// 0.21407085951831023 -> 0.2140708595187045 (3.9e-13 mm, 1.8e-12 relative). It is the widest edge
+/// tolerance, three times a measured gap, so the change is rounding in that measurement. Every
+/// point, curve, surface and face is the same text.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "a163efa94dec6023"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "16ffebbfa18acddb"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "c5dbe318303f8a92"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "60b3649d19a379df"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "e2b38893d7b1838b"),
@@ -238,7 +244,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/hole_round_revolved.step", "e1f127e272c4ff4d"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
-    ("tests/step-regressions/rod_doubled_edge.step", "c5dbe318303f8a92"),
+    ("tests/step-regressions/rod_doubled_edge.step", "60b3649d19a379df"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
@@ -247,6 +253,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/thin_plate_spline_round.step", "3d6cea157efd7d9c"),
     ("tests/step-regressions/thread_crest_band.step", "31553eedc077cfad"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "e5d0198ee2d623fa"),
+    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
     ("tests/step-regressions/torus_patch_and_rest.step", "9a92bc1a8809cd08"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "7372e950882b5490"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "d45d085e644c9bee"),

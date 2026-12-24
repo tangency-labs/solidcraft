@@ -2509,7 +2509,7 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
         return Ok(RequestTab::Active);
     };
     if let Some(cmd) = is_global_control_command(req)
-        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "file.new" | "view.next_tab" | "view.previous_tab")
     {
         return Ok(RequestTab::Active);
     }
@@ -3093,7 +3093,7 @@ fn read_params<T: serde::de::DeserializeOwned>(command: &str, p: &Value) -> Resu
 /// is off: the design stays behind the one shown, and the turn goes on with it there.
 const ACTIVATED_IN_BACKGROUND: &str = "Not brought to the front: Follow tabs opened by the Assistant is off, so the window keeps \
      showing the design the person is on. Your next commands act on this design in its background tab, where commands that \
-     need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
+     need it on screen (inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
      person to show this tab, or to turn that setting on and then send document.activate again, before such a command.";
 
 /// `document.list` and `document.activate`: the window answers them for every design tab, as the
@@ -4478,7 +4478,11 @@ fn view_tip(view: &DesignView, place: usize) -> String {
         ViewKind::Render => "tab_strip.workspace_render",
         ViewKind::Animation => "tab_strip.workspace_animation",
     });
-    if place < 9 { format!("{} · {workspace} · Alt+{}", view.name, place + 1) } else { format!("{} · {workspace}", view.name) }
+    if place >= 9 {
+        return format!("{} · {workspace}", view.name);
+    }
+    let key = crate::ui_kit::chord_label(&format!("Alt+{}", place + 1));
+    format!("{} · {workspace} · {key}", view.name)
 }
 
 /// A view as the strip draws it: its icon in the view's colour (the bar is dark in every theme)
@@ -6817,6 +6821,47 @@ mod tests {
         assert_eq!(design.features.len(), 1);
         control(&mut h.app, &json!({"answer":"cancel"}));
         assert_eq!(h.app.docs.count(), 3, "Cancel keeps the remaining tabs");
+    }
+
+    /// The browser's storage asks nothing before a file is replaced, so the host is told the
+    /// saving design's own files as the dialog is asked for: a tab's menu switches designs and
+    /// saves at once.
+    #[test]
+    fn save_from_a_tab_menu_tells_the_host_that_tabs_own_files() {
+        let mut h = crate::scenario::Harness::new();
+        let stored = std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<String, Vec<u8>>::new()));
+        let (own, taken) = (h.app.services.save_dialog_own.clone(), stored.clone());
+        h.app.services.pick_save = Some(Box::new(move |name: &str, _: &[&str]| {
+            // As the web app names a file: its own, or one no design has.
+            let mut path = format!("/opfs/{name}");
+            if taken.borrow().contains_key(&path) && !own.borrow().contains(&path) {
+                path = path.replace(".sc", " (2).sc");
+            }
+            Box::pin(std::future::ready(Some(path)))
+        }));
+        let writes = stored.clone();
+        h.app.services.persist_design = Some(Box::new(move |path, bytes| {
+            writes.borrow_mut().insert(path, bytes);
+            let (done, reply) = std::sync::mpsc::channel();
+            let _ = done.send(Ok(()));
+            reply
+        }));
+        let finish = |h: &mut crate::scenario::Harness| {
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            crate::save_job::tick(&mut h.app, true);
+        };
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        save_tab(&mut h.app, 0, false);
+        finish(&mut h);
+        let first = stored.borrow().get("/opfs/Untitled.sc").cloned().expect("the first design is stored");
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        switch(&mut h.app, 0);
+        *h.app.services.save_dialog_own.borrow_mut() = vec!["/opfs/Untitled.sc".into()];
+        save_tab(&mut h.app, 1, false);
+        finish(&mut h);
+        assert_eq!(stored.borrow().get("/opfs/Untitled.sc"), Some(&first), "the first design is not written over");
+        assert_eq!(h.app.session.path.as_deref(), Some("/opfs/Untitled (2).sc"));
     }
 
     /// A design saved to a file, then changed in the app and not saved again.

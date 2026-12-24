@@ -2107,6 +2107,33 @@ fn dimension_tool_dimensions_between_two_parallel_edges() {
     assert!(picked_shapes(&h.app).is_empty(), "the tool starts again, as the sketch's does");
 }
 
+/// In a detail view, two parallel edges are measured from the ends inside its circle (#37054): one
+/// of the plate's left end and one of its right end, each at 1:1 and cut through by the plate's
+/// bottom and top edges, whose other ends lie 100 mm away. Both read the plate's 20 mm height.
+#[test]
+fn dimension_tool_measures_a_details_edges_from_the_ends_it_shows() {
+    let (mut h, front) = plate_sheet();
+    for (end, at) in [(115.0, 70.0), (165.0, 160.0)] {
+        let boundary = json!({"circle": {"centre": [end, 180], "radius": 10}});
+        let detail = json!({"parent": front, "boundary_mm": boundary, "scale": "1:1", "place": {"at": [at, 80]}});
+        h.app.run("drawing.view.detail", detail).unwrap();
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        // On the plate's side of its end, which is at the detail's middle.
+        let x = if end < 140.0 { at + 6.0 } else { at - 6.0 };
+        click_paper(&mut h, x, 70.0);
+        click_paper(&mut h, x, 90.0);
+        assert_eq!(crate::drawing_workspace::dimension::picked_shapes(&h.app).len(), 2, "both edges are picked");
+        click_paper(&mut h, if end < 140.0 { at - 5.0 } else { at + 5.0 }, 80.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "{read}");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+    }
+}
+
 /// Two edges that aren't parallel dimension the angle between them: the plate's bottom edge and its
 /// left side, 90°.
 #[test]
@@ -5849,6 +5876,87 @@ fn pan_moves_the_sheet_and_leaves_the_design_camera() {
 }
 
 #[test]
+fn drawing_middle_drag_uses_the_preset_and_custom_mouse_bindings() {
+    use crate::prefs::{NavButton, nav_mode};
+    use crate::viewport::NavMode;
+    let (mut h, front) = plate_sheet();
+    let (cam, doc, undo) = (h.app.cam, h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.preferences.nav = "solidworks".into();
+    h.app.preferences.nav_button_map.clear();
+    assert_eq!(nav_mode(&h.app, NavButton::Middle, egui::Modifiers::NONE), Some(NavMode::Orbit));
+    for (button, binding, shift, expect) in [
+        ("middle", None, false, "pan"),
+        ("middle", Some("pan"), false, "pan"),
+        ("middle", Some("none"), false, "none"),
+        ("middle", Some("shift+pan"), false, "none"),
+        ("middle", Some("shift+pan"), true, "pan"),
+        ("left", Some("pan"), false, "pan"),
+        ("left", Some("zoom"), false, "zoom"),
+        ("middle", Some("zoom"), false, "zoom"),
+    ] {
+        h.app.preferences.nav_button_map.clear();
+        if let Some(binding) = binding {
+            h.app.preferences.nav_button_map.insert(button.to_owned(), binding.to_owned());
+        }
+        h.call("ui.view", json!({"view": "fit"}));
+        h.frames(4);
+        let from = view_edge(&mut h, &front);
+        let before = crate::scenario::rect_of("sheet:paper").unwrap();
+        let drag = json!({"x0":from.x,"y0":from.y,"x1":from.x+80.0,"y1":from.y+40.0,"button":button,"shift":shift,"steps":8});
+        assert_eq!(h.call("ui.drag", drag)["ok"], true);
+        h.frames(2);
+        let after = crate::scenario::rect_of("sheet:paper").unwrap();
+        if expect == "zoom" {
+            assert!((after.width() - before.width()).abs() > 1.0, "custom zoom");
+        } else {
+            let moved = after.min - before.min;
+            let target = if expect == "pan" { vec2(80.0, 40.0) } else { egui::Vec2::ZERO };
+            assert!((moved - target).length() < 2.0, "{button} {binding:?} shift={shift}: {moved:?}");
+            assert!((after.width() - before.width()).abs() < 1e-3);
+        }
+        assert_eq!(h.app.cam, cam);
+        assert_eq!(h.app.session.doc.to_json(), doc);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+#[test]
+fn fit_sheet_stops_the_last_wheel_gesture_and_accepts_the_next_one() {
+    let (mut h, _) = plate_sheet();
+    h.app.preferences.smooth_wheel_zoom = true;
+    let paper = || crate::scenario::rect_of("sheet:paper").unwrap();
+    let fitted = paper();
+    // Zoom away from the centre so residual scroll would shift the origin as well as the scale.
+    let at = fitted.center() + vec2(40.0, 30.0);
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    let wheel = |h: &mut Harness, lines: f32| {
+        h.frame_with(vec![egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        }]);
+    };
+    for _ in 0..4 {
+        wheel(&mut h, 3.0);
+    }
+    assert!((paper().width() - fitted.width()).abs() > 1.0);
+    h.app.run("view.fit", json!({})).unwrap();
+    for _ in 0..3 {
+        h.frame();
+        assert_eq!(paper(), fitted, "the pointer is still over the sheet");
+    }
+    wheel(&mut h, -2.0);
+    assert!((paper().width() - fitted.width()).abs() > 1.0, "fresh input during the tail");
+    h.app.run("view.home", json!({})).unwrap();
+    h.frames(60);
+    assert_eq!(paper(), fitted);
+    assert!(h.app.preferences.smooth_wheel_zoom);
+    assert!(!h.app.viewport.wheel_zoom_raw_until_idle);
+}
+
+#[test]
 fn navigation_tools_do_not_drag_drawing_views() {
     let (mut h, front) = plate_sheet();
     let (cam, doc, undo) = (h.app.cam, h.app.session.doc.to_json(), h.app.session.undo.len());
@@ -6060,7 +6168,7 @@ fn navigation_stops_a_live_drawing_drag() {
 /// still take ordinary drags, in one undo step, without moving either camera.
 #[test]
 fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
-    for kind in ["view", "dimension", "note", "group"] {
+    for (kind, binding) in [("view", None), ("dimension", None), ("note", None), ("group", None), ("view", Some("pan")), ("note", Some("zoom"))] {
         let (mut h, from) = if kind == "view" {
             let (mut h, front) = plate_sheet();
             let from = view_edge(&mut h, &front);
@@ -6082,6 +6190,9 @@ fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
         assert!(crate::drawing_workspace::active(&h.app));
         assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Orbit), "Orbit stayed latched after entering Drawing");
         assert_eq!(h.app.session.selection, selected, "the drawing's selection, including its group, was restored");
+        if let Some(binding) = binding {
+            h.app.preferences.nav_button_map.insert("left".into(), binding.into());
+        }
         let from = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(point);
         let (doc, undo, cam, sheet_cam) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.cam, h.app.drawing_workspace.page.cam);
         assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + 32.0, "y1": from.y + 24.0, "steps": 8}))["ok"], true);
