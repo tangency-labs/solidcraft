@@ -2106,8 +2106,11 @@ impl Surface {
         // Exact affine lift of a 2D B-spline curve onto a Plane when its control hull stays
         // inside the plane's evaluation domain (or out-of-bounds evaluation is enabled): avoids
         // cubic Hermite subdivision and preserves exact rational arcs and parameterization at
-        // every scale (#34865).
-        if let SurfaceKind::Plane(plane) = self.kind() {
+        // every scale (#34865). Only in an operation run again after a refusal
+        // ([`Kernel::with_exact_plane_lift`]).
+        if let (true, SurfaceKind::Plane(plane)) =
+            (k.caches.exact_plane_lift.get(), self.kind())
+        {
             if let Some(lifted) =
                 lift_bspline_on_plane(k, plane, uv_curve, interval, approx_tol_3d)?
             {
@@ -3420,6 +3423,7 @@ mod tests {
         };
 
         let k = Kernel::default();
+        k.caches.exact_plane_lift.set(true);
         let s = 200_000.0_f64;
         let r = s * 0.5;
         let dom = Extent2d::from_bounds(0.0, 0.0, s, s);

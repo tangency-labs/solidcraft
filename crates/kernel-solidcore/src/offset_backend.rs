@@ -638,8 +638,21 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
     let closed = !b.is_surface();
-    let (r, h) =
-        run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) })?;
+    let wall = Some(thickness.abs());
+    let made = run("thicken", b, wall, |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
+    // A flat sheet tens of metres wide can be refused for the fit of its own trims (#34865): it is
+    // tried once more with them lifted onto its planes exactly. Only after a refusal, as the
+    // walls come out in other faces (a round one whole, not in halves), which designs refer to.
+    let (r, h) = match made {
+        Err(e) if !closed && !matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) && (0..b.face_count()).any(|f| b.planar_face(f).is_some()) => {
+            match run("thicken", b, wall, |s| s.thicken_lifting_exactly(thickness, symmetric)) {
+                Err(KernelError::Stopped(again)) => return Err(KernelError::Stopped(again)),
+                Err(_) => return Err(e),
+                Ok(made) => made,
+            }
+        }
+        made => made?,
+    };
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));

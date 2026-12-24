@@ -5114,7 +5114,12 @@ impl OffsetExecutive {
                 // face with a wider extension still upgrades when a trim strays past the original
                 // domain), while tolerating domain-scaled floating-point ULP rounding
                 // (`extension_domain.scaled_zero()`) before refusing TrimPastExtension (#34865).
-                let extension_tol = crate::geom::tol::ScaledZero::scaled_zero(&extension_domain);
+                // Only in an operation run again after a refusal (`Kernel::with_exact_plane_lift`).
+                let extension_tol = if kernel.lifts_exactly_onto_planes() {
+                    crate::geom::tol::ScaledZero::scaled_zero(&extension_domain)
+                } else {
+                    crate::math::EFF_ZERO
+                };
                 let _ = choose_extended_domain_with_extension_tol(
                     trim_domain,
                     &original_domain,
