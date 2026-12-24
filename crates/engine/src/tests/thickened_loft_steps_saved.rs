@@ -170,9 +170,9 @@ fn a_split_thickened_loft_saved_by_0_70_0_opens_as_saved_and_takes_the_chamfer()
 /// #36364, which 0.70.0 built with one of its three faces facing the other way, that face turned
 /// with Reverse Normal as its message suggested, and the sheet thickened by 1 mm. A loft's faces
 /// all face one way now, so the step turns one away from the others and Thicken1 can't be rebuilt.
-/// The design opens with the body as 0.70.0 saved it, and says so; without the Reverse Normal step
-/// Thicken1 builds what a new design gives (the loft's faces face the other side than in 0.70.0,
-/// so the volume differs).
+/// The design opens with the body as 0.70.0 saved it, and says so. Without the Reverse Normal step
+/// nothing fails any more, and the rebuilt body, once asked for, is what a new design gives (the
+/// loft's faces face the other side than in 0.70.0, so the volume differs).
 #[test]
 fn a_loft_face_turned_by_hand_and_thickened_in_0_70_0_opens_as_saved_and_builds_without_that_step() {
     let mut s = open("loft-face-reversed-then-thickened-0.70.0.sc");
@@ -188,5 +188,7 @@ fn a_loft_face_turned_by_hand_and_thickened_in_0_70_0_opens_as_saved_and_builds_
     slab(&mut s, 2421.87292099807, "kept as saved");
     run(&mut s, "timeline.delete", json!({"feature": "ReverseNormal1"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    slab(&mut s, 2421.87292099807, "still kept as saved");
+    run(&mut s, "timeline.use_rebuilt", json!({"bodies": ["Slab"]}));
     slab(&mut s, 2410.565, "built again");
 }
