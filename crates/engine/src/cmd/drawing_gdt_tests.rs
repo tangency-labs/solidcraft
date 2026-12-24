@@ -1205,12 +1205,9 @@ fn a_query_finds_a_distance_between_corners_of_a_face_projected_whole_by_the_fac
     }
 }
 
-/// #36555: past 400 steps a face is named only by its place on its body (`Cleat:face:0`), which says
-/// no step. What is saved on it is then the step's that made the body, also while that is suppressed:
-/// a datum, the length of an edge, a height between two faces, and a distance between two corners that
-/// runs between no faces.
-#[test]
-fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
+/// 400 cubes of 10 along X, and after them `Cleat` (step 401), 50 × 20 × 20 from (0, 100, 0): so late
+/// that its faces are named only by their place on it (`Cleat:face:0`).
+fn past_the_naming_depth() -> Session {
     let cube = |id: u64, name: String, corner: [u64; 3], size: [&str; 3]| {
         let [length, width, height] = size;
         json!({
@@ -1223,7 +1220,16 @@ fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
     let mut doc = solidcraft_doc::Document::new("Long");
     doc.features = serde_json::from_value(Value::Array(features)).unwrap();
     doc.next_id = 402;
-    let mut s = Session::new(doc);
+    Session::new(doc)
+}
+
+/// #36555: past 400 steps a face is named only by its place on its body (`Cleat:face:0`), which says
+/// no step. What is saved on it is then the step's that made the body, also while that is suppressed:
+/// a datum, the length of an edge, a height between two faces, and a distance between two corners that
+/// runs between no faces.
+#[test]
+fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
+    let mut s = past_the_naming_depth();
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
     run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [25, 110, 20]}, "at": [25, 40]}));
     let corner = |x: u32, z: u32| json!({"vertex": [x, 100, z], "body": "Cleat"});
@@ -1251,6 +1257,50 @@ fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
     for target in waiting["items"].as_array().unwrap().iter().flat_map(|item| item["targets"].as_array().unwrap()) {
         assert_eq!(target["status"], "suppressed", "{target}");
     }
+}
+
+/// #36555: a body made anew under a deleted one's name has the same names on its faces past 400 steps,
+/// and is another body: asking for its top or an edge of that gives what is saved on it, and not what
+/// was on the old one, which is listed as lost.
+#[test]
+fn a_query_for_a_body_made_anew_past_the_naming_depth_leaves_out_what_was_on_the_old_one() {
+    let mut s = past_the_naming_depth();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let (top, edge) = (json!({"face": [25, 110, 20]}), json!({"edge": [25, 100, 20]}));
+    // A datum on the top, its flatness and the straightness of its front edge: their ids.
+    let annotate = |s: &mut Session| {
+        run(s, "annotation.datum.add", json!({"plane": plane, "controls": top, "at": [25, 40]}));
+        for (controls, characteristic) in [(top.clone(), "flatness"), (json!({"edge": edge}), "straightness")] {
+            let params = json!({"plane": plane, "controls": controls, "at": [70, 30], "characteristic": characteristic, "tolerance_mm": 0.1});
+            run(s, "annotation.frame.add", params);
+        }
+    };
+    let names = |reply: &Value| -> Vec<Value> {
+        let items = reply["items"].as_array().unwrap().iter();
+        items.map(|i| i["targets"][0]["name"].clone()).collect()
+    };
+    let asked = |s: &mut Session, on: &Value| run(s, "annotation.query", json!({"on": on, "members": true}));
+    annotate(&mut s);
+    let old = run(&mut s, "annotation.query", json!({"members": true}));
+    assert_eq!(old["total"], 3, "{old}");
+    let (on_top, on_edge) = (asked(&mut s, &top), asked(&mut s, &edge));
+    assert_eq!((ids(&on_top), ids(&on_edge)), (ids(&old)[..2].to_vec(), ids(&old)[2..].to_vec()));
+
+    run(&mut s, "timeline.delete", json!({"feature": "Cleat"}));
+    let anew = json!({"corner": [0, 100, 0], "length": 50, "width": 20, "height": 20, "body_name": "Cleat", "name": "Cleat"});
+    run(&mut s, "solid.box", anew);
+    for on in [&top, &edge] {
+        assert_eq!(asked(&mut s, on)["total"], 0, "{on}");
+    }
+    annotate(&mut s);
+    let (new_top, new_edge) = (asked(&mut s, &top), asked(&mut s, &edge));
+    assert_eq!((names(&new_top), names(&new_edge)), (names(&on_top), names(&on_edge)), "the names are the same");
+    assert_eq!((new_top["total"].as_u64(), new_edge["total"].as_u64()), (Some(2), Some(1)), "{new_top}, {new_edge}");
+    let new = [ids(&new_top), ids(&new_edge)].concat();
+    assert!(new.iter().all(|id| !ids(&old).contains(id)), "{new:?}");
+    // The old ones are all listed still.
+    assert_eq!(ids(&run(&mut s, "annotation.query", json!({"status": "lost"}))), ids(&old));
+    assert_eq!(run(&mut s, "annotation.query", json!({}))["total"], 6);
 }
 
 /// #36555: a height taken from two corners is the step's that made the faces it runs between, not the

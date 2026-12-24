@@ -152,11 +152,7 @@ impl Row<'_> {
     /// (`Cleat:face:0`), leaves the feature that made the body: the one the reference was saved
     /// with, or for a dimension, whose links save none, the body's.
     fn maker(&self, s: &Session, target: &ReferenceResult) -> Option<u64> {
-        made_by(s, &target.name).or_else(|| match self.record.controls() {
-            Some(ModelControls::Face { face, .. }) => Some(face.origin_feature),
-            Some(ModelControls::Edge { edge, .. }) => Some(edge.origin_feature),
-            _ => body_maker(s, &target.body),
-        })
+        made_by(s, &target.name).or_else(|| self.record.controls().and_then(saved_maker)).or_else(|| body_maker(s, &target.body))
     }
 
     /// The faces, edges and corners it is on, each with how it stands: what it measures, for one on
@@ -180,6 +176,8 @@ struct Asked {
     /// The name it has, or had when it was saved.
     name: String,
     body: Option<String>,
+    /// The feature that made that body, when the model has the face or edge.
+    maker: Option<u64>,
     path: Vec<u64>,
 }
 
@@ -190,12 +188,12 @@ impl Asked {
             OnParam { face: Some(face), edge: None, name: None, body: None, path } if path.is_empty() => {
                 let face = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(refused)?;
                 let parts = s.doc.feature_parts(&s.model, Reference::Face(&face));
-                Ok(Asked { parts, name: face.name, body: Some(face.body), path: face.path })
+                Ok(Asked { parts, name: face.name, body: Some(face.body), maker: Some(face.origin_feature), path: face.path })
             }
             OnParam { edge: Some(edge), face: None, name: None, body: None, path } if path.is_empty() => {
                 let edge = s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(refused)?;
                 let parts = s.doc.feature_parts(&s.model, Reference::Edge(&edge));
-                Ok(Asked { parts, name: edge.name, body: Some(edge.body), path: edge.path })
+                Ok(Asked { parts, name: edge.name, body: Some(edge.body), maker: Some(edge.origin_feature), path: edge.path })
             }
             OnParam { name: Some(name), face: None, edge: None, body, path } => Asked::named(s, name, body, path),
             _ => Err(bad(QUERY, "`on` takes one of `face`, `edge` and `name`, and `body` and `path` only with `name`")),
@@ -204,27 +202,28 @@ impl Asked {
 
     fn named(s: &Session, name: String, body: Option<String>, path: Vec<u64>) -> Result<Asked> {
         let state = s.model.state();
-        let mut found: Vec<(String, Vec<ReferencePart>)> = Vec::new();
+        let mut found: Vec<(&str, u64, Vec<ReferencePart>)> = Vec::new();
         for b in state.bodies.iter().filter(|b| body.as_ref().is_none_or(|wanted| *wanted == b.name)) {
             let face = ModelFace { body: b.name.clone(), origin_feature: b.feature, name: name.clone(), path: path.clone() };
             let edge = ModelEdge { body: b.name.clone(), origin_feature: b.feature, name: name.clone(), path: path.clone() };
             let faces = s.doc.feature_parts(&s.model, Reference::Face(&face));
             let parts = if faces.is_empty() { s.doc.feature_parts(&s.model, Reference::Edge(&edge)) } else { faces };
             if !parts.is_empty() {
-                found.push((b.name.clone(), parts));
+                found.push((b.name.as_str(), b.feature, parts));
             }
         }
-        if let [(first, _), (second, _), ..] = found.as_slice() {
+        if let [(first, ..), (second, ..), ..] = found.as_slice() {
             return Err(bad(QUERY, format!("`{name}` is on body `{first}` and on `{second}`: say which with `body`")));
         }
-        let parts = found.pop().map(|(_, parts)| parts).unwrap_or_default();
-        Ok(Asked { parts, name, body, path })
+        let (maker, parts) = found.pop().map_or((None, Vec::new()), |(_, maker, parts)| (Some(maker), parts));
+        Ok(Asked { parts, name, body, maker, path })
     }
 
-    /// Whether `reference`, saved in component `saved_in`, is what is asked about: found there now,
-    /// or saved under its name when the model has nothing for one of the two any more.
-    fn is(&self, s: &Session, saved_in: u64, reference: &ReferenceResult) -> bool {
-        let (gone, found) = (self.parts.is_empty(), parts(s, reference));
+    /// Whether `reference`, saved in component `saved_in` on a body that feature `maker` made (`None`
+    /// for a dimension's, whose links save none), is what is asked about: found there now, or saved
+    /// under its name when the model has nothing for one of the two any more.
+    fn is(&self, s: &Session, saved_in: u64, reference: &ReferenceResult, maker: Option<u64>) -> bool {
+        let (gone, found) = (self.parts.is_empty(), parts(s, reference, maker));
         if !gone && !found.is_empty() {
             return found.iter().any(|part| self.has(s, saved_in, part, &reference.path));
         }
@@ -235,7 +234,10 @@ impl Asked {
             (false, true) => s.doc.is_saved_at(body_component(s, &reference.body), saved_in, &self.path),
             (false, false) => reference.path == self.path,
         };
-        here && same_edge(&reference.name, &self.name) && self.body.as_ref().is_none_or(|b| *b == reference.body)
+        // A name that says no step is only a place on its body, and another body made under the same
+        // name has others there.
+        let same_body = || made_by(s, &reference.name).is_some() || maker.zip(self.maker).is_none_or(|(saved, now)| saved == now);
+        here && same_edge(&reference.name, &self.name) && self.body.as_ref().is_none_or(|b| *b == reference.body) && same_body()
     }
 
     /// Whether `part`, saved in component `saved_in` for the placement `path`, is asked about: there
@@ -248,7 +250,7 @@ impl Asked {
     /// distance between two flat faces.
     fn is_measured(&self, s: &Session, host: &Host<'_>, c: &Constraint) -> bool {
         let saved_in = host.plane.component;
-        host.now.measured(&c.id).iter().any(|(reference, _)| self.is(s, saved_in, reference))
+        host.now.measured(&c.id).iter().any(|(reference, _)| self.is(s, saved_in, reference, None))
             || (!self.parts.is_empty()
                 && faces_between(s, host.plane, &host.now, &c.id).iter().any(|face| {
                     let found = s.doc.reference_shape(&s.model, Reference::Face(face));
@@ -257,11 +259,22 @@ impl Asked {
     }
 }
 
+/// The feature that made the body `controls` is on, as it was saved with it. `None` on a dimension.
+fn saved_maker(controls: &ModelControls) -> Option<u64> {
+    match controls {
+        ModelControls::Face { face, .. } => Some(face.origin_feature),
+        ModelControls::Edge { edge, .. } => Some(edge.origin_feature),
+        ModelControls::Dimension { .. } => None,
+    }
+}
+
 /// The face or edge of the model `reference` finds now, or the pieces a later step cut it into: what
 /// is saved on it is lost then, and is still asked about with each piece. None for a corner, which is
-/// no part of a face or an edge.
-fn parts(s: &Session, reference: &ReferenceResult) -> Vec<ReferencePart> {
-    let Some(origin_feature) = s.model.state().body(&reference.body).map(|b| b.feature) else { return Vec::new() };
+/// no part of a face or an edge, and where the name says no step and the body isn't the one that
+/// feature `maker` made.
+fn parts(s: &Session, reference: &ReferenceResult, maker: Option<u64>) -> Vec<ReferencePart> {
+    let Some(now) = s.model.state().body(&reference.body).map(|b| b.feature) else { return Vec::new() };
+    let origin_feature = maker.filter(|_| made_by(s, &reference.name).is_none()).unwrap_or(now);
     let (body, name, path) = (reference.body.clone(), reference.name.clone(), reference.path.clone());
     match reference.kind.as_str() {
         "face" => s.doc.reference_parts(&s.model, Reference::Face(&ModelFace { body, origin_feature, name, path })),
@@ -315,7 +328,7 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         rows = with_their_datums(rows, |row| match (row.record.constraint(), row.record.controls()) {
             (Some(constraint), _) => measured.contains(&(row.host.plane.id, constraint)),
-            (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| asked.is(s, row.host.plane.component, r))),
+            (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| asked.is(s, row.host.plane.component, r, saved_maker(c)))),
         });
         if rows.is_empty() && asked.parts.is_empty() {
             let (at, there) = if asked.path.is_empty() { ("of the model", "") } else { ("at that `path`", " there") };
