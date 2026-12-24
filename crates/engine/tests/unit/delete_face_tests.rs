@@ -193,8 +193,9 @@ fn two_rounds_beside_a_slanted_wall_come_off_with_the_right_volume() {
 }
 
 /// #38574: `delete-face-two-rounds-short-0.70.0.sc`, saved by the SolidCraft 0.70.0 release, is the
-/// part above with the same two rounds taken off, 0.107 too small. Opened now, the rebuild says that
-/// the part came out differently and keeps it, and Undo shows it with the volume worked out above.
+/// part above with the same two rounds taken off, 0.107 too small. Opened now, it shows as saved until
+/// the rebuild ends, which says that the part came out differently. That shape cannot be kept beside
+/// the design, which is said too, so the part then has the volume worked out above.
 #[test]
 fn two_rounds_0_70_0_took_off_too_small_say_so_and_are_right_when_rebuilt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-two-rounds-short-0.70.0.sc");
@@ -208,9 +209,7 @@ fn two_rounds_0_70_0_took_off_too_small_say_so_and_are_right_when_rebuilt() {
     };
     is(&mut opened, saved, "shown as saved");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Part came out differently"), "{said}");
-    is(&mut opened, saved, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(said.contains("Part came out differently") && said.contains("its saved shape could not be kept"), "{said}");
     is(&mut opened, want, "rebuilt");
 }
 
