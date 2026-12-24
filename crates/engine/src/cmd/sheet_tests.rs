@@ -1747,6 +1747,66 @@ fn a_second_bend_that_does_not_fit_past_the_first_is_refused() {
     assert_eq!(by_hand.doc.features.len(), 3, "nothing was added");
 }
 
+/// Only a bend whose flat side faces the new edge takes flat from it (#28156). A 100 x 60 sheet
+/// (T = R = 2) has a slot from y = 5 to 7, open at x = 0. The flange on the slot's edge at y = 7
+/// bends over y = 7 to 11, away from the edge at y = 0, whose own bend takes y = 0 to 4: they are
+/// 3 mm apart, and both build, whichever comes first.
+#[test]
+fn a_bend_across_a_slot_that_faces_away_leaves_the_next_bend_its_flat() {
+    // The sheet less the slot, less each bend's setback of 4; a quarter bend, π/4·(4² − 2²), and
+    // the leg past it, on the 60 of the slot's edge and the 100 of the sheet's.
+    let want = (100.0 * 60.0 - 60.0 * 2.0) * 2.0 + 60.0 * (PI * 3.0 + (5.0 - 4.0 - 4.0) * 2.0) + 100.0 * (PI * 3.0 + (20.0 - 4.0 - 4.0) * 2.0);
+    let slot = json!({"edges": [[30, 7, 2]], "height": 5, "angle": 90, "flip": true, "bend_relief_shape": "tear"});
+    let outer = json!({"edges": [[50, 0, 2]], "height": 20, "angle": 90});
+    for (name, order) in [("slot first", [&slot, &outer]), ("outer first", [&outer, &slot])] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name":"R","thickness":"2 mm","bend_radius":"2 mm","k_factor":0.44,"active":true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 60], [0, 60], [0, 7], [60, 7], [60, 5], [0, 5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        for flange in order {
+            run(&mut s, "sheet.flange", flange.clone());
+        }
+        assert!(no_errors_or_warnings(&s), "{name}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{name}: {} vs {want}", volume(&mut s));
+    }
+}
+
+/// A strip with a 120° flange on both long edges (T = 1, R = 1.5) needs 2·2.5·tan 60° = 8.66025
+/// of width for its two bends. 8.66, the same size rounded to two decimals, builds (#28156). A
+/// strip that is refused builds once it is as much wider as the message asks for.
+#[test]
+fn a_strip_between_two_bends_may_be_rounded_and_the_width_asked_for_is_enough() {
+    let strip = |width: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name":"R","thickness":"1 mm","bend_radius":"1.5 mm","k_factor":0.44,"active":true}));
+        base(&mut s, 100.0, width);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1]], "height": 20, "angle": 120}));
+        let e = s.execute("sheet.flange", &json!({"edges": [[50, width, 1]], "height": 20, "angle": 120})).err().map(|e| e.to_string());
+        assert!(e.is_some() || no_errors_or_warnings(&s), "{width}: {:?}", s.model.results);
+        (s, e)
+    };
+    let (mut rounded, e) = strip(8.66);
+    assert_eq!(e, None);
+    // A wider strip has only more flat between the same two bends: 100 x 1 for each mm.
+    let (mut wide, e) = strip(9.0);
+    assert_eq!(e, None);
+    let want = volume(&mut wide) - (9.0 - 8.66) * 100.0;
+    // The bends overlap by 0.00025 of the width, so the part is that much of the flat off at
+    // most, give or take the rounding of the volumes.
+    let off = (5.0 * 3.0_f64.sqrt() - 8.66) * 100.0 + 1e-6;
+    assert!((volume(&mut rounded) - want).abs() <= off, "{} vs {want}", volume(&mut rounded));
+
+    for width in [8.6, 8.6543, 8.4321, 8.0, 7.7777] {
+        let e = strip(width).1.unwrap_or_default();
+        let asked: f64 = e.split("at least ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN);
+        let lacks = 5.0 * 3.0_f64.sqrt() - width;
+        assert!(asked >= lacks - 1e-6 && asked < lacks + 0.002, "{width}: asks for {asked}, lacks {lacks}: {e}");
+        assert_eq!(strip(width + asked).1, None, "{width} + {asked}");
+    }
+}
+
 /// `sheet-flanges-overlap-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the plate of
 /// [`a_second_bend_that_does_not_fit_past_the_first_is_refused`] with the 7 high flange `First` and
 /// the 20 high `Second` on its far edge, which that release built with the two bends folded through

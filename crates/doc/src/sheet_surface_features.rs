@@ -1676,13 +1676,15 @@ impl SurfaceSheet {
             // On the far edge of a flange, the bend before it took its own setback off the
             // panel's flat: beside it, this bend must start within what is left, or the two
             // overlap (#28156). Only the stretch this bend runs along counts, its ends set back.
+            // A size rounded to a few decimals may fall short by up to a micrometre.
             if check_overlap
                 && let Some(room) = self.flat_past_parallel_bend(edge.panel, (anchor.0 - out * by, anchor.1 - out * by))
-                && start > room + 1e-6
+                && start > room + 1e-3
             {
+                // Rounded up, so that a part made that much wider has room.
+                let lacks = ((start - room) * 1e3 - 1e-6).ceil() / 1e3;
                 return err(format!(
-                    "the bend starts {start:.3} mm in from the edge, but the panel is flat for only {room:.3} mm past the bend before it, so the two bends would overlap: make the part between the two bends at least {:.3} mm wider",
-                    start - room
+                    "the bend starts {start:.3} mm in from the edge, but the panel is flat for only {room:.3} mm past the bend before it, so the two bends would overlap: make the part between the two bends at least {lacks:.3} mm wider"
                 ));
             }
             plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip });
@@ -3735,17 +3737,22 @@ impl SurfaceSheet {
     /// How much of panel `panel` lies flat inside its straight edge `(a, b)`, up to the nearest
     /// bend running parallel to the edge alongside it (the bend that made a flange, at the far
     /// edge of that flange): the distance from the edge in to that bend's anchor, less the bend's
-    /// setback (from its anchor to its tangent line on the panel). `None` where no bend runs so.
+    /// setback (from its anchor to its tangent line on the panel). A bend whose flat lies on its
+    /// other side, past it from the edge (one across a slot, say), takes none of the flat beside
+    /// the edge and is left out. `None` where no bend runs so.
     fn flat_past_parallel_bend(&self, panel: usize, (a, b): (Vec2, Vec2)) -> Option<f64> {
         let t = self.sheet.thickness;
         self.sheet
             .joints
             .iter()
             .filter_map(|j| match &j.kind {
-                JointKind::Bend(bend) => [&j.a, &j.b]
+                JointKind::Bend(bend) => [(&j.a, 1.0), (&j.b, -1.0)]
                     .into_iter()
-                    .find(|an| an.panel == panel)
-                    .and_then(|an| cad_geom::vec_geom::parallel_inside(a, b, an.origin, an.dir, bend.length))
+                    .find(|(an, _)| an.panel == panel)
+                    // The bend's flat lies left of its anchor on panel `a`, right of it on `b`;
+                    // the edge's lies left of the edge, so the two face each other when opposed.
+                    .filter(|(an, side)| (an.dir * *side).dot(b - a) < 0.0)
+                    .and_then(|(an, _)| cad_geom::vec_geom::parallel_inside(a, b, an.origin, an.dir, bend.length))
                     .map(|inside| inside - bend.setback(t)),
                 _ => None,
             })
