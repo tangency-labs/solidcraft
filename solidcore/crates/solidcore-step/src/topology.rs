@@ -810,7 +810,7 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
                 return Err(format!("more than {MAX_FACES} faces"));
             }
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
-            let read = b.face(f, 0).and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
+            let read = b.face(f, 0).and_then(|(face, forward)| b.finish_alone(item, (face, forward != flip)));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
                 Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep) },
@@ -1526,6 +1526,14 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.asm.finish(item, name, shells, kind)
     }
 
+    /// [`Self::finish`] for one face read on its own: refused where its spline surface, closed as
+    /// far as it meets itself, is ([`Assembly::finish`]).
+    fn finish_alone(mut self, item: u64, face: (u32, bool)) -> R<Solid> {
+        self.join_vertices()?;
+        self.asm.source_bytes = self.ex.source_bytes as u64;
+        self.asm.finish_with_slivers(item, String::new(), vec![vec![face]], Kind::Model)
+    }
+
     /// A use's start and end vertices, each its joined set's root ([`Builder::meet`]).
     fn ends(&mut self, (edge, forward): (u32, bool)) -> R<[u32; 2]> {
         let e = self.asm.edges.get(edge as usize).ok_or("edge reference")?;
@@ -1999,6 +2007,16 @@ fn map_bspline_surface(b: &BSplineSurface) -> R<BSurface> {
 /// closed (`SurfaceEval` does, the kernel's trims do not, and a trim across the seam came out
 /// running back round the ring), so those are made one as well.
 pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
+    closed_where_it_meets(s, tol, true)
+}
+
+/// [`closed_within`] for a surface that meets itself within `tol` along one parameter only, and is
+/// not taken as closed there already: `None` for a ring.
+pub(crate) fn closed_one_way(s: &BSurface, tol: f64) -> Option<BSurface> {
+    closed_where_it_meets(s, tol, false)
+}
+
+fn closed_where_it_meets(s: &BSurface, tol: f64, rings: bool) -> Option<BSurface> {
     let (u_knots, v_knots, rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
             (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
@@ -2051,11 +2069,19 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
         // most δ / 2 × the net's size / its least weight. Together within the tolerance.
         let by_weights = 0.5 * weights * size / least_weight;
         let moves = 0.5 * gap + by_weights;
-        Some((gap > EFF_ZERO && gap <= tol && width > 10.0 * tol && moves <= tol).then_some(moves))
+        let apart = if rings { EFF_ZERO } else { 0.0 };
+        Some((gap > apart && gap <= tol && width > 10.0 * tol && moves <= tol).then_some(moves))
     };
     let moves = [meets(0)?, meets(1)?];
     if moves == [None, None] {
         return None;
+    }
+    if !rings {
+        let period = SurfaceEval::new(s).ok()?.domain().period;
+        let one = matches!(moves, [Some(_), None] | [None, Some(_)]);
+        if !one || moves.iter().zip(period).any(|(m, p)| m.is_some() && p.is_some()) {
+            return None;
+        }
     }
     // Closed along both, the surface moves by the two together at most.
     if !(moves.iter().flatten().sum::<f64>() <= tol) {

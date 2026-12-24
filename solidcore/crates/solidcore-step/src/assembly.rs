@@ -378,6 +378,10 @@ pub(crate) struct FaceB {
     /// Its spline surface was closed on itself within the tolerance as the face was added
     /// (`crate::topology::closed_within`): the file's seam edges lie on the ends it had.
     pub(crate) closed: bool,
+    /// Its surface where `closed`, closed one way at most (`crate::topology::closed_one_way`), and
+    /// whether it was: what [`Assembly::finish`] reads the body with where it is refused with the
+    /// ends made one.
+    pub(crate) one_way: Option<Box<(BSurface, bool)>>,
 }
 
 /// A face's surface and edge loops as its producer gave them, and the producer's pcurve of each
@@ -765,7 +769,7 @@ impl<'t> Assembly<'t> {
             }
             _ => bounds,
         };
-        let mut closed_here = false;
+        let mut one_way = None;
         let mut surface = match crate::topology::closed_within(&surface, self.tol) {
             Some(closed) => {
                 // Ends the evaluator took as one already are no change to tell of.
@@ -773,7 +777,9 @@ impl<'t> Assembly<'t> {
                 if periods(&surface) != periods(&closed) {
                     self.splines_closed += 1;
                 }
-                closed_here = true;
+                let once = crate::topology::closed_one_way(&surface, self.tol);
+                let was = once.is_some();
+                one_way = Some(Box::new((once.unwrap_or(surface), was)));
                 closed
             }
             None => surface,
@@ -791,10 +797,20 @@ impl<'t> Assembly<'t> {
             self.poles_made_exact += sides;
             surface = poled;
         }
+        if let Some(before) = &mut one_way
+            && let Some((poled, _)) = crate::topology::poles_within(&before.0, self.tol, &corners)
+        {
+            before.0 = poled;
+        }
         // A control net that turns back on itself within the tolerance is unfolded.
         if let Some((unfolded, moved)) = crate::topology::unfolded_surface(&surface, self.tol) {
             self.points_unfolded += moved;
             surface = unfolded;
+        }
+        if let Some(before) = &mut one_way
+            && let Some((unfolded, _)) = crate::topology::unfolded_surface(&before.0, self.tol)
+        {
+            before.0 = unfolded;
         }
         // A face that has the sphere's own seam, beside a hole's rim or a point it touches something
         // at, keeps the axis that seam is a meridian of (#31933).
@@ -821,7 +837,8 @@ impl<'t> Assembly<'t> {
             }
         }
         let i = index(self.faces.len())?;
-        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, sided: false, given: None, closed: closed_here });
+        let closed = one_way.is_some();
+        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, sided: false, given: None, closed, one_way });
         Ok(i)
     }
 
@@ -1291,7 +1308,33 @@ impl<'t> Assembly<'t> {
     /// sliver the refusal does not name reads, and is kept; a refusal that names none stands.
     /// So does the refusal where the read after a face of no area is left out (its edges not one
     /// pair, or none long) is refused again: it stays the first read's.
-    pub fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+    ///
+    /// A body with spline surfaces closed on themselves, their seams put on them, is read again
+    /// where that is refused: with each surface closed one way at most, its seams as written.
+    /// Not what is left of a body refused already, some of its faces ([`Kind::Open`]) or one alone
+    /// ([`Self::finish_with_slivers`]): with a face of a ring's four back that way, the ring came in
+    /// closed with a quarter of its volume.
+    pub fn finish(self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+        if matches!(kind, Kind::Open { .. }) || !self.faces.iter().any(|f| f.closed) {
+            return self.finish_with_slivers(item, name, shells, kind);
+        }
+        let mut one_way = self.clone();
+        one_way.splines_closed = 0;
+        for face in &mut one_way.faces {
+            face.closed = false;
+            if let Some(before) = face.one_way.take() {
+                let (surface, closed) = *before;
+                face.surface = surface;
+                face.extent = None;
+                one_way.splines_closed += usize::from(closed);
+            }
+        }
+        self.finish_with_slivers(item, name.clone(), shells.clone(), kind)
+            .or_else(|refusal| one_way.finish_with_slivers(item, name, shells, kind).map_err(|_| refusal))
+    }
+
+    /// [`Self::finish`], each spline surface closed as far as it meets itself or the body refused.
+    pub fn finish_with_slivers(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         if !self.has_slivers()? {
             return self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new());
         }

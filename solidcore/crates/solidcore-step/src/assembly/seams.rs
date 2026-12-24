@@ -540,7 +540,8 @@ impl Assembly<'_> {
         while !seams.is_empty() {
             let meets = |(_, e): &(usize, u32)| self.edges.get(*e as usize).is_some_and(|x| x.vertices.iter().any(|v| settled.contains(v)));
             let next = seams.iter().position(meets).unwrap_or(0);
-            let (fi, e) = seams.remove(next);
+            let Some(&(fi, e)) = seams.get(next) else { break };
+            seams.retain(|s| *s != (fi, e));
             let Some((surface, curve, interval)) = self.seam_line(fi, e, &settled) else { continue };
             let Some(ends) = CurveEval::new(&curve).ok().and_then(|c| Some([c.point(interval[0])?, c.point(interval[1])?])) else { continue };
             let (Some(face), Some(edge)) = (self.faces.get_mut(fi), self.edges.get_mut(e as usize)) else { continue };
@@ -1178,6 +1179,7 @@ impl Assembly<'_> {
                 sided: false,
                 given: None,
                 closed: false,
+                one_way: None,
             });
         }
         let mut iter = built.into_iter();
