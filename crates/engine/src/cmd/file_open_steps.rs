@@ -223,9 +223,23 @@ impl OpenSteps {
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
+        // A model taken as saved that holds a body in another component than the design records
+        // (#33535) is evaluated now: these steps run outside `Session::execute`, so no refresh
+        // after a command would evaluate it before the first edit. Every result before the first
+        // stale state is reused.
+        if !evaluated && !self.model.stamps_hold(&self.doc) {
+            self.model.evaluate_shared(&self.doc);
+        }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        // The pieces a join of an older design split a body into, named as that design has them, as
+        // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
+        let mut opened = opened;
+        if evaluated && opened.doc.pieces_named_before {
+            let saved = self.stale.as_ref().or(self.taken.as_ref());
+            self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
+        }
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
         // Another build's model that could not be taken after all (another check mode): the
         // design was evaluated here, and is compared with it as an open that rebuilt first is.

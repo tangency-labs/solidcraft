@@ -89,11 +89,28 @@ pub(crate) fn add_line_colours(app: &SolveApp, params: &mut Value) {
     }
 }
 
-/// The file name offered: the drawing's name, and the sheet's when only one sheet is written.
+/// The name an export starts from. A saved design with one drawing gives its file's name, so a
+/// design saved as a copy of another offers its own name, not the drawing name it was copied with.
+/// Otherwise the drawing's name, or the design's when the drawing has none.
+fn export_name(app: &SolveApp, drawing: Option<&solidcraft_engine::doc::drawing::Drawing>) -> String {
+    let file = app.session.path.as_deref().and_then(|path| Path::new(path).file_stem()).map(|stem| stem.to_string_lossy().into_owned());
+    match file.filter(|stem| !stem.is_empty() && app.session.doc.drawings.len() == 1) {
+        Some(stem) => stem,
+        None => drawing.map(|d| d.name.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| app.session.doc.name.clone()),
+    }
+}
+
+/// The choices the panel opens with: what was last exported in this session, on any sheet, or the
+/// defaults. The sheets chosen for SVG or PNG belong to one drawing, so they start again.
+pub(super) fn opening_form(app: &SolveApp) -> ExportForm {
+    app.drawing_workspace.export_last.clone().map(|last| ExportForm { selected: None, ..last }).unwrap_or_default()
+}
+
+/// The file name offered: the design's ([`export_name`]), and the sheet's when only one sheet is written.
 fn file_name(app: &SolveApp, form: &ExportForm, sheet: Option<u64>) -> String {
     let (_, _, extension) = FORMATS[form.format.min(FORMATS.len() - 1)];
     let drawing = app.session.drawing("drawing.inspect").ok();
-    let name = drawing.map(|d| d.name.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| app.session.doc.name.clone());
+    let name = export_name(app, drawing.map(|d| d.as_ref()));
     let one = !(FORMATS[form.format.min(FORMATS.len() - 1)].1 == "pdf" && form.all_sheets);
     let sheet_name = drawing.zip(sheet).and_then(|(d, id)| d.sheets.iter().find(|s| s.id == id).map(|s| s.name.clone()));
     match sheet_name {
@@ -185,7 +202,7 @@ fn export_selected(
         return;
     };
     let (drawing_id, session) = (drawing.id, app.session.uid);
-    let name = if drawing.name.is_empty() { &app.session.doc.name } else { &drawing.name };
+    let name = &export_name(app, Some(drawing.as_ref()));
     let files: Vec<_> = drawing
         .sheets
         .iter()
@@ -264,7 +281,7 @@ fn sheet_choices(app: &SolveApp, ui: &mut egui::Ui, form: &mut ExportForm) -> bo
 
 /// The panel: its rows, then Cancel and Export. True when it closes.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
-    let mut form = app.drawing_workspace.export.take().unwrap_or_default();
+    let mut form = app.drawing_workspace.export.take().unwrap_or_else(|| opening_form(app));
     let sheets = app.session.drawing("drawing.inspect").map(|d| d.sheets.len()).unwrap_or_default();
     let has_folder = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
     let (cancel, go, batch) = super::inset(ui, |ui| {
@@ -341,10 +358,12 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             export_selected(app, selected, format, extension, form.stamp, lines);
+            app.drawing_workspace.export_last = Some(form.clone());
             // Keep the choice while the folder picker is open. Cancel returns to it.
             app.drawing_workspace.export = Some(form);
             return false;
         } else {
+            app.drawing_workspace.export_last = Some(form.clone());
             export(app, form);
         }
     } else if !cancel {
@@ -475,6 +494,47 @@ pub(super) mod tests {
         let path = h.dir.join("drawing.pdf").to_string_lossy().into_owned();
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert_eq!(said, tr!("ui.saved_to", path = &path), "nothing off the sheet: the status as it was");
+    }
+
+    /// A design saved as a copy of another keeps the drawing name it was copied with: the export
+    /// offers the design's own file name. The next export opens with the choices of the last.
+    #[test]
+    fn export_offers_the_designs_file_name_and_remembers_the_last_choices() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.sheet.add", json!({})).unwrap();
+        h.app.run("drawing.set", json!({"name": "Bracket-0001"})).unwrap();
+        h.app.session.path = Some(h.dir.join("Bracket-0002.sc").to_string_lossy().into_owned());
+        h.frames(4);
+        h.app.ui.tab = "DRAWING REVIEW".into();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"button:drawing.export"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.drawing_workspace.export.clone().unwrap_or_default(), ExportForm::default(), "the first export opens with the defaults");
+        h.app.drawing_workspace.export = Some(ExportForm { all_sheets: true, stamp: Some(false), ..Default::default() });
+        h.frames(2);
+        let offered = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (seen, dir) = (offered.clone(), h.dir.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, _| {
+            *seen.lock().unwrap() = name.to_string();
+            Box::pin(std::future::ready(Some(dir.join("out.pdf").to_string_lossy().into_owned())))
+        }));
+        h.step(&json!({"click":{"handle":"drawing:export:go"}})).unwrap();
+        wait_for_export(&mut h);
+        assert_eq!(*offered.lock().unwrap(), "Bracket-0002.pdf", "the file's name, not the drawing's");
+
+        h.step(&json!({"click":{"handle":"button:drawing.export"}})).unwrap();
+        h.frames(4);
+        let form = h.app.drawing_workspace.export.clone().unwrap();
+        assert!(form.all_sheets && !form.stamped(), "opens with every sheet and no stamp, as last time: {form:?}");
+
+        // An unsaved design, or one holding more than one drawing, offers the drawing's name.
+        h.app.session.path = None;
+        assert_eq!(file_name(&h.app, &form, active_sheet(&h.app)), "Bracket-0001.pdf");
     }
 
     /// With two tables off the paper the file is still written, and the status line says how many
@@ -673,7 +733,8 @@ pub(super) mod tests {
                 assert_eq!(calls.load(Ordering::SeqCst), 2, "each selected sheet receives the explicit choice");
                 assert_eq!(std::fs::read_dir(&output).unwrap().count(), 2);
                 for number in [2, 3] {
-                    let path = output.join(batch_file_name("Synthetic drawing", &format!("Sheet {number}"), number, extension));
+                    // Saved as Synthetic.sc with one drawing: the files take the design's name.
+                    let path = output.join(batch_file_name("Synthetic", &format!("Sheet {number}"), number, extension));
                     let bytes = std::fs::read(path).unwrap();
                     if extension == "svg" {
                         assert_eq!(String::from_utf8(bytes).unwrap().contains("data-kind=\"provenance\""), stamp);
