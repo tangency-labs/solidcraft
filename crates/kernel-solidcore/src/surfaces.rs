@@ -6347,6 +6347,28 @@ mod tests {
         }
     }
 
+    /// A square sheet of side s in z = 0 trimmed by the wall of a cylinder of radius s/2 to the disc
+    /// that touches all its sides, thickened by s/10 (#34865): `pi (s/2)² s/10` at every size. The
+    /// fitted lift of the disc's trims is refused at 20000 and 200000 mm, and at 32768 mm lost
+    /// 2.6e-5 of the volume with no message.
+    #[test]
+    fn thicken_a_large_square_sheet_trimmed_to_a_disc() {
+        use std::f64::consts::PI;
+        for s in [20.0, 2000.0, 16384.0, 19999.0, 20000.0, 20001.0, 32768.0, 200_000.0] {
+            let r = 0.5 * s;
+            let corners = [Vec2::new(0.0, 0.0), Vec2::new(s, 0.0), Vec2::new(s, s), Vec2::new(0.0, s)];
+            let square = patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }).unwrap();
+            let tool = copy_faces(&cylinder(Vec3::new(r, r, -s), Vec3::Z, r, 2.0 * s).unwrap(), &[Vec3::new(s, r, 0.0)]).unwrap();
+            let disc = crate::trim_sheet_keep(&square, &tool, crate::TrimKeep::Side(Vec3::new(r, r, 0.0))).unwrap();
+            for t in [0.1 * s, -0.1 * s] {
+                let body = thicken(&disc, t, false).unwrap_or_else(|e| panic!("side {s}, thickness {t}: {e}"));
+                assert!(body.validity().is_empty(), "side {s}, thickness {t}: {:?}", body.validity());
+                let (volume, want) = (measure(&body).unwrap().volume, PI * r * r * t.abs());
+                assert!(rel(volume, want) < 1e-9, "side {s}, thickness {t}: {volume} against {want}");
+            }
+        }
+    }
+
     /// A half-disc sector: radius 5, the arc of sweep pi from (5, 0) over (0, 5) to (-5, 0), closed by
     /// the diameter through the centre. Area A = 12.5 pi = 39.2699. Thickened by t (one side, either
     /// way, or half each way) the solid is the prism of the sector, volume t * A: 2 A = 78.5398 for 2

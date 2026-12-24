@@ -640,18 +640,17 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     let closed = !b.is_surface();
     let wall = Some(thickness.abs());
     let made = run("thicken", b, wall, |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
-    // A flat sheet tens of metres wide can be refused for the fit of its own trims (#34865): it is
-    // tried once more with them lifted onto its planes exactly. Only after a refusal, as the
-    // walls come out in other faces (a round one whole, not in halves), which designs refer to.
-    let (r, h) = match made {
-        Err(e) if !closed && !matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) && (0..b.face_count()).any(|f| b.planar_face(f).is_some()) => {
-            match run("thicken", b, wall, |s| s.thicken_lifting_exactly(thickness, symmetric)) {
-                Err(KernelError::Stopped(again)) => return Err(KernelError::Stopped(again)),
-                Err(_) => return Err(e),
-                Ok(made) => made,
-            }
-        }
-        made => made?,
+    // A flat sheet tens of metres wide can be refused for the fit of its own trims, or get a wall
+    // that is off, with no message (#34865): it is tried once more with them lifted onto its plane
+    // exactly. Only then, as the walls come out in other faces (a round one whole, not in halves),
+    // which designs refer to.
+    let flat = if closed || stopped() { None } else { flat_volume(b, thickness.abs())? };
+    let (r, h) = match (made, flat) {
+        (Err(e @ KernelError::Internal(_)), _) | (Err(e), None) => return Err(e),
+        (Err(e), _) if stopped() => return Err(e),
+        (Err(e), Some(want)) => exactly_lifted(b, thickness, symmetric, want)?.ok_or(e)?,
+        (Ok(made), Some(want)) if !has_volume(&made.0, want)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
+        (Ok(made), _) => made,
     };
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
@@ -660,6 +659,49 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     // face, so neither has a name of its own (#16784): the one behind keeps the face's.
     let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
     Ok(r.with_checked_history(h, &record::counts(&[b])))
+}
+
+/// The volume of a sheet that lies in one plane, thickened by `wall`: its area times that. `None`
+/// for any other sheet, or one that can't be measured.
+fn flat_volume(sheet: &Body, wall: f64) -> Result<Option<f64>> {
+    let Some(first) = (sheet.face_count() > 0).then(|| sheet.planar_face(0)).flatten() else { return Ok(None) };
+    let normal = first.normal();
+    let within = 1e-9 * (1.0 + sheet.size());
+    let level = |plane: solidcore_record::Plane| plane.normal().cross(normal).length() <= 1e-9 && first.height(plane.origin).abs() <= within;
+    if !(1..sheet.face_count()).all(|face| sheet.planar_face(face).is_some_and(level)) {
+        return Ok(None);
+    }
+    Ok(measured(sheet)?.map(|m| m.area * wall))
+}
+
+/// Whether `body`'s volume is `want` to a millionth of it. A body that can't be measured passes:
+/// nothing shows it is wrong.
+fn has_volume(body: &Body, want: f64) -> Result<bool> {
+    Ok(measured(body)?.is_none_or(|m| (m.volume - want).abs() <= 1e-6 * want))
+}
+
+/// Whether the work on this thread was stopped.
+fn stopped() -> bool {
+    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+}
+
+/// `body` measured; `None` where that fails, an error only for work that was stopped.
+fn measured(body: &Body) -> Result<Option<crate::BodyMeasure>> {
+    match crate::measure(body) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The flat sheet `b` thickened with its trims lifted onto its plane exactly, where that builds a
+/// body of the volume `want`; an error only for work that was stopped.
+fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, want: f64) -> Result<Option<(Body, Option<History>)>> {
+    match run("thicken", b, Some(thickness.abs()), |s| s.thicken_lifting_exactly(thickness, symmetric)) {
+        Ok(made) => Ok(has_volume(&made.0, want)?.then_some(made)),
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin

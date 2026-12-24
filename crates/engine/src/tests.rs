@@ -2479,6 +2479,7 @@ mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod sweep_into_itself;
 mod tangent_split_refused_saved;
+mod thickened_large_disc_saved;
 mod thickened_loft_steps_saved;
 mod thin_lens_saved;
 mod torus_junction_saved;
