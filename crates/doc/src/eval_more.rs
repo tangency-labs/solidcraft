@@ -429,22 +429,8 @@ fn walls_before_fitting(
     at: Option<&crate::Mat>,
     own: &[WallSide],
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let FeatureKind::Rib {
-        side_offset,
-        sketch,
-        curves,
-        thickness,
-        depth,
-        draft,
-        pull,
-        flip,
-        web,
-        normal,
-        extend,
-        whole_curves,
-        symmetric,
-        ..
-    } = &f.kind
+    let FeatureKind::Rib { side_offset, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } =
+        &f.kind
     else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
