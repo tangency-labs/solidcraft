@@ -943,6 +943,62 @@ fn an_edit_with_the_marker_before_the_body_keeps_its_picks_on_a_moved_part() {
     }
 }
 
+/// #29622: a construction plane, axis or point of the design or of another part, picked on a moved part,
+/// keeps the name of what was picked wherever the history marker is. Behind the marker the name was
+/// lost, and a normal's face took the name of another one.
+#[test]
+fn an_edited_construction_feature_keeps_its_pick_names_with_the_marker_before_the_body() {
+    let edits = [
+        (
+            "construct.axis.normal_to_face",
+            json!({"face": {"face": [20, 25, 10]}, "point": {"point": [20, 25, 10]}}),
+            json!({"face": {"face": [10, 30, 5]}, "point": {"point": [10, 30, 5]}}),
+        ),
+        ("construct.point.vertex", json!({"point": {"vertex": [10, 20, 10]}}), json!({"point": {"vertex": [50, 50, 10]}})),
+        (
+            "construct.plane.two_edges",
+            json!({"a": {"edge": [30, 20, 0]}, "b": {"edge": [30, 50, 10]}}),
+            json!({"a": {"edge": [30, 20, 10]}, "b": {"edge": [30, 50, 0]}}),
+        ),
+    ];
+    for (command, made, edited) in edits {
+        for owner in ["root", "Other", "Part"] {
+            let edit_at = |marker: Option<usize>| {
+                let mut s = Session::default();
+                let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+                run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [10, 20, 0], "capture": true}));
+                let other = run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(
+                    &mut s,
+                    "occurrence.move",
+                    json!({"occurrence": other["occurrence"], "translate": [3, 5, 7], "axis": [0, 0, 1], "angle": "90 deg", "capture": true}),
+                );
+                if owner != "root" {
+                    run(&mut s, "component.activate", json!({"component": owner}));
+                }
+                let id = run(&mut s, command, made.clone())["feature"].as_u64().unwrap();
+                run(&mut s, "component.activate", json!({"component": 0}));
+                if let Some(marker) = marker {
+                    run(&mut s, "timeline.roll_to", json!({"position": marker}));
+                }
+                run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": edited}));
+                assert_eq!(s.doc.marker, marker, "{command} of {owner}");
+                run(&mut s, "timeline.roll_to", json!({"position": s.doc.features.len()}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} of {owner}: {:?}", s.model.results);
+                run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"].clone()
+            };
+            let expected = edit_at(None);
+            assert!(expected.to_string().contains("F3:"), "the picks are named: {expected}");
+            for marker in [0, 1] {
+                assert_eq!(edit_at(Some(marker)), expected, "{command} of {owner}, marker {marker}");
+            }
+        }
+    }
+}
+
 /// The user's "big square": a sketch made in the root on a moved component's face lies on the
 /// face where it is shown, its projected loop on the face's edges (moved and turned), and it
 /// follows when the occurrence moves on.
