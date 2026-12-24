@@ -5141,6 +5141,12 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.escape_twice_finishes_sketch = false;
         p.escape_twice_migrated = true;
     }
+    // Every file saved while ambient occlusion was off by default carries it off, chosen or not;
+    // it reads as the new default, on, once. Turned off from then on, it stays off.
+    if !p.ambient_occlusion_migrated {
+        p.ambient_occlusion = true;
+        p.ambient_occlusion_migrated = true;
+    }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
@@ -5379,6 +5385,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
         o.insert("agent_chat_turn_limit_migrated".into(), serde_json::Value::Bool(false));
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
+        o.insert("ambient_occlusion_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -16193,6 +16200,24 @@ mod tests {
     }
 
     #[test]
+    fn ambient_occlusion_is_on_once_for_older_preferences() {
+        assert!(Prefs::default().ambient_occlusion);
+        // Saved while it was off by default: every such file says `false`, chosen or not, so it
+        // reads as on once, on the strict read and on the one that drops a value it doesn't understand.
+        for saved in [json!({}), json!({"ambient_occlusion": false}), json!({"ambient_occlusion": false, "msaa": "lots"})] {
+            let read = lenient(&saved);
+            assert!(read.ambient_occlusion && read.ambient_occlusion_migrated, "{saved}");
+        }
+        // Turned off since, it stays off across a save and a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"ambient_occlusion": false})).unwrap();
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(!restored.preferences.ambient_occlusion, "off, chosen after the migration, stays off");
+        assert!(!lenient(&json!({"ambient_occlusion": false, "ambient_occlusion_migrated": true, "msaa": "lots"})).ambient_occlusion);
+    }
+
+    #[test]
     fn double_esc_finishing_a_sketch_is_off_once_for_older_preferences() {
         assert!(!Prefs::default().escape_twice_finishes_sketch);
         assert!(!lenient(&json!({})).escape_twice_finishes_sketch);
@@ -16513,33 +16538,32 @@ mod ambient_occlusion_tests {
 
     #[test]
     fn ambient_occlusion_is_optional_persistent_and_cancelable() {
-        let old: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
-        assert!(!old.ambient_occlusion);
         let mut h = crate::scenario::Harness::new();
+        assert!(h.app.preferences.ambient_occlusion, "on by default");
         let camera = h.app.cam;
         let design = h.app.session.doc.to_json();
         h.call("ui.prefs", json!({"open":"Graphics"}));
         super::reveal_preference(&mut h, "view:ambient_occlusion");
         let checkbox = crate::scenario::handle_at("view:ambient_occlusion").unwrap();
         h.call("ui.click", json!({"x":checkbox.x,"y":checkbox.y}));
-        assert!(h.app.preferences.ambient_occlusion);
+        assert!(!h.app.preferences.ambient_occlusion);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.ambient_occlusion, "a change that was not applied is not saved (#9730)");
+        assert!(restored.preferences.ambient_occlusion, "a change that was not applied is not saved (#9730)");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(!h.app.preferences.ambient_occlusion);
-        h.call("ui.prefs", json!({"open":"Graphics", "ambient_occlusion":true}));
+        assert!(h.app.preferences.ambient_occlusion);
+        h.call("ui.prefs", json!({"open":"Graphics", "ambient_occlusion":false}));
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.ambient_occlusion);
+        assert!(h.app.preferences.ambient_occlusion);
         h.call("ui.prefs", json!({"button":"cancel"}));
+        assert!(!h.app.preferences.ambient_occlusion);
+        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":true}}));
         assert!(h.app.preferences.ambient_occlusion);
-        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":false}}));
-        assert!(!h.app.preferences.ambient_occlusion);
-        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":"yes"}}));
-        assert!(!h.app.preferences.ambient_occlusion);
+        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":"no"}}));
+        assert!(h.app.preferences.ambient_occlusion);
         h.app.start("view.ambient_occlusion");
-        assert!(h.app.preferences.ambient_occlusion);
+        assert!(!h.app.preferences.ambient_occlusion);
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(h.app.session.undo.is_empty());
@@ -16922,6 +16946,7 @@ mod graphics_preset_tests {
         let camera = h.app.cam;
         let design = h.app.session.doc.to_json();
         let msaa = h.app.preferences.msaa;
+        h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":"performance"}}));
         h.call("ui.prefs", json!({"open":"Graphics"}));
         for handle in ["view:graphics_preset", "view:graphics_preset:quality"] {
             let pos = crate::scenario::handle_at(handle).unwrap();
@@ -16964,6 +16989,8 @@ mod graphics_preset_tests {
         assert_eq!(graphics_preset(&restored.preferences), "quality");
         h.call("ui.prefs", json!({"open":"Graphics"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(graphics_preset(&h.app.preferences), "custom", "the defaults are Performance with ambient occlusion on");
+        h.call("ui.prefs", json!({"ambient_occlusion":false}));
         assert_eq!(graphics_preset(&h.app.preferences), "performance");
         h.call("ui.prefs", json!({"button":"ok"}));
         assert_eq!(h.app.preferences.msaa, msaa);
