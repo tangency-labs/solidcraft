@@ -209,6 +209,7 @@ mod loft_centerline_dialog_tests;
 pub(crate) mod loft_handles;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
+pub(crate) mod loft_sections;
 pub mod log_file;
 #[cfg(test)]
 mod look_at_tests;
@@ -419,6 +420,7 @@ pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;
 pub(crate) mod quick_menu;
+mod radial_context;
 pub mod recovery_ui;
 pub mod ref_images;
 pub(crate) mod refused_part;
@@ -547,6 +549,7 @@ pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
 pub mod tspline_edit;
+mod tspline_rim;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -860,6 +863,10 @@ pub struct Services {
     /// host has no such dialog.
     pub pick_program: Option<Box<dyn Fn(&str) -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
+    /// The files of the design [`Self::pick_save`] is asked for (its own and its drawings'),
+    /// written just before the call. A host with no dialog to ask before a file is replaced, the
+    /// browser's storage, replaces only these.
+    pub save_dialog_own: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// Lazy background observation; `needed` arms polling, the return is cached only.
     pub reduce_transparency: Option<Box<dyn Fn(bool) -> Option<bool>>>,
     /// Bring such a design back and open it when it arrives (asks the user for access, so call it
@@ -1386,6 +1393,9 @@ pub struct SolveApp {
     pub(crate) stand_up_later: Option<stand_up::Later>,
     /// The anti-aliasing sample counts the scene colour/depth formats support (empty without a GPU).
     pub msaa_supported: Vec<u32>,
+    /// The anti-aliasing choice the 3D view was set up with; another one chosen since applies at
+    /// the next start. None: the host did not say (tests), and the choice is taken as the view's.
+    pub msaa_at_setup: Option<u32>,
     /// The startup check selected 1x; Graphics explains the workaround.
     pub msaa_compatibility: bool,
     /// Startup fallback diagnostic, also shown in Graphics preferences.
@@ -1566,6 +1576,8 @@ pub struct SolveApp {
     /// The language the installed font fallback chain is ordered for (`ui_kit::type_face::fallback_order`);
     /// changing `preferences.language` re-installs the fonts on the next frame.
     applied_fonts_language: String,
+    /// Whether the Japanese or the Chinese fallback leads, after the text on screen.
+    cjk_lead: fonts::CjkLead,
     /// The interface font the fonts were last set up with (`Prefs::ui_font`).
     applied_ui_font: String,
     /// The fonts installed include the system's fallback faces.
@@ -1614,9 +1626,11 @@ impl SolveApp {
     }
 
     /// Publish this frame's tab accent from the open tab, the sketch being edited and the active
-    /// tool or dialog, the three values [`theme::publish_tab`] takes.
+    /// tool or dialog, the three values [`theme::publish_tab`] takes, and the text cursor's blink
+    /// for the renderer ([`safe_graphics::steady_cursor`]).
     pub(crate) fn publish_tab_accent(&self, ctx: &egui::Context) {
         theme::publish_tab(&self.ui.tab, self.session.active_sketch.is_some(), self.tool.is_some() || self.dialog.is_some(), ctx);
+        safe_graphics::steady_cursor(self, ctx);
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
@@ -1836,6 +1850,7 @@ impl SolveApp {
             stand_up_note_since: None,
             stand_up_later: None,
             msaa_supported: Vec::new(),
+            msaa_at_setup: None,
             msaa_compatibility: false,
             graphics_fallback: None,
             settings_reset: Vec::new(),
@@ -1922,6 +1937,7 @@ impl SolveApp {
             view_windows: view_windows::Windows::default(),
             window_title: Default::default(),
             applied_fonts_language: "en".into(),
+            cjk_lead: Default::default(),
             applied_ui_font: String::new(),
             applied_system_fonts: false,
         };
@@ -2015,7 +2031,7 @@ impl SolveApp {
         let mut msaa_fallback = false;
         #[cfg(not(target_arch = "wasm32"))]
         if scene.depth.is_some() && window.depth.is_none() && window.samples == 1 {
-            match built.renderer.check_msaa(&rs.device, &rs.queue) {
+            match built.renderer.check_msaa_watching(&rs.device, &rs.queue, &solidcraft_viewport_egui::window_device(rs).lost) {
                 Ok(solidcraft_viewport_gpu::view::MsaaCheck::Passed) => {}
                 Ok(solidcraft_viewport_gpu::view::MsaaCheck::Fallback) => {
                     built.target.samples = 1;
@@ -4227,7 +4243,8 @@ impl SolveApp {
             // Like Insert SVG it asks the host for its own kind of file (on the web a file dialog,
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
-            self.pick_open_many_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
+            use solidcraft_engine::io::formats::{ImportTarget, extensions_read_as};
+            self.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
                 mesh_units::insert_chosen(app, paths);
             });
             return;
@@ -4299,6 +4316,12 @@ impl SolveApp {
         }
         if id == "sketch.edit" {
             self.start_sketch_edit(opener);
+            return;
+        }
+        // Edit Feature from a key or command search: the selected feature opens for editing, as
+        // the History bar's own Edit Feature does, rather than running with no feature (#35580).
+        if matches!(id, "timeline.edit" | "timeline.redefine") {
+            self.start_feature_edit();
             return;
         }
         if id == "sketch.finish" {
@@ -4498,6 +4521,7 @@ impl SolveApp {
             }
             return;
         }
+        let id = sketch3d::tool_command(self, id);
         if let Some(mut t) = tools::Tool::for_command(id) {
             if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
                 let name = self.session.doc.unique_name("Brush");
@@ -4744,6 +4768,17 @@ impl SolveApp {
         }
     }
 
+    /// Edit Feature started without a feature (a key, command search): the one selected feature,
+    /// else a status line asking for one. While a change to the design is still being worked out
+    /// (a Cancel Sketch or Finish Sketch rebuilding the history), it waits and says so: opening
+    /// the editor first would take the sketch as it was, and a cancelled sketch's changes with it.
+    fn start_feature_edit(&mut self) {
+        match timeline::selected_feature_ids(self).as_slice() {
+            [id] => self.edit_feature(*id),
+            _ => self.set_status(tr!(self, "timeline.select_one_feature").to_owned(), true),
+        }
+    }
+
     /// Edit a feature: sketches open in sketch mode; other features roll the
     /// timeline back to just before themselves and reopen their dialog, filled in.
     pub fn edit_feature(&mut self, id: u64) {
@@ -4813,6 +4848,13 @@ impl SolveApp {
     /// arrow sits by that point (a fillet's or chamfer's edge nearest it).
     pub(crate) fn edit_feature_at(&mut self, id: u64, at: Option<cad_values::Vec3>) {
         use solidcraft_engine::doc::FeatureKind;
+        // A Cancel or Finish Sketch still rebuilding the history in the background ends first:
+        // opening an editor now would finish the sketch as it was and keep cancelled changes
+        // (#35580). The status line says to wait, as the in-place editors do.
+        if self.deferred.is_some() {
+            self.set_status(tr!(self, "ui.edit_in_place_wait").to_owned(), true);
+            return;
+        }
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
         dialogs::cancel(self);
@@ -5603,6 +5645,15 @@ impl SolveApp {
     /// (`units` of an STL or OBJ file). The web file loader uses it for its own formats that have
     /// no staged open, and answers its request with the result.
     pub fn open_path_with(&mut self, path: &str, options: &serde_json::Map<String, Value>) -> Result<(), String> {
+        self.open_path_with_name(path, options, None)
+    }
+
+    /// Open a synchronous linked import as a clean copy, preserving edits in reused tabs.
+    pub fn open_linked_path_with(&mut self, path: &str, options: &serde_json::Map<String, Value>, name: String) -> Result<(), String> {
+        self.open_path_with_name(path, options, Some(name))
+    }
+
+    fn open_path_with_name(&mut self, path: &str, options: &serde_json::Map<String, Value>, linked_name: Option<String>) -> Result<(), String> {
         match documents::reuse_path(self, path) {
             Ok(true) => return Ok(()),
             Err(e) => {
@@ -5624,13 +5675,18 @@ impl SolveApp {
             self.cam.set_view(StandardView::Iso);
             self.fit_view();
         }
+        if let Some(name) = linked_name {
+            file_load::adopt_linked_design(&mut self.session, name);
+        }
         stand_up::offer(self, path, &[], Some(&r));
         // Print faces the open left out (#30189), before the notices that follow, which keep the
         // status line over it.
         let left_out = print_face_ui::left_out_names(self, &r).map(|bodies| tr!(self, "file_load.print_faces_left_out", bodies = &bodies));
+        let mut said = left_out.is_some();
         // The import's warnings, as the desktop's open says them (`file_load`), before the
         // notices that follow it there too.
         if let Some(summary) = timeline::import_warning_status(self, &r) {
+            said = true;
             self.set_status(summary, false);
             timeline::offer_rebuilt(self, &r);
             if let Some(text) = left_out {
@@ -5639,6 +5695,7 @@ impl SolveApp {
         } else if let Some(text) = left_out {
             print_face_ui::say_left_out(self, text, true);
         }
+        toolbar::say_pmi_read(self, &r, said);
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
@@ -5769,9 +5826,12 @@ impl SolveApp {
         let r = self.run(cmd, params)?;
         self.fit_view();
         stand_up::offer(self, path, &before, Some(&r));
-        if let Some(summary) = timeline::import_warning_status(self, &r) {
+        let warning = timeline::import_warning_status(self, &r);
+        let said = warning.is_some();
+        if let Some(summary) = warning {
             self.set_status(summary, false);
         }
+        toolbar::say_pmi_read(self, &r, said);
         Ok(())
     }
 
@@ -6405,6 +6465,7 @@ impl SolveApp {
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
+        context_menu::refresh_extract_trial(self, ctx);
         if fresh_input {
             let typing = ctx.egui_wants_keyboard_input();
             if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
@@ -6821,6 +6882,7 @@ impl SolveApp {
         // The view's own dark or light only changes tokens, not egui's visuals: no restyle.
         solidcraft_theme::set_viewport_dark(self.preferences.viewport_theme.dark());
         solidcraft_theme::set_viewport_background(self.preferences.viewport_background_colours());
+        solidcraft_theme::set_classic_view(self.preferences.viewport_look == prefs::ViewportLook::Classic);
         if !self.styled || solidcraft_theme::is_dark() != self.ui.dark || solidcraft_theme::vision() != self.preferences.color_vision {
             solidcraft_theme::set_dark(self.ui.dark);
             solidcraft_theme::set_vision(self.preferences.color_vision);
@@ -6926,6 +6988,10 @@ impl SolveApp {
         // Last, over everything drawn: a plugin's tint over the panels, then its pass for the frame.
         #[cfg(not(target_arch = "wasm32"))]
         plugin_tint::end(self, ui.ctx());
+        // The fonts are shared by all windows, so the main one decides.
+        if !self.view_windows.is_child() {
+            self.cjk_lead.follow_painted_text(ui.ctx(), solidcraft_ui_text::effective_language(&self.preferences.language));
+        }
         self.frame_ms = now_ms() - t0;
         frame_watch::step(self, "the rest of the frame");
         render_workspace::displayed::finish(self, ui.ctx());
@@ -7015,6 +7081,7 @@ impl SolveApp {
                     context_menu::show(self, ui.ctx());
                 }
                 app_bar_custom::show(self, ui.ctx());
+                radial_context::show_editor(self, ui.ctx());
                 if settings_open {
                     panel_runtime::hide_app_host(self);
                 }
@@ -7086,6 +7153,7 @@ impl SolveApp {
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
         prefs::show(self, ui.ctx());
+        radial_context::show_editor(self, ui.ctx());
         toolbar_custom::window(self, ui.ctx());
         app_bar_custom::show(self, ui.ctx());
         // All persistent producers have now registered this pass's actual
@@ -7922,6 +7990,8 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
     "tab.view.move_to_window",
+    "timeline.edit",
+    "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
     "view.layout",

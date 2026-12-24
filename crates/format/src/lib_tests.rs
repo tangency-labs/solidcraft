@@ -36,8 +36,9 @@ const V4: [Part<AppError>; 2] = [
             Ok(())
         }),
         each_feature: None,
+        text_step: None,
     },
-    Part { name: "b", step: None, each_feature: None },
+    Part { name: "b", step: None, each_feature: None, text_step: None },
 ];
 const V5: [Part<AppError>; 1] = [Part {
     name: "c",
@@ -46,6 +47,7 @@ const V5: [Part<AppError>; 1] = [Part {
         Ok(())
     }),
     each_feature: None,
+    text_step: None,
 }];
 const FOLDED: [(u32, &[Part<AppError>]); 2] = [(4, &V4), (5, &V5)];
 const PENDING: [Part<AppError>; 2] = [
@@ -56,6 +58,7 @@ const PENDING: [Part<AppError>; 2] = [
             Ok(())
         }),
         each_feature: None,
+        text_step: None,
     },
     Part {
         name: "e",
@@ -64,6 +67,7 @@ const PENDING: [Part<AppError>; 2] = [
             Ok(())
         }),
         each_feature: None,
+        text_step: None,
     },
 ];
 const ALIASES: [Alias; 1] = [Alias { format: 5, name: "old-c", known_as: "c" }];
@@ -77,6 +81,7 @@ const FAMILY: Family<'static, AppError> = Family {
     untagged: Some(1),
     aliases: &ALIASES,
     formats: Formats { hand: &HAND, folded: &FOLDED, pending: &PENDING },
+    read: |text| serde_json::from_str(text).map_err(|e| AppError(e.to_string())),
 };
 
 fn steps_run(version: u32, applied: Option<&[String]>) -> Vec<String> {
@@ -133,11 +138,16 @@ fn a_file_is_upgraded_a_feature_at_a_time_only_when_every_step_allows_it() {
     fn step(_: &mut Value) -> Result<(), AppError> {
         Ok(())
     }
-    let each = |name, each_feature| Part::<AppError> { name, step: Some(step), each_feature };
-    let pending = [each("d", Some(&["rails"])), Part { name: "e", step: None, each_feature: None }, each("f", Some(&["links"]))];
+    let each = |name, each_feature| Part::<AppError> { name, step: Some(step), each_feature, text_step: None };
+    let pending = [each("d", Some(&["rails"])), Part { name: "e", step: None, each_feature: None, text_step: None }, each("f", Some(&["links"]))];
     let family = Family { formats: Formats { hand: &HAND, folded: &FOLDED, pending: &pending }, ..FAMILY };
     let words = |version, applied: Option<&[String]>| {
-        family.each_feature_steps(version, applied).map(|steps| steps.into_iter().flat_map(|(_, words)| words).copied().collect::<Vec<_>>())
+        family.each_feature_steps(version, applied).map(|steps| {
+            let words = |step| match step {
+                PartStep::Feature(_, words) | PartStep::Text(_, words) => words,
+            };
+            steps.into_iter().flat_map(words).copied().collect::<Vec<_>>()
+        })
     };
     assert_eq!(words(5, None), Some(vec!["rails", "links"]), "in the order they run");
     assert_eq!(words(6, Some(&["d".to_string()])), Some(vec!["links"]));
@@ -173,4 +183,44 @@ fn runs_change_agrees_with_upgrade() {
         }
     }
     assert!(!FAMILY.runs_change(0, None, "a"), "format 0 runs nothing");
+}
+
+/// A file from before a change is told by its format or the changes it lists, though the change
+/// (`b`, of format 4) has no step to run.
+#[test]
+fn a_change_without_a_step_is_missing_from_older_files() {
+    let b = ["b".to_string()];
+    let without = |version, applied| FAMILY.predates_change(version, applied, "b");
+    assert!(without(1, None) && without(3, None), "older formats");
+    assert!(without(4, Some(&[])) && !without(4, Some(&b)), "saved while the changes of format 4 were pending");
+    assert!(!without(4, None) && !without(5, None) && !without(6, Some(&[])), "saved with it");
+    assert!(!FAMILY.runs_change(3, None, "b"), "it has no step");
+}
+
+/// A step that takes a file's text runs at its place among the others, for a file held whole too, and doesn't
+/// need one held whole.
+#[test]
+fn a_step_on_the_text_runs_in_its_place() {
+    fn before(v: &mut Value) -> Result<(), AppError> {
+        log(v, "before");
+        Ok(())
+    }
+    fn after(v: &mut Value) -> Result<(), AppError> {
+        log(v, "after");
+        Ok(())
+    }
+    fn on_text(text: &str, applied: Option<&[String]>) -> Result<Option<String>, AppError> {
+        assert!(applied.is_none());
+        Ok(text.contains("before").then(|| text.replace("before", "seen")))
+    }
+    let part = |name, step| Part::<AppError> { name, step, each_feature: Some(&["x"]), text_step: None };
+    let text = Part { text_step: Some((on_text as TextStep<AppError>, &["before"])), each_feature: None, ..part("b", None) };
+    let pending = [part("a", Some(before as Step<AppError>)), text, part("c", Some(after))];
+    let family = Family { formats: Formats { hand: &HAND, folded: &FOLDED, pending: &pending }, ..FAMILY };
+    let mut v = json!({"log": []});
+    family.upgrade(&mut v, 5, None).unwrap();
+    assert_eq!(v["log"], json!(["seen", "after"]));
+    assert!(family.needs_upgrade(6, Some(&["a".to_string(), "c".to_string()])));
+    let steps = family.each_feature_steps(5, None).unwrap();
+    assert!(matches!(steps.as_slice(), [PartStep::Feature(..), PartStep::Text(..), PartStep::Feature(..)]));
 }

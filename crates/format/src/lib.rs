@@ -58,8 +58,24 @@ pub type Step<E> = fn(&mut Value) -> Result<(), E>;
 /// entry it changes has one ([`Part::each_feature`]).
 pub type FeatureStep<E> = (Step<E>, &'static [&'static str]);
 
-/// A step a file needs, with its [`Part::each_feature`].
-type DueStep<E> = (Step<E>, Option<&'static [&'static str]>);
+/// An upgrade step that takes a file's whole text, with the pending changes the file lists, and gives
+/// it rewritten, or `None` when it changes nothing ([`Part::text_step`]).
+pub type TextStep<E> = fn(&str, Option<&[String]>) -> Result<Option<String>, E>;
+
+/// A step that needs no `serde_json::Value` of a whole file ([`Family::each_feature_steps`]).
+pub enum PartStep<E> {
+    /// [`Part::each_feature`]
+    Feature(Step<E>, &'static [&'static str]),
+    /// [`Part::text_step`]
+    Text(TextStep<E>, &'static [&'static str]),
+}
+
+/// A step a file needs.
+enum DueStep<E> {
+    /// It may look anywhere in the file.
+    Whole(Step<E>),
+    Part(PartStep<E>),
+}
 
 /// One change to a family's file format: a file in its `v<N>/` or `pending/` folder.
 pub struct Part<E> {
@@ -72,6 +88,10 @@ pub struct Part<E> {
     /// changes. A large file's other entries are then never read for it
     /// ([`Family::each_feature_steps`]). `None` for a step that may look anywhere.
     pub each_feature: Option<&'static [&'static str]>,
+    /// For a change no feature can be rewritten for by itself: a step that takes the file's text in
+    /// place of [`Self::step`], and words of which at least one is in every file it changes. It holds
+    /// no more of the file as a `serde_json::Value` than one of its parts at a time.
+    pub text_step: Option<(TextStep<E>, &'static [&'static str])>,
 }
 
 /// Another spelling of a change name that a file of one format may carry (a build that named the
@@ -115,6 +135,8 @@ pub struct Family<'a, E> {
     pub aliases: &'a [Alias],
     /// The upgrade path.
     pub formats: Formats<'a, E>,
+    /// Reads the text a [`Part::text_step`] gives for a file held whole, within the memory such a file may take.
+    pub read: fn(&str) -> Result<Value, E>,
 }
 
 /// How a file shows a newer build saved it ([`Family::newer`]).
@@ -221,14 +243,18 @@ impl<E: From<FormatError>> Family<'_, E> {
             |part: &Part<E>| applied.is_some_and(|names| names.iter().any(|name| self.canonical_applied_name(version, name) == part.name));
         let mut due = Vec::new();
         let mut take = |parts: &[Part<E>]| {
-            due.extend(parts.iter().filter(|part| !already_applied(part)).filter_map(|part| Some((part.step?, part.each_feature))));
+            due.extend(parts.iter().filter(|part| !already_applied(part)).filter_map(|part| match (part.step, part.each_feature) {
+                (Some(step), Some(words)) => Some(DueStep::Part(PartStep::Feature(step, words))),
+                (Some(step), None) => Some(DueStep::Whole(step)),
+                (None, _) => part.text_step.map(|(step, words)| DueStep::Part(PartStep::Text(step, words))),
+            }));
         };
         if applied.is_some() {
             take(formats.parts(version).unwrap_or_default());
         }
         for from in version.max(1)..self.current() {
             match formats.hand.get(from as usize - 1) {
-                Some(step) => take(&[Part { name: "", step: Some(*step), each_feature: None }]),
+                Some(step) => take(&[Part { name: "", step: Some(*step), each_feature: None, text_step: None }]),
                 None => take(formats.parts(from + 1).unwrap_or_default()),
             }
         }
@@ -245,11 +271,17 @@ impl<E: From<FormatError>> Family<'_, E> {
     }
 
     /// The steps such a file needs, when every one of them rewrites the file's `features` one by
-    /// one ([`Part::each_feature`]), each with the words its features have: the file can then be
-    /// upgraded a feature at a time, without the whole of it as a `serde_json::Value`. Empty when
-    /// it needs none; `None` when a step may look anywhere in the file.
-    pub fn each_feature_steps(&self, version: u32, applied: Option<&[String]>) -> Option<Vec<FeatureStep<E>>> {
-        self.steps(version, applied).into_iter().map(|(step, words)| Some((step, words?))).collect()
+    /// one ([`Part::each_feature`]) or its text ([`Part::text_step`]), each with its words: the file
+    /// can then be upgraded a feature at a time, without the whole of it as a `serde_json::Value`.
+    /// Empty when it needs none; `None` when a step may look anywhere in the file.
+    pub fn each_feature_steps(&self, version: u32, applied: Option<&[String]>) -> Option<Vec<PartStep<E>>> {
+        self.steps(version, applied)
+            .into_iter()
+            .map(|step| match step {
+                DueStep::Part(step) => Some(step),
+                DueStep::Whole(_) => None,
+            })
+            .collect()
     }
 
     /// Whether bringing a file of format `version` with `applied` pending changes up to this
@@ -257,6 +289,18 @@ impl<E: From<FormatError>> Family<'_, E> {
     /// for a caller that does by hand what that step does to data the upgrade doesn't see, and
     /// must not do it twice.
     pub fn runs_change(&self, version: u32, applied: Option<&[String]>, name: &str) -> bool {
+        self.misses(version, applied, |part| part.name == name && part.step.is_some())
+    }
+
+    /// Whether a file of format `version` with `applied` pending changes was written before the
+    /// change `name`, whether or not that has a step: for a caller that settles what the change
+    /// left open in older files with more than the file's own text.
+    pub fn predates_change(&self, version: u32, applied: Option<&[String]>, name: &str) -> bool {
+        self.misses(version, applied, |part| part.name == name)
+    }
+
+    /// Whether one of the changes `is` picks is among those such a file doesn't have yet.
+    fn misses(&self, version: u32, applied: Option<&[String]>, is: impl Fn(&Part<E>) -> bool) -> bool {
         let formats = &self.formats;
         if version == 0 || version > self.current() {
             return false;
@@ -264,11 +308,9 @@ impl<E: From<FormatError>> Family<'_, E> {
         let applied = applied.filter(|_| formats.parts(version).is_some());
         let already_applied =
             |part: &Part<E>| applied.is_some_and(|names| names.iter().any(|n| self.canonical_applied_name(version, n) == part.name));
-        let runs_in = |format: u32| {
-            formats.parts(format).unwrap_or_default().iter().any(|part| part.name == name && part.step.is_some() && !already_applied(part))
-        };
-        (applied.is_some() && runs_in(version))
-            || (version..self.current()).any(|from| formats.hand.get(from as usize - 1).is_none() && runs_in(from + 1))
+        let missing_in = |format: u32| formats.parts(format).unwrap_or_default().iter().any(|part| is(part) && !already_applied(part));
+        (applied.is_some() && missing_in(version))
+            || (version..self.current()).any(|from| formats.hand.get(from as usize - 1).is_none() && missing_in(from + 1))
     }
 
     /// Read a file's format and take its `format_pending` out of its JSON, before anything else
@@ -299,8 +341,22 @@ impl<E: From<FormatError>> Family<'_, E> {
         if version == 0 {
             return Err(E::from(FormatError::Invalid(format!("not a {} {} (format 0)", self.app, self.noun))));
         }
-        for (step, _) in self.steps(version, applied) {
-            step(v)?;
+        for step in self.steps(version, applied) {
+            match step {
+                DueStep::Whole(step) | DueStep::Part(PartStep::Feature(step, _)) => step(v)?,
+                DueStep::Part(PartStep::Text(step, words)) => {
+                    let json = |e: serde_json::Error| E::from(FormatError::Invalid(format!("{} file: {e}", self.noun)));
+                    let text = serde_json::to_string(v).map_err(json)?;
+                    if !words.iter().any(|word| text.contains(word)) {
+                        continue;
+                    }
+                    if let Some(upgraded) = step(&text, applied)? {
+                        // The old one goes first: the two are never held together.
+                        *v = Value::Null;
+                        *v = (self.read)(&upgraded)?;
+                    }
+                }
+            }
         }
         Ok(())
     }

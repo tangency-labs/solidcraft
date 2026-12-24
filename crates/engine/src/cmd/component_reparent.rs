@@ -81,7 +81,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving placements"));
+        return Err(bad(cmd, "finish timeline rollback before moving placements: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
         return Err(bad(cmd, why));
@@ -199,7 +199,20 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                 rebase(&mut face.path);
                 rebase(&mut face.author_path);
             }
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } => {
+            FeatureKind::Sketch { plane, sketch } => {
+                // A projection link names its source placement by path from the design (#34741).
+                for link in &mut sketch.links {
+                    if let Some(placement) = &mut link.placement {
+                        rebase(&mut placement.source);
+                        rebase(&mut placement.author);
+                    }
+                }
+                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                    rebase(&mut anchor.path);
+                    rebase(&mut anchor.author_path);
+                }
+            }
+            FeatureKind::ConstructionPlane { plane } => {
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     rebase(&mut anchor.path);
                     rebase(&mut anchor.author_path);

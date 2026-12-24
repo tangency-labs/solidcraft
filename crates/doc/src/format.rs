@@ -300,6 +300,7 @@ pub const DESIGN: Family<'static> = Family {
     untagged: Some(1),
     aliases: &DESIGN_ALIASES,
     formats: FORMATS,
+    read: |text| value_to_upgrade(text, crate::json_budget::MAX_VALUE_MEMORY_BYTES),
 };
 
 /// Drawings (`solidcraft-drawing/N`, #3890): format 1 is the first drawing record, and every later
@@ -312,6 +313,7 @@ pub const DRAWING: Family<'static> = Family {
     untagged: None,
     aliases: &[],
     formats: Formats { hand: &[], folded: DRAWING_FOLDED, pending: DRAWING_PENDING },
+    read: |text| value_to_upgrade(text, crate::json_budget::MAX_VALUE_MEMORY_BYTES),
 };
 
 /// Every number a file of a family holds is in range ([`crate::json_budget::check_numbers_str`]),
@@ -668,7 +670,10 @@ pub fn read(s: &str) -> Result<Document> {
         && header.version >= 10
         && !header.has_unit_word_params
     {
-        let s = &*upgrade_features(s, &steps)?;
+        let marked = |s: &str| [FACES_RENUMBERED, EDGES_KEPT].map(|mark| s.strip_prefix('{').is_some_and(|fields| fields.starts_with(mark)));
+        // The file's own fields of these names, if it has them, say nothing.
+        let own = marked(s);
+        let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
         let drawings = match &parsed_drawings {
             None => Vec::new(),
             Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
@@ -685,9 +690,10 @@ pub fn read(s: &str) -> Result<Document> {
                 .collect::<Result<Vec<_>>>()?,
         };
         stream::validate_raw_streaming(s)?;
-        let d: Document =
-            stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
-                .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+        let mut d = typed(s)?;
+        d.pieces_named_before = DESIGN.predates_change(header.version, header.applied.as_deref(), PIECES_NAMED);
+        let [renumbered, kept] = marked(s);
+        Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = value_to_upgrade(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)?;
@@ -696,7 +702,21 @@ pub fn read(s: &str) -> Result<Document> {
         return Err(DocError::Invalid("not a SolidCraft design".into()));
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
-    decode(v, version, applied.as_deref(), raw_drawings)
+    let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
+    d.pieces_named_before = DESIGN.predates_change(version, applied.as_deref(), PIECES_NAMED);
+    Ok(d)
+}
+
+/// A design's text as the document it holds, with nothing checked yet.
+fn typed(s: &str) -> Result<Document> {
+    stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
+        .map_err(|e| DocError::Invalid(format!("design file: {e}")))
+}
+
+/// One feature's text as the feature it holds, with nothing checked yet.
+fn typed_feature(s: &str) -> Result<crate::Feature> {
+    crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
+        .map_err(|e| DocError::Invalid(format!("design file: {e}")))
 }
 
 /// The most memory a feature of `len` bytes of text may take as a `Value` while
@@ -711,20 +731,52 @@ fn feature_budget(len: usize) -> usize {
 /// it was: no more than one feature is held as a `Value` at a time, so a design needs little more
 /// memory than one that needs no upgrade, however large it is. A step's features are found by its
 /// words ([`solidcraft_format::Part::each_feature`]); text with a `\u` escape may spell a word
-/// another way, so a feature with one is always looked at.
-fn upgrade_features<'s>(s: &'s str, steps: &[solidcraft_format::FeatureStep<DocError>]) -> Result<std::borrow::Cow<'s, str>> {
+/// another way, so a feature with one is always looked at. A step that takes the design's text
+/// ([`solidcraft_format::Part::text_step`]) runs at its place among them, when the text has one of its words.
+fn upgrade_features<'s>(
+    s: &'s str,
+    steps: &[solidcraft_format::PartStep<DocError>],
+    applied: Option<&[String]>,
+) -> Result<std::borrow::Cow<'s, str>> {
+    use solidcraft_format::PartStep;
+    let mut text = std::borrow::Cow::Borrowed(s);
+    let mut each = Vec::new();
+    for step in steps {
+        match step {
+            PartStep::Feature(step, words) => each.push((*step, *words)),
+            PartStep::Text(step, words) => {
+                if !words.iter().any(|word| text.contains(word)) && !text.contains("\\u") {
+                    continue;
+                }
+                if let Some(upgraded) = rewrite_features(&text, &std::mem::take(&mut each))? {
+                    text = upgraded.into();
+                }
+                if let Some(upgraded) = step(&text, applied)? {
+                    text = upgraded.into();
+                }
+            }
+        }
+    }
+    if let Some(upgraded) = rewrite_features(&text, &each)? {
+        text = upgraded.into();
+    }
+    Ok(text)
+}
+
+/// [`upgrade_features`] for steps that each rewrite features one by one: `None` when they change none.
+fn rewrite_features(s: &str, steps: &[solidcraft_format::FeatureStep<DocError>]) -> Result<Option<String>> {
     #[derive(serde::Deserialize)]
     struct Timeline<'a> {
         #[serde(borrow, default)]
         features: Option<&'a serde_json::value::RawValue>,
     }
     if steps.is_empty() {
-        return Ok(s.into());
+        return Ok(None);
     }
     let damaged = |e: serde_json::Error| DocError::Invalid(format!("design file: {e}"));
     let timeline: Timeline = serde_json::from_str(s).map_err(damaged)?;
     // Anything but a list is refused by the reader of the features, which says so.
-    let Some(list) = timeline.features.map(|f| f.get()).filter(|f| f.starts_with('[')) else { return Ok(s.into()) };
+    let Some(list) = timeline.features.map(|f| f.get()).filter(|f| f.starts_with('[')) else { return Ok(None) };
     // As many as a design may hold at most: the header was read first.
     let features: Vec<&serde_json::value::RawValue> = serde_json::from_str(list).map_err(damaged)?;
     let mut upgraded = String::new();
@@ -747,10 +799,10 @@ fn upgrade_features<'s>(s: &'s str, steps: &[solidcraft_format::FeatureStep<DocE
         copied = start + feature.len();
     }
     if copied == 0 {
-        return Ok(s.into());
+        return Ok(None);
     }
     upgraded.push_str(&s[copied..]);
-    Ok(upgraded.into())
+    Ok(Some(upgraded))
 }
 
 /// The part of an older design its upgrade steps rewrite (a whole design, or one feature) as a
@@ -954,24 +1006,44 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
     legacy
 }
 
-/// Told to the upgrade steps, never saved: the build that saved the design patched 3D sketch loops exactly.
-pub(crate) const PATCH_LOOPS_EXACT: &str = "patch_loops_exact";
-/// Told by an upgrade step, never saved: see [`Document::faces_renumbered`].
-pub(crate) const FACES_RENUMBERED: &str = "faces_renumbered";
+/// The change since which a join saves which piece keeps the body's name: see
+/// [`Document::pieces_named_before`].
+const PIECES_NAMED: &str = "join-largest-piece-keeps-name";
 
-/// Upgrade a design's JSON. Returns whether faces that something outside the timeline is on have other names now.
-fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<bool> {
-    // The nightly of 2026-12-22 saved exact patches, and lists this change, which came after them.
-    let exact = applied.is_some_and(|names| names.iter().any(|n| n == "corner-join-miter"));
-    if let Some(design) = v.as_object_mut() {
-        design.remove(FACES_RENUMBERED);
-        design.insert(PATCH_LOOPS_EXACT.into(), Value::Bool(exact));
+/// Told by an upgrade step as the first field of the design it rewrote, never saved: see
+/// [`Document::faces_renumbered`].
+const FACES_RENUMBERED: &str = "\"faces_renumbered\":true,";
+/// Told the same way by a step that could not work out the new numbers of edges picked on a patch, and left them.
+const EDGES_KEPT: &str = "\"patch_edges_kept\":true,";
+
+/// What the upgrade steps say about a design, beside what they change in it.
+pub(crate) struct Told {
+    faces_renumbered: bool,
+    edges_kept: bool,
+}
+
+impl Told {
+    fn take(v: &mut Value) -> Told {
+        let mut has = |key: &str| v.as_object_mut().is_some_and(|design| design.remove(key).is_some());
+        Told { faces_renumbered: has("faces_renumbered"), edges_kept: has("patch_edges_kept") }
     }
+
+    fn tell(&self, d: &mut Document) {
+        d.faces_renumbered = self.faces_renumbered;
+        if self.edges_kept {
+            d.load_warnings.push(
+                "The edges picked on a Patch by an older version could not be matched to its edges now. Check the features and joints on it, and pick their edges again where needed."
+                    .into(),
+            );
+        }
+    }
+}
+
+/// Upgrade a design's JSON.
+pub(crate) fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<Told> {
+    Told::take(v);
     DESIGN.upgrade(v, version, applied)?;
-    Ok(v.as_object_mut().is_some_and(|design| {
-        design.remove(PATCH_LOOPS_EXACT);
-        design.remove(FACES_RENUMBERED).is_some()
-    }))
+    Ok(Told::take(v))
 }
 
 /// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
@@ -995,12 +1067,12 @@ pub(crate) fn decode(
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     let drawings = take_drawings(&mut v, drawing_text)?;
     let legacy_wires = legacy_wire_spaces(&v, version);
-    let faces_renumbered = upgrade(&mut v, version, applied)?;
+    let told = upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
     let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    d.faces_renumbered = faces_renumbered;
+    told.tell(&mut d);
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
@@ -1276,6 +1348,7 @@ fn finish_decode(
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
     d.recover_unit_word_params(recovered)?;
+    warn_thousands_separators(&mut d);
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
@@ -1293,6 +1366,33 @@ fn finish_decode(
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
+}
+
+/// A value saved as `2 500 mm` or `1,000.5` is still read as the product it was built with, and
+/// the design says so: it may have been typed as a number with a thousands separator.
+fn warn_thousands_separators(d: &mut Document) {
+    /// Most values named one by one.
+    const NAMED: usize = 20;
+    let cells = d.configs.columns.iter().enumerate().filter_map(|(i, c)| match c {
+        crate::config::Column::Param(name) => Some((i, name)),
+        _ => None,
+    });
+    let cells = cells.flat_map(|(i, name)| {
+        d.configs.rows.iter().filter_map(move |r| Some((format!("{name} in configuration {}", r.name), r.cells.get(i)?.clone(), name)))
+    });
+    let found: Vec<String> = d
+        .param_defs()
+        .into_iter()
+        .map(|p| (p.name.clone(), p.expr, p.name))
+        .chain(cells.map(|(at, value, name)| (at, value, name.clone())))
+        .filter(|(_, _, name)| d.text_param(name).is_none())
+        .filter_map(|(at, value, _)| crate::expr::thousands_separator(&value).map(|why| format!("{at}: {why}")))
+        .collect();
+    let more = found.len().saturating_sub(NAMED);
+    d.load_warnings.extend(found.into_iter().take(NAMED));
+    if more > 0 {
+        d.load_warnings.push(format!("{more} more values read as a product where a thousands separator may have been meant"));
+    }
 }
 
 /// Gives every Tab and Slot plate pick without a key one, as `next_id` is made safe above: a
@@ -1788,7 +1888,7 @@ mod tests {
             o.entry("trace").or_insert_with(|| Value::Array(Vec::new())).as_array_mut().into_iter().for_each(|t| t.push(Value::from(s)));
             Ok(())
         }
-        Part { name, step: Some(if name.starts_with('a') { step_a } else { step_b }), each_feature: None }
+        Part { name, step: Some(if name.starts_with('a') { step_a } else { step_b }), each_feature: None, text_step: None }
     }
 
     fn trace_of(v: &Value) -> Vec<&str> {
@@ -1960,6 +2060,22 @@ mod tests {
         formats.upgrade(&mut file, 29, None).unwrap();
         assert_eq!(trace_of(&file), ["a", "b"]);
         assert_eq!(file["metadata"], metadata);
+    }
+
+    /// A release moves the files in `pending/` to its own `v<N>/`. A merge can bring one back beside its moved copy,
+    /// and the step then runs twice, on designs that release saved too.
+    #[test]
+    fn no_pending_change_is_in_a_released_format_too() {
+        for (folder, formats) in [("format", &DESIGN.formats), ("drawing/format", &DRAWING.formats)] {
+            let twice: Vec<String> = formats
+                .folded
+                .iter()
+                .flat_map(|(version, parts)| parts.iter().map(move |part| (version, part.name)))
+                .filter(|(_, name)| formats.pending.iter().any(|part| part.name == *name))
+                .map(|(version, name)| format!("{folder}/pending/{name}.rs is in {folder}/v{version}/ too"))
+                .collect();
+            assert!(twice.is_empty(), "delete the pending copy, or name the file after its new change: {twice:?}");
+        }
     }
 
     /// An experimental producer can use a number that a release later folds without its
@@ -4196,6 +4312,21 @@ mod tests {
         assert_eq!(parallel, SweepOrientation::Parallel);
     }
 
+    /// #37253: the open finds the pieces' names in the saved bodies of a design from before joins
+    /// saved them, whichever way it is upgraded, and leaves this build's own designs alone.
+    #[test]
+    fn a_design_says_whether_its_joins_saved_which_piece_keeps_the_name() {
+        let named_before = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().pieces_named_before
+        };
+        assert!(named_before("22\""), "a design held whole to be upgraded");
+        assert!(named_before("98\""), "0.69.0");
+        assert!(named_before("99\""), "0.70.0");
+        let d = Document::from_json(&Document::default().to_json()).unwrap();
+        assert!(!d.pieces_named_before, "saved by this build");
+    }
+
     /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that
     /// release writes them, take more memory as a `Value` than an older design may, and 0.69.0
     /// never needed one to read them.
@@ -4269,7 +4400,7 @@ mod tests {
     fn upgrading_feature_by_feature_is_upgrading_the_whole_design() {
         let steps = DESIGN.each_feature_steps(98, None).expect("every step since 0.69.0 rewrites features one by one");
         let saved = format!(r#"{{"name":"A","features": {} ,"next_id":7}}"#, features_the_last_release_saved());
-        let by_feature = upgrade_features(&saved, &steps).unwrap();
+        let by_feature = upgrade_features(&saved, &steps, None).unwrap();
         let mut whole: Value = serde_json::from_str(&saved).unwrap();
         DESIGN.upgrade(&mut whole, 98, None).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&by_feature).unwrap(), whole);
@@ -4278,9 +4409,9 @@ mod tests {
         assert!(by_feature.contains(r#"{"id":2,"type":"box","length":"1e1","kept":0.1000000000000000055}"#), "{by_feature}");
 
         let untouched = r#"{"features":[{"id":2,"type":"box"}]}"#;
-        assert!(matches!(upgrade_features(untouched, &steps), Ok(std::borrow::Cow::Borrowed(_))));
+        assert!(matches!(upgrade_features(untouched, &steps, None), Ok(std::borrow::Cow::Borrowed(_))));
         for odd in [r#"{"features":null}"#, r#"{"features":{"rails":1}}"#, "{}"] {
-            assert_eq!(upgrade_features(odd, &steps).unwrap(), odd);
+            assert_eq!(upgrade_features(odd, &steps, None).unwrap(), odd);
         }
     }
 
@@ -4308,6 +4439,11 @@ mod tests {
         let whole: Vec<&str> = PENDING.iter().filter(|p| p.step.is_some() && p.each_feature.is_none()).map(|p| p.name).collect();
         assert!(whole.is_empty(), "give these an EACH_FEATURE (src/format/pending/README.md): {whole:?}");
         assert!(DESIGN.each_feature_steps(last, None).is_some());
+        // A step that takes the design's text could build the whole of it unseen: only these do, and each has a test
+        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`).
+        let on_text: Vec<&str> =
+            FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
+        assert_eq!(on_text, ["patch-3d-loop-arc-names"], "rewrite features one by one instead, or open a large design in a test and name it here");
     }
 
     /// A design 0.69.0 saved with a large field this build doesn't know opens without building it;

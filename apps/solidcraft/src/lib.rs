@@ -1450,6 +1450,8 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // Already an installed app: only the browser build offers to install.
         install_app: None,
         persist_design: None,
+        // The system's save dialog asks before it replaces a file.
+        save_dialog_own: Default::default(),
         can_restore: None,
         restore_file: None,
         download_design: None,
@@ -1985,7 +1987,7 @@ pub fn run() -> eframe::Result {
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
-        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
+        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(startup::cpu_renderer_env(backend), backend));
     }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
@@ -2386,10 +2388,20 @@ pub fn run() -> eframe::Result {
         gpu_probe::window_api(cfg!(target_os = "windows"), backend_launch.backend.as_deref(), probe.adapter.as_deref())
     };
     if let Some(api) = opengl {
-        log::info!("graphics: Direct3D 12 has no GPU here, only WARP; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
+        log::info!("graphics: Direct3D 12 can't use the GPU here; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
     }
-    let mut wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
-    if probe.gl_auto_finish && !cpu_renderer {
+    let mut start = gpu_probe::Start { software: cpu_renderer, tried_software: cpu_renderer, opengl, gl_auto_finish: probe.gl_auto_finish };
+    // The 32-bit app: the software renderer is Direct3D 12 too, so test it before the window needs
+    // it. OpenGL takes over when that draws instead; when neither does, say so rather than crash.
+    if startup::PROGRAM_32_BIT && cpu_renderer && !backend_override {
+        start = match start.after_software_test(gpu_probe::run_software()) {
+            Ok(start) => start,
+            Err(why) => return no_window(eframe::Error::AppCreation(why.into()), true, settings.as_deref(), None),
+        };
+    }
+    let cpu_renderer = start.software;
+    let mut wgpu_options = wgpu_options(cpu_renderer, start.opengl.or(backend_launch.backend.as_deref()));
+    if start.gl_auto_finish && !cpu_renderer {
         log::info!("graphics: OpenGL fences timed out during start-up test; using AutoFinish fence behaviour");
         gpu_probe::apply_gl_auto_finish(&mut wgpu_options);
     }
@@ -2682,8 +2694,8 @@ pub fn run() -> eframe::Result {
         // The agent chat's MCP bridge reaches the app through an endpoint of its own, started
         // on a free port the first time the chat connects (docs/agent-chat.md).
         let ctx = cc.egui_ctx.clone();
-        let wake = wake.clone();
-        app.agent_chat.control_starter = Some(Box::new(move |tx| control_server::listen_agent(tx, ctx.clone(), &wake)));
+        let agent_wake = wake.clone();
+        app.agent_chat.control_starter = Some(Box::new(move |tx| control_server::listen_agent(tx, ctx.clone(), &agent_wake)));
         // Later launches with a file hand it to this window instead of opening another app. Not
         // when driven over the control channel or by `--new-instance`.
         if !new_instance && !sample && control_port.is_none() {
@@ -2733,11 +2745,17 @@ pub fn run() -> eframe::Result {
         } else {
             files
         };
-        // A shutdown or restart closes the app cleanly instead of killing it (#7345).
+        // A shutdown or restart closes the app cleanly instead of killing it (#7345). The window
+        // runs its logic when woken, as for a control request: a repaint alone waits for a frame
+        // the compositor does not give a covered window on Wayland, and the app stayed open (#35638).
         #[cfg(unix)]
         {
             let ctx = cc.egui_ctx.clone();
-            if let Err(error) = system_quit::install(move || ctx.request_repaint()) {
+            let quit_wake = wake.clone();
+            if let Err(error) = system_quit::install(move || {
+                ctx.request_repaint();
+                quit_wake.run_logic_now();
+            }) {
                 log::warn!("shutdown signals: {error}");
             }
         }
@@ -2910,7 +2928,9 @@ pub fn run() -> eframe::Result {
         app.leave();
     }
     match result {
-        Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => no_window(e, cpu_renderer, settings.as_deref(), backend_attempt.as_ref()),
+        Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => {
+            no_window(e, start.tried_software, settings.as_deref(), backend_attempt.as_ref())
+        }
         r => r,
     }
 }
@@ -2961,6 +2981,7 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
             info.name
         );
     }
+    solidcraft_ui_egui::gpu::expect_look(&app.preferences);
     let samples = scene_msaa_request(saved_samples);
     // Read from the device itself: no second instance lists every adapter for it.
     let float_depth = !safe && rs.device.features().contains(startup::FLOAT_DEPTH_STENCIL);
@@ -3058,6 +3079,8 @@ fn gpu_ready(a: &mut App, gpu: &GpuSetup, built: solidcraft_ui_egui::WgpuBuilt) 
     native_crash::reinstall();
     // Reflect a confirmed probe fallback or an unsupported saved count in Graphics.
     solidcraft_ui_egui::prefs::check_msaa(app, u32::from(gpu.samples));
+    // A new device after a lost one is set up with the choice saved by then (`recovery_msaa`).
+    app.msaa_at_setup = Some(app.preferences.msaa);
     let info = gpu.rs.adapter.get_info();
     // As the adapter step names it (`startup_step`), so a report reads the API, adapter and driver
     // of the run that failed (`crash::graphics`).
@@ -3179,8 +3202,11 @@ fn no_window(
             Err(e) => log::error!("could not start again on the software renderer: {e}"),
         }
     }
+    let system = std::env::var("PROCESSOR_ARCHITEW6432").ok();
     let message = if explicit {
         format!("SolidCraft could not open its window with WGPU_BACKEND.\n\n{error}\n\nChange or remove WGPU_BACKEND to try another graphics API.")
+    } else if let Some(message) = startup::needs_64_bit_message(&error.to_string(), startup::PROGRAM_32_BIT, system.as_deref()) {
+        message
     } else {
         startup::no_window_message(&error.to_string(), settings)
     };
