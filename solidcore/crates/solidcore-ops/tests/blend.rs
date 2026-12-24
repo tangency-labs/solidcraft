@@ -34569,11 +34569,6 @@ mod pinched_floor {
     /// seam at [`APP_SEAM_DEG`] about its axis as the Cylinder tool makes it, the post's turned
     /// `turn_deg` more.
     fn bar_with_post(s: f64, turn_deg: f64) -> Body {
-        bar_with_post_at(s, 25.0, turn_deg)
-    }
-
-    /// [`bar_with_post`] with the post's axis at `x` (at scale 1).
-    fn bar_with_post_at(s: f64, x: f64, turn_deg: f64) -> Body {
         use solidcore_ops::boolean::union_all;
         let turned = |c: Body, x: f64, deg: f64| {
             let (sn, cs) = deg.to_radians().sin_cos();
@@ -34599,8 +34594,8 @@ mod pinched_floor {
             APP_SEAM_DEG,
         );
         let post = turned(
-            make_cylinder([x * s, 0.0, 0.0], 10.0 * s, 20.0 * s).unwrap(),
-            x * s,
+            make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 20.0 * s).unwrap(),
+            25.0 * s,
             APP_SEAM_DEG + turn_deg,
         );
         let bar = union_all(vec![bar, left, right]).unwrap();
@@ -34806,6 +34801,8 @@ mod pinched_floor {
     /// between the two points where the rims touch it, so the foot leaves the post's seam no gap to
     /// be turned into. What rounding left between the ends of the foot's arcs was taken for one,
     /// the seam was put on such a point, and at some turns (0 in the app) the round was refused.
+    /// The bodies are made as the app makes them (its Cylinder extrudes a circle that starts at
+    /// 0.6131 rad): made from [`make_cylinder`], turned there, the arcs' ends round otherwise.
     /// It is one solid at every turn, 16262.357258 mm³, as 0.70.0 gives it turned 60
     /// degrees.
     ///
@@ -34814,10 +34811,60 @@ mod pinched_floor {
     /// 2.3 mm³ more, in 0.70.0 too.
     #[test]
     fn issue_36264_post_on_the_middle_of_the_bar_rounds_at_every_turn() {
+        use solidcore_ops::boolean::union_all;
         all_fixes();
+        let up = |profile: &[Curve], h: f64| {
+            extrude(
+                profile,
+                [0.0, 0.0, 1.0],
+                h,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        };
+        let cylinder = |x: f64, h: f64| {
+            let circle = Curve::Arc {
+                center: [x, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: 0.6131,
+                end: 0.6131 + std::f64::consts::TAU,
+            };
+            up(&[circle], h)
+        };
+        let corners = [[-25.0, -10.0], [25.0, -10.0], [25.0, 10.0], [-25.0, 10.0]];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| {
+                let ([x, y], [u, v]) = (corners[i], corners[(i + 1) % 4]);
+                Curve::Line {
+                    start: [x, y, 0.0],
+                    end: [u, v, 0.0],
+                }
+            })
+            .collect();
         let mut wrong = Vec::new();
         for turn in (0..360).step_by(30) {
-            let b = bar_with_post_at(1.0, 10.0, f64::from(turn));
+            let bar = union_all(vec![
+                up(&sides, 10.0),
+                cylinder(-25.0, 10.0),
+                cylinder(25.0, 10.0),
+            ])
+            .unwrap();
+            let post = cylinder(10.0, 20.0);
+            if turn != 0 {
+                let (sn, cs) = f64::from(turn).to_radians().sin_cos();
+                post.transform(&[
+                    [cs, sn, 0.0, 0.0],
+                    [-sn, cs, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [10.0 * (1.0 - cs), -10.0 * sn, 0.0, 1.0],
+                ])
+                .unwrap();
+            }
+            let b = boolean(bar, post, BooleanOp::Union).unwrap().unwrap();
             let picks = [[-15.0, 10.0, 10.0], [0.0, 0.0, 10.0]].map(|p| edge_at(&b, p));
             let chain = tangent_chain(&b, None, &picks, &[], 2.0_f64.to_radians())
                 .unwrap()
