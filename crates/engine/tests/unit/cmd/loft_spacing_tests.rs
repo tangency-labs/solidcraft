@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 
@@ -159,8 +160,8 @@ fn between_far_circles() -> (f64, f64) {
     let circles = [[0.0, 20.0, 0.0], [10.0, 30.0, 40.0], [-5.0, 12.0, 100.0], [0.0, 20.0, 1000.0_f64]];
     let gaps: Vec<f64> = circles.windows(2).map(|c| c[1][2] - c[0][2]).collect();
     let steps: Vec<[f64; 2]> = circles.windows(2).zip(&gaps).map(|(c, gap)| [0, 1].map(|k| (c[1][k] - c[0][k]) / gap)).collect();
-    let corner = |[x, r]: [f64; 2]| (x + r).hypot(r).max((x - r).hypot(r));
-    let mut slopes = vec![[0.0; 2]; 4];
+    let corner = |[x, r]: [f64; 2]| (x + r).det_hypot(r).max((x - r).det_hypot(r));
+    let mut slopes = [[0.0; 2]; 4];
     for i in [1, 2] {
         let (before, after) = (corner(steps[i - 1]), corner(steps[i]));
         assert!(before.max(after) < 1.0, "no longer slopes");
@@ -182,7 +183,7 @@ fn between_far_circles() -> (f64, f64) {
                     (q - p) * 6.0 * t * u / gaps[i] + a * u * (1.0 - 3.0 * t) - b * t * (2.0 - 3.0 * t),
                 )
             });
-            let round: f64 = (0..256).map(|n| (dx * (std::f64::consts::TAU * f64::from(n) / 256.0).cos() + dr).hypot(1.0)).sum();
+            let round: f64 = (0..256).map(|n| (dx * (std::f64::consts::TAU * f64::from(n) / 256.0).det_cos() + dr).det_hypot(1.0)).sum();
             volume += weight * std::f64::consts::PI * r * r;
             area += weight * r * round * std::f64::consts::TAU / 256.0;
         }
