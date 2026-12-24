@@ -4188,3 +4188,108 @@ fn a_planar_union_keeps_a_gently_curved_polylines_vertices_exact() {
     );
     assert!((area(&out[1]) - 40.0).abs() < 1e-9, "got {}", area(&out[1]));
 }
+
+/// #31849: a sheet metal cut's outline is a curve through points of the hole's rim, up to 1e-4 mm
+/// off the exact rim between them. The region inside the exact arc less the region inside that
+/// curve is a few slivers. The stitch at the end of the planar boolean glues the two sides of the
+/// narrowest one, which left a face with no loops, and reading the result failed with
+/// "solidcore failed (status 1001)". Nothing is left of that sliver now, and what the cut takes
+/// and what it leaves add up to the region.
+#[test]
+fn a_sliver_narrower_than_the_tolerance_leaves_no_face_behind() {
+    // the rim from (60.19, -45.14) to (58.94, -44.5), and the curve through points of it
+    let rim = Seg2::Conic {
+        a: v(60.18776580827, -45.13689158161),
+        apex: v(59.732772694087, -44.5),
+        b: v(58.942038115749, -44.5),
+        w: 0.887526228418,
+    };
+    let through = [
+        [
+            (60.18776580827, -45.13689158161),
+            (60.145844388312, -45.078263261067),
+            (60.100236906532, -45.023184693883),
+            (60.050570307945, -44.971306387697),
+        ],
+        [
+            (60.050570307945, -44.971306387697),
+            (60.000903709359, -44.919428081512),
+            (59.947177993965, -44.870750036324),
+            (59.890512326722, -44.826320729216),
+        ],
+        [
+            (59.890512326722, -44.826320729216),
+            (59.833846659479, -44.781891422108),
+            (59.774241040388, -44.741710853078),
+            (59.712625268954, -44.70612951277),
+        ],
+        [
+            (59.712625268954, -44.70612951277),
+            (59.651009497521, -44.670548172461),
+            (59.587383573745, -44.639566060874),
+            (59.522837785445, -44.613333697237),
+        ],
+        [
+            (59.522837785445, -44.613333697237),
+            (59.458291997145, -44.5871013336),
+            (59.39282634432, -44.565618717913),
+            (59.32735384262, -44.548790623332),
+        ],
+        [
+            (59.32735384262, -44.548790623332),
+            (59.261881340919, -44.531962528751),
+            (59.196401990344, -44.519788955276),
+            (59.132056011367, -44.51171845654),
+        ],
+        [
+            (59.132056011367, -44.51171845654),
+            (59.06771003239, -44.503647957803),
+            (59.004497425012, -44.499680533804),
+            (58.94203811574, -44.5),
+        ],
+    ];
+    let (from, to) = (
+        v(60.18776580827, -45.13689158161),
+        v(58.942038115749, -44.5),
+    );
+    let closed = |segs: Vec<Seg2>, inner: Vec2| Region2 {
+        outer: Loop2 {
+            segs: segs
+                .into_iter()
+                .chain([
+                    Seg2::Line { a: to, b: inner },
+                    Seg2::Line { a: inner, b: from },
+                ])
+                .collect(),
+        },
+        holes: vec![],
+    };
+    let exact = closed(vec![rim], v(59.3, -45.5));
+    let curve = through.map(|[p0, p1, p2, p3]| Seg2::Cubic {
+        p0: v(p0.0, p0.1),
+        p1: v(p1.0, p1.1),
+        p2: v(p2.0, p2.1),
+        p3: v(p3.0, p3.1),
+    });
+    let outline = closed(curve.to_vec(), v(59.0, -46.5));
+    let of = |op| -> f64 {
+        planar_regions_boolean(
+            std::slice::from_ref(&exact),
+            std::slice::from_ref(&outline),
+            op,
+            1.187e-5,
+        )
+        .unwrap()
+        .iter()
+        .map(area)
+        .sum()
+    };
+    let (left, taken) = (of(BooleanOp::Subtract), of(BooleanOp::Intersect));
+    // the slivers: the curve is at most 2e-4 mm off the 1.4 mm rim
+    assert!((0.0..3e-4).contains(&left), "{left}");
+    // what the stitch glues is narrower than the tolerance along at most the rim's length
+    assert!(
+        (left + taken - area(&exact)).abs() < 1.5 * 1.187e-5,
+        "{left} + {taken}"
+    );
+}
