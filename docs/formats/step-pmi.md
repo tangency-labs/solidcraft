@@ -38,6 +38,8 @@ What is written:
 
 Not written yet, each listed in `not_written`: frames on a dimension other than Ø or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than Ø or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
 
+Datum letters belong to a component, so two components can each have a datum A. The file holds each letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
+
 The export is flat: for a design with components, list the bodies in `bodies`, or give `visible_only: true` (the app lists every placed body). `face_names` and `stamp` work with `pmi`.
 
 [samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a Ø position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
