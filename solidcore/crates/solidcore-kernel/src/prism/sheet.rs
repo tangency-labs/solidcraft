@@ -373,7 +373,7 @@ fn carried(s: &Seg2, at: Point2) -> Seg2 {
         Seg2::Line { a, .. } | Seg2::Conic { a, .. } => *a = at,
         Seg2::Cubic { p0, p1, .. } => {
             *p0 = at;
-            *p1 = *p1 + by;
+            *p1 += by;
         }
         Seg2::Bezier { n, p } => {
             let inner = *n > 2;
@@ -381,7 +381,7 @@ fn carried(s: &Seg2, at: Point2) -> Seg2 {
                 *q = at;
             }
             if let Some(q) = p.get_mut(1).filter(|_| inner) {
-                *q = *q + by;
+                *q += by;
             }
         }
         Seg2::Arc { .. } => {}

@@ -6,7 +6,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
@@ -2879,7 +2879,7 @@ fn slanted_holes_centred_on_the_bend_line_are_cut() {
 /// counts where it meets the cylinder past its base.
 #[test]
 fn slanted_holes_near_the_bend_line_keep_the_bend() {
-    let (diagonal, shallow) = ([0.0, 0.707_106_8, -0.707_106_8], [0.0, 0.866_025_4, -0.5]);
+    let (diagonal, shallow) = ([0.0, FRAC_1_SQRT_2, -FRAC_1_SQRT_2], [0.0, 0.866_025_4, -0.5]);
     let lean = 0.277_170_43;
     for (width, height, base, radius, axis, hole) in [
         (120, 40, [60.0, 45.99, 8.0], 1.4, [lean, 0.0, -0.960_820_77], 19.0917),
