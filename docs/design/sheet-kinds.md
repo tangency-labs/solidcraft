@@ -697,6 +697,11 @@ beside a panel with no corner between them keeps the same gap. Main doesn't do t
 `clear_of_neighbours` keeps `|n_q - n_p| * gap / 2` from the panel's face, which is 0.707 of the gap at a
 square corner, so that the flange ends flush with the wall it stands on. Step 57 fixes it.
 
+**A gap is never 0.** Metal of one sheet never touches itself in 3D, and 0.01 mm is the smallest gap a rule
+or a corner can have. This isn't a preference. Walls that touch have no space between them to say where one
+ends and the next begins, so every later feature on them is built on something that can fail. A closed hem
+keeps its hem gap for the same reason.
+
 **Two walls near each other are one question, asked in one place:** how close does this metal come to that
 metal? It is asked in space, of the walls themselves, panels and bends of any shape. The edge between them says
 what happens:
@@ -707,8 +712,7 @@ what happens:
 | A rip | Both are cut back the same distance until the gap is left, only as far as both reach |
 | A lap | The corner says which one gives way |
 | No shared edge, and one ends beside the other | The one that ends there keeps the gap |
-| They only touch, as in a closed hem | Nothing |
-| They run through each other | Refused, naming both walls and where |
+| They touch, or run through each other | Refused, naming both walls and where |
 
 No tool has a clearance, a setback or a crossing check of its own.
 
@@ -721,8 +725,7 @@ never decides whether the part exists.
 |---|---|
 | Can't be laid flat | It builds, with a warning that it has no flat. A later feature (a rip, a cut, a split) can make it unfold, and the warning goes |
 | Lies flat, but its flat runs over itself | It builds, with a note that says where the flat overlaps |
-| Has walls that run through each other | The feature is refused, and the message names both walls and where they cross |
-| Has walls that only touch, as in a closed hem | It builds |
+| Has walls that touch or run through each other | The feature is refused, and the message names both walls and where |
 | Overlaps another body | Allowed, as for any two bodies. Only walls of one body are checked against each other |
 
 The first two are real parts that need one more step before they can be cut. The third is not a part:
