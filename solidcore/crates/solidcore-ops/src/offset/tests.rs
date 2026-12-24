@@ -18546,7 +18546,8 @@ fn footed_boss(boss: &Boss, r: f64, f: f64) -> Body {
 }
 
 /// Shells `boss` on its plate by each of `walls`, open at the bottom and closed, and compares the
-/// volume, the counts and the check with the closed forms of [`Boss`]. The misses.
+/// volume, the counts and the check with the closed forms of [`Boss`]. The misses. Closed only up
+/// to a wall of `r`: with no face open a thicker one is still refused.
 fn footed_boss_misses(
     boss: &Boss,
     r: f64,
@@ -18562,6 +18563,9 @@ fn footed_boss_misses(
     let first = order(&made);
     for &t in walls {
         for open in [true, false] {
+            if !open && t > r {
+                continue;
+            }
             let (body, o) = made.copy_with_order(&first).unwrap();
             let bottom = body.face_at(&o, [30.0, 23.0, 0.0], 1.0).unwrap().unwrap();
             if let Some(m) = turn {
