@@ -841,7 +841,20 @@ fn on_face(
 
 /// Lift a point of the face's own trimming curve. The parameter-space foot
 /// chooses the seed. Evaluating the face at that foot gives the boundary witness.
-fn nearest_trim_point(k: &Kernel, b: &Brep, fp: &FacePieces, uv: Point2) -> Result<Option<Point3>> {
+fn nearest_trim_point(
+    k: &Kernel,
+    b: &mut Brep,
+    fp: &FacePieces,
+    uv: Point2,
+) -> Result<Option<Point3>> {
+    if matches!(fp.surface.kind(), SurfaceKind::Plane(_)) {
+        k.check_cancelled(SOLID_GAP)?;
+        match prepare_planar_trims(k, b, fp.face) {
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => return Ok(None),
+            Ok(()) => {}
+        }
+    }
     let Some(fu) = b.face(fp.face)?.faceuse else {
         return Ok(None);
     };
@@ -1478,6 +1491,16 @@ fn solid_gap_unlocked(
     )?;
     let lower = lower.max(floor);
     if floor == 0.0 && lower > 0.0 {
+        // The solids may contain one another, but zero and the boundary
+        // witness already bound the gap tightly enough in this case.
+        if upper <= limit && placement.precise(placement.world_bounds(0.0, upper)) {
+            return Ok(Contact {
+                verdict: Verdict::Yes,
+                lower: 0.0,
+                upper,
+                witness,
+            });
+        }
         let ab = point_in(k, a, &pa, b, Projection::ToTrim)?;
         if let Containment::Inside(p) = ab {
             return Ok(solid_overlap(p));
@@ -3811,7 +3834,15 @@ mod tests {
         let bottom = prep.faces.iter().find(|f| {
             matches!(f.surface.kind(), SurfaceKind::Plane(p) if p.position().z_axis().z.abs() == 1.0 && p.position().origin().z == 0.0)
         }).unwrap();
-        prepare_planar_trims(&k, &mut body, bottom.face).unwrap();
+        let query = Point3::new(15.0, 5.0, 0.0);
+        let foot = surface_closest_point(&k, &bottom.surface, query).unwrap();
+        let witness = nearest_trim_point(&k, &mut body, bottom, foot.uvs[0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            witness.distance(Point3::new(10.0, 5.0, 0.0)) < 1e-10,
+            "{witness:?}"
+        );
         let mut shift = Axis2Placement::IDENTITY;
         // The 3D edge curve can be stored a small distance from its trim.
         shift.translate(Vec3::new(1e-8, 0.0, 0.0));
@@ -3824,9 +3855,7 @@ mod tests {
                 .transform(&k, &shift, None)
                 .unwrap();
         }
-        let query = Point3::new(15.0, 5.0, 0.0);
-        let foot = surface_closest_point(&k, &bottom.surface, query).unwrap();
-        let witness = nearest_trim_point(&k, &body, bottom, foot.uvs[0])
+        let witness = nearest_trim_point(&k, &mut body, bottom, foot.uvs[0])
             .unwrap()
             .unwrap();
         assert!(
