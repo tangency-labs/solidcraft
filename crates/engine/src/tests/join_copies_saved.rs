@@ -247,6 +247,60 @@ fn a_wheel_0_69_0_saved_as_one_body_stays_one_until_it_is_separated() {
     is(&second, &[9641.257]);
 }
 
+/// #37253: joins the user asked for one body in an older build, which stored no record, are not taken for
+/// ones kept so because they were saved so: Use Rebuilt Body refuses alone, and beside a wheel that
+/// is kept as one, separates only the wheel. Neither is one whose Touching was changed and set back.
+#[test]
+fn joins_the_user_asked_for_one_body_stay_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let boxes = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [100, 0, 100], "length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(s, "solid.box", json!({"corner": [110, 10, 100], "length": 10, "width": 10, "height": 10, "body_name": "B"}));
+        run(s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join", "touching": "one_body", "name": "Edge"}));
+    };
+    let volumes = |s: &Session, name: &str| -> Vec<f64> {
+        s.model.state().bodies.iter().filter(|b| b.name.starts_with(name)).filter_map(|b| b.volume()).map(f64::round).collect()
+    };
+    // As an older build saved it: no record, and no word that its joins are settled.
+    let mut made = Session::default();
+    boxes(&mut made);
+    let mut doc = (*made.doc).clone();
+    doc.feature_mut(3).unwrap().name_kept_by = None;
+    doc.pieces_named_before = true;
+    let path = dir.path().join("boxes.json");
+    std::fs::write(&path, doc.to_json()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(volumes(&s, "A"), [2000.0]);
+    assert!(s.rebuilt_to_use().is_empty() && s.one_body_as_saved(3).is_empty());
+    let refused = s.execute("timeline.use_rebuilt", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("no body of this design is kept as it was saved"), "{refused}");
+    assert_eq!(volumes(&s, "A"), [2000.0]);
+
+    let wheel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut window, "doc.open", json!({"path": wheel}));
+    window.settle_recheck(true);
+    boxes(&mut window);
+    let edge = window.doc.features.iter().find(|f| f.name == "Edge").unwrap().id;
+    window.doc_mut().feature_mut(edge).unwrap().name_kept_by = None;
+    let both = dir.path().join("both.sc");
+    run(&mut window, "file.save_as", json!({"path": both}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": both}));
+    assert_eq!(again.rebuilt_to_use(), ["Wheel"], "saved and opened again");
+    run(&mut again, "timeline.use_rebuilt", json!({}));
+    assert_eq!((volumes(&again, "Wheel").len(), volumes(&again, "A")), (2, vec![2000.0]));
+
+    // The user's own choice from then on.
+    for touching in ["separate", "one_body"] {
+        for join in ["J", "Pat"] {
+            run(&mut window, "timeline.edit", json!({"feature": join, "set": {"touching": touching}}));
+        }
+    }
+    assert!(volumes(&window, "Wheel").len() == 1 && window.rebuilt_to_use().is_empty());
+}
+
 /// The same wheel is one body as a script reads it. Linked into an assembly, a body of several pieces
 /// is a body for each, as in 0.69.0, and the move has taken both along.
 #[test]

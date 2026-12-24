@@ -195,6 +195,7 @@ fn one_body_as_saved<'a>(s: &mut Session, steps: &[u64], body: &str, saved_after
     for f in doc.features.iter_mut().filter(|f| steps.contains(&f.id)) {
         f.touching = Touching::OneBody;
     }
+    doc.joins_saved_as_one.extend(steps);
     s.set_doc(doc);
     s.refresh();
     let as_saved =
@@ -222,21 +223,16 @@ fn said_one(s: &Session, one: &[(u64, String)]) -> Vec<String> {
     bodies.into_iter().map(line).collect()
 }
 
-/// Whether join `f` keeps pieces that only touch in one body because an older build saved them so
-/// ([`one_body_as_saved`]). A join made now stores which piece keeps the name
-/// ([`solidcraft_doc::Feature::name_kept_by`]), so one asked for one body today is told from it.
-fn is_one_as_saved(f: &Feature) -> bool {
-    f.touching == Touching::OneBody
-        && f.name_kept_by.is_none()
-        && !f.suppressed
-        && solidcraft_doc::records_kept_piece(f)
-        && !solidcraft_doc::names_pieces_by_size(f)
+/// Whether join `f` of `doc` keeps pieces that only touch in one body because an older build saved
+/// them so ([`one_body_as_saved`]), not because the user asked for one body.
+fn is_one_as_saved(doc: &Document, f: &Feature) -> bool {
+    f.touching == Touching::OneBody && !f.suppressed && doc.joins_saved_as_one.contains(&f.id)
 }
 
 /// The bodies the joins of the design keep as one because they were saved so, each with its joins.
 pub(super) fn kept_as_one(s: &Session) -> Vec<(u64, String)> {
     let mut out = Vec::new();
-    for f in s.doc.features.iter().filter(|f| is_one_as_saved(f)) {
+    for f in s.doc.features.iter().filter(|f| is_one_as_saved(&s.doc, f)) {
         let Some(state) = state_after(s, f.id) else { continue };
         for name in state.feature_body_names(f.id) {
             if state.body(name).is_some_and(|b| !b.body.is_mesh() && b.body.material_region_count() > 1) {
@@ -263,6 +259,7 @@ pub(super) fn separate(s: &mut Session, ids: &BTreeSet<u64>) {
         // Which piece keeps the name is stored as for one made now, so no later count moves it.
         f.name_kept_by.get_or_insert_default();
     }
+    doc.joins_saved_as_one.retain(|id| !ids.contains(id));
     s.set_doc(doc);
     s.refresh();
 }
@@ -348,10 +345,11 @@ fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) 
 pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
     let mut taken = false;
     for f in &from.features {
-        if is_one_as_saved(f)
+        if is_one_as_saved(from, f)
             && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && mine.touching == Touching::Separate)
         {
             mine.touching = Touching::OneBody;
+            doc.joins_saved_as_one.insert(f.id);
             taken = true;
         }
         if f.name_kept_by.is_some()
