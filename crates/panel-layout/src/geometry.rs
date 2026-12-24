@@ -534,6 +534,11 @@ fn section_height_limit(layout: &Layout, registry: &PanelRegistry, section: &Sec
     })
 }
 
+/// The height limits a collapsed section has once it is opened again.
+fn open_height_limit(layout: &Layout, registry: &PanelRegistry, section: &Section, env: &AllocationEnvironment) -> PanelResult<AxisLimit> {
+    section_height_limit(layout, registry, &Section { collapsed: false, ..section.clone() }, env)
+}
+
 fn measure_for<'a>(env: &'a AllocationEnvironment, request: &ContentMeasureRequest) -> PanelResult<&'a SideContentMeasure> {
     env.content
         .iter()
@@ -705,7 +710,12 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
         let gaps = env.gap * column.members.len().saturating_sub(1) as f32;
         // A height the user gave a panel counts as needed: a column sized taller than the
         // room below the navigator covers it instead of stopping short of the size.
-        let minimum = limits.iter().map(|limit| limit.preferred.map_or(limit.min, |wanted| wanted.clamp(limit.min, limit.max))).sum::<f32>() + gaps;
+        // A collapsed panel counts at its open height: its header stays where it was.
+        let mut minimum = gaps;
+        for (section, limit) in column.members.iter().zip(&limits) {
+            let limit = if section.collapsed { open_height_limit(layout, registry, section, env)? } else { *limit };
+            minimum += limit.preferred.map_or(limit.min, |wanted| wanted.clamp(limit.min, limit.max));
+        }
         let inset = env
             .keep_clear
             .filter(|keep| *x < keep.origin.x + keep.size.width && *x + column.width > keep.origin.x)
@@ -763,16 +773,22 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
             let top = |height: f32| {
                 origin.y.clamp(env.capacity.origin.y, (env.capacity.origin.y + env.capacity.size.height - height).max(env.capacity.origin.y))
             };
+            let open = if section.collapsed {
+                let limit = open_height_limit(layout, registry, section, env)?;
+                section.size.height.min(env.capacity.size.height).clamp(limit.min, limit.max)
+            } else {
+                height
+            };
             let y = if section.collapsed && registry.get(&layout.instance(instance)?.kind)?.features.collapse_keeps_bottom {
-                let expanded = Section { collapsed: false, ..section.clone() };
-                let limit = section_height_limit(layout, registry, &expanded, env)?;
-                let full = section.size.height.min(env.capacity.size.height).clamp(limit.min, limit.max);
-                (top(full) + full - height)
+                (top(open) + open - height)
                     .clamp(env.capacity.origin.y, (env.capacity.origin.y + env.capacity.size.height - height).max(env.capacity.origin.y))
             } else {
                 top(height)
             };
-            let y = keep_float_clear(env, x, y, width, height) - scroll.y;
+            // A card that covers the navigator while open does so collapsed too: its header
+            // stays where it was instead of dropping below.
+            let covers = section.collapsed && keep_float_clear(env, x, top(open), width, open) == top(open);
+            let y = if covers { y } else { keep_float_clear(env, x, y, width, height) } - scroll.y;
             push_allocation(&mut result, section, instance, x, y, width, height)?;
         }
     }
