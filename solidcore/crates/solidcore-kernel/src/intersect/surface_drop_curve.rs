@@ -1513,30 +1513,29 @@ impl<'s> SurfaceDropCurve<'s> {
             // curve that meets the surface at no break has no start at all, and is dropped
             // whole by `interior_curves`.)
             if solutions.is_empty() && !self.curve_is_on_surface {
-                let meets = match meets_surface {
-                    Some(meets) => meets,
-                    None => {
-                        let mut meets = false;
-                        for &at in &breaks {
-                            let point = curve.evaluate_point(k, at)?;
-                            meets = !surface_global_point_solve(
-                                k,
-                                surface,
-                                &uv_domain,
-                                SolverOperation::Intersect,
-                                point,
-                                approx_tol,
-                                None,
-                                SolutionRequested::All,
-                            )?
-                            .is_empty();
-                            if meets {
-                                break;
-                            }
+                let meets = if let Some(meets) = meets_surface {
+                    meets
+                } else {
+                    let mut meets = false;
+                    for &at in &breaks {
+                        let point = curve.evaluate_point(k, at)?;
+                        meets = !surface_global_point_solve(
+                            k,
+                            surface,
+                            &uv_domain,
+                            SolverOperation::Intersect,
+                            point,
+                            approx_tol,
+                            None,
+                            SolutionRequested::All,
+                        )?
+                        .is_empty();
+                        if meets {
+                            break;
                         }
-                        meets_surface = Some(meets);
-                        meets
                     }
+                    meets_surface = Some(meets);
+                    meets
                 };
                 if meets {
                     solutions = nearest_start_feet(k, surface, &uv_domain, start)?;
