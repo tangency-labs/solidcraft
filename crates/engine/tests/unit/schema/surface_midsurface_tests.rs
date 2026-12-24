@@ -1319,3 +1319,35 @@ fn a_floor_beside_a_wall_twice_as_thick_in_places_reaches_every_halfway_plane() 
         assert!((floor - expected).abs() < 1e-6, "{lengths:?}, turned {turned}: {floor} against {expected}, {reply}");
     }
 }
+
+/// A floor whose edge beside one length of a wall (12.2 long, from x = 57.2) still stops 1.4625 mm
+/// short says so, though its edge beside another length of the same thickness (from x = 13.3)
+/// reached the line both are meant for. The wall is flush at y = 6.53; the lengths' halfway planes
+/// give the floor 1963.4 mm² on the stepped side.
+#[test]
+fn a_floor_that_stops_short_beside_one_length_of_a_wall_says_so() {
+    let mut commands = vec![("solid.box", json!({"corner": [0, -30, 0], "length": 91.4, "width": 60, "height": 2, "body_name": "P"}))];
+    let (mut x, mut expected) = (0.0, 0.0);
+    for (length, t) in [(13.3, 5.85), (17.0, 2.925), (26.9, 5.85), (12.2, 2.925), (22.0, 1.95)] {
+        let wall = json!({"corner": [x, 6.53, 2], "length": length, "width": t, "height": 31, "operation": "join", "targets": ["P"]});
+        commands.push(("solid.box", wall));
+        x += length;
+        expected += length * (30.0 - 6.53 - t / 2.0);
+    }
+    let mut s = design(&commands);
+    let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 7.5, "include_review_pairs": true, "stitch": false});
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("Mid")).collect();
+    let mut floor = 0.0_f64;
+    for name in &names {
+        let listed = s.execute("model.faces", &json!({"body": name})).unwrap_or_else(|e| panic!("{e}"));
+        for f in listed["faces"].as_array().unwrap_or_else(|| panic!("{listed}")) {
+            if f["plane_normal"][2].as_f64().is_some_and(|z| z.abs() > 0.5) && f["centroid"][1].as_f64().is_some_and(|y| y > 6.53) {
+                floor = f["area"].as_f64().unwrap_or_else(|| panic!("{listed}"));
+            }
+        }
+    }
+    // Once the floor reaches every halfway plane, it has nothing to say: then this test can go.
+    assert!(floor < expected - 1.0, "{floor} against {expected}, {reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("was not made")), "{floor} against {expected}, {reply}");
+}
