@@ -104,7 +104,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             why:
                 why @ (solidcore_ops::OffsetRefusal::FacesApart
                 | solidcore_ops::OffsetRefusal::LoopsCross { .. }
-                | solidcore_ops::OffsetRefusal::EdgeVanishes),
+                | solidcore_ops::OffsetRefusal::EdgeVanishes { .. }),
             ..
         })
         | SmError::RefusedWithDiagnostic {
@@ -113,7 +113,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                     why:
                         why @ (solidcore_ops::OffsetRefusal::FacesApart
                         | solidcore_ops::OffsetRefusal::LoopsCross { .. }
-                        | solidcore_ops::OffsetRefusal::EdgeVanishes),
+                        | solidcore_ops::OffsetRefusal::EdgeVanishes { .. }),
                     ..
                 },
             ..
@@ -323,26 +323,33 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
-    let seen = std::cell::RefCell::new(None);
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
-    let attempt = |t: f64| {
+    // A refusal comes with the kernel's own, where the shell itself was refused.
+    let once = |t: f64| {
         crate::validation::validating(crate::Validation::EachStep, || {
-            let (result, walls) = tagged.shell_faces_with_walls(&opened, -t).map_err(|e| {
-                *seen.borrow_mut() = Some(e.clone());
-                refused("shell", Some(t), e)
-            })?;
-            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls))
+            let (result, walls) =
+                tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
+    // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
+    // with that drawing (#36869); the refusal shown is the first.
+    let attempt = |t: f64| {
+        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
+            done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
+        };
+        solidcore_ops::session::settling_node_ends(|| once(t), stands)
+    };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
-        Err(first) => {
+        Err(refusal) => {
+            let (first, failure) = *refusal;
             let code = crate::failure::code_for(&first);
-            let failure = seen.borrow().clone().map(|f| naming_the_body_s_face(f, order.as_ref()));
+            let failure = failure.map(|f| naming_the_body_s_face(f, order.as_ref()));
             // A fast run's refusal that the evaluation drops for a certified run of the same
             // shell needs no hint: each wall tried is a whole shell, and the certified run's
             // refusal, the one shown, tries them itself. A fast run says its hint depends on its
@@ -409,6 +416,12 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
     steps.iter().map(|k| (base * k * 1e6).round() / 1e6).filter(|w| *w > 1e-6 && *w < thickness).collect()
 }
 
+/// The first of `walls` that `builds`, each a whole shell, tried beside each other
+/// ([`crate::par::first_beside`]).
+pub(crate) fn first_that_builds(walls: &[f64], builds: impl Fn(f64) -> bool + Sync) -> Option<f64> {
+    crate::par::first_beside(walls, |wall| builds(*wall).then_some(*wall))
+}
+
 /// The refusal of a shell of `thickness` with a hint that has been tried: the first of the
 /// thinner walls that `builds` is the one named, so the wall the message offers does work. Where
 /// none builds and the kernel refused the wall for folding, a face curving tighter than the wall
@@ -416,14 +429,14 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
 /// refusal, `first`, kept as it is, but for a face it could not settle ([`not_settled`]), said in
 /// plain words with what to do: a result that is not a solid at every wall is not a property
 /// of the wall or of how the faces curve, and saying it is would blame valid input.
-pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, mut builds: impl FnMut(f64) -> bool) -> KernelError {
+pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, builds: impl Fn(f64) -> bool + Sync) -> KernelError {
     let largest = match failure {
         SmError::WallFolds { largest, .. } => *largest,
         _ => None,
     };
     let walls = thinner_walls(thickness, largest);
     let t = crate::blend::trimmed_mm(thickness);
-    if let Some(w) = walls.into_iter().find(|w| builds(*w)) {
+    if let Some(w) = first_that_builds(&walls, builds) {
         let w = crate::blend::trimmed_mm(w);
         let why = shell_refusal_cause(failure);
         return KernelError::Invalid(format!("shell: the kernel refused a wall of {t} mm: {why}; a wall of {w} mm builds"));
@@ -500,7 +513,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
         Ops::OffsetRefused { why, .. } => match why {
             Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
             Why::NotCertified { .. } => "the kernel could not tell whether a face moved in that far would fold over itself".into(),
-            Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
+            Why::EdgeVanishes { .. } => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
                                   (a thin crest or ridge, for example)"
                 .into(),
             Why::LoopGapUncertified => {

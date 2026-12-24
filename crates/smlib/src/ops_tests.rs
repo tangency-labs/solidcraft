@@ -636,3 +636,32 @@ fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
     assert_eq!(c.fillet_variable_edge(999, [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
     assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
 }
+
+/// Two closed 5 x 10 x 6 cavities in a 30 x 20 x 20 block that share the edge along y at
+/// x = 10, z = 8: the material keeps one boundary round both, and the record gives each cavity
+/// its own shell and void, with its own copy of the edge. 12000 - 2 * 300 = 11400. A boolean on
+/// the reloaded body takes the copies shared again, and a 3 mm cube cut clear of the cavities
+/// leaves 11400 - 27.
+#[test]
+fn cavities_sharing_an_edge_are_cut_saved_and_cut_again() {
+    let block = Brep::make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap();
+    let first = Brep::make_box([5.0, 5.0, 2.0], [5.0, 10.0, 6.0]).unwrap();
+    let second = Brep::make_box([10.0, 5.0, 8.0], [5.0, 10.0, 6.0]).unwrap();
+    let one = block.boolean(&first, BooleanOp::Subtract).unwrap().unwrap();
+    let two = one.boolean(&second, BooleanOp::Subtract).unwrap().unwrap();
+    shot(&two, "cavities_sharing_an_edge");
+    assert_close(volume(&two), 11_400.0, 1e-9, "two cavities");
+
+    let record = two.to_native().unwrap();
+    assert_eq!((record.regions.len(), record.shells.len(), record.faces.len()), (4, 3, 18));
+    assert_eq!(record.regions.iter().filter(|r| r.void).count(), 2);
+    assert_close(volume(&Brep::from_record(&record, true).unwrap()), 11_400.0, 1e-9, "reloaded");
+
+    let shared = Brep::from_record_touching(&record, true).unwrap().expect("the cavities' edge copies are shared again");
+    assert_close(volume(&shared), 11_400.0, 1e-9, "shared");
+    let clear = Brep::make_box([22.0, 5.0, 2.0], [3.0; 3]).unwrap();
+    let three = shared.boolean(&clear, BooleanOp::Subtract).unwrap().unwrap();
+    assert_close(volume(&three), 11_373.0, 1e-9, "a third cavity");
+    let record = three.to_native().unwrap();
+    assert_eq!((record.regions.len(), record.shells.len(), record.faces.len()), (5, 4, 24));
+}
