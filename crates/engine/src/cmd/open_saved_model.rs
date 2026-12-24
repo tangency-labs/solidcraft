@@ -21,7 +21,8 @@
 //! every vertex's place first, then every edge and face. A vertex that only splits one curve in two
 //! (two edges end there, both between the same two faces) is no difference in shape: one kernel may
 //! cut a curve short a little way off a face it touches, where another ends it on that face, so the
-//! counts are compared without such vertices and the geometry decides. One held the same way in the
+//! counts are compared without such vertices and the geometry decides. A vertex may also have slid a
+//! little along the faces that meet at it. One held the same way in the
 //! same place is the same. Any other must be one of the other body's held the same way nearby, or
 //! lie on one nearby: its points (along the edge, spread over the face) on that member by the
 //! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
@@ -45,7 +46,7 @@ use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel, naming};
 use solidcraft_geom::Vec3Geom as _;
 
-use super::remove_history::{Frozen, FrozenPayload, freeze, moved};
+use super::remove_history::{Frozen, FrozenPayload, freeze_as_saved, moved};
 use crate::{Session, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
@@ -57,6 +58,10 @@ const BASE_TOL: f64 = 1e-6;
 /// How far (mm) the edge between two pieces of one smooth surface may have slid along them and still
 /// be the same edge ([`slid`]).
 const SLIDE: f64 = 1e-3;
+/// How far (mm) a corner may have slid along the faces that meet at it and still be the same corner
+/// ([`on_faces_at`]): where faces cross almost flat, two builds place the end of the crossing this
+/// far apart, each within the tolerance of all of them.
+const CORNER_SLIDE: f64 = 2e-3;
 /// The angle in degrees between the normals of two faces that meet as pieces of one smooth surface,
 /// at most.
 const SMOOTH: f64 = 1.0;
@@ -104,13 +109,13 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         }
         return Some(with_volume(parts.join(", "), saved, rebuilt));
     }
-    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
+    let mut slides = false;
+    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1], &mut slides) {
         return Some(with_volume(moved, saved, rebuilt));
     }
     // Then every edge and face: one held the same way in the same place is the same; any other
     // must lie on the other body's edges or faces, both ways round, within tolerance.
     let tol = body_tolerance(a).max(body_tolerance(b));
-    let mut slides = false;
     if let Some(what) = moved_edge(a, b, tol, &mut slides) {
         return Some(with_volume(what, saved, rebuilt));
     }
@@ -456,7 +461,7 @@ thread_local! {
 /// faces that meet there at no more than a degree ([`SMOOTH`]), with `p` still on the surfaces of
 /// both within `tol`, and the two faces together as large as the two of `from`. A hole's edge moved
 /// along the face it opens in is off the hole's wall, and meets it at an angle.
-fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], tol: f64) -> bool {
+fn slid(from: &Target, edge: usize, to: &Target, p: [f64; 3], tol: f64) -> bool {
     let pair = |faces: Vec<usize>| if let [f, g] = faces[..] { (f != g).then_some([f, g]) } else { None };
     let area = |body: &solidcraft_kernel::Body, faces: [usize; 2]| faces.iter().map(|f| body.face_area(*f).ok().flatten()).sum::<Option<f64>>();
     let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
@@ -464,7 +469,7 @@ fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], t
         solidcraft_kernel::query::face_surface_points(to.body, f, &[p])
             .is_ok_and(|on| on.first().copied().flatten().is_some_and(|q| dist(p, q) <= tol + BASE_TOL))
     };
-    let Some(mine) = pair(solidcraft_kernel::query::Query::of(from).edge_faces(edge)) else { return false };
+    let Some(mine) = pair(from.query.edge_faces(edge)) else { return false };
     to.near(p).into_iter().any(|m| {
         let Ok(Some(c)) = to.body.closest_to_point(&[], &[m], p) else { return false };
         let Some([f, g]) = pair(to.query.edge_faces(m)).filter(|_| c.distance <= SLIDE) else { return false };
@@ -472,7 +477,7 @@ fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], t
         holds(f)
             && holds(g)
             && normal(f).zip(normal(g)).is_some_and(|(x, y)| solidcraft_kernel::angle_between_deg(x.into(), y.into()) <= SMOOTH)
-            && area(from, mine).zip(area(to.body, [f, g])).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.max(y))
+            && area(from.body, mine).zip(area(to.body, [f, g])).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.max(y))
     })
 }
 
@@ -494,8 +499,8 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
             continue;
         }
         let (on_a, on_b) = targets.get_or_insert_with(|| (Target::edges(a), Target::edges(b)));
-        for (from, to) in [(a, &*on_b), (b, &*on_a)] {
-            let points = edge_points(from, i);
+        for (from, to) in [(&*on_a, &*on_b), (&*on_b, &*on_a)] {
+            let points = edge_points(from.body, i);
             // The same edge in another place in the order: a nearby edge with the same points.
             let elsewhere = points.get(1).is_some_and(|mid| {
                 to.near(*mid).into_iter().any(|m| {
@@ -653,37 +658,60 @@ fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
 /// A vertex of either body with none of the other's within their tolerances, said in plain words.
 /// The vertices in `skip` (of `a`, then of `b`) only split a curve, and are left out: the edges
 /// either side of one are compared as edges.
-fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: [&[usize]; 2]) -> Option<String> {
-    let points = |x: &solidcraft_kernel::Body, skip: &[usize]| -> Option<Vec<([f64; 3], f64)>> {
+fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: [&[usize]; 2], slides: &mut bool) -> Option<String> {
+    let points = |x: &solidcraft_kernel::Body, skip: &[usize]| -> Option<Vec<([f64; 3], f64, usize)>> {
         (0..x.vertex_count())
             .filter(|i| !skip.contains(i))
             .map(|i| {
                 let p = x.vertex_point(i)?;
                 let tol = x.vertex_tolerance(i).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0);
-                Some(([p.x, p.y, p.z], tol))
+                Some(([p.x, p.y, p.z], tol, i))
             })
             .collect()
     };
     let (Some(pa), Some(pb)) = (points(a, skip[0]), points(b, skip[1])) else { return Some("its vertices could not be read".into()) };
-    let unmatched = |from: &[([f64; 3], f64)], to: &[([f64; 3], f64)]| -> Option<[f64; 3]> {
+    let mut unmatched = |from: &[([f64; 3], f64, usize)], to: &[([f64; 3], f64, usize)], body: &solidcraft_kernel::Body| -> Option<[f64; 3]> {
         // Sorted along x, so each vertex looks only at those within reach of it along x.
-        let mut sorted: Vec<&([f64; 3], f64)> = to.iter().collect();
+        let mut sorted: Vec<&([f64; 3], f64, usize)> = to.iter().collect();
         sorted.sort_by(|p, q| p.0[0].total_cmp(&q.0[0]));
         let reach = to.iter().map(|p| p.1).fold(BASE_TOL, f64::max);
-        from.iter().find_map(|(p, tp)| {
+        // The body made ready for exact queries, once, and only where a corner moved.
+        let query = std::cell::OnceCell::new();
+        from.iter().find_map(|(p, tp, _)| {
             let start = sorted.partition_point(|q| q.0[0] < p[0] - reach - tp - BASE_TOL);
-            let found = sorted.iter().skip(start).take_while(|q| q.0[0] <= p[0] + reach + tp + BASE_TOL).any(|(q, tq)| {
+            let found = sorted.iter().skip(start).take_while(|q| q.0[0] <= p[0] + reach + tp + BASE_TOL).any(|(q, tq, _)| {
                 let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2) + (p[2] - q[2]).det_powi(2)).sqrt();
                 d <= BASE_TOL.max(*tp).max(*tq) + BASE_TOL
             });
-            (!found).then_some(*p)
+            if found {
+                return None;
+            }
+            let near = sorted.iter().filter(|(q, _, _)| dist(*p, *q) <= CORNER_SLIDE);
+            let slid = near.clone().any(|(_, tq, v)| {
+                on_faces_at(body, query.get_or_init(|| solidcraft_kernel::query::Query::of(body)), *v, *p, BASE_TOL.max(*tp).max(*tq) + BASE_TOL)
+            });
+            *slides |= slid;
+            (!slid).then_some(*p)
         })
     };
     let at = |p: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]);
-    if let Some(p) = unmatched(&pa, &pb) {
+    if let Some(p) = unmatched(&pa, &pb, b) {
         return Some(format!("its corner at {} moved or is gone", at(p)));
     }
-    unmatched(&pb, &pa).map(|p| format!("it has a new corner at {}", at(p)))
+    unmatched(&pb, &pa, a).map(|p| format!("it has a new corner at {}", at(p)))
+}
+
+/// Whether `p` lies within `tol` of the surface of every face that meets at vertex `vertex` of
+/// `body`. A corner that moved with one of its faces does not: it is off that face as it was.
+fn on_faces_at(body: &solidcraft_kernel::Body, query: &solidcraft_kernel::query::Query, vertex: usize, p: [f64; 3], tol: f64) -> bool {
+    let topology = body.topology();
+    let at = |e: &usize| topology.edge_vertices(*e).is_some_and(|ends| ends.into_iter().any(|v| usize::try_from(v) == Ok(vertex)));
+    let faces: BTreeSet<usize> = (0..body.edge_count()).filter(at).flat_map(|e| query.edge_faces(e)).collect();
+    !faces.is_empty()
+        && faces.into_iter().all(|f| {
+            let on = query.face_uv(f, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol).and_then(|uv| query.face_point(f, uv));
+            on.is_some_and(|q| dist(p, [q.x, q.y, q.z]) <= tol)
+        })
 }
 
 /// A face of either body held otherwise than the other's in its place, with a point inside it
@@ -1386,7 +1414,7 @@ fn keep_bodies(
             warnings.push(not_kept(&body.name, &why, "faces something else in the design is on have new names"));
             continue;
         }
-        match freeze(s, body) {
+        match freeze_as_saved(s, body) {
             Ok(frozen) => candidates.push((body, why, still_built, frozen, stands_for(&s.model, saved_state, &rebuilt, &body.name, &apart))),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
@@ -2965,7 +2993,7 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1000.0
             };
             let vertices = step(&|| {
-                let _ = super::moved_vertex(x, y, [&[], &[]]);
+                let _ = super::moved_vertex(x, y, [&[], &[]], &mut false);
             });
             let edges = step(&|| {
                 let _ = super::moved_edge(x, y, tol, &mut false);

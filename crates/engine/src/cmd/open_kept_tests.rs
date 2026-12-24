@@ -632,9 +632,10 @@ fn a_sketch_on_a_face_a_later_cut_splits_moves_to_the_rebuilt_body() {
 
 /// Sketches on the kept plate's faces, then an edit that moves the face, then the switch: the boss or
 /// the pocket stands where the same work on the rebuilt plate puts it, box and volume. The saved and
-/// the rebuilt face count from different corners. After a save and an open too, when the edit comes
-/// after them; when it came before, the rebuilt face is no longer where the sketch was drawn, so the
-/// boss fails and is listed, never put elsewhere.
+/// the rebuilt face count from different corners. After a save and an open too, whether the edit
+/// comes after them or before: a save after an edit notes where the face was. In a file without that
+/// note, the rebuilt face is no longer where the sketch was drawn, so the boss fails and is listed,
+/// never put elsewhere.
 #[test]
 fn a_sketch_on_a_face_an_edit_moved_stays_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -692,18 +693,140 @@ fn a_sketch_on_a_face_an_edit_moved_stays_in_place() {
             assert!(same(now, expected), "{face:?} {distance} {change:?} slot {slotted} reopened {reopened}: {now:?}, {expected:?} expected");
         }
     }
+    let mut rebuilt = plate_067(dir.path());
+    rebuilt.execute("edit.undo", &json!({})).unwrap();
+    work(&mut rebuilt, top, 5.0);
+    edit(&mut rebuilt, ("d3", "14 mm"));
+    let expected = measured(&rebuilt);
     let mut s = plate_067(dir.path());
     work(&mut s, top, 5.0);
     edit(&mut s, ("d3", "14 mm"));
     let path = dir.path().join("edited.sc");
     s.execute("file.save_as", &json!({"path": path})).unwrap();
+    for noted in [true, false] {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(!s.doc.kept_faces.is_empty());
+        if !noted {
+            // As an earlier version saved it.
+            std::sync::Arc::make_mut(&mut s.doc).kept_faces.clear();
+        }
+        let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+        let now = measured(&s);
+        if noted {
+            assert!(reply.get("failing").is_none(), "{reply}");
+            assert!(same(now, expected), "{now:?}, {expected:?} expected");
+            // The plate's top has moved from z = 0 to 4, and the boss is 5 high on it.
+            assert!((now[6] - 9.0).abs() < 1e-6, "{now:?}");
+        } else {
+            assert!(!reply["failing"].as_array().unwrap().is_empty(), "{reply}");
+            // The plate alone: 40 x 40 x 14 and its bore, with no boss beside it.
+            let [_, x0, y0, _, x1, y1, _] = now;
+            assert!(x0 > -20.001 && y0 > -20.001 && x1 < 20.001 && y1 < 20.001, "{now:?}");
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The same after a save and an open, when only the file is left of the edit (issue 36930). The
+/// fixture is the 40 x 40 x 10 plate with a boss of radius 3 and height 5 on its top face, saved by
+/// 0.69.0, which keeps the plate as it was saved. Made 14 thick, the plate's top moves from z = 0 to
+/// 4, and the boss goes with it: it reaches z = 9. The extra 4 mm of plate is the 40 x 40 square
+/// less the bore of radius 5 at 30 degrees to its axis (an ellipse of area 25 pi / cos 30).
+#[test]
+fn a_boss_on_a_moved_face_follows_to_the_rebuilt_body_after_a_save_and_an_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-boss-kept-0.69.0.sc")).unwrap();
     let mut s = Session::default();
     s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert_eq!(s.kept_as_saved().len(), 1);
+    s.execute("parameters.change", &json!({"name": "d3", "expression": "14 mm"})).unwrap();
+    let edited = dir.path().join("edited.sc");
+    s.execute("file.save_as", &json!({"path": edited})).unwrap();
+
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": edited})).unwrap();
     let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
-    assert!(!reply["failing"].as_array().unwrap().is_empty(), "{reply}");
-    // The plate alone: 40 x 40 x 14 and its bore, with no boss beside it.
-    let [_, x0, y0, _, x1, y1, _] = measured(&s);
-    assert!(x0 > -20.001 && y0 > -20.001 && x1 < 20.001 && y1 < 20.001, "{:?}", measured(&s));
+    assert!(reply.get("failing").is_none(), "{reply}");
+    let pi = std::f64::consts::PI;
+    let slab = 4.0 * (40.0 * 40.0 - 25.0 * pi / (3.0_f64.sqrt() / 2.0));
+    let boss = pi * 9.0 * 5.0;
+    // 15079.545: the rebuilt plate 10 thick, as above.
+    assert!((volume(&s, "Body1") - (15079.545 + slab + boss)).abs() < 1e-2, "{:?}", volumes(&s));
+    let top = s.model.state().body("Body1").unwrap().measure().unwrap().bbox.max;
+    assert!((top.z - 9.0).abs() < 1e-6, "{top:?}");
+    assert!(s.doc.kept_faces.is_empty());
+    crate::wait_for_kept_designs();
+}
+
+/// A save notes the faces something is on, not each face the edges of a projected outline name, and
+/// matches each once. The kept body is an 80 x 40 plate with twelve holes through it, 20 thick from
+/// z = -10, where this build's is 10 thick from z = 0: both tops are at z = 10. A sketch on the top
+/// names the four sides and the twelve hole walls in its outline, and is on the top alone: one note,
+/// from one face matched. A sketch on the side at x = -40 is one face more.
+#[test]
+fn a_save_notes_only_the_faces_something_is_on_and_matches_each_once() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let design = |height: u32, z: u32| {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "w", "expression": "80 mm"})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": "w", "width": 40, "height": height, "center": [0, 0, z]})).unwrap();
+        for x in [-30, -18, -6, 6, 18, 30] {
+            for y in [-10, 10] {
+                s.execute("solid.hole", &json!({"position": [x, y, 10], "diameter": 4, "through": true})).unwrap();
+            }
+        }
+        s
+    };
+    let (this_build, older) = (design(10, 5), design(20, 0));
+    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
+    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
+    for feature in saved.records["features"].as_array_mut().unwrap() {
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": with_stale_model(dir.path(), "holes.sc", &this_build.doc, &saved)})).unwrap();
+    assert_eq!(s.kept_as_saved().len(), 1);
+    let sketch_on = |s: &mut Session, face: [f64; 3]| {
+        s.execute("sketch.create", &json!({"plane": {"face": face}})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+    };
+    sketch_on(&mut s, [-36.0, 0.0, 10.0]);
+    let outline: std::collections::BTreeSet<&str> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch),
+            _ => None,
+        })
+        .flat_map(|sketch| &sketch.links)
+        .flat_map(|link| &link.curve_edges)
+        .flat_map(|edge| edge.split('|'))
+        .collect();
+    assert!(outline.len() >= 17, "the top, its sides and its holes: {outline:?}");
+    let matched = |s: &Session| s.kept_watch.matched.load(Ordering::Relaxed);
+    assert!(s.design().kept_faces.is_empty(), "no edit yet");
+    assert_eq!(matched(&s), 0);
+
+    s.execute("parameters.change", &json!({"name": "w", "expression": "90 mm"})).unwrap();
+    s.execute("file.save_as", &json!({"path": dir.path().join("edited.sc")})).unwrap();
+    assert_eq!(matched(&s), 1);
+    let notes = s.design().kept_faces.clone();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes.values().all(|face| face.frame.as_ref().is_some_and(|frame| (frame.origin.z - 10.0).abs() < 1e-9)), "{notes:?}");
+    s.execute("file.save", &json!({})).unwrap();
+    assert_eq!(matched(&s), 1, "nothing changed, so nothing is matched again");
+
+    sketch_on(&mut s, [-40.0, 0.0, 5.0]);
+    s.execute("file.save", &json!({})).unwrap();
+    assert_eq!(matched(&s), 2, "the side alone is new");
     crate::wait_for_kept_designs();
 }
 

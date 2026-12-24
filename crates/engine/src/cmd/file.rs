@@ -1721,29 +1721,29 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
     }
-    add_import_check_warnings(s, &mut out);
+    if s.answers_import_checks() {
+        let stop = s.stop_token();
+        add_import_check_warnings(s, &stop, &mut out);
+    }
     Ok(out)
 }
 
-/// Warning added to a `file.insert_step` reply when the caller's stop interrupted waiting for
-/// SMLib's check of the imported parts while the check itself keeps running.
+/// Warning added to a `file.insert_step` or `doc.open` reply when the caller's stop interrupted
+/// waiting for SMLib's check of the imported parts while the check itself keeps running.
 const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
 
-/// Wait for SMLib's check of the parts the import that answered `out` read, which runs on after
-/// the read (#17697), when `s` answers with it ([`Session::answers_import_checks`]), and add each
-/// part it finds needs repair to the reply's warnings. Without this, such a part came in with only
-/// the reader's notes said: the fault showed first where the design was linked.
+/// Wait for SMLib's check of the parts the import that answered `out` read into `s`, which runs on
+/// after the read (#17697), take the parts it healed, and add each part it finds needs repair to
+/// the reply's warnings. Without this, such a part came in with only the reader's notes said: the
+/// fault showed first where the design was linked. For a caller whose session answers with the
+/// check ([`Session::answers_import_checks`]).
 ///
-/// The wait polls the caller's stop (the session's stop token, this thread's kernel stop token and
+/// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
 /// evaluation progress watch): on a stop it returns the import without the check's warnings, with
 /// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
-fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
-    if !s.answers_import_checks() {
-        return;
-    }
+fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
     let Some(feature) = out["feature"].as_u64() else { return };
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
-    let stop = s.stop_token();
     match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
         solidcraft_kernel::ImportCheckWait::Finished(_) => {}
         // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
@@ -1763,6 +1763,23 @@ fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
             warnings.push(Value::from(issue.detail.clone()));
         }
     }
+}
+
+/// Wait for SMLib's checks of the parts the imports of `opened` read, and take the parts they
+/// healed: a design whose file kept no model reads its STEP files again as it opens, and a command
+/// right after would otherwise work on the parts as read, where the next open, which finds the
+/// checked import kept, works on them healed (#38276). Whether the checks ended: a stop, polled as
+/// [`add_import_check_warnings`] does, leaves them running.
+fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
+    let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
+    let ended = running.iter().all(|checks| {
+        let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
+        !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
+    });
+    if ended {
+        opened.settle_import_checks();
+    }
+    ended
 }
 
 /// Add the envelope of an import that answered `out`: a box around every body it placed, in its
@@ -2600,7 +2617,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A new, unsaved design holding the file's bodies.
         let stem = import::file_stem_name(std::path::Path::new(path)).unwrap_or_else(|| "Untitled".into());
-        let (mut fresh, r) = if solidcraft_io::is_kicad_path(path) {
+        let (mut fresh, mut r) = if solidcraft_io::is_kicad_path(path) {
             // KiCad is read into a fresh design here, as a mesh file is.
             let mut fresh = Session::new(Document::new(&stem));
             fresh.set_validation(s.validation());
@@ -2624,6 +2641,12 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             };
             (fresh, r)
         };
+        // A script's next command works on the parts as their check left them, whether the file was
+        // read now or its import was kept (#38276). Before the design is replaced: that stops the
+        // session's token, which the wait polls.
+        if s.answers_import_checks() {
+            add_import_check_warnings(&mut fresh, &s.stop_token(), &mut r);
+        }
         // The design is the file: its component is the one being worked in.
         if let Some(c) = r["component"].as_u64() {
             fresh.active_component = c;
@@ -2703,7 +2726,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, Some(doc)),
     };
     let rebuild = leapt.is_some();
-    let opened = match (leapt, doc) {
+    let mut opened = match (leapt, doc) {
         (Some(session), _) => session,
         (None, Some(doc)) => {
             // Otherwise another build's model is shown view-only while this build evaluates the
@@ -2732,6 +2755,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let kept_taken = kept_current && opened.model.recomputed == 0;
     if !kept_taken {
         read_stale(&mut file.stale, &mut unread);
+    }
+    // As for a STEP file above, before the design is replaced, kept or compared.
+    if s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
+        linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
@@ -4414,6 +4441,12 @@ impl Session {
         // Print faces not kept stay with this session: the file is saved without them (#11512).
         if !self.keep_print_faces && !design.print_faces.is_empty() {
             design.to_mut().print_faces.clear();
+        }
+        // The body behind a kept one, as it was before this session's edits, is in no file: what
+        // is on the saved faces is noted against it here.
+        let kept_faces = self.kept_faces_to_save();
+        if !kept_faces.is_empty() {
+            design.to_mut().kept_faces.extend(kept_faces);
         }
         // A sketch edited with the timeline rolled to it: the file holds the position the edit
         // returns to, not the temporary rollback (#14010).
@@ -13986,6 +14019,48 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("parameters.change", &json!({"name": "w", "expression": "14 mm"})).unwrap();
         let wider = volumes(&opened);
         assert!((wider[0].1 - 1730.541662).abs() < 1e-5, "the block follows w: {wider:?}");
+    }
+
+    /// `plate-under-doubled-side-0.70.0.sc`, saved by the 0.70.0 release with its model: a
+    /// 40 x 20 rectangle, a second line on its top side from (10, 20), and a circle of radius 4
+    /// at (10, 16.000003), with every region extruded 1 mm. 0.70.0 lost the disc's region and
+    /// built the plate with a hole; this version builds the whole plate. Opening it beside a window
+    /// shows the saved plate at once, says it came out differently, and Undo shows the rebuilt one.
+    #[test]
+    fn a_circle_touching_a_doubled_side_saved_by_0_70_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-under-doubled-side-0.70.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0, "shown as saved at once");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+        let plate = |s: &Session| volumes(s).into_iter().find(|(n, _)| n == "Plate").unwrap().1;
+        assert!((plate(&opened) - (800.0 - 16.0 * std::f64::consts::PI)).abs() < 1e-3, "kept 0.70.0's: {}", plate(&opened));
+
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((plate(&opened) - 800.0).abs() < 1e-3, "rebuilt: {}", plate(&opened));
+    }
+
+    /// `plate-beside-a-touch-0.70.0.sc`, saved by the 0.70.0 release with its model: a 6.711 x 2.2
+    /// rectangle, a line down from (5.900222482760112, 2.2), a second line on the top side from
+    /// (5.89954953470425, 2.2), and a circle of radius 0.3422 touching the side where the first
+    /// line starts, with every region extruded 1 mm. By hand: the rectangle less one half of the
+    /// disc, which 0.70.0 does not find, 14.7642 - pi x 0.3422^2 / 2 = 14.580258. The rebuild on
+    /// open finds the same regions, so nothing is said to come out differently, and 2 mm thick
+    /// the plate has twice the volume: no part of it is lost.
+    #[test]
+    fn a_plate_beside_a_touch_saved_by_0_70_0_keeps_all_its_regions() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-beside-a-touch-0.70.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
+        let expected = 6.711 * 2.2 - std::f64::consts::PI * 0.3422 * 0.3422 / 2.0;
+        let plate = |s: &Session| volumes(s).iter().map(|(_, volume)| volume).sum::<f64>();
+        assert!((plate(&opened) - expected).abs() < 1e-3, "as saved: {}", plate(&opened));
+
+        opened.execute("parameters.change", &json!({"name": "d1", "expression": "2 mm"})).unwrap();
+        assert!((plate(&opened) - 2.0 * expected).abs() < 1e-3, "2 mm thick: {}", plate(&opened));
     }
 
     /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum
