@@ -43,9 +43,25 @@ pub mod watch;
 /// What [`reconstruct`] made of a mesh: the part as faces on fitted surfaces, with their edges and
 /// vertices, and the tolerance the surfaces were fitted to.
 pub struct Reconstruction {
+    /// Each sphere with its axis upright and every corner the facets part kept apart. Where that
+    /// can't be laid out at all, this is [`Reconstruction::turned`]'s.
     pub brep: brep::Brep,
     /// The tolerance the surfaces were fitted to (mm), after the limits [`reconstruct`] states.
     pub tolerance: f64,
+    mesh: mesh::Mesh,
+    painted: paint::Painted,
+}
+
+impl Reconstruction {
+    /// The same painted faces with each sphere turned to keep its poles and seam clear of its
+    /// face's edges, and the corners that are one point of all their surfaces joined: a second
+    /// choice, for a caller whose kernel doesn't build [`Reconstruction::brep`] soundly.
+    ///
+    /// # Errors
+    /// As [`reconstruct_watched`].
+    pub fn turned(&self, watch: &watch::Watch) -> Result<brep::Brep, watch::Error> {
+        brep::build_watched(&self.mesh, &self.painted, watch)
+    }
 }
 
 /// `triangles` over `positions` (mm) painted into face groups, each fitted a plane, cylinder,
@@ -100,11 +116,17 @@ pub fn reconstruct_watched(
     mesh.set_tolerance(tolerance.min(deviation::MAX_TOL * mesh.diagonal))?;
     mesh.freeform = freeform::FreeformKinds::NONE;
     let painted = paint::auto_paint_watched(&mesh, watch)?;
-    let brep = brep::build_watched(&mesh, &painted, watch)?;
+    let brep = match brep::build_upright_watched(&mesh, &painted, watch) {
+        Err(watch::Error::Refused(why)) => brep::build_watched(&mesh, &painted, watch).map_err(|e| match e {
+            watch::Error::Cancelled => watch::Error::Cancelled,
+            watch::Error::Refused(_) => watch::Error::Refused(why),
+        })?,
+        built => built?,
+    };
     if brep.bodies != 1 {
         return Err(format!("the mesh is {} separate bodies: reconstruct rebuilds one", brep.bodies).into());
     }
-    Ok(Reconstruction { brep, tolerance: mesh.exact() })
+    Ok(Reconstruction { brep, tolerance: mesh.exact(), mesh, painted })
 }
 
 #[cfg(test)]

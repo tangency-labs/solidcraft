@@ -161,6 +161,19 @@ const BUILDING_STEPS: usize = 4;
 /// # Errors
 /// [`Error::Cancelled`] when the watch said to stop; [`Error::Refused`] for what build refuses.
 pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Brep, Error> {
+    build_as(mesh, painted, watch, true)
+}
+
+/// [`build_watched`] with each sphere's axis upright and no corners joined.
+///
+/// # Errors
+/// As [`build_watched`].
+pub fn build_upright_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Brep, Error> {
+    build_as(mesh, painted, watch, false)
+}
+
+/// The B-rep, with its spheres turned and its double corners joined where `turned` says.
+fn build_as(mesh: &Mesh, painted: &Painted, watch: &Watch, turned: bool) -> Result<Brep, Error> {
     let step = |k: usize| -> Result<(), Error> {
         watch.check()?;
         watch.progress(Stage::Building, k, BUILDING_STEPS);
@@ -233,7 +246,7 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
             surfaces.push(None);
             cand_of.push(NONE);
         }
-        match lay_out(&verts, &tv, &twin, &body, tri_face, surfaces, tol)? {
+        match lay_out(&verts, &tv, &twin, &body, tri_face, surfaces, tol, turned)? {
             Ok(l) => break l,
             // each set's weakest face, all in one round (a set one of whose faces already went is settled)
             Err(sets) => {
@@ -256,14 +269,14 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
         }
     };
     step(3)?;
-    let brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
+    let brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count(), turned);
     step(4)?;
     Ok(brep)
 }
 
 /// The faces' topology and geometry; Ok(Err(sets)) when some corners or edges cannot lie on all their faces'
 /// surfaces near the mesh (the faces concerned, one of which should become facets).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn lay_out(
     verts: &[V3],
     tv: &[[u32; 3]],
@@ -272,6 +285,7 @@ fn lay_out(
     tri_face: Vec<usize>,
     surfaces: Vec<Option<Surface>>,
     tol: f64,
+    join: bool,
 ) -> Result<Result<Layout, Vec<Vec<usize>>>, String> {
     let he_from = |h: usize| tv[h / 3][h % 3] as usize;
     let he_to = |h: usize| tv[h / 3][(h % 3 + 1) % 3] as usize;
@@ -370,7 +384,9 @@ fn lay_out(
     }
 
     // two corners that are one point of all their surfaces become one, and the edge between them goes
-    join_corners(&mut chains, &mut sides, &pos, &faces_at, &surfaces, tol);
+    if join {
+        join_corners(&mut chains, &mut sides, &pos, &faces_at, &surfaces, tol);
+    }
 
     // an edge whose ends their surfaces have put within the tolerance of each other (or that starts and ends at one
     // corner) has no extent left when the surfaces pinned two corners together (they are as close as their places
@@ -596,7 +612,7 @@ fn join_corners(
 
 /// The solid from its layout: each edge's curve and each face's surface placed, the vertices numbered as the edges
 /// first reach them.
-fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout, demoted: usize) -> Brep {
+fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout, demoted: usize, turn: bool) -> Brep {
     let mut vertex_of = HashMap::new();
     let mut vertices = Vec::new();
     let mut edges = Vec::with_capacity(l.edges.len());
@@ -632,7 +648,8 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
                     })
                     .sum();
                 let pts: Vec<V3> = tris_of[f].iter().flat_map(|&t| corners(t)).collect();
-                let rim: Vec<V3> = l.loops[f].iter().flatten().flat_map(|&(e, _)| l.edges[e].iter().copied()).collect();
+                // a sphere with no edges to keep clear of stays upright
+                let rim: Vec<V3> = l.loops[f].iter().filter(|_| turn).flatten().flat_map(|&(e, _)| l.edges[e].iter().copied()).collect();
                 (placed(&s, &pts, &rim), along >= 0.0)
             }
             None => {

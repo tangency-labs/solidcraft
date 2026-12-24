@@ -884,11 +884,60 @@ fn reconstruct_rebuilds_rounded_tapered_blocks_whose_corner_balls_touch_the_top(
     std::fs::remove_file(path).unwrap();
 }
 
+/// The volume of the ball of radius `r` about the origin where x, y and z are at least `from`,
+/// summed over thin columns along y.
+#[allow(clippy::disallowed_methods, reason = "a test's own expected value")]
+fn ball_corner(r: f64, from: [f64; 3]) -> f64 {
+    let n = 1500_u32;
+    let (x0, z0) = (from[0].max(-r), from[2].max(-r));
+    let (dx, dz) = ((r - x0) / f64::from(n), (r - z0) / f64::from(n));
+    let mut sum = 0.;
+    for i in 0..n {
+        let x = x0 + (f64::from(i) + 0.5) * dx;
+        for k in 0..n {
+            let z = z0 + (f64::from(k) + 0.5) * dz;
+            let half = (r * r - x * x - z * z).max(0.).sqrt();
+            sum += (half - from[1].max(-half)).max(0.);
+        }
+    }
+    sum * dx * dz
+}
+
+/// A ball cut by two blocks, saved as STL, comes back from Reconstruct. Its one round face is
+/// more than a cap, and a sphere turned towards the face's middle would have its seam beside an
+/// edge ("suspicious Edge near seam"); the upright sphere holds it. The cubes, of side 32 from
+/// (0.9, 0, 1.7) and (-16, 0.9, 2.6), take from the ball the parts past those corners, less the
+/// part past both, from (0.9, 0.9, 2.6).
+#[test]
+fn reconstruct_rebuilds_a_ball_cut_by_two_blocks() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center":[0,0,0],"radius":5.4,"body_name":"Ball"}));
+    for corner in [[0.9, 0., 1.7], [-16., 0.9, 2.6]] {
+        run(&mut s, "solid.box", json!({"corner":corner,"length":32,"width":32,"height":32,"operation":"cut"}));
+    }
+    let r: f64 = 5.4;
+    let exact = 4. / 3. * std::f64::consts::PI * r.det_powi(3) - ball_corner(r, [0.9, 0., 1.7]) - ball_corner(r, [-16., 0.9, 2.6])
+        + ball_corner(r, [0.9, 0.9, 2.6]);
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-cut-ball-{}.stl", std::process::id()));
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    let name = s.model.state().bodies[0].name.clone();
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.05 mm","method":"reconstruct"}));
+    {
+        let state = s.model.state();
+        let solid = &state.bodies[0].body;
+        assert!(!solid.is_mesh() && solid.validity().is_empty(), "{:?}", solid.validity());
+        let volume = solidcraft_kernel::measure(solid).unwrap().volume;
+        assert!((volume - exact).abs() < 1e-3 * exact, "volume {volume}, the part's {exact}");
+    }
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    std::fs::remove_file(path).unwrap();
+}
+
 /// `reconstruct-rounded-blocks-0.69.0.sc` is the part above as a coarse mesh (chords 0.1 mm off),
-/// converted with Reconstruct at 0.01 mm and saved by SolidCraft 0.69.0, which built it. This build
-/// turns the corner balls another way and joins their double corners (the exchange family's pending
-/// result version), so the saved conversion is rebuilt once on open. It is the same part both ways,
-/// so the open says nothing and leaves nothing unsaved.
+/// converted with Reconstruct at 0.01 mm and saved by SolidCraft 0.69.0, which built it. The
+/// exchange family has pending result versions, so the saved conversion is rebuilt once on open.
+/// It is the same part both ways, so the open says nothing and leaves nothing unsaved.
 #[test]
 fn rounded_tapered_blocks_reconstructed_by_0_69_0_reopen_as_the_same_part() {
     let exact = 90. * 50. * 3. + 2. * rounded_tapered_block(20., 44., 13.8, 10f64.to_radians(), 5.);

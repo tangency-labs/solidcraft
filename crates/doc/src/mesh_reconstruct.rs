@@ -8,7 +8,7 @@ use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurf
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
-use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
+use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES, MeshSpec};
 
 /// What Reconstruct made of a mesh.
 pub(crate) struct Reconstructed {
@@ -41,14 +41,46 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         }
     };
     let watch = Watch::new(&cancelled, &progress);
+    let refused = |e: Error| match e {
+        Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
+        Error::Refused(why) => KernelError::Invalid(why),
+    };
     let fitted = solidcraft_kernel::guard("mesh fitting", || {
-        solidcraft_feature_mesh_fit::untessellator::reconstruct_watched(&points, triangles, tolerance, &watch).map_err(|e| match e {
-            Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
-            Error::Refused(why) => KernelError::Invalid(why),
-        })
+        solidcraft_feature_mesh_fit::untessellator::reconstruct_watched(&points, triangles, tolerance, &watch).map_err(refused)
     })?;
-    let body = solidcraft_kernel::solid_from_faces(&solid(&fitted.brep))?;
-    Ok(Reconstructed { body, surface_faces: fitted.brep.surface_faces(), facet_faces: fitted.brep.facet_faces(), tolerance: fitted.tolerance })
+    let upright = solid(&fitted.brep);
+    let made = |brep: &Brep, faces: &faces::Solid| -> Result<Reconstructed, KernelError> {
+        let body = solidcraft_kernel::solid_from_faces(faces)?;
+        Ok(Reconstructed { body, surface_faces: brep.surface_faces(), facet_faces: brep.facet_faces(), tolerance: fitted.tolerance })
+    };
+    let first = made(&fitted.brep, &upright);
+    // Turning the balls and joining double corners is a second choice, taken only where it is
+    // sound and the first is refused, isn't sound or leaves more faces as facets: a mesh that
+    // converts soundly to surfaces alone converts as it always has. The bar has run its course.
+    let quiet = |_: Stage, _: usize, _: usize| {};
+    let again = Watch::new(&cancelled, &quiet);
+    let Ok(turned) = solidcraft_kernel::guard("mesh fitting", || fitted.turned(&again).map_err(refused)) else {
+        return first;
+    };
+    let turned_faces = solid(&turned);
+    if turned_faces == upright {
+        return first;
+    }
+    let sound = first.as_ref().is_ok_and(|one| is_sound(&one.body));
+    if sound && fitted.brep.facet_faces() == 0 {
+        return first;
+    }
+    match made(&turned, &turned_faces) {
+        Ok(second) if is_sound(&second.body) && (!sound || second.facet_faces < fitted.brep.facet_faces()) => Ok(second),
+        _ => first,
+    }
+}
+
+/// Whether `body` has no fault and every face of it meshes for a mesh file at the standard
+/// export chord (a fifth of a thousandth of its size).
+fn is_sound(body: &Body) -> bool {
+    let chord = (body.size() * 2e-4).clamp(1e-3, 1e3);
+    body.validity().is_empty() && body.export_mesh(&MeshSpec::chord(chord)).is_ok_and(|(_, stats)| stats.unmeshed.is_empty())
 }
 
 /// The steps of the one progress bar Reconstruct shows: the fitter's stages one after another, so
