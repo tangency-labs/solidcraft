@@ -235,6 +235,22 @@ impl Vec3Geom for Vec3 {
 /// The squared length under which a line's direction is taken as no direction.
 const NO_DIRECTION_SQ: f64 = 1.0e-24;
 
+/// The two points at distance `offset` from `point` along each coordinate axis.
+#[must_use]
+pub fn axis_offset_points(point: Vec3, offset: f64) -> [Vec3; 6] {
+    let x = Vec3::X * offset;
+    let y = Vec3::Y * offset;
+    let z = Vec3::Z * offset;
+    [
+        point - x,
+        point + x,
+        point - y,
+        point + y,
+        point - z,
+        point + z,
+    ]
+}
+
 /// A point's distance to a polyline: the nearest of its segments' own distances.
 #[must_use]
 pub fn polyline_distance(point: Vec3, points: &[Vec3]) -> f64 {
@@ -928,5 +944,41 @@ mod off_unrolled_chord_tests {
         );
         assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
+    }
+}
+
+/// Stack nonnegative layer thicknesses upward from zero, retaining each layer's two faces.
+/// Refuse nonfinite values or a total exceeding `limit` before returning any bands.
+pub fn stacked_bands(thicknesses: &[f64], limit: f64) -> Option<Vec<(f64, f64)>> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let mut z = 0.0;
+    let mut bands = Vec::with_capacity(thicknesses.len());
+    for &t in thicknesses {
+        if !t.is_finite() || t < 0.0 {
+            return None;
+        }
+        let top = z + t;
+        if !top.is_finite() || top > limit {
+            return None;
+        }
+        bands.push((z, top));
+        z = top;
+    }
+    Some(bands)
+}
+
+#[cfg(test)]
+mod stacked_band_tests {
+    #[test]
+    fn bands_accumulate_and_refuse_invalid_dimensions() {
+        assert_eq!(
+            super::stacked_bands(&[0.25, 0.0175, 1.0], 2.0),
+            Some(vec![(0.0, 0.25), (0.25, 0.2675), (0.2675, 1.2675)])
+        );
+        for values in [&[1.0, 2.0][..], &[-1.0], &[f64::NAN], &[f64::INFINITY]] {
+            assert!(super::stacked_bands(values, 2.0).is_none());
+        }
     }
 }

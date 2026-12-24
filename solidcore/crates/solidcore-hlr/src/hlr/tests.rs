@@ -1106,7 +1106,7 @@ fn a_torus_seen_along_its_axis_has_both_equator_silhouettes() {
     let mut radii: Vec<f64> = s
         .rev_silhouette(Vec3::new(0., 0., -1.))
         .iter()
-        .map(|(c, _)| match c {
+        .map(|(c, ..)| match c {
             C3::Arc { r, .. } => r[0],
             _ => panic!("circles expected"),
         })
@@ -1139,7 +1139,7 @@ fn a_torus_seen_square_to_its_axis_has_its_tube_circles_exactly() {
     let mut circles: Vec<(f64, Vec3, f64)> = s
         .rev_silhouette(Vec3::new(0., 1., 0.))
         .iter()
-        .map(|(c, dev)| match c {
+        .map(|(c, dev, _)| match c {
             C3::Arc { o, r, .. } => (r[0], *o, *dev),
             _ => panic!("circles expected: {c:?}"),
         })
@@ -1301,7 +1301,7 @@ fn a_torus_seen_nearly_along_its_axis_keeps_its_silhouettes() {
     // Both the outer (radius about 1500) and the inner (about 500) silhouettes are there.
     let radii: Vec<f64> = curves
         .iter()
-        .flat_map(|(c, _)| {
+        .flat_map(|(c, ..)| {
             let [t0, t1] = c.domain();
             (0..=8).map(move |i| c.at(t0 + (t1 - t0) * i as f64 / 8.))
         })
@@ -1892,6 +1892,223 @@ fn a_torus_seen_face_on_is_drawn_at_both_equators() {
     // Both equators are silhouettes along the seams between the halves: one curve each.
     assert_eq!(d.stats.silhouettes, 2, "{:?}", d.stats);
     assert_eq!(d.stats.uncertain_uncovered, 0, "{:?}", d.stats);
+}
+
+/// `body` (one of [`turned`]) with its side on a torus stored as the spline a full revolve makes:
+/// ring radius `ring`, tube radius `tube`, the tube's centre at height `centre`, between the tube
+/// angles `low` and `top`. The body's two circles must lie at those angles.
+fn with_round_side(
+    mut body: Brep,
+    [ring, tube]: [f64; 2],
+    centre: f64,
+    [low, top]: [f64; 2],
+) -> Brep {
+    let shell = &mut body.shells[0];
+    shell.edges[2].curve = Curve::CircleArc {
+        frame: k::Frame {
+            origin: [ring, 0., centre],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 0., 1.],
+        },
+        radius: tube,
+        angle: [low, top],
+    };
+    // The meridian as one rational quadratic span, turned as four quarter turns.
+    let (mid, half) = (0.5 * (low + top), 0.5 * (top - low));
+    let meridian = [
+        (low, tube, 1.),
+        (mid, tube / det::cos(half), det::cos(half)),
+        (top, tube, 1.),
+    ];
+    let homogeneous = (0..9)
+        .map(|i| {
+            let turn = f64::from(i) * std::f64::consts::FRAC_PI_4;
+            let wi = if i % 2 == 0 {
+                1.
+            } else {
+                std::f64::consts::FRAC_1_SQRT_2
+            };
+            meridian
+                .iter()
+                .map(|&(s, r, wj)| {
+                    let (rho, w) = (ring + r * det::cos(s), wi * wj);
+                    [
+                        rho * det::cos(turn) * wj,
+                        rho * det::sin(turn) * wj,
+                        (centre + r * det::sin(s)) * w,
+                        w,
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+    shell.faces[0].surface = Surface::RationalSpline {
+        u_knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        v_knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous,
+    };
+    body
+}
+
+/// A part turned about Z whose round side is a face of a torus stored as the spline a full revolve
+/// makes: ring radius `ring`, tube radius 9.6, the tube's centre 2.8 below the flat top. The side
+/// runs from the top down to a flat bottom 6 below it, or to the axis when `closed`. Its lowest and
+/// highest tube angles come with it.
+fn dome(ring: f64, closed: bool) -> (Brep, [f64; 2]) {
+    let tube = 9.6;
+    let out = |drop: f64| (tube * tube - drop * drop).sqrt();
+    // The tube meets the axis where its distance from it, ring - sqrt(tube^2 - drop^2), is 0.
+    let (drop, across) = if closed {
+        (out(ring), -ring)
+    } else {
+        (8.8, out(8.8))
+    };
+    let (top, low) = (det::atan2(-2.8, out(2.8)), det::atan2(-drop, across));
+    let height = drop - 2.8;
+    let body = turned(ring + across, ring + out(2.8), height);
+    let mut body = with_round_side(body, [ring, tube], drop, [low, top]);
+    if closed {
+        // The side ends in a point: no bottom edge and no bottom face.
+        let shell = &mut body.shells[0];
+        shell.vertices[0] = [0.; 3];
+        shell.faces.remove(1);
+        shell.faces[0].loops = vec![vec![uses(1, true), uses(0, false), uses(1, false)]];
+        shell.faces[1].loops = vec![vec![uses(0, true)]];
+        shell.edges.remove(0);
+        shell.edges[0].vertices = [1, 1];
+    }
+    (body, [low, top])
+}
+
+/// A torus face's outline is the part of the tube's circle inside the face, however small the ring
+/// (#38159). With the ring smaller than the tube, the circle crosses the axis and comes back
+/// 2 ring cos(s) inside itself. Seen from the front the outline is the side's own arc to the left
+/// and to the right: as tall as the part, 9.6 (top - low) long on each side, and as wide as the
+/// top edge, 2 (ring + sqrt(9.6^2 - 2.8^2)). The whole circle would be 19.2 tall.
+/// A side that runs down to the axis turns up again before it gets there: it is level all round the
+/// circle of radius `ring` at tube angle -90 degrees, an outline too, seen edge on as a level line,
+/// and its outline is 9.6 - 2.8 tall, down to that circle.
+#[test]
+fn a_torus_face_with_a_small_ring_draws_only_its_own_part_of_the_circle() {
+    let rings = [0., 0.001, 0.0174, 0.05, 0.1, 0.2, 0.5, 1., 5., 12.];
+    let open = rings.map(|ring| (ring, false));
+    // Down to the axis: only a tube that reaches it.
+    let closed = [0.001, 0.0174, 0.2, 0.5, 5.].map(|ring| (ring, true));
+    for (ring, closed) in open.into_iter().chain(closed) {
+        let (body, [low, top]) = dome(ring, closed);
+        let height = if closed { 9.6 - 2.8 } else { 6. };
+        let def = prepare(&body, &Options::default()).unwrap();
+        let kind = if ring == 0. { "sphere" } else { "torus" };
+        assert_eq!(
+            def.report.surfaces.get(kind),
+            Some(&1),
+            "ring {ring}: {:?}",
+            def.report
+        );
+        let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+        let d = hidden_lines(
+            &[def],
+            &[identity(0, [0.; 3])],
+            &view,
+            &Options::default(),
+            &never,
+        )
+        .unwrap();
+        assert!(d.unsupported.is_empty(), "ring {ring}: {:?}", d.unsupported);
+        let (mut lo, mut hi, mut length) = ([f64::MAX; 2], [f64::MIN; 2], 0.);
+        for g in silhouette_pieces(&d).iter().flat_map(|p| &p.geometry) {
+            let points: Vec<_> = (0..=64).map(|k| g.point_at(k as f64 / 64.)).collect();
+            for p in &points {
+                lo = [lo[0].min(p.x), lo[1].min(p.y)];
+                hi = [hi[0].max(p.x), hi[1].max(p.y)];
+            }
+            // A level line is that lowest circle, not the tube's.
+            if points.iter().any(|p| (p.y - points[0].y).abs() > 1e-9) {
+                length += points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+            }
+        }
+        // The outline may run on past an edge by the chords the edge is sampled in: under 1e-3.
+        let wide = 2. * (ring + (9.6f64 * 9.6 - 2.8 * 2.8).sqrt());
+        let long = 2. * 9.6 * (top - low);
+        assert!(
+            (hi[1] - lo[1] - height).abs() < 1e-3
+                && (hi[0] - lo[0] - wide).abs() < 1e-3
+                && (length - long).abs() < 5e-3,
+            "ring {ring}, closed {closed}: {} tall for {height}, {} wide for {wide}, {length} long for {long}",
+            hi[1] - lo[1],
+            hi[0] - lo[0],
+        );
+    }
+}
+
+/// A round side that runs a little past its own highest circle dips behind it: seen from the front
+/// that last piece of the outline is hidden, however shallow the dip. The ring is 6 and the tube
+/// 11.999, so the highest circle has radius 6 and lies 11.999 above the tube's centre. The side
+/// starts on a flat bottom 0.689 above the centre and ends on a flat floor of the given radius
+/// inside that circle. In front view, at a distance x < 6 from the axis, the ray to the viewer
+/// starts in the side and leaves it at the distance 12 - x, on the circle's other side: hidden.
+/// What is seen is the same for every dip:
+/// - the tube's circle on both sides from the bottom to its top, at tube angles from
+///   low = asin(0.689 / 11.999) = 0.0574531 to pi / 2 = 1.5707963: 2 x 11.999 x 1.5133433 =
+///   36.317212;
+/// - the highest circle, edge on: 2 x 6 = 12;
+/// - the bottom's edge, edge on: 2 (6 + sqrt(11.999^2 - 0.689^2)) = 2 x 17.979202 = 35.958404.
+///
+/// Together 84.275616. The floor's radius r puts the inner end asin((6 - r) / 11.999) past the top:
+/// - 4.7602: 0.103510 past it, 0.064 deep. Drawn, its two sides would add 2.484;
+/// - 5.6536: 0.028873 past it, 0.005 deep. They would add 0.693;
+/// - 2: 0.339866 past it, 0.686 deep, more than a tenth of the whole side.
+#[test]
+fn a_round_side_that_dips_past_its_highest_circle_hides_the_dip() {
+    let (ring, tube, foot) = (6., 11.999, 0.689);
+    let low = det::asin(foot / tube);
+    for floor in [4.7602, 5.6536, 2.] {
+        let past = det::asin((ring - floor) / tube);
+        let top = std::f64::consts::FRAC_PI_2 + past;
+        let body = turned(
+            ring + tube * det::cos(low),
+            floor,
+            tube * det::cos(past) - foot,
+        );
+        let body = with_round_side(body, [ring, tube], -foot, [low, top]);
+        let def = prepare(&body, &Options::default()).unwrap();
+        assert_eq!(
+            def.report.surfaces.get("torus"),
+            Some(&1),
+            "floor {floor}: {:?}",
+            def.report
+        );
+        let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+        let d = hidden_lines(
+            &[def],
+            &[identity(0, [0.; 3])],
+            &view,
+            &Options::default(),
+            &never,
+        )
+        .unwrap();
+        assert!(
+            d.unsupported.is_empty(),
+            "floor {floor}: {:?}",
+            d.unsupported
+        );
+        let drawn: f64 = d
+            .lines
+            .iter()
+            .flat_map(|l| &l.pieces)
+            .filter(|p| p.visibility != Visibility::Hidden && !p.covered)
+            .flat_map(|p| &p.geometry)
+            .map(|g| {
+                let points: Vec<_> = (0..=64).map(|k| g.point_at(k as f64 / 64.)).collect();
+                points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()
+            })
+            .sum();
+        // 64 chords are shorter than their arc of 1.513 by 1.513^2 / (24 x 64^2) of it: 0.0009.
+        assert!(
+            (drawn - 84.275_616).abs() < 5e-3,
+            "floor {floor}: {drawn} long for 84.275616"
+        );
+    }
 }
 
 #[test]
@@ -8134,7 +8351,7 @@ fn a_profile_leaving_its_meridian_by_more_than_the_rounding_is_not_turned_as_the
         assert!(off.meridian_angle().is_none(), "{z}");
         let sils = S3::Rev(Box::new(off)).rev_silhouette(Vec3::new(0., 1., 0.));
         assert_eq!(sils.len(), 2, "{z}");
-        for (c, _) in &sils {
+        for (c, ..) in &sils {
             let [t0, t1] = c.domain();
             let mut ends = [c.at(t0).x.abs(), c.at(t1).x.abs()];
             ends.sort_by(f64::total_cmp);
