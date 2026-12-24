@@ -688,8 +688,9 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   its corners: two are one place within the coincidence reach of each other, or where each is
   within it of the third. A grouping cannot hold two pairs together and the third apart. A
   contact that stands is put at the curves' closest approach, since the solve accepts any
-  point within its tolerance, which on two nearly tangent curves can be 4e-3 mm away.
-  Curves that cross or touch, runs, seams, gap repairs, blends, surfaces of no analytic kind
+  point within its tolerance, which on two nearly tangent curves can be 4e-3 mm away, or
+  gives the whole stretch within it, which shrinks to one of its ends when it is classified.
+  Curves that cross or touch, runs to an end of either curve, seams, gap repairs, blends, surfaces of no analytic kind
   and edges that do not lie where their surfaces meet are left to the classifier as before.
   The vertex a rim starts at is no corner, so it follows the rim: a straight curve is proved
   clear of it and the whole rim as other curves are (`NativeSupport::straight_or_curve`,

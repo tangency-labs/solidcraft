@@ -11820,6 +11820,41 @@ fn a_cone_just_touching_a_hexagons_flats_cuts_every_corner() {
     check_prism_and_cone(&flats, 7.707, 5.0, slope, "a hexagon, 60 degrees");
 }
 
+/// A cone's rim of radius 5 inside a prism of `sides` equal flats, every flat the same gap outside
+/// it, from 0.00000125 to 0.00002025 mm in steps of 0.000001: every corner comes off, at cones of
+/// 45, 60 and 75 degrees. Where a gap between two of the three curves at a flat is over a quarter
+/// of the tolerance (2.5e-6), their contact is found as a stretch, not a point. That stretch
+/// shrank to its end, and at gaps of 2 to 5e-6 the boolean refused or a corner stayed whole.
+#[allow(clippy::disallowed_methods)] // the angles' tangents, for the test's operands
+fn check_every_small_gap(sides: u32) {
+    let flat = TAU / f64::from(sides);
+    for degrees in [45.0, 60.0, 75.0] {
+        let slope = det::tan(degrees * PI / 180.0);
+        for step in 1..=20 {
+            let e = 1e-6 * (f64::from(step) + 0.25);
+            let flats: Vec<(f64, f64)> = (0..sides)
+                .map(|i| ((f64::from(i) + 0.5) * flat, 5.0 + e))
+                .collect();
+            let label = format!("{sides} flats, {degrees} degrees, e = {e:e}");
+            check_prism_and_cone(&flats, 7.707, 5.0, slope, &label);
+        }
+    }
+}
+
+/// [`check_every_small_gap`] of a triangle.
+#[test]
+fn a_cone_a_hair_inside_a_triangles_flats_cuts_every_corner_at_every_gap() {
+    all_fixes();
+    check_every_small_gap(3);
+}
+
+/// [`check_every_small_gap`] of a hexagon.
+#[test]
+fn a_cone_a_hair_inside_a_hexagons_flats_cuts_every_corner_at_every_gap() {
+    all_fixes();
+    check_every_small_gap(6);
+}
+
 /// #37653's prism with a cylinder in the cone's place, which came out right at every gap: what
 /// the two share is the cylinder over the prism's height, pi 3.25^2 3.039.
 #[test]

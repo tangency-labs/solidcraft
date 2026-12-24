@@ -29,7 +29,14 @@
 //! over drops onto the edge: the solve accepts any point within its tolerance, and between two
 //! curves nearly tangent to each other that is a long stretch.
 //!
-//! The solution is kept as the solve gave it wherever the rule does not apply: a range; a
+//! The solve gives such a contact as a single point or as a range, the stretch on which the
+//! curves are within its tolerance. A range is settled as a point is. It becomes one before it
+//! comes here only where the curves come within a quarter of the tolerance of each other (a
+//! touch, `collapse_tangent_touch`). Kept as a range, it would shrink to one of its ends, away
+//! from where the other two of the three curves meet, and the imprint came out open.
+//!
+//! The solution is kept as the solve gave it wherever the rule does not apply: a range on which
+//! the curves run together to an end of either (an overlap); a
 //! crossing or a touch (the curves meet to within a hundredth of the tolerance); a seam; a
 //! classification that repairs gaps or makes a blend; curves not tangent at their closest
 //! approach (an edge that passes the curve at an angle, a little off it); a closest approach
@@ -44,7 +51,7 @@ use super::p9::{golden_touch, touch_gap, BoundaryEdge, TOUCH_END_SHARE, TOUCH_FL
 use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::solution_array::{Solution, SolutionType};
+use crate::geom::solution_array::{Solution, SolutionEnd, SolutionType};
 use crate::geom::tol::coincidence_reach_3d;
 use crate::intersect::point_class::{ClassGeometry, ClassObject};
 use crate::kernel::Kernel;
@@ -67,7 +74,7 @@ struct Approach {
     gap: f64,
 }
 
-/// Settles the single points of `solutions` (of the classified curve `source`, handle
+/// Settles the points and ranges of `solutions` (of the classified curve `source`, handle
 /// `source_handle`, on `edge`) at which the two only come near each other: the ones that are
 /// one place move to the closest approach, the others go (see the module docs). `tolerance`
 /// is the intersection tolerance the solutions were found at.
@@ -149,16 +156,21 @@ fn settle_one<O: ClassObject>(
     solution: &Solution<O>,
     tolerance: f64,
 ) -> Result<Settled<O>> {
-    if solution.solution_type != SolutionType::SingleValue {
-        return Ok(Settled::AsGiven);
-    }
     // which parameter is the curve's and which the edge's
     let (ci, ei) = match (solution.objects.first(), solution.objects.get(1)) {
         (Some(&Some(s)), Some(&Some(t))) if s == source_handle && t == edge.curve => (0, 1),
         (Some(&Some(t)), Some(&Some(s))) if s == source_handle && t == edge.curve => (1, 0),
         _ => return Ok(Settled::AsGiven),
     };
-    let start = (solution.start.param(ci)?, solution.start.param(ei)?);
+    let start = match solution.solution_type {
+        SolutionType::SingleValue => (solution.start.param(ci)?, solution.start.param(ei)?),
+        // the middle of the stretch: its ends are where the curves are the tolerance apart
+        SolutionType::RangeOfValues => (
+            0.5 * (solution.start.param(ci)? + solution.end.param(ci)?),
+            0.5 * (solution.start.param(ei)? + solution.end.param(ei)?),
+        ),
+        _ => return Ok(Settled::AsGiven),
+    };
     let floor = tolerance * TOUCH_FLOOR_SHARE;
     let given = source
         .evaluate_point(k, start.0)?
@@ -209,6 +221,8 @@ fn settle_one<O: ClassObject>(
         return Ok(Settled::Apart);
     }
     let mut point = *solution;
+    point.solution_type = SolutionType::SingleValue;
+    point.end = SolutionEnd::new();
     *point.start.param_mut(ci)? = found.source;
     *point.start.param_mut(ei)? = found.target;
     point.start.solution_value = found.gap;

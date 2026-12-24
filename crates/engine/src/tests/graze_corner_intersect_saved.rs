@@ -56,3 +56,42 @@ fn corners_0_71_0_left_whole_beside_a_cone_that_touches_the_flats_are_trimmed() 
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 154.266_456).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
+
+/// Prisms over corners typed with four decimals, intersected with a coned blank whose small circle
+/// lies a hair inside their flats: by 0.0000002 to 0.0000024 mm in a triangle about the origin, and
+/// by 0.0000006 to 0.0000074 mm in a hexagon about (1000, 250). Every corner is trimmed.
+///
+/// The volumes are what the prism and the cone share, integrated over the angle round the axis from
+/// the points below and not read from a build: 593.248998 and 17474.128120.
+#[test]
+fn a_prism_over_typed_corners_is_trimmed_at_every_one_by_a_cone_that_touches_its_flats() {
+    let triangle = json!([[7.9254, -6.0982], [1.3185, 9.9127], [-9.2439, -3.8145], [7.9254, -6.0982]]);
+    let hexagon = json!([
+        [999.0663, 273.0751],
+        [979.5495, 260.729],
+        [980.4832, 237.6538],
+        [1000.9337, 226.9249],
+        [1020.4505, 239.271],
+        [1019.5168, 262.3462],
+        [999.0663, 273.0751]
+    ]);
+    let round = |r: f64, wide: f64, z: f64, top: f64| json!([[0, 0], [r, 0], [wide, z], [wide, top], [0, top], [0, 0]]);
+    for (corners, middle, height, profile, expected) in [
+        (triangle, json!([0, 0, 0]), 4.918, round(5.0, 10.499_999_999_999_998, 3.175_426_481, 4.918), 593.248_998),
+        (hexagon, json!([1000, 250, 0]), 12.661, round(20.0, 24.248_711_305_964_28, 2.452_994_616, 12.661), 17_474.128_120),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tri"}));
+        run(&mut s, "sketch.line", json!({"points": corners}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Tri", "distance": height, "operation": "new", "body_name": "N"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": middle, "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+        run(&mut s, "sketch.line", json!({"points": profile}));
+        run(&mut s, "sketch.finish", json!({}));
+        let axis = json!({"origin": middle, "dir": [0, 0, 1]});
+        run(&mut s, "solid.revolve", json!({"sketch": "Prof", "axis": axis, "angle": "360 deg", "operation": "intersect", "targets": ["N"]}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, expected) < 1e-6, "{got}, by hand {expected}");
+    }
+}
