@@ -159,6 +159,37 @@ fn with_the_heading_at_the_bottom_item_1_sits_just_above_it() {
     assert!(at(layout.heading.cells[1].lines[0].at, 375.3, (11.35 + 15.825) / 2.0 - 1.25));
 }
 
+/// A heading longer in the drawing's language than in English gets its room from the widest column (#22084): it stays on
+/// one line in its own cell, and the table keeps its size. A typed heading's column stays as it was set, and so does
+/// every column whose heading fits.
+#[test]
+fn a_long_built_in_heading_has_room_and_the_table_keeps_its_size() {
+    let set = |heading: PaperText| {
+        let mut table = table();
+        for (column, width) in table.columns.iter_mut().zip([12.0, 100.0, 12.0]) {
+            column.width_mm = Some(width);
+        }
+        table.columns[2].heading = heading;
+        table
+    };
+    fn long(text: &PaperText) -> Cow<'_, str> {
+        text.typed_text().unwrap_or("Gecontroleerd").into()
+    }
+    let laid = |heading: PaperText| set(heading).layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &long).unwrap();
+    let widths = |laid: &TableLayout| laid.heading.cells.iter().map(|cell| cell.rect.max.x - cell.rect.min.x).collect::<Vec<_>>();
+    let (typed, own) = (laid(PaperText::typed("Gecontroleerd")), laid(PaperText::built_in("drawing.paper.heading.checked")));
+    assert!(widths(&typed).iter().zip([12.0, 100.0, 12.0]).all(|(is, was)| (is - was).abs() < 1e-9), "{:?}", widths(&typed));
+    let now = widths(&own);
+    assert!(now[2] >= fixed("Gecontroleerd", 2.5) + 2.0 && (now[0] - 12.0).abs() < 1e-9, "{now:?}");
+    assert!((now.iter().sum::<f64>() - 124.0).abs() < 1e-9 && near(own.outline, typed.outline), "{now:?}");
+    assert_eq!((texts(&own.heading.cells[2]), own.heading.cells[2].warning), (vec!["Gecontroleerd"], None));
+    // With no wide column to give it, the table grows.
+    let mut narrow = set(PaperText::built_in("drawing.paper.heading.checked"));
+    narrow.columns[1].width_mm = Some(20.0);
+    let grown = widths(&narrow.layout(&rows(), Vec2::new(400.0, 50.0), &fixed, &long).unwrap());
+    assert!(grown[2] >= fixed("Gecontroleerd", 2.5) + 2.0 && grown[1] >= fixed("Part number", 2.5) + 2.0, "{grown:?}");
+}
+
 #[test]
 fn a_set_width_wraps_between_words_and_grows_the_row() {
     let mut table = table();

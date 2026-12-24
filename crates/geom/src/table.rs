@@ -362,11 +362,21 @@ impl Table {
         };
         // Each column's left and right edge, from the left.
         let insets = self.insets(columns.len());
+        // What a heading needs on one line, and the width a column has.
+        let needs = |i: usize| -> Result<f64> {
+            let (left, right) = insets.get(i).copied().unwrap_or_default();
+            let mut widest = 0.0f64;
+            for line in headings.get(i).map_or("", |heading| &**heading).split('\n') {
+                widest = widest.max(width(line)?);
+            }
+            Ok(widest + 2.0 * PADDING_MM + left + right)
+        };
+        let set = with_room(&columns, &needs)?;
         let mut edges = Vec::with_capacity(columns.len());
         let mut x = 0.0;
-        for (i, column) in columns.iter().enumerate() {
+        for i in 0..columns.len() {
             let (left, right) = insets.get(i).copied().unwrap_or_default();
-            let w = match column.width_mm {
+            let w = match set.get(i).copied().flatten() {
                 Some(w) => w,
                 None => {
                     let heading = headings.get(i).map(|h| &**h);
@@ -492,6 +502,30 @@ impl Table {
         let half = |outline: bool| if outline { self.outline_line_mm } else { self.cell_line_mm } / 2.0;
         (0..columns).map(|i| (half(i == 0), half(i + 1 == columns))).collect()
     }
+}
+
+/// The set widths of `columns`, each with room for its built-in heading, whose words the drawing's language decides
+/// (#22084): what a heading `needs` more than its column has, the widest column gives, down to half its width and no
+/// less than its own heading needs, so the table keeps its size as long as it can. A column with a typed heading has
+/// the width it was given.
+fn with_room(columns: &[&Column], needs: &dyn Fn(usize) -> Result<f64>) -> Result<Vec<Option<f64>>> {
+    let mut set: Vec<Option<f64>> = columns.iter().map(|column| column.width_mm).collect();
+    let mut more = 0.0;
+    for (i, column) in columns.iter().enumerate() {
+        if let (Some(Some(width)), None) = (set.get_mut(i), column.heading.typed_text()) {
+            let need = needs(i)?;
+            more += (need - *width).max(0.0);
+            *width = width.max(need);
+        }
+    }
+    let widest = set.iter().enumerate().filter_map(|(i, width)| Some((i, (*width)?))).max_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((i, width)) = widest.filter(|_| more > 0.0) {
+        let least = needs(i)?.max(width / 2.0);
+        if let Some(slot) = set.get_mut(i) {
+            *slot = Some(width - more.min((width - least).max(0.0)));
+        }
+    }
+    Ok(set)
 }
 
 impl TableLayout {
