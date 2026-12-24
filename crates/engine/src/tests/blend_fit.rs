@@ -2792,3 +2792,19 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
         }
     }
 }
+
+/// #38667: SolidCraft 0.70.0 saved `bored-ball-reduced-round-0.70.0.sc`, a ball of radius 22.135
+/// bored by 6.248 off its centre at x = 7.047, with one rim's round reduced to 0.794. The round was
+/// built there, but the body had no volume. Opened here it has one: the ball less the bore and the
+/// round, 40390.782 mm³ by integrating the section.
+#[test]
+fn a_reduced_round_on_a_bored_ball_saved_by_0_70_0_is_measured() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bored-ball-reduced-round-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    s.settle_recheck(true);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let got = volume(&mut s);
+    // (the volume is known to the 0.794 the size is shown at)
+    assert!(rel(got, 40390.782) < 1e-6, "{got}");
+}
