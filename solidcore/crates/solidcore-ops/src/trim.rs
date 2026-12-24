@@ -49,6 +49,7 @@ use solidcore::curve::from_parameters::RecordParameters;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::{partition_face, sheet_face};
 use solidcore::query::api_queries::face_internal_point;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface;
@@ -881,7 +882,7 @@ pub fn remove_feature_with_crossing_patches(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, true, None)
+    remove_extended_feature(body, order, faces, Boundary::CrossingPair, None)
 }
 
 /// Remove a connected group of faces bounded by a single loop by extending their
@@ -898,7 +899,7 @@ pub fn remove_extending_neighbours(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, false, None)
+    remove_extended_feature(body, order, faces, Boundary::OneLoop, None)
 }
 
 /// [`remove_extending_neighbours`] with the neighbours extended by `distance` (mm) instead of
@@ -919,7 +920,7 @@ pub fn remove_extending_neighbours_by(
     if !(distance.is_finite() && distance > 0.0) {
         return Err(Error::Argument);
     }
-    remove_extended_feature(body, order, faces, false, Some(distance))
+    remove_extended_feature(body, order, faces, Boundary::OneLoop, Some(distance))
 }
 
 /// [`remove_extending_neighbours`] (or [`remove_extending_neighbours_by`] with a `distance`)
@@ -946,7 +947,7 @@ pub fn remove_extending_neighbours_capping_round_ends(
     if caps.is_empty() {
         return Ok(None);
     }
-    remove_extended_feature_capped(body, order, faces, false, distance, &caps)
+    remove_extended_feature_capped(body, order, faces, Boundary::OneLoop, distance, &caps)
 }
 
 /// One try of [`remove_extending_neighbours_retrying`], by its place in their order: the healed
@@ -1024,6 +1025,54 @@ pub fn remove_extending_neighbours_retrying(
     Ok(None)
 }
 
+/// Remove a connected ring of faces, the rounds all the way round a pocket's floor or a wall's
+/// foot, between two loops that do not close alone: the neighbours along one loop (the walls)
+/// and along the other (the floor) are extended, each on its own surface, and trimmed where they
+/// meet. The distances are those of [`remove_extending_neighbours_retrying`], made by `first`
+/// the same way. Where a wall runs on past a corner beside the ring (two rounds of a foot on a
+/// curved floor end at other heights there), the faces along the ring are rebuilt whole, so that
+/// it is cut back at the corner. `None` where the selection is no such ring or no distance closes
+/// it.
+///
+/// # Errors
+/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box;
+/// [`Error::Internal`] where a try failed so and no other closes the ring.
+pub fn remove_ring_extending_neighbours(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    first: impl FnOnce(&[usize], &ExtensionTry<'_>) -> Option<(Body, History)>,
+) -> Result<Option<(Body, History)>> {
+    let shorter = read_body("remove_ring_extending_neighbours", body, |k, b| {
+        solidcore::blend::feature_executive::shorter_ext_dists(k, b)
+    })?;
+    // the first internal failure of a try: a fault of ours, not a ring that does not close
+    let internal: std::sync::OnceLock<Error> = std::sync::OnceLock::new();
+    let attempt = |&place: &usize| {
+        let distance = match place.checked_sub(1) {
+            None => None,
+            Some(i) => Some(*shorter.get(i)?),
+        };
+        match remove_extended_feature(body, order, faces, Boundary::Ring, distance) {
+            Ok(removed) => removed,
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    internal.get_or_init(|| e);
+                }
+                None
+            }
+        }
+    };
+    let removed = first(&[0, 1, 2, 3], &attempt);
+    if removed.is_some() {
+        return Ok(removed);
+    }
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    internal.into_inner().map_or(Ok(None), Err)
+}
+
 /// The neighbours of record faces `faces` of `body` (indices into `order`) that removing
 /// them leaves with no area, not picked themselves, in face order: a band from a picked
 /// chamfer's rail to where its other neighbour, run on over the chamfer's place, meets the
@@ -1064,14 +1113,31 @@ pub fn faces_left_without_area(body: &Body, order: &Order, faces: &[usize]) -> R
     Ok(indices)
 }
 
+/// What bounds the faces a removal takes out, and so how their neighbours close the gap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    /// One loop, closed by the neighbours along it.
+    OneLoop,
+    /// Two loops, each closed by itself, whose patches cross and are trimmed there.
+    CrossingPair,
+    /// Two loops neither of which closes alone: the neighbours along one meet those along the
+    /// other.
+    Ring,
+}
+
+/// Whether face `f` lies between material and none.
+fn bounds_material(b: &Brep, f: FaceId) -> solidcore::Result<bool> {
+    Ok(!partition_face(b, f)? && !sheet_face(b, f)?)
+}
+
 fn remove_extended_feature(
     body: &Body,
     order: &Order,
     faces: &[usize],
-    crossing_pair: bool,
+    boundary: Boundary,
     distance: Option<f64>,
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature_capped(body, order, faces, crossing_pair, distance, &[])
+    remove_extended_feature_capped(body, order, faces, boundary, distance, &[])
 }
 
 /// `caps` name faces of `body` itself; they are capped in its copy.
@@ -1079,7 +1145,7 @@ fn remove_extended_feature_capped(
     body: &Body,
     order: &Order,
     faces: &[usize],
-    crossing_pair: bool,
+    boundary: Boundary,
     distance: Option<f64>,
     caps: &[EndCap],
 ) -> Result<Option<(Body, History)>> {
@@ -1110,15 +1176,24 @@ fn remove_extended_feature_capped(
     if selection.len() != picked.len() {
         return Err(Error::Argument);
     }
-    let operation = if crossing_pair {
-        "remove_feature_with_crossing_patches"
-    } else {
-        "remove_extending_neighbours"
+    let (operation, boundary_count) = match boundary {
+        Boundary::OneLoop => ("remove_extending_neighbours", 1),
+        Boundary::CrossingPair => ("remove_feature_with_crossing_patches", 2),
+        Boundary::Ring => ("remove_ring_extending_neighbours", 2),
     };
-    let boundary_count = if crossing_pair { 2 } else { 1 };
     let mut trimmed = false;
     let history = history::recorded(&result, &mapped, Made::Plain, || {
         trimmed = with_body(operation, &result, |k, b| {
+            // A cavity in what the ring took up would be left outside the solid: the faces that
+            // bound material now still must once the ring is gone.
+            let mut solid_faces = Vec::new();
+            if boundary == Boundary::Ring && b.regions().len() > 2 {
+                for &f in mapped.faces.iter().filter(|&f| !selection.contains(f)) {
+                    if bounds_material(b, f)? {
+                        solid_faces.push(f);
+                    }
+                }
+            }
             let mut executive = FeatureExecutive::new(k, b)?;
             let Some(i) = executive.add_feature(
                 k,
@@ -1143,16 +1218,39 @@ fn remove_extended_feature_capped(
                 executive.set_feature_ext_dist(d);
             }
             executive.set_end_caps(&caps);
+            if boundary == Boundary::Ring && executive.ring_shrinks_a_neighbour(k)? {
+                // (the rebuilt body's faces are new, so a cavity cannot be looked at again after)
+                return Ok(solid_faces.is_empty() && executive.take_off_shrinking_ring(k)?);
+            }
             if !executive.do_defeature(k)?.is_empty() {
                 return Ok(false);
             }
-            if crossing_pair {
-                return Ok(executive
-                    .features()
-                    .get(i)
-                    .is_some_and(|feature| feature.trimmed_crossing_base_patches));
-            }
+            let (joined, crossed) = executive
+                .features()
+                .get(i)
+                .map_or((false, false), |feature| {
+                    (
+                        feature.joined_patches,
+                        feature.trimmed_crossing_base_patches,
+                    )
+                });
             drop(executive);
+            match boundary {
+                Boundary::OneLoop => {}
+                Boundary::CrossingPair => return Ok(crossed),
+                // each loop closed by itself is a feature between two faces, not a ring
+                Boundary::Ring if !joined => return Ok(false),
+                Boundary::Ring => {
+                    for &f in &solid_faces {
+                        if !bounds_material(b, f)? {
+                            return Ok(false);
+                        }
+                    }
+                    if crossed {
+                        return Ok(true);
+                    }
+                }
+            }
             // The extensions can leave their attachment edges as seams on the
             // original supports. Remove only joins between a patch and an old face.
             let original: HashSet<_> = mapped.faces.iter().copied().collect();

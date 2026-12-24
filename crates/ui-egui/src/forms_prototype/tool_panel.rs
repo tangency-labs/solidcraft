@@ -4,6 +4,7 @@ use super::*;
 mod bridge_panel;
 mod circular_panel;
 mod curve_panel;
+mod face_points_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
@@ -16,6 +17,7 @@ const SURFACE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continu
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Mode {
+    AddFace,
     Bridge,
     Collapse,
     EditCurve,
@@ -38,6 +40,7 @@ pub(super) enum Mode {
 impl Mode {
     fn title(self) -> &'static str {
         match self {
+            Self::AddFace => "forms.prototype.add_face",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
             Self::EditCurve => "forms.edit_curve.title",
@@ -99,6 +102,8 @@ pub(super) struct State {
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     curve: Option<curve_panel::Inputs>,
+    /// Add face's picked points, in order around the new face.
+    face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
@@ -166,6 +171,7 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
 // Entry checks explain known state restrictions; command validation still qualifies the actual geometry.
 pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
     match tool {
+        "add_face" => Some(Mode::AddFace),
         "thicken" => Some(Mode::Thicken),
         "match" => Some(Mode::Match),
         "fill_hole" => Some(Mode::Fill),
@@ -213,8 +219,11 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::Thicken | Mode::Weld)) {
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Thicken | Mode::Weld)) {
         return Some("forms.prototype.base_tool_required");
+    }
+    if mode == Some(Mode::AddFace) && form.matching.is_some() {
+        return Some("forms.symmetry.detach_match");
     }
     if mode == Some(Mode::Unweld)
         && let Some(hierarchy) = &form.hierarchy
@@ -495,6 +504,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
+        face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
@@ -586,6 +596,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::EditCurve {
         return curve_panel::params(app, state);
+    }
+    if state.mode == Mode::AddFace {
+        return face_points_panel::params(state);
     }
     if state.mode == Mode::Surface {
         let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.surface_required").to_owned())?;
@@ -776,6 +789,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::EditCurve {
         curve_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::AddFace {
+        face_points_panel::show(app, ui, state);
     }
     if state.mode == Mode::Pull {
         pull_panel::show(app, ui, state);
@@ -1036,6 +1052,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if curve_panel::dragging(state) {
         state.deadline = now;
     }
+    if state.mode == Mode::AddFace {
+        face_points_panel::drop_stale_preview(app, state);
+    }
     if state.pending.is_none()
         && state.desired != state.applied
         && !state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given))
@@ -1053,7 +1072,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             ui.label(tr!(app, "forms.prototype.previewing"));
         });
     }
-    if let Some(error) = state.error.as_ref().or(app.forms_prototype.live.error.as_ref()).or(app.forms_prototype.context.error.as_ref()) {
+    // An empty error shows no message (Add face before its third point); Apply waits because nothing is desired.
+    let errors = [state.error.as_ref(), app.forms_prototype.live.error.as_ref(), app.forms_prototype.context.error.as_ref()];
+    if let Some(error) = errors.into_iter().flatten().find(|error| !error.is_empty()) {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
     }
 }
@@ -1081,6 +1102,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     }
     if state.mode == Mode::EditCurve {
         curve_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
+    if state.mode == Mode::AddFace {
+        face_points_panel::pointer(app, ui, proj, input, &mut state);
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1355,6 +1381,15 @@ pub(super) fn cancel(app: &mut SolveApp) {
     }
 }
 
+/// Whether Add face is open with a point picked, so [`take_back_point`] has one to take back.
+pub(super) fn can_take_back_point(app: &SolveApp) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| state.mode == Mode::AddFace && !state.face_points.is_empty())
+}
+/// Backspace or the Undo key in Add face: take back the last picked point. False when another tool
+/// is open or no point is picked.
+pub(super) fn take_back_point(app: &mut SolveApp) -> bool {
+    app.forms_prototype.tool_panel.as_mut().is_some_and(|state| state.mode == Mode::AddFace && face_points_panel::take_back(state))
+}
 #[cfg(all(test, not(target_arch = "wasm32")))]
 /// Tests: wait for the open tool's preview (see [`super::wait_for_workers`]).
 pub(super) fn wait_for_worker(app: &mut SolveApp) {
