@@ -790,6 +790,39 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     }
     let rec = Faces::of(body)?;
     let steps = CarryOn { body, faces: Some((&rec, e)) };
+    let built = |c: solidcore_ops::Carried<Body>| if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() };
+    // A face that ends before the round does, with a hole in it or beside it: the round as it is
+    // without the hole, less the hole (solidcraft#39498).
+    let without_holes = |closed: &Body| blend(closed).or_else(|e| carried_on_faces(closed, pick, reach, &blend)?.ok_or(e));
+    match solidcore_ops::blend_over_holes(&steps, body, &found, body.size(), without_holes) {
+        Ok(solidcore_ops::OverHoles::Built(c)) => return Ok(Some(built(c))),
+        Ok(solidcore_ops::OverHoles::Refused) => return Ok(None),
+        Ok(solidcore_ops::OverHoles::No) => {}
+        Err(f) => return Err(carried_on_failure(failed_step(f))),
+    }
+    carried_on_found(body, (&found, &rec, e), blend)
+}
+
+/// [`carried_on_round`] on a body whose faces beside the edge have no holes in them: the recipe
+/// ([`solidcore_ops::carry_on`]) alone.
+fn carried_on_faces(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
+    let [e] = picked.as_slice() else { return Ok(None) };
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let Ok(found) = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *e, reach) else { return Ok(None) };
+    if found.is_empty() {
+        return Ok(None);
+    }
+    carried_on_found(body, (&found, &Faces::of(body)?, *e), blend)
+}
+
+/// The recipe [`solidcore_ops::carry_on`] on `body`'s edge `e` with its carried faces `found`.
+fn carried_on_found(
+    body: &Body,
+    (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
+    let steps = CarryOn { body, faces: Some((rec, e)) };
     let lost = std::cell::RefCell::new(None);
     let blend = |carried: &Body| {
         blend(carried).inspect_err(|e| {
@@ -799,7 +832,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
             }
         })
     };
-    match solidcore_ops::carry_on(&steps, body, &found, body.size(), blend) {
+    match solidcore_ops::carry_on(&steps, body, found, body.size(), blend) {
         Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
         Ok(None) => lost.into_inner().map_or(Ok(None), |(e, code)| Err(crate::failure::remember(e, code))),
         Err(f) => Err(carried_on_failure(failed_step(f))),
@@ -885,22 +918,27 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::boolean(a, b, op)
     }
 
-    fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
-        let (rec, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+    fn raised(&self, c: &solidcore_ops::CarriedFace) -> Result<solidcore_ops::Raised> {
+        let (_, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
         let raised = match self.body.ops_body() {
             Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked),
             None => Ok(solidcore_ops::Raised::default()),
         };
-        let raised = match raised {
-            Ok(raised) => raised,
-            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("blend")),
+        match raised {
+            Ok(raised) => Ok(raised),
+            Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("blend")),
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
-                return Err(crate::body::ops_failure("taking the flat face's sheet", e));
+                Err(crate::body::ops_failure("taking the flat face's sheet", e))
             }
             // Deliberate: where what stands on the face cannot be read, the face's own outline, as
             // it is.
-            Err(_) => solidcore_ops::Raised::default(),
-        };
+            Err(_) => Ok(solidcore_ops::Raised::default()),
+        }
+    }
+
+    fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
+        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        let raised = self.raised(c)?;
         if raised.rims.is_empty() {
             // the face itself, by its index, for its sheet
             return Ok((crate::surfaces::taken(self.body, &rec.rec, &[(c.face, false)])?, raised));

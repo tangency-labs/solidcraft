@@ -78,6 +78,8 @@ pub struct CarriedFace {
     /// far to either side of the plane the face's outline is to be carried: four times the
     /// body's diagonal and the radius together, past everything the round can touch.
     pub reach: f64,
+    /// How far from the edge's line a round of the radius asked touches the face's plane.
+    pub contact: f64,
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane (`1.0` or `-1.0`): against the other face's outward normal, the edge being
     /// concave.
@@ -549,6 +551,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             ends: [at_start, at_end],
             depth: [-reach, 0.0],
             reach,
+            contact: radius * half_tan,
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
@@ -570,8 +573,14 @@ pub struct Raised {
     /// The bores that open on the face itself, clear of its feet, and run square into it, in that
     /// frame: a blend that covers one is open over its outline.
     pub open: Vec<Region2>,
-    /// The outlines of `open`, each [`OPEN_WIDER`] wider where that holds it whole.
+    /// The outlines of `open`, each [`WIDER`] wider where that holds it whole.
     pub open_wider: Vec<Region2>,
+    /// The mouths of every hole in the face, each a little wider than it is ([`WIDER`]), in
+    /// that frame: a thin solid of this outline under the face closes the hole.
+    pub lids: Vec<Region2>,
+    /// Whether the face ends before the round's contact line ([`CarriedFace::contact`]) somewhere
+    /// along the edge: the round itself rolls on over what the face ends at there.
+    pub short: bool,
 }
 
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
@@ -596,27 +605,27 @@ fn middle(outline: &Loop2) -> Point2 {
     Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
 }
 
-/// How much wider than an open bore its outline is taken, as a share of its size: what the blend
-/// lacks over the bore ends on the bore's own wall, and a cut along that very wall can fail or
-/// leave a sliver of it. More than a polygon through [`FOOT_SAMPLES`] points of a half circle lies
-/// inside it (0.12 %).
-const OPEN_WIDER: f64 = 0.02;
+/// How much wider than a hole its outline is taken, as a share of its size, where a side on the
+/// hole's own wall would be in the way: what the blend lacks over an open bore ends on that wall, and
+/// a cut along it can fail or leave a sliver. More than a polygon through [`FOOT_SAMPLES`] points of
+/// a circle lies inside it (0.5 %).
+const WIDER: f64 = 0.02;
 
-/// `outline` as a polygon through [`FOOT_SAMPLES`] points of each piece, [`OPEN_WIDER`] wider about
-/// its middle. An outline that this does not hold whole (an H: its bars' inner sides move into the
-/// opening) stays as it is.
-fn widened(outline: &Loop2) -> Loop2 {
+/// `outline` as a polygon through `per` points of each piece, [`WIDER`] wider about its middle. An
+/// outline that this does not hold whole (an H: its bars' inner sides move into the opening) stays
+/// as it is.
+fn widened(outline: &Loop2, per: usize) -> Loop2 {
     let at = middle(outline);
     let wide = |p: Point2| {
-        let wider = 1.0 + OPEN_WIDER;
+        let wider = 1.0 + WIDER;
         Point2::new(at.x + (p.x - at.x) * wider, at.y + (p.y - at.y) * wider)
     };
     #[allow(clippy::cast_precision_loss)]
-    let share = |i: usize| i as f64 / FOOT_SAMPLES as f64;
-    let mut segs = Vec::with_capacity(outline.segs.len() * FOOT_SAMPLES);
-    let mut sides = Vec::with_capacity(2 * outline.segs.len() * FOOT_SAMPLES);
+    let share = |i: usize| i as f64 / per as f64;
+    let mut segs = Vec::with_capacity(outline.segs.len() * per);
+    let mut sides = Vec::with_capacity(2 * outline.segs.len() * per);
     for seg in &outline.segs {
-        for i in 0..FOOT_SAMPLES {
+        for i in 0..per {
             let (from, to) = (seg.point_at(share(i)), seg.point_at(share(i + 1)));
             let between = seg.point_at(0.5 * (share(i) + share(i + 1)));
             let (a, b) = (wide(from), wide(to));
@@ -631,6 +640,34 @@ fn widened(outline: &Loop2) -> Loop2 {
     } else {
         outline.clone()
     }
+}
+
+/// The lid that closes the hole of mouth `outline`, a polygon: [`WIDER`] wider than it, so that no
+/// side of the lid lies on the hole's own wall, and turning to the left.
+fn lid(outline: &Loop2) -> Result<Region2> {
+    let outer = widened(outline, 1);
+    let right = outer.signed_area()?.sign() == Some(false);
+    Ok(Region2 {
+        outer: if right { outer.reversed() } else { outer },
+        holes: Vec::new(),
+    })
+}
+
+/// How far short of the contact line, as a share of its distance from the edge, a face may end and
+/// still hold it.
+const ENDS_ON_IT: f64 = 1e-6;
+
+/// Whether the face of `c` whose outer loop is `outline` ends before the round's contact line
+/// somewhere between the slab's two ends ([`Raised::short`]).
+fn ends_short(c: &CarriedFace, outline: &Loop2) -> bool {
+    const STEPS: u32 = 32;
+    let across = -c.other_side * c.contact * (1.0 - ENDS_ON_IT);
+    let [start, end] = c.ends;
+    let (from, to) = (start * across, c.length + end * across);
+    (0..STEPS).any(|i| {
+        let t = (f64::from(i) + 0.5) / f64::from(STEPS);
+        outline.holds(Point2::new(from + (to - from) * t, across)) == Some(false)
+    })
 }
 
 /// How many points of an edge the outline of a foot is read at.
@@ -658,6 +695,9 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     // the first loop is the face's outer one
     for (i, &count) in loops.edge_counts.iter().enumerate() {
         let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
+        if i == 0 {
+            out.short = ends_short(c, &foot_outline(k, b, c, &rim)?);
+        }
         if i == 0 || rim.is_empty() || rim.iter().any(|&(e, _)| e == picked) {
             continue;
         }
@@ -675,6 +715,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     if feet.is_empty() && mouths.is_empty() {
         return Ok(out);
     }
+    out.lids = mouths.iter().map(lid).collect::<Result<_>>()?;
     let tol = b.tolerance().max(MIN_SECTION_TOL);
     let holes_at = |depth: f64| -> Result<Vec<Loop2>> {
         let at = c.origin - up * depth;
@@ -710,7 +751,11 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     };
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o));
     if !feet.is_empty() && !deep.iter().all(square) {
-        return Ok(Raised::default());
+        return Ok(Raised {
+            lids: out.lids,
+            short: out.short,
+            ..Raised::default()
+        });
     }
     for hole in deep {
         if in_a_foot(&hole) {
@@ -724,7 +769,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         if square(&hole) && mouths.iter().any(|m| m.holds(at) == Some(true)) {
             let outer = hole.reversed();
             out.open_wider.push(Region2 {
-                outer: widened(&outer),
+                outer: widened(&outer, FOOT_SAMPLES),
                 holes: Vec::new(),
             });
             out.open.push(Region2 {
@@ -1202,7 +1247,7 @@ mod tests {
         let mut back = corners;
         back.reverse();
         for corners in [corners, back] {
-            let wide = widened(&lines(&corners));
+            let wide = widened(&lines(&corners), 4);
             let at = middle(&wide);
             assert!((at.x - 5.0).abs() < 1e-12 && (at.y - 3.0).abs() < 1e-12);
             let area = wide.signed_area().unwrap().value.abs();
@@ -1222,7 +1267,7 @@ mod tests {
             (-1.0, 3.0),
             (-3.0, 3.0),
         ]);
-        assert_eq!(widened(&h), h);
+        assert_eq!(widened(&h, 4), h);
     }
 
     /// The space behind the other face of an edge along x with the carried face up (`across` is

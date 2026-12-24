@@ -142,8 +142,8 @@ mod wall_carried_down;
 pub use band_features::BandFeatureKind;
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
-    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
-    StepFailure,
+    blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
+    OverHoles, StepCause, StepFailure,
 };
 pub use past_voids::with_voids_kept;
 pub use resize::{
@@ -9377,6 +9377,8 @@ pub struct CarriedFace {
     pub depth: [f64; 2],
     /// How far to either side of its plane the face's outline is to be carried.
     pub reach: f64,
+    /// How far from the edge's line a round of the radius asked touches the face's plane.
+    pub contact: f64,
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane: `1.0` or `-1.0`.
     pub other_side: f64,
@@ -9525,6 +9527,7 @@ fn carried_face_indices(
             ends: c.ends,
             depth: c.depth,
             reach: c.reach,
+            contact: c.contact,
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
@@ -9549,6 +9552,11 @@ pub struct Raised {
     /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
     /// own wall.
     pub open_wider: Vec<solidcore_record::Region2>,
+    /// The mouths of every hole in the face, each a little wider than it is: a thin solid of this
+    /// outline under the face closes the hole.
+    pub lids: Vec<solidcore_record::Region2>,
+    /// Whether the face ends before the round's contact line somewhere along the edge.
+    pub short: bool,
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
@@ -9579,6 +9587,7 @@ pub fn raised_ordered(
             ends: c.ends,
             depth: c.depth,
             reach: c.reach,
+            contact: c.contact,
             other_side: c.other_side,
             other: None,
             other_turns: None,
@@ -9611,6 +9620,12 @@ pub fn raised_ordered(
                     .iter()
                     .map(solidcore_convert::record_region2)
                     .collect(),
+                lids: raised
+                    .lids
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
+                short: raised.short,
             })
             .ok_or(Error::Exception))
     })?
