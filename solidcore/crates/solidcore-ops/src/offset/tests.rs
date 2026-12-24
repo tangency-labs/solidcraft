@@ -16392,6 +16392,100 @@ fn a_shell_thicker_than_a_top_between_two_chamfers_ends_in_a_ridge() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// A plate 20 high that narrows at 45 degrees from 20 wide at x = 60 to 8 wide at x = 66, and
+/// ends in a flat 8 wide run to x = `end`.
+fn tapered_plate(end: f64) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let at = [
+        [0.0, -10.0],
+        [60.0, -10.0],
+        [66.0, -4.0],
+        [end, -4.0],
+        [end, 4.0],
+        [66.0, 4.0],
+        [60.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let profile: Vec<Curve> = at
+        .iter()
+        .zip(at.iter().cycle().skip(1))
+        .map(|(a, b)| Curve::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        })
+        .collect();
+    extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcraft#37406: [`tapered_plate`] shelled by `t`, open at the top. The plate's section is
+/// 60 20 + (20 + 8) / 2 6 = 1284 plus 8 (end - 66). The cavity is 20 - t deep and its section
+/// is the plate's moved in by `t`: x >= t, |y| <= 10 - t, x <= end - t and |y| <= 70 - t √2 - x,
+/// the 45 degree sides' inset. The inset of the flat's sides, |y| = 4 - t, meets the taper's at
+/// x = 66 + t - t √2 and the end's at x = end - t, so it runs backwards, and is no part of the
+/// cavity, where end - 66 < t (2 - √2): 1.757 at a wall of 3, 1.172 at 2.
+///
+/// End 67, walls 3 and 2. From x = t to 60 + t - t √2 the section is 20 - 2t wide, then it
+/// narrows along the taper to 2 (3 + t - t √2) wide at x = 67 - t:
+/// A = (60 - t √2) (20 - 2t) + (7 - 2t + t √2) (13 - t √2), 826.515 at 3 and 974.029 at 2.
+/// The plate's section is 1292, so the shells are 25840 - 17 A = 11789.250 and
+/// 25840 - 18 A = 8307.47.
+///
+/// End 70, wall 3: the flat keeps 4 - 1.757 of its inset. The section is 20 - 2t wide to
+/// x = 60 + t - t √2, narrows over 6 to 8 - 2t wide at x = 66 + t - t √2, and runs on to
+/// x = 70 - t: A = (60 - t √2) (20 - 2t) + 6 (14 - 2t) + (4 - 2t + t √2) (8 - 2t).
+/// The plate's section is 1316.
+#[test]
+fn a_shell_thicker_than_a_flat_past_a_taper_ends_the_cavity_square() {
+    all_fixes();
+    let r = std::f64::consts::SQRT_2;
+    let vanished =
+        |t: f64| (60.0 - t * r) * (20.0 - 2.0 * t) + (7.0 - 2.0 * t + t * r) * (13.0 - t * r);
+    let kept = |t: f64| {
+        (60.0 - t * r) * (20.0 - 2.0 * t)
+            + 6.0 * (14.0 - 2.0 * t)
+            + (4.0 - 2.0 * t + t * r) * (8.0 - 2.0 * t)
+    };
+    for (end, t, section, cavity) in [
+        (67.0, 3.0, 1292.0, vanished(3.0)),
+        (67.0, 2.0, 1292.0, vanished(2.0)),
+        (70.0, 3.0, 1316.0, kept(3.0)),
+    ] {
+        // outside: 8 walls, the floor and the rim; inside: the floor and 6 walls, or 8 with the
+        // flat's sides
+        let counts = if end == 67.0 {
+            [17, 42, 28]
+        } else {
+            [19, 48, 32]
+        };
+        let b = tapered_plate(end);
+        let body = 20.0 * section;
+        assert!(rel(volume(&b), body) < 1e-12, "{}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [30.0, 0.0, 20.0]);
+        shell(&b, &o, &[open], -t).unwrap();
+        let want = body - (20.0 - t) * cavity;
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{end} {t}: {} {want}",
+            volume(&b)
+        );
+        assert_eq!(b.counts().unwrap(), counts, "{end} {t}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{end} {t}"
+        );
+    }
+}
+
 /// solidcraft#17130, the face that must stay: a 20 x 30 x 10 block with both long sides
 /// drafted inward by atan 0.3 about its base, so the section is 20 wide at the bottom and 14
 /// at the top. The bottom lies between two faces that lean towards each other, with convex
