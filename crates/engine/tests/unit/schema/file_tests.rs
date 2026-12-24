@@ -6,7 +6,7 @@ use solidcraft_derive::json;
 use super::{
     Export3mfParams, ExportMeshParams, ExportMjcfParams, ExportParams, ExportSdfParams, ExportStepParams, ExportStlParams, ExportUrdfParams,
     FileExportResult, NewerFileReport, OpenElsewhere, OpenParams, OpenResult, OpenedDesign, RecoverParams, RecoverResult, RecoveryDiscardParams,
-    RecoveryDiscardResult, RecoveryListParams, RecoveryListResult, StepExportResult, UsdPurpose,
+    RecoveryDiscardResult, RecoveryListParams, RecoveryListResult, UsdPurpose,
 };
 use crate::Session;
 use crate::recovery::Autosaver;
@@ -658,7 +658,7 @@ fn export_replies_match_the_output_schema() {
 #[test]
 fn step_export_replies_match_the_output_schema_with_and_without_a_file() {
     let dir = folder("step-replies");
-    let schema = output_schema_for::<StepExportResult>();
+    let schema = output_schema_for::<super::StepExportResult>();
     let schema = schema.as_value();
     let written = json!({"path": dir.join("a.step").to_string_lossy(), "pmi": true, "visible_only": true, "ap242_edition": 4});
     for level in [ParamCheck::Warn, ParamCheck::Strict] {
