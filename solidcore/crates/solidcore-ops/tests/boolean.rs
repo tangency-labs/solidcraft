@@ -12633,7 +12633,7 @@ fn empty_boolean_respects_coarse_vertex_tolerance() {
     .unwrap()
     .is_none());
     assert!(
-        solidcore_ops::boolean::intersect_copies(&make_plate_with_coarse_hole(), &make_plug())
+        intersect_copies(&make_plate_with_coarse_hole(), &make_plug())
             .unwrap()
             .is_none()
     );
