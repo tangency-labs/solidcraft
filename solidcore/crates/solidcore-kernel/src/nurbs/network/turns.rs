@@ -26,7 +26,7 @@
 //! so the steps of row `j` are `r_a(τ) = s_a + τ e_a + τ² f_a`, with `e` the steps of `T`'s term and
 //! `f` those of `C`'s (0 in row 1).
 //!
-//! The condition is the one Stitch checks (`SmBSplineSurface` test #5, [`fails_net_fold_test`]): no
+//! The condition is the one Stitch checks (`SmBSplineSurface` test #5, [`FoldTests::net`]): no
 //! two neighbouring steps of a line of the net turn by more than 170°. On the strip of a side that
 //! is, for each of its rows `j`,
 //!
