@@ -37,3 +37,25 @@ fn a_ball_with_a_blind_hole_imported_by_0_69_0_says_it_came_out_differently() {
     let got = ball(&mut opened);
     assert!(rel(got, whole) < 1e-6, "the whole ball less its hole: {got} against {whole}");
 }
+
+/// `step-elliptic-ring-seam-0.69.0.sc`, saved by SolidCraft 0.69.0, is an imported STEP file
+/// (`tests/step-regressions/elliptic_ring_seam_opposite_spline_start.step`): a ring of an elliptic
+/// tube, half-axes 1 and 0.6 mm, 3 mm from its axis, as two faces on a closed spline surface whose
+/// seam they use half a turn from where the spline starts. 0.69.0 left the trims a period off and
+/// measured 32.39957 mm3 when saving it.
+///
+/// The design is first shown as saved. The rebuild says that the ring came out differently and
+/// shows it, because the part is a component linked to its STEP file. By Pappus it has
+/// `2 pi 3` times the ellipse's `pi 1 0.6`: `3.6 pi^2`.
+#[test]
+fn an_elliptic_ring_imported_by_0_69_0_with_its_seam_half_way_round_gets_its_volume() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-elliptic-ring-seam-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = ball(&mut opened);
+    assert!((saved - 32.39957).abs() < 1e-5, "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Ring came out differently") && said.contains("it is shown as rebuilt, not kept as saved"), "{said}");
+    let got = ball(&mut opened);
+    assert!(rel(got, 3.6 * PI * PI) < 1e-6, "the whole ring: {got}");
+}
