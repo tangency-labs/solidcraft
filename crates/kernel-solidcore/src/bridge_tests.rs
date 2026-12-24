@@ -923,17 +923,68 @@ fn a_blend_from_a_straight_rim_to_a_rounded_jog_stitches() {
 }
 
 #[test]
+fn a_flat_blend_to_a_jog_tighter_than_the_gap_does_not_fold() {
+    // Two rims at one height: straight along y 0, and jogging from y 6 to 20 at x 40, both corners
+    // rounded by 3. The blend is a flat sheet of 100 x 20 less the 40 x 14 step: 1440 mm², the two
+    // rounds' corners cancelling. Its square-paired sections cross beside the jog.
+    let low = prism(&[(0.0, 0.0), (100.0, 0.0), (100.0, -20.0), (0.0, -20.0)], 0.0, 10.0);
+    let block = prism(&[(0.0, 6.0), (40.0, 6.0), (40.0, 20.0), (100.0, 20.0), (100.0, 40.0), (0.0, 40.0)], 0.0, 10.0);
+    let step = crate::fillet(&block, &[Vec3::new(40.0, 6.0, 5.0), Vec3::new(40.0, 20.0, 5.0)], 3.0).unwrap();
+    let mid = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let picks = [
+        Vec3::new(20.0, 6.0, 10.0),
+        Vec3::new(37.0 + mid, 9.0 - mid, 10.0),
+        Vec3::new(40.0, 13.0, 10.0),
+        Vec3::new(43.0 - mid, 17.0 + mid, 10.0),
+        Vec3::new(70.0, 20.0, 10.0),
+    ];
+    let (made, _) = blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    let turn = worst_neighbour_turn(&made);
+    assert!(turn < 1.0, "neighbouring normals of a flat sheet turn by {turn} degrees");
+    let area = crate::measure(&made).unwrap().area;
+    assert!((area - 1440.0).abs() < 0.2, "the area is {area}");
+}
+
+#[test]
+fn blends_between_the_rims_of_two_boxes_sew_to_them() {
+    // Each blend's boundary rounds the rims' corners, so refining it never brings it onto them, and
+    // the plain fit is kept. From a box 16 wide to one 20 wide 5 above it, it sews into one closed
+    // solid; refined to 0.0083 off the rims, with the corners 0.0111 off, it does not. The narrow
+    // gaps' blends fold beside the corners and stay open, but are not refused.
+    let square = |w: f64, x: f64, from: f64, to: f64| {
+        prism(&[(x - w / 2.0, -w / 2.0), (x + w / 2.0, -w / 2.0), (x + w / 2.0, w / 2.0), (x - w / 2.0, w / 2.0)], from, to)
+    };
+    let rim = |w: f64, x: f64, z: f64| [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].map(|(i, j)| Vec3::new(x + i * w / 2.0, j * w / 2.0, z));
+    for (low, high, x, from) in [(16.0, 20.0, 0.0, 25.0), (10.0, 20.0, 2.0, 22.0), (16.0, 30.0, 2.0, 22.0)] {
+        let (a, b) = (square(low, 0.0, 0.0, 20.0), square(high, x, from, from + 10.0));
+        for order in [Continuity::G1, Continuity::G2] {
+            let (made, _) = blend_between(&a, &rim(low, 0.0, 20.0), &b, &rim(high, x, from), [order; 2], [0.0; 2], None, None, 41, true)
+                .unwrap_or_else(|e| panic!("{low} to {high}, {order:?}: {e}"));
+            if x == 0.0 {
+                assert_eq!((made.shell_count(), made.is_manifold_solid().unwrap()), (1, true), "{order:?}: one closed solid");
+                // 0.70.0 gives 10753.193 (G1) and 10753.792 (G2) mm³.
+                let volume = crate::measure(&made).unwrap().volume;
+                assert!((volume - 10753.5).abs() < 0.5, "{order:?}: {volume}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_blend_keeps_the_first_fit_that_passes_its_check() {
-    // Fits of 10 and more fail SMLib's check.
-    let fails = |made: &u8| -> Result<bool> { Ok(*made >= 10) };
+    // Fits of 10 and more fail SMLib's check, those of 20 and more fold or stray from the chains.
+    let judge = |made: &u8| -> Result<Fit> { Ok([Fit::Passes, Fit::OnItsChains, Fit::Poor].into_iter().nth(usize::from(*made / 10)).unwrap()) };
     let failed = || -> Result<u8> { Err(KernelError::Failed("bridge: sample".into())) };
     let fit = |made: u8| move || -> Result<u8> { Ok(made) };
-    let kept = |fits: &[&dyn Fn() -> Result<u8>]| first_passing(fits, fails);
+    let kept = |fits: &[&dyn Fn() -> Result<u8>]| first_passing(fits, judge);
     assert_eq!(kept(&[&fit(1), &fit(2), &fit(3)]).unwrap(), 1, "the square fit passes");
     assert_eq!(kept(&[&failed, &fit(2), &fit(3)]).unwrap(), 2, "the square fit fails to build");
     assert_eq!(kept(&[&fit(11), &fit(2), &fit(3)]).unwrap(), 2, "the square fit fails its check");
     assert_eq!(kept(&[&fit(11), &fit(12), &fit(3)]).unwrap(), 3, "both fail their check, the third passes");
-    assert_eq!(kept(&[&failed, &fit(12), &fit(13)]).unwrap(), 12, "none passes: the first that builds");
+    assert_eq!(kept(&[&fit(21), &fit(2), &fit(3)]).unwrap(), 2, "the square fit folds");
+    assert_eq!(kept(&[&fit(11), &fit(12), &fit(13)]).unwrap(), 11, "none passes: the first on its chains");
+    assert_eq!(kept(&[&fit(21), &fit(12), &fit(13)]).unwrap(), 12, "none passes: the first on its chains, though not the first");
+    assert_eq!(kept(&[&fit(21), &fit(22), &failed]).unwrap(), 22, "none is any good: the last that builds");
     assert_eq!(kept(&[&fit(11), &failed, &failed]).unwrap(), 11, "the others fail to build");
     assert!(kept(&[&failed, &failed, &failed]).is_err(), "none builds");
     let stop = solidcore_ops::cancel::CancelToken::new();

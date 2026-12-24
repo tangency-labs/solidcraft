@@ -204,7 +204,7 @@ use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::context::{Context, IdentitySlot};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::Extent2d;
+use crate::geom::extent2d::{Extent2d, SS_NONE};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{
     line_line_closest_point, point_project_to_plane, segment_point_angle_deg_to_perp,
@@ -1776,6 +1776,19 @@ impl Curve {
         non_zero_tangents: bool,
         out: &mut [Vec3],
     ) -> Result<()> {
+        if let CurveKind::Line(l) = &self.kind {
+            let num_derivs = out
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| SolidError::curve(OP_EVAL, CurveFailure::NoEvaluationSlots))?;
+            // Charged first, as `Curve::evaluate` charges: a proof-work kernel stops (and stops
+            // its work) on an order past what it pays for. Then the order limit `Curve::evaluate`
+            // enforces, before anything is written.
+            self.charge_query_evaluation(k, num_derivs, non_zero_tangents)?;
+            crate::curve::check_eval_derivs(num_derivs, OP_EVAL)?;
+            l.evaluate_into(t, num_derivs, out);
+            return Ok(());
+        }
         let base = match &self.kind {
             CurveKind::BSpline(c) => Some(c),
             CurveKind::Hyperbola(c) => Some(c.base()),
@@ -2766,6 +2779,8 @@ impl Curve {
 
         let mut max_dist = 0.0;
         let mut guess_uv: Option<Point2> = None;
+        let mut natural_domain = None;
+        let mut pole_sides = None;
 
         // Init Max parameters to something.
         let mut max_param = interval.mid();
@@ -2808,8 +2823,17 @@ impl Curve {
                     });
                 }
 
-                // Set surface guess for next iteration.
-                guess_uv = Some(uv);
+                // Set surface guess for next iteration. (not upstream, #28764) unless the
+                // drop is on a pole: there the collapsed parameter can come back as anything,
+                // and a guess on the wrong side of the face keeps the next drops at the pole
+                // when it is a local minimum (a blunt nose turned about its axis), measuring
+                // a gap where the curve lies on the surface.
+                guess_uv = if on_pole(k, surface, domain, uv, &mut natural_domain, &mut pole_sides)?
+                {
+                    None
+                } else {
+                    Some(uv)
+                };
             }
         }
 
@@ -3279,6 +3303,45 @@ fn surface_knot_count<S: SurfaceEvaluate>(k: &Kernel, surface: &S, v: bool) -> R
         SurfParamType::U
     };
     Ok(surface.knots(k, param, None)?.0.len())
+}
+
+/// Not upstream (#28764): whether `uv` is on a pole of `surface`: on a side of its natural
+/// domain (to `SM_EFF_ZERO`, `GetPoint2dBoundaries`' default) that the surface's own singularity
+/// test finds collapsed, singular or approximately ([`SurfaceEvaluate::pole_sides`]), so that the
+/// parameter along that side says nothing about where on the surface a drop landed. The test
+/// measures the side's row against the surface's derivatives, never against its distance from
+/// the origin, so a part far from it is judged as it is at the origin.
+fn on_pole<S: SurfaceEvaluate>(
+    k: &Kernel,
+    surface: &S,
+    query_domain: &Extent2d,
+    uv: Point2,
+    natural_domain: &mut Option<Extent2d>,
+    pole_sides: &mut Option<u32>,
+) -> Result<bool> {
+    if query_domain.point_boundaries(uv, EFF_ZERO) == SS_NONE {
+        return Ok(false);
+    }
+
+    let natural_domain = if let Some(domain) = *natural_domain {
+        domain
+    } else {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        *natural_domain = Some(domain);
+        domain
+    };
+    let sides = natural_domain.point_boundaries(uv, EFF_ZERO);
+    if sides == SS_NONE {
+        return Ok(false);
+    }
+    let pole_sides = if let Some(sides) = *pole_sides {
+        sides
+    } else {
+        let sides = surface.pole_sides(k)?;
+        *pole_sides = Some(sides);
+        sides
+    };
+    Ok((sides & pole_sides) != SS_NONE)
 }
 
 /// `SmSurface::DropPoint`: the surface parameters and distance of the drop, `None`
@@ -5611,6 +5674,88 @@ mod tests {
         );
     }
 
+    /// #28764 (review): a drop's side is a pole only where the surface's own singularity test finds
+    /// its row collapsed, wherever the part lies. A unit square moved 1e9 from the origin has no
+    /// pole (a tolerance growing with the distance from the origin, 15 there, called its unit
+    /// sides collapsed), and a patch whose `v = 0` row is one point has its pole there as well.
+    #[test]
+    fn a_pole_is_judged_by_the_surface_not_by_its_distance_from_the_origin() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        for o in [Vec3::ZERO, Vec3::new(1e9, 1e9, 1e9)] {
+            let square = BSplineSurface::create_bilinear_surface(
+                o,
+                o + Vec3::X,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let (mut square_natural_domain, mut square_pole_sides) = (None, None);
+            for uv in [
+                Point2::new(0.5, 0.0),
+                Point2::new(0.0, 0.5),
+                Point2::new(1.0, 1.0),
+            ] {
+                assert!(
+                    !on_pole(
+                        &k,
+                        &square,
+                        &square.natural_uv_domain(),
+                        uv,
+                        &mut square_natural_domain,
+                        &mut square_pole_sides
+                    )
+                    .unwrap(),
+                    "square at {o:?}: {uv:?} called a pole"
+                );
+            }
+            let pole = BSplineSurface::create_bilinear_surface(
+                o,
+                o,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let (mut pole_natural_domain, mut pole_pole_sides) = (None, None);
+            assert!(
+                on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 0.0),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "pole at {o:?} missed"
+            );
+            assert!(
+                !on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 0.5),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "inside at {o:?} called a pole"
+            );
+            assert!(
+                !on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 1.0),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "far side at {o:?} called a pole"
+            );
+        }
+    }
+
     #[test]
     fn split_and_surface_distance() {
         let k = Kernel::default();
@@ -6028,6 +6173,30 @@ mod tests {
                 opt_vectors: &vecs,
             };
             gs_on.solve_it(&req_on, &mut sols_on).unwrap();
+        }
+    }
+
+    #[test]
+    fn evaluate_into_line_matches_evaluate_bit_for_bit() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(
+            Point3::new(1.25, -2.5, 3.75),
+            Point3::new(11.25, 7.5, -6.25),
+            3,
+        ));
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            for nd in 0..=3 {
+                let want = line.evaluate(&k, t, nd, true, false).unwrap();
+                let mut got = vec![Vec3::new(99.0, 99.0, 99.0); nd + 1];
+                line.evaluate_into(&k, t, true, false, &mut got).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(
+                        [g.x.to_bits(), g.y.to_bits(), g.z.to_bits()],
+                        [w.x.to_bits(), w.y.to_bits(), w.z.to_bits()]
+                    );
+                }
+            }
         }
     }
 }

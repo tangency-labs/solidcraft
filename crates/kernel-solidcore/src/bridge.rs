@@ -39,23 +39,32 @@ pub use solidcraft_kernel_api::op_values::Frame;
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs
 /// along it. Used with [`frames`], whose chain must be a chain of one face's own edges.
 pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
+    chain_picked(body, at).map(|(chain, _)| chain)
+}
+
+/// [`chain`], with the edge each point picked (its index in the body's edge order), one per point
+/// in `at`: what a caller that names an edge by its pick finds in the chain.
+pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
     body.require_brep("blend")?;
     if at.is_empty() || at.len() > 10_000 || at.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("pick 1 to 10000 points on the edges of a chain".into()));
     }
     let r = body.record();
+    let mut picked: Vec<usize> = Vec::with_capacity(at.len());
     let mut pool: Vec<usize> = Vec::new();
     // Each picked edge's number in the pick (from 1, its first pick), for a refusal to name it.
     let mut number: Vec<usize> = Vec::new();
     for (k, p) in at.iter().enumerate() {
         let e = crate::surfaces::edge_near(body, *p).ok_or_else(|| KernelError::Invalid("no edge near a picked point".to_string()))?;
+        picked.push(e);
         if !pool.contains(&e) {
             pool.push(e);
             number.push(k + 1);
         }
     }
-    let picked = pool.clone();
-    let numbered = |e: usize| picked.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
+    // Each edge once, as the chain is made of them; `picked` stays one per point.
+    let distinct = pool.clone();
+    let numbered = |e: usize| distinct.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
     let ends = |e: usize| r.edges.get(e).map(|x| x.vertices).ok_or_else(|| KernelError::Invalid("an edge reference".into()));
     let first = pool.remove(0);
     let mut chain = vec![(first, true)];
@@ -77,9 +86,56 @@ pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
         chain.insert(0, (e, forward));
     }
     if !pool.is_empty() {
-        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &picked, numbered)));
+        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &distinct, numbered)));
     }
-    Ok(chain)
+    Ok((chain, picked))
+}
+
+/// The open loop edge `edge` of `body` (the record's edge index, which is the display's) lies on
+/// (the open-loop pick): when `edge` bounds one face (an edge
+/// of a sheet's boundary, or of a hole in it), every edge that bounds one face and runs on from it,
+/// vertex by vertex, round to it again, `edge` first and then in order round the loop. `None` when
+/// `edge` bounds two faces or none, when the open edges at a vertex on the way branch (more than
+/// two meet) or end (the loop does not close), and for a mesh body: the pick is then the edge
+/// alone. Read from the record's topology alone (each edge's uses and end vertices).
+pub fn open_loop_of_edge(body: &Body, edge: usize) -> Option<Vec<usize>> {
+    if body.is_mesh() {
+        return None;
+    }
+    let r = body.record();
+    if r.edges.get(edge).is_none_or(|x| x.uses.len() != 1) {
+        return None;
+    }
+    // Each vertex's open edges: an edge closed on one vertex is listed there twice.
+    let mut at: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for (e, x) in r.edges.iter().enumerate().filter(|(_, x)| x.uses.len() == 1) {
+        for v in x.vertices {
+            at.entry(v).or_default().push(e);
+        }
+    }
+    let [start, mut v] = r.edges.get(edge)?.vertices;
+    // The walk checks each vertex it passes; the one it starts and ends at is checked here.
+    if at.get(&start).is_none_or(|x| x.len() != 2) {
+        return None;
+    }
+    let mut out = vec![edge];
+    let mut prev = edge;
+    // Each step takes a new edge, so the walk ends within the edge count.
+    while v != start {
+        let next = match at.get(&v).map(Vec::as_slice) {
+            Some(&[a, b]) if a == prev => b,
+            Some(&[a, b]) if b == prev => a,
+            _ => return None,
+        };
+        if out.contains(&next) || out.len() >= r.edges.len() {
+            return None;
+        }
+        out.push(next);
+        let [p, q] = r.edges.get(next)?.vertices;
+        v = if p == v { q } else { p };
+        prev = next;
+    }
+    Some(out)
 }
 
 /// The refusal of picked edges that do not run on from one another (#35276): which two picked
@@ -1338,14 +1394,15 @@ const PAIRING_SAMPLES: usize = 2049;
 /// spine that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end,
 /// unless `align` leans them; each side of such a station leaves its face within the plane square
 /// to that spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one
-/// plane, and through a bend the cross-sections turn as a fan. The blend kept is the first of
-/// these fits that builds and passes SMLib's check (`first_passing`; a fan can fold its control
-/// net): the square-paired one, the one at even stations, and the one at `samples` even stations
-/// from the faces holding the most of each leave direction ([`FaceChoice::Holding`]). Two closed
-/// chains blend station to station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
-/// that keeps the blend from twisting; a closed chain does not blend to an open one.
-/// `align` sets the direction each side leaves in instead (points in world space, projected into
-/// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
+/// plane, and through a bend the cross-sections turn as a fan. A fan can fold the blend, or its
+/// control net, so the blend kept is the first of these fits that builds, does not fold and
+/// passes SMLib's check (`first_passing`): the square-paired one, the one at even stations, and
+/// the one at `samples` even stations from the faces holding the most of each leave direction
+/// ([`FaceChoice::Holding`]). Two closed chains blend station to station from their seams — `seam`
+/// (a point on each chain) when given, otherwise the pairing that keeps the blend from twisting; a
+/// closed chain does not blend to an open one. `align` sets the direction each side leaves in
+/// instead (points in world space, projected into the face); `crown` how full each side is;
+/// `stitch` sews the blend to its two bodies where their
 /// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
 /// boundaries to the input chains. A blend whose boundary strays more than [`BLEND_FIT`] from its
 /// chains at `samples` even stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`]: between
@@ -1465,10 +1522,22 @@ pub fn blend_between(
         let sides_b = support_faces(record_b, &chain_b, leave_b, b.size(), FaceChoice::Holding)?;
         build(&even(samples), &[], false, (&sides_a, &sides_b))
     };
-    let fails_check = |(made, _): &(Body, f64)| -> Result<bool> { Ok(matches!(crate::validation::failing_check(made)?, crate::Checked::Failed(_))) };
+    // SMLib's check passes a sheet that folds back on itself; Thicken refuses it. It fails the sheet
+    // of any closed blend, by its seam.
+    let judge = |(made, gap): &(Body, f64)| -> Result<Fit> {
+        Ok(if Query::new(made.record()).face_folds(0) == Some(true) {
+            Fit::Poor
+        } else if !matches!(crate::validation::failing_check(made)?, crate::Checked::Failed(_)) {
+            Fit::Passes
+        } else if *gap <= BLEND_FIT {
+            Fit::OnItsChains
+        } else {
+            Fit::Poor
+        })
+    };
     let (square, spread) = (|| fit(true), || fit(false));
     let fits: Vec<&dyn Fn() -> Result<(Body, f64)>> = if pairing.is_some() { vec![&square, &spread, &holding] } else { vec![&spread, &holding] };
-    let (made, gap) = first_passing(&fits, fails_check)?;
+    let (made, gap) = first_passing(&fits, judge)?;
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;
     if !stitch {
@@ -1511,26 +1580,36 @@ fn refine<T>(first: (T, f64), samples: usize, placed: bool, build: impl Fn(usize
     Ok((made, gap))
 }
 
-/// The fit a blend keeps: the first of `fits` that builds and passes SMLib's check (`fails`),
-/// which Stitch runs on what it sews; where none passes, the first that builds; where none
-/// builds, the first one's refusal. A cancelled build is not built again.
-fn first_passing<T>(fits: &[&dyn Fn() -> Result<T>], fails: impl Fn(&T) -> Result<bool>) -> Result<T> {
-    let (mut kept, mut refusal) = (None, None);
+/// How good a fit of a blend is.
+enum Fit {
+    /// It does not fold and passes SMLib's check, which Stitch runs on what it sews.
+    Passes,
+    /// It fails that check, but does not fold and lies on its chains to [`BLEND_FIT`].
+    OnItsChains,
+    Poor,
+}
+
+/// The fit a blend keeps: the first of `fits` that passes; where none does, the first on its
+/// chains; else the last that builds, the plainest; where none builds, the first one's refusal. A
+/// cancelled build is not built again.
+fn first_passing<T>(fits: &[&dyn Fn() -> Result<T>], judge: impl Fn(&T) -> Result<Fit>) -> Result<T> {
+    let (mut on_its_chains, mut last, mut refusal) = (None, None, None);
     for fit in fits {
         match fit() {
-            Ok(made) if !fails(&made)? => return Ok(made),
-            Ok(made) => {
-                if kept.is_none() {
-                    kept = Some(made);
+            Ok(made) => match judge(&made)? {
+                Fit::Passes => return Ok(made),
+                Fit::OnItsChains => {
+                    on_its_chains.get_or_insert(made);
                 }
-            }
+                Fit::Poor => last = Some(made),
+            },
             Err(e) if solidcore_ops::cancel::is_cancelled() => return Err(e),
             Err(e) => {
                 refusal.get_or_insert(e);
             }
         }
     }
-    kept.ok_or_else(|| refusal.unwrap_or_else(|| KernelError::Failed("bridge: no fit to build".into())))
+    on_its_chains.or(last).ok_or_else(|| refusal.unwrap_or_else(|| KernelError::Failed("bridge: no fit to build".into())))
 }
 
 #[cfg(test)]
