@@ -18551,8 +18551,11 @@ fn an_equal_chamfer_where_two_rings_meet_is_its_size_wherever_their_seams_are() 
 /// twice, and the one built was that of the meeting nearer the edge, a smaller chamfer: 87.706 for
 /// 116.2255 at 1.5, and 28.1175 for 386.093 at 3.06 between the equal tubes. Such a size is refused
 /// as too large and leaves the body as it was, or is built at its size; one short of the middle
-/// is built as before. The volumes are by hand ([`rings_chamfer_changes`]), at the corner
-/// `(9 - r^2 + g^2) / 2g` out from the first centre, `g` between the centres.
+/// is built as before. The refusal comes before anything is built, so it names no size
+/// (`NoRoom`): the line through the centres only bounds the largest that builds, 1.327 here. The
+/// app finds that one by building (`blend_fit.rs` in crates/engine). The volumes are by hand
+/// ([`rings_chamfer_changes`]), at the corner `(9 - r^2 + g^2) / 2g` out from the first centre,
+/// `g` between the centres.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
@@ -18616,8 +18619,10 @@ fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
                     let got = before - after;
                     assert!(rel(got, want) < 1e-6, "{case}: {got} against {want}");
                 }
-                Err(Error::TooLarge { size, .. }) if !builds => {
-                    assert!(size < d, "{case}: {size} is said to fit");
+                Err(e @ (Error::NoRoom | Error::TooLarge { .. })) if !builds => {
+                    if let Error::TooLarge { size, .. } = e {
+                        assert!(size < d, "{case}: {size} is said to fit");
+                    }
                     assert_eq!(after.to_bits(), before.to_bits(), "{case}");
                 }
                 Err(e) => panic!("{case}: {e:?}"),
@@ -18627,7 +18632,7 @@ fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
                 let sizes = ChamferSecond::Distance(2.4);
                 let made = chamfer_sides_facing(&body, &circle, 2.5, sizes, [0.0, 0.0, 1.0]);
                 assert!(
-                    matches!(made, Err(Error::TooLarge { .. })),
+                    matches!(made, Err(Error::NoRoom | Error::TooLarge { .. })),
                     "{case}: {made:?}"
                 );
                 let after = body.volume(1e-12).unwrap();
