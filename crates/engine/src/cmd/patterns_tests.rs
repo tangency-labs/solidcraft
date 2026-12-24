@@ -3315,6 +3315,9 @@ fn path_pattern_names_the_cut_copies_that_overlap_at_the_corners() {
     // Skipping one of each pair, by the numbers the warning gives, leaves none overlapping.
     let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([6, 16, 26, 36]));
     assert_eq!(reply["warning"], Value::Null, "{reply}");
+    // Numbers one lower are other holes.
+    let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([5, 15, 25, 35]));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 6 and 7,")), "{reply}");
 }
 
 /// Nothing is said of copies that come closer at a corner without touching (diameter 1.5, 1.553 mm

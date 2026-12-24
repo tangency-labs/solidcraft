@@ -32868,8 +32868,8 @@ fn replay_planned(
     };
 
     let mut pending: Option<ReplayCutBatch<'_>> = None;
-    // The instances of a Pattern on Path whose cuts overlap, in pairs.
-    let mut overlapping = std::collections::BTreeSet::new();
+    // The instances of a Pattern on Path whose cuts overlap (#31019).
+    let mut overlapping = pattern_overlap::Overlaps::default();
     // The copies joins of `plan` have joined so far, each with its box (`None`: not known).
     let mut joined: Vec<JoinedCopy> = Vec::new();
     // A pattern that joins its copies joins a new body's copies to it only after the replay
@@ -33664,13 +33664,14 @@ fn replay_planned(
             && let FeatureKind::Pattern { pattern: pattern @ PatternKind::Path { .. }, .. } = &f.kind
             && features.iter().any(|id| id.0 == src.id)
             && mats.iter().all(|p| p.slot.transform == Some(p.transform))
+            && let Some(crowd) = pattern_overlap::Crowd::find(pattern, vals, &built, mats)
             && let Ok(before) = inputs.before(sources, src)
         {
             let _frames = ToolFrames::install(doc, src, st);
             if let (Ok(before), Ok(now)) = (targets_as_shown(before, &scoped, &targets), targets_as_shown(st, &scoped, &targets)) {
                 let before: Vec<&ModelBody> = miss_scope(&before, &scoped, &targets).collect();
                 let now: Vec<&ModelBody> = miss_scope(&now, &scoped, &targets).collect();
-                overlapping.extend(pattern_overlap::overlapping_instances(pattern, vals, &built, mats, built.frame.as_ref(), &before, &now));
+                crowd.overlapping(&before, &now, &mut overlapping);
             }
         }
         if op == Operation::Join {
@@ -33866,7 +33867,7 @@ fn replay_planned(
     if missed > 0 {
         append_warning(warning, format!("{missed} of {total} cut copies remove no material"));
     }
-    if let Some(note) = pattern_overlap::overlap_note(&overlapping) {
+    if let Some(note) = overlapping.note() {
         append_warning(warning, note);
     }
     Ok(())
