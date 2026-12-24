@@ -3642,7 +3642,7 @@ impl Body {
             Err(std::sync::TryLockError::Poisoned(slot)) => slot.into_inner().values.is_none(),
             Err(std::sync::TryLockError::WouldBlock) => true,
         };
-        cold.then(|| std::sync::Arc::as_ptr(cell) as usize)
+        cold.then_some(std::sync::Arc::as_ptr(cell) as usize)
     }
 
     /// Measure (once) and return the exact tight bounds of `lazy.source()`, reusing the source
