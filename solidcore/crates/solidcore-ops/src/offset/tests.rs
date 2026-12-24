@@ -3839,7 +3839,7 @@ fn a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall() {
 ///
 /// By hand: the block with its round is `24000 - 30 (1 - pi/4)`. The cavity of a wall `t` >= 1
 /// is the box `(40 - 2t)(30 - 2t)(20 - t)`; that of 1/2 loses the round of 1/2 along its 29. A
-/// wall of 1 or 2 leaves the outside's 8 faces, one more for each line (the halves of the top
+/// wall of 1 or 2 leaves the outside's 7 faces, one more for each line (the halves of the top
 /// are 39 x 15, those of the side 19 x 15), and the cavity's 5.
 #[test]
 fn a_line_that_ends_on_a_round_the_wall_closes_stays_outside() {
@@ -3898,7 +3898,7 @@ fn a_line_that_ends_on_a_round_the_wall_closes_stays_outside() {
             let areas: Vec<f64> = (0..o.faces.len())
                 .map(|f| b.face_area(&o, f, 1e-10).unwrap())
                 .collect();
-            assert_eq!(areas.len(), 13 + lines.len(), "{what}: {areas:?}");
+            assert_eq!(areas.len(), 12 + lines.len(), "{what}: {areas:?}");
             for &top in lines {
                 let half = if top { 585.0 } else { 285.0 };
                 let found = areas.iter().filter(|a| rel(**a, half) < 1e-9).count();
