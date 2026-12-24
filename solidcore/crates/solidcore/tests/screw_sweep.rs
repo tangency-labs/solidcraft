@@ -2134,11 +2134,11 @@ fn build_m6_16mm_thread(k: &mut Kernel, runout_turns: f64, left_hand: bool) -> (
     (groove, cut)
 }
 
-/// Check direct screw-sweep assembly and cylinder sections on a 16-turn M6x1 thread
-/// with both hands and both runout settings. Face counts and volumes come from the
-/// original stitched construction.
+/// A 16-turn M6x1 external thread, both hands, with and without a runout: a valid solid with the
+/// face counts and volumes recorded from this construction (a stitched screw sweep cut from the
+/// shaft), not values worked out in closed form.
 #[test]
-fn m6_16mm_external_thread_exact_geometry_and_runout() {
+fn m6_16mm_external_thread_keeps_its_recorded_faces_and_volume() {
     for &(runout, expected_tool_faces, expected_cut_faces, expected_vol) in &[
         (0.0_f64, 72_usize, 55_usize, 367.733_643_899_f64),
         (2.0_f64, 68_usize, 52_usize, 374.212_918_189_f64),
