@@ -1,5 +1,5 @@
-//! Not upstream (tangency-labs/solidcraft#39345): a boolean of a body whose solids touch, one
-//! solid at a time.
+//! Not upstream (tangency-labs/solidcraft#39345): a boolean of a body whose solids touch, a
+//! few solids at a time.
 //!
 //! A body can hold several solids side by side with faces on one another: a STEP file's stacked
 //! boxes. Where a tool crosses the plane they meet in, the kernel's boolean gets two edges in one
@@ -8,15 +8,18 @@
 //! without some of the material. One solid alone has no such edges, and what the operation leaves
 //! of a set is what it leaves of its members: `(A + B) - T = (A - T) + (B - T)`, and the same for
 //! what is in both. The results lie side by side as the solids did
-//! ([`sm::combine_disjoint_breps`]). A union joins each solid the other operand meets to it, and
-//! leaves the rest.
+//! ([`sm::combine_disjoint_breps`]). A union joins the solids of the one that meet solids of the
+//! other, and leaves the rest.
 //!
-//! Bodies of one solid, and of solids proved apart, are not taken here.
+//! Solids that don't touch stay together: they are taken in as few bodies as greedy colouring
+//! finds, no two touching solids in one, and those clear of the other operand in one body that
+//! is left alone. Bodies in which no two solids touch are not taken here.
 
 use std::collections::BTreeMap;
 
-use solidcore::boolean::apart::proved_apart;
+use solidcore::boolean::apart::group_boxes;
 use solidcore::boolean::api_brep as sm;
+use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
@@ -27,7 +30,7 @@ use solidcore::{Brep, Result as KernelResult};
 
 use super::{boolean_as_one, finished, result, BooleanOp};
 use crate::body::{Body, Contract, Expect};
-use crate::session::{read_body, read_locked, run};
+use crate::session::{read_body, run};
 use crate::{Error, Result};
 
 /// The faces of each solid of `b`, in the order of its faces. `None` where a face lies between
@@ -86,64 +89,109 @@ fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> 
     deleted
 }
 
-/// The solids of `body`, each a body of its own, where two of them are not proved apart. `None`
-/// for any other body.
-fn touching_solids(body: &Body) -> Result<Option<Vec<Body>>> {
-    if body.solid_count()? < 2 {
-        return Ok(None);
+/// The solids of a body: their faces, and a box round each.
+struct Solids {
+    faces: Vec<Vec<FaceId>>,
+    boxes: Vec<Option<Extent3d>>,
+}
+
+/// Whether two boxes come together; not where one is missing.
+fn near(a: Option<&Extent3d>, b: Option<&Extent3d>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if !a.are_disjoint(b, 0.0))
+}
+
+impl Solids {
+    /// Those of `body`, or `None` where they are not bodies of their own.
+    fn of(body: &Body) -> Result<Option<Self>> {
+        read_body("touching_solids", body, |k, b| {
+            let Some(faces) = faces_of_solids(b)? else {
+                return Ok(None);
+            };
+            let boxes = group_boxes(k, b, &faces)?;
+            Ok(Some(Self { faces, boxes }))
+        })
     }
-    let Some(solids) = read_body("touching_solids", body, |k, b| {
-        let Some(faces) = faces_of_solids(b)? else {
-            return Ok(None);
-        };
-        let mut solids: Vec<Brep> = Vec::new();
-        for (i, _) in faces.iter().enumerate() {
-            let others: Vec<FaceId> = faces
+
+    /// Whether solids `i` and `j` may touch.
+    fn touch(&self, i: usize, j: usize) -> bool {
+        near(
+            self.boxes.get(i).and_then(Option::as_ref),
+            self.boxes.get(j).and_then(Option::as_ref),
+        )
+    }
+
+    /// Whether two of them may touch.
+    fn any_touch(&self) -> bool {
+        (0..self.boxes.len()).any(|i| (0..i).any(|j| self.touch(i, j)))
+    }
+
+    /// Which of them come near a solid of `other`, and which don't. One without a box is near.
+    fn beside(&self, other: &Self) -> (Vec<usize>, Vec<usize>) {
+        (0..self.faces.len()).partition(|&i| {
+            let Some(Some(at)) = self.boxes.get(i) else {
+                return true;
+            };
+            other
+                .boxes
                 .iter()
-                .enumerate()
-                .filter(|&(j, _)| j != i)
-                .flat_map(|(_, f)| f.iter().copied())
-                .collect();
-            let mut one = brep_copy(k, b)?;
-            without(k, &mut one, &others)?;
-            solids.push(one);
-        }
-        for (i, a) in solids.iter().enumerate() {
-            for b in solids.iter().skip(i + 1) {
-                if !proved_apart(k, a, b)? {
-                    return Ok(Some(solids));
-                }
+                .any(|b| b.as_ref().is_none_or(|b| near(Some(at), Some(b))))
+        })
+    }
+
+    /// `of` in sets, no two that may touch in one.
+    fn apart(&self, of: &[usize]) -> Vec<Vec<usize>> {
+        let mut sets: Vec<Vec<usize>> = Vec::new();
+        for &i in of {
+            match sets
+                .iter_mut()
+                .find(|set| !set.iter().any(|&j| self.touch(i, j)))
+            {
+                Some(set) => set.push(i),
+                None => sets.push(vec![i]),
             }
         }
-        Ok(None)
-    })?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(
-        solids.into_iter().map(|b| Body::held(b, None)).collect(),
-    ))
+        sets
+    }
+
+    /// Each of `sets` of these solids of `body` as a body.
+    fn bodies(&self, body: &Body, sets: &[Vec<usize>]) -> Result<Vec<Body>> {
+        let breps = read_body("touching_solids", body, |k, b| {
+            let mut breps: Vec<Brep> = Vec::new();
+            for set in sets {
+                k.check_cancelled("touching_solids")?;
+                let others: Vec<FaceId> = self
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !set.contains(i))
+                    .flat_map(|(_, f)| f.iter().copied())
+                    .collect();
+                let mut one = brep_copy(k, b)?;
+                without(k, &mut one, &others)?;
+                breps.push(one);
+            }
+            Ok(Some(breps))
+        })?;
+        let breps = breps.unwrap_or_default();
+        Ok(breps.into_iter().map(|b| Body::held(b, None)).collect())
+    }
 }
 
-/// Whether `a` and `b` are proved apart.
-fn apart(a: &Body, b: &Body) -> Result<bool> {
-    read_body("touching_solids", a, |k, a| {
-        read_locked(b, |b| proved_apart(k, a, b))
-    })
-}
-
-/// `a` op `b` where the solids of one of them touch, as the module says. `None` where neither
-/// body's do, or a step gives nothing or is refused: the boolean of the two bodies as they are
-/// answers.
+/// `a` op `b` where solids of one of them touch, as the module says. `None` where none do, or a
+/// step is refused: the boolean of the two bodies as they are answers.
 ///
 /// # Errors
 /// The cancellation, and the session running out of fuel.
-pub(super) fn one_by_one(
+pub(super) fn few_at_a_time(
     a: &Body,
     b: &Body,
     op: BooleanOp,
     contract: Contract,
 ) -> Result<Option<Option<Body>>> {
+    let several = |body: &Body| body.solid_count().is_ok_and(|n| n > 1);
+    if !several(a) && !several(b) {
+        return Ok(None);
+    }
     match steps(a, b, op, contract) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(done) => Ok(done),
@@ -152,57 +200,46 @@ pub(super) fn one_by_one(
 }
 
 fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option<Option<Body>>> {
-    let (of_a, of_b) = (touching_solids(a)?, touching_solids(b)?);
-    if of_a.is_none() && of_b.is_none() {
+    let (Some(of_a), Some(of_b)) = (Solids::of(a)?, Solids::of(b)?) else {
+        return Ok(None);
+    };
+    if !of_a.any_touch() && !of_b.any_touch() {
         return Ok(None);
     }
-    let whole = |of: Option<Vec<Body>>, body: &Body| match of {
-        Some(solids) => Ok(solids),
-        None => body.copy().map(|one| vec![one]),
-    };
-    let (of_a, of_b) = (whole(of_a, a)?, whole(of_b, b)?);
+    let ((met_a, clear_a), (met_b, clear_b)) = (of_a.beside(&of_b), of_b.beside(&of_a));
+    if met_a.is_empty() || met_b.is_empty() {
+        return Ok(None);
+    }
     let mut left: Vec<Body> = Vec::new();
-    match op {
-        BooleanOp::Subtract => {
-            for solid in of_a {
-                let mut rest = Some(solid);
-                for tool in &of_b {
+    if op != BooleanOp::Intersect && !clear_a.is_empty() {
+        left.extend(of_a.bodies(a, &[clear_a])?);
+    }
+    if op == BooleanOp::Union {
+        if !clear_b.is_empty() {
+            left.extend(of_b.bodies(b, &[clear_b])?);
+        }
+        let singly = |met: Vec<usize>| met.into_iter().map(|i| vec![i]).collect::<Vec<_>>();
+        let ours = of_a.bodies(a, &singly(met_a))?;
+        let theirs = of_b.bodies(b, &singly(met_b))?;
+        let Some(joined) = united(ours, theirs, contract)? else {
+            return Ok(None);
+        };
+        left.extend(joined);
+    } else {
+        let ours = of_a.bodies(a, &of_a.apart(&met_a))?;
+        let theirs = of_b.bodies(b, &of_b.apart(&met_b))?;
+        for one in ours {
+            if op == BooleanOp::Subtract {
+                let mut rest = Some(one);
+                for tool in &theirs {
                     let Some(at) = rest else { break };
-                    rest = if apart(&at, tool)? {
-                        Some(at)
-                    } else {
-                        boolean_as_one(at, tool.copy()?, op, contract)?
-                    };
+                    rest = boolean_as_one(at, tool.copy()?, op, contract)?;
                 }
                 left.extend(rest);
-            }
-        }
-        BooleanOp::Intersect => {
-            for solid in &of_a {
-                for tool in &of_b {
-                    if !apart(solid, tool)? {
-                        left.extend(boolean_as_one(solid.copy()?, tool.copy()?, op, contract)?);
-                    }
+            } else {
+                for other in &theirs {
+                    left.extend(boolean_as_one(one.copy()?, other.copy()?, op, contract)?);
                 }
-            }
-        }
-        BooleanOp::Union => {
-            left = of_a;
-            for tool in of_b {
-                let mut joined = tool;
-                let mut clear = Vec::new();
-                for solid in left {
-                    if apart(&solid, &joined)? {
-                        clear.push(solid);
-                        continue;
-                    }
-                    let Some(both) = boolean_as_one(solid, joined, op, contract)? else {
-                        return Ok(None);
-                    };
-                    joined = both;
-                }
-                clear.push(joined);
-                left = clear;
             }
         }
     }
@@ -215,4 +252,49 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
         finished(k, r, Expect::SOLID, contract)
     })?;
     result(done, Ok(None)).map(Some)
+}
+
+/// The union of the single solids `ours` with the single solids `theirs`: two are joined where
+/// the union of the one and the other is one solid, and with them all that are joined to
+/// either. Solids that only touch solids of their own body stay apart from them. `None` where a
+/// union gives nothing.
+fn united(ours: Vec<Body>, theirs: Vec<Body>, contract: Contract) -> Result<Option<Vec<Body>>> {
+    let first = ours.len();
+    let solids: Vec<Body> = ours.into_iter().chain(theirs).collect();
+    let union = |a: Body, b: &Body| boolean_as_one(a, b.copy()?, BooleanOp::Union, contract);
+    let mut joins: Vec<(usize, usize)> = Vec::new();
+    for (i, a) in solids.iter().enumerate().take(first) {
+        for (j, b) in solids.iter().enumerate().skip(first) {
+            let Some(both) = union(a.copy()?, b)? else {
+                return Ok(None);
+            };
+            if both.solid_count()? == 1 {
+                joins.push((i, j));
+            }
+        }
+    }
+    let mut done: Vec<Body> = Vec::new();
+    let mut taken: Vec<usize> = Vec::new();
+    for (i, solid) in solids.iter().enumerate() {
+        if taken.contains(&i) {
+            continue;
+        }
+        let mut here = vec![i];
+        let mut joined = solid.copy()?;
+        while let Some((next, other)) = joins
+            .iter()
+            .flat_map(|&(i, j)| [(i, j), (j, i)])
+            .find(|(from, to)| here.contains(from) && !here.contains(to))
+            .and_then(|(_, to)| solids.get(to).map(|b| (to, b)))
+        {
+            let Some(both) = union(joined, other)? else {
+                return Ok(None);
+            };
+            joined = both;
+            here.push(next);
+        }
+        taken.extend(here);
+        done.push(joined);
+    }
+    Ok(Some(done))
 }

@@ -91,7 +91,7 @@ pub fn union_if_apart(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Apart>
 ///
 /// # Errors
 /// A cancellation.
-pub fn proved_apart(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+fn proved_apart(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
     let manifold = |x: &Brep| probe(crate::topology::brep::p2::is_manifold_solid(x));
     if a.tolerance().partial_cmp(&b.tolerance()) != Some(core::cmp::Ordering::Equal)
         || manifold(a)? != Some(true)
@@ -251,6 +251,37 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
         boxes.push(held);
     }
     Ok(Some(boxes))
+}
+
+/// A box round each of `groups` (faces of `b`), for finding the groups that may touch: two whose
+/// boxes are disjoint lie farther apart than `b`'s intersection tolerance where every face has a
+/// box ([`proved_face_box`]). A face that has none gives the box of its vertices, so there the
+/// box may be too small. `None` for a group that has neither.
+///
+/// # Errors
+/// A cancellation.
+pub fn group_boxes(k: &Kernel, b: &Brep, groups: &[Vec<FaceId>]) -> Result<Vec<Option<Extent3d>>> {
+    let margin = brep_xsect_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut scratch = None;
+    let mut boxes = Vec::new();
+    for faces in groups {
+        let mut held = Extent3d::new();
+        for &f in faces {
+            k.check_cancelled(OP)?;
+            if let Some(x) = proved_face_box(k, b, f, &mut scratch)? {
+                held = held.union(&x);
+                continue;
+            }
+            for x in vertex_boxes(b, &[vec![f]])?.unwrap_or_default() {
+                held = held.union(&x);
+            }
+        }
+        boxes.push((!held.has_negative_volume()).then(|| {
+            held.expand_absolute(margin);
+            held
+        }));
+    }
+    Ok(boxes)
 }
 
 /// Certified union bounding box of closed manifold solid `b` (all solid shells' certified
