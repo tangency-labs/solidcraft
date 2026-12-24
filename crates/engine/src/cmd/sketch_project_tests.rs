@@ -8535,7 +8535,7 @@ fn lids_on_a_slotted_rings_projected_outline_build_in_a_0_18_2_design() {
         bodies.iter().find(|b| b["name"] == name).unwrap()["volume_mm3"].as_f64().unwrap()
     };
     // A circle of radius r less the slot from its middle out.
-    let area = |r: f64| r * r * (std::f64::consts::PI - (3.0 / r).asin()) - 3.0 * (r * r - 9.0).sqrt();
+    let area = |r: f64| r * r * (std::f64::consts::PI - (3.0 / r).det_asin()) - 3.0 * (r * r - 9.0).sqrt();
     for (body, want) in [("Lid", 4.0 * (area(30.0) - area(20.0))), ("Plug", 4.0 * 400.0 * std::f64::consts::PI)] {
         let got = volume(body);
         assert!((got - want).abs() < 1e-6 * want, "{body}: {got} mm³, not {want}");

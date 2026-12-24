@@ -1,5 +1,6 @@
 use super::*;
 use crate::{ConstraintKind, solve};
+use cad_geom::det::DetMath;
 
 fn square(size: f64) -> Vec<LinkGeom> {
     let pts = [Vec2::new(-size, -size), Vec2::new(size, -size), Vec2::new(size, size), Vec2::new(-size, size)];
@@ -2485,7 +2486,7 @@ fn a_saved_slotted_ring_keeps_all_six_arc_ids_when_both_edges_are_read_whole() {
     let link = sketch.add_link(LinkKind::Project, face(), &saved).unwrap();
     let ids = |sketch: &Sketch| sketch.link_curves(&link).iter().map(|index| sketch.curves[*index].id.clone()).collect::<Vec<_>>();
     let before = ids(&sketch);
-    let area = |r: f64| r * r * (std::f64::consts::PI - (1.0 / r).asin()) - (r * r - 1.0).sqrt();
+    let area = |r: f64| r * r * (std::f64::consts::PI - (1.0 / r).det_asin()) - (r * r - 1.0).sqrt();
     let mut one_edge_moved = sketch.clone();
 
     let fresh = [arc(inner_from, inner_to), sides[1].clone(), arc(outer_from, outer_to), sides[0].clone()];
