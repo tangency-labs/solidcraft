@@ -24,8 +24,8 @@
 //! errors that have no upstream status (unported, stale id, pending preparation, any
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback.
-//! Not upstream (#34987): a body under about 0.01 across, too small for upstream's tie of ray
-//! hits, is asked by rays at points inside its planar faces first ([`exterior_of_a_tiny_body`]).
+//! Not upstream (#34987): a body too small for its rays, under about 0.01 in radius, is first
+//! asked for a planar face with the whole body on one side ([`exterior_beside_a_plane`]).
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -68,7 +68,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object::NotifyOperation;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO_PARAM};
+use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
@@ -207,9 +207,10 @@ pub fn find_infinite_region(
         }
         if shell_to_test.is_none()
             && supplied_box.is_none()
-            && crate::topology::brep::p2::is_tiny(bounds.sphere_bound().radius)
+            && is_too_small_for_rays(bounds.sphere_bound().radius)
         {
-            if let Some(region) = exterior_of_a_tiny_body(k, b, query, &bounds)? {
+            let beside = exterior_beside_a_plane(k, b, &bounds);
+            if let Some(region) = crate::query::face::p1::probe(beside)?.flatten() {
                 return Ok(Some(region));
             }
         }
@@ -522,64 +523,66 @@ fn exterior_from_planar_face(
         .filter(|region| regions.contains(region)))
 }
 
-/// The region outside a body a few tolerances wide (#34987: a cone's tip 2e-5 high), from a
-/// point inside one of its planar faces: of the two rays along the normal to it, from either
-/// side of the body, the one from outside meets the face there first, and the other meets the
-/// body's far side before it. `None` where no point tells the two apart, and the original
-/// search decides.
+/// Not upstream (#34987): whether the rays of [`find_infinite_region`] say little of a body
+/// whose box has this `radius`. They take hits within `1e-4 (1 + radius)` of each other for one
+/// (`SmBrep::RayFire`), which is over a hundredth of the radius here: in a cone's tip 3e-5 wide
+/// a vertex on the far side ties with the nearest face.
+fn is_too_small_for_rays(radius: f64) -> bool {
+    0.01 * radius < 1e-4 * (1.0 + radius)
+}
+
+/// Not upstream (#34987): the region outside a body of planes, cylinders and cones, beside a
+/// planar face that has the whole body on one side; `None` for another body, or without such a
+/// face.
 ///
-/// The rays of [`find_infinite_region`] aim at edges, and to the tolerance of 1e-5 every ray
-/// at a rim of radius 1.5e-5 grazes it (`ray_grazes_edge`). A ray that meets a vertex there can
-/// pass half the body away from it, and the vertex's edges voted for the inside. One ray at a
-/// face is not enough either: two crossings of a curved face within the tolerance are found as
-/// one, or not at all, so a ray can leave the body where it seems to enter. Both rays along one
-/// line seem to meet the point first then, which decides nothing.
+/// The faces are ruled, so whatever is farthest in a direction on one of them is farthest on
+/// its boundary too: the hulls of the edges and the vertices bound the whole body, to rounding.
+/// No tolerance enters, so a cone's tip 2e-5 high is as sure as a large one. The rays aim at
+/// edges, and to the tolerance of 1e-5 every ray at a rim of radius 1.5e-5 grazes it.
 ///
 /// # Errors
 ///
-/// A cancellation; any other failure leaves the original search in charge.
-fn exterior_of_a_tiny_body(
+/// A cancellation; those of the topology reads and of the side's evaluation.
+fn exterior_beside_a_plane(
     k: &Kernel,
     b: &mut Brep,
-    query: &BrepQuery<'_>,
     bounds: &crate::geom::extent3d::Extent3d,
 ) -> Result<Option<RegionId>> {
-    use crate::query::face::p1::probe;
     use crate::surface::surface::SurfaceKind;
-    use crate::topology::face::p2::{interior_line_samples, surface};
-    let tolerance = b.tolerance();
-    let size = (bounds.max() - bounds.min()).length();
-    // (the points come from a copy: finding them can make UV trim curves)
-    let mut copy = b.clone_sharing_surface_caches();
-    for face in b.face_list().to_vec() {
+    let mut planes = Vec::new();
+    for &face in b.face_list() {
+        match b.face(face)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(plane)) => {
+                let frame = plane.position();
+                planes.push((face, frame.origin(), ray_direction(frame.z_axis())?));
+            }
+            Some(SurfaceKind::Cone(_)) => {}
+            _ => return Ok(None),
+        }
+    }
+    // (each with the error bound of its coordinates)
+    let mut hull: Vec<(Point3, f64)> = b.vertices().iter().map(|(_, v)| (v.point, 0.0)).collect();
+    for (_, edge) in b.edges().iter() {
         k.check_cancelled(OP)?;
-        let Some(SurfaceKind::Plane(plane)) = surface(b, face)?.map(Surface::kind) else {
-            continue;
+        let curve = edge.curve.as_ref();
+        let Some(points) = curve.and_then(|c| c.piece_hull_points(&edge.interval)) else {
+            return Ok(None);
         };
-        let normal = ray_direction(plane.position().z_axis())?;
-        let inside = interior_line_samples(k, &mut copy, face, 0.45);
-        for point in probe(inside)?.unwrap_or_default() {
-            // the region a ray from that side starts in, where it meets the face at `point` first
-            let mut region_beside = |outward: Vec3| -> Result<Option<RegionId>> {
-                let start = point + 2.0 * size * outward;
-                let fired = query.ray_fire_live(k, b, start, -outward, tolerance, None);
-                let Some(hit) = probe(fired)? else {
-                    return Ok(None);
-                };
-                if hit.intersection.object() != Some(EntityRef::Face(face)) {
-                    return Ok(None);
-                }
-                let Some(surface) = surface(&copy, face)? else {
-                    return Ok(None);
-                };
-                let met = probe(surface.evaluate_point(k, hit.intersection.uv_param()))?;
-                Ok(hit
-                    .region
-                    .filter(|_| met.is_some_and(|met| met.distance(point) < 0.01 * size)))
-            };
-            match (region_beside(normal)?, region_beside(-normal)?) {
-                (Some(region), None) | (None, Some(region)) => return Ok(Some(region)),
-                _ => {}
+        hull.extend(points);
+    }
+    let rounding = EFF_ZERO * (1.0 + bounds.max_dimension());
+    for (face, origin, normal) in planes {
+        k.check_cancelled(OP)?;
+        for outward in [normal, -normal] {
+            let height = |&(p, error): &(Point3, f64)| ((p - origin).dot(outward), error);
+            let none_beyond = hull.iter().map(height).all(|(h, e)| h + e <= rounding);
+            let some_behind = hull.iter().map(height).any(|(h, e)| h + e < -rounding);
+            if none_beyond && some_behind {
+                let uv = b.face(face)?.uv_domain.mid();
+                let beside = origin + outward;
+                let (_, region) =
+                    super::p1::find_sector_of_face(k, &mut *b, face, Some(uv), beside, outward)?;
+                return Ok(region);
             }
         }
     }
@@ -3983,39 +3986,39 @@ mod tests {
         );
     }
 
-    /// #34987: every ray at a rim of radius 1.5e-5 grazes it to the tolerance 1e-5, as the
-    /// rim of a cone's tip 2e-5 high, and a hit on the far side of so low a body is no tie with
-    /// the nearest: rays at its planar faces' insides find the outside, wherever it lies.
+    /// #34987: a pin of radius 1.5e-5, 2e-5 long, lies on one side of each of its ends: its
+    /// exterior is beside them, wherever the pin lies and whichever way it points. A ball has
+    /// no planar face, and a body the rays are right for is not asked.
     #[test]
-    fn a_body_a_few_tolerances_wide_has_its_exterior() {
+    fn a_body_a_few_tolerances_wide_has_its_exterior_beside_a_plane() {
+        use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
         let mut k = Kernel::default();
-        for at in [
-            Point3::ZERO,
-            Point3::new(30.0, 20.0, 20.0),
-            Point3::new(-3000.0, 2000.0, 500.0),
-        ] {
-            let mut b = crate::primitive::api_primitives::create_cylinder(&mut k, at, 1.5e-5, 2e-5)
-                .unwrap();
-            let outside = b.infinite_region();
-            assert!(outside.is_some());
-            let query = BrepQuery::of_brep(&b);
-            let bounds =
-                qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
-            assert!(crate::topology::brep::p2::is_tiny(
-                bounds.sphere_bound().radius
-            ));
-            assert_eq!(
-                exterior_of_a_tiny_body(&k, &mut b, &query, &bounds).unwrap(),
-                outside,
-                "{at:?}"
-            );
-            assert_eq!(
-                find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
-                outside,
-                "{at:?}"
-            );
+        let bounds_of = |k: &Kernel, b: &mut Brep| {
+            qbrep::calculate_bounding_box(k, b, BoundingBoxOptions::default()).unwrap()
+        };
+        let leaning = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.6, 0.8)];
+        for at in [Point3::ZERO, Point3::new(-3000.0, 2000.0, 500.0)] {
+            for [x, y] in [[Vec3::X, Vec3::Y], leaning] {
+                let frame = Axis2Placement::new(at, x, y);
+                let mut b = create_cylinder_on(&mut k, &frame, 1.5e-5, 2e-5).unwrap();
+                let outside = b.infinite_region();
+                assert!(outside.is_some());
+                let bounds = bounds_of(&k, &mut b);
+                assert!(is_too_small_for_rays(bounds.sphere_bound().radius));
+                let beside = exterior_beside_a_plane(&k, &mut b, &bounds).unwrap();
+                assert_eq!(beside, outside, "{at:?} {y:?}");
+                let query = BrepQuery::of_brep(&b);
+                let found = find_infinite_region(&mut k, &mut b, &query, None, None).unwrap();
+                assert_eq!(found, outside, "{at:?} {y:?}");
+            }
         }
-        assert!(!crate::topology::brep::p2::is_tiny(0.1));
+        let mut ball = create_sphere(&mut k, Point3::ZERO, 1e-3).unwrap();
+        let bounds = bounds_of(&k, &mut ball);
+        assert_eq!(
+            exterior_beside_a_plane(&k, &mut ball, &bounds).unwrap(),
+            None
+        );
+        assert!(!is_too_small_for_rays(0.1));
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
