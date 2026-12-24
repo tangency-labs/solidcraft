@@ -14106,6 +14106,7 @@ fn params_docs_list_working_parameters() {
     assert!(s.model.state().body("Panel A").is_some());
     assert!(params("sheet.flange").contains("body_name"), "sheet.flange: {}", params("sheet.flange"));
     assert!(params("solid.loft").contains("targets"), "solid.loft: {}", params("solid.loft"));
+    assert!(params("surface.unstitch").contains("edges?"), "surface.unstitch: {}", params("surface.unstitch"));
 }
 
 /// Every body-creating feature documents the keys `add_feature` reads for all of them (`name`,
