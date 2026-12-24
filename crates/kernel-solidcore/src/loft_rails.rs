@@ -10,7 +10,7 @@
 //! that plane: the station is sized along and across the plane instead of turned, where the
 //! sizes the rails ask keep every such plane (decided from the geometry; else it turns:
 //! solidcore's `loft_side_planes` and `move_rail_station`, #7746). Between two sections in
-//! parallel planes, stations that one or two rails' turn would fold back through one another are
+//! parallel planes, a closed loft's stations that one or two rails' turn would fold back through one another are
 //! turned about the planes' normal instead, so each stays parallel to the sections ([`unfolded`],
 //! #38029).
 //! At the sections the move is none,
@@ -531,7 +531,9 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
                     .collect()
             };
             let ends = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
-            out.extend(unfolded(ends, (n0, n1), tol, turned)?);
+            // An open sheet keeps its stations as they come: turned about the planes' normal, the
+            // skin through them swings past a section (#38029).
+            out.extend(if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? });
         }
         out_along.extend(stations.iter().map(|(v, _)| *v));
     }

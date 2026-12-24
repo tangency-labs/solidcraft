@@ -11969,6 +11969,33 @@ fn a_loft_along_a_straight_rail_between_shifted_sections_is_unchanged() {
     assert!(rel(v, 6074.2) < 2e-3, "{v}");
 }
 
+/// #38029: a line at z = 0 and the same line moved by -10 in x at z = 4, lofted as a surface along
+/// an arc between their ends. The sheet stays between the two, as before; with its stations turned
+/// about z it reached down to z = -1.13. The line at each height, sized and turned about its middle
+/// so that its end is on the arc, sweeps 125.845 mm² (the cross product of its two tangents,
+/// integrated).
+#[test]
+fn an_open_surface_loft_along_a_curved_rail_stays_between_its_sections() {
+    let mut s = Session::default();
+    for (name, z, x) in [("Low", 0, 0.0), ("High", 4, -10.0)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[x - 10.0, -5.2997], [x + 10.0, 5.2997]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    run(&mut s, "sketch.arc3d", json!({"start": [10, 5.2997, 0], "through": [5.0076, 2.3, 2.019], "end": [0, 5.2997, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "Low", "curves": ["l"]}, {"sketch": "High", "curves": ["l"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "rails": [{"sketch": "Rail", "curves": ["w1"]}], "body_name": "Sheet"}));
+    let m = measure(&mut s);
+    let bbox = &m["bodies"][0]["bbox"];
+    let z = |end: &str| bbox[end][2].as_f64().unwrap_or(f64::NAN);
+    assert!(z("min").abs() < 0.05 && (z("max") - 4.0).abs() < 0.05, "{bbox}");
+    let state = s.model.state();
+    let area = solidcraft_kernel::measure(&state.body("Sheet").unwrap().body).unwrap().area;
+    assert!(rel(area, 125.845) < 2e-3, "{area}");
+}
+
 /// `loft-rail-tipped-stations-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI from the
 /// rail through x = 55 above, its stations tipped through each other (6009.88 mm³, up to
 /// z = 4.21). Opened now, the rebuild says the body came out differently and keeps it as saved;
