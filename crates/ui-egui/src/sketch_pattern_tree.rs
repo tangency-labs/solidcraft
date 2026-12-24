@@ -184,6 +184,21 @@ mod tests {
         assert!(crate::scenario::handle_at(&handle).is_some());
     }
 
+    /// #39672: deleting one copy says that the pattern was released, with Undo beside it.
+    #[test]
+    fn deleting_a_copy_says_that_the_pattern_was_released() {
+        let (mut h, sketch, rectangular, _) = harness(false);
+        h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
+        let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns.iter().find(|p| p.id == rectangular).unwrap().clone();
+        let copy = pattern.instances.iter().flat_map(|i| &i.curves).find(|c| *c != "source").unwrap().clone();
+        crate::delete::request(&mut h.app, json!({"items":[{"type":"sketch_curve","id":copy}]}));
+        h.settle();
+        let (said, _, error) = h.app.status.clone().expect("a status message");
+        assert!(said.contains("pattern was released") && !error && h.app.status_undo, "{said}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.sketch(sketch).unwrap().patterns.contains(&pattern), "Undo brings the pattern back");
+    }
+
     #[test]
     fn deleting_a_pattern_row_preserves_sources_and_other_patterns() {
         for left_history in [false, true] {

@@ -3301,6 +3301,13 @@ impl SolveApp {
                 if id == "sketch.fillet" {
                     used_up_status(self, language, v);
                 }
+                if matches!(id, "sketch.delete" | "selection.delete")
+                    && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
+                {
+                    // Part of a sketch pattern went, and the copies left are loose (#39672): say so, with Undo.
+                    self.set_status(tr!(language, "sketch.delete_pattern_released"), false);
+                    self.status_undo = true;
+                }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }

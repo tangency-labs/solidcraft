@@ -501,6 +501,21 @@ impl Sketch {
             self.prune_patterns();
         }
     }
+    /// The patterns of `before` that this sketch no longer has while some of their copies are still in
+    /// it, now as ordinary geometry (#39672). One whose copies all went with it is not listed.
+    pub fn patterns_released_since(&self, before: &[SketchPattern]) -> Vec<String> {
+        let kept: std::collections::HashSet<_> = self.patterns.iter().map(|p| p.id.as_str()).collect();
+        let curves: std::collections::HashSet<_> = self.curves.iter().map(|c| c.id.as_str()).collect();
+        let points: std::collections::HashSet<_> = self.points.iter().map(|p| p.id.as_str()).collect();
+        let copies_stay = |pattern: &SketchPattern| {
+            pattern.instances.iter().any(|instance| {
+                instance.curves.iter().any(|id| curves.contains(id.as_str()))
+                    || instance.points.iter().any(|(_, copy)| points.contains(copy.as_str()))
+            })
+        };
+        before.iter().filter(|p| !kept.contains(p.id.as_str()) && copies_stay(p)).map(|p| p.id.clone()).collect()
+    }
+
     /// Deleting a seed, instance or relation breaks that pattern's association. Remaining
     /// geometry stays in the sketch, without stale metadata that could resurrect a deletion.
     pub fn prune_patterns(&mut self) {

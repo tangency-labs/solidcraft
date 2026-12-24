@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sketch.delete_pattern_released": "Deleted. The sketch pattern was released: its remaining copies are ordinary geometry now and no longer follow its quantity and spacing."
+  },
+  "ar": {
+    "sketch.delete_pattern_released": "تم الحذف. فُك ارتباط نمط الرسم: نسخه المتبقية أصبحت هندسة عادية ولم تعد تتبع عدده وتباعده."
+  },
+  "de": {
+    "sketch.delete_pattern_released": "Gelöscht. Das Skizzenmuster wurde aufgelöst: Die übrigen Kopien sind jetzt normale Geometrie und folgen seiner Anzahl und seinem Abstand nicht mehr."
+  },
+  "he": {
+    "sketch.delete_pattern_released": "נמחק. תבנית הסקיצה שוחררה: העותקים שנותרו הם כעת גאומטריה רגילה ואינם עוקבים עוד אחר הכמות והמרווח שלה."
+  },
+  "ja": {
+    "sketch.delete_pattern_released": "削除しました。スケッチパターンは解除されました。残りのコピーは通常のジオメトリになり、パターンの数量や間隔には従いません。"
+  },
+  "ko": {
+    "sketch.delete_pattern_released": "삭제했습니다. 스케치 패턴이 해제되었습니다. 남은 복사본은 이제 일반 형상이며 패턴의 수량과 간격을 더 이상 따르지 않습니다."
+  },
+  "vi": {
+    "sketch.delete_pattern_released": "Đã xóa. Mẫu phác thảo đã được giải phóng: các bản sao còn lại nay là hình học thường và không còn theo số lượng và khoảng cách của mẫu."
+  },
+  "zh": {
+    "sketch.delete_pattern_released": "已删除。草图阵列已解除：剩余的副本现在是普通几何图形，不再跟随阵列的数量和间距。"
+  }
+}
