@@ -324,6 +324,213 @@ fn cumulative_snap_moves_only_the_picked_occurrences_in_one_undo_step() {
     assert_eq!(origins(&h), [0., 40., 80.]);
 }
 
+/// Types `text` into the dialog's field `label` in place of what is there, then leaves it.
+fn type_free(h: &mut Harness, label: &str, text: &str) {
+    align_click(h, label);
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": text})).unwrap();
+    h.frames(2);
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    h.frames(3);
+}
+
+/// The plate and a 10 x 4 x 2 tab with its corner at the origin, as bodies.
+fn plate_and_tab() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2, "body_name": "Tab", "operation": "new_body"})).unwrap();
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.app.session.selection.clear();
+    h.app.start("solid.align");
+    h.frames(2);
+    h
+}
+
+fn pick_body_face(h: &mut Harness, input: usize, body: &str, at: Vec3) {
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let index = (0..st.body(body).unwrap().body.face_count())
+        .find(|i| st.body(body).unwrap().body.point_lies_on_face(*i, at, 1e-6).ok().flatten().is_some())
+        .unwrap_or_else(|| panic!("no face of {body} at {at:?}"));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = input;
+    d.pick(&h.app.session, Sel::Face { body: body.into(), index, point: at });
+}
+
+/// Where the dialog would put a box with these corners now.
+fn placed(h: &Harness, [min, max]: [Vec3; 2]) -> [Vec3; 2] {
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let m: Vec<f64> = serde_json::from_value(p["matrix"].clone()).unwrap();
+    let at = |p: Vec3| [0, 4, 8].map(|r| m[r] * p.x + m[r + 1] * p.y + m[r + 2] * p.z + m[r + 3]);
+    let (a, b) = (at(min), at(max));
+    [Vec3::from(std::array::from_fn::<f64, 3, _>(|i| a[i].min(b[i]))), Vec3::from(std::array::from_fn::<f64, 3, _>(|i| a[i].max(b[i])))]
+}
+
+fn assert_box([min, max]: [Vec3; 2], a: [f64; 3], b: [f64; 3]) {
+    assert!((min - Vec3::from(a)).length() < 1e-6 && (max - Vec3::from(b)).length() < 1e-6, "{min:?} {max:?}, not {a:?} {b:?}");
+}
+
+const PEG: [Vec3; 2] = [Vec3::new(96., 16., 0.), Vec3::new(104., 24., 6.)];
+const TAB: [Vec3; 2] = [Vec3::new(0., 0., 0.), Vec3::new(10., 4., 2.)];
+
+/// #39481: a kept axis leaves a slide and a turn along it. The part has handles and fields for
+/// these two alone, and OK is still one Move and one Undo.
+#[test]
+fn a_kept_axis_lets_the_part_slide_and_turn_along_it() {
+    let mut h = plate_and_peg();
+    let steps = h.app.session.undo.len();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 6.));
+    h.frames(3);
+    assert!(crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).is_none(), "nothing is kept yet");
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    assert_box(placed(&h, PEG), [41., 16., 0.], [49., 24., 6.]);
+    let triad = |h: &Harness| crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap());
+    let t = triad(&h).unwrap();
+    assert_eq!((t.axes, t.rings), ([false, false, true], [false, false, true]));
+    for (field, shown) in [("U", false), ("V", false), ("W", true), ("Turn about U", false), ("Turn about V", false), ("Turn about W", true)] {
+        assert_eq!(crate::scenario::handle_at(&format!("dialog:{field}")).is_some(), shown, "{field}");
+    }
+    type_free(&mut h, "W", "4");
+    assert_box(placed(&h, PEG), [41., 16., 4.], [49., 24., 10.]);
+    type_free(&mut h, "Turn about W", "90");
+    assert_box(placed(&h, PEG), [41., 16., 4.], [49., 24., 10.]);
+    // A number that loses the match's accuracy is refused, and OK with it.
+    type_free(&mut h, "W", "1e300 * 1e300");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    undo_key(&mut h, "Z");
+    // A pick for the next match takes the handles away: they would cover the faces.
+    pick_edge(&mut h, 1, Vec3::new(104., 20., 0.));
+    h.frames(3);
+    assert!(triad(&h).is_none());
+    undo_match_picks(&mut h);
+    align_click(&mut h, "ok");
+    h.settle();
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    assert_box(bounds_of(&h, "Peg"), [41., 16., 4.], [49., 24., 10.]);
+}
+
+/// Take the picks for the next match out again.
+fn undo_match_picks(h: &mut Harness) {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items.clear();
+    d.inputs[2].items.clear();
+    d.active = 1;
+    h.frames(3);
+}
+
+/// The next match starts where the part is: a slide it does not touch stays.
+#[test]
+fn a_slide_stays_when_the_next_match_leaves_it_free() {
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 2., 0.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    assert_box(placed(&h, TAB), [0., 0., 10.], [10., 4., 12.]);
+    type_free(&mut h, "U", "20");
+    assert_box(placed(&h, TAB), [20., 0., 10.], [30., 4., 12.]);
+    type_free(&mut h, "Turn about W", "90");
+    assert_box(placed(&h, TAB), [23., -3., 10.], [27., 7., 12.]);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), [20., 0., 10.], [30., 4., 12.]);
+    // The back faces flush: the same way, so the seating pair is flipped.
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 4., 1.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 40., 5.));
+    align_click(&mut h, "Flip");
+    assert_box(placed(&h, TAB), [20., 36., 10.], [30., 40., 12.]);
+    align_click(&mut h, "action:keep_match");
+    let t = crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((t.axes, t.rotate), ([true, false, false], false));
+    assert!(crate::scenario::handle_at("dialog:U:V").is_none(), "one way to flip is left");
+    align_click(&mut h, "ok");
+    h.settle();
+    assert_box(bounds_of(&h, "Tab"), [20., 36., 10.], [30., 40., 12.]);
+}
+
+/// Flip about U and Flip about V leave a part in different places, each from where it is now.
+#[test]
+fn a_part_turns_over_about_u_or_v() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    let part = h.app.run("component.create", json!({"name": "Tab", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2, "operation": "new_body"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    click(&mut h, &format!("row:occurrence:{part}"));
+    pick_face(&mut h, 2, Vec3::new(30., 20., 10.));
+    align_click(&mut h, "Flip");
+    align_click(&mut h, "action:keep_match");
+    let start = ([0., 0., 10.], [10., 4., 12.]);
+    assert_box(placed(&h, TAB), start.0, start.1);
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), [0., -4., 8.], [10., 0., 10.]);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), start.0, start.1);
+    align_click(&mut h, "Flip about:V");
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), [-10., 0., 8.], [0., 4., 10.]);
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), start.0, start.1);
+    // From where the part is now: slid and turned first.
+    type_free(&mut h, "U", "20");
+    type_free(&mut h, "Turn about W", "90");
+    assert_box(placed(&h, TAB), [16., 0., 10.], [20., 10., 12.]);
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), [20., 0., 8.], [24., 10., 10.]);
+}
+
+/// Undo goes back through a drag, a typed value, a flip and the match, one by one, and reaches the
+/// design only after them. All that is typed into a field in one go is one step.
+#[test]
+fn undo_takes_back_drags_values_and_flips_between_matches_one_by_one() {
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 2., 0.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 20., 10.));
+    let design = h.app.session.undo.len();
+    align_click(&mut h, "action:keep_match");
+    let mut seen = vec![placed(&h, TAB)];
+    h.settle();
+    let from = h.at(&json!({"handle": "move_x"})).unwrap();
+    let to = [from[0] + 60., from[1] + 10.];
+    h.step(&json!({"drag": [from, to]})).unwrap();
+    h.frames(3);
+    let dragged = placed(&h, TAB);
+    let by = dragged[0] - seen[0][0];
+    assert!(by.x.abs() > 1. && by.y.abs() < 1e-9 && by.z.abs() < 1e-9, "the arrow slides along U alone: {by:?}");
+    seen.push(dragged);
+    type_free(&mut h, "V", "12.5");
+    seen.push(placed(&h, TAB));
+    type_free(&mut h, "Turn about W", "30");
+    seen.push(placed(&h, TAB));
+    align_click(&mut h, "action:flip_kept");
+    let last = placed(&h, TAB);
+    for want in seen.iter().rev() {
+        undo_key(&mut h, "Z");
+        let [min, max] = placed(&h, TAB);
+        assert_box([min, max], want[0].into(), want[1].into());
+    }
+    assert_eq!(h.app.session.undo.len(), design);
+    for _ in 0..seen.len() {
+        undo_key(&mut h, "Y");
+    }
+    let [min, max] = placed(&h, TAB);
+    assert_box([min, max], last[0].into(), last[1].into());
+    for _ in 0..seen.len() {
+        undo_key(&mut h, "Z");
+    }
+    undo_key(&mut h, "Z");
+    assert_eq!(h.app.session.undo.len(), design, "Keep match goes back in the dialog");
+    assert!(h.app.dialog.as_ref().unwrap().align_matches.as_deref().unwrap().is_empty());
+}
+
 /// A 60 x 40 x 10 plate with a hole of radius 4 through it at (45, 20), and a peg of the hole's
 /// size, 6 tall, standing on XY at (100, 20).
 fn plate_and_peg() -> Harness {

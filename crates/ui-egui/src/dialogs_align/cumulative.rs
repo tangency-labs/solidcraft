@@ -3,12 +3,15 @@
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{self, Dialog, Kind, sels};
+use crate::gizmo::{self, Change, Triad};
 use crate::tool_form::Field;
 use cad_geom::plane_geom::PlaneGeom as _;
-use cad_geom::rigid_match::{Placement, Reference, fit};
+use cad_geom::rigid_match::{Free, Placement, Reference, fit, fit_from, holds};
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Mat;
+use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::kernel::{self, FaceSurface};
 
 #[derive(Clone, Debug)]
@@ -20,7 +23,34 @@ struct Moving {
 #[derive(Clone, Debug)]
 struct Match {
     pair: (Reference, Reference),
+    /// Where this match put the part, and what it leaves free from there.
     pose: Placement,
+    free: Free,
+    /// How far the part has gone on since, along and about U, V and W: the dialog's fields.
+    slide: [String; 3],
+    turn: [String; 3],
+}
+
+impl Match {
+    fn numbers(&self, app: &SolveApp) -> Result<[[f64; 3]; 2], String> {
+        let mut to = [[0.; 3]; 2];
+        for (value, (text, free)) in to[0].iter_mut().zip(self.slide.iter().zip(self.free.slides)) {
+            if free {
+                *value = crate::dialogs_move::len(app, text)?;
+            }
+        }
+        for (value, (text, free)) in to[1].iter_mut().zip(self.turn.iter().zip(self.free.turns)) {
+            if free {
+                *value = crate::dialogs_move::ang(app, text)?;
+            }
+        }
+        Ok(to)
+    }
+}
+
+/// The two ways to turn a part over are both open: it turns freely about the one matched direction.
+fn turns_over(pairs: &[(Reference, Reference)], pose: &Placement) -> bool {
+    pose.turns == 1 && pairs.iter().filter(|(a, _)| !matches!(a, Reference::Point(_))).count() == 1
 }
 
 #[derive(Clone, Debug, Default)]
@@ -30,6 +60,10 @@ pub(crate) struct Draft {
     revision: u64,
     flip: bool,
     frame_axis: usize,
+    /// Flip match turns the part over about U (0) or V (1).
+    about: usize,
+    /// The slides and turns, as numbers and as text, when the drag on a handle began.
+    drag: Option<([[f64; 3]; 2], [String; 3])>,
 }
 
 pub(crate) fn picking_frame(d: &Dialog) -> bool {
@@ -52,19 +86,26 @@ fn frame_path(app: &SolveApp, sel: &Sel) -> Option<Vec<u64>> {
     }
 }
 
+fn frame_world(app: &SolveApp, sel: &Sel) -> Option<Mat> {
+    let s = &app.session;
+    match sel {
+        Sel::Occurrence { path } => Some(s.occurrence_placement(path).ok()?.world),
+        Sel::JointOrigin { name } => {
+            let named = s.doc.assembly.origins.iter().find(|o| o.name == *name)?;
+            s.placed_document().origin_world(&s.model.state(), &named.origin).ok()
+        }
+        _ => None,
+    }
+}
+
+const fn xyz([x, y, z, _]: [f64; 4]) -> [f64; 3] {
+    [x, y, z]
+}
+
 // A frame contributes only the constraint picked on its other side. The
 // remaining axes are free for subsequent matches. Two frames meet at the origin.
 fn frame_reference(app: &SolveApp, sel: &Sel, other: Option<Reference>, axis: usize) -> Option<Reference> {
-    let s = &app.session;
-    let world = match sel {
-        Sel::Occurrence { path } => s.occurrence_placement(path).ok()?.world,
-        Sel::JointOrigin { name } => {
-            let named = s.doc.assembly.origins.iter().find(|o| o.name == *name)?;
-            s.placed_document().origin_world(&s.model.state(), &named.origin).ok()?
-        }
-        _ => return None,
-    };
-    let xyz = |[x, y, z, _]: [f64; 4]| [x, y, z];
+    let world = frame_world(app, sel)?;
     let origin = xyz(world[3]);
     let normal = xyz(world[*[2, 0, 1].get(axis)?]);
     Some(match other {
@@ -191,9 +232,11 @@ fn reference(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Reference> {
         }
         Sel::Edge { body, index, .. } | Sel::Face { body, index, .. } => {
             let st = crate::open_meshing::session_world(s);
-            let b = &st.body(body)?.body;
+            let owner = st.body(body)?;
+            let b = &owner.body;
+            let middle = matches!(sel, Sel::Face { .. }).then(|| solidcraft_engine::doc::face_anchor::face_centroid(owner, &[*index])).flatten();
             kernel::guard("Align reference", || {
-                let line = |p: cad_values::Vec3, v| Reference::Line(p.into(), solidcraft_engine::doc::construct::canonical_dir(v).into());
+                let line = |p: Vec3, v| Reference::Line(p.into(), solidcraft_engine::doc::construct::canonical_dir(v).into());
                 Ok(if matches!(sel, Sel::Edge { .. }) {
                     b.edge_line(*index)
                         .map(|e| line(e.start, e.direction))
@@ -211,6 +254,8 @@ fn reference(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Reference> {
             })
             .ok()
             .flatten()
+            // A face turns about its middle, not about the point its surface happens to be kept with.
+            .map(|r| middle.map_or(r, |middle| r.through(middle.into())))
         }
         _ => crate::dialogs_move::sel_point(app, d, Some(sel)).map(|p| Reference::Point(p.into())),
     }
@@ -233,6 +278,28 @@ const LEAN_MM: f64 = 1e-3;
 impl Draft {
     pub(crate) fn is_empty(&self) -> bool {
         self.kept.is_empty()
+    }
+
+    pub(crate) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Where the kept matches and the motion since the last one put the part.
+    fn current(&self, app: &SolveApp) -> Result<Option<Mat>, String> {
+        let Some(last) = self.kept.last() else { return Ok(None) };
+        let [slide, turn] = last.numbers(app)?;
+        let pairs: Vec<_> = self.kept.iter().map(|m| m.pair).collect();
+        let lean = self.moving.as_ref().map_or(0., |m| m.lean(app));
+        last.free
+            .moved(&last.pose.matrix, slide, turn)
+            .filter(|pose| holds(pose, &pairs, TOLERANCE_MM, lean))
+            .map(Some)
+            .ok_or_else(|| tr!("align.breaks_match").to_owned())
+    }
+
+    /// The last match, when its free motions can be used: nothing is picked for the next one.
+    fn at_rest(&self, app: &SolveApp, d: &Dialog) -> Option<&Match> {
+        self.kept.last().filter(|_| d.editing.is_none() && sels(d, 1).is_empty() && sels(d, 2).is_empty() && !self.stale(app))
     }
 
     fn stale(&self, app: &SolveApp) -> bool {
@@ -263,8 +330,16 @@ impl Draft {
         }
         let mut pairs: Vec<_> = self.kept.iter().map(|m| m.pair).collect();
         pairs.push((from, to));
+        // The part's own X and Y give U: those of a picked frame or a component, else the model's.
+        let own = if is_frame(a) {
+            frame_world(app, a)
+        } else {
+            objects.paths.first().and_then(|p| frame_world(app, &Sel::Occurrence { path: p.clone() }))
+        }
+        .unwrap_or(solidcraft_engine::doc::IDENTITY);
+        let start = self.current(app)?.unwrap_or(solidcraft_engine::doc::IDENTITY);
         let lean = objects.lean(app);
-        let pose = fit(&pairs, TOLERANCE_MM, lean).ok_or_else(|| {
+        let (pose, free) = fit_from(&start, &pairs, [xyz(own[0]), xyz(own[1])], TOLERANCE_MM, lean).ok_or_else(|| {
             // Find the earliest prefix the new pair contradicts. Each accepted
             // match removes a freedom, so at most six prefixes are possible.
             let mut prefix = vec![(from, to)];
@@ -280,11 +355,14 @@ impl Draft {
         if self.kept.last().is_some_and(|m| (m.pose.turns, m.pose.slides) == (pose.turns, pose.slides)) {
             return Err(tr!("align.redundant").to_owned());
         }
-        Ok((objects, Match { pair: (from, to), pose }))
+        let zero = |text: String| std::array::from_fn(|_| text.clone());
+        let slide = zero(crate::length_input::model(&app.session.doc, 0.));
+        Ok((objects, Match { pair: (from, to), pose, free, slide, turn: zero(crate::dialogs_move::deg(0.)) }))
     }
 
     // Rebuild every affected prefix so Undo restores the inverted direction.
-    // Refuse the entire change if even one later match would break.
+    // Refuse the entire change if even one later match would break. The part turns over where it
+    // is: about U or V while it still turns freely, else the one way the other matches leave.
     fn reversed(&self, app: &SolveApp, index: usize) -> Option<Vec<Match>> {
         let lean = self.moving.as_ref()?.lean(app);
         let mut kept = self.kept.clone();
@@ -296,8 +374,23 @@ impl Draft {
         let mut pairs = Vec::new();
         for (i, m) in kept.iter_mut().enumerate() {
             pairs.push(m.pair);
-            if i >= index {
-                m.pose = fit(&pairs, TOLERANCE_MM, lean)?;
+            if i < index {
+                continue;
+            }
+            if turns_over(&pairs, &m.pose) {
+                m.pose.matrix = m.free.turned_over(&m.pose.matrix, self.about)?;
+                // Turned over, the part has gone round W the other way.
+                let [.., angle] = m.numbers(app).ok()?[1];
+                if angle != 0.
+                    && let Some(text) = m.turn.last_mut()
+                {
+                    *text = crate::dialogs_move::deg(-angle);
+                }
+            } else {
+                m.pose = fit_from(&m.pose.matrix, &pairs, [[1., 0., 0.], [0., 1., 0.]], TOLERANCE_MM, lean)?.0;
+            }
+            if !holds(&m.pose.matrix, &pairs, TOLERANCE_MM, lean) {
+                return None;
             }
         }
         Some(kept)
@@ -307,7 +400,7 @@ impl Draft {
         if self.stale(app) {
             return Err(tr!("align.changed").to_owned());
         }
-        let retained = self.moving.clone().zip(self.kept.last().map(|m| m.pose.matrix));
+        let retained = self.moving.clone().zip(self.current(app)?);
         if sels(d, 1).is_empty()
             && sels(d, 2).is_empty()
             && let Some(last) = retained
@@ -382,11 +475,121 @@ fn change(d: &mut Dialog, revision: u64, next: Option<(Moving, Match)>, clear: b
     reset_picks(d);
 }
 
-pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+const LETTERS: [&str; 3] = ["U", "V", "W"];
+
+/// Handles for what the kept matches leave free, while nothing is picked for the next one: they
+/// would cover the faces to pick.
+pub(crate) fn triad(app: &SolveApp, d: &Dialog) -> Option<Triad> {
+    let m = d.align_matches.as_deref()?.at_rest(app, d)?;
+    let [slide, _] = m.numbers(app).ok()?;
+    let (translate, rotate) = (m.free.slides.contains(&true), m.free.turns.contains(&true));
+    (translate || rotate).then(|| Triad {
+        center: Vec3::from(m.free.centre) + Vec3::from(m.free.shift(slide)),
+        translate,
+        rotate,
+        frame: m.free.frame.map(Vec3::from),
+        axes: m.free.slides,
+        rings: m.free.turns,
+    })
+}
+
+/// Draw the handles with their letters and carry a drag on them into the fields.
+pub(crate) fn handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &crate::viewport::Proj, d: &mut Dialog, step: f64) {
+    let Some(t) = triad(app, d) else { return };
+    if let Some(g) = gizmo::show(ui, painter, proj, egui::Id::unique("sc_align_triad"), &t, step) {
+        drag(app, d, g, step);
+    }
+    let Some(t) = triad(app, d) else { return };
+    let (Some(centre), Some(mm)) = (proj.to_screen(t.center), gizmo::mm_per_px(proj, t.center)) else { return };
+    let tk = solidcraft_theme::Tokens::get();
+    for ((axis, letter), arrow) in t.frame.into_iter().zip(LETTERS).zip(t.axes) {
+        // An axis without an arrow gets a thin line, so that Flip about and the angles say where
+        // it runs.
+        let reach = if arrow { 1.14 } else { 0.62 };
+        let Some(end) = proj.to_screen(t.center + axis * (reach * gizmo::LEN_PX * mm)) else { continue };
+        if !arrow {
+            painter.line_segment([centre, centre.lerp(end, 0.8)], egui::Stroke::new(1.0, tk.text_dim));
+        }
+        painter.text(end, egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(tk.font_label), tk.text);
+    }
+}
+
+fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, step: f64) {
+    let Some(draft) = d.align_matches.as_deref_mut() else { return };
+    let Some(m) = draft.kept.last_mut() else { return };
+    if g.started || draft.drag.is_none() {
+        let Ok(numbers) = m.numbers(app) else { return };
+        draft.drag = Some((numbers, m.slide.clone()));
+    }
+    let Some(([slide, turn], texts)) = &draft.drag else { return };
+    match g.change {
+        Change::Translate(by) => {
+            for (i, text) in m.slide.iter_mut().enumerate() {
+                let (Some(axis), Some(from), Some(was)) = (m.free.frame.get(i), slide.get(i), texts.get(i)) else { continue };
+                let along = by.dot(Vec3::from(*axis));
+                if m.free.slides.get(i) != Some(&true) || !crate::canvas::handle_moves_axis(g.handle, i) || along == 0. {
+                    text.clone_from(was);
+                } else if crate::tool_modifiers::manipulator_free() {
+                    *text = crate::length_input::model(&app.session.doc, from + along);
+                } else {
+                    *text = crate::canvas::format_len_triad_drag(&app.session.doc, from + along, step, app.preferences.length_decimals);
+                }
+            }
+        }
+        Change::Rotate { axis, angle } => {
+            if let Some(turned) = m.free.turned(*turn, axis, angle) {
+                for ((text, to), from) in m.turn.iter_mut().zip(turned).zip(turn) {
+                    if to != *from || angle == 0. {
+                        *text = crate::dialogs_move::deg(gizmo::within_turn(to));
+                    }
+                }
+            }
+        }
+    }
+    if g.done {
+        draft.drag = None;
+    }
+}
+
+/// The fields for the free slides and turns: 0 is where the last match put the part.
+fn motion_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    const FIELDS: [[&str; 3]; 2] = [["slide_u", "slide_v", "slide_w"], ["turn_u", "turn_v", "turn_w"]];
+    let Some(m) = d.align_matches.as_deref().and_then(|draft| draft.at_rest(app, d)) else { return false };
+    let (mut slide, mut turn, free) = (m.slide.clone(), m.turn.clone(), m.free);
+    let mut enter = false;
+    let mut typed = None;
+    for (id, ((letter, free), text)) in FIELDS[0].into_iter().zip(LETTERS.into_iter().zip(free.slides).zip(&mut slide)) {
+        let before = text.clone();
+        enter |= free && render(host, [Field::expr(id, letter, text, "")]);
+        if *text != before {
+            typed = Some(id);
+        }
+    }
+    for (id, ((letter, free), text)) in FIELDS[1].into_iter().zip(LETTERS.into_iter().zip(free.turns).zip(&mut turn)) {
+        let before = text.clone();
+        let label = tr!("align.turn_about", axis = letter);
+        enter |= free && render(host, [Field::expr(id, &label, text, "")]);
+        if *text != before {
+            typed = Some(id);
+        }
+    }
+    if let Some(field) = typed {
+        crate::dialog_drag_undo::before_typing(d, field);
+        if let Some(m) = d.align_matches.as_deref_mut().and_then(|draft| draft.kept.last_mut()) {
+            (m.slide, m.turn) = (slide, turn);
+        }
+    }
+    enter
+}
+
+/// Cumulative snap's rows. `None` while it is off: the dialog is the ordinary Align. Else whether
+/// Enter was pressed in one of its fields.
+pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> Option<bool> {
     // A match is one From/To pair. An editor or a dialog with extra pick slots owns its own inputs.
     if d.editing.is_some() || d.inputs.len() != 3 {
-        return false;
+        return None;
     }
+    let mut enter = false;
     let mut enabled = d.align_matches.is_some();
     if let Some(draft) = d.align_matches.as_deref().filter(|s| !s.kept.is_empty()) {
         // Once locked, use the toggle's space to show what the next pick must preserve.
@@ -409,7 +612,10 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
             reset_picks(d);
         }
     }
-    let Some(draft) = d.align_matches.as_deref() else { return false };
+    if d.align_matches.is_some() {
+        enter = motion_rows(app, d, host);
+    }
+    let draft = d.align_matches.as_deref()?;
     let kept = !draft.kept.is_empty();
     let stale = draft.stale(app);
     let has_from = d.inputs.get(1).is_some_and(|i| !i.items.is_empty());
@@ -437,6 +643,11 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
             (draft.frame_axis, draft.flip) = (axis, flip);
         }
     } else if kept && !has_from && !has_to && !stale {
+        let mut about = draft.about;
+        let pairs: Vec<_> = draft.kept.iter().map(|m| m.pair).collect();
+        if draft.kept.last().is_some_and(|m| turns_over(&pairs, &m.pose)) {
+            render(host, [Field::segments("flip_about", tr!("align.flip_about"), &mut about, &["U", "V"], &[])]);
+        }
         let mut replacement = None;
         for (i, m) in draft.kept.iter().enumerate() {
             if matches!(m.pair.0, Reference::Point(_)) {
@@ -457,8 +668,12 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
                 draft.kept = kept;
             }
         }
+        if let Some(draft) = d.align_matches.as_deref_mut() {
+            draft.about = about;
+        }
     }
-    let Some(draft) = d.align_matches.as_deref() else { return false };
+    let draft = d.align_matches.as_deref()?;
+    let motion = draft.current(app);
     let candidate = (!stale && full).then(|| draft.candidate(app, d));
     let next = match candidate {
         Some(Ok(next)) => Some(next),
@@ -470,6 +685,8 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     };
     if stale {
         render(host, [Field::warning("stale", tr!("align.changed"))]);
+    } else if let (Err(message), false) = (motion, full) {
+        render(host, [Field::warning("motion_error", &message)]);
     } else if let Some(m) = next.as_ref().map(|(_, m)| m).or_else(|| draft.kept.last()) {
         let text = if m.pose.slides == 0 && m.pose.turns == 0 {
             tr!("align.locked").to_owned()
@@ -495,5 +712,5 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         crate::dialog_drag_undo::before_change(d);
         change(d, app.session.revision, if add { next } else { None }, clear);
     }
-    true
+    Some(enter)
 }

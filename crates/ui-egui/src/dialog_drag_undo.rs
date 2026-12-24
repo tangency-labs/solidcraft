@@ -86,6 +86,8 @@ pub(crate) struct DragUndo {
     clicked: Option<Values>,
     /// Something was picked into the dialog since the last press ([`DragUndo::picked`]).
     picked: bool,
+    /// The field typed into since the last press or step: its keystrokes are one step.
+    typed: Option<&'static str>,
     undo: Vec<Values>,
     redo: Vec<Values>,
 }
@@ -99,6 +101,7 @@ impl DragUndo {
         self.dragged = false;
         self.clicked = None;
         self.picked = false;
+        self.typed = None;
     }
 
     /// Something is picked into the dialog's inputs (a click in the view, the Browser or the
@@ -114,6 +117,7 @@ impl DragUndo {
         }
         self.undo.push(before);
         self.redo.clear();
+        self.typed = None;
     }
 }
 
@@ -172,6 +176,7 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
         track.pressed = Some(before);
         track.dragged = false;
         track.picked = false;
+        track.typed = None;
         return;
     }
     let track = &mut d.drag_undo;
@@ -202,6 +207,15 @@ pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json:
 pub(crate) fn before_change(d: &mut Dialog) {
     let values = Values::of(d);
     keep_now(d, values);
+}
+
+/// A value of the kept matches is about to change by typing or stepping in the dialog's `field`:
+/// all that is typed there in one go is one step.
+pub(crate) fn before_typing(d: &mut Dialog, field: &'static str) {
+    if d.drag_undo.typed != Some(field) {
+        before_change(d);
+        d.drag_undo.typed = Some(field);
+    }
 }
 
 fn keep_now(d: &mut Dialog, before: Values) {
@@ -262,6 +276,7 @@ fn step(app: &mut SolveApp, back: bool) -> bool {
     if track.pressed.is_some() {
         return false;
     }
+    track.typed = None;
     let from = if back { &mut track.undo } else { &mut track.redo };
     let Some(values) = from.pop() else { return false };
     let now = values.swap(d);

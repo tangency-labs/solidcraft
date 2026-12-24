@@ -346,7 +346,9 @@ pub(crate) fn drawn_as_layer(app: &SolveApp) -> bool {
 
 /// Whether the triad is being dragged in a Move dialog (`drag` keeps the values it began from).
 pub(crate) fn dragging(app: &SolveApp) -> bool {
-    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && d.extra.contains_key("drag0"))
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, Kind::Move { .. }) && d.extra.contains_key("drag0") || d.align_matches.as_deref().is_some_and(|draft| draft.dragging())
+    })
 }
 
 /// The current type's own move, when its picks and values make one.
@@ -1404,13 +1406,13 @@ fn length(app: &SolveApp, v: f64) -> String {
     crate::length_input::model(&app.session.doc, (v * 1e6).round() / 1e6 + 0.0)
 }
 
-fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
+pub(crate) fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
     crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Length)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
-fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
+pub(crate) fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
     crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })

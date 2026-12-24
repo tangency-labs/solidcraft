@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "align.breaks_match": "لا يمكن للجزء أن يتحرك بهذا القدر مع الحفاظ على المطابقات. أدخل قيمة أصغر.",
+    "align.flip_about": "القلب حول",
+    "align.turn_about": "الدوران حول {axis}"
+  },
+  "de": {
+    "align.breaks_match": "So weit kann sich das Teil nicht bewegen, ohne die Zuordnungen zu verlieren. Geben Sie einen kleineren Wert ein.",
+    "align.flip_about": "Umdrehen um",
+    "align.turn_about": "Drehung um {axis}"
+  },
+  "en": {
+    "align.breaks_match": "The part can't move this far and keep its matches. Enter a smaller value.",
+    "align.flip_about": "Flip about",
+    "align.turn_about": "Turn about {axis}"
+  },
+  "he": {
+    "align.breaks_match": "החלק לא יכול לזוז כל כך רחוק ולשמור על ההתאמות. יש להזין ערך קטן יותר.",
+    "align.flip_about": "היפוך סביב",
+    "align.turn_about": "סיבוב סביב {axis}"
+  },
+  "ja": {
+    "align.breaks_match": "対応を保ったまま部品をここまで動かすことはできません。小さい値を入力してください。",
+    "align.flip_about": "反転軸",
+    "align.turn_about": "{axis} 軸まわりの回転"
+  },
+  "ko": {
+    "align.breaks_match": "일치를 유지한 채로 부품을 이만큼 움직일 수 없습니다. 더 작은 값을 입력하세요.",
+    "align.flip_about": "뒤집기 축",
+    "align.turn_about": "{axis} 축 회전"
+  },
+  "vi": {
+    "align.breaks_match": "Chi tiết không thể di chuyển xa đến vậy mà vẫn giữ các cặp. Hãy nhập giá trị nhỏ hơn.",
+    "align.flip_about": "Lật quanh",
+    "align.turn_about": "Xoay quanh {axis}"
+  },
+  "zh": {
+    "align.breaks_match": "零件无法在保持匹配的同时移动这么远。请输入较小的值。",
+    "align.flip_about": "翻转轴",
+    "align.turn_about": "绕 {axis} 旋转"
+  }
+}
