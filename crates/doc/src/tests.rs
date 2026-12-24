@@ -6012,7 +6012,7 @@ fn reconstructed_mesh_roles_keep_the_versioned_binary_identity() {
         (Analytic, "2b85ddcdb826582a9d392dd981499209eb69c06ae3f6ebacaca0c02a4e29a278"),
         (Faceted, "3cbe2d7ca4e75f8b65845f9d84844cfe94e5236c8235692f6badf053aa649856"),
     ] {
-        let traced = crate::lineage::reconstructed_tool(body.clone(), &positions, &[[0, 1, 2]], 0.01, kind, &[0, 1, 2, 3, 4, 5].map(Some));
+        let traced = crate::lineage::reconstructed_tool(body.clone(), &positions, &[[0, 1, 2]], 0.01, kind, &[0, 1, 2, 3, 4, 5].map(|n| vec![n]));
         let lineage = traced.lineage.unwrap();
         let crate::lineage::Operand::Made(roles) = lineage.operands[0].as_ref() else { panic!("made faces") };
         assert_eq!(roles.len(), 6);

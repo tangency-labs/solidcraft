@@ -111,11 +111,14 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// Whether analytic reconstruction was certified or the source facets were retained.
     pub kind: ReconstructionKind,
-    /// The face each number of [`FACE_ORDER_VERSION`]'s order names, by number, where the sides of
-    /// a fold were joined into one face: every face keeps the number it has without the join, so
-    /// `None` stands for a side that is gone, and a joined face may have several. Without a join
-    /// (`None` for the whole) the faces are numbered by their places in the body's record.
-    pub face_numbers: Option<Vec<Option<FaceId>>>,
+    /// The faces with their numbers, where those are not their places in the body's record (`None`):
+    /// where the sides of a fold were joined into one face, or parts of the mesh were united. The
+    /// numbers are those of the mesh's facets without either, in [`FACE_ORDER_VERSION`]'s order. A
+    /// face may have several, and pieces of one facet share its number; a facet that is gone has
+    /// no face.
+    pub face_numbers: Option<Vec<(FaceId, u32)>>,
+    /// The representation whose faces the numbers count: `kind`, but the facets for united parts.
+    pub numbered: ReconstructionKind,
     /// Parts of the mesh may still run through each other in `body`: they share material and
     /// could not be united, or were too many triangles to tell. Its volume may count the shared
     /// material twice.
@@ -201,20 +204,14 @@ pub fn reconstruct_with_diagnostics(
             body,
             kind: ReconstructionKind::Analytic,
             face_numbers: None,
+            numbered: ReconstructionKind::Analytic,
             overlapping: false,
         });
     }
     // The fitted solids above hold the source's volume or are unions; only the source's own
     // facets keep parts that run through each other apart.
     let overlapping = match overlap::resolve(k, &mesh, tolerance)? {
-        overlap::Shells::United(body, kind) => {
-            return Ok(MeshReconstruction {
-                body: *body,
-                kind,
-                face_numbers: None,
-                overlapping: false,
-            });
-        }
+        overlap::Shells::United(made) => return Ok(*made),
         overlap::Shells::Apart => false,
         overlap::Shells::Overlapping => true,
     };
@@ -222,23 +219,6 @@ pub fn reconstruct_with_diagnostics(
         overlapping,
         ..faceted::build(k, &mesh)?
     })
-}
-
-/// One solid of a mesh of several, fitted as a mesh of its own: analytic, or its own facets.
-fn fit(
-    k: &mut Kernel,
-    mesh: &TriMesh,
-    tolerance: f64,
-) -> std::result::Result<MeshReconstruction, ReconstructionError> {
-    match analytic(k, mesh, tolerance)? {
-        Some(body) => Ok(MeshReconstruction {
-            body,
-            kind: ReconstructionKind::Analytic,
-            face_numbers: None,
-            overlapping: false,
-        }),
-        None => faceted::build(k, mesh),
-    }
 }
 
 /// The certified planes and cylinders of a welded, closed mesh; `None` when no certificate

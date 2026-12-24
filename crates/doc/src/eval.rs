@@ -36329,7 +36329,7 @@ fn reconstruct_mesh(
     _: &[Vec3],
     _: &[[u32; 3]],
     _: f64,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, Vec<Option<u32>>, bool)> {
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, Vec<Vec<u32>>, bool)> {
     Err(DocError::Invalid("Convert Mesh's Standard method is not available in this build; the Reconstruct method is".into()))
 }
 
@@ -36338,10 +36338,10 @@ fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     tolerance: f64,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, Vec<Option<u32>>, bool)> {
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, Vec<Vec<u32>>, bool)> {
     let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
-    Ok((converted_body(result.body)?, result.kind, result.face_numbers, result.overlapping))
+    Ok((converted_body(result.body)?, result.numbered, result.face_numbers, result.overlapping))
 }
 
 /// The body of the record Convert Mesh built: checked as the kernel checks a record it built,

@@ -888,27 +888,22 @@ pub(crate) fn part_role(origins: &[FaceOrigin], part: &str) -> Option<String> {
 /// kind (0 analytic, 1 faceted), the producer's u32 face-order version, tolerance bits, u64 vertex
 /// count, xyz f64 bit patterns, u64 triangle count, then each triangle's u32 indices.
 /// The producer versions face ordering; bump this domain when the input encoding changes.
-/// `numbers` is the face each number names (`MeshReconstruction::face_numbers`): a face answers
-/// to all of its numbers, the lowest being its name.
+/// `kind` and `numbers` are `MeshReconstruction::numbered` and `face_numbers`: a face answers to
+/// all of its numbers, the lowest being its name.
 pub(crate) fn reconstructed_tool(
     body: Body,
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     tolerance: f64,
     kind: ReconstructionKind,
-    numbers: &[Option<u32>],
+    numbers: &[Vec<u32>],
 ) -> Traced {
     let kind = match kind {
         ReconstructionKind::Analytic => 0,
         ReconstructionKind::Faceted => 1,
     };
     let digest = mesh_digest(b"solidcraft-mesh-reconstruction-v6", FACE_ORDER_VERSION, kind, positions, triangles, tolerance);
-    let mut roles = vec![Vec::new(); body.face_count()];
-    for (number, face) in numbers.iter().enumerate() {
-        if let Some(names) = face.and_then(|face| roles.get_mut(face as usize)) {
-            names.push(format!("mesh:{digest}:face:{number}"));
-        }
-    }
+    let roles = numbers.iter().map(|numbers| numbers.iter().map(|number| format!("mesh:{digest}:face:{number}")).collect()).collect();
     Traced::made(body, Some(roles))
 }
 

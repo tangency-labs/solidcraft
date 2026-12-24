@@ -25,12 +25,15 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
-    /// The face of `body` each number names, by number. A face's number is its place in `body`
-    /// in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were joined into one
-    /// face: the faces keep the numbers they have without the join, so `None` stands for a side
-    /// that is gone, and a joined face may have several numbers. Applications name faces by these
-    /// numbers.
-    pub face_numbers: Vec<Option<u32>>,
+    /// The numbers of each face of `body`, by which applications name it. A face's number is its
+    /// place in `body` in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were
+    /// joined into one face or parts of the mesh were united: there the faces have the numbers of
+    /// the mesh's facets without either. A face made of several facets has all their numbers,
+    /// pieces of one facet share its number, and the number of a facet that is gone is on no face.
+    /// A curved face fitted to a united part has a number past the facets'.
+    pub face_numbers: Vec<Vec<u32>>,
+    /// The representation whose faces the numbers count: `kind`, but the facets for united parts.
+    pub numbered: ReconstructionKind,
     /// Parts of the mesh may still run through each other in `body`, their shared volume
     /// counted twice.
     pub overlapping: bool,
@@ -83,21 +86,29 @@ pub fn reconstruct_mesh(
             Ok(body) => Ok(Ok(body)),
         }
     })??;
-    let (kind, overlapping) = (body.kind, body.overlapping);
+    let (kind, numbered, overlapping) = (body.kind, body.numbered, body.overlapping);
     let kept = body.face_numbers;
     let (body, order) = Body::new(body.body).to_record()?;
     let face_numbers = if let Some(kept) = kept {
         let places = order.record_faces();
-        kept.into_iter()
-            .map(|face| face.and_then(|face| places.get(&face).copied()))
-            .collect()
+        let mut numbers = vec![Vec::new(); body.faces.len()];
+        for (face, number) in kept {
+            if let Some(list) = places
+                .get(&face)
+                .and_then(|&place| numbers.get_mut(place as usize))
+            {
+                list.push(number);
+            }
+        }
+        numbers
     } else {
-        (0..).take(body.faces.len()).map(Some).collect()
+        (0..).take(body.faces.len()).map(|n| vec![n]).collect()
     };
     Ok(MeshReconstruction {
         body,
         kind,
         face_numbers,
+        numbered,
         overlapping,
     })
 }
@@ -205,7 +216,7 @@ mod tests {
         let analytic = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
         assert_eq!(analytic.kind, ReconstructionKind::Analytic);
         assert_eq!(analytic.body.faces.len(), 6);
-        assert_eq!(analytic.face_numbers, [0, 1, 2, 3, 4, 5].map(Some));
+        assert_eq!(analytic.face_numbers, [0, 1, 2, 3, 4, 5].map(|n| vec![n]));
         analytic.body.validate_built().unwrap();
         let (body, _) = Body::from_record(&analytic.body, true).unwrap();
         assert!((body.mass_properties(1e-7).unwrap().volume - 24.).abs() < 1e-7);
@@ -231,7 +242,10 @@ mod tests {
         let faceted = reconstruct_mesh(&points, &triangles, 0.05).unwrap();
         assert_eq!(faceted.kind, ReconstructionKind::Faceted);
         assert_eq!(faceted.body.faces.len(), 8);
-        assert_eq!(faceted.face_numbers, [0, 1, 2, 3, 4, 5, 6, 7].map(Some));
+        assert_eq!(
+            faceted.face_numbers,
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|n| vec![n])
+        );
         faceted.body.validate_built().unwrap();
         assert!(
             (crate::faceted::faceted_volume(&faceted.body)
@@ -323,12 +337,131 @@ mod tests {
                     assert_eq!(on.next(), None, "{t:?}: {mesh:?}");
                     face
                 };
-                let numbers: Vec<_> = [&outer, inner]
-                    .concat()
-                    .into_iter()
-                    .map(|t| (t != up).then(|| face_of(t)))
-                    .collect();
+                let mut numbers = vec![Vec::new(); faces];
+                for (number, t) in (0..).zip([&outer, inner].concat()) {
+                    if t != up {
+                        numbers[face_of(t) as usize].push(number);
+                    }
+                }
                 assert_eq!(made.face_numbers, numbers, "{mesh:?}");
+            }
+        }
+    }
+
+    /// A post through a part, listed before or after it: a square one through the pyramid of
+    /// `a_joined_fold_leaves_every_face_the_number_it_had`, whose triangle `[0, 2, 3]` faces up into
+    /// it, and a twelve-sided one through a plate. The facets are numbered shell by shell as the
+    /// mesh lists them, and no two lie on one plane but the fold's. In the united solid every face
+    /// has the number of the facet on its plane: one face for each, two for each of the post's
+    /// walls, which the part cuts in two, and none for the triangle facing up. The plate and its
+    /// post are both analytic, and their faces still have the facets' numbers.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own planes, not ops geometry
+    fn united_parts_keep_the_numbers_of_the_meshs_facets() {
+        type Part = (Vec<Vec3>, Vec<[u32; 3]>);
+        // The ends, then a wall on each side of the outline.
+        let prism = |outline: &[[f64; 2]], low: f64, high: f64| -> Part {
+            let n = u32::try_from(outline.len()).unwrap();
+            let level = |z: f64| outline.iter().map(move |&[x, y]| Vec3::new(x, y, z));
+            let mut triangles: Vec<_> = (2..n).map(|i| [0, i, i - 1]).collect();
+            triangles.extend((2..n).map(|i| [n, n + i - 1, n + i]));
+            for i in 0..n {
+                let j = (i + 1) % n;
+                triangles.extend([[i, j, n + j], [i, n + j, n + i]]);
+            }
+            (level(low).chain(level(high)).collect(), triangles)
+        };
+        let pyramid: Part = (
+            [
+                [0., 0., 0.],
+                [5., 8., 0.],
+                [10., 0., 0.],
+                [5., 2., 0.],
+                [5., 4., 6.],
+            ]
+            .map(Vec3::from)
+            .to_vec(),
+            vec![
+                [0, 2, 3],
+                [0, 1, 2],
+                [1, 0, 4],
+                [2, 1, 4],
+                [3, 2, 4],
+                [0, 3, 4],
+            ],
+        );
+        let square = prism(&[[5.2, 4.6], [6., 4.6], [6., 5.4], [5.2, 5.4]], -2., 8.);
+        let plate = prism(
+            &[[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]],
+            0.,
+            2.,
+        );
+        let h = 27f64.sqrt();
+        let quarter = [[6., 0.], [h, 3.], [3., h]];
+        let turned = quarter.map(|[x, y]: [f64; 2]| [-y, x]);
+        let half = [quarter, turned].concat();
+        let twelve = [half.clone(), half.iter().map(|&[x, y]| [-x, -y]).collect()].concat();
+        let round = prism(&twelve, -1., 7.);
+        for (part, post, folded) in [(pyramid, square, true), (plate, round, false)] {
+            for post_first in [false, true] {
+                let what = format!("folded {folded}, post first {post_first}");
+                let (first, second) = if post_first {
+                    (&post, &part)
+                } else {
+                    (&part, &post)
+                };
+                let offset = u32::try_from(first.0.len()).unwrap();
+                let positions = [first.0.clone(), second.0.clone()].concat();
+                let moved = second.1.iter().map(|t| t.map(|i| i + offset));
+                let triangles: Vec<_> = first.1.iter().copied().chain(moved).collect();
+                // Each facet's plane: a triangle of the pyramid, those of one side of a prism.
+                let mut facets: Vec<[solidcore::math::Vec3; 2]> = Vec::new();
+                for t in &triangles {
+                    let [a, b, c] = t.map(|i| vec3(positions[i as usize]));
+                    let normal = (b - a).cross(c - a).unitize().unwrap();
+                    if facets.last().is_none_or(|last| last[1].dot(normal) < 0.999) {
+                        facets.push([a, normal]);
+                    }
+                }
+                let made = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
+                assert!(!made.overlapping, "{what}");
+                assert_eq!(made.numbered, ReconstructionKind::Faceted, "{what}");
+                let kind = if folded {
+                    ReconstructionKind::Faceted
+                } else {
+                    ReconstructionKind::Analytic
+                };
+                assert_eq!(made.kind, kind, "{what}");
+                let mut found = vec![0; facets.len()];
+                for (f, numbers) in (0..).zip(&made.face_numbers) {
+                    let ends: Vec<_> = made
+                        .body
+                        .edges
+                        .iter()
+                        .filter(|e| e.uses.iter().any(|u| u.face == f))
+                        .flat_map(|e| e.vertices.map(|v| made.body.vertices[v as usize].point))
+                        .map(|end| vec3(Vec3::from(end)))
+                        .collect();
+                    let &[number] = numbers.as_slice() else {
+                        panic!("{what}: face {f} has the numbers {numbers:?}");
+                    };
+                    let [at, normal] = facets[number as usize];
+                    for end in ends {
+                        let off = normal.dot(end - at).abs();
+                        assert!(off < 1e-9, "{what}: face {f} is {off} off facet {number}");
+                    }
+                    found[number as usize] += 1;
+                }
+                // The post's ends, then its walls; the pyramid's triangle facing up, or the plate.
+                let mut post = vec![2; facets.len() - 6];
+                post[..2].fill(1);
+                let part = vec![usize::from(!folded), 1, 1, 1, 1, 1];
+                let wanted = if post_first {
+                    [post, part]
+                } else {
+                    [part, post]
+                };
+                assert_eq!(found, wanted.concat(), "{what}");
             }
         }
     }

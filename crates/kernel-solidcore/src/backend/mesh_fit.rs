@@ -23,11 +23,17 @@ fn failed(error: Error) -> MeshFitError {
 impl MeshFit for Solidcore {
     fn reconstruct_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction, MeshFitError> {
         let fitted = mesh_fit::reconstruct_mesh(positions, triangles, tolerance).map_err(failed)?;
-        let kind = match fitted.kind {
+        let kind = |kind| match kind {
             mesh_fit::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
             mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
         };
-        Ok(MeshReconstruction { body: fitted.body, kind, face_numbers: fitted.face_numbers, overlapping: fitted.overlapping })
+        Ok(MeshReconstruction {
+            kind: kind(fitted.kind),
+            numbered: kind(fitted.numbered),
+            body: fitted.body,
+            face_numbers: fitted.face_numbers,
+            overlapping: fitted.overlapping,
+        })
     }
 
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError> {

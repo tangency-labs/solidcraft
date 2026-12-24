@@ -210,6 +210,11 @@ pub mod ids {
     /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number
     /// region selection, and removed immediately after.
     pub const OFFSET_VOID_ORIENT: u64 = 144;
+    /// Not upstream (#33613): the numbers of a source mesh's facets that a face of one of its
+    /// parts was made of, set before the parts are united (`solidcore_meshfit`) with
+    /// `Behavior::Copy` so the pieces a split leaves and the face a merge leaves carry them, and
+    /// removed after the last union.
+    pub const MESH_FACET_NUMBERS: u64 = 146;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.

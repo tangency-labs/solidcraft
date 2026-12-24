@@ -31,12 +31,15 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation the kernel certified.
     pub kind: ReconstructionKind,
-    /// The face of `body` each number names, by number. A face's number is its place in `body`
-    /// in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were joined into one
-    /// face: the faces keep the numbers they have without the join, so `None` stands for a side
-    /// that is gone, and a joined face may have several numbers. Applications name faces by these
-    /// numbers.
-    pub face_numbers: Vec<Option<u32>>,
+    /// The numbers of each face of `body`, by which applications name it. A face's number is its
+    /// place in `body` in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were
+    /// joined into one face or parts of the mesh were united: there the faces have the numbers of
+    /// the mesh's facets without either. A face made of several facets has all their numbers,
+    /// pieces of one facet share its number, and the number of a facet that is gone is on no face.
+    /// A curved face fitted to a united part has a number past the facets'.
+    pub face_numbers: Vec<Vec<u32>>,
+    /// The representation whose faces the numbers count: `kind`, but the facets for united parts.
+    pub numbered: ReconstructionKind,
     /// Parts of the mesh may still run through each other in `body`, their shared volume
     /// counted twice.
     pub overlapping: bool,
