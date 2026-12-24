@@ -3717,6 +3717,165 @@ fn a_filtered_list_tells_floating_chains_apart_by_joint_not_name() {
     assert_eq!(l["omitted"]["floating"], 1, "{l}");
 }
 
+/// Parts the active configuration suppresses are not floating, and the joints on them are listed
+/// as inactive, with their own `suppressed` as it was (#38976). A chain still placed floats as
+/// before, and so does what is left of a chain that loses its grounded part.
+#[test]
+fn joints_on_parts_a_configuration_suppresses_are_inactive_and_not_floating() {
+    let mut s = Session::default();
+    for (i, name) in ["Base", "Gear", "Belt", "P", "Q", "Frame", "Arm"].into_iter().enumerate() {
+        part(&mut s, name, [20.0 * i as f64, 0.0, 0.0]);
+    }
+    let [base, gear, belt, frame] = ["Base", "Gear", "Belt", "Frame"].map(|name| occ(&s, name));
+    for grounded in [base, frame] {
+        run(&mut s, "occurrence.ground", json!({"occurrence": grounded, "grounded": true}));
+    }
+    // A joint no row touches holds the solve to the ground: the first group of a design with no
+    // grounded joint is held in place and not counted as afloat.
+    pin(&mut s, "revolute", "Shoulder", "Frame", "Arm", Vec3::new(120.0, 1.0, 1.0), Vec3::Y);
+    pin(&mut s, "rigid", "Gear on Base", "Base", "Gear", Vec3::new(20.0, 1.0, 1.0), Vec3::Z);
+    pin(&mut s, "revolute", "Belt on Gear", "Gear", "Belt", Vec3::new(40.0, 1.0, 1.0), Vec3::Z);
+    pin(&mut s, "slider", "Glide", "P", "Q", Vec3::new(80.0, 1.0, 1.0), Vec3::X);
+    run(&mut s, "config.configure", json!({"occurrences": [base, gear, belt]}));
+    let key = |id: u64| format!("suppress_occurrence:{id}");
+    run(&mut s, "config.row", json!({"name": "Off", "from": "Default", "values": {key(gear): true, key(belt): true}}));
+    run(&mut s, "config.row", json!({"name": "No base", "from": "Default", "values": {key(base): true}}));
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 10, "keys": [{"joint": "Belt on Gear", "points": [[0, 0], [10, 30]]}]}));
+    let all = ["Shoulder", "Belt on Gear", "Glide"];
+    let glide = json!({"occurrences": ["P:1", "Q:1"], "joints": ["Glide"]});
+    let left = json!({"occurrences": ["Gear:1", "Belt:1"], "joints": ["Belt on Gear"]});
+    let listed = |s: &mut Session, row: &str, moving: &[&str]| {
+        run(s, "config.activate", json!({"row": row}));
+        let l = run(s, "joint.list", json!({}));
+        let joints = l["joints"].as_array().unwrap();
+        assert!(joints.len() == 4 && joints.iter().all(|j| j["suppressed"] == false), "{l}");
+        let inactive: Vec<String> = joints.iter().filter(|j| j["inactive"] == true).map(|j| j["name"].as_str().unwrap().to_string()).collect();
+        let kept = run(s, "joint.list", json!({"moving_only": true}));
+        let kept: Vec<&str> = kept["joints"].as_array().unwrap().iter().map(|j| j["name"].as_str().unwrap()).collect();
+        assert_eq!(kept, moving);
+        for j in run(s, "joint.inspect", json!({}))["joints"].as_array().unwrap() {
+            assert_eq!(j["inactive"] == true, inactive.contains(&j["name"].as_str().unwrap().to_string()), "{j}");
+        }
+        (inactive, l["floating"].clone())
+    };
+    assert_eq!(listed(&mut s, "Default", &all), (vec![], json!([glide])));
+    let off = (vec!["Gear on Base".to_string(), "Belt on Gear".to_string()], json!([glide]));
+    assert_eq!(listed(&mut s, "Off", &["Shoulder", "Glide"]), off);
+    let played = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10}));
+    let why = played["unmoved"][0]["reason"].as_str().unwrap_or_default();
+    assert!(why.starts_with("Belt on Gear: a part it joins is not placed now"), "{played}");
+    assert_eq!(listed(&mut s, "No base", &all), (vec!["Gear on Base".to_string()], json!([left, glide])));
+
+    // A motion link leaves the solve with the joint on the part turned off: the reason stays. With
+    // the parts placed, the belt's turn carries to the arm and nothing is unmoved.
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Belt on Gear", "b": "Shoulder", "ratio": 1}));
+    let played = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10}));
+    assert!(played["moved"] == true && played["unmoved"] == json!([]), "{played}");
+    run(&mut s, "motion.play", json!({"study": "Turn", "step": 0}));
+    run(&mut s, "config.activate", json!({"row": "Off"}));
+    let played = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10}));
+    let why = played["unmoved"][0]["reason"].as_str().unwrap_or_default();
+    assert!(why.starts_with("Belt on Gear: a part it joins is not placed now"), "{played}");
+    // The played value is stored, though P and Q float: with the parts back, the belt is at the
+    // study's 30 degrees and the arm follows it at ratio 1.
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let l = run(&mut s, "joint.list", json!({}));
+    for name in ["Belt on Gear", "Shoulder"] {
+        let j = l["joints"].as_array().unwrap().iter().find(|j| j["name"] == name).unwrap();
+        assert!(j["values"][0]["value"].as_f64().is_some_and(|v| (v - 30.0).abs() < 1e-6), "{j}");
+    }
+}
+
+/// A joint held from a position marker is inactive while the marker is rolled back, and a played
+/// study and a drive give that as the reason, not a missing ground (#38976).
+#[test]
+fn a_joint_whose_marker_is_rolled_back_is_inactive_and_says_so() {
+    for grounded in [true, false] {
+        let mut s = Session::default();
+        part(&mut s, "A", [0.0; 3]);
+        part(&mut s, "B", [30.0, 0.0, 0.0]);
+        if grounded {
+            run(&mut s, "occurrence.ground", json!({"occurrence": "A:1", "grounded": true}));
+        }
+        // B moves 28 mm to the joint, so the joint records a marker, the last feature.
+        let at = |o: &str, x: f64| json!({"occurrence": o, "point": [x, 1, 0], "z": [0, 0, 1]});
+        let hinge = json!({"type": "revolute", "name": "Hinge", "a": at("A:1", 2.0), "b": at("B:1", 30.0), "flip": true, "capture": true});
+        let marker = run(&mut s, "joint.create", hinge)["marker"].as_u64().expect("a marker");
+        run(&mut s, "motion.study", json!({"name": "Turn", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 30]]}]}));
+        assert!(run(&mut s, "joint.list", json!({}))["joints"][0].get("inactive").is_none());
+        let before = s.doc.feature_index(marker).unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": before}));
+        for command in ["joint.list", "joint.inspect"] {
+            let l = run(&mut s, command, json!({}));
+            assert!(l["joints"][0]["inactive"] == true && l["joints"][0]["suppressed"] == false, "{l}");
+        }
+        let played = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10}));
+        let driven = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 15}));
+        assert!(played["moved"] == false && driven["moved"] == false, "{played} {driven}");
+        for why in [&played["unmoved"][0]["reason"], &driven["reason"]] {
+            assert!(why.as_str().is_some_and(|w| w.starts_with("Hinge: the position marker it is held from is rolled back")), "{why}");
+        }
+        run(&mut s, "timeline.roll_to", json!({}));
+        assert!(run(&mut s, "joint.list", json!({}))["joints"][0].get("inactive").is_none());
+    }
+}
+
+/// The parts inside a patterned subassembly are placed by its original while the pattern is
+/// suppressed, so their joint stays active. Once the original is deleted only the copies hold
+/// them: suppressing, rolling back or deleting the pattern then leaves them out, and their joint is
+/// inactive and in no floating chain (#38976).
+#[test]
+fn a_joint_inside_a_patterned_subassembly_is_inactive_once_nothing_places_it() {
+    let mut s = Session::default();
+    part(&mut s, "Frame", [0.0; 3]);
+    part(&mut s, "Arm", [10.0, 0.0, 0.0]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Frame:1", "grounded": true}));
+    // Holds the solve to the ground, as in the test of suppressed parts.
+    pin(&mut s, "revolute", "Shoulder", "Frame", "Arm", Vec3::new(10.0, 1.0, 1.0), Vec3::Y);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    for (name, x) in [("P", 30.0), ("Q", 40.0)] {
+        run(&mut s, "component.activate", json!({"component": "Sub"}));
+        run(&mut s, "component.create", json!({"name": name, "parent": "Sub", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    pin(&mut s, "slider", "Glide", "P", "Q", Vec3::new(40.0, 1.0, 1.0), Vec3::X);
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 10, "keys": [{"joint": "Glide", "points": [[0, 0], [10, 5]]}]}));
+    let row = json!({"components": ["Sub"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+    let row = run(&mut s, "solid.pattern.rectangular", row)["feature"].as_u64().expect("a pattern of components");
+    let original = occ(&s, "Sub");
+
+    let glide = json!([{"occurrences": ["P:1", "Q:1"], "joints": ["Glide"]}]);
+    let check = |s: &mut Session, placed: bool| {
+        let l = run(s, "joint.list", json!({}));
+        let i = run(s, "joint.inspect", json!({"joint": "Glide"}));
+        let listed = l["joints"].as_array().unwrap().iter().find(|j| j["name"] == "Glide").unwrap();
+        assert!((listed["inactive"] == true) != placed && (i["joints"][0]["inactive"] == true) != placed, "{l} {i}");
+        assert_eq!(l["floating"], if placed { glide.clone() } else { json!([]) });
+        // Frame and Arm alone, or with P and Q for each placement of Sub.
+        let parts = run(s, "assembly.bom", json!({}))["total_occurrences"].as_u64().unwrap();
+        assert_eq!(parts > 2, placed, "{parts}");
+    };
+    run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+    check(&mut s, true);
+    run(&mut s, "selection.delete", json!({"occurrences": [original]}));
+    check(&mut s, false);
+    let played = run(&mut s, "motion.play", json!({"study": "Slide", "step": 10}));
+    let why = played["unmoved"][0]["reason"].as_str().unwrap_or_default();
+    assert!(why.starts_with("Glide: a part it joins is not placed now"), "{played}");
+    run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": false}));
+    check(&mut s, true);
+    let before = s.doc.feature_index(row).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": before}));
+    check(&mut s, false);
+    run(&mut s, "timeline.roll_to", json!({}));
+    check(&mut s, true);
+    run(&mut s, "timeline.delete", json!({"feature": row}));
+    check(&mut s, false);
+}
+
 /// `quiet: true` leaves the per-occurrence lists out of joint answers, and `moved` says whether
 /// a drive moved anything: driving a joint to where it is moves nothing, with no reason given.
 #[test]

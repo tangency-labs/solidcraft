@@ -2659,6 +2659,8 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
 
+mod letter_raised_off_the_body_saved;
+
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
 /// circle round to it again, with an opening of radius 11 about the same centre, which touches the
 /// post's circle at (34, 0). Extruded 10 mm, the region between the arc, the post's circle and
@@ -15817,6 +15819,35 @@ fn spline_fillet_takes_over_a_taper() {
     let mut bad = spline;
     bad["knots"] = json!([0, 1]);
     assert!(s.execute("solid.fillet", &bad).is_err());
+}
+
+/// #38536: six control radii and nine knots make a spline radius of degree 2, which needs each
+/// end knot three times. Given four times, the first and the last control radius have no effect,
+/// and the round is the shorter law's. On a square step a radius r fills (1 - pi/4) r^2 of each
+/// section, which along the 24.486 mm edge comes to 13.1016 mm3 for this law (summed over
+/// 20000 stations). The round is the envelope of its balls, a little less where the radius
+/// changes, so 13.05 within 0.1: read with the outermost radii instead (2.35, 2.417, 0.9, 2.351)
+/// the same sum is 19.38.
+#[test]
+fn a_spline_radius_with_an_end_knot_too_many_gives_the_round_it_describes() {
+    let added = |radii: &[f64], knots: &[f64]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-12.243, -60, 0], "length": 24.486, "width": 120, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [-12.243, 0, 10], "length": 24.486, "width": 60, "height": 30, "operation": "join"}));
+        let step = volume(&mut s);
+        let (first, rest) = radii.split_first().unwrap();
+        let round = json!({"edges": [[0, 0, 10]], "body": "P", "radius": first, "tangent_chain": false, "type": "spline", "start": [-12.243, 0, 10], "radii": rest, "knots": knots});
+        run(&mut s, "solid.fillet", round);
+        volume(&mut s) - step
+    };
+    let short = added(&[0.6, 2.417, 0.9, 2.081], &[0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+    assert!((short - 13.05).abs() < 0.1, "the ordinary law: {short}");
+    let both = added(&[2.35, 0.6, 2.417, 0.9, 2.081, 2.351], &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+    let start = added(&[2.35, 0.6, 2.417, 0.9, 2.081], &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+    let end = added(&[0.6, 2.417, 0.9, 2.081, 2.351], &[0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+    for (which, v) in [("both ends", both), ("the start", start), ("the end", end)] {
+        assert!((v - short).abs() < 1e-6, "a knot too many at {which}: {v} vs {short}");
+    }
 }
 
 #[test]

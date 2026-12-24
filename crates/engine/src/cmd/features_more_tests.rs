@@ -2083,6 +2083,53 @@ fn projected_emboss_keeps_a_tilted_profile_that_already_fit() {
     assert_eq!(s.model.state().body("Cone").unwrap().body.shell_count(), 1);
 }
 
+/// #34357: a 90 degree pipe elbow (tube radius 25.4, bend radius 76.2) and a rectangle on a
+/// plane square to its 45 degree line, across the bend's axis from it. Projected along the
+/// sketch normal, the rectangle crosses the tube's inner side, then the outer side picked. Only
+/// the outer side is raised. Without a Target Face the rectangle is raised from its sketch plane,
+/// clear of the elbow, and the Emboss is refused rather than leave a separate plate.
+#[test]
+fn emboss_on_a_pipe_elbow_raises_only_the_picked_side() {
+    use solidcraft_kernel::PointClass;
+
+    let elbow = |w: f64, h: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [-76.2, 0], "radius": 25.4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "Y", "angle": 90}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [106, 106]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Sketch2", "curve": "l1"}, "t": "0.76", "name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "P"}));
+        let (x, y) = (w / 2.0, h / 2.0);
+        run(&mut s, "sketch.line", json!({"points": [[-x, -y], [x, -y], [x, y], [-x, y]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    // 0.5 mm outside the inner side near the elbow's end, and 0.5 mm outside the outer side
+    // under the profile's middle.
+    let points = [Vec3::new(-50.231, 0.0, 2.633), Vec3::new(-72.2, 0.0, 72.2)];
+    let classes = |s: &Session| s.model.state().body("Body1").unwrap().body.classify_points(&points).unwrap();
+    // The added volume, integrated numerically: between the tube's radius and 1 mm out on the
+    // outer side, under the rectangle laid along the sketch normal (30 x 60: as the issue measured).
+    for (w, h, added) in [(45.0, 90.0, 5103.36), (30.0, 60.0, 1949.59)] {
+        let mut s = elbow(w, h);
+        let before = body_volume(&s, "Body1");
+        assert_eq!(classes(&s), [PointClass::Outside; 2]);
+        run(&mut s, "solid.emboss", json!({"sketch": "Sketch3", "depth": "1 mm", "face": [-71.84, 0, 71.84]}));
+        assert_eq!(classes(&s), [PointClass::Outside, PointClass::Inside], "{w} x {h}");
+        assert!(rel(body_volume(&s, "Body1") - before, added) < 2e-3, "{w} x {h}: {}", body_volume(&s, "Body1") - before);
+        assert_eq!(s.model.state().body("Body1").unwrap().body.shell_count(), 1);
+
+        let mut s = elbow(w, h);
+        let e = s.execute("solid.emboss", &json!({"sketch": "Sketch3", "depth": "1 mm"})).unwrap_err().to_string();
+        assert!(e.contains("doesn't touch `Body1`") && e.contains("Target Face"), "{w} x {h}: {e}");
+        assert!(rel(body_volume(&s, "Body1"), before) < 1e-12);
+    }
+}
+
 #[test]
 fn overlapping_text_glyphs_deboss_and_emboss() {
     // #20422: negative letter_spacing crosses curved glyph outlines, leaving vertical self-touching
@@ -7445,27 +7492,34 @@ fn an_emboss_that_works_has_no_warning() {
     }
 }
 
-/// #23375: an Emboss whose raised piece stands apart from the body it joins (the Emboss window
-/// sends the shown body A when B, under the profile, is hidden) leaves A in two pieces, and says
-/// so as an Extrude Join apart does. A Deboss there keeps its own "changed nothing" warning.
+/// #23375, #34357: an Emboss whose raised piece stands apart from the body it joins (the Emboss
+/// window sends the shown body A when B, under the profile, is hidden) would leave A in two
+/// pieces, so it is refused, saying so; A is unchanged. A Deboss there keeps its own "changed
+/// nothing" warning.
 #[test]
-fn an_emboss_apart_from_its_body_says_it_left_two_pieces() {
+fn an_emboss_apart_from_its_body_is_refused() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 0], "operation": "new", "body_name": "B"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Logo"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [45, 5], "p1": [55, 15]}));
     run(&mut s, "sketch.finish", json!({}));
-    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 1, "mode": "emboss", "targets": ["A"]}));
-    let warning = reply["warning"].as_str().unwrap_or_default();
-    assert!(warning.contains("the joined piece doesn't touch `A`, so `A` is now in 2 separate pieces"), "{reply}");
-    assert!(!warning.contains("New Body"), "Emboss has no New Body: {reply}");
-    assert_eq!(s.model.results.last().and_then(|r| r.warning.as_deref()), reply["warning"].as_str());
-    assert!(rel(body_volume(&s, "A"), 8100.0) < 1e-9 && rel(body_volume(&s, "B"), 8000.0) < 1e-9);
-    run(&mut s, "edit.undo", json!({}));
+    let e = s.execute("solid.emboss", &json!({"sketch": "Logo", "depth": 1, "mode": "emboss", "targets": ["A"]})).unwrap_err().to_string();
+    assert!(e.contains("the raised profile doesn't touch `A` and would leave it in 2 separate pieces"), "{e}");
+    assert!(rel(body_volume(&s, "A"), 8000.0) < 1e-9 && rel(body_volume(&s, "B"), 8000.0) < 1e-9);
     let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 1, "mode": "deboss", "targets": ["A"]}));
     let warning = reply["warning"].as_str().unwrap_or_default();
     assert!(warning.contains("deboss changed nothing") && !warning.contains("separate pieces"), "{reply}");
+
+    // A bar over the gap between A and B merges them, so the join leaves as many pieces as it
+    // found: the square beyond B, clear of both, is still refused.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Bridge"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 5], "p1": [45, 15]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [70, 5], "p1": [80, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.emboss", &json!({"sketch": "Bridge", "depth": 1, "mode": "emboss", "targets": ["A", "B"]})).unwrap_err().to_string();
+    assert!(e.contains("doesn't touch") && e.contains("2 separate pieces"), "{e}");
+    assert!(rel(body_volume(&s, "A"), 8000.0) < 1e-9 && rel(body_volume(&s, "B"), 8000.0) < 1e-9);
 }
 
 /// #23673: a Rib and a raised Cell Grid join as an Emboss does, with no operation to pick, so one

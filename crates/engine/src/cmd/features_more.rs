@@ -475,7 +475,44 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
             angle,
         },
     );
-    built.map_err(|e| with_round_refusal(e, round_refusal))
+    let checked = built.and_then(|reply| {
+        if let Some(made) = reply.get("feature").and_then(Value::as_u64) {
+            // An edit runs this command beside the Emboss it edits.
+            let old = s.redefining.and_then(|id| s.doc.feature(id)).cloned();
+            refuse_emboss_apart(s, made, old)?;
+        }
+        Ok(reply)
+    });
+    checked.map_err(|e| with_round_refusal(e, round_refusal))
+}
+
+/// Refuses the Emboss `id`, just made or edited and built, whose raised profile stands apart from the
+/// bodies it joins (#34357). `old` is the Emboss before the edit: one that already stood apart, as a
+/// design saved by an older version may hold, can still have its depth or its text changed.
+pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_doc::Feature>) -> Result<()> {
+    let apart = |s: &Session, id: u64| {
+        s.doc.feature(id).filter(|f| matches!(f.kind, FeatureKind::Emboss { deboss: false, .. }))?;
+        let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
+        solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state)
+    };
+    let Some(why) = apart(s, id) else { return Ok(()) };
+    if let Some(mut old) = old {
+        // Built again as it was, at its place: the model shown may not hold the steps before it.
+        let old_id = old.id;
+        old.suppressed = false;
+        let mut before = s.scratch();
+        let doc = before.doc_mut();
+        doc.features.retain(|f| f.id != id || id == old_id);
+        if let Some(slot) = doc.feature_mut(old_id) {
+            *slot = old;
+        }
+        doc.marker = doc.feature_index(old_id).map(|at| at.saturating_add(1));
+        before.refresh();
+        if apart(&before, old_id).is_some() {
+            return Ok(());
+        }
+    }
+    Err(EngineError::Other(why))
 }
 
 /// The body and face an Emboss `face` point picks (#23361): the face of a target body nearest the
