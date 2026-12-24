@@ -388,6 +388,8 @@ pub(super) fn points_under_openings(
                 uvs.push(Point2::new(at(lo.x, hi.x, i), at(lo.y, hi.y, j)));
             }
         }
+        // a point of each edge at three places, with the way the edge runs there
+        let mut on_edges = Vec::new();
         for e in face_edges(&body, f)?.into_iter().take(SAMPLED_WALLS) {
             let Some(curve) = edge::curve(&body, e)? else {
                 continue;
@@ -398,29 +400,29 @@ pub(super) fn points_under_openings(
                     ignored(curve.evaluate_point(kernel, along.evaluate(share - 0.01)))?,
                     ignored(curve.evaluate_point(kernel, along.evaluate(share + 0.01)))?,
                 );
-                let (Some(before), Some(after)) = ends else {
-                    continue;
-                };
-                let on = before + (after - before) * 0.5;
-                let Some(uv) =
-                    ignored(face_parameters_at_point(kernel, &mut body, f, on, wall))?.flatten()
-                else {
-                    continue;
-                };
-                let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
-                    continue;
-                };
-                let Ok(across) = normal.value.cross(after - before).unitize() else {
-                    continue;
-                };
-                for step in FROM_EDGE {
-                    for side in [across, -across] {
-                        let p = on + side * (step * wall + 2.0 * margin);
-                        uvs.extend(
-                            ignored(face_parameters_at_point(kernel, &mut body, f, p, wall))?
-                                .flatten(),
-                        );
-                    }
+                if let (Some(before), Some(after)) = ends {
+                    let way = after - before;
+                    on_edges.push((before + way * 0.5, way));
+                }
+            }
+        }
+        for (on, way) in on_edges {
+            let Some(uv) =
+                ignored(face_parameters_at_point(kernel, &mut body, f, on, wall))?.flatten()
+            else {
+                continue;
+            };
+            let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
+                continue;
+            };
+            let Ok(across) = normal.value.cross(way).unitize() else {
+                continue;
+            };
+            for step in FROM_EDGE {
+                for side in [across, -across] {
+                    let p = on + side * (step * wall + 2.0 * margin);
+                    let uv = ignored(face_parameters_at_point(kernel, &mut body, f, p, wall))?;
+                    uvs.extend(uv.flatten());
                 }
             }
         }
