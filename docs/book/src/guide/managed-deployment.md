@@ -147,6 +147,7 @@ organization, and the policy that turns each off:
 | What leaves the computer | Where it goes | Policy |
 |---|---|---|
 | Update checks | GitHub's `api.github.com`, or your own update feed | `CheckForUpdates` = `0`, or `UpdateFeedUrl` to ask your own server |
+| Plugin update checks | GitHub, one request for each installed plugin that names a repository (20 at most) | `CheckForUpdates` = `0` |
 | Anonymous usage statistics | SolidCraft's metrics server (`metrics.solidcraft.io`, [Privacy](https://github.com/tangency-labs/solidcraft/blob/main/docs/privacy.md)) | `UsageStatistics` = `0` |
 | What a person asks an AI agent, and what the agent sees | The AI provider the agent uses | `AiFeatures` = `0`, `AgentControl` = `0`, `ConnectAiApps` = `0` |
 | Problem reports, with what the person ticks | SolidCraft's ticket server, or GitHub | `AllowProblemReports` = `0` |

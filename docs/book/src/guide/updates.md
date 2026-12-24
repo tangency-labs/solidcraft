@@ -138,6 +138,10 @@ SolidCraft compares the answer with its own version on your computer.
   verified against the `SHA256SUMS.txt` of the same answer. When the feed fails, that check fails
   (the log says so) and tries again at the next check; GitHub is never asked.
 
+Plugins that name a GitHub repository are checked in the same rounds, at start and once a day: one
+request for each such plugin, 20 at most, asking GitHub for that repository's latest release
+(see [Plugins](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md)). The switches above turn these checks off too.
+
 Builds you compile yourself, the Flatpak and the browser app never check, and Preferences shows
 no check controls for them. The browser app updates itself: reload the page to get the latest
 version. When the network is unavailable, or the update can't finish downloading in time, the
