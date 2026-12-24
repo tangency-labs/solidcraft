@@ -126,6 +126,15 @@ pub fn as_surface(body: &Body) -> Result<Body> {
     crate::held_kernel::reran("as surface", || adapter::as_surface(body))
 }
 
+/// [`as_surface`] undone: the closed shells of a surface body round material again, its open ones
+/// as they were ([`adapter::fill_closed_shells`]).
+///
+/// # Errors
+/// The kernel's refusal (a mesh body).
+pub fn fill_closed_shells(body: &Body) -> Result<Body> {
+    crate::held_kernel::reran("fill closed shells", || adapter::fill_closed_shells(body))
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body ([`adapter::copy_faces`]).
 ///
 /// # Errors
@@ -203,6 +212,18 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
+}
+
+/// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
+/// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
+/// inside ([`adapter::surfaces::stitch_as_surface`]).
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested))
 }
 
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
