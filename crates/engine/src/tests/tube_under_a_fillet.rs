@@ -371,3 +371,52 @@ fn a_round_beside_a_bored_pin_that_stands_out_of_it_is_built() {
     let got = volume(&mut s);
     assert!((got - 26652.3456).abs() < 1e-3, "{got}");
 }
+
+/// A 3.30788 chamfer along the wall's foot, past a hole, a plain pin and a pin with a blind bore that
+/// ends on the floor, both pins clear of the chamfer. Another face of the part has no point inside it
+/// that the kernel finds, and closing the plain pin's foot asked for a point of every face, so the
+/// part was refused (#38278). By hand: floor and wall `60 (40 x 12 + 10 x 14)`, the chamfer
+/// `60 d^2 / 2`, the hole `pi r^2` times the floor's 12 and the chamfer's height at its axis, the pins
+/// `pi r^2 h` each, less the bore over the floor: 37546.5459, as 0.70.0 built it.
+#[test]
+fn a_chamfer_beside_a_pin_with_a_blind_bore_is_built() {
+    let pi = std::f64::consts::PI;
+    let (d, hole, axis) = (3.30788_f64, 0.601846216_f64, 1.948989236_f64);
+    let (plain, bored, bore) = (1.053985_f64, 1.249013_f64, 0.6245065_f64);
+    let expected = 60.0 * (40.0 * 12.0 + 10.0 * 14.0) + 30.0 * d * d - pi * hole * hole * (12.0 + d - axis)
+        + pi * plain * plain * 4.542394
+        + pi * (bored * bored - bore * bore) * 4.797069;
+    assert!((expected - 37546.5459).abs() < 1e-3, "{expected}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, -12], "length": 60, "width": 30, "height": 12, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -12], "length": 60, "width": 10, "height": 12, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 10, "height": 14, "operation": "join", "targets": ["P"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [6, -axis, -20], "radius": hole, "height": 40, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}),
+    );
+    for (name, x, y, radius, height) in [("B0", 14.0, -4.589886206, plain, 5.542394), ("B2", 26.0, -5.319076388, bored, 5.797069)] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [x - 2.0, y - 2.2, -2], "length": 4, "width": 4.4, "height": 2, "operation": "new", "body_name": name}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [x, y, -1], "radius": radius, "height": height, "axis": [0, 0, 1], "operation": "join", "targets": [name]}),
+        );
+        if name == "B2" {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [x, y, -0.492427811], "radius": bore, "height": 40, "axis": [0, 0, 1], "operation": "cut", "targets": [name]}),
+            );
+        }
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": [name], "operation": "join"}));
+    }
+    run(&mut s, "solid.chamfer", json!({"edges": [[1.2, 0, 0]], "distance": d}));
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-3, "{got} against {expected}");
+}

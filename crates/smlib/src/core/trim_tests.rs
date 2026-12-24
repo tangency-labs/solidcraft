@@ -392,6 +392,9 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     assert_eq!(counts(&p).unwrap(), [7, 15, 10]);
     let plate_pts = super::trim::face_points(&p).unwrap();
     assert_eq!(plate_pts.len(), 7);
+    // each face asked for alone gives the same point
+    let alone: Vec<[f64; 3]> = (0..7).map(|f| super::trim::face_point(&p, f).unwrap()).collect();
+    assert_eq!(alone, plate_pts);
     let mut plate_faces = std::collections::BTreeSet::new();
     for &pt in &plate_pts {
         assert!(pt.iter().all(|x| x.is_finite()), "{pt:?}");

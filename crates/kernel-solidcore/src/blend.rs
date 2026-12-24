@@ -821,12 +821,21 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         }
         let mut at: Vec<Vec3> = found.bosses.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
         let closed = |at: &[Vec3]| crate::surface_untrim::untrim(self.body, face, crate::UntrimHoles::At(at), false, false);
-        let sheet = closed(&at)?;
-        if found.others.is_empty() {
-            return Ok(solidcore_ops::FaceOutline { sheet, left_out: None });
+        let outline = closed(&at).and_then(|sheet| {
+            if found.others.is_empty() {
+                return Ok(solidcore_ops::FaceOutline { sheet, left_out: None });
+            }
+            at.extend(found.others.iter().map(|&[x, y, z]| Vec3::new(x, y, z)));
+            Ok(solidcore_ops::FaceOutline { sheet, left_out: Some([own()?, closed(&at)?]) })
+        });
+        match outline {
+            Err(e) if !matches!(e, KernelError::Stopped(_)) && !cancelled() => {
+                // the feet cannot be closed: the face's own outline, so no part is lost to this step
+                log::debug!(target: "blend", "a carried face keeps its own outline: {e}");
+                Ok(solidcore_ops::FaceOutline { sheet: own()?, left_out: None })
+            }
+            outline => outline,
         }
-        at.extend(found.others.iter().map(|&[x, y, z]| Vec3::new(x, y, z)));
-        Ok(solidcore_ops::FaceOutline { sheet, left_out: Some([own()?, closed(&at)?]) })
     }
 
     fn lumps(&self, b: &Body) -> Result<Vec<Body>> {

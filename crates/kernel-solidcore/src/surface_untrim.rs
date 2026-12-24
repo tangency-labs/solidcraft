@@ -114,15 +114,15 @@ fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib untrim: {what}"), e)
 }
 
-/// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point.
+/// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point,
+/// of that face alone, so a face elsewhere that has none does not matter (#38278).
 pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
     let (sb, ob) = smlib_body_ordered(body)?;
     let smlib_face = match &ob {
         Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
         _ => face,
     };
-    let pts = sb.face_points().map_err(|e| failed("face_points", e))?;
-    let p = pts.get(smlib_face).copied().ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
+    let p = sb.face_point(smlib_face).map_err(|e| failed("face_point", e))?;
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 
