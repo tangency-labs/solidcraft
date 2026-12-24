@@ -234,6 +234,62 @@ fn reassigned_join_fillet_copy_preserves_external_and_owned_faces() {
 }
 
 #[test]
+fn paste_new_tells_a_cut_bodys_faces_from_its_kept_tools() {
+    // The 10 x 10 pocket is 5 deep, and its walls are named after the kept tool's sides (#35519).
+    let quarter = 1.0 - std::f64::consts::FRAC_PI_4;
+    for (edges, body, radius) in [
+        // A pocket corner gains the fillet's section over the pocket's depth, the key's own loses it over its height.
+        (json!([[15, 10, 7]]), json!("Plate"), quarter * 5.0),
+        (json!([[15, 10, 12]]), json!("Key"), -quarter * 10.0),
+        (json!([[15, 10, 12], [0, 0, 5]]), Value::Null, -quarter * 20.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,10,5],"body_name":"Key"}));
+        run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut","keep_tools":true}));
+        let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+        run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate","Key"]}));
+        run(&mut s, "component.activate", json!({"component":part}));
+        let mut fillet = json!({"edges":edges,"radius":1});
+        if !body.is_null() {
+            fillet["body"] = body;
+        }
+        run(&mut s, "solid.fillet", fillet);
+        let expected = 40.0 * 30.0 * 10.0 - 500.0 + 1000.0 + radius;
+        near(volume(&mut s, part), expected);
+        let new = copy(&mut s, part)["component"].as_u64().unwrap();
+        near(volume(&mut s, new), expected);
+        near(volume(&mut s, part), expected);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
+        near(volume(&mut reopened, new), expected);
+    }
+}
+
+#[test]
+fn paste_new_keeps_a_sketch_on_a_cut_body_and_its_kept_tool_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,10,5],"body_name":"Key"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut","keep_tools":true}));
+    let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate","Key"]}));
+    run(&mut s, "component.activate", json!({"component":part}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    // One edge of the pocket's floor and one of the key's top: the other body also has a face named as each edge's side is (#35519).
+    run(&mut s, "sketch.project", json!({"refs":[{"edge":[15,15,5],"body":"Plate"},{"edge":[20,10,15],"body":"Key"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let copied = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let names = |id: u64| -> Vec<_> { s.doc.sketch(id).unwrap().links.iter().filter_map(|link| link.edge_name.clone()).collect() };
+    assert_eq!(names(id).len(), 2);
+    let [plate, key] = names(copied).try_into().unwrap();
+    // Each edge is on the import of its own body.
+    let import = |name: &str| name.split(':').next().unwrap().to_string();
+    assert_ne!(import(&plate), import(&key), "{plate} {key}");
+}
+
+#[test]
 fn copied_external_destructive_target_is_atomic() {
     let mut s = Session::default();
     box2(&mut s);
@@ -2928,4 +2984,73 @@ fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
     let moved = shift(&source.transform, &source_after.transform);
     assert!(moved.iter().any(|d| d.abs() > 1e-9), "the source's part follows the parameter");
     assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
+}
+
+/// #35940, #27695: an imported solid that needs repair, held by a component that did not import
+/// it, is copied as it is, inside its design and into another: the same record apart from its
+/// place, still marked as needing repair. Through STEP it came back as another shape and the
+/// copy was refused.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_copied_import_that_needs_repair_is_the_same_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-paste-needs-repair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("block.step");
+    // The block's edge ends 4e-4 mm off its vertex: the reader keeps it, SMLib's check fails it.
+    let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+        .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+        .replace(
+            "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+            "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+        )
+        .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+        .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+        .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+        .replace(",#403,", ",")
+        .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+        .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+        .replace(",#441,", ",");
+    std::fs::write(&file, step).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": file.to_string_lossy()}));
+    s.settle_import_checks();
+    let name = body_names(&s).remove(0);
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false,"activate":false}));
+    let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+    // The body is held by the component with an offset, as the parts of an imported assembly are.
+    let offset = [[0.6, -0.8, 0.0, 7.0], [0.8, 0.6, 0.0, -3.0], [0.0, 0.0, 1.0, 11.0], [0.0, 0.0, 0.0, 1.0]];
+    s.doc_mut().body_components.insert(name.clone(), component);
+    s.doc_mut().body_offsets.insert(name.clone(), offset);
+    s.refresh();
+    let placed = |s: &Session, body: &solidcraft_doc::ModelBody| {
+        s.doc.model_body_offset(body).map_or_else(|| body.body.clone(), |offset| solidcraft_kernel::transform_matrix(&body.body, *offset).unwrap())
+    };
+    let body = s.model.state().body(&name).unwrap().clone();
+    assert_eq!(s.doc.model_body_offset(&body), Some(&offset), "the source body has an offset");
+    let source = placed(&s, &body);
+    let needs_repair = |s: &mut Session, body: &str| {
+        let defects = run(s, "document.inspect", json!({"bodies":"names"}))["defects"].clone();
+        defects.as_array().is_some_and(|all| all.iter().any(|d| d["body"] == body && d["kind"] == "needs_repair"))
+    };
+    assert!(needs_repair(&mut s, &name), "the source needs repair");
+
+    let check = |s: &mut Session, component: u64| {
+        let state = s.model.state();
+        let copy = state.bodies.iter().find(|b| s.doc.model_body_component(b) == component).unwrap().clone();
+        assert!(placed(s, &copy).same_content(&source), "the copy holds the source's own record");
+        assert!(needs_repair(s, &copy.name), "the copy is marked as the source is");
+        // The design saved and opened again holds the same body.
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(placed(&reopened, reopened.model.state().body(&copy.name).unwrap()).same_content(&source));
+    };
+    let copied = copy(&mut s, component)["component"].as_u64().unwrap();
+    check(&mut s, copied);
+
+    let foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    let mut target = Session { foreign_copy, ..Session::default() };
+    run(&mut target, "component.paste_from_design", json!({}));
+    let pasted = target.model.state().bodies[0].clone();
+    let component = target.doc.model_body_component(&pasted);
+    check(&mut target, component);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
