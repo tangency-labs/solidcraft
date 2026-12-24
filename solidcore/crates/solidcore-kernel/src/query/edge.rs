@@ -1430,13 +1430,28 @@ fn sector_classify(
             if count == 2 {
                 step_off_distance = tolerance * 2.0;
             }
-            if count > 2 && (zero_sector.is_some() || held) {
-                // Two faces are followed until they part. The step below tracks the
-                // classified face's parting: it would not grow for a zero sector (that face
-                // has parted), and for a parting that grows as the square of the step it
-                // settles where the faces are half the tolerance apart.
+            if count > 2 && zero_sector.is_some() {
+                // Two faces of a zero sector are followed until they part: `min_dist` tracks
+                // the classified face (which already parted), so grow the step geometrically.
                 last_step_off_distance = step_off_distance;
                 step_off_distance = 3.0 * last_step_off_distance;
+            } else if count > 2 && held {
+                // A held coincidence tracks two different surfaces until they part. Where the
+                // separation is rising towards a parting or a parabolic peak ahead (`next > step`),
+                // follow `parting_step` so a shallow lens does not overshoot its peak and step off
+                // the face; otherwise grow geometrically to leave flat/tangent stretches.
+                let step = step_off_distance;
+                let denom = min_dist - last_min;
+                let aimed = if denom > EFF_ZERO {
+                    parting_step((last_round_step, last_min), (step, min_dist), tolerance)
+                        .filter(|&next| next > step)
+                } else {
+                    None
+                };
+                step_off_distance = match aimed {
+                    Some(next) => next.min(3.0 * step),
+                    None => 3.0 * step,
+                };
             } else if count > 2 {
                 let denom = min_dist - last_min;
                 if denom.abs() < EFF_ZERO {
@@ -2143,5 +2158,31 @@ mod tests {
         // any other error passes through unchanged
         let other = SolidError::cancelled("inner");
         assert_eq!(vec_status::<f64>(Err(other.clone()), OP_RADIAL), Err(other));
+    }
+
+    #[test]
+    fn parting_step_aims_before_the_peak_of_a_large_scale_shallow_lens() {
+        // Two R = 5000 mm cylinders overlapping by d = 2.1e-5 mm have lens half-width
+        // s_top = sqrt(2 * R * d) = 0.45826 mm, with parabolic gap d(s) = d * (2 s/s_top - (s/s_top)^2).
+        let r: f64 = 5000.0;
+        let d: f64 = 2.1e-5;
+        let tol: f64 = 2.0e-5;
+        let s_top = (2.0 * r * d).sqrt();
+        let gap = |s: f64| {
+            let u = s / s_top;
+            d * (2.0 * u - u * u)
+        };
+        let s1 = 0.0824;
+        let s2 = 0.2473;
+        let next = parting_step((s1, gap(s1)), (s2, gap(s2)), tol).expect("aimed step");
+        assert!(
+            next > s2 && next < s_top,
+            "step {next} must advance past {s2} and stay before the peak {s_top}"
+        );
+        assert!(
+            gap(next) > tol,
+            "gap {} at aimed step {next} must clear tolerance {tol}",
+            gap(next)
+        );
     }
 }

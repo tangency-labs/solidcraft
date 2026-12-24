@@ -175,6 +175,7 @@ fn offset_side(signed: f64) -> f64 {
 /// as anything else, the line is drawn at one size and the solve moves it to the other.
 fn typed_length(doc: &solidcraft_doc::Document, e: &str, paper: bool) -> solidcraft_doc::Result<f64> {
     use solidcraft_doc::expr;
+    crate::cmd::features::typed(e)?;
     if paper || !expr::references(e).is_empty() {
         return super::sketch::drawn_value(doc, e, expr::Kind::Length, paper);
     }
