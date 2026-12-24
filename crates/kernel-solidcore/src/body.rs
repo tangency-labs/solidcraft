@@ -3642,21 +3642,26 @@ impl Body {
     /// moved numbers, most of the time of a first measure of a hollowed part, and the kernel's
     /// move of a body an operation goes on with proves every trim again; a measure reads
     /// neither (#26513). A copy that keeps a form of its own already
-    /// (an operation made it) or keeps its refusal, any other body, and a copy whose source does
-    /// not move that way (logged): [`Body::smlib`]. A copy whose record has been made but whose
-    /// form was let go is still moved from its source: [`Body::smlib`] would read that record.
+    /// (an operation made it) or keeps its refusal, any other body, a copy turned by so little
+    /// that the kernel would leave it where it is
+    /// ([`crate::placement::Rigid::turns_too_little_for_the_kernel`]), and a copy whose source
+    /// does not move that way (logged): [`Body::smlib`]. A stop is passed on. A copy whose record
+    /// has been made but whose form was let go is still moved from its source: [`Body::smlib`]
+    /// would read that record.
     pub(crate) fn measured_form(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
         if self.own().is_none()
             && self.smlib.get().is_none()
             && self.smlib.refusal().is_none()
             && let Some(lazy) = self.record.lazy()
+            && !lazy.motion().turns_too_little_for_the_kernel()
         {
-            let moved = self.lazy_source_form(lazy, "SMLib measure").and_then(|source| {
-                solidcraft_smlib::stop::unstoppable(|| source.transformed_to_measure(&lazy.matrix))
-                    .map_err(|e| crate::smlib_error("SMLib transform", e))
-            });
+            let moved = self
+                .lazy_source_form(lazy, "SMLib measure")
+                .and_then(|source| source.transformed_to_measure(&lazy.matrix).map_err(|e| crate::smlib_error("SMLib transform", e)));
             match moved {
                 Ok(form) => return Ok(std::sync::Arc::new(form)),
+                // Stopped, the measure is over: moving the record would only take longer.
+                Err(e @ KernelError::Stopped(_)) => return Err(e),
                 Err(e) => log::warn!("a placed copy is measured from its own record ({e})"),
             }
         }

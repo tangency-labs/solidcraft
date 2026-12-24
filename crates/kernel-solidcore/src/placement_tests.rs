@@ -801,3 +801,37 @@ fn measuring_a_placed_copy_leaves_its_record_unmoved() {
         assert!(after.centroid.dist(moved(turn, c)) < 1e-6, "{what}: {after:?}");
     }
 }
+
+/// #26513: a measure of a placed copy stopped while its source's form is moved ends as a stop; it
+/// does not go on to write and read back the copy's own record, the slow way for a copy that does
+/// not move so. Nothing of the stop is kept: the next measure gives the box its volume.
+#[test]
+fn a_stopped_measure_of_a_placed_copy_does_not_move_its_record() {
+    let turn = [[0.6, 0.8, 0.0, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    source.smlib().unwrap();
+    let placed = transform_matrix(&source, turn).unwrap();
+    let stop = crate::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| placed.measured_form().map(|_| ()));
+    assert!(matches!(stopped, Err(crate::KernelError::Stopped(_))), "{stopped:?}");
+    assert!(matches!(stop.within(|| crate::measure_mass(&placed)), Err(crate::KernelError::Stopped(_))));
+    assert!(placed.record.pending() && !placed.holds_kernel_form(), "the stopped measure moved the copy's record");
+    let volume = crate::measure_mass(&placed).unwrap().volume;
+    assert!((volume - 6000.0).abs() < 1e-9 * 6000.0, "{volume}");
+}
+
+/// #26513: the kernel takes a turn under 1e-12 for none and leaves the body where it is, but far
+/// from the origin such a turn moves it by more than rounding. By hand: a turn of 9e-13 about z
+/// moves a point at x = 1e8 by 0.00009 along y, so the box 10 x 20 x 30 there reaches from
+/// y = 0.00009 to 20.00009, its centre at 10.00009.
+#[test]
+fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
+    let turn = [[1.0, 9e-13, 0.0, 0.0], [-9e-13, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let source = crate::box_solid(Vec3::new(1e8, 0.0, 0.0), Vec3::new(1e8 + 10.0, 20.0, 30.0)).unwrap();
+    let placed = transform_matrix(&source, turn).unwrap();
+    assert!(placed.record.pending(), "a rigid move, its record not moved yet");
+    let got = crate::measure_mass(&placed).unwrap();
+    assert!((got.bbox.min.y - 9e-5).abs() < 1e-9 && (got.bbox.max.y - 20.00009).abs() < 1e-9, "{got:?}");
+    assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
+}
