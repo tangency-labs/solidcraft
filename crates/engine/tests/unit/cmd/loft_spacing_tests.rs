@@ -412,6 +412,36 @@ fn a_solid_that_passes_through_itself_is_not_taken_instead() {
     assert!(made.as_ref().is_err_and(|e| e.to_string().contains("loft walls cross")), "{made:?}");
 }
 
+/// However little they do: between these slots (height, middle, half the length of the straight
+/// sides and the radius of the ends, mm), 0.69.0 made walls that turn back by 0.026 mm between the
+/// second and the third, 1 mm apart, and an edge runs through a wall there. The kernel's check
+/// refuses the new spacing's.
+#[test]
+fn a_solid_whose_walls_turn_back_a_little_is_not_taken_instead() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    let slots = [
+        (1000.0, [-0.1, -24.3], 12.6, 25.3),
+        (1020.0, [-1.2, -1.7], 4.1, 2.6),
+        (1021.0, [-40.0, 2.6], 4.6, 2.5),
+        (1031.0, [1.8, 0.2], 5.0, 7.5),
+        (1041.0, [-7.4, 0.1], 8.1, 5.0),
+    ];
+    for (i, (z, [x, y], half, radius)) in slots.into_iter().enumerate() {
+        let name = format!("Slot{i}");
+        let (left, right, below, above) = (x - half, x + half, y - radius, y + radius);
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [300, -200, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[left, below], [right, below]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [right, below], "through": [right + radius, y], "end": [right, above]}));
+        run(&mut s, "sketch.line", json!({"points": [[right, above], [left, above]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [left, above], "through": [left - radius, y], "end": [left, below]}));
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Folded"}));
+    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("check refuses")), "{made:?}");
+}
+
 /// The old spacing is only for what the new one cannot make: this funnel through circles of 58, 3
 /// and 23 mm keeps the new one, though a ray alone calls it inside out where its wall folds at the
 /// narrow circle. 16204.82 mm3 is what 0.70.0 makes of it (no closed form); 0.69.0 made 14889.29.
