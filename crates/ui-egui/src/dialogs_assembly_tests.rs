@@ -7358,6 +7358,30 @@ mod motion_trace_preview {
     }
 }
 
+/// #39277: Interference with one body selected, which makes no pair, says that nothing was checked
+/// and not "no interference", though the body overlaps another. With both selected it lists the
+/// overlap, and with two bodies apart it says there is none.
+#[test]
+fn interference_with_one_body_selected_says_nothing_was_checked() {
+    let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+    for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Interferes"), (&["Plate", "Apart"][..], "no interference")] {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("Plate", 0), ("Clash", 5), ("Apart", 40)] {
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        for text in [nothing, "Interferes", "no interference"] {
+            assert_eq!(h.widget(text).is_some(), text == shown, "{picked:?}: {text}");
+        }
+    }
+}
+
 /// #32248: an overlap Compute found is marked intended in the window, with why. The design saves
 /// the pair, the check runs again and lists it under Intended instead of as a clash, and Unmark
 /// takes it back.

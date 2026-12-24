@@ -3141,6 +3141,12 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         host.show([Field::error_status("interference_error", e)]);
         return;
     }
+    // `inspect.clearance` says so when it had no pair to check: its empty lists then clear no body
+    // (#39277). Its own words name the command's parameters, so the window has others.
+    if r["note"].is_string() {
+        host.show([Field::warning("nothing_checked", tr!("dialog.interference_nothing_checked"))]);
+        return;
+    }
     host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
     let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
