@@ -21,7 +21,7 @@ use std::io::Cursor;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions};
-use solidcraft_io::{DesignContainerReader, Format, StepAssemblyRoot};
+use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
 use super::print_face;
@@ -265,7 +265,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5215,10 +5215,9 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
 }
 
-fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, instance_suffix: bool) -> Result<Value> {
+fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, options: StepAssemblyOptions) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
-    let options = solidcraft_io::StepAssemblyOptions { instance_suffix };
     let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
     let (bytes, mut warnings) =
         solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
@@ -5255,7 +5254,8 @@ fn export_to_stamped(
     }
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     if format == Format::STEP && !s.doc.occurrences.is_empty() && bodies.is_empty() {
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, instance_suffix);
+        let options = StepAssemblyOptions { instance_suffix, ..Default::default() };
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
@@ -5906,6 +5906,16 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
+    let asked = crate::schema::file::step_edition(p.get("ap242_edition")).map_err(|e| bad(cmd, e))?;
+    let mut reply = export_step_edition(s, cmd, p, asked.unwrap_or_default())?;
+    if let Some(edition) = asked {
+        reply["ap242_edition"] = json!(edition.number());
+    }
+    Ok(reply)
+}
+
+/// [`export_step`], the file declaring `edition`.
+fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let bodies = export_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
@@ -5946,7 +5956,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, instance_suffix);
+            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, StepAssemblyOptions { instance_suffix, edition });
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
     };
@@ -5979,7 +5989,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
         let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
+            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
@@ -5999,9 +6009,9 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| EngineError::Other(e.to_string()))?;
         return Ok(reply);
     }
-    if !products && names.is_empty() && !persistent {
-        let quality = solidcraft_io::MeshQuality::default().into();
-        return export_to_stamped(s, cmd, path, Format::STEP, &bodies, &[], quality, true, stamp, instance_suffix);
+    // Nothing here needs a flat file: a design with components exports as a STEP assembly.
+    if !products && names.is_empty() && !persistent && bodies.is_empty() && !s.doc.occurrences.is_empty() {
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, StepAssemblyOptions { instance_suffix, edition });
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
@@ -6024,9 +6034,9 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &bodies)?;
     let (bytes, warnings) = if products {
-        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata)?
+        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata, edition)?
     } else {
-        solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
+        solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata, edition)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
     write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
@@ -9108,6 +9118,75 @@ Shape { geometry Box { size 2 2 2 } }",
         let opened = s.execute("doc.open", &json!({"path": sample})).unwrap();
         assert!(opened.get("pmi").is_none() && !s.doc.annotations.has_pmi(), "{opened}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #36562: `ap242_edition` is what the file says of itself. Left out it is Edition 1, byte for
+    /// byte the file `file.export` writes; 3 and 4 change the schema identifier and the protocol's
+    /// year alone, in every kind of STEP file the command writes, and each opens as the same model.
+    #[test]
+    fn step_export_declares_the_edition_asked_for_and_changes_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut flat = Session::default();
+        flat.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30, "body_name": "Block"})).unwrap();
+        flat.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [90, 0, 0], "body_name": "Pin"})).unwrap();
+        flat.execute("appearance.assign", &json!({"bodies": ["Pin"], "color": "#ff0000"})).unwrap();
+        let plane = flat.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        flat.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let mut placed = Session::default();
+        placed.execute("component.create", &json!({"name": "Arm"})).unwrap();
+        placed.execute("solid.box", &json!({"length": 10, "width": 4, "height": 4, "body_name": "Pin"})).unwrap();
+        for (assembly, params) in [
+            (false, json!({})),
+            (false, json!({"bodies": ["Pin"]})),
+            (false, json!({"persistent_face_names": true})),
+            (false, json!({"structure": "products"})),
+            (false, json!({"pmi": true})),
+            (true, json!({})),
+            (true, json!({"structure": "component"})),
+        ] {
+            let s = if assembly { &mut placed } else { &mut flat };
+            let mut write = |command: &str, edition: Value| {
+                let mut p = params.clone();
+                p["path"] = json!(path);
+                if !edition.is_null() {
+                    p["ap242_edition"] = edition.clone();
+                }
+                let reply = s.execute(command, &p).unwrap();
+                assert_eq!(reply.get("ap242_edition"), Some(&edition).filter(|e| !e.is_null()), "{p}: {reply}");
+                std::fs::read_to_string(&path).unwrap()
+            };
+            let default = write("file.export_step", Value::Null);
+            assert!(default.contains("{ 1 0 10303 442 1 1 4 }"), "{params}");
+            assert!(default == write("file.export_step", json!(1)), "{params}: Edition 1 is what is written unless asked otherwise");
+            if params.get("bodies").is_some() || params.as_object().unwrap().is_empty() {
+                assert!(default == write("file.export", Value::Null), "{params}: the file `file.export` writes");
+            }
+            let model = |text: &str| {
+                let read = solidcraft_kernel::step_import(text).unwrap();
+                assert!(read.warnings.is_empty(), "{params}: {:?}", read.warnings);
+                let bodies: Vec<_> =
+                    read.bodies.iter().map(|b| (b.name.clone(), b.color, solidcraft_kernel::measure(&b.body).unwrap().volume)).collect();
+                (bodies, solidcraft_kernel::step_read_pmi(text, &read.bodies).unwrap())
+            };
+            let first = model(&default);
+            assert_eq!(first.1.pmi.datums.len(), usize::from(params.get("pmi").is_some()), "{params}");
+            for (edition, version, year) in [(3, 4, 2022), (4, 7, 2025)] {
+                let text = write("file.export_step", json!(edition));
+                let changed: Vec<_> = default.lines().zip(text.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect();
+                assert_eq!((default.lines().count(), changed.len()), (text.lines().count(), 2), "{params}: {changed:?}");
+                assert!(changed[0].starts_with("FILE_SCHEMA(") && changed[0].contains(&format!("{{ 1 0 10303 442 {version} 1 4 }}")), "{changed:?}");
+                assert!(changed[1].contains("APPLICATION_PROTOCOL_DEFINITION(") && changed[1].contains(&format!(",{year},")), "{changed:?}");
+                assert_eq!(model(&text), first, "{params}: edition {edition}");
+            }
+        }
+        // Any other edition is refused and leaves the file there as it was.
+        let before = std::fs::read(&path).unwrap();
+        for edition in [json!(2), json!(5), json!("3"), json!(3.5), json!(true)] {
+            let error = flat.execute("file.export_step", &json!({"path": path, "ap242_edition": edition})).unwrap_err().to_string();
+            assert!(error.contains("`ap242_edition` must be 1, 3 or 4"), "{edition}: {error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import
