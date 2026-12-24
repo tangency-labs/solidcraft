@@ -374,39 +374,88 @@ fn a_round_that_ends_at_a_pinned_counterbores_side_is_right_or_refused() {
     }
 }
 
-/// #36825, #38036: a pin on the block itself, partly out of the round, is refused as before also
-/// where a counterbore with a pin in it is beside it: only the pin in the counterbore stands clear
-/// of the face the round's fill is kept over.
-#[test]
-fn a_pin_on_the_face_beside_a_pinned_counterbore_is_still_refused() {
-    let mut s = Session::default();
-    Counterbore::block(&mut s);
-    PINNED.cut(&mut s);
-    run(&mut s, "solid.cylinder", json!({"base": [30, -11.4, 9], "radius": 0.4, "height": 1.9, "axis": "Z", "operation": "join"}));
-    let before = volume(&mut s);
-    let e = s.execute("solid.fillet", &PINNED.fillet("constant")).unwrap_err().to_string();
-    assert!(e.contains("inside its band"), "{e}");
-    assert!((volume(&mut s) - before).abs() < 1e-9);
+/// What of a pin of radius `pin` on the block, its middle `off` from the wall and its top `top` over
+/// the block, stands out of a round of `r`: `top` less the round's height where that is lower,
+/// summed over the circle's half angle.
+fn out_of_the_round(r: f64, pin: f64, off: f64, top: f64) -> f64 {
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let t = off - pin * a.det_cos();
+            let height = if t < r { r - (r * r - (r - t) * (r - t)).sqrt() } else { 0.0 };
+            2.0 * pin * pin * a.det_sin() * a.det_sin() * (top - height).max(0.0) * step
+        })
+        .sum()
 }
 
-/// #38036: a low pin on the block that the round covers whole, beside a counterbore with a pin in
-/// it. The part is the one the round makes without the low pin. Only what the round adds over the
-/// block's own face is kept beside the counterbore, which would leave a hollow over the low pin: the
-/// round builds the part or is refused.
+/// #38046, review: a pin of radius 0.5 on the block, 1.5 from the wall, its far side out of a round
+/// of 4 that a slot 3 wide reaches into from 3.8 on. The round is 0.878 high over the pin's middle
+/// and 0.536 at its far side. The pin comes back whole: 16800, less the slot's 3 x 2.7 x 4 in the
+/// block, the round's fill less what of it stands over the slot, and what of the pin stands out of
+/// it. A pin 0.6 high or more was refused for the piece the round takes off it.
 #[test]
-fn a_low_pin_beside_a_pinned_counterbore_gets_no_hollow_over_it() {
-    for kind in ["constant", "chord"] {
+fn a_round_over_a_part_of_a_low_pin_beside_a_slot_builds() {
+    // over the slot's 0.2 inside the round, `4 - sqrt(16 - u^2)` at `u` in from the round's end
+    let u = 0.2_f64;
+    let under = (u * (16.0 - u * u).sqrt() + 16.0 * (u / 4.0).det_asin()) / 2.0;
+    let over_slot = 3.0 * (4.0 * u - under);
+    for (top, volume_by_hand) in [(0.5, 16_904.944_175), (0.6, 16_904.945_364), (0.7, 16_904.955_533), (0.85, 16_904.994_609)] {
+        let want = 16_800.0 - 32.4 + (1.0 - PI / 4.0) * 640.0 - over_slot + out_of_the_round(4.0, 0.5, 1.5, top);
+        assert!((want - volume_by_hand).abs() < 1e-5, "{top}: {want}");
+        for kind in ["constant", "chord"] {
+            let mut s = Session::default();
+            Counterbore::block(&mut s);
+            run(&mut s, "solid.cylinder", json!({"base": [10, -11.5, 9], "radius": 0.5, "height": 1.0 + top, "axis": "Z", "operation": "join"}));
+            run(&mut s, "solid.box", json!({"corner": [25, -16.5, 6], "length": 3, "width": 2.7, "height": 40, "operation": "cut"}));
+            run(&mut s, "solid.fillet", PINNED.fillet(kind));
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-5, "{kind}, {top}: {got} against {want}");
+        }
+    }
+}
+
+/// #36825, #38036: a pin on the block itself beside a counterbore with a pin in it. One the round
+/// covers in part comes back whole. One well over the round, which the round would remove, is built
+/// right or refused with the part as it was: only the pin in the counterbore stands clear of the
+/// face the round's fill is kept over.
+#[test]
+fn a_pin_on_the_face_beside_a_pinned_counterbore_is_never_lost() {
+    for top in [0.9, 1.2, 3.0] {
         let mut s = Session::default();
         Counterbore::block(&mut s);
         PINNED.cut(&mut s);
-        run(&mut s, "solid.cylinder", json!({"base": [30, -11, 9], "radius": 0.4, "height": 1.2, "axis": "Z", "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, -11.4, 9], "radius": 0.4, "height": 1.0 + top, "axis": "Z", "operation": "join"}));
         let before = volume(&mut s);
-        let made = s.execute("solid.fillet", &PINNED.fillet(kind));
+        let made = s.execute("solid.fillet", &PINNED.fillet("constant"));
         let now = volume(&mut s);
+        let want = PINNED.want() + out_of_the_round(4.0, 0.4, 1.4, top);
         match made {
-            Ok(_) => assert!((now - PINNED.want()).abs() < 1e-5, "{kind}: {now} against {}", PINNED.want()),
-            Err(e) => assert!((now - before).abs() < 1e-9, "{kind}: {now} against {before} after {e}"),
+            Ok(_) => assert!((now - want).abs() < 1e-5, "{top}: {now} against {want}"),
+            Err(e) => {
+                assert!(top > 1.0 && e.to_string().contains("inside its band"), "{top}: {e}");
+                assert!((now - before).abs() < 1e-9, "{top}: {now} against {before}");
+            }
         }
+    }
+}
+
+/// #38036: a low pin on the block that the round covers whole, beside a counterbore with a pin in
+/// it. The part is the one the round makes without the low pin: what the round adds over the low pin
+/// is kept with the rest. So it is where the round is made again without the pin in the counterbore,
+/// one 1.2 or 3 over the block.
+#[test]
+fn a_low_pin_beside_a_pinned_counterbore_gets_no_hollow_over_it() {
+    for (top, kind) in [(0.9, "constant"), (0.9, "chord"), (1.2, "constant"), (3.0, "chord")] {
+        let part = Counterbore { top, ..PINNED };
+        let mut s = Session::default();
+        Counterbore::block(&mut s);
+        part.cut(&mut s);
+        run(&mut s, "solid.cylinder", json!({"base": [30, -11, 9], "radius": 0.4, "height": 1.2, "axis": "Z", "operation": "join"}));
+        run(&mut s, "solid.fillet", part.fillet(kind));
+        let got = volume(&mut s);
+        assert!((got - part.want()).abs() < 1e-5, "{kind}, {top}: {got} against {}", part.want());
     }
 }
 
