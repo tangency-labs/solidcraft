@@ -17,8 +17,8 @@ use crate::error::Result;
 use crate::geom::expansion as exact;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Point3;
-use crate::kernel::Kernel;
-use crate::math::{det, EFF_ZERO};
+use crate::kernel::{Dip, Kernel};
+use crate::math::{det, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, IsoCurveOptions, SurfParamType};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -556,6 +556,11 @@ fn separate_places(
 /// found is never changed: where every crossing has its line, the section stays as it is. A
 /// touch without one is not added, as the wall is on the same side of the plane before and
 /// after it.
+///
+/// A crossing close behind its touch makes a strip far thinner than the tolerance, which a boolean
+/// may put on the wrong side. So an added crossing is noted with where the wall is farthest from
+/// the plane between two contacts ([`AddedCrossings`](crate::kernel::AddedCrossings)): a boolean
+/// whose result is refused, or is wrong at one of those points, is done again without it.
 pub(crate) fn add_lost_crossings(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -565,7 +570,15 @@ pub(crate) fn add_lost_crossings(
     approx_tol_3d: Option<f64>,
     found: &mut SurfaceIntersection,
 ) -> Result<()> {
-    let Some((section, crossing)) = rulings(k, spline, domain, plane, plane_domain, approx_tol_3d)?
+    let readings = k.contact_readings();
+    if !readings.adds_crossings() {
+        return Ok(());
+    }
+    let Some(Rulings {
+        section,
+        crossing,
+        dips,
+    }) = rulings(k, spline, domain, plane, plane_domain, approx_tol_3d)?
     else {
         return Ok(());
     };
@@ -606,6 +619,8 @@ pub(crate) fn add_lost_crossings(
         .zip(section.deviations);
     for (((curve, kind), deviation), lost) in rulings.zip(lost) {
         if lost {
+            readings.crossings().note();
+            readings.crossings().note_dips(&dips);
             found.curves_3d.push(curve);
             found.curve_types.push(kind);
             found.deviations.push(deviation);
@@ -614,6 +629,53 @@ pub(crate) fn add_lost_crossings(
         }
     }
     Ok(())
+}
+
+/// A wall's plane section ([`rulings`]).
+struct Rulings {
+    section: SurfaceIntersection,
+    /// Which of its rulings are crossings.
+    crossing: Vec<bool>,
+    /// Where the wall is farthest from the plane between each two neighbouring contacts, on the
+    /// stretch of the rulings that lies on both.
+    dips: Vec<Dip>,
+}
+
+/// Points at which a profile's height is read between two contacts ([`dips_between`]).
+const DIP_READINGS: u32 = 16;
+
+/// Where the profile `generator` with the `heights` is farthest from the plane between each two
+/// neighbours of `ends`, moved by `along` onto the stretch of the rulings that is looked at. How
+/// far is given in units of `tolerance`.
+fn dips_between(
+    k: &Kernel,
+    generator: &Curve,
+    heights: &HeightProfile,
+    ends: &[f64],
+    along: Point3,
+    tolerance: f64,
+) -> Result<Vec<Dip>> {
+    let mut dips = Vec::new();
+    for pair in ends.windows(2) {
+        let &[a, b] = pair else { continue };
+        if a >= b {
+            continue;
+        }
+        let (mut far, mut farthest) = (0.0_f64, a);
+        for i in 1..DIP_READINGS {
+            let t = a + (b - a) * (f64::from(i) / f64::from(DIP_READINGS));
+            let gap = heights.gap(k, t)?;
+            if gap > far {
+                (far, farthest) = (gap, t);
+            }
+        }
+        let at = generator.evaluate_point(k, farthest)? + along;
+        dips.push(Dip {
+            at: [at.x, at.y, at.z],
+            tolerances: far / tolerance,
+        });
+    }
+    Ok(dips)
 }
 
 /// The plane section of a spline wall that is one profile moved along a straight line (an
@@ -631,7 +693,7 @@ fn rulings(
     plane: &Plane,
     plane_domain: &Extent2d,
     approx_tol_3d: Option<f64>,
-) -> Result<Option<(SurfaceIntersection, Vec<bool>)>> {
+) -> Result<Option<Rulings>> {
     let Some(net) = swept(spline) else {
         return Ok(None);
     };
@@ -666,7 +728,7 @@ fn rulings(
     ));
     let mut extrusion = SurfOfExtrusion::new(
         k,
-        generator,
+        generator.clone(),
         origin,
         net.by,
         Extent2d::from_bounds(start, 0.0, end, 1.0),
@@ -713,11 +775,27 @@ fn rulings(
     let Some(crossed) = heights.crossings(k, profile.min(), profile.max(), &contacts)? else {
         return Ok(None);
     };
-    let crossing = kept
+    let crossing: Vec<bool> = kept
         .iter()
         .filter_map(|&i| places.get(i))
         .map(|t| crossed.contains(t))
         .collect();
+    // from the profile to the middle of a crossing's ruling, which ends where the two faces do
+    let Some((ruling, &place)) = kept
+        .iter()
+        .filter_map(|&i| section.curves_3d.get(i).zip(places.get(i)))
+        .find(|(_, t)| crossed.contains(t))
+    else {
+        return Ok(None);
+    };
+    let whole = ruling.natural_interval();
+    let middle = ruling.evaluate_point(k, 0.5 * (whole.min() + whole.max()))?;
+    let along = middle - generator.evaluate_point(k, place)?;
+    let mut ends = vec![profile.min()];
+    ends.extend(contacts);
+    ends.push(profile.max());
+    let tolerance = approx_tol_3d.unwrap_or(EFF_ZERO_SQRT).max(EFF_ZERO_SQRT);
+    let dips = dips_between(k, &generator, &heights, &ends, along, tolerance)?;
     let curves = section
         .curves_3d
         .into_iter()
@@ -733,7 +811,11 @@ fn rulings(
             result.surface2_uv_curves.push(None);
         }
     }
-    Ok(Some((result, crossing)))
+    Ok(Some(Rulings {
+        section: result,
+        crossing,
+        dips,
+    }))
 }
 
 #[cfg(test)]
@@ -841,5 +923,44 @@ mod tests {
             0.120_149_564_241_417_3,
         ];
         assert!(!holds(&side, &[0.129_84, 0.571_944]));
+    }
+
+    /// `t (t - 1/2) (t - 1)` meets the plane at 0, 1/2, and 1, and is farthest from it, by
+    /// `sqrt(3) / 36`, at `1/2 -+ sqrt(3) / 6`. Read at 16 steps between two contacts, the farthest
+    /// is within half a step of there, on the ruling's stretch the profile is moved to.
+    #[test]
+    fn the_dips_are_where_the_side_is_farthest_from_the_plane() {
+        let heights = [0.0, 1.0 / 6.0, -1.0 / 6.0, 0.0];
+        let profile = over_the_plane(&heights);
+        let line = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(1.0, 0.0, 0.0, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let along = Point3::new(0.0, 7.0, 0.0);
+        let dips = dips_between(
+            &Kernel::default(),
+            &line,
+            &profile,
+            &[0.0, 0.5, 1.0],
+            along,
+            1e-6,
+        )
+        .unwrap();
+        let far = 3.0_f64.sqrt();
+        for (dip, at) in dips.iter().zip([0.5 - far / 6.0, 0.5 + far / 6.0]) {
+            assert!((dip.at[0] - at).abs() <= 1.0 / 64.0, "{dip:?} against {at}");
+            assert_eq!(dip.at[1], 7.0);
+            assert!((dip.tolerances * 1e-6 - far / 36.0).abs() < 2e-3, "{dip:?}");
+        }
+        assert_eq!(dips.len(), 2);
     }
 }
