@@ -887,6 +887,15 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
         );
         let m = measure(&s, "ArcLeaf");
         assert!(m.volume > 0.0, "volume {}", m.volume);
+        // The arc (chord 10, 4 high: radius (25 + 16) / 8 round (5, 4 - radius)) crosses x = 6 at
+        // this height, and the body has its corner there.
+        let radius = 41.0 / 8.0;
+        let crossing = solidcraft_geom::Vec3::new(6.0, 4.0 - radius + (radius * radius - 1.0).sqrt(), 0.0);
+        let world = s.world_state().unwrap();
+        let body = &world.body("ArcLeaf").unwrap().body;
+        assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed);
+        let corners: Vec<_> = body.record().vertices.iter().map(|v| solidcraft_geom::Vec3::from(v.point)).collect();
+        assert!(corners.iter().any(|c| (*c - crossing).length() < 1e-6), "no corner at {crossing:?}: {corners:?}");
     }
 
     // When a rail passes through section 1 and misses section 2, the refusal names section 2 even
@@ -918,6 +927,27 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
             .unwrap_err()
             .to_string();
         assert!(err.contains("section 2"), "expected section 2 refusal, got: {err}");
+    }
+}
+
+/// Two lofts saved by the 0.69.0 release CLI through circles at z = 0, 85.699 and 100 along an arc
+/// rail bulging 12 mm in: the middle circle lies on the arc, and 0.02 mm off it. Both build along
+/// the rail's samples. Taking the arc's exact crossing instead moved the first and refused the
+/// second (#35968), so that is done only where the samples are refused: opened and rebuilt, both
+/// keep the volume 0.69.0 gave them.
+#[test]
+fn lofts_saved_by_0_69_0_with_a_section_between_a_rail_s_samples_keep_their_shape() {
+    for (file, saved) in [("on", 508108.09968745), ("off", 508507.250296995)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-rail-section-{file}-its-arc-0.69.0.sc"));
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        let rebuilt = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (what, s) in [("opened", &s), ("rebuilt", &rebuilt)] {
+            let made = measure(s, "B").volume;
+            assert!((made - saved).abs() < 1e-8 * saved, "{file}, {what}: {made}, saved {saved}");
+        }
     }
 }
 

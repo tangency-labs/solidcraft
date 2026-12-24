@@ -670,15 +670,18 @@ impl PathSpan {
     /// same points as [`PathSpan::points_after_start`].
     #[must_use]
     pub fn points_after_start_at_planes(&self, tol: f64, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
-        if planes.is_empty()
-            || matches!(
-                *self,
-                PathSpan::Line { .. }
-                    | PathSpan::Curve {
-                        seg: Seg2::Line { .. },
-                        ..
-                    }
-            )
+        let straight = matches!(
+            *self,
+            PathSpan::Line { .. }
+                | PathSpan::Curve {
+                    seg: Seg2::Line { .. },
+                    ..
+                }
+        );
+        if straight
+            || planes
+                .iter()
+                .all(|&(origin, normal)| self.plane_crossings(origin, normal).is_empty())
         {
             return self.points_after_start(tol);
         }
@@ -1531,6 +1534,33 @@ mod tests {
             cubic.points_after_start_at_planes(1e-2, &[(Vec3::new(10.0, 0.0, 0.0), Vec3::X)]),
             cubic.points_after_start(1e-2)
         );
+        // The same for an arc and a line, bit for bit, whichever planes miss them.
+        let miss = [
+            (Vec3::new(0.0, 0.0, 3.0), Vec3::Z),
+            (Vec3::new(50.0, 0.0, 0.0), Vec3::X),
+        ];
+        let bits = |pts: Vec<Vec3>| -> Vec<[u64; 3]> {
+            pts.iter()
+                .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+                .collect()
+        };
+        for span in [
+            PathSpan::Arc {
+                a: Vec3::new(10.1, 0.3, 0.0),
+                center: Vec3::new(0.7, 0.2, 0.0),
+                axis: Vec3::Z,
+                angle: 1.3,
+            },
+            PathSpan::Line {
+                a: Vec3::new(0.1, 0.2, 0.0),
+                b: Vec3::new(7.3, 0.4, 0.0),
+            },
+        ] {
+            assert_eq!(
+                bits(span.points_after_start_at_planes(1e-2, &miss)),
+                bits(span.points_after_start(1e-2))
+            );
+        }
         // Circular arc of radius 10 in XY crossing x = 5 at (5, sqrt(75), 0).
         let arc = PathSpan::Arc {
             a: Vec3::new(10.0, 0.0, 0.0),
