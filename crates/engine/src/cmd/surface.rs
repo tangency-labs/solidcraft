@@ -7674,6 +7674,24 @@ mod tests {
         assert!((area(&opened, "A") - 920.0 - wall).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "A"));
     }
 
+    /// `extend-face-another-lies-on-0.71.0.sc`, written by the 0.71.0 release CLI: the same triangles
+    /// A, with its hole, and B, sewn along their diagonal; A's face untrimmed in place with its outer
+    /// boundary restored (400, lying over most of B), its corner beyond x - y = 14 trimmed off
+    /// (6 · 6 / 2 = 18), then B's side extended at (-3, 10) back to its surface's bounds. 0.71.0 took
+    /// A's face back to them and left B as it was: 400 + 260. The design opens showing that, says that
+    /// A came out differently, and Undo shows it rebuilt, B restored to its span 26 · 20: 382 + 520.
+    #[test]
+    fn an_extend_to_bounds_of_a_face_another_lies_on_saved_by_0_71_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-face-another-lies-on-0.71.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert!((area(&opened, "A") - 660.0).abs() < 1e-6, "shown as 0.71.0 saved it at first: {}", area(&opened, "A"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently"), "{said}");
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "A") - 902.0).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "A"));
+    }
+
     /// #34052: three picks, the first one's face growing over the second's point. A step: the
     /// triangle under the square's diagonal at z = 0 (A, 200), the one over it at z = 0.5 (B, 200),
     /// a riser between them (20√2 · 0.5 = 10√2), and a triangle C hanging from A's side y = 0,

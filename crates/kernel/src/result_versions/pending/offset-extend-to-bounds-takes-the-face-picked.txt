@@ -1,0 +1,1 @@
+offset: Surface Extend back to the surface's bounds takes the face whose edge is picked where another face lies on it (#34052): it found the face again by a point inside it, and took the other one
