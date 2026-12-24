@@ -5853,7 +5853,7 @@ fn first_to_part(
 /// ([`first_to_part`]). Past that the edge of the two planes is gone and the moved face's edge
 /// with the quadric closes on itself, which the local move does not make: trimmed as if the
 /// corner were there, the faces close into a solid that is not the moved one. `None` otherwise:
-/// the corner adds no reach, as before.
+/// the corner is left to [`corner_passes_wall`].
 ///
 /// # Errors
 ///
@@ -5909,8 +5909,9 @@ fn corner_line_leaves(
 /// more than the B-rep tolerance of the vertex ([`quadric::plane_apart_near`]): the moved
 /// plane passes the kept wall there (a notch through the rim of a drafted block's side,
 /// passed leaning in or left inside the top leaning out), so the vertex has no image and the
-/// wall would have to be cut back or closed ([`OffsetFailure::SideMissesFace`]). `None`
-/// otherwise: the corner adds no reach, as before.
+/// wall would have to be cut back or closed ([`OffsetFailure::SideMissesFace`]). Asked after
+/// [`corner_line_leaves`], which knows how far a plane that keeps its direction could move: `h`
+/// is only a radius the proof held in. `None` otherwise: the corner adds no reach, as before.
 ///
 /// # Errors
 ///
@@ -6195,36 +6196,40 @@ fn corner(
                     let meeting = corner_with_quadric(p, x, y, q, at.tangent_sine, at.tolerance);
                     match meeting {
                         CornerMeeting::Within(reach) => Some(reach),
-                        // (solidcraft#18252) the planes' line apart from the quadric at a
-                        // corner of three faces: a moved plane that passes a kept wall
-                        // there is refused naming the wall, where that is proved
+                        // the planes' line apart from the quadric at a corner of three
+                        // faces: refused with the reason, where one is proved
                         CornerMeeting::Nowhere
                             if others.len() == 2
                                 && planes_line(p, x, y, at.tangent_sine).is_some() =>
                         {
                             let faces = [at.own, Some(*fc), Some(*fd)];
-                            let named = corner_passes_wall(
+                            // (solidcraft#38495) a plane that keeps its direction and whose
+                            // line with the kept plane has left the wall on the way: how
+                            // far it could move is known. Asked first: the new plane is
+                            // apart from the wall near the vertex there too, which says
+                            // nothing of the distance
+                            let named = corner_line_leaves(
                                 k,
                                 b,
-                                at.vertex,
                                 p,
                                 faces,
                                 three,
                                 is_moved,
-                                at.tangent_sine,
+                                [at.tangent_sine, at.tolerance],
                             )?;
-                            // (solidcraft#38495) or one whose line with the kept plane has
-                            // left the wall on the way
+                            // (solidcraft#18252) or any other moved plane that passes a
+                            // kept wall there: refused naming the wall
                             let named = match named {
                                 Some(named) => Some(named),
-                                None => corner_line_leaves(
+                                None => corner_passes_wall(
                                     k,
                                     b,
+                                    at.vertex,
                                     p,
                                     faces,
                                     three,
                                     is_moved,
-                                    [at.tangent_sine, at.tolerance],
+                                    at.tangent_sine,
                                 )?,
                             };
                             if let Some(named) = named {

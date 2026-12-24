@@ -7492,6 +7492,7 @@ fn refused_past_side(b: &Body, at: [f64; 3], d: f64, room: f64) {
 /// R the part is (pi (25^3 - R^3) / 3 - G(25) + G(R)) / 0.3: 34145.866 unmoved, 35841.764 at 8.333
 /// and 36747.380 at 15.833.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_cones_top_rises_while_its_rim_reaches_the_flat_down_its_side() {
     all_fixes();
     let segments = |r: f64| {
@@ -7559,7 +7560,10 @@ fn a_cones_top_raised_past_the_flat_down_its_side_is_refused_with_the_room() {
 ///
 /// Short of that each still moves.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and cutter placement
 fn a_flat_top_raised_past_where_a_flat_and_a_curved_side_meet_is_refused_with_the_room() {
+    // how to make the part, a point of its top, the room, and a move short of it and one past it
+    type Part<'a> = (&'a dyn Fn() -> Body, [f64; 3], f64, [f64; 2]);
     all_fixes();
     let less = |a: Body, b: Body| {
         crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
@@ -7595,7 +7599,7 @@ fn a_flat_top_raised_past_where_a_flat_and_a_curved_side_meet_is_refused_with_th
             .unwrap();
         less(make_cylinder([0.0; 3], 10.0, 50.0).unwrap(), cutter)
     };
-    let parts: [(&dyn Fn() -> Body, [f64; 3], f64, [f64; 2]); 3] = [
+    let parts: [Part; 3] = [
         (&holed, [30.0, -30.0, 50.0], 50.0 / 3.0, [16.5, 17.0]),
         (&ball, [0.0, 0.0, 5.0], 75f64.sqrt() - 5.0, [3.6, 4.0]),
         (&leaning, [0.0, 0.0, 50.0], 25.0, [24.0, 30.0]),

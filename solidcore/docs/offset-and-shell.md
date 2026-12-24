@@ -749,8 +749,10 @@ cylinder's or ball's) equation on it is a quadratic in the distance moved. Its f
 the line leaves the side (`reach.rs` `line_leaves`). The root is taken from enclosed coefficients
 and rounded down, so the distance is never past the contact, however slight the taper. A move past
 it is refused naming that distance (`OffsetFailure::PastSide`), the smallest of all the moved
-face's corners (`first_to_part`). A plane that turns is not decided there. Building these bodies
-is open.
+face's corners (`first_to_part`). This is decided before `corner_passes_wall`: the raised top is
+apart from the cone near the old corner as well, but the radius that proof holds in is not a
+distance the top could move. A plane that turns is not decided there and stays with
+`corner_passes_wall`. Building these bodies is open.
 
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's
