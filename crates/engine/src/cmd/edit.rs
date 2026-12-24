@@ -2561,6 +2561,19 @@ fn picks_past_marker(cmd: &str, name: &str, what: &str) -> EngineError {
     )
 }
 
+/// A copy of the design with the history marker just before the feature `id`, where it is further
+/// back: what `id` is made on can be read there. `None` where the design itself has it.
+pub(super) fn built_to(s: &Session, id: u64) -> Option<Session> {
+    let at = s.doc.feature_index(id)?;
+    if s.doc.marker.is_none_or(|marker| marker >= at) {
+        return None;
+    }
+    let mut built = s.scratch();
+    built.doc_mut().marker = Some(at);
+    built.refresh();
+    Some(built)
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -2772,6 +2785,25 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, removed_pair_message(&p.id)));
         }
     }
+    // A Surface Chamfer keeps the up it was made with (#38421). One given its second size, or
+    // another surface, by this edit takes the design's now, as `surface.chamfer` does, and so does
+    // one whose saved up is no direction.
+    if let (
+        FeatureKind::SurfaceChamfer { a: old_a, b: old_b, distance2: old_second, angle: old_angle, up: was, .. },
+        FeatureKind::SurfaceChamfer { a, b, distance2, angle, up, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
+        *up = if distance2.is_none() && angle.is_none() {
+            None
+        } else if (old_second.is_some() || old_angle.is_some()) && a == old_a && b == old_b && was.is_none_or(solidcraft_doc::is_direction) {
+            *was
+        } else {
+            s.flush_deferred_edits();
+            let built = built_to(s, id);
+            let s = built.as_ref().unwrap_or(&*s);
+            super::surface::design_up(s, &s.model.state_before(id), a, b)
+        };
+    }
     // serde drops fields the definition doesn't have without a word: refuse them, or a typo
     // would report success and change nothing.
     let after = serde_json::to_value(&nf).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -2780,8 +2812,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A value the edit gives is checked as one given to the feature's own command (#37974). One the
     // feature was saved with stays as it is, so its other values can still be edited.
-    super::features::check_changed_values(&f.kind, &nf.kind, cmd)?;
-    let _saved = super::features::SavedValues::keep(f.kind.values().into_iter().map(|(_, value)| value));
+    super::features::check_changed_values(&s.doc, &f.kind, &nf.kind, cmd)?;
+    let _saved = super::features::SavedValues::keep(&s.doc, f.kind.values().into_iter().map(|(_, value)| value));
     super::features::normalize_pattern_exclusions(
         s,
         &mut nf.kind,
@@ -2857,6 +2889,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             let (su, sv) = (sets_path(set, "u"), sets_path(set, "v"));
             u.iter().map(|_| su).chain(v.iter().map(|_| sv)).collect()
         }
+        FeatureKind::SurfaceExtend { .. } => vec![sets_path(set, "body") || sets_path(set, "edges")],
         _ => Vec::new(),
     };
     let resent = sent_lists.iter().any(|sent| *sent);
@@ -4749,7 +4782,7 @@ fn with_ahead(mut broken: Vec<(String, String)>, ahead: &[(String, Vec<String>)]
     broken
 }
 
-/// The edges a patch on edges or a boundary surface picks, each list with the body it is given
+/// The edges a patch on edges, a boundary surface or an extension picks, each list with the body it is given
 /// on, in the order their names are kept (`solidcraft_doc::surface_edge_names`), after whether
 /// they are picked where the bodies are shown. `None` for every other kind.
 type SurfaceEdgePicks = (bool, Vec<(Option<String>, Vec<cad_values::Vec3>)>);
@@ -4763,6 +4796,7 @@ fn surface_edge_picks(kind: &FeatureKind) -> Option<SurfaceEdgePicks> {
         FeatureKind::SurfaceNetwork { u, v, .. } => {
             Some((false, u.iter().chain(v).map(|c| (c.body.as_ref().map(|b| b.0.clone()), solidcraft_doc::plain(&c.edges))).collect()))
         }
+        FeatureKind::SurfaceExtend { body, edges, .. } => Some((false, vec![(Some(body.to_string()), solidcraft_doc::plain(edges))])),
         _ => None,
     }
 }
@@ -5612,11 +5646,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
-    if let FeatureKind::Rib { whole_curves, .. } = &old.kind
+    if let FeatureKind::Rib { whole_curves, copies_keep_side, .. } = &old.kind
         && (cid == "solid.rib" || cid == "solid.web")
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("copies_keep_side").or_insert_with(|| json!(copies_keep_side));
     }
     if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
         && cid == "surface.extrude"
@@ -6177,7 +6212,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             .then(crate::frames::world_geometry);
         // A dialog sends every value of the feature, also those it was saved with and nobody
         // touched (#38118). The ones it changes are checked against them below.
-        let _saved = super::features::SavedValues::keep(old.kind.values().into_iter().map(|(_, value)| value));
+        let _saved = super::features::SavedValues::keep(&s.doc, old.kind.values().into_iter().map(|(_, value)| value));
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
@@ -6198,7 +6233,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(kept) = &kept_vectors {
         keep_saved_values(&old.kind, &mut new.kind, kept).map_err(|why| bad(cmd, why))?;
     }
-    super::features::check_changed_values(&old.kind, &new.kind, cmd)?;
+    super::features::check_changed_values(&s.doc, &old.kind, &new.kind, cmd)?;
     let shown_by_join = newly_shown_by_join(s, &trial, &model_before, idx);
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list. A component it copied from two of its
@@ -6259,6 +6294,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. })
     | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. }) = (&old.kind, &mut new.kind)
     {
+        *after = *before;
+    }
+    // So does a scale by different factors: they stay along the directions it was made with.
+    if let (FeatureKind::Scale { turn: before, .. }, FeatureKind::Scale { factors: Some(_), turn: after, .. }) = (&old.kind, &mut new.kind) {
         *after = *before;
     }
     // A reversed plane stays turned over the way it was saved (#30164): one seen from behind
