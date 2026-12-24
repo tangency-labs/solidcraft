@@ -673,7 +673,8 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   classified in another face pair, at the sum of the zone tolerances and with a separation
   proof for some kinds of curve only (above), so at e = 1.25e-5 and 60° the rim met the edge
   and the edge met the hyperbola while the hyperbola was proved clear of the rim. No set of
-  vertices has that, and a corner of the prism stayed whole or the boolean refused (#37653).
+  vertices has that, and a corner of the prism stayed whole or the boolean refused
+  (`a_cone_just_touching_a_prisms_flats_cuts_every_corner`, `solidcore-ops/tests/boolean.rs`).
   Across the common tangent the three curves are the corners of the triangle the surfaces'
   tangent planes make. Each face pair reads that triangle from the three surfaces and groups
   its corners: two are one place within the coincidence reach of each other, or where each is
