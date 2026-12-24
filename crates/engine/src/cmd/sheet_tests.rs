@@ -1762,6 +1762,140 @@ fn a_further_bend_can_turn_the_other_way() {
     assert!(r.is_err(), "{r:?}");
 }
 
+/// Two bends in a row share the flat between them (#28156). At T = R = 2.5 each 90° bend takes
+/// (R + T)·tan 45° = 5 of a first flange's height, to its outer sharp: one 10 high is left no flat
+/// and builds, a second bend in the same feature (`then`) or in its own giving the same part; one
+/// 7 high would leave −3, so the two bends would overlap, and either way the second is refused,
+/// naming the 3 mm the flat between them lacks. Before, both built with no error, the bends folded
+/// through each other.
+#[test]
+fn a_second_bend_that_does_not_fit_past_the_first_is_refused() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name":"R","thickness":"2.5 mm","bend_radius":"2.5 mm","k_factor":0.44,"active":true}));
+        base(&mut s, 100.0, 50.0);
+        s
+    };
+    // The 100 × 50 base less the first bend's setback, 5; two quarter bends, π/4·(5² − 2.5²) each
+    // across 100; the second flange's leg, 20 − 5, at 2.5 thick.
+    let want = 100.0 * 45.0 * 2.5 + 2.0 * PI / 4.0 * (25.0 - 6.25) * 100.0 + 15.0 * 100.0 * 2.5;
+    let mut chained = start();
+    run(&mut chained, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 10, "then": [{"height": 20}]}));
+    assert!(no_errors_or_warnings(&chained), "{:?}", chained.model.results);
+    assert!(rel(volume(&mut chained), want) < 1e-9, "{} vs {want}", volume(&mut chained));
+    let mut by_hand = start();
+    run(&mut by_hand, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 10}));
+    run(&mut by_hand, "sheet.flange", json!({"edges": [[50, 2.5, 10]], "height": 20}));
+    assert!(no_errors_or_warnings(&by_hand), "{:?}", by_hand.model.results);
+    assert!(rel(volume(&mut by_hand), want) < 1e-9, "{} vs {want}", volume(&mut by_hand));
+
+    let overlap = "the panel is flat for only 2.000 mm past the bend before it, so the two bends would overlap: make the part between the two bends at least 3.000 mm wider";
+    let mut chained = start();
+    let e = chained.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5]], "height": 7, "then": [{"height": 20}]})).err().map(|e| e.to_string());
+    assert!(e.as_deref().is_some_and(|e| e.contains(overlap)), "{e:?}");
+    assert_eq!(chained.doc.features.len(), 2, "nothing was added");
+    let mut by_hand = start();
+    run(&mut by_hand, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 7}));
+    for pick in [[50.0, 2.5, 7.0], [50.0, 0.0, 7.0]] {
+        let e = by_hand.execute("sheet.flange", &json!({"edges": [pick], "height": 20})).err().map(|e| e.to_string());
+        assert!(e.as_deref().is_some_and(|e| e.contains(overlap)), "{pick:?}: {e:?}");
+    }
+    assert_eq!(by_hand.doc.features.len(), 3, "nothing was added");
+}
+
+/// Only a bend whose flat side faces the new edge takes flat from it (#28156). A 100 x 60 sheet
+/// (T = R = 2) has a slot from y = 5 to 7, open at x = 0. The flange on the slot's edge at y = 7
+/// bends over y = 7 to 11, away from the edge at y = 0, whose own bend takes y = 0 to 4: they are
+/// 3 mm apart, and both build, whichever comes first.
+#[test]
+fn a_bend_across_a_slot_that_faces_away_leaves_the_next_bend_its_flat() {
+    // The sheet less the slot, less each bend's setback of 4; a quarter bend, π/4·(4² − 2²), and
+    // the leg past it, on the 60 of the slot's edge and the 100 of the sheet's.
+    let want = (100.0 * 60.0 - 60.0 * 2.0) * 2.0 + 60.0 * (PI * 3.0 + (5.0 - 4.0 - 4.0) * 2.0) + 100.0 * (PI * 3.0 + (20.0 - 4.0 - 4.0) * 2.0);
+    let slot = json!({"edges": [[30, 7, 2]], "height": 5, "angle": 90, "flip": true, "bend_relief_shape": "tear"});
+    let outer = json!({"edges": [[50, 0, 2]], "height": 20, "angle": 90});
+    for (name, order) in [("slot first", [&slot, &outer]), ("outer first", [&outer, &slot])] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name":"R","thickness":"2 mm","bend_radius":"2 mm","k_factor":0.44,"active":true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 60], [0, 60], [0, 7], [60, 7], [60, 5], [0, 5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        for flange in order {
+            run(&mut s, "sheet.flange", flange.clone());
+        }
+        assert!(no_errors_or_warnings(&s), "{name}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{name}: {} vs {want}", volume(&mut s));
+    }
+}
+
+/// A strip with a 120° flange on both long edges (T = 1, R = 1.5) needs 2·2.5·tan 60° = 8.66025
+/// of width for its two bends. 8.66, the same size rounded to two decimals, builds (#28156). A
+/// strip that is refused builds once it is as much wider as the message asks for.
+#[test]
+fn a_strip_between_two_bends_may_be_rounded_and_the_width_asked_for_is_enough() {
+    let strip = |width: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name":"R","thickness":"1 mm","bend_radius":"1.5 mm","k_factor":0.44,"active":true}));
+        base(&mut s, 100.0, width);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1]], "height": 20, "angle": 120}));
+        let e = s.execute("sheet.flange", &json!({"edges": [[50, width, 1]], "height": 20, "angle": 120})).err().map(|e| e.to_string());
+        assert!(e.is_some() || no_errors_or_warnings(&s), "{width}: {:?}", s.model.results);
+        (s, e)
+    };
+    let (mut rounded, e) = strip(8.66);
+    assert_eq!(e, None);
+    // A wider strip has only more flat between the same two bends: 100 x 1 for each mm.
+    let (mut wide, e) = strip(9.0);
+    assert_eq!(e, None);
+    let want = volume(&mut wide) - (9.0 - 8.66) * 100.0;
+    // The bends overlap by 0.00025 of the width, so the part is that much of the flat off at
+    // most, give or take the rounding of the volumes.
+    let off = (5.0 * 3.0_f64.sqrt() - 8.66) * 100.0 + 1e-6;
+    assert!((volume(&mut rounded) - want).abs() <= off, "{} vs {want}", volume(&mut rounded));
+
+    for width in [8.6, 8.6543, 8.4321, 8.0, 7.7777] {
+        let e = strip(width).1.unwrap_or_default();
+        let asked: f64 = e.split("at least ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN);
+        let lacks = 5.0 * 3.0_f64.sqrt() - width;
+        assert!(asked >= lacks - 1e-6 && asked < lacks + 0.002, "{width}: asks for {asked}, lacks {lacks}: {e}");
+        assert_eq!(strip(width + asked).1, None, "{width} + {asked}");
+    }
+}
+
+/// `sheet-flanges-overlap-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the plate of
+/// [`a_second_bend_that_does_not_fit_past_the_first_is_refused`] with the 7 high flange `First` and
+/// the 20 high `Second` on its far edge, which that release built with the two bends folded through
+/// each other (#28156). Opened now, the user is told the plate came out differently, `Second` says
+/// why it is refused, and the saved body is shown and kept. Undo shows the rebuild, which has
+/// `First` alone, and Redo the saved body again.
+#[test]
+fn flanges_whose_bends_overlap_saved_by_0_69_0_say_so_on_open_and_keep_the_saved_body() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flanges-overlap-0.69.0.sc");
+    // The base less the first bend's setback, 5, and the first bend; then what is past it. As saved,
+    // the second bend and its leg of 20 - 5, as if the flat between had room (it lacks 3). Rebuilt,
+    // the first flange's own leg of 7 - 5.
+    let bend = PI / 4.0 * (25.0 - 6.25) * 100.0;
+    let as_saved = 100.0 * 45.0 * 2.5 + 2.0 * bend + 15.0 * 100.0 * 2.5;
+    let first_alone = 100.0 * 45.0 * 2.5 + bend + 2.0 * 100.0 * 2.5;
+    let refusal = "make the part between the two bends at least 3.000 mm wider";
+    let refused = |s: &Session| {
+        let second = s.doc.find_feature("Second").unwrap().id;
+        s.model.result(second).and_then(|r| r.error.as_deref()).is_some_and(|e| e.contains(refusal))
+    };
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(refused(&s), "Second says why it is refused: {:?}", s.model.results);
+    assert!(rel(volume(&mut s), as_saved) < 1e-9, "kept as saved: {} vs {as_saved}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(&s), "the rebuild refuses Second: {:?}", s.model.results);
+    assert!(rel(volume(&mut s), first_alone) < 1e-9, "rebuilt: {} vs {first_alone}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(rel(volume(&mut s), as_saved) < 1e-9, "kept again after redo: {} vs {as_saved}", volume(&mut s));
+}
+
 /// The wall bracket with a path sketched across the end edge of its wall, at half its height: the
 /// lines through `points` (sketch coordinates, x and y as the world's).
 fn path_sketch(s: &mut Session, points: Value) {
