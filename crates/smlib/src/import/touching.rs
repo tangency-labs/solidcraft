@@ -35,11 +35,12 @@ use solidcore_record::brep as b;
 
 use super::{R, Unsupported};
 
-/// A record whose touching solids share their edges and vertices again, with the pairs of shells
-/// that now touch: on their empty side they are one runtime shell in SMLib.
+/// A record whose touching solids or cavities share their edges and vertices again, with the
+/// pairs of shells that now touch, each with whether it is their material side: on that side
+/// (solids: the empty one; cavities: the material one) they are one runtime shell in SMLib.
 pub(super) struct Glued {
     pub(super) brep: b::Brep,
-    pub(super) joined: Vec<(u32, u32)>,
+    pub(super) joined: Vec<(u32, u32, bool)>,
 }
 
 fn idx(i: usize) -> R<u32> {
@@ -88,6 +89,14 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
         })
         .collect();
     let closed = |s: u32| space.get(s as usize).copied().flatten().is_some();
+    // The material region each of those shells bounds.
+    let solid: Vec<Option<usize>> = listed
+        .iter()
+        .map(|rs| match rs.as_slice() {
+            [p, q] if material(*p) != material(*q) => Some(if material(*p) { *p } else { *q }),
+            _ => None,
+        })
+        .collect();
 
     // The one closed shell of material each edge is in: two uses, both on faces of that shell.
     let shell_of_face = |f: u32| face_shell.get(f as usize).copied().flatten().map(|(s, _)| s);
@@ -127,7 +136,8 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     }
 
     // Vertices at the very same point, each of another shell, whose shells share their empty
-    // region: one vertex.
+    // region (solids) or bound one material region round different empty ones (cavities): one
+    // vertex.
     let mut by_point: BTreeMap<[u64; 3], Vec<u32>> = BTreeMap::new();
     for (v, vertex) in brep.vertices.iter().enumerate() {
         if let Some(Some(Some(_))) = vertex_shell.get(v) {
@@ -136,7 +146,7 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     }
     let vertex_in = |v: u32| vertex_shell.get(v as usize).copied().flatten().flatten();
     let mut vertex_rep: Vec<u32> = (0..brep.vertices.len()).map(idx).collect::<R<_>>()?;
-    let mut joined: Vec<(u32, u32)> = Vec::new();
+    let mut joined: Vec<(u32, u32, bool)> = Vec::new();
     for group in by_point.values().filter(|g| g.len() > 1) {
         let shells: Vec<u32> = group.iter().filter_map(|&v| vertex_in(v)).collect();
         let mut distinct = shells.clone();
@@ -144,7 +154,13 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
         distinct.dedup();
         let around = |s: u32| space.get(s as usize).copied().flatten();
         let first = shells.first().copied();
-        if distinct.len() != group.len() || !shells.iter().all(|&s| around(s) == first.and_then(around)) {
+        let inside = |s: u32| solid.get(s as usize).copied().flatten();
+        let solids = shells.iter().all(|&s| around(s) == first.and_then(around));
+        let mut spaces: Vec<Option<usize>> = shells.iter().map(|&s| around(s)).collect();
+        spaces.sort_unstable();
+        spaces.dedup();
+        let cavities = spaces.len() == shells.len() && shells.iter().all(|&s| inside(s) == first.and_then(inside));
+        if distinct.len() != group.len() || !(solids || cavities) {
             continue;
         }
         let (Some(&rep), Some(rep_shell)) = (group.first(), first) else { continue };
@@ -152,8 +168,8 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
             if let Some(slot) = vertex_rep.get_mut(v as usize) {
                 *slot = rep;
             }
-            if !joined.contains(&(rep_shell, s)) {
-                joined.push((rep_shell, s));
+            if !joined.contains(&(rep_shell, s, !solids)) {
+                joined.push((rep_shell, s, !solids));
             }
         }
     }
@@ -234,7 +250,14 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     let mut edge_rep: Vec<u32> = (0..brep.edges.len()).map(idx).collect::<R<_>>()?;
     let mut merged_uses: BTreeMap<u32, Vec<b::EdgeUseRef>> = BTreeMap::new();
     for &(p, q) in &pairs {
-        let (Some(wp), Some(wq)) = (wedge(p)?, wedge(q)?) else { return Ok(None) };
+        let (Some(mut wp), Some(mut wq)) = (wedge(p)?, wedge(q)?) else { return Ok(None) };
+        // Two cavities' copies each bound a wedge of space, not of material: each pair goes
+        // [into the space, out of it].
+        let space_of = |e: u32| edge_shell.get(e as usize).copied().flatten().and_then(|s| space.get(s as usize).copied().flatten());
+        if space_of(p) != space_of(q) {
+            wp.reverse();
+            wq.reverse();
+        }
         merged_uses.insert(p, wp.into_iter().chain(wq).collect());
         if let Some(slot) = edge_rep.get_mut(q as usize) {
             *slot = p;

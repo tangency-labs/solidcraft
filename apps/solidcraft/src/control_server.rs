@@ -16,7 +16,7 @@ use solidcraft_ui_egui::control_switch;
 
 /// Wakes the app's event loop for a control request: the window runner runs the app's logic pass
 /// for it at once, without waiting for the compositor's next frame (#743). The waker arrives when
-/// the event loop starts (eframe's `event_loop_ready` hook, or our own runner's `Waker`); until
+/// the event loop starts (the runner's `Waker`); until
 /// then the requests ride the usual `request_repaint` repaint.
 #[derive(Clone, Default)]
 pub struct Wake {
