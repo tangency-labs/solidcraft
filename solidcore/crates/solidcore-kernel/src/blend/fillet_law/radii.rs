@@ -21,11 +21,39 @@ const OP_FROM: &str = "blend::fillet_executive::FilletLaw::radii_from";
 const OP_CHAIN: &str = "blend::fillet_executive::FilletLaw::chain_of_radii";
 
 impl FilletLaw {
+    /// `knots` and `radii` of a law of `degree` without the control radii that have no effect:
+    /// an end knot repeated more than `degree + 1` times carries, per knot too many, an
+    /// outermost control radius whose basis function has no length to act over. Each goes with
+    /// one of those knots, which leaves the radius as it was at every position, so the law is a
+    /// part of the slices given: all of them for a law without such knots.
+    ///
+    /// The curve's own construction reduces such an end knot too, but keeps the outermost
+    /// control point and drops the ones inside it, which is another radius (#38536).
+    #[must_use]
+    pub fn without_idle_ends<'a>(
+        degree: usize,
+        knots: &'a [f64],
+        radii: &'a [f64],
+    ) -> (&'a [f64], &'a [f64]) {
+        let order = degree.saturating_add(1);
+        let first = knots.iter().take_while(|&u| Some(u) == knots.first());
+        let last = knots.iter().rev().take_while(|&u| Some(u) == knots.last());
+        let from = first.count().saturating_sub(order);
+        let idle_after = last.count().saturating_sub(order);
+        let kept_knots = knots.get(from..knots.len().saturating_sub(idle_after));
+        let kept_radii = radii.get(from..radii.len().saturating_sub(idle_after));
+        match (kept_knots, kept_radii) {
+            (Some(k), Some(r)) => (k, r),
+            _ => (knots, radii),
+        }
+    }
+
     /// The law of a clamped B-spline radius of `degree` over `knots` (from 0 to 1, `n +
     /// degree + 1` of them) with the control radii `radii` (`n` of them): its curve's control
     /// points are `(r_i, g_i, 0)`, `g_i` the Greville abscissa of control point i. `reversed`
     /// runs it from the edge's end: the knots mirrored about 1/2 and the radii taken from
-    /// the last. The law's edge map is the whole curve, 0 to 1.
+    /// the last. The law's edge map is the whole curve, 0 to 1. Control radii that have no
+    /// effect are left out first ([`Self::without_idle_ends`]).
     ///
     /// # Errors
     /// [`SolidError::InvalidInput`] for knots and radii whose counts do not make a B-spline of
@@ -41,6 +69,7 @@ impl FilletLaw {
                 "a law has degree + 1 to n control radii and n + degree + 1 knots",
             ));
         }
+        let (knots, radii) = Self::without_idle_ends(degree, knots, radii);
         let kv: Vec<f64> = if reversed {
             knots.iter().rev().map(|&u| 1.0 - u).collect()
         } else {
@@ -380,41 +409,6 @@ mod tests {
         }
     }
 
-    /// A straight law's radius runs from its first radius to its last, reversed from the
-    /// last; a bent one has its corner at the inner knot, mirrored when reversed.
-    #[test]
-    fn a_law_of_radii_runs_along_its_curve() {
-        let law = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], false).unwrap();
-        let c = law.law_curve().unwrap();
-        let (lo, hi) = (
-            c.evaluate(0.0, 0, false, false).unwrap(),
-            c.evaluate(1.0, 0, false, false).unwrap(),
-        );
-        assert_eq!((lo[0].x, hi[0].x), (1.0, 2.0));
-        assert_eq!((lo[0].y, hi[0].y), (0.0, 1.0));
-        let back = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], true).unwrap();
-        assert_eq!(
-            back.law_curve()
-                .unwrap()
-                .evaluate(0.0, 0, false, false)
-                .unwrap()[0]
-                .x,
-            2.0
-        );
-
-        let edge = Extent1d::from_raw(0.0, 10.0);
-        let bent =
-            FilletLaw::of_radii(1, &[0.0, 0.0, 0.25, 1.0, 1.0], &[1.0, 2.0, 1.0], false).unwrap();
-        assert_eq!(bent.corner_parameters(&edge, false).unwrap(), vec![2.5]);
-        let bent =
-            FilletLaw::of_radii(1, &[0.0, 0.0, 0.25, 1.0, 1.0], &[1.0, 2.0, 1.0], true).unwrap();
-        assert_eq!(bent.corner_parameters(&edge, false).unwrap(), vec![7.5]);
-        let straight =
-            FilletLaw::of_radii(1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 1.5, 2.0], false).unwrap();
-        assert!(straight.corner_parameters(&edge, false).unwrap().is_empty());
-        assert!(FilletLaw::of_radii(1, &[0.0, 0.0, 1.0], &[1.0, 2.0], false).is_err());
-    }
-
     /// A closed law read from another place on its edge. 1 -> 2 -> 1 from a quarter: 1.5, up to
     /// 2 a quarter on, down to 1 where it closed (three quarters on), back to 1.5. The parabola
     /// 2 + 2 u (1 - u) (control radii 2, 3, 2) from a half: 2.5 at both ends, 2 at the middle,
@@ -458,5 +452,89 @@ mod tests {
             FilletLaw::radii_from(1, &jumps, &[1.0, 2.0, 3.0, 1.0], false, 0.5).unwrap();
         assert_eq!(knots, [0.0, 0.0, 0.5, 1.0, 1.0]);
         assert_eq!(radii, [2.5, 1.0, 2.5]);
+    }
+
+    /// A straight law's radius runs from its first radius to its last, reversed from the
+    /// last; a bent one has its corner at the inner knot, mirrored when reversed.
+    #[test]
+    fn a_law_of_radii_runs_along_its_curve() {
+        let law = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], false).unwrap();
+        let c = law.law_curve().unwrap();
+        let (lo, hi) = (
+            c.evaluate(0.0, 0, false, false).unwrap(),
+            c.evaluate(1.0, 0, false, false).unwrap(),
+        );
+        assert_eq!((lo[0].x, hi[0].x), (1.0, 2.0));
+        assert_eq!((lo[0].y, hi[0].y), (0.0, 1.0));
+        let back = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], true).unwrap();
+        assert_eq!(
+            back.law_curve()
+                .unwrap()
+                .evaluate(0.0, 0, false, false)
+                .unwrap()[0]
+                .x,
+            2.0
+        );
+
+        let edge = Extent1d::from_raw(0.0, 10.0);
+        let bent =
+            FilletLaw::of_radii(1, &[0.0, 0.0, 0.25, 1.0, 1.0], &[1.0, 2.0, 1.0], false).unwrap();
+        assert_eq!(bent.corner_parameters(&edge, false).unwrap(), vec![2.5]);
+        let bent =
+            FilletLaw::of_radii(1, &[0.0, 0.0, 0.25, 1.0, 1.0], &[1.0, 2.0, 1.0], true).unwrap();
+        assert_eq!(bent.corner_parameters(&edge, false).unwrap(), vec![7.5]);
+        let straight =
+            FilletLaw::of_radii(1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 1.5, 2.0], false).unwrap();
+        assert!(straight.corner_parameters(&edge, false).unwrap().is_empty());
+        assert!(FilletLaw::of_radii(1, &[0.0, 0.0, 1.0], &[1.0, 2.0], false).is_err());
+    }
+
+    /// #38536: a degree 2 law needs each end knot three times. Given four times, the outermost
+    /// control radius there has no effect, and the law is the shorter one without it, at one end
+    /// or both, from either side. By hand the shorter law is 0.6 at its start, 2.081 at its end
+    /// and, at its one inner knot, halfway between 2.417 and 0.9: 1.6585.
+    #[test]
+    fn a_law_with_an_end_knot_too_many_is_the_law_without_it() {
+        let short_knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let short_radii = [0.6, 2.417, 0.9, 2.081];
+        let radius = |knots: &[f64], radii: &[f64], reversed: bool, t: f64| {
+            let law = FilletLaw::of_radii(2, knots, radii, reversed).unwrap();
+            law.law_curve()
+                .unwrap()
+                .evaluate(t, 0, false, false)
+                .unwrap()[0]
+                .x
+        };
+        for (t, r) in [(0.0, 0.6), (0.5, 1.6585), (1.0, 2.081)] {
+            assert!((radius(&short_knots, &short_radii, false, t) - r).abs() < 1e-12);
+        }
+        let start = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let end = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let both = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let cases: [(&[f64], &[f64]); 3] = [
+            (&start, &[2.35, 0.6, 2.417, 0.9, 2.081]),
+            (&end, &[0.6, 2.417, 0.9, 2.081, 2.351]),
+            (&both, &[2.35, 0.6, 2.417, 0.9, 2.081, 2.351]),
+        ];
+        for (knots, radii) in cases {
+            assert_eq!(
+                FilletLaw::without_idle_ends(2, knots, radii),
+                (&short_knots[..], &short_radii[..])
+            );
+            for reversed in [false, true] {
+                for t in [0.0, 0.125, 0.25, 0.5, 0.75, 1.0] {
+                    assert_eq!(
+                        radius(knots, radii, reversed, t),
+                        radius(&short_knots, &short_radii, reversed, t),
+                        "{knots:?} reversed {reversed} at {t}"
+                    );
+                }
+            }
+        }
+        // a law without such knots is given back whole
+        assert_eq!(
+            FilletLaw::without_idle_ends(2, &short_knots, &short_radii),
+            (&short_knots[..], &short_radii[..])
+        );
     }
 }

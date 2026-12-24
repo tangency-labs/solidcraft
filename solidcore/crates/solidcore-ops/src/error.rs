@@ -527,6 +527,26 @@ pub enum Error {
     /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
     /// the profile (#31048). Status `SM_ERR`.
     AxisNormalToProfile,
+    /// A partial revolution that brings a straight profile edge back within the intersection
+    /// tolerance of where it started, along its whole length (the kernel's
+    /// `PrimitiveFailure::TurnClosesInsideTolerance`): that edge's side face would have its start
+    /// and end boundaries coincident, which the surface check refuses, so no valid solid of that
+    /// angle exists. The turn named by `builds`, or a whole turn, builds (#32255). Status
+    /// `SM_ERR`.
+    TurnClosesInsideTolerance {
+        /// The caller's angle, in degrees.
+        angle: f64,
+        /// The distance from the axis of the edge's farther end.
+        distance: f64,
+        /// How far that end comes back from where it started.
+        gap: f64,
+        /// The tolerance the gap is within: the two boundaries' zone tolerances summed.
+        tolerance: f64,
+        /// The angle, in degrees and with its sign, from which the edge comes back farther than
+        /// the tolerance: at most this near a whole turn, at least this near none, either way
+        /// round. 360 (with the caller's sign) when no partial turn does.
+        builds: f64,
+    },
     /// A loft between sections that have different numbers of loops (the kernel's
     /// `PrimitiveFailure::SectionLayersDiffer`): a section with a hole cannot be skinned to one
     /// without (#31048). Status `SM_ERR`.
@@ -934,6 +954,7 @@ impl Error {
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::AxisNormalToProfile => "AxisNormalToProfile",
+            Error::TurnClosesInsideTolerance { .. } => "TurnClosesInsideTolerance",
             Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
@@ -1056,7 +1077,8 @@ impl Error {
             }
             // a thinner wall (the largest a fold leaves is a radius the kernel found, not one it
             // proved), a shallower draft, a section within its arc's radius; an angle's bound
-            // names no measure yet
+            // names no measure yet; a revolve's turn: another angle, which the refusal names, or
+            // a whole turn
             Error::StripEdgeLeftSharp { .. }
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
@@ -1067,7 +1089,8 @@ impl Error {
                 ..
             }
             | Error::SectionPastCorner { .. }
-            | Error::ChamferAngleTooLarge { .. } => SOME_SIZE,
+            | Error::ChamferAngleTooLarge { .. }
+            | Error::TurnClosesInsideTolerance { .. } => SOME_SIZE,
             Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
                 what: InputChange::AlsoBlend {
                     edge: Some(*continues_into),
@@ -1208,6 +1231,9 @@ pub enum OpenLoop {
         edge: u32,
         /// Whether they are the second operand's.
         in_other: bool,
+        /// Whether the Boolean left out an edge of the intersection it could not place on
+        /// its faces before it refused ([`OpenLoop::edge_left_out`]).
+        edge_left_out: bool,
     },
     /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
     /// face imprint certifies, or give the edge a tolerance that covers its length (the
@@ -1219,7 +1245,30 @@ pub enum OpenLoop {
         /// certified upper bound on the edge's covered length (the tolerance that would
         /// cover it, not its measured length).
         limit: f64,
+        /// Whether the Boolean left out an edge of the intersection it could not place on
+        /// its faces before it refused ([`OpenLoop::edge_left_out`]).
+        edge_left_out: bool,
     },
+}
+
+impl OpenLoop {
+    /// Not upstream (#35699): what [`Error::LoopLeftOpen`] adds to its message when the
+    /// Boolean had left out an edge of the intersection it could not place on its faces (the
+    /// kernel's `BooleanFailure::IntersectionEdgeLeftOut` in the refusal's causes): where
+    /// the loop was left open.
+    pub const EDGE_LEFT_OUT: &'static str = "it was left open where an edge of the \
+        intersection could not be placed on the faces it lies in, so that edge was left out \
+        of the cut";
+
+    /// Whether the Boolean had left out an edge of the intersection it could not place on
+    /// its faces when it refused: the gap the loop is left open at is that edge.
+    #[must_use]
+    pub const fn edge_left_out(&self) -> bool {
+        match *self {
+            OpenLoop::SectorsDisagree { edge_left_out, .. }
+            | OpenLoop::EdgeOverreaches { edge_left_out, .. } => edge_left_out,
+        }
+    }
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
@@ -1867,6 +1916,15 @@ pub enum Unsoundness {
         /// The largest tolerance its certificate allows.
         bound: f64,
     },
+    /// A face of the body has a parameter domain of no area (a point, or no width in u or v),
+    /// on a surface of the kind `surface` names ("cylinder", "plane", ...): no record of the
+    /// body is valid (solidcraft#35746).
+    FaceWithoutArea {
+        /// The face's surface kind, in words.
+        surface: &'static str,
+    },
+    /// An edge of the body has an empty parameter interval: no record of the body is valid.
+    EdgeWithoutInterval,
 }
 
 impl std::fmt::Display for Unsoundness {
@@ -1881,6 +1939,8 @@ impl std::fmt::Display for Unsoundness {
             Unsoundness::NotManifoldSolid => K::NotManifoldSolid,
             Unsoundness::VolumeNotPositive => K::VolumeNotPositive,
             Unsoundness::VolumeUndecided => K::VolumeUndecided,
+            Unsoundness::FaceWithoutArea { surface } => K::FaceWithoutArea { surface },
+            Unsoundness::EdgeWithoutInterval => K::EdgeWithoutInterval,
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,
@@ -2377,9 +2437,13 @@ impl std::fmt::Display for Error {
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
             // one message for both: which a cut reaches first can differ by platform
-            Error::LoopLeftOpen(_) => f.write_str(
-                solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
-            ),
+            Error::LoopLeftOpen(open) => {
+                f.write_str(solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN)?;
+                if open.edge_left_out() {
+                    write!(f, "; {}", OpenLoop::EDGE_LEFT_OUT)?;
+                }
+                Ok(())
+            }
             Error::OperandSelfIntersects {
                 face_a,
                 face_b,
@@ -2411,6 +2475,31 @@ impl std::fmt::Display for Error {
                 "the revolution axis is square to the profile's plane, so the turn keeps \
                  the profile in that plane and encloses no volume",
             ),
+            Error::TurnClosesInsideTolerance {
+                angle,
+                distance,
+                gap,
+                tolerance,
+                builds,
+            } => {
+                write!(
+                    f,
+                    "turning {angle} degrees brings a profile edge {distance} from the axis back \
+                     {gap:.7} from where it started, within the tolerance {tolerance}: "
+                )?;
+                // the angle's sign is the caller's: the bound is the same either way round
+                let turn = builds.abs();
+                if turn >= 360.0 {
+                    f.write_str(
+                        "no partial turn builds: the edge is too near the axis to come back past \
+                         the tolerance",
+                    )
+                } else if turn < angle.abs() {
+                    write!(f, "turn at most {turn} degrees either way, or a whole turn")
+                } else {
+                    write!(f, "turn at least {turn} degrees either way")
+                }
+            }
             Error::SectionLayersDiffer { first, this } => write!(
                 f,
                 "the sections have different numbers of loops: {first} in the first, {this} in this one"
@@ -2692,9 +2781,20 @@ fn typed(e: SolidError) -> Error {
             )
         ) =>
         {
+            // an edge of the intersection left out before the refusal (#35699)
+            let edge_left_out = std::iter::successors(Some(&e), |e| e.cause()).any(|c| {
+                matches!(
+                    c.boolean_failure(),
+                    Some(BooleanFailure::IntersectionEdgeLeftOut)
+                )
+            });
             match e.boolean_failure() {
                 Some(&BooleanFailure::EdgeMergeOverreaches { needed, limit }) => {
-                    Error::LoopLeftOpen(OpenLoop::EdgeOverreaches { needed, limit })
+                    Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                        needed,
+                        limit,
+                        edge_left_out,
+                    })
                 }
                 Some(&BooleanFailure::LoopLeftOpenAcrossCut {
                     face,
@@ -2705,6 +2805,7 @@ fn typed(e: SolidError) -> Error {
                     face: face.index(),
                     edge: edge.index(),
                     in_other,
+                    edge_left_out,
                 }),
                 _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
             }
@@ -2743,6 +2844,7 @@ fn typed(e: SolidError) -> Error {
             Some(
                 PrimitiveFailure::AxisNormalToProfile
                     | PrimitiveFailure::SectionLayersDiffer { .. }
+                    | PrimitiveFailure::TurnClosesInsideTolerance { .. }
             )
         ) =>
         {
@@ -2750,6 +2852,19 @@ fn typed(e: SolidError) -> Error {
                 Some(&PrimitiveFailure::SectionLayersDiffer { first, this }) => {
                     Error::SectionLayersDiffer { first, this }
                 }
+                Some(&PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                }) => Error::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                },
                 _ => Error::AxisNormalToProfile,
             }
         }
@@ -2905,6 +3020,47 @@ mod named_primitive_refusal_tests {
             )
             .into_error(),
         )
+    }
+
+    #[test]
+    fn a_turn_closing_inside_the_tolerance_at_some_corners_is_refused_by_name() {
+        let e = typed(PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: 359.9999,
+            distance: 10.0,
+            gap: 1.75e-5,
+            tolerance: 2e-5,
+            builds: 359.999885,
+        });
+        assert_eq!(
+            e,
+            Error::TurnClosesInsideTolerance {
+                angle: 359.9999,
+                distance: 10.0,
+                gap: 1.75e-5,
+                tolerance: 2e-5,
+                builds: 359.999885,
+            }
+        );
+        assert!(!e.is_generic_kernel_failure());
+        assert_eq!(
+            e.to_string(),
+            "turning 359.9999 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+             where it started, within the tolerance 0.00002: turn at most 359.999885 degrees \
+             either way, or a whole turn"
+        );
+        let turned_back = typed(PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: -0.0001,
+            distance: 10.0,
+            gap: 1.75e-5,
+            tolerance: 2e-5,
+            builds: -0.000115,
+        });
+        assert_eq!(
+            turned_back.to_string(),
+            "turning -0.0001 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+             where it started, within the tolerance 0.00002: turn at least 0.000115 degrees either \
+             way"
+        );
     }
 
     #[test]
@@ -4040,11 +4196,22 @@ mod remedy_tests {
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
             (Error::AxisNormalToProfile, None),
+            (
+                Error::TurnClosesInsideTolerance {
+                    angle: 359.9999,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: 359.999885,
+                },
+                SOME_SIZE,
+            ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,
                     limit: 0.01,
+                    edge_left_out: false,
                 }),
                 None,
             ),
@@ -4510,5 +4677,85 @@ mod chamfer_angle_message_tests {
                 "{w}"
             );
         }
+    }
+}
+
+/// #35699: a Boolean refusal whose chain ends in an edge of the intersection the Boolean left
+/// out keeps ops' type and status (so the retries that read them run as before), and an open
+/// loop says where it was left open.
+#[cfg(test)]
+mod left_out_edge_tests {
+    use super::{status, Error, OpenLoop};
+    use solidcore::error::boolean::BooleanFailure;
+    use solidcore::error::topology::TopologyFailure;
+    use solidcore::error::Failure;
+    use solidcore::SolidError;
+
+    const OP: &str = "boolean::merge::p4::manifold_boolean";
+
+    /// `later` with the left-out edge at the root of its chain, as the merge keeps it.
+    fn rooted(later: Failure) -> SolidError {
+        let dropped = SolidError::topology(
+            "topology::proto_topology::p2::imprint_edge_definition",
+            TopologyFailure::NoFinalVertexAtEnd,
+        );
+        later
+            .caused_by(
+                Failure::new(OP, BooleanFailure::IntersectionEdgeLeftOut)
+                    .caused_by(dropped)
+                    .into_error(),
+            )
+            .into_error()
+    }
+
+    #[test]
+    fn an_open_loop_after_a_left_out_edge_says_where_it_was_left_open() {
+        let overreach = BooleanFailure::EdgeMergeOverreaches {
+            needed: 0.1,
+            limit: 0.01,
+        };
+        let plain = status(Failure::new(OP, overreach).into_error());
+        let named = status(rooted(Failure::new(OP, overreach)));
+        assert!(matches!(
+            plain,
+            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                edge_left_out: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            named,
+            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                edge_left_out: true,
+                ..
+            })
+        ));
+        assert_eq!(plain.to_string(), BooleanFailure::LOOP_LEFT_OPEN);
+        assert_eq!(
+            named.to_string(),
+            format!(
+                "{}; {}",
+                BooleanFailure::LOOP_LEFT_OPEN,
+                OpenLoop::EDGE_LEFT_OUT
+            )
+        );
+        assert_eq!(
+            named.is_generic_kernel_failure(),
+            plain.is_generic_kernel_failure()
+        );
+    }
+
+    #[test]
+    fn a_bare_status_after_a_left_out_edge_stays_that_status() {
+        let later = || {
+            Failure::new(
+                "boolean::merge::p2::make_faceuse",
+                BooleanFailure::NoRadialEdgeUse,
+            )
+        };
+        let plain = status(later().into_error());
+        let named = status(rooted(later()));
+        assert_eq!(named, plain);
+        assert!(named.is_generic_kernel_failure());
     }
 }
