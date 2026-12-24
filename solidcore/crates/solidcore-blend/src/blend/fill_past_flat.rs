@@ -22,6 +22,7 @@
 
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{flat_wedge, StraightWedge, CORNER};
+use crate::eval::vec::VecExt;
 use crate::geom::extent3d::Extent3d;
 use crate::query::api_queries::{closest_on_faces, face_reach_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
