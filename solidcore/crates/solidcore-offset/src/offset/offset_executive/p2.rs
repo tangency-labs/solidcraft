@@ -81,10 +81,12 @@ use super::p1::{
     EliminatedBand, OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
     OFFSET_FACE_NO_SURFACE,
 };
+use super::step_gaps::LoopGaps;
 use crate::boolean::merge::p4::{
     BooleanKernels, KernelManifoldIntersector, ManifoldKernelAdapter, ManifoldNotificationKeys,
     ManifoldState,
 };
+use crate::error::boolean::BooleanFailure;
 use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
@@ -6134,13 +6136,29 @@ fn shell_cutting_necks(
     else {
         return Ok(None);
     };
-    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+    match super::isolated::shell_offset(
+        kernel,
+        &mut source,
+        options,
+        &open,
+        false,
+        LoopGaps::default(),
+        notifications,
+    ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
     }
 }
 
+/// The offset of a shell ([`run_shell_offset_closing`]). (Not upstream, solidcraft#37182) A
+/// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
+/// that reaches another one, is offset again with the narrow gaps in their loops closed too
+/// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
+///
+/// # Errors
+///
+/// Those of the first offset; a cancellation, or the work budget spent, of the second.
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -6148,6 +6166,53 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
+) -> Result<Brep> {
+    let refused = match run_shell_offset_closing(
+        kernel,
+        original,
+        options,
+        faces,
+        notifications,
+        splits,
+        LoopGaps::default(),
+    ) {
+        Err(e)
+            if options.offset.distance < 0.0
+                && options.offset.extend_convex_edges
+                && matches!(
+                    e.boolean_failure(),
+                    Some(BooleanFailure::MergedVertexReaches { .. })
+                )
+                && brep_is_manifold_solid(original)? =>
+        {
+            e
+        }
+        made => return made,
+    };
+    match run_shell_offset_closing(
+        kernel,
+        original,
+        options,
+        faces,
+        notifications,
+        splits,
+        LoopGaps::PastTolerance,
+    ) {
+        Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
+    }
+}
+
+/// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops.
+fn run_shell_offset_closing(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+    splits: OpenSplits,
+    gaps: LoopGaps,
 ) -> Result<Brep> {
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
@@ -6181,7 +6246,9 @@ fn run_shell_offset(
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
+        // (a second run is made apart from the caller's stores, which the first one wrote to)
+        let again = gaps != LoopGaps::default();
+        (was_clipped || joined || sharpened || seams || triangles || again)
             .then_some((source, open, triangles))
     } else {
         None
@@ -6213,6 +6280,7 @@ fn run_shell_offset(
         options,
         &open,
         triangles,
+        gaps,
         notifications,
     )
 }

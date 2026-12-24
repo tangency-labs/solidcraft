@@ -255,6 +255,8 @@ pub struct OffsetExecutive {
     shell_faces: Vec<FaceId>,
     /// The cavity source's collapsed triangles were given planar charts.
     pub(super) recharted_shell_triangles: bool,
+    /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
+    pub(super) loop_gaps: super::step_gaps::LoopGaps,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -449,6 +451,7 @@ impl OffsetExecutive {
             create_offset_solid: false,
             shell_faces: Vec::new(),
             recharted_shell_triangles: false,
+            loop_gaps: super::step_gaps::LoopGaps::default(),
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
