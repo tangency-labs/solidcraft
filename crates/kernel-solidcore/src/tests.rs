@@ -694,8 +694,9 @@ fn a_reduced_round_stays_on_the_faces_beside_its_edge_where_the_widest_leaves_a_
     }
 }
 
-/// A reduced round that runs off one face beside its edge and stays on the other, or that is just as
-/// wide as its faces, leaves a part to use and keeps its size (#38866).
+/// A reduced round that runs off one face beside its edge and stays on the other, that is just as
+/// wide as its faces, or that covers narrow facets on a thick body, leaves a part to use and keeps
+/// its size (#38866).
 #[test]
 fn a_reduced_round_that_still_touches_a_face_keeps_its_size() {
     let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
@@ -714,7 +715,17 @@ fn a_reduced_round_that_still_touches_a_face_keeps_its_size() {
     let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 5.0)).unwrap();
     let rim = [Vec3::new(10.0, 0.0, 5.0), Vec3::new(10.0, 20.0, 5.0), Vec3::new(0.0, 10.0, 5.0), Vec3::new(20.0, 10.0, 5.0)];
     let dome = 4.0 * (100.0 * 5.0 - (1000.0 - 125.0) / 3.0);
+    // A block 10 x 10 and 50 high whose upright corner is cut by two narrow facets that meet at
+    // (9.7, 9.7), the cosine of the angle between their normals 0.42 / 0.58. The round of 82.3 runs
+    // from corner to corner of the block, its centre on the diagonal, `c` beyond both sides.
+    let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 9.0), (9.7, 9.7), (9.0, 10.0), (0.0, 10.0)];
+    let outline = Region2 { outer: Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y))), holes: vec![] };
+    let faceted = extrude(&Plane::XY, &[outline], 0.0, 50.0).unwrap().pop().unwrap();
+    let half_cos = (0.5_f64 * (1.0 + 0.42 / 0.58)).sqrt();
+    let c = 82.3 / half_cos / 2f64.sqrt() - 9.7;
+    let covered = 50.0 * (under(82.3, c, c + 10.0) - 10.0 * c);
     for (name, body, edges, asked, largest, want) in [
+        ("facets", &faceted, &[Vec3::new(9.7, 9.7, 10.0)][..], 200.0, 82.3, covered),
         ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.0)][..], 10.0, 4.0, 140.0 + 32.0 * under(4.0, 1.0, 4.0)),
         ("plate", &plate, &rim[..], 40.0, 10.0, dome),
     ] {

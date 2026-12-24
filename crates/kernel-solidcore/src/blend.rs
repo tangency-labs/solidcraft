@@ -1288,7 +1288,8 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 ///
 /// The largest radius that builds may be far wider than the faces beside the edges: its rounds touch
 /// neither, and cut across the body to leave a sliver of it (#38866: 20.36 on a 7 x 5 strip). Where
-/// the search ends on such rounds ([`cuts_across`]) the radius is the largest whose rounds stay on
+/// the search ends on such rounds ([`cuts_across`]) and they leave little of the body ([`SLIVER`]),
+/// the radius is the largest whose rounds stay on
 /// the faces on both sides of their edges, if one builds.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
@@ -1296,7 +1297,7 @@ pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn
     attempts::run("app.fit.fillet_max", || {
         let widest = largest_that_fits(radius, hint, blend)?;
         let off = match &widest.found {
-            Some((r, rounded)) => cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
+            Some((r, rounded)) => leaves_a_sliver(body, rounded) && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
             None => false,
         };
         if !off {
@@ -1313,6 +1314,19 @@ pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn
         let kept = if beside.found.is_some() { beside } else { widest };
         Ok(FitSearch { tried, ..kept })
     })
+}
+
+/// The part of a body's volume under which rounds that touch none of its faces leave a sliver of it.
+/// Rounds over narrow facets on a thick body are wider than those facets too, and leave more.
+const SLIVER: f64 = 0.1;
+
+/// Whether `rounded` has less than [`SLIVER`] of the volume of `body`; not where one of them cannot
+/// be measured.
+fn leaves_a_sliver(body: &Body, rounded: &Body) -> bool {
+    match (crate::measure(body), crate::measure(rounded)) {
+        (Ok(was), Ok(now)) => now.volume < SLIVER * was.volume,
+        _ => false,
+    }
 }
 
 /// Whether `rounded`, the fillet of `edges` at the radius `r` that a search in steps of `step` ended
