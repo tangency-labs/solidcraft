@@ -388,7 +388,10 @@ impl Draft {
                     *text = crate::dialogs_move::deg(-angle);
                 }
             } else {
-                m.pose = fit_from(&m.pose.matrix, &pairs, [[1., 0., 0.], [0., 1., 0.]], TOLERANCE_MM, lean)?.0;
+                let (pose, free) = fit_from(&m.pose.matrix, &pairs, [[1., 0., 0.], [0., 1., 0.]], TOLERANCE_MM, lean)?;
+                m.pose = pose;
+                // The handles go along with the part. U, V and W keep their directions.
+                m.free.centre = free.centre;
             }
             if !holds(&m.pose.matrix, &pairs, TOLERANCE_MM, lean) {
                 return None;

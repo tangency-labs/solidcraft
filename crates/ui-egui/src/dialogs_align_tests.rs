@@ -556,6 +556,13 @@ fn a_slide_stays_when_the_next_match_leaves_it_free() {
     let t = crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!((t.axes, t.rotate), ([true, false, false], false));
     assert!(crate::scenario::handle_at("dialog:U:V").is_none(), "one way to flip is left");
+    // Flipped, the tab is on the other side of that face, and its handles are there too.
+    align_click(&mut h, "action:flip_kept_2");
+    assert_box(placed(&h, TAB), [20., 40., 10.], [30., 44., 12.]);
+    let t = crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!((t.center - Vec3::new(25., 42., 10.)).length() < 1e-6, "{:?}", t.center);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), [20., 36., 10.], [30., 40., 12.]);
     align_click(&mut h, "ok");
     h.settle();
     assert_box(bounds_of(&h, "Tab"), [20., 36., 10.], [30., 40., 12.]);
