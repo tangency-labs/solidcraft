@@ -143,6 +143,9 @@ impl Path {
 /// `live`: one frame of an interactive drag, whose held solves and cursor correction share
 /// one frame's work budget ([`Budget::frame`]); otherwise each has a solve's own.
 ///
+/// A circle or arc grabbed on its edge whose radius the constraints hold (see [`held_radius`])
+/// is dragged by its centre instead, moved by `to - from`; an arc's free ends go along.
+///
 /// `solved`: the sketch as last evaluated. When it is unchanged and solved, a grabbed entity it
 /// determined is not dragged.
 pub(super) fn drag_entity(
@@ -169,9 +172,32 @@ pub(super) fn drag_entity(
     }) {
         return (Dragged::default(), Left::Solved);
     }
-    let Some((path, hold, n, short)) = prepare(sk, e, with, from, to) else {
+    // With its radius held the edge can only move with the centre: the drag is a drag of the
+    // centre, by the pointer's way, so the grabbed place stays under the pointer. Chosen here,
+    // once for all the drag's steps.
+    let held = if with.is_empty() { held_radius(sk, e) } else { None };
+    let (e, from, to, ends) = match held.and_then(|(centre, ends)| Some((centre, sk.point(centre)?, ends))) {
+        Some((centre, at, ends)) => (Ent::Point(centre), at, at + (to - from), ends),
+        None => (e, from, to, Vec::new()),
+    };
+    let Some((mut path, hold, n, short)) = prepare(sk, e, with, from, to) else {
         return (Dragged::default(), Left::Unsolved);
     };
+    // A point dragged alone that ends tangent lines: each step first tries with their other ends
+    // held too, and only when that can't be solved lets them move. Unheld, the solver spread its
+    // correction over every free point, so the line's far end moved (towards the dragged one)
+    // where the curve it is tangent to could have taken the change, as holding that end by hand
+    // showed.
+    let mut keep = keep_line_ends(sk, e, with, &hold);
+    // The grab is followed by the points dragged, not by an arc's ends that go along.
+    let moving: Vec<_> = path.points().filter_map(|q| Some((q, sk.point(q)?))).collect();
+    // An arc's ends move with its centre, held there too where the constraints allow it.
+    if let Path::Slide { pts, .. } = &mut path
+        && !ends.is_empty()
+    {
+        keep.get_or_insert_with(|| hold.clone()).points.extend(ends.iter().copied());
+        pts.extend(ends.iter().filter_map(|&q| Some((q, sk.point(q)?))));
+    }
     // Splines whose tangent handles nobody turned stay the natural curve through their moved fit
     // points: their handles follow each step. Dragging a handle itself turns it.
     let natural: Vec<usize> = {
@@ -184,15 +210,8 @@ pub(super) fn drag_entity(
     // A turned spline's fit point carries its own tangent handle: both arms of its guide keep
     // their direction and length, so the curve keeps its shape round the point.
     let carried = sk.carried_spline_handles(path.points(), &natural);
-    // A point dragged alone that ends tangent lines: each step first tries with their other ends
-    // held too, and only when that can't be solved lets them move. Unheld, the solver spread its
-    // correction over every free point, so the line's far end moved (towards the dragged one)
-    // where the curve it is tangent to could have taken the change, as holding that end by hand
-    // showed.
-    let keep = keep_line_ends(sk, e, with, &hold);
     #[cfg(test)]
     let (n, short) = (n.min(step_cap::get()), short.min(step_cap::get()));
-    let moving: Vec<_> = path.points().filter_map(|q| Some((q, sk.point(q)?))).collect();
     let line_grab = if with.is_empty() { LineGrab::new(sk, e, from) } else { None };
     let start = line_grab.and_then(|g| g.point(sk)).or_else(|| if let Ent::Point(q) = e { sk.point(q) } else { None });
     let mut frame = live.then(frame_budget);
@@ -746,6 +765,48 @@ impl Geometry {
             _ => false,
         })
     }
+}
+
+/// The centre and the free ends of `e`, a circle or arc whose radius can't change while its
+/// centre stays where it is: a radius or diameter dimension on it, an Equal to a dimensioned
+/// circle, or anything else the constraints determine it by. `None` for a free radius (the edge
+/// drag sets it), a centre that can't move, and other entities.
+fn held_radius(sk: &Sketch, e: Ent) -> Option<(usize, Vec<usize>)> {
+    let Ent::Curve(c) = e else { return None };
+    let (centre, mut ends) = match sk.curves.get(c)?.kind {
+        CurveKind::Circle { c: centre, .. } => (centre, Vec::new()),
+        CurveKind::Arc { c: centre, a, b } => (centre, vec![a, b]),
+        _ => return None,
+    };
+    if sk.curve_locked(c) || sk.point_locked(centre) {
+        return None;
+    }
+    let driving = || sk.constraints.iter().filter(|k| !k.driven).map(|k| &k.kind);
+    let dimensioned = driving().any(|k| matches!(*k, ConstraintKind::Radius { c: of, .. } | ConstraintKind::Diameter { c: of, .. } if of == c));
+    // Without a dimension, the rank is compared only when something can hold the radius at all.
+    let bound = || {
+        ends.iter().any(|&q| sk.point_locked(q))
+            || driving().any(|k| k.indices().1.contains(&c) || sk.constraint_points(k).iter().any(|p| ends.contains(p)))
+    };
+    if !(dimensioned || (bound() && radius_determined(sk, c, centre))) {
+        return None;
+    }
+    ends.retain(|&q| !sk.point_locked(q));
+    Some((centre, ends))
+}
+
+/// Whether the constraints determine the radius of circle or arc `c` with its centre held: a
+/// radius dimension added to them then takes no degree of freedom away.
+fn radius_determined(sk: &Sketch, c: usize, centre: usize) -> bool {
+    let hold = Hold { points: vec![centre], radii: Vec::new() };
+    let mut probe = sk.clone();
+    let before = counted_solve(&mut probe, &hold, None, Analysis::Freedom, None);
+    let Some(value) = probe.radius(c) else { return false };
+    if !before.ok() || probe.add_constraint(ConstraintKind::Radius { c, value }, None).is_err() {
+        return false;
+    }
+    let after = counted_solve(&mut probe, &hold, None, Analysis::Freedom, None);
+    after.ok() && after.dof == before.dof
 }
 
 /// The held solves dragging `e` from `from` to `to` takes (0 when it cannot move): the plan
