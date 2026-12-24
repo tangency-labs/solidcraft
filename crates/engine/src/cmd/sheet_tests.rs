@@ -16621,7 +16621,13 @@ fn a_corner_whose_side_bows_into_the_plate_goes_with_the_bend() {
 
 #[test]
 fn tear_tray_slightly_off_ninety_degrees_builds() {
-    for (wall_angle, rim_angle) in [("90 deg", "90.1 deg"), ("89.9 deg", "90 deg")] {
+    for (wall_angle, rim_angle, near_ninety) in [
+        ("90 deg", "90.1 deg", false),
+        ("89.9 deg", "90 deg", false),
+        ("90 deg", "1.5708 rad", true),
+        ("1.570796 rad", "90 deg", true),
+        ("89.999 deg", "90 deg", true),
+    ] {
         let mut s = Session::default();
         run(
             &mut s,
@@ -16656,5 +16662,9 @@ fn tear_tray_slightly_off_ninety_degrees_builds() {
         let m = run(&mut s, "inspect.measure", json!({}));
         assert_eq!(m["body_count"], 1, "wall {wall_angle}, rim {rim_angle}: {m}");
         assert_eq!(m["bodies"][0]["closed"], json!(true), "wall {wall_angle}, rim {rim_angle}: {m}");
+        if near_ninety {
+            let v = volume(&mut s);
+            assert!((v - 72793.750).abs() < 1.0, "wall {wall_angle}, rim {rim_angle}: got {v:.3} vs 72793.750");
+        }
     }
 }
