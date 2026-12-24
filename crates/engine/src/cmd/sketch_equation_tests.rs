@@ -250,8 +250,14 @@ fn a_curve_its_parameters_break_is_an_error_not_a_crash() {
     run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "sqrt(k / 1 mm - t)", "start": 0, "end": 0.5}));
     run(&mut s, "sketch.finish", json!({}));
     no_trouble(&s);
-    // Now the square root goes negative inside the range: the sketch reports it.
-    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0.25 mm"}));
+    // The square root goes negative inside the range: typed as a parameter, the value is refused
+    // (#23248); a configuration row still opens on it, and the sketch reports it.
+    let e = s.execute("parameters.change", &json!({"name": "k", "expression": "0.25 mm"})).unwrap_err().to_string();
+    assert!(e.contains("equation curve") && e.contains("the values were not changed"), "{e}");
+    no_trouble(&s);
+    run(&mut s, "config.configure", json!({"params": ["k"]}));
+    run(&mut s, "config.row", json!({"name": "Low", "values": {"param:k": "0.25 mm"}}));
+    run(&mut s, "config.activate", json!({"row": "Low"}));
     let r = s.model.results.iter().find(|r| r.name == "S").unwrap();
     assert!(r.error.as_deref().is_some_and(|e| e.contains("equation curve")), "{:?}", r.error);
     run(&mut s, "parameters.change", json!({"name": "k", "expression": "1 mm"}));
@@ -631,8 +637,14 @@ fn a_3d_curve_its_parameters_break_is_an_error_not_a_crash() {
     run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "0", "z": "sqrt(k / 1 mm - t)", "start": 0, "end": 0.5}));
     run(&mut s, "sketch.finish", json!({}));
     no_trouble(&s);
-    // The square root goes negative inside the range: the sketch reports it.
-    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0.25 mm"}));
+    // The square root goes negative inside the range: typed as a parameter, the value is refused
+    // (#23248); a configuration row still opens on it, and the sketch reports it.
+    let e = s.execute("parameters.change", &json!({"name": "k", "expression": "0.25 mm"})).unwrap_err().to_string();
+    assert!(e.contains("equation curve") && e.contains("the values were not changed"), "{e}");
+    no_trouble(&s);
+    run(&mut s, "config.configure", json!({"params": ["k"]}));
+    run(&mut s, "config.row", json!({"name": "Low", "values": {"param:k": "0.25 mm"}}));
+    run(&mut s, "config.activate", json!({"row": "Low"}));
     let r = s.model.results.iter().find(|r| r.name == "S").unwrap();
     assert!(r.error.as_deref().is_some_and(|e| e.contains("equation curve")), "{:?}", r.error);
     run(&mut s, "parameters.change", json!({"name": "k", "expression": "1 mm"}));
