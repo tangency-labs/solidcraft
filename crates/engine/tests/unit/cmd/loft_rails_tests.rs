@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -889,12 +890,12 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
         assert!(m.volume > 0.0, "volume {}", m.volume);
         // The arc (chord 10, 4 high: radius (25 + 16) / 8 round (5, 4 - radius)) crosses x = 6 at
         // this height, and the body has its corner there.
-        let radius = 41.0 / 8.0;
-        let crossing = solidcraft_geom::Vec3::new(6.0, 4.0 - radius + (radius * radius - 1.0).sqrt(), 0.0);
+        let radius: f64 = 41.0 / 8.0;
+        let crossing = Vec3::new(6.0, 4.0 - radius + (radius * radius - 1.0).sqrt(), 0.0);
         let world = s.world_state().unwrap();
         let body = &world.body("ArcLeaf").unwrap().body;
         assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed);
-        let corners: Vec<_> = body.record().vertices.iter().map(|v| solidcraft_geom::Vec3::from(v.point)).collect();
+        let corners: Vec<_> = body.record().vertices.iter().map(|v| Vec3::from(v.point)).collect();
         assert!(corners.iter().any(|c| (*c - crossing).length() < 1e-6), "no corner at {crossing:?}: {corners:?}");
     }
 
