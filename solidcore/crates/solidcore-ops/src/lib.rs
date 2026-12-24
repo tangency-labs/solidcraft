@@ -190,6 +190,7 @@ pub use blend::carried_loop_ordered;
 pub use blend::carry_on;
 pub use blend::carry_on_loop;
 pub use blend::chamfer_first_faces_ordered;
+pub use blend::chamfer_first_faces_steady_ordered;
 pub use blend::chamfer_sides;
 pub use blend::chamfer_sides_facing;
 pub use blend::chamfer_sides_facing_each;

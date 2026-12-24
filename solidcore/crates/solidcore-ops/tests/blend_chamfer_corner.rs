@@ -15,8 +15,10 @@ mod common;
 
 use common::{all_fixes, built, edge_at};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
+use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
+use solidcore::Brep;
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, revolve, Curve, DraftCorner};
 use solidcore_ops::{
@@ -2408,14 +2410,271 @@ fn a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_cylinder() {
     }
 }
 
-/// The same corner's arc and its ceiling's line with the rim: the sharp edge is then the
-/// upright, on the cylinder, and the corner is refused as before, the body left as it was.
+/// What the arc (radius 28, concave, size `c`) and the ceiling's line with the rim (convex,
+/// size `s`) add together at one corner of #35737's part, less what the arc's chamfer adds
+/// alone; `x0` is where the line's other end is. In the plan (x, y) the corner's face is the
+/// upright line through (28, 0) and P = (sqrt((28 - c)^2 - s^2), s), where the rails cross on
+/// the ceiling, so x = 28 - m y with m = (28 - P.x) / s. Between it and the rim:
+/// - the line's prism, of the height s - y, runs from x0 to that face: the integral of
+///   (s - y) (28 - m y - x0) over y from 0 to s, taken off;
+/// - the arc's wedge, of the height r - (28 - c), is not there: the integral of
+///   (r - (28 - c)) r t(r) over r from 28 - c to 28 (Simpson's rule), t the angle at which the
+///   face meets the radius r, atan(m) - acos(28 / (r sqrt(1 + m^2))).
+fn arc_and_ceiling_corner(c: f64, s: f64, x0: f64) -> f64 {
+    let px = ((28.0 - c) * (28.0 - c) - s * s).sqrt();
+    let m = (28.0 - px) / s;
+    let prism = (28.0 - x0) * s * s / 2.0 - m * s * s * s / 6.0;
+    let wedge = |r: f64| {
+        let t = det::atan2(m, 1.0) - det::acos((28.0 / (r * (1.0 + m * m).sqrt())).min(1.0));
+        (r - (28.0 - c)) * r * t
+    };
+    -prism - simpson(wedge, 28.0 - c, 28.0)
+}
+
+/// Simpson's rule over 2000 steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    let h = (b - a) / 2000.0;
+    let inner: f64 = (1..2000)
+        .map(|i| f64::from(2 + 2 * (i % 2)) * f(a + h * f64::from(i)))
+        .sum();
+    (f(a) + inner + f(b)) * h / 3.0
+}
+
+/// Chamfers the arc `c` and the line `s` of `b` in one blend, in both orders: the body checks,
+/// has two more faces and `corners` corner faces, and its volume changes by `want`.
+fn chamfer_arc_and_line(
+    b: &Body,
+    arc: [f64; 3],
+    line: [f64; 3],
+    c: f64,
+    s: f64,
+    corners: usize,
+    want: f64,
+) {
+    let (faces, before) = (b.counts().unwrap()[0], b.volume(1e-10).unwrap());
+    for (picks, sizes) in [([arc, line], [c, s]), ([line, arc], [s, c])] {
+        let b = b.copy().unwrap();
+        let e = picks.map(|p| edge_at(&b, p));
+        let r = blend(&b, Blend::Chamfer, &e, &sizes, &[], Corners::Filled);
+        assert!(r.is_ok(), "arc {c} line {s}: {r:?}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "arc {c} line {s}"
+        );
+        assert_eq!(
+            b.counts().unwrap()[0],
+            faces + 2 + corners,
+            "arc {c} line {s}"
+        );
+        let dv = b.volume(1e-10).unwrap() - before;
+        assert!(
+            (dv - want).abs() <= 1e-8,
+            "arc {c} line {s}: {dv} vs {want}"
+        );
+    }
+}
+
+/// #35737's third pair: the same corner's arc and its ceiling's line with the rim. The edge
+/// left sharp is then the upright, a line of the cylinder; the corner was refused
+/// (`NotFound`) because one of that edge's faces is no plane.
 #[test]
-fn a_mixed_chamfer_corner_whose_sharp_edge_lies_on_a_cylinder_is_still_refused() {
+fn a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_plane() {
     all_fixes();
-    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_ARC, HOLLOW_CEILING_LINE]);
-    assert!(r.is_err() && valid, "{r:?}");
-    assert_eq!((dv, counts), (0.0, [9, 18, 12]));
+    let b = hollow_quarter_cylinder();
+    for (c, s) in [(0.2, 0.2), (0.5, 0.5), (1.0, 1.0), (1.5, 0.5), (0.5, 1.5)] {
+        // the arc's chamfer alone, `ARC_ADDS` at c = 0.5
+        let arc = simpson(
+            |r| (r - (28.0 - c)) * r * det::acos(2.0 / r),
+            28.0 - c,
+            28.0,
+        );
+        let want = arc + arc_and_ceiling_corner(c, s, 2.0);
+        chamfer_arc_and_line(&b, HOLLOW_ARC, HOLLOW_CEILING_LINE, c, s, 1, want);
+    }
+}
+
+/// What the half cylinder's arc and line add together, where they meet at both their ends.
+fn arc_and_line_of_the_half(c: f64, s: f64) -> f64 {
+    let arc = simpson(|r| (r - (28.0 - c)) * r, 28.0 - c, 28.0) * std::f64::consts::PI;
+    arc + 2.0 * arc_and_ceiling_corner(c, s, 0.0)
+}
+
+/// #35737's part revolved through 180 degrees.
+fn hollow_half_cylinder(k: &mut Kernel) -> solidcore::Result<Brep> {
+    let outer = create_cylinder(k, Point3::new(0.0, 0.0, -27.5), 30.0, 27.5)?;
+    let cavity = create_cylinder(k, Point3::new(0.0, 0.0, -25.5), 28.0, 23.5)?;
+    let hollow = boolean_difference(k, outer, cavity)?;
+    let front = create_box(k, Point3::new(-40.0, -40.0, -40.0), 80.0, 40.0, 80.0)?;
+    boolean_difference(k, hollow, front)
+}
+
+/// The same edges of the half cylinder, where they meet at both their ends.
+#[test]
+fn an_arc_and_the_line_between_its_ends_are_chamfered_together() {
+    all_fixes();
+    let half = built(hollow_half_cylinder);
+    let part = std::f64::consts::FRAC_PI_2 * (30.0 * 30.0 * 27.5 - 28.0 * 28.0 * 23.5);
+    assert!((half.volume(1e-10).unwrap() - part).abs() <= 1e-8);
+    for (c, s) in [(0.2, 0.2), (0.5, 0.5), (1.0, 1.0), (1.5, 0.5), (0.5, 1.5)] {
+        let want = arc_and_line_of_the_half(c, s);
+        chamfer_arc_and_line(&half, [0.0, 28.0, -2.0], [0.0, 0.0, -2.0], c, s, 2, want);
+    }
+}
+
+/// The half cylinder's complement, a cylinder of radius 28 with one half of its top cut lower:
+/// there the arc is convex, the line concave and the sharp edges run on into the cylinder, and
+/// what the half cylinder gains the stepped one loses.
+#[test]
+fn a_convex_arc_and_a_concave_line_are_chamfered_together_on_a_stepped_cylinder() {
+    all_fixes();
+    let stepped = stepped_cylinder();
+    for (c, s) in [(0.2, 0.2), (0.5, 0.5), (1.0, 1.0), (1.5, 0.5), (0.5, 1.5)] {
+        let want = -arc_and_line_of_the_half(c, s);
+        chamfer_arc_and_line(&stepped, [-28.0, 0.0, 0.0], [0.0, 0.0, 0.0], c, s, 2, want);
+    }
+}
+
+/// The cylinder of radius 28 from z = -20 to 10, cut down to z = 0 where x is negative.
+fn stepped_cylinder() -> Body {
+    built(|k| {
+        let cyl = create_cylinder(k, Point3::new(0.0, 0.0, -20.0), 28.0, 30.0)?;
+        let cut = create_box(k, Point3::new(-40.0, -40.0, 0.0), 40.0, 80.0, 20.0)?;
+        boolean_difference(k, cyl, cut)
+    })
+}
+
+/// The stepped cylinder's concave line and its upright, a convex line of the cylinder: the
+/// edge left sharp is then the arc, which no plane through the corner's points holds, and
+/// the corner is refused as before, the body left as it was.
+#[test]
+fn a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_still_refused() {
+    all_fixes();
+    let b = stepped_cylinder();
+    let (counts, before) = (b.counts().unwrap(), b.volume(1e-10).unwrap());
+    let e = [[0.0, 0.0, 0.0], [0.0, 28.0, 5.0]].map(|p| edge_at(&b, p));
+    let r = blend(&b, Blend::Chamfer, &e, &[0.5], &[], Corners::Filled);
+    assert!(r.is_err(), "{r:?}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(
+        (b.counts().unwrap(), b.volume(1e-10).unwrap()),
+        (counts, before)
+    );
+}
+
+/// What the chamfers `c` of a pocket's floor add, where the pocket (radius 10, its axis 24 from
+/// the disc's, here along x) runs out through the wall of a disc (radius 30 about the origin):
+/// the concave one with the pocket's wall adds, the convex one with the disc's takes. In the
+/// plan (x, y) the two circles cross at V, the rails (each circle's radius less `c`) at X, and
+/// each corner's face is the upright line through V and X. Each chamfer's wedge, of the height
+/// `c - u` at the radius less `u`, runs from the x axis to that line, once on either side of the
+/// axis: twice the integral of `(c - u)` times the radius times the angle over u from 0 to `c`.
+fn pocket_floor_adds(c: f64) -> f64 {
+    let cross = |disc: f64, pocket: f64| {
+        let x = (disc * disc - pocket * pocket + 24.0 * 24.0) / 48.0;
+        [x, (disc * disc - x * x).sqrt()]
+    };
+    let (v, x) = (cross(30.0, 10.0), cross(30.0 - c, 10.0 - c));
+    let d = [x[0] - v[0], x[1] - v[1]];
+    // where the line V + t d meets the circle of radius `r` about (cx, 0), seen from its centre
+    let meet = |cx: f64, r: f64| {
+        let w = [v[0] - cx, v[1]];
+        let b = w[0] * d[0] + w[1] * d[1];
+        let q = w[0] * w[0] + w[1] * w[1] - r * r;
+        let root = (b * b - (d[0] * d[0] + d[1] * d[1]) * q).sqrt();
+        let t = -q / (b + b.signum() * root);
+        [w[0] + t * d[0], w[1] + t * d[1]]
+    };
+    let wedges = |u: f64| {
+        let (p, q) = (meet(24.0, 10.0 - u), meet(0.0, 30.0 - u));
+        let adds = (10.0 - u) * det::atan2(p[1], -p[0]);
+        let takes = (30.0 - u) * det::atan2(q[1], q[0]);
+        (c - u) * (adds - takes)
+    };
+    2.0 * simpson(wedges, 0.0, c)
+}
+
+/// The edges left sharp are lines between two cylinders, no plane among their faces: a pocket's
+/// floor chamfered with the pocket's wall and with the disc's, which meet at both ends. The
+/// pocket's axis is at (19.2, 14.4), 24 from the disc's, so that neither cylinder's seam
+/// (at +x of its axis) ends on one of the two arcs.
+#[test]
+fn a_concave_and_a_convex_arc_are_chamfered_together_where_two_cylinders_meet() {
+    all_fixes();
+    let b = built(|k| {
+        let disc = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0)?;
+        let pocket = create_cylinder(k, Point3::new(19.2, 14.4, 10.0), 10.0, 20.0)?;
+        boolean_difference(k, disc, pocket)
+    });
+    for c in [0.2, 0.5, 1.0] {
+        let want = pocket_floor_adds(c);
+        chamfer_arc_and_line(&b, [11.2, 8.4, 10.0], [24.0, 18.0, 10.0], c, c, 2, want);
+    }
+}
+
+/// `b` with the line through `at` replaced by the quadratic spline with the control points at 0,
+/// 0.3 and 1 of it, as a file may bring it: the same points run at an uneven speed, which
+/// `Curve::is_line` takes for no line.
+fn with_an_uneven_line(k: &mut Kernel, mut b: Brep, at: [f64; 3]) -> solidcore::Result<Brep> {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::Vec3;
+    use solidcore::nurbs::{b_spline_curve::BSplineCurve, math::CPoint};
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::topology::{brep::p3::edit_brep, edge, vertex};
+    edit_brep(k, &mut b, |k, b, scope| {
+        let at = Vec3::new(at[0], at[1], at[2]);
+        let on = |e| edge_closest_point(k, b, e, at).unwrap();
+        let mut edges = b.edge_list().iter().copied();
+        let e = edges.find(|&e| on(e).closest.distance < 1e-9).unwrap();
+        let (s, t) = edge::start_end_vertices(b, e)?;
+        let (p, q) = (vertex::point(b, s.unwrap())?, vertex::point(b, t.unwrap())?);
+        let net = [p, p + (q - p) * 0.3, q].map(CPoint::from_point);
+        let spline = BSplineCurve::from_data(3, 2, 5, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let c = Curve::from(spline?);
+        assert!(c.is_line(k, 10, 1e-6)?.is_none());
+        let interval = c.natural_interval();
+        let options = edge::SetCurveOptions::default();
+        edge::set_curve(b, e, Some(c), options, scope.env, [None, None])?;
+        edge::set_interval(b, e, &interval)
+    })?;
+    Ok(b)
+}
+
+/// The corner's face does not hang on how the sharp edge's curve is written. Between two planes:
+/// the 40 x 40 x 20 block less the notch `x > 20, y < 20, z > 10`, where the concave chamfer adds
+/// what the convex one takes, both 20 long.
+#[test]
+fn a_sharp_edge_of_uneven_speed_between_two_planes_gets_the_corner_s_face() {
+    all_fixes();
+    let b = built(|k| {
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 20.0)?;
+        let cut = create_box(k, Point3::new(20.0, -5.0, 10.0), 30.0, 25.0, 20.0)?;
+        let b = boolean_difference(k, block, cut)?;
+        with_an_uneven_line(k, b, [20.0, 0.0, 15.0])
+    });
+    assert_eq!(b.counts().unwrap()[0], 9);
+    assert!((b.volume(1e-10).unwrap() - 28000.0).abs() <= 1e-9);
+    chamfer_arc_and_line(&b, [20.0, 10.0, 10.0], [30.0, 0.0, 10.0], 0.2, 0.2, 1, 0.0);
+}
+
+/// The same on a cylinder: the half cylinder with one of its two uprights written as such a
+/// spline, the other a line.
+#[test]
+fn a_sharp_edge_of_uneven_speed_on_a_cylinder_gets_the_corner_s_face() {
+    all_fixes();
+    let half = built(|k| {
+        let b = hollow_half_cylinder(k)?;
+        with_an_uneven_line(k, b, [28.0, 0.0, -13.75])
+    });
+    let want = arc_and_line_of_the_half(0.5, 0.5);
+    chamfer_arc_and_line(
+        &half,
+        [0.0, 28.0, -2.0],
+        [0.0, 0.0, -2.0],
+        0.5,
+        0.5,
+        2,
+        want,
+    );
 }
 
 /// Part of tangency-labs/solidcraft#33620: picking an existing round's end arc explicitly (either
