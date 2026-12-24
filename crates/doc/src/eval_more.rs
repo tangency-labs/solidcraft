@@ -1419,8 +1419,15 @@ fn edge_picks(f: &Feature, mb: &ModelBody, picks: &[crate::Position], warning: &
 fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&String>, p: Vec3) -> Result<crate::sheet_surface_features::FreeEdge> {
     match name.filter(|n| !n.is_empty()) {
         Some(n) => named_free_edge(st, sk, n, p).ok_or_else(|| DocError::reselect(n.as_str())),
-        None => sk.free_edge_at(p)?.ok_or_else(|| DocError::Invalid("pick a free edge of the sheet".into())),
+        None => sk.free_edge_at(p)?.ok_or_else(|| in_a_corner(sk, p).unwrap_or_else(|| DocError::Invalid("pick a free edge of the sheet".into()))),
     }
+}
+
+/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner: the edge is there
+/// to see, but the wall beside it takes the room (#24682).
+fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    sk.closes_corner_at(p).then(|| DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z)))
 }
 
 /// The free edge of sheet `sk` along the edge of its body (as `st` has it) that the model's edge
@@ -1983,10 +1990,15 @@ fn no_free_edge(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>,
     }
     match pick {
         Some(p) => {
+            let ours =
+                |sheet: &&crate::SurfaceSheet| sheet_in_exact_component(doc, st, sheet, owner) || sheet_within_component(doc, st, sheet, owner);
+            if let Some(why) = st.surface_sheets.iter().filter(ours).find_map(|sheet| in_a_corner(sheet, p)) {
+                return why;
+            }
             // A generic join can leave a separate solid in the sheet's body. Its edges are
             // real body edges, but are not edges of any sheet panel.
             let disconnected = st.surface_sheets.iter().any(|sheet| {
-                (sheet_in_exact_component(doc, st, sheet, owner) || sheet_within_component(doc, st, sheet, owner))
+                ours(&sheet)
                     && sheet.altered_by.is_some()
                     && st.body(&sheet.body).is_some_and(|mb| {
                         mb.body.lumps().is_ok_and(|pieces| pieces.len() > 1)

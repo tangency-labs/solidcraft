@@ -256,8 +256,10 @@ fn seam_projection_offset(axis: box3::Box3, centre: Point3, point: Point3, error
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
-/// for definitions an inexact solve placed (`exactly_placed`).
-const VD_TOL_FACTOR: f64 = 5.0;
+/// for definitions an inexact solve placed (`exactly_placed`). The curve classification reads
+/// it too, to tell whether a short run's vertex would be combined with the points beside it
+/// (`CurveClassification::run_vertex_is_crowded`).
+pub(crate) const VD_TOL_FACTOR: f64 = 5.0;
 
 /// Not upstream: the distance allowed between two combinable definitions (vertex or edge)
 /// that are both exactly placed (`exactly_placed`), in units of their summed tolerances.
