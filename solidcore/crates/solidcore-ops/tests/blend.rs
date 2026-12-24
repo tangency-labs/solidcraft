@@ -7636,8 +7636,8 @@ fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
     all_fixes();
     let boxed = |x: f64, y: f64, z: f64| make_box([0.0; 3], [x, y, z]).unwrap();
     let notched = built(|k| {
-        let b = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 20.0)?;
-        let c = create_cylinder(k, Point3::new(40.0, 40.0, -5.0), 20.0, 30.0)?;
+        let b = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 40.0, 20.0)?;
+        let c = create_cylinder(k, Vec3::new(40.0, 40.0, -5.0), 20.0, 30.0)?;
         boolean_difference(k, b, c)
     });
     let cases = [
@@ -7712,8 +7712,8 @@ fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
 fn a_corner_whose_rounds_are_cut_before_a_patch_builds_names_that_reach() {
     all_fixes();
     let b = built(|k| {
-        let block = create_box(k, Point3::new(13.0, 0.0, 0.0), 27.0, 40.0, 20.0)?;
-        let c = create_cylinder(k, Point3::new(40.0, 40.0, -2.0), 20.0, 24.0)?;
+        let block = create_box(k, Vec3::new(13.0, 0.0, 0.0), 27.0, 40.0, 20.0)?;
+        let c = create_cylinder(k, Vec3::new(40.0, 40.0, -2.0), 20.0, 24.0)?;
         boolean_difference(k, block, c)
     });
     let d = 200.0_f64.sqrt();

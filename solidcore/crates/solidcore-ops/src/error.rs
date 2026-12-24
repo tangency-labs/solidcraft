@@ -3004,7 +3004,7 @@ mod datum_tests {
 /// status number, 1025, until the status leaves the error (§7.4).
 #[cfg(test)]
 mod no_answer_tests {
-    use super::{is_no_answer, status, Error};
+    use super::{is_no_answer, status, Error, UncertifiedWhy};
     use solidcore::blend::round_room::RoundRefusal;
     use solidcore::error::blend::{BlendFailure, BlendRefusal, FitKind, FitSize, NoRoomReason};
     use solidcore::error::{

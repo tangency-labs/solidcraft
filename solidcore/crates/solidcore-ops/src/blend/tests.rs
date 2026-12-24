@@ -43,7 +43,7 @@ fn a_corner_no_setback_builds_keeps_the_kernels_cause() {
     use solidcore::primitive::api_primitives::create_box;
     use SetbackUncertifiedWhy as Kernels;
     let mut k = Kernel::default();
-    let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+    let b = create_box(&mut k, solidcore::Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
     let vertex = b.vertex_list()[3];
     let of =
         |refusal: BlendRefusal| uncertified_corner(Names::of(&b), &refusal.error("op", SM_ERR));
