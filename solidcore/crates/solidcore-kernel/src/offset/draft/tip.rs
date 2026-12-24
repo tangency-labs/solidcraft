@@ -148,7 +148,7 @@ impl Cone {
             Ok(first)
         };
         for ends in [
-            &mut (0..=nu).map(|i| (i, 0)) as &mut dyn Iterator<Item = (usize, usize)>,
+            &mut (0..=nu).map(|i| (i, 0_usize)) as &mut dyn Iterator<Item = (usize, usize)>,
             &mut (0..=nu).map(|i| (i, nv)),
             &mut (0..=nv).map(|j| (0, j)),
             &mut (0..=nv).map(|j| (nu, j)),

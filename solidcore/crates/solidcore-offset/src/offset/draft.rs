@@ -548,7 +548,7 @@ fn drops_what_it_carries(
     draft: &Draft,
 ) -> Result<bool> {
     let reach = 2.0 * b.tolerance();
-    let carries = || {
+    let carries = || -> Result<bool> {
         let Some((tipped, _)) = cone.drafted_on_its_net(k, outward, draft, reach)? else {
             return Ok(false);
         };
