@@ -1771,6 +1771,14 @@ pub fn untrim(
     refused("untrim")
 }
 
+/// Face `face` trimmed back from its edges by `distance` along it, keeping the regions `keep` picks.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn inset_face(_body: &Body, _face: usize, _distance: f64, _keep: &[Vec3], _tolerance: f64) -> Result<Body> {
+    refused("inset surface")
+}
+
 /// An offset of an edge or curves along face `face`, `distance` toward `toward`.
 ///
 /// # Errors
