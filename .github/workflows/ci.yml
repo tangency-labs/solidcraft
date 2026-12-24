@@ -76,7 +76,7 @@
 # The release gate (release-gate.yml) calls this workflow (workflow_call) as a Run workflow with
 # cross-compilation on.
 # Every Linux job runs on Blacksmith's Ubuntu 24.04 runners (blacksmith-<N>vcpu-ubuntu-2404), sized
-# per job: 32 vCPU for the tests, 16 for the GPU path tests, the archive build (nightly) and the merge queue's, 8 for Clippy (about 2 cores busy, but 20 GB of memory), compiles, the kernel's loopback tests, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
+# per job: 32 vCPU for the tests (16 on a pull request), 16 for the GPU path tests, the archive build (nightly) and the merge queue's, 8 for Clippy (about 2 cores busy, but 20 GB of memory), compiles, the kernel's loopback tests, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
 # The Windows shader job runs on Blacksmith's Windows Server 2025 runners (blacksmith-16vcpu-windows-2025);
 # the Windows app is built there too, and only its startup smoke runs on windows-latest, which has a desktop session that presents frames.
 # Pull requests, forks included, the merge queue, pushes to main and the nightly run all use them:
@@ -1240,7 +1240,10 @@ jobs:
     # and download (3 GB on a full run), and the job starts beside the repository checks, not
     # after them. nextest hands tests to its threads as they free up, the slowest first (priority
     # in .config/nextest.toml), so they start at once and no core idles at the end.
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    # A pull request's full run gets 16 vCPU: the build keeps 10 to 12 cores busy on either size, so the
+    # tests of an engine change took 28.5 minutes instead of 25.1, for 43 % fewer vCPU minutes (24 December
+    # 2026). A batch holds up every pull request in it, so batches stay on 32, as do main and the nightly.
+    runs-on: ${{ vars.CI_RUNNER || (github.event_name == 'pull_request' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-32vcpu-ubuntu-2404') }}
     # A merge-queue batch runs the full suite here: about 45 minutes, p95 about 54 (Dec 2026). The
     # limit is p95 x 1.5 rounded up, so a slow but healthy run is never cut off at the end and rerun.
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 90 }}
@@ -1286,6 +1289,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
+      # The peak goes into a notice at the end: over 55 of a 16 vCPU runner's 62 GB is too close.
+      - name: Watch the memory
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          p=0
+          while sleep 5; do
+            u=$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d", (t-a)/1048576}' /proc/meminfo)
+            if [ "$u" -gt "$p" ]; then p=$u; echo "$p" > "$RUNNER_TEMP/peak-memory"; fi
+          done > /dev/null 2>&1 &
       - uses: dtolnay/rust-toolchain@1.99.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
@@ -1475,6 +1488,12 @@ jobs:
           name: junit
           path: target/nextest/ci/junit.xml
           retention-days: 7
+      - name: Report the memory peak
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          full=${{ needs.changes.outputs.full }}
+          echo "::notice title=Memory::peak $(cat "$RUNNER_TEMP/peak-memory" 2>/dev/null || echo unknown) of $(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo) GB on $(nproc) vCPU, whole workspace: ${full:-false}"
 
   gpu-path-tests:
     name: GPU path tests (${{ matrix.shard }}/4)
