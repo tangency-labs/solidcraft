@@ -273,8 +273,16 @@ fn next_in_chain(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Option<(usiz
     found.into_iter().find(|&(_, _, e)| crate::blend::smooth_joins(body, &[e]).is_ok_and(|s| s.first() == Some(&true))).map(|(f, d, _)| (f, d))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// For tests: how often this thread worded a [`curved_refusal`].
+    static WORDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The refusal for a gap that a curved neighbour `f` of face `by` cannot close.
 fn curved_refusal(body: &Body, rec: &Brep, del: &BTreeSet<usize>, by: usize, f: usize) -> KernelError {
+    #[cfg(test)]
+    WORDED.with(|n| n.set(n.get() + 1));
     let next = (round_chain(rec, del)).then(|| next_in_chain(body, rec, del)).flatten();
     let (f, by) = next.unwrap_or((f, by));
     let reason = if matches!(surf_of(rec, by), Some(Surf::Plane { .. })) {
@@ -1055,7 +1063,9 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
     }
     let takes = |f: usize| gap.as_ref().is_ok_and(|g| g.takes(f));
     if let Some((f, by)) = curved_neighbour(&rec, &del, takes) {
-        let refused = curved_refusal(body, &rec, &del, by, f);
+        // Worded only where the pick is refused in the end: naming the chain's next round proves
+        // which edges are smooth, over a minute where two rounds run into each other.
+        let refused = || curved_refusal(body, &rec, &del, by, f);
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
             // Extending the neighbours does not look at the rest of the part: a cone run on
             // through other material (a pin's tip under an overhang) would overlap it. The cone
@@ -1090,21 +1100,30 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
         // refusal names the later round.
         let patch = later_round::corner_patch(body, &rec, &del);
         let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
-        return match delete_rounds(body, &del, refused) {
-            Err(e) if stopped() => Err(e),
-            Err(_) if let Some((f, by)) = patch => match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
+        // solidcore's fillet removal, one face or a chain: its own error stands, and where it
+        // finds no removable fillet the planar refusal does.
+        let failed = match delete_fillet_chain(body, &del) {
+            Ok(Some(healed)) => return Ok(healed),
+            Ok(None) => None,
+            Err(e) => Some(e),
+        };
+        let refused = || failed.unwrap_or_else(refused);
+        if stopped() {
+            return Err(refused());
+        }
+        if let Some((f, by)) = patch {
+            return match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
                 Some(healed) => Ok(healed),
                 None => match guard("delete face", || heal_extending_curved(body, &rec, &del)) {
                     Ok(Some(healed)) => without_slits(body, healed)?.ok_or_else(|| corner_patch_refusal(&rec, by, f)),
                     Err(e) if stopped() => Err(e),
                     _ => Err(corner_patch_refusal(&rec, by, f)),
                 },
-            },
-            Err(e) => match guard("delete face", || heal_extending_curved(body, &rec, &del))? {
-                Some(healed) => without_slits(body, healed)?.ok_or(e),
-                None => Err(e),
-            },
-            outcome => outcome,
+            };
+        }
+        return match guard("delete face", || heal_extending_curved(body, &rec, &del))? {
+            Some(healed) => without_slits(body, healed)?.ok_or_else(refused),
+            None => Err(refused()),
         };
     }
     match guard("delete face", || heal(gap?, &rec, &del, size, body)) {
@@ -1438,11 +1457,11 @@ pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize)
 /// The answer for a pick with a flat face beside a curved one: the neighbours' extension where it
 /// heals, the cone run's result (`cone`) where the extension does not, and else the extension's
 /// error or `refused`. A stop is passed on.
-fn extension_or_cone(extended: Result<Option<Body>>, cone: Option<Body>, refused: KernelError) -> Result<Body> {
+fn extension_or_cone(extended: Result<Option<Body>>, cone: Option<Body>, refused: impl FnOnce() -> KernelError) -> Result<Body> {
     match extended {
         Ok(Some(healed)) => Ok(healed),
         Err(e) if stopped() => Err(e),
-        Ok(None) => cone.ok_or(refused),
+        Ok(None) => cone.ok_or_else(refused),
         Err(e) => cone.ok_or(e),
     }
 }
@@ -1928,13 +1947,6 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         Ok(Some(_)) | Err(_) => return Ok(None),
     }
     on_neighbours(body, result, |_| None)
-}
-
-/// A selection of curved faces the planar healer refuses (`refused`) because a neighbour is
-/// curved goes to solidcore's fillet removal, one face or a chain. `refused` stands when solidcore
-/// finds no removable fillet; solidcore's other refusals and errors are returned as its own.
-fn delete_rounds(body: &Body, del: &BTreeSet<usize>, refused: KernelError) -> Result<Body> {
-    delete_fillet_chain(body, del)?.ok_or(refused)
 }
 
 /// A selection with a flat face that the planar healer refuses because a neighbour is curved
@@ -4610,6 +4622,51 @@ mod tests {
         assert!(with_plug_failing(&[BoolOp::Intersect], || delete_top(&small)).is_ok());
     }
 
+    /// Both rounds of a mitred elbow, which run into each other at the mitre's tangent points, come
+    /// off with no refusal worded: that took over a minute, proving which edges there are smooth,
+    /// for a message nobody saw. A pick that is refused has its refusal worded.
+    #[test]
+    fn a_refusal_is_worded_only_where_the_pick_is_refused() {
+        let worded = |f: &dyn Fn()| {
+            super::WORDED.with(|n| n.set(0));
+            f();
+            super::WORDED.with(std::cell::Cell::get)
+        };
+        let elbow = crate::tests::mitred_elbow(
+            &cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(),
+            &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap(),
+        );
+        let r = elbow.record();
+        let picks: Vec<Vec3> = (0..r.edges.len())
+            .map(|e| crate::heal::edge_points(r, e as u32))
+            .filter(|ps| ps.iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6))
+            .map(|ps| ps[2])
+            .collect();
+        let rounded = fillet(&elbow, &picks, 5.0).unwrap();
+        let made = |b: &crate::Body| -> Vec<usize> {
+            let faces = &b.history().unwrap().faces;
+            (0..faces.len()).filter(|&i| faces[i].change == crate::history::Change::Generated).collect()
+        };
+        let both = made(&rounded);
+        assert_eq!(both.len(), 2, "{both:?}");
+        let at_once = worded(&|| {
+            let healed = delete_faces(&rounded, &both).unwrap();
+            let [got, before] = [&healed, &elbow].map(|b| crate::measure(b).unwrap().volume);
+            assert!((got - before).abs() < 1e-6 * before, "volume {got}, the elbow's {before}");
+        });
+        assert_eq!(at_once, 0, "a refusal was worded for a pick that heals");
+
+        // a block's top beside a round on one of its edges
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let block = fillet(&block, &[Vec3::new(20.0, 30.0, 20.0)], 5.0).unwrap();
+        let top = faces_where(&block, |p| (p.z - 20.0).abs() < 1e-9 && (p.y - 30.0).det_hypot(p.x - 20.0) > 5.0 + 1e-6);
+        let refused = worded(&|| {
+            let why = delete_faces(&block, &top[..1]).unwrap_err().to_string();
+            assert!(why.contains(&format!("face {} (a plane), borders face", top[0])), "{why}");
+        });
+        assert!(refused > 0);
+    }
+
     /// The cone run's result is taken only where the neighbours' extension does not heal: it finds
     /// nothing, or fails. With no cone either, the refusal or the extension's error stands.
     #[test]
@@ -4623,12 +4680,12 @@ mod tests {
         let edges = |b: crate::Body| crate::native::brep_record(&b).unwrap().edges.len();
         let refused = || super::fail("refused");
         let failed = || Err(crate::KernelError::Failed("the extension failed".into()));
-        assert_eq!(edges(super::extension_or_cone(Ok(extended()), cone(), refused()).unwrap()), 16);
-        assert_eq!(edges(super::extension_or_cone(Ok(None), cone(), refused()).unwrap()), 17);
-        assert_eq!(edges(super::extension_or_cone(failed(), cone(), refused()).unwrap()), 17);
+        assert_eq!(edges(super::extension_or_cone(Ok(extended()), cone(), refused).unwrap()), 16);
+        assert_eq!(edges(super::extension_or_cone(Ok(None), cone(), refused).unwrap()), 17);
+        assert_eq!(edges(super::extension_or_cone(failed(), cone(), refused).unwrap()), 17);
         let said = |r: crate::Result<crate::Body>| r.map(|_| ()).unwrap_err().to_string();
-        assert_eq!(said(super::extension_or_cone(Ok(None), None, refused())), refused().to_string());
-        assert_eq!(said(super::extension_or_cone(failed(), None, refused())), failed().map(|_| ()).unwrap_err().to_string());
+        assert_eq!(said(super::extension_or_cone(Ok(None), None, refused)), refused().to_string());
+        assert_eq!(said(super::extension_or_cone(failed(), None, refused)), failed().map(|_| ()).unwrap_err().to_string());
     }
 
     /// A post standing alone (r 10, 30 high, a 2 mm top chamfer): its top gives the post with a

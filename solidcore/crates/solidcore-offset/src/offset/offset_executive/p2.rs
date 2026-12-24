@@ -3302,8 +3302,11 @@ impl OffsetExecutive {
             // the open face's copy comes out with a wrong outline, the pocket stays solid and
             // nothing else says so. Points that every correct shell hollows are tried against
             // the regions kept (`cavity::solid_where_hollow`); where one is solid, the body is
-            // refused, as it was before such a face was rebuilt.
-            if self.rebuilt_with_seam
+            // refused, as it was before such a face was rebuilt. (solidcraft#36213) So is an inset
+            // of a body with a ball's zone in a round: where the round's corner stands on the
+            // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
+            // the sliver, and the difference gave the body back unhollowed.
+            if (self.rebuilt_with_seam || (self.inset() && super::cavity::has_ball_zone(original)?))
                 && manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
                 && brep_is_manifold_solid(original)?
