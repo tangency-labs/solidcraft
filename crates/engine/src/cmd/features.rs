@@ -7969,18 +7969,21 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             Some((solidcraft_doc::SketchPoints { sketch: SketchId(sketch), ids, point_features, flip, single, legacy_face_roles: false }, first, -n))
         }
         (sketch_opt, None, false) if !point_features.is_empty() => {
-            if sketch_opt.is_some() {
+            let kept_sketch = if sketch_opt.is_some() {
                 let sketch = solidcraft_doc::FeatureId(feature_sketch(s, p, cmd)?);
                 if !point_features.contains(&sketch) {
                     point_features.insert(0, sketch);
                 }
-            }
+                sketch.0
+            } else {
+                0
+            };
             let st = s.model.state();
             let mut first = Vec3::ZERO;
             let mut normal = Vec3::Z;
             for id in &point_features {
                 if let Some(ss) = st.sketch(id.0) {
-                    let ids = solidcraft_doc::sketch_hole_point_ids(&ss.sketch);
+                    let ids = solidcraft_doc::sketch_point_feature_hole_ids(&ss.sketch);
                     if let Some(pid) = ids.first()
                         && let Some(pt) = ss.sketch.point_by_ref(pid)
                     {
@@ -7991,7 +7994,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 }
             }
             Some((
-                solidcraft_doc::SketchPoints { sketch: SketchId(0), ids: Vec::new(), point_features, flip, single: false, legacy_face_roles: false },
+                solidcraft_doc::SketchPoints {
+                    sketch: SketchId(kept_sketch),
+                    ids: Vec::new(),
+                    point_features,
+                    flip,
+                    single: false,
+                    legacy_face_roles: false,
+                },
                 first,
                 -normal,
             ))

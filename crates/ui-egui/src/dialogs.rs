@@ -7158,7 +7158,7 @@ fn feature_point_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solid
         None => (name, "missing feature".into(), PickTone::Error),
         Some(f) if f.suppressed => (name, "Sketch (suppressed)".into(), PickTone::Warning),
         Some(_) => {
-            let count = st.sketch(id).map_or(0, |ss| solidcraft_engine::doc::sketch_hole_point_ids(&ss.sketch).len());
+            let count = st.sketch(id).map_or(0, |ss| solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch).len());
             let unit = if count == 1 { "point" } else { "points" };
             let tone = if count == 0 { PickTone::Warning } else { PickTone::Normal };
             (name, format!("Sketch ({count} {unit})"), tone)
@@ -12270,6 +12270,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 let flip = d.extra.get("flip").and_then(Value::as_bool).unwrap_or(false);
                 if by_sketch.is_empty() && !point_features.is_empty() {
                     let mut place = json!({"point_features": point_features});
+                    if let Some((fid, _)) = d.editing
+                        && let Some(FeatureKind::Hole { points: Some(sp), .. }) = s.doc.feature(fid).map(|f| &f.kind)
+                        && sp.sketch.0 != 0
+                        && point_features.contains(&sp.sketch.0)
+                    {
+                        place["sketch"] = json!(sp.sketch.0);
+                    }
                     if flip {
                         place["flip"] = json!(true);
                     }

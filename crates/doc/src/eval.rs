@@ -19688,9 +19688,11 @@ fn resolve_sketch_hole_spots<'a>(
     }
 
     let tool_comp = hole_tool_component(doc, sp);
+    let scope = hole_scope(f);
     let mut spots: Vec<HoleSpot<'a>> = Vec::new();
     let mut seen_points: std::collections::BTreeSet<(u64, usize)> = std::collections::BTreeSet::new();
     let mut primary_normal: Option<Vec3> = None;
+    let mut primary_dir: Option<Vec3> = None;
     let mut local_warn: Option<String> = None;
 
     if !sp.ids.is_empty() && sp.sketch.0 != 0 {
@@ -19700,7 +19702,7 @@ fn resolve_sketch_hole_spots<'a>(
                 None => std::borrow::Cow::Borrowed(ss),
             };
             let listed: std::collections::BTreeSet<&str> = sp.ids.iter().map(String::as_str).collect();
-            let mut found_static = false;
+            let mut static_pts: Vec<Vec3> = Vec::new();
             for id in &sp.ids {
                 if spots.len() >= limit {
                     break;
@@ -19711,11 +19713,14 @@ fn resolve_sketch_hole_spots<'a>(
                 }
                 let Some(p) = framed.sketch.points.get(idx) else { continue };
                 let name = listed.get(p.id.as_str()).copied().unwrap_or(id.as_str());
-                spots.push(HoleSpot { at: framed.plane.to_world(p.pos), point: Some(std::borrow::Cow::Borrowed(name)) });
-                found_static = true;
+                let at = framed.plane.to_world(p.pos);
+                static_pts.push(at);
+                spots.push(HoleSpot { at, point: Some(std::borrow::Cow::Borrowed(name)) });
             }
-            if found_static {
-                primary_normal.get_or_insert_with(|| framed.plane.normal());
+            if !static_pts.is_empty() {
+                let n = framed.plane.normal();
+                primary_normal.get_or_insert(n);
+                primary_dir.get_or_insert_with(|| sketch_hole_dir(st, static_pts.iter().copied(), n, scope));
             }
         } else {
             let target = doc.feature(sp.sketch.0).map_or_else(|| sp.sketch.0.to_string(), |g| format!("`{}`", g.name));
@@ -19750,9 +19755,9 @@ fn resolve_sketch_hole_spots<'a>(
             None => std::borrow::Cow::Borrowed(ss),
         };
         let src_normal = framed.plane.normal();
-        let hole_ids = crate::sketch_hole_point_ids(&framed.sketch);
+        let hole_ids = crate::sketch_point_feature_hole_ids(&framed.sketch);
         let mut found_here = false;
-        let mut added_here = false;
+        let mut src_pts: Vec<Vec3> = Vec::new();
         for pid in hole_ids {
             if spots.len() >= limit {
                 break;
@@ -19763,20 +19768,35 @@ fn resolve_sketch_hole_spots<'a>(
                 continue;
             }
             let Some(p) = framed.sketch.points.get(idx) else { continue };
-            if !added_here {
-                if let Some(first_n) = primary_normal
-                    && !cad_geom::affine::directions_parallel(src_normal.into(), first_n.into(), cad_geom::affine::PARALLEL_ANGLE)
-                {
+            if src_pts.is_empty()
+                && let Some(first_n) = primary_normal
+                && !cad_geom::affine::directions_parallel(src_normal.into(), first_n.into(), cad_geom::affine::PARALLEL_ANGLE)
+            {
+                return Err(DocError::Invalid(format!("all sketches in a hole must lie on parallel planes: `{}` has a different normal", src.name)));
+            }
+            let at = framed.plane.to_world(p.pos);
+            src_pts.push(at);
+            // Keep plain point names for the hole's own original sketch so converting picked points
+            // to follow that sketch preserves downstream face references (chamfers, fillets, etc.).
+            let role =
+                if sp.sketch.0 == src.id { std::borrow::Cow::Owned(p.id.clone()) } else { std::borrow::Cow::Owned(format!("s{}_{}", src.id, p.id)) };
+            spots.push(HoleSpot { at, point: Some(role) });
+        }
+        if !src_pts.is_empty() {
+            let src_dir = sketch_hole_dir(st, src_pts.iter().copied(), src_normal, scope);
+            if let Some(first_dir) = primary_dir {
+                let same_way = cad_geom::affine::direction_cosine(src_dir.into(), first_dir.into())
+                    .is_some_and(|c| c >= cad_geom::det::cos(cad_geom::affine::PARALLEL_ANGLE));
+                if !same_way {
                     return Err(DocError::Invalid(format!(
-                        "all sketches in a hole must lie on parallel planes: `{}` has a different normal",
+                        "all sketches in a hole must drill in the same direction: `{}` needs the opposite direction",
                         src.name
                     )));
                 }
+            } else {
                 primary_normal.get_or_insert(src_normal);
-                added_here = true;
+                primary_dir = Some(src_dir);
             }
-            let role = std::borrow::Cow::Owned(format!("s{}_{}", src.id, p.id));
-            spots.push(HoleSpot { at: framed.plane.to_world(p.pos), point: Some(role) });
         }
         if !found_here {
             append_warning(&mut local_warn, format!("`{}` currently has no hole-site points", src.name));
@@ -19790,8 +19810,10 @@ fn resolve_sketch_hole_spots<'a>(
     if let (Some(out), Some(w)) = (warning, local_warn) {
         append_warning(out, w);
     }
-    let n = primary_normal.unwrap_or(Vec3::Z);
-    let dir = sketch_hole_dir(st, spots.iter().map(|spot| spot.at), n, hole_scope(f));
+    let dir = primary_dir.unwrap_or_else(|| {
+        let n = primary_normal.unwrap_or(Vec3::Z);
+        sketch_hole_dir(st, spots.iter().map(|spot| spot.at), n, scope)
+    });
     let dir = if sp.flip { -dir } else { dir };
     Ok((spots, dir))
 }

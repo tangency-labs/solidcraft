@@ -8659,7 +8659,7 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
                     let st = crate::open_meshing::shown_world(app);
                     st.sketch(*id)
                         .map(|ss| {
-                            solidcraft_engine::doc::sketch_hole_point_ids(&ss.sketch)
+                            solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch)
                                 .into_iter()
                                 .map(|pid| Sel::SketchPoint { id: format!("{id}:{pid}") })
                                 .collect()
@@ -11753,7 +11753,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             } else if feature_point_pick {
                 st.sketch(id)
                     .map(|ss| {
-                        solidcraft_engine::doc::sketch_hole_point_ids(&ss.sketch)
+                        solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch)
                             .into_iter()
                             .map(|pid| Sel::SketchPoint { id: format!("{id}:{pid}") })
                             .collect()
@@ -15577,6 +15577,34 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         let p = ss.sketch.resolve_point(pid).and_then(|i| ss.sketch.point(i))?;
         Some(ss.plane.to_world(p))
     };
+    let is_feature_in_points_input = |item: &Sel| -> Option<u64> {
+        let Sel::Feature { id } = item else { return None };
+        let d = app.dialog.as_ref()?;
+        let in_points = d.inputs.iter().enumerate().any(|(idx, inp)| {
+            inp.accept & crate::selection::POINTS != 0
+                && inp.accept & crate::selection::FEATURES != 0
+                && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
+        });
+        in_points.then_some(*id)
+    };
+    let draw_sketch_point = |st: &solidcraft_engine::doc::ModelState, id: &str, radius: f32, fill: Color32, stroke: Stroke| {
+        if let Some(point) = sketch_point_world(st, id)
+            && let Some(p) = proj.to_screen(point)
+        {
+            painter.circle(p, radius, fill, stroke);
+        }
+    };
+    let draw_sketch_feature_points = |st: &solidcraft_engine::doc::ModelState, fid: u64, radius: f32, fill: Color32, stroke: Stroke| {
+        if let Some(ss) = st.sketch(fid) {
+            for pid in solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch) {
+                if let Some(pt) = ss.sketch.resolve_point(&pid).and_then(|i| ss.sketch.point(i))
+                    && let Some(p) = proj.to_screen(ss.plane.to_world(pt))
+                {
+                    painter.circle(p, radius, fill, stroke);
+                }
+            }
+        }
+    };
     if let Some(items) = highlighted.as_deref() {
         for x in items {
             if list_hover.is_some_and(|h| crate::selection::same_item(h, x)) {
@@ -15587,39 +15615,27 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
                 && let Some(p) = proj.to_screen(*point)
             {
                 painter.circle(p, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
-            } else if let Some(st) = st_for_points.as_ref() {
-                for piece in displayed_selection(app, x) {
-                    if let Sel::SketchPoint { id } = piece
-                        && let Some(point) = sketch_point_world(st, &id)
-                        && let Some(p) = proj.to_screen(point)
-                    {
-                        painter.circle(p, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
-                    }
-                }
+            } else if let Sel::SketchPoint { id } = x
+                && let Some(st) = st_for_points.as_ref()
+            {
+                draw_sketch_point(st, id, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
+            } else if let Some(fid) = is_feature_in_points_input(x)
+                && let Some(st) = st_for_points.as_ref()
+            {
+                draw_sketch_feature_points(st, fid, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
             }
         }
     }
     if let Some(st) = st_for_points.as_ref() {
         if let Some(item) = list_hover {
-            for piece in displayed_selection(app, item) {
-                if let Sel::SketchPoint { id } = piece
-                    && let Some(point) = sketch_point_world(st, &id)
-                    && let Some(p) = proj.to_screen(point)
-                {
-                    painter.circle(p, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
-                }
+            if let Sel::SketchPoint { id } = item {
+                draw_sketch_point(st, id, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
+            } else if let Some(fid) = is_feature_in_points_input(item) {
+                draw_sketch_feature_points(st, fid, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
             }
         }
-        if let Some(id) = hover_feature_points
-            && let Some(ss) = st.sketch(id)
-        {
-            for pid in solidcraft_engine::doc::sketch_hole_point_ids(&ss.sketch) {
-                if let Some(pt) = ss.sketch.resolve_point(&pid).and_then(|i| ss.sketch.point(i))
-                    && let Some(p) = proj.to_screen(ss.plane.to_world(pt))
-                {
-                    painter.circle(p, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
-                }
-            }
+        if let Some(id) = hover_feature_points {
+            draw_sketch_feature_points(st, id, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
         }
     }
     if let Some(hit @ (Hit::Vertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover

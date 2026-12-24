@@ -6416,7 +6416,7 @@ fn feature_point_selection_hole_review_regressions() {
         s.execute("sketch.circle.center", &json!({"center": [80, 20], "radius": 6, "construction": true})).unwrap();
         s.execute("sketch.circle.center", &json!({"center": [80, 20], "radius": 3, "construction": false})).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
-        let ids = solidcraft_doc::sketch_hole_point_ids(&s.model.state().sketch(sk).unwrap().sketch);
+        let ids = solidcraft_doc::sketch_point_feature_hole_ids(&s.model.state().sketch(sk).unwrap().sketch);
         assert_eq!(ids.len(), 1, "only shared regular circle centre should qualify, got {ids:?}");
         s.execute("solid.hole", &json!({"point_features": [sk], "diameter": 4, "depth": 10})).unwrap();
         let v = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
@@ -6541,6 +6541,104 @@ fn feature_point_selection_hole_review_regressions() {
         )
         .unwrap();
         assert!(has_role(&s), "adding sk2 must preserve sk1's qualified face role {role_prefix}");
+    }
+
+    // 8. Opposite-side sketches (one on top, one on underside) are refused with a clear message
+    //    instead of silently skipping the second side.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 120, "width": 80, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        let top = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "TopSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [20, 40]})).unwrap();
+        s.execute("sketch.point", &json!({"point": [50, 40]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let under = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "UnderSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [80, 40]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let err_tu = s.execute("solid.hole", &json!({"point_features": [top, under], "diameter": 6, "depth": 4})).unwrap_err();
+        let msg_tu = format!("{err_tu:?}");
+        assert!(msg_tu.contains("opposite direction") && msg_tu.contains("UnderSk"), "expected opposite-direction refusal naming UnderSk: {msg_tu}");
+
+        let err_ut = s.execute("solid.hole", &json!({"point_features": [under, top], "diameter": 6, "depth": 4})).unwrap_err();
+        let msg_ut = format!("{err_ut:?}");
+        assert!(msg_ut.contains("opposite direction") && msg_ut.contains("TopSk"), "expected opposite-direction refusal naming TopSk: {msg_ut}");
+    }
+
+    // 9. Converting a hole from picked points on sketch B to follow B (keeping `sketch: B`)
+    //    preserves the plain `point:q0` face role (even after adding another sketch C).
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        let sk_b = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [25, 30], "id": "q0"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sk_c = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [70, 30], "id": "c0"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let hole_id =
+            s.execute("solid.hole", &json!({"sketch": sk_b, "points": ["q0"], "diameter": 6, "depth": 10})).unwrap()["feature"].as_u64().unwrap();
+        let has_plain = |s: &solidcraft_engine::Session| {
+            let st = s.model.state();
+            solidcraft_doc::naming::face_names(st.body("Plate").unwrap()).iter().any(|n| n.contains("point:q0:"))
+        };
+        let has_c = |s: &solidcraft_engine::Session| {
+            let st = s.model.state();
+            solidcraft_doc::naming::face_names(st.body("Plate").unwrap()).iter().any(|n| n.contains(&format!("point:s{sk_c}_c0:")))
+        };
+        assert!(has_plain(&s), "initial picked-point hole must use plain point:q0 face role");
+
+        s.execute(
+            "timeline.redefine",
+            &json!({"feature": hole_id, "command": "solid.hole", "params": {"sketch": sk_b, "point_features": [sk_b], "diameter": 6, "depth": 10}}),
+        )
+        .unwrap();
+        assert!(has_plain(&s), "following original sketch B must preserve plain point:q0 face role");
+
+        s.execute(
+            "timeline.redefine",
+            &json!({"feature": hole_id, "command": "solid.hole", "params": {"sketch": sk_b, "point_features": [sk_b, sk_c], "diameter": 6, "depth": 10}}),
+        )
+        .unwrap();
+        assert!(has_plain(&s), "adding sketch C must keep sketch B's plain point:q0 face role");
+        assert!(has_c(&s), "sketch C added alongside B must use qualified role");
+    }
+
+    // 10. Legacy `solid.hole` with `sketch` alone still drills the centre of a construction
+    //     circle (matching main / 0.70.0), while `point_features` excludes it.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        let sk = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [20, 30]})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [60, 30], "radius": 8, "construction": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let hole_legacy = s.execute("solid.hole", &json!({"sketch": sk, "diameter": 6, "depth": 10})).unwrap()["feature"].as_u64().unwrap();
+        let one_hole = std::f64::consts::PI * 3.0 * 3.0 * 10.0;
+        let plate_vol = 100.0 * 60.0 * 10.0;
+        let vol_legacy = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        assert!((vol_legacy - (plate_vol - 2.0 * one_hole)).abs() < 1e-2, "legacy sketch-alone hole should drill 2 holes: {vol_legacy}");
+
+        s.execute("timeline.delete", &json!({"feature": hole_legacy})).unwrap();
+        s.execute("solid.hole", &json!({"point_features": [sk], "diameter": 6, "depth": 10})).unwrap();
+        let vol_dyn = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        assert!((vol_dyn - (plate_vol - one_hole)).abs() < 1e-2, "point_features hole should exclude construction circle centre: {vol_dyn}");
     }
 }
 

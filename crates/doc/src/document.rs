@@ -5203,14 +5203,26 @@ pub struct SketchPoints {
 /// ellipse centres, excluding line/arc/spline/conic endpoints, arc centres without a concentric
 /// circle/ellipse, construction-rectangle centres, circular-pattern centres, construction points,
 /// and the sketch origin.
+/// The points of a sketch a hole drills at when only the sketch is given (matching the legacy
+/// `solid.hole` rule, which keeps construction circle and ellipse centres).
 pub fn sketch_hole_point_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> {
+    sketch_hole_point_ids_inner(sketch, true)
+}
+
+/// The points of an upstream sketch followed via `point_features`: excludes centres that belong
+/// only to construction circles or ellipses (while keeping centres shared with regular geometry).
+pub fn sketch_point_feature_hole_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> {
+    sketch_hole_point_ids_inner(sketch, false)
+}
+
+fn sketch_hole_point_ids_inner(sketch: &solidcraft_sketch::Sketch, include_construction_closed_centres: bool) -> Vec<String> {
     let mut ends: Vec<usize> = Vec::new();
     // An arc's centre (a filleted corner's, say) is geometry of the arc, not a hole site, unless a
     // circle or ellipse is centred there too.
     let closed_centres: Vec<usize> = sketch
         .curves
         .iter()
-        .filter(|curve| !curve.construction)
+        .filter(|curve| include_construction_closed_centres || !curve.construction)
         .filter_map(|curve| match &curve.kind {
             solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(*c),
             _ => None,
@@ -5219,7 +5231,7 @@ pub fn sketch_hole_point_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> 
     for c in &sketch.curves {
         match &c.kind {
             solidcraft_sketch::CurveKind::Circle { c: centre, .. } => {
-                if c.construction && !closed_centres.contains(centre) {
+                if !include_construction_closed_centres && c.construction && !closed_centres.contains(centre) {
                     ends.push(*centre);
                 }
             }
@@ -5232,7 +5244,7 @@ pub fn sketch_hole_point_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> 
             solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
             solidcraft_sketch::CurveKind::Ellipse { c: centre, m, .. } => {
                 ends.push(*m);
-                if c.construction && !closed_centres.contains(centre) {
+                if !include_construction_closed_centres && c.construction && !closed_centres.contains(centre) {
                     ends.push(*centre);
                 }
             }
