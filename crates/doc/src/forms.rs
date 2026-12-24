@@ -879,10 +879,10 @@ mod tests {
             generator: None,
         };
         let doc = crate::Document::default();
-        let original = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        let original = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         let keys: Vec<_> = original.segments.iter().map(|s| s.key.clone()).collect();
         state.bodies[0] = crate::ModelBody::new("Support".into(), crate::kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 20.0)).unwrap(), 1);
-        let updated = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        let updated = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert_eq!(updated.segments.iter().map(|s| s.key.clone()).collect::<Vec<_>>(), keys);
         assert!(updated.cage.points.iter().any(|p| p.x > 29.9));
         assert!(!original.cage.points.iter().any(|p| p.x > 21.0));
@@ -891,8 +891,8 @@ mod tests {
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
         let empty = crate::ModelState::default();
-        assert_eq!(frozen.recompute(&original.cage, &SourceModel::new(&doc, 0, &empty)).unwrap(), original.cage);
-        assert!(pipe.rebuild(&SourceModel::new(&doc, 0, &empty)).is_err());
+        assert_eq!(frozen.recompute(&original.cage, &SourceModel::new(&doc, 0, &empty, &empty)).unwrap(), original.cage);
+        assert!(pipe.rebuild(&SourceModel::new(&doc, 0, &empty, &empty)).is_err());
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, end) in [("a", Vec2::new(20.0, 0.0)), ("b", Vec2::new(-20.0, 0.0)), ("c", Vec2::new(0.0, 20.0))] {
             sketch.add_line(Vec2::ZERO, end, None, None, Some(id)).unwrap();
@@ -915,12 +915,12 @@ mod tests {
             generator: None,
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        let first = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        let first = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert_eq!(first.segments.len(), 3);
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Line { b, .. } = solved.sketch.curves[0].kind else { panic!("line") };
         solved.sketch.points[b].pos.x = 35.0;
-        let second = pipe.recompute(&first.cage, &SourceModel::new(&doc, 0, &state)).unwrap();
+        let second = pipe.recompute(&first.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert!(second.points.iter().any(|p| p.x > 34.9));
     }
     #[test]
@@ -951,7 +951,7 @@ mod tests {
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(solved));
         let doc = crate::Document::default();
-        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         // Three rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
         // generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (3 * 16 + 2 * 9, 2 * 16 + 2 * 16));
@@ -968,12 +968,12 @@ mod tests {
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
         *r = 20.0;
-        let wider = pipe.recompute(&built.cage, &SourceModel::new(&doc, 0, &state)).unwrap();
+        let wider = pipe.recompute(&built.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap();
         let [low, high] = reach(&wider, |p| p.x);
         assert!((low + 15.52).abs() < 0.01 && (high - 25.52).abs() < 0.01, "{low} {high}");
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&built.cage, &SourceModel::new(&doc, 0, &state)).unwrap(), built.cage);
+        assert_eq!(frozen.recompute(&built.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap(), built.cage);
         // A triangle drawn clockwise about the sketch plane's normal still goes along that normal.
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, [from, to]) in [("a", [[0.0, 0.0], [0.0, 40.0]]), ("b", [[0.0, 40.0], [30.0, 0.0]]), ("c", [[30.0, 0.0], [0.0, 0.0]])] {
@@ -996,7 +996,7 @@ mod tests {
             ..pipe.clone()
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        assert_eq!(reach(&triangle.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap().cage, |p| p.z), [0.0, 5.0]);
+        assert_eq!(reach(&triangle.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap().cage, |p| p.z), [0.0, 5.0]);
         // The generator is saved beside the source, without the pipe settings it does not read.
         let saved = serde_json::to_value(&pipe).unwrap();
         let expected = json!({
@@ -1077,7 +1077,7 @@ mod tests {
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(profile));
         state.sketches.push(std::sync::Arc::new(axis));
-        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         // Sixteen rings of twelve controls and as many quads; a generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (16 * 12, 16 * 12));
         assert!(built.segments.is_empty());
@@ -1097,7 +1097,7 @@ mod tests {
         let solidcraft_sketch::CurveKind::Line { a, b } = moved.sketch.curves[0].kind else { panic!("line") };
         moved.sketch.points[a].pos.x = 5.0;
         moved.sketch.points[b].pos.x = 5.0;
-        let model = SourceModel::new(&doc, 0, &state);
+        let model = SourceModel::new(&doc, 0, &state, &state);
         let beside = pipe.recompute(&built.cage, &model).unwrap();
         let [low, high] = reach(&beside, |p| p.x);
         assert!((low + 10.3905).abs() < 1e-3 && (high - 20.3905).abs() < 1e-3, "{low} {high}");
@@ -1107,7 +1107,7 @@ mod tests {
         // Without the sketch of its axis there is no turn, and the refusal names that sketch.
         let mut alone = state.clone();
         alone.sketches.truncate(1);
-        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone)).err().unwrap().to_string();
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone, &alone)).err().unwrap().to_string();
         assert!(error.contains("unknown sketch 8 (it must come earlier in the timeline)"), "{error}");
         // The Form names the sketch of its profile. Its axis names what a solid Revolve's names:
         // a construction axis by its feature, and no sketch for a line of one.
@@ -1199,7 +1199,7 @@ mod tests {
         let solidcraft_sketch::CurveKind::Line { a, b } = straight.sketch.curves[0].kind else { panic!("line") };
         straight.sketch.points[a].pos.x = 0.0;
         straight.sketch.points[b].pos.x = 0.0;
-        let model = SourceModel::new(&doc, 0, &state);
+        let model = SourceModel::new(&doc, 0, &state, &state);
         let about_line = whole.rebuild(&model).unwrap().cage;
         assert_eq!(about_line, built.cage);
         for axis in [AxisRef::SketchAxis { axis: "y".into() }, AxisRef::World { axis: "Y".into() }] {
@@ -3921,6 +3921,39 @@ mod tests {
         assert_eq!(report.patch_roots.iter().copied().collect::<std::collections::BTreeSet<_>>(), expected);
         assert_eq!(after.cage, before.cage);
         assert_eq!(after.hierarchy.as_ref().unwrap().details, hierarchy.details);
+    }
+    /// #37130, at Finish Form's default tolerance.
+    #[test]
+    fn a_cylinder_with_a_deleted_and_filled_end_finishes_as_a_valid_cad_solid() {
+        use solidcraft_feature_forms::topology_tools::FillMode;
+        let tolerance = 0.05;
+        let cylinder = Parameters { kind: "cylinder".into(), dimensions: [40.0, 40.0, 60.0], ..Default::default() };
+        let open = cylinder.build().unwrap().delete_faces(&(32..48).collect::<Vec<_>>()).unwrap();
+        let rim = open.boundary_loops().unwrap().remove(0);
+        for mode in [FillMode::Automatic, FillMode::Minimal] {
+            let cage = open.fill_boundaries(&[[rim[0], rim[1]]], mode).unwrap();
+            // The limit surface's own volume, from its fine mesh.
+            let mesh = cage.mesh(3).unwrap();
+            let (volume, _) = cad_geom::mass::closed_surface_volume(&mesh.positions, mesh.triangle_indices()).unwrap();
+            let definition = Definition {
+                placement: Default::default(),
+                cage,
+                parameters: cylinder.clone(),
+                symmetry: None,
+                hierarchy: None,
+                imported: None,
+                pipe: None,
+                profile: None,
+                matching: None,
+                frozen: Default::default(),
+                result: None,
+            };
+            let (body, report) = convert(&definition, tolerance).unwrap();
+            assert!(report.solid && report.sampled_deviation_mm <= tolerance, "{report:?}");
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            let measured = crate::kernel::measure(&body).unwrap();
+            assert!((measured.volume - volume).abs() <= tolerance * measured.area, "{} against {volume}", measured.volume);
+        }
     }
     #[test]
     fn a_basic_extruded_face_finishes_as_a_valid_cad_solid() {

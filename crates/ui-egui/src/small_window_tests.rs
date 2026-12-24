@@ -186,6 +186,67 @@ fn a_feature_card_too_wide_for_a_small_view_lies_along_its_bottom() {
 }
 
 #[test]
+fn a_card_along_the_bottom_of_a_low_view_rises_past_the_views_middle() {
+    let view = |height: f32| Rect::from_min_size(egui::pos2(0.0, 80.0), vec2(320.0, height));
+    // A card at least as tall as its room, and one 90 points tall; the gap is 7.
+    let top = |height: f32, full| raised_top(card_top(view(height), 7.0, full), view(height), 34.0, 7.0, full);
+    // Half of the view while that leaves the card CARD_ROOM: from 2 · (180 + 7) = 374 points up.
+    assert_eq!(top(500.0, None), 80.0 + 250.0);
+    assert_eq!(top(374.0, Some(400.0)), 80.0 + 187.0);
+    // Lower, CARD_ROOM, and at last over the ribbon's tabs, a gap under the app bar at 34.
+    assert_eq!(top(300.0, Some(400.0)), 80.0 + 300.0 - 7.0 - CARD_ROOM);
+    assert_eq!(top(160.0, Some(400.0)), 34.0 + 7.0);
+    // A card that needs less stands on the bottom edge, however low the view.
+    assert_eq!(top(500.0, Some(90.0)), 80.0 + 500.0 - 7.0 - 90.0);
+    assert_eq!(top(160.0, Some(90.0)), 80.0 + 160.0 - 7.0 - 90.0);
+}
+
+/// The Box card, and the longer Hole card, in the smallest window and a few low ones: a field's
+/// whole row shows between the header and OK and Cancel, and the hidden panels' buttons don't lie
+/// over the card.
+#[test]
+fn the_smallest_window_shows_a_dialogs_fields_and_its_ok_and_cancel() {
+    let rows = |body: Rect| {
+        let rows = solidcraft_ui_registry::rects("dialog:row:");
+        rows.into_iter().filter(|(_, row)| row.is_positive() && body.expand(0.5).contains_rect(*row)).map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    for (width, height) in [(320.0, 240.0), (480.0, 240.0), (320.0, 320.0), (480.0, 400.0), (900.0, 240.0)] {
+        for command in ["solid.box", "solid.hole"] {
+            let mut h = sample(width, height);
+            h.app.start(command);
+            h.frames(8);
+            let at = format!("{command} at {width}×{height}");
+            let window = h.ctx.content_rect();
+            let card = h.app.viewport.dialog_rect.expect("the card");
+            assert!(window.contains_rect(card), "{at}: {card:?} in {window:?}");
+            let body = crate::scenario::rect_of("dialog:body:viewport").expect("the card's body");
+            assert!(!rows(body).is_empty(), "{at}: no field shows in {body:?}: {:?}", solidcraft_ui_registry::rects("dialog:"));
+            for button in ["dialog:ok", "dialog:cancel"] {
+                let place = crate::scenario::rect_of(button).unwrap_or_else(|| panic!("{at}: {:?}", solidcraft_ui_registry::rects("dialog:")));
+                assert!(card.contains_rect(place) && place.top() >= body.bottom(), "{at}: {button} {place:?} under {body:?} in {card:?}");
+            }
+            if let Some(buttons) = crate::scenario::rect_of("small_window:panels") {
+                assert!(!buttons.intersects(card), "{at}: the hidden panels' buttons {buttons:?} lie over the card {card:?}");
+            }
+        }
+    }
+}
+
+/// Closing the card brings back the buttons it had no room beside.
+#[test]
+fn the_hidden_panels_buttons_come_back_when_the_card_closes() {
+    let mut h = sample(320.0, 240.0);
+    let buttons = crate::scenario::rect_of("small_window:panels").expect("the buttons");
+    h.app.start("solid.box");
+    h.frames(8);
+    assert!(crate::scenario::rect_of("small_window:panels").is_none(), "no room beside the card");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(crate::scenario::rect_of("small_window:panels"), Some(buttons));
+}
+
+#[test]
 fn reveal_buttons_take_as_few_columns_as_fit() {
     // A pitch of 36 and an inset of 4: a column of four buttons is 40 wide and 148 tall.
     let fits = |height: f32| move |size: Vec2| (size.y <= height).then_some(size);
@@ -255,4 +316,12 @@ fn pictures_of_the_window_at_every_size() {
     h.app.start("solid.extrude");
     h.frames(8);
     save(&h, "480x600-extrude");
+    for (width, height) in [(320.0, 240.0), (480.0, 320.0), (960.0, 600.0), (1280.0, 720.0)] {
+        for command in ["box", "hole"] {
+            let mut h = sample(width, height);
+            h.app.start(&format!("solid.{command}"));
+            h.frames(8);
+            save(&h, &format!("{width}x{height}-{command}"));
+        }
+    }
 }

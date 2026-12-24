@@ -864,6 +864,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         let job = std::thread::Builder::new().name("save".into()).spawn(move || {
             let mut outcomes = Vec::with_capacity(targets.len());
             for mut target in targets {
+                watching.next_save();
                 if watching.is_cancelled() {
                     outcomes.push(SaveAllOutcome {
                         uid: target.uid,
@@ -1678,6 +1679,22 @@ mod tests {
         assert_eq!(shown(&h), Some(solidcraft_ui_text::tr_by_id("operations.stopped").to_string()));
     }
 
+    #[test]
+    fn a_portal_save_in_commit_cannot_be_cancelled_from_the_operations_panel() {
+        let mut h = crate::scenario::Harness::new();
+        let (_finish, done) = std::sync::mpsc::channel();
+        let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        h.app.saving = Some(super::Saving::single("file.save_as", done, progress.clone()));
+        solidcraft_engine::doc::progress::watch(progress.clone(), || {
+            assert!(solidcraft_engine::kernel::watch::current().unwrap().begin_commit());
+        });
+
+        let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
+        assert_eq!(listed["operations"][0]["cancellable"], false, "{listed}");
+        assert!(crate::operations::control(&mut h.app, &json!({"cancel": "save:file.save_as"})).is_err());
+        assert!(!progress.is_cancelled());
+    }
+
     /// A design holding binary data (here a plugin's file) can't be a plain JSON design: Save As
     /// .json is refused, writes nothing, keeps the design unsaved, and its toast offers Save as .sc.
     /// It is refused before a save starts, so no save worker can hold the window (#28675).
@@ -1931,9 +1948,9 @@ mod tests {
         }
 
         // Export toasts strip `/downloads/` while keeping native paths intact.
-        crate::toolbar::exported(&mut h.app, "/downloads/Flute key.step", &json!({}));
+        crate::toolbar::exported(&mut h.app, "/downloads/Flute key.step", &json!({}), false);
         assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Exported Flute key.step", false)));
-        crate::toolbar::exported(&mut h.app, r"D:\Downloads\Flute key.step", &json!({}));
+        crate::toolbar::exported(&mut h.app, r"D:\Downloads\Flute key.step", &json!({}), false);
         assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((r"Exported D:\Downloads\Flute key.step", false)));
     }
 
@@ -2170,6 +2187,23 @@ mod tests {
         let (text, _, error) = h.app.status.clone().unwrap_or_default();
         assert!(!error, "{text}");
         assert!(text.starts_with("Konstruktionsverknüpfungen: Die Verknüpfungsprüfung für copy.sc "), "{text}");
+    }
+
+    /// A save beside an open sketch leaves the model cache out, which is no error: the window says
+    /// the design was saved (#37243).
+    #[test]
+    fn a_save_with_a_sketch_open_says_the_design_was_saved() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        let path = h.dir.join("open-sketch.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()})));
+        super::tick(&mut h.app, true);
+        assert!(path.exists() && !h.app.session.is_dirty());
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error && text.contains("open-sketch.sc"), "{text}");
     }
 
     /// Another save warning beside the link notice is still shown, as an error.
