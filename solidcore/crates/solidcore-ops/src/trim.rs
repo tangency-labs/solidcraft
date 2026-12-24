@@ -911,7 +911,8 @@ pub fn remove_extending_neighbours_retrying(
 /// the same way. `None` where the selection is no such ring or no distance closes it.
 ///
 /// # Errors
-/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box.
+/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box;
+/// [`Error::Internal`] where a try failed so and no other closes the ring.
 pub fn remove_ring_extending_neighbours(
     body: &Body,
     order: &Order,
@@ -921,20 +922,31 @@ pub fn remove_ring_extending_neighbours(
     let shorter = read_body("remove_ring_extending_neighbours", body, |k, b| {
         solidcore::blend::feature_executive::shorter_ext_dists(k, b)
     })?;
+    // the first internal failure of a try: a fault of ours, not a ring that does not close
+    let internal: std::sync::OnceLock<Error> = std::sync::OnceLock::new();
     let attempt = |&place: &usize| {
         let distance = match place.checked_sub(1) {
             None => None,
             Some(i) => Some(*shorter.get(i)?),
         };
-        remove_extended_feature(body, order, faces, Boundary::Ring, distance)
-            .ok()
-            .flatten()
+        match remove_extended_feature(body, order, faces, Boundary::Ring, distance) {
+            Ok(removed) => removed,
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    internal.get_or_init(|| e);
+                }
+                None
+            }
+        }
     };
     let removed = first(&[0, 1, 2, 3], &attempt);
-    if removed.is_none() && crate::cancel::is_cancelled() {
+    if removed.is_some() {
+        return Ok(removed);
+    }
+    if crate::cancel::is_cancelled() {
         return Err(Error::Cancelled);
     }
-    Ok(removed)
+    internal.into_inner().map_or(Ok(None), Err)
 }
 
 /// The neighbours of record faces `faces` of `body` (indices into `order`) that removing
