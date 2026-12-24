@@ -3769,11 +3769,95 @@ fn not_two_lines(sk: &Sketch, q: usize, cmd: &str) -> crate::EngineError {
     }
     let at = counted;
     let lines = at.iter().all(|i| sk.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. })));
+    let meet = what_meets(sk, q, &at, if lines { "lines" } else { "curves" });
     match at.into_iter().find(|i| !takes_side(sk, *i, cmd)) {
         Some(wrong) => wrong_side(sk, wrong, cmd),
-        None if !lines => bad(cmd, format!("the corner must join exactly two curves (or give the two curves as `a` and `b`){left_out}")),
-        None => bad(cmd, format!("the corner must join exactly two lines (or give the two lines as `a` and `b`){left_out}")),
+        None if !lines => bad(cmd, format!("the corner must join exactly two curves (or give the two curves as `a` and `b`){meet}{left_out}")),
+        None => bad(cmd, format!("the corner must join exactly two lines (or give the two lines as `a` and `b`){meet}{left_out}")),
     }
+}
+
+/// What a refused corner `q` joins where the sketch looks right (#37206), to follow the refusal:
+/// the `at` of more than two, with one that lies on another and so can't be seen, or the only
+/// one, with the ends that touch it without being tied to it. Empty where neither is so.
+fn what_meets(sk: &Sketch, q: usize, at: &[usize], what: &str) -> String {
+    /// Curves named at most.
+    const NAMED: usize = 6;
+    let id = |i: usize| sk.curves.get(i).map(|c| format!("`{}`", c.id)).unwrap_or_default();
+    let names = |is: &[usize]| {
+        let more = if is.len() > NAMED { ", …" } else { "" };
+        is.iter().take(NAMED).map(|i| id(*i)).collect::<Vec<_>>().join(", ") + more
+    };
+    let Some((pq, corner)) = sk.point(q).zip(sk.points.get(q).map(|p| p.id.as_str())) else { return String::new() };
+    if at.len() > 2 {
+        let mut out = format!("; {} {what} meet at `{corner}`: {}", at.len(), names(at));
+        // A line from the corner whose far end is on another line there lies on it.
+        let lines: Vec<(usize, usize)> = at
+            .iter()
+            .take(50)
+            .filter_map(|&i| match sk.curves.get(i)?.kind {
+                CurveKind::Line { a, b } => Some((i, if a == q { b } else { a })),
+                _ => None,
+            })
+            .collect();
+        let reaches = |far: usize, j: usize| sk.point(far).is_some_and(|p| sk.exact_pieces(j).iter().any(|s| s.distance_to(p) <= END_TOL));
+        let hidden = lines.iter().find_map(|&(i, far)| lines.iter().find(|&&(j, _)| j != i && reaches(far, j)).map(|&(j, _)| (i, j)));
+        if let Some((on, under)) = hidden {
+            out += &format!("; {} lies on {}", id(on), id(under));
+        }
+        return out;
+    }
+    let &[only] = at else { return String::new() };
+    // The points tied to the corner, one through another, as Tie Loose Ends counts them: ends drawn
+    // from the origin are each tied to it, and so to each other.
+    let ties: Vec<(usize, usize)> = sk
+        .constraints
+        .iter()
+        .filter_map(|k| match k.kind {
+            ConstraintKind::Coincident { p, q } => Some((p, q)),
+            _ => None,
+        })
+        .collect();
+    let beside = |e: usize| ties.iter().filter_map(move |&(p, r)| if p == e { Some(r) } else { (r == e).then_some(p) });
+    let mut place = std::collections::BTreeSet::from([q]);
+    let mut next = vec![q];
+    while let Some(e) = next.pop() {
+        next.extend(beside(e).filter(|r| place.insert(*r)));
+    }
+    // The curves with an end at the corner's place that isn't its point, by whether that end is
+    // tied to it.
+    let (mut tied, mut untied, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, c) in sk.curves.iter().enumerate() {
+        let Some((a, b)) = c.kind.ends().filter(|(a, b)| !c.construction && *a != q && *b != q) else { continue };
+        if sk.is_linked_curve(i) || sk.is_ellipse_axis(i) {
+            continue;
+        }
+        let near = |e: &usize| sk.point(*e).is_some_and(|pe| pe.dist(pq) <= END_TOL);
+        match [a, b].into_iter().find(near) {
+            Some(e) if place.contains(&e) => {
+                tied.push(i);
+                ends.push(e);
+            }
+            Some(_) => untied.push(i),
+            None => {}
+        }
+    }
+    let mut meets = Vec::new();
+    if !tied.is_empty() {
+        let end = if tied.len() == 1 { "ends" } else { "end" };
+        // The point that ties them, when it is none of their ends.
+        let via = beside(q).find(|p| !ends.contains(p)).and_then(|p| sk.points.get(p));
+        let how = via.map_or("tied to it".to_string(), |p| format!("tied through `{}`", p.id));
+        meets.push(format!("{} {end} at the same place, {how} (give the two {what} as `a` and `b`)", names(&tied)));
+    }
+    if !untied.is_empty() {
+        let (end, be) = if untied.len() == 1 { ("ends", "isn't") } else { ("end", "aren't") };
+        meets.push(format!("{} {end} at the same place but {be} tied to it (use Tie Loose Ends first)", names(&untied)));
+    }
+    if meets.is_empty() {
+        return String::new();
+    }
+    format!("; only {} ends at `{corner}`: {}", id(only), meets.join("; "))
 }
 
 /// A corner of two lines: (line a, line b, corner point, far end of a, far end of b). A fillet

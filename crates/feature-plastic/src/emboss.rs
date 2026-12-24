@@ -517,6 +517,7 @@ pub fn emboss_cylinder_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Regio
     emboss_impl(body, Some(at), plane, regions, depth, false).and_then(EmbossOutcome::body)
 }
 
+#[allow(clippy::large_enum_variant)] // Body holds a whole body; an emboss returns one once per build
 enum EmbossOutcome {
     Body(Body),
     Anchor(usize, Vec3),

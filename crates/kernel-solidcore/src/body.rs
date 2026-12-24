@@ -357,6 +357,9 @@ pub struct Body {
     pub(crate) face_sources: Option<std::sync::Arc<Vec<Option<FaceSource>>>>,
     /// Sticky transient veto: authored face boundaries must survive later rebuilds.
     pub(crate) regularization_protected: bool,
+    /// The axes of the cylinders, cones, spheres and tori Offset Face extended beside the faces it
+    /// moved to make this body ([`crate::extended_rounds`]); any other operation drops it, and it is not saved.
+    pub(crate) rounds_extended: Option<std::sync::Arc<Vec<([f64; 3], [f64; 3])>>>,
     /// Exact history of the operation that made this body, relative to that operation's
     /// operands; `None` when the operation does not report one.
     pub(crate) history: Option<std::sync::Arc<crate::history::History>>,
@@ -1146,6 +1149,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: false,
+            rounds_extended: None,
             history: None,
             display_of: None,
             meshes: None,
@@ -1160,6 +1164,15 @@ impl Body {
     pub(crate) fn left_unchecked(self, what: &str, operands: &[&Body]) -> Body {
         let unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
+    /// This body, its check left to the feature's end, with the reason `fold` to give should that
+    /// check refuse it. A body with no check left is as it was.
+    pub(crate) fn noting_fold(mut self, fold: String) -> Body {
+        if let Some(unchecked) = self.unchecked.as_mut().and_then(std::sync::Arc::get_mut) {
+            unchecked.fold = Some(fold);
+        }
+        self
     }
 
     /// [`Body::left_unchecked`] for a result valid by construction ([`crate::validation::Unchecked::proved`]):
@@ -3379,6 +3392,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: None,
             // A move keeps every face and edge where it was: one history for every placement.
             history: Some(self.kept_identity()),
             display_of,
@@ -3429,6 +3443,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: None,
             history: Some(self.kept_identity()),
             display_of,
             meshes: None,
@@ -6286,6 +6301,18 @@ impl Body {
         out
     }
 
+    /// Whether a solid is inside out: its volume, integrated, is not positive. Asked only where a
+    /// ray first says that its faces face into what they enclose ([`Body::validity_facing_out`]),
+    /// so it costs little on any other: a ray alone says so of some solids of positive volume too.
+    pub(crate) fn is_inside_out(&self) -> bool {
+        self.shell_faces_out_consistently() && self.ray_tells_faces_out() == Some(false) && !self.has_positive_volume()
+    }
+
+    /// Whether a solid's volume, integrated, is positive.
+    pub(crate) fn has_positive_volume(&self) -> bool {
+        self.volume_fault().is_none()
+    }
+
     /// Whether the record has one face shell and each of its edges is used by its faces exactly
     /// twice, once each way round as the faces face in the shell (a loop runs about its face's
     /// natural normal, so a face used against its natural normal runs its loops the other way).
@@ -6317,9 +6344,14 @@ impl Body {
     /// exact box would first build the body's SMLib form, most of this check's time. `false`
     /// where no ray tells, or the kernel refuses.
     fn faces_out_by_ray(&self) -> bool {
-        let Some(form) = self.ops_body() else { return false };
+        self.ray_tells_faces_out() == Some(true)
+    }
+
+    /// [`Body::faces_out_by_ray`], `None` where no ray tells or the kernel refuses.
+    fn ray_tells_faces_out(&self) -> Option<bool> {
+        let form = self.ops_body()?;
         let (ops, order) = &*form;
-        matches!(ops.faces_out_by_ray(order), Ok(Some(true)))
+        ops.faces_out_by_ray(order).ok().flatten()
     }
 
     /// [`Body::validity`]'s faults of closure: shells that aren't closed, faces that don't mesh.
@@ -6419,7 +6451,11 @@ impl Body {
                     .as_ref()
                     .map(|all| std::sync::Arc::new(part.faces.iter().map(|&f| all.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
                 let history = crate::history::of_part(&part, &counts);
-                let piece = Body::from_record(part.brep)?.with_face_sources(sources).inherit_regularization_protection(self);
+                // A cut copies each face with the bound it states and proves none: a face built fast
+                // stays unchecked in its piece (#38045).
+                let unchecked = crate::rigor::unchecked_from(&history, &[self]);
+                let piece =
+                    Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(sources).inherit_regularization_protection(self);
                 Ok(piece.with_checked_history(Some(history), &counts))
             })
             .collect()
@@ -6428,11 +6464,11 @@ impl Body {
     /// [`Body::parts`] as the kernel holding this body cuts it
     /// ([`solidcraft_kernel_api::HeldBody::parts`]): each part adopted with its history over
     /// `[self]` ([`crate::adopt::made_from`]), and with what solidcore's parts keep beside the
-    /// shape: each face's construction source, from the face of this body it is (by the
-    /// history), and this body's regularization protection. `Ok(None)` when no other kernel
-    /// holds the body or its kernel gives no answer, or one with another number of parts than
-    /// groups (logged): the record answers then. A position that is not a lump is refused as
-    /// the record path refuses it; the kernel's own refusal (or panic) is returned.
+    /// shape: each face's construction source and whether it is unchecked, from the face of this
+    /// body it is (by the history), and this body's regularization protection. `Ok(None)` when no
+    /// other kernel holds the body or its kernel gives no answer, or one with another number of
+    /// parts than groups (logged): the record answers then. A position that is not a lump is
+    /// refused as the record path refuses it; the kernel's own refusal (or panic) is returned.
     fn held_parts(&self, groups: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
         use crate::history::FaceOrigin;
         let Some(held) = self.held_body() else { return Ok(None) };
@@ -6445,7 +6481,11 @@ impl Body {
             log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
             return Ok(None);
         }
-        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self)).collect::<Result<Vec<_>>>()?;
+        let still_unchecked = |part: Body| match part.history().map(|h| crate::rigor::unchecked_from(h, &[self])) {
+            Some(unchecked) => part.with_unchecked_faces(unchecked),
+            None => part,
+        };
+        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_unchecked)).collect::<Result<Vec<_>>>()?;
         let Some(all) = self.face_sources.as_ref() else {
             return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
         };
