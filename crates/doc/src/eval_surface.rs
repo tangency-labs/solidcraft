@@ -171,7 +171,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None } => {
+        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             let idx: Vec<usize> = resolved_bodies
@@ -197,7 +197,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                kernel::stitch_at_requested_tolerance(&refs, tol)?
+                if *stays_surface { kernel::stitch_as_surface(&refs, tol, true)? } else { kernel::stitch_at_requested_tolerance(&refs, tol)? }
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -231,6 +231,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
             let mut out = ModelBody::new(name, sewn, creator);
+            // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
+            out.sheet = *stays_surface;
             out.component = mb.component;
             out.transferred = transferred;
             out.source_name = mb.source_name;
@@ -857,6 +859,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 crate::plain(faces)
             };
             let made = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            // The result is the rebuilt face alone: a body of several faces loses the others.
+            let lost = mb.body.face_count().saturating_sub(made.face_count());
+            if lost > 0 {
+                append_warning(warning, format!("Match keeps only the face it rebuilds: `{body}` loses its other faces ({lost})."));
+            }
             // A match rebuilds the face in place: the body keeps its name, and whatever meets it
             // downstream still finds it.
             if let Some(slot) = st.bodies.get_mut(i) {

@@ -829,7 +829,11 @@ default and all fix sets, and checks a manifold solid against the closed-form vo
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
-blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A named
+blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A blend goes
+back on the edges its removal made. Its two faces can also meet along an edge it was never on (a notch
+cuts a rim into two stretches, one of them rounded): that edge, known by its curve from before the
+removal, stays sharp (`sharp_edges_of`, solidcraft#38796), and a blend that ends part way along such
+an edge is refused. A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
 moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
