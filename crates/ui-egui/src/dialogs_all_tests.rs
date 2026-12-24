@@ -2308,6 +2308,75 @@ fn registry_dialog_inventory_has_no_unclassified_feature_forms() {
     }
 }
 
+/// The Emboss Direction icons keep clear of their tile's edge (#25634): the figure is painted at
+/// 0.58 of the tile's side per unit, and the tile clips what passes it, so strokes past about 0.8
+/// are cut. The first icons did, with a circle reaching -0.85; every kind of mark is bounded.
+#[test]
+fn emboss_direction_icons_stay_inside_the_tile() {
+    use solidcraft_ui_intent::form::FigureMark;
+    const MARGIN: f32 = 0.75;
+    let pictures = tool_definitions::emboss_direction_pictures();
+    assert_eq!(pictures.len(), 2);
+    let mut past = Vec::new();
+    for picture in &pictures {
+        let guides = picture.figure.iter().filter(|m| matches!(m, FigureMark::Guide(_))).count();
+        assert_eq!(guides, 2, "{}", picture.key);
+        for mark in &picture.figure {
+            match mark {
+                FigureMark::Line(points) | FigureMark::Guide(points) | FigureMark::Fill(points) => {
+                    for [x, y] in points {
+                        if x.abs() > MARGIN || y.abs() > MARGIN {
+                            past.push(format!("{}: point ({x}, {y})", picture.key));
+                        }
+                    }
+                }
+                FigureMark::Circle { centre, radius } => {
+                    if centre[0].abs() + radius > MARGIN || centre[1].abs() + radius > MARGIN {
+                        past.push(format!("{}: circle at {centre:?} of radius {radius}", picture.key));
+                    }
+                }
+            }
+        }
+    }
+    assert!(past.is_empty(), "past the tile's margin: {past:#?}");
+}
+
+/// The Direction icons sit centred top to bottom in their tile (#25634): painted at the icon's real
+/// size, the space from the tile's top to the highest mark equals the space from the lowest mark to
+/// the tile's bottom, within a pixel. The bounds are those of the shapes drawn, strokes and dotted
+/// lines included.
+#[test]
+fn emboss_direction_icons_are_centred_top_to_bottom_in_their_tile() {
+    let t = Tokens::get();
+    let height = t.control_height + t.space_8;
+    let tile = egui::Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2((height * 1.3).round(), height));
+    let figure = tile.shrink(t.space_2);
+    let ctx = egui::Context::default();
+    for picture in tool_definitions::emboss_direction_pictures() {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| ui_kit::paint_figure_marks(ui.painter(), figure, &picture.figure));
+        out.textures_delta.clear();
+        let drawn = out.shapes.iter().map(|c| c.shape.visual_bounding_rect()).filter(|r| r.is_positive()).reduce(|a, b| a.union(b)).expect("marks");
+        let (top, bottom) = (drawn.top() - tile.top(), tile.bottom() - drawn.bottom());
+        assert!((top - bottom).abs() <= 1.0, "{}: {top} above and {bottom} below in a tile of {tile:?}, drawn {drawn:?}", picture.key);
+    }
+}
+
+/// A further Target Face on another body than the first is refused, not sent as a point the
+/// command would look for on the first body (#21423).
+#[test]
+fn emboss_refuses_a_further_target_face_on_another_body() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "solid.emboss").unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: 1, index: 0 }];
+    let face = |body: &str, x: f64| Sel::Face { body: body.into(), index: 0, point: Vec3::new(x, 0.0, 0.0) };
+    d.inputs[1].items = vec![face("Body1", 0.0), face("Body2", 10.0)];
+    let e = apply_commands(&h.app, &d).unwrap_err();
+    assert!(e.contains("faces of one body"), "{e}");
+    d.inputs[1].items = vec![face("Body1", 0.0), face("Body1", 10.0)];
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["faces"].as_array().map(Vec::len), Some(1), "{commands:?}");
+}
+
 /// Texts these dialogs draw themselves read in the user's language: the joints' Play button, the
 /// Motion Study's Loop, the Stitch tolerance hint, the Flange type and the Emboss note.
 #[test]

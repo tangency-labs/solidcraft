@@ -118,7 +118,9 @@ fn schemas_and_the_key_check_agree() {
             "body_name",
             "body_names",
             "depth",
+            "direction",
             "face",
+            "faces",
             "mode",
             "name",
             "offset_x",
@@ -126,6 +128,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "profiles",
             "sketch",
+            "stop_at_edge",
             "target_features",
             "targets",
         ],
@@ -436,6 +439,23 @@ fn emboss_contract_keeps_the_handlers_errors() {
     );
     assert!(!crate::schema::issues("solid.emboss", &with(&emboss(), "mode", json!(5))).is_empty());
     assert!(badge(ParamCheck::Strict).execute("solid.emboss", &with(&emboss(), "depht", json!(1))).is_err());
+}
+
+/// #21423: an Emboss takes at most 63 more target faces besides `face` (64 in all), and its
+/// schema says so, as the handler does.
+#[test]
+fn emboss_schema_caps_the_more_target_faces_at_63() {
+    let schema = input_schema_for::<EmbossParams>();
+    let schema = schema.as_value();
+    let faces = &schema["properties"]["faces"];
+    let faces = match faces["$ref"].as_str().and_then(|r| r.strip_prefix("#/$defs/")) {
+        Some(name) => &schema["$defs"][name],
+        None => faces,
+    };
+    assert_eq!(faces["maxItems"], 63, "{schema}");
+    let point = json!([0, 10, 7.5]);
+    assert!(conforms(schema, schema, &with(&emboss(), "faces", json!(vec![point.clone(); 63]))));
+    assert!(!conforms(schema, schema, &with(&emboss(), "faces", json!(vec![point; 64]))));
 }
 
 /// #12655: the schemas take what the handlers take. Each call is checked against both the schema

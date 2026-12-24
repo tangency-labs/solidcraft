@@ -40513,6 +40513,14 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         let name = owner.body.face_at_point(face.0)?.and_then(|i| crate::naming::face_names(owner).get(i).cloned());
         return Ok(vec![name.filter(|s| !s.is_empty()).ok_or_else(|| DocError::Invalid(format!("no named face of `{body}` at {}", face.0)))?]);
     }
+    if let FeatureKind::Emboss { face: Some(face), more_faces, .. } = kind {
+        // The picks are in the frame they were made in, the body in its own, as at creation.
+        let body = st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("emboss body `{}`", face.body)))?;
+        let author = crate::EmbossFace::component_frame(doc, comp, &face.author_path)?;
+        let pts = face.picks_in_body(doc, body, more_faces, &author)?;
+        let scoped = ModelState { bodies: st.bodies.iter().filter(|b| b.name == face.body).cloned().collect(), ..ModelState::default() };
+        return Ok(crate::naming::face_names_at(&scoped, &pts));
+    }
     let pts = kind.face_points();
     if let FeatureKind::Form { definition, .. } = kind {
         // Support picks are stored in the feature frame, as in Form recomputation.

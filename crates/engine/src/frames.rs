@@ -31,6 +31,8 @@ enum K {
     ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
+    /// A list of such points (an Emboss's more target faces, picked in the frame its `face` is).
+    Makes,
     /// A point on the object an extrude or a revolve runs to or from: as `Make`, after a point
     /// on a part whose move is not captured goes from where the part is shown to where the design
     /// has it ([`pending_pick_frame`]), which is where the feature measures to it.
@@ -241,7 +243,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
-        "solid.emboss" => &[("face", Make)],
+        "solid.emboss" => &[("face", Make), ("faces", Makes)],
         "solid.dome" => &[("face", Pick), ("body", Body)],
         "solid.draft" => &[("faces", Picks), ("neutral", Plane), ("pull", Dir), ("body", Body)],
         "solid.parting_draft" => &[("plane", Plane), ("exclude", Picks), ("body", Body)],
@@ -2555,6 +2557,7 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                Makes => v.as_array().map(|a| Value::Array(a.iter().map(|p| m.make(p).unwrap_or_else(|| p.clone())).collect())),
                 Object if face_profile(obj) => m.object_point(v, true),
                 Object => m.object_point(v, false),
                 SheetPoints => m.sheet_points(v, body.as_deref()),

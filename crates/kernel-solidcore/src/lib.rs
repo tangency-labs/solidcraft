@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 
 mod dome;
+pub mod emboss_refusal;
+pub use emboss_refusal::EmbossRefusal;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
 /// A body another kernel made, adopted as solidcore names its own (the router hands it here).

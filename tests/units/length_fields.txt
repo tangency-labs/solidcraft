@@ -1347,6 +1347,7 @@ solid.draft .neutral<Plane>.origin<PointExpr3>.z LengthExpr
 solid.draft .neutral<Plane>.origin<PointExpr3>[] LengthExpr
 solid.emboss .depth LengthExpr
 solid.emboss .face Point3
+solid.emboss .faces[] Point3
 solid.emboss .offset_x LengthExpr
 solid.emboss .offset_y LengthExpr
 solid.emboss .profiles<Profiles>[].point Point2

@@ -55,14 +55,34 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::section("feature_options", "Options", true, options),
             ]
         }
-        Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
-            Field::expr("depth", "Depth", depth, ""),
-            Field::binary("type", "Type", deboss, ["Emboss", "Deboss"]),
-            Field::expr("offset_x", "Offset X", offset_x, solidcraft_ui_text::tr_label("none")),
-            Field::expr("offset_y", "Offset Y", offset_y, solidcraft_ui_text::tr_label("none")),
-            Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
-            Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
-        ],
+        Kind::Emboss { depth, deboss, offset_x, offset_y, angle, direction, stop_at_edge } => {
+            // Until a card is chosen (a new Emboss, or one saved before Direction, #21423) neither
+            // is selected and the Emboss builds as it always did.
+            let help = if *direction > 1 { tr!("ui.emboss_direction_unset") } else { tr!("ui.emboss_direction_help") };
+            // The wrap the note tells of is Normal to face's, or that of an Emboss from before Direction.
+            let wraps = *direction != 0;
+            let mut fields = vec![
+                Field::expr("depth", "Depth", depth, ""),
+                Field::binary("type", "Type", deboss, ["Emboss", "Deboss"]),
+                Field::control(
+                    "direction",
+                    crate::tool_form::Control::PictureChoices {
+                        label: "ui.emboss_direction",
+                        choices: emboss_direction_pictures(),
+                        selected: direction,
+                    },
+                )
+                .with_help(help),
+                Field::section("feature_options", "Options", true, vec![Field::toggle("stop_at_edge", "ui.emboss_stop_at_edge", stop_at_edge)]),
+                Field::expr("offset_x", "Offset X", offset_x, solidcraft_ui_text::tr_label("none")),
+                Field::expr("offset_y", "Offset Y", offset_y, solidcraft_ui_text::tr_label("none")),
+                Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
+            ];
+            if wraps {
+                fields.push(Field::hint("wrap_note", tr!("ui.emboss_wrap_note")));
+            }
+            fields
+        }
         Kind::Draft { angle, tangent } => vec![
             Field::expr("angle", "Angle", angle, ""),
             Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip")),
@@ -218,4 +238,82 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::SketchIntersect { .. }
         | Kind::SketchProject { .. } => return None,
     })
+}
+
+/// The Emboss Direction icons (#25634), in the order of the dialog's index. Both show a quarter
+/// arc, the curved face seen in section, with the emboss's profile standing on its crown. Normal
+/// to sketch: the sketch's line above, and parallel guides straight down from it to the profile.
+/// Normal to face: guides along the arc's radii from its centre to the profile's two edges.
+pub(super) fn emboss_direction_pictures() -> Vec<solidcraft_ui_intent::form::PictureOption> {
+    use solidcraft_ui_intent::form::{FigureMark, PictureOption};
+    // The arc is centred on (0, -0.7), radius 0.9, from 45 to 135 degrees. The figure keeps within
+    // +-0.75 of the tile's centre so its strokes are not clipped by the tile.
+    const CENTRE: [f32; 2] = [0.0, -0.7];
+    const RADIUS: f32 = 0.9;
+    const RISE: f32 = 0.12;
+    const HALF_WIDTH: f32 = 0.33;
+    // The arc's unit direction at horizontal offset `x` from its crown, and the point `r` out along it.
+    let along = |x: f32, r: f32| {
+        let up = (RADIUS * RADIUS - x * x).sqrt();
+        [CENTRE[0] + x / RADIUS * r, CENTRE[1] + up / RADIUS * r]
+    };
+    // The 45 and 135 degree ends are at x = +-RADIUS / sqrt(2).
+    let end = RADIUS * std::f32::consts::FRAC_1_SQRT_2;
+    let arc = FigureMark::Line((0..=24).map(|i| along(end * (i as f32 / 12.0 - 1.0), RADIUS)).collect());
+    // Thin quads, each convex, so the curved patch fills exactly.
+    let patch = |point: &dyn Fn(f32, f32) -> [f32; 2]| -> Vec<FigureMark> {
+        (0..6)
+            .map(|i| {
+                let (a, b) = (-1.0 + i as f32 / 3.0, -1.0 + (i + 1) as f32 / 3.0);
+                FigureMark::Fill(vec![point(a, 0.0), point(b, 0.0), point(b, RISE), point(a, RISE)])
+            })
+            .collect()
+    };
+    let sketch_top = 0.7;
+    let mut sketch_figure = vec![
+        FigureMark::Line(vec![[-0.75, sketch_top], [0.75, sketch_top]]),
+        FigureMark::Guide(vec![[-HALF_WIDTH, sketch_top], [-HALF_WIDTH, along(HALF_WIDTH, RADIUS)[1] + RISE]]),
+        FigureMark::Guide(vec![[HALF_WIDTH, sketch_top], [HALF_WIDTH, along(HALF_WIDTH, RADIUS)[1] + RISE]]),
+    ];
+    // The profile is pushed straight down: its crown is the arc raised by RISE.
+    sketch_figure.extend(patch(&|t, rise| [t * HALF_WIDTH, along(t * HALF_WIDTH, RADIUS)[1] + rise]));
+    sketch_figure.push(arc.clone());
+    let mut face_figure =
+        vec![FigureMark::Guide(vec![CENTRE, along(-HALF_WIDTH, RADIUS + RISE)]), FigureMark::Guide(vec![CENTRE, along(HALF_WIDTH, RADIUS + RISE)])];
+    face_figure.extend(patch(&|t, rise| along(t * HALF_WIDTH, RADIUS + rise)));
+    face_figure.push(arc);
+    // Each figure is moved straight up or down so that the middle of its extent is the tile's
+    // centre. The figures are built about the arc, which puts the sketch's high and the face's low.
+    let centred = |figure: Vec<FigureMark>| {
+        let ys = figure.iter().flat_map(|m| match m {
+            FigureMark::Line(points) | FigureMark::Guide(points) | FigureMark::Fill(points) => points.iter().map(|q| q[1]).collect::<Vec<_>>(),
+            FigureMark::Circle { centre, radius } => vec![centre[1] - radius, centre[1] + radius],
+        });
+        let (low, high) = ys.fold((f32::MAX, f32::MIN), |(low, high), y| (low.min(y), high.max(y)));
+        let shift = -(low + high) / 2.0;
+        let lifted = |points: Vec<[f32; 2]>| points.into_iter().map(|[x, y]| [x, y + shift]).collect::<Vec<_>>();
+        figure
+            .into_iter()
+            .map(|mark| match mark {
+                FigureMark::Line(points) => FigureMark::Line(lifted(points)),
+                FigureMark::Guide(points) => FigureMark::Guide(lifted(points)),
+                FigureMark::Fill(points) => FigureMark::Fill(lifted(points)),
+                FigureMark::Circle { centre: [x, y], radius } => FigureMark::Circle { centre: [x, y + shift], radius },
+            })
+            .collect::<Vec<_>>()
+    };
+    vec![
+        PictureOption {
+            key: "emboss-direction:normal_to_sketch".into(),
+            label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_sketch").into(),
+            help: tr!("ui.emboss_normal_to_sketch_help").into(),
+            figure: centred(sketch_figure),
+        },
+        PictureOption {
+            key: "emboss-direction:normal_to_face".into(),
+            label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_face").into(),
+            help: tr!("ui.emboss_normal_to_face_help").into(),
+            figure: centred(face_figure),
+        },
+    ]
 }
