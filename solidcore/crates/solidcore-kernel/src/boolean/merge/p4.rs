@@ -4621,7 +4621,9 @@ fn editing_stages(
     // that ends inside a face (a box side a hair inside a bore's wall, below the bore's rim),
     // and such a line parts nothing. Where no common edge that reads clearly speaks against the
     // faces' classes, a copied face found on the wrong side is checked as with a closed loop.
-    if settled && open_loop.is_none() {
+    // A sector that the clear edges overruled (`overruled`) is such an edge: the loop stays open
+    // and a failure keeps its name (`open_loop_failure`).
+    if settled && open_loop.is_none() && state.overruled.is_none() {
         intersector.set_intersection_loop_closed(true);
     }
     resolve_tangent_patches(kernels, state, faces, marks);
