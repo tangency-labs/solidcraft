@@ -7,8 +7,10 @@ shows the basics; this page covers the options of `snapshot`, `thumbnail`, `run`
 
 If a timeline feature fails to rebuild, `snapshot` and `render` still draw the model that
 remains. For example, a plate may appear with sharp corners when its fillet fails.
-Both commands exit with **status 0** when they write the image successfully. They warn
-on stderr with each failed feature's name and error. The JSON reply includes a
+Both commands exit with **status 0** when they write the image and print the JSON reply.
+If stdout cannot accept the reply, they exit with status 1 even if the image was written.
+They warn on stderr with each failed feature's name and error, escaping control characters
+in those diagnostics. The JSON reply includes a
 `failed_features` array with each feature's `id`, `name` and `error` in timeline order.
 Scripts can check for this field to flag incomplete pictures. Both commands omit it
 when no feature failed.

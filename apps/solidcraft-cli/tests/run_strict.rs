@@ -381,7 +381,16 @@ fn snapshot_and_render_warn_about_failed_features_and_keep_the_picture() {
     let dir = Scratch::new();
     let broken = dir.0.join("broken.sc");
     let healthy = dir.0.join("healthy.sc");
-    let saved = cli().arg("run").arg(dir.broken_script()).args(["--allow-errors", "--save"]).arg(&broken).output().unwrap();
+    let script = dir.0.join("pictures.json");
+    std::fs::write(&script, json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "r", "expression": "2 mm"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "First"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Second"}},
+        {"command": "solid.fillet", "params": {"edges": [[50, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]}).to_string()).unwrap();
+    let saved = cli().arg("run").arg(&script).args(["--allow-errors", "--save"]).arg(&broken).output().unwrap();
     assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
     let repaired = cli().args(["run", "--in"]).arg(&broken).args(["--param", "r=2mm", "--save"]).arg(&healthy).output().unwrap();
     assert!(repaired.status.success(), "{}", String::from_utf8_lossy(&repaired.stderr));
@@ -391,11 +400,9 @@ fn snapshot_and_render_warn_about_failed_features_and_keep_the_picture() {
     assert_eq!(eval.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&eval.stdout).unwrap();
     let failures: Vec<_> = report["timeline"].as_array().unwrap().iter().filter(|f| f["error"].is_string()).collect();
-    assert_eq!(failures.len(), 1, "{report}");
-    let feature = failures[0];
-    assert_eq!(feature["name"], "Fillet1");
-    let error = feature["error"].as_str().unwrap();
-    assert!(!error.is_empty());
+    assert_eq!(failures.iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Fillet1", "Fillet2"], "{report}");
+    let expected: Vec<_> = failures.iter().map(|f| json!({"id": f["id"], "name": f["name"], "error": f["error"]})).collect();
+    assert!(failures.iter().all(|f| !f["error"].as_str().unwrap().is_empty()));
 
     for mode in ["snapshot", "render"] {
         for design in [&broken, &healthy] {
@@ -419,8 +426,12 @@ fn snapshot_and_render_warn_about_failed_features_and_keep_the_picture() {
                 assert!(reply["preflight"].is_object() && reply["export"]["bytes"].as_u64().unwrap() > 0, "{reply}");
             }
             if design == &broken {
-                assert!(stderr.contains(&format!("warning: timeline feature failed: Fillet1: {error}")), "{mode}: {stderr}");
-                assert_eq!(reply["failed_features"], json!([{"id": feature["id"], "name": "Fillet1", "error": error}]), "{mode}");
+                for feature in &failures {
+                    let name = feature["name"].as_str().unwrap();
+                    let error = feature["error"].as_str().unwrap();
+                    assert!(stderr.contains(&format!("warning: timeline feature failed: {name}: {error}")), "{mode}: {stderr}");
+                }
+                assert_eq!(reply["failed_features"], json!(expected), "{mode}");
             } else {
                 assert!(!stderr.contains("timeline feature failed"), "{mode}: {stderr}");
                 assert!(reply.get("failed_features").is_none(), "{mode}: {reply}");

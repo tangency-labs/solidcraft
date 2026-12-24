@@ -2348,12 +2348,17 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     print_picture_reply(&s, reply)
 }
 
+/// Keep untrusted model text within one terminal/log diagnostic. The JSON reply keeps it verbatim.
+fn picture_diagnostic(name: &str, error: &str) -> String {
+    lost_text(name, error).escape_debug().to_string()
+}
+
 /// Like a body export, a picture can omit even a feature from a newer version. Report every
 /// failure, but keep a successful image write successful for scripts that inspect broken parts.
 fn print_picture_reply(s: &Session, mut reply: Value) -> Result<(), String> {
     let mut failed = Vec::new();
     for (feature, error) in failed_features(s) {
-        solidcraft_engine::note!("warning: timeline feature failed: {}", lost_text(&feature.name, error));
+        solidcraft_engine::note!("warning: timeline feature failed: {}", picture_diagnostic(&feature.name, error));
         failed.push(json!({"id": feature.id, "name": feature.name, "error": error}));
     }
     if !failed.is_empty() {
@@ -3024,6 +3029,12 @@ mod tests {
         MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
         parse_mcp_http_args, read_session, says_design, skipped_body_lines,
     };
+
+    #[test]
+    fn picture_diagnostic_escapes_control_characters() {
+        assert_eq!(super::picture_diagnostic("Fillet1\n\u{1b}[31m", "bad\r\nerror"), r"Fillet1\n\u{1b}[31m: bad\r\nerror");
+        assert_eq!(super::picture_diagnostic("Échanfrein", "failed"), "Échanfrein: failed");
+    }
 
     /// A file is a design by its own `format` alone, wherever that stands in it, and is read to its
     /// end: a cut-off file or one with text after it is neither a design nor a script.
