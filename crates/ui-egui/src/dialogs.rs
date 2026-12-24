@@ -5095,6 +5095,26 @@ mod face_snap_tests {
         }
     }
 
+    /// #39616: a sketch line lying on an edge of the body joins the path as that edge; one that
+    /// lies on no edge still makes a mix that is refused.
+    #[test]
+    fn a_path_takes_a_line_on_the_bodys_edge_as_that_edge() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [60, 0]]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 10], [60, 10]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let edge = Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(60.0, 20.0, 0.0) };
+        let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+        let mut p = json!({});
+        put_path(&h.app, &[edge.clone(), line("l1")], &mut p).unwrap();
+        assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some("Box"), Some(2)), "{p}");
+        let refused = put_path(&h.app, &[edge, line("l2")], &mut json!({})).unwrap_err();
+        assert!(refused.contains("either the curves of a sketch"), "{refused}");
+    }
+
     #[test]
     fn the_distance_to_a_tiny_triangle_is_from_its_plane_over_it() {
         // Legs of 20 nm: the triangle still has a plane, and a point just under a micrometre
@@ -5161,6 +5181,26 @@ fn sketch_curve_edge(s: &Session, sel: &Sel) -> Option<Sel> {
         }
     }
     best.map(|(_, e)| e)
+}
+
+/// A path's picks with each sketch curve that lies on an edge of the picked edges' body taken as
+/// that edge: a click on a body edge a shown sketch's line lies on picks the line, and the two
+/// look the same (#39616). Any other pick is kept, as is a path without edges.
+pub(crate) fn path_picks<'a>(s: &Session, picks: &'a [Sel]) -> std::borrow::Cow<'a, [Sel]> {
+    let Some(of) = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body) } else { None }) else {
+        return picks.into();
+    };
+    let mut out: Vec<Sel> = Vec::with_capacity(picks.len());
+    for pick in picks {
+        let edge = sketch_curve_edge(s, pick).filter(|e| matches!(e, Sel::Edge { body, .. } if body == of));
+        let pick = edge.unwrap_or_else(|| pick.clone());
+        // The edge may be picked itself too: it goes into the path once.
+        let held = |x: &Sel| matches!((x, &pick), (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. }) if a == b && i == j);
+        if !out.iter().any(held) {
+            out.push(pick);
+        }
+    }
+    out.into()
 }
 
 /// The plane of planar face `face` of `body`: a point on it and its normal, out of the material.
@@ -11694,7 +11734,7 @@ fn scale_pick(s: &Session, x: &Sel) -> Option<Value> {
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
-    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(picks)? {
+    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, picks))? {
         p["path_body"] = json!(body);
         p["path_edges"] = json!(edges);
     } else {
@@ -12395,7 +12435,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(sels(d, 1))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, sels(d, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
