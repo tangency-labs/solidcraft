@@ -1441,7 +1441,7 @@ fn section_keeps_a_single_planar_face_in_the_plane_field() {
     let d = h.app.dialog.as_ref().unwrap();
     let input = &d.inputs[0];
     assert!(!input.multi && d.listed.is_none());
-    assert_eq!(input.items, [face.clone()]);
+    assert_eq!(input.items, std::slice::from_ref(&face));
     assert_eq!(dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, input, &face), format!("{body} · face {index}"));
     let again = dialogs::face_sel(&h.app.session, Vec3::new(60., 18., 22.)).unwrap();
     assert!(crate::selection::same_item(&face, &again));
@@ -1484,7 +1484,7 @@ fn section_through_bores_previews_without_features_and_replaces_one_reference() 
     h.app.start("inspect.section");
     let mut d = h.app.dialog.take().unwrap();
     let s = &h.app.session;
-    assert_eq!(d.inputs[0].items, [a.clone()]);
+    assert_eq!(d.inputs[0].items, std::slice::from_ref(&a));
     assert!(d.listed.is_none());
     assert!(dialogs::apply_commands(&h.app, &d).is_err());
     let Sel::Edge { body, index, point } = b.clone() else { panic!() };
@@ -1511,7 +1511,7 @@ fn section_through_bores_previews_without_features_and_replaces_one_reference() 
     d.remove_listed(s, 0, 1, &b);
     d.pick(s, section_point(60., 10., 10.));
     assert!(d.error.as_deref().is_some_and(|e| e.contains("on the axis")), "{:?}", d.error);
-    assert_eq!(d.inputs[0].items, [a.clone()]);
+    assert_eq!(d.inputs[0].items, std::slice::from_ref(&a));
     assert!(dialogs::apply_commands(&h.app, &d).is_err());
     let preview = crate::viewport::section_preview(&h.app, &d);
     assert_eq!(preview.len(), 1);
