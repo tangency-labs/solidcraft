@@ -18534,6 +18534,102 @@ fn a_plate_with_corners_that_are_not_square_at_half_its_thickness_is_a_full_roun
     }
 }
 
+/// A turn of a blend built in turns whose own rounds go in two passes, the overflowing ones
+/// first. An 80 x 60 x 10 plate carries a fin (x -10 to -6, y -10 to 10, 20 high), a ledge at
+/// its foot (on to x -3, 5 high) and a block (x 14 to 30, y -8 to 8, 16 high), all clear of the
+/// plate's rounds. All the plate's edges at r 5, half its thickness, make it a full round, so
+/// its upright edges go in a turn of their own and the rest in a second one. Asked with them,
+/// the fin's upright edge at x -6, y 10 overflows the fin's 4 of thickness and goes first in
+/// that second turn. Every asked edge is rounded in every order of asking.
+///
+/// The plate is its mid-plane's 70 x 50 rectangle swelled by 5: 35000 + 9500 pi / 3. The fin,
+/// the ledge past it and the block add 1600, 300 and 4096. Each of the block's four uprights,
+/// 16 long, takes (1 - pi/4) 25 a unit of length, and so does the ledge's edge over its 5. The
+/// fin's edge, 15 long above the ledge, is trimmed at its crease with x = -10: it takes
+/// 20 less the integral of sqrt(25 - t^2) from 1 to 5, a unit of length.
+#[test]
+fn rounds_in_turns_that_overflow_round_every_asked_edge() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let under = |u: f64| u / 2.0 * (25.0 - u * u).sqrt() + 12.5 * det::asin(u / 5.0);
+    let square = (1.0 - PI / 4.0) * 25.0;
+    let plate = 35_000.0 + 9500.0 * PI / 3.0;
+    let added = 1600.0 + 300.0 + 4096.0;
+    let block = 4.0 * 16.0 * square;
+    let fin = 15.0 * (20.0 - (under(5.0) - under(1.0)));
+    let ledge = 5.0 * square;
+
+    let uprights = [
+        [-40.0, -30.0, 5.0],
+        [40.0, -30.0, 5.0],
+        [40.0, 30.0, 5.0],
+        [-40.0, 30.0, 5.0],
+    ];
+    let mut rims = Vec::new();
+    for z in [0.0, 10.0] {
+        rims.extend([
+            [0.0, -30.0, z],
+            [0.0, 30.0, z],
+            [-40.0, 0.0, z],
+            [40.0, 0.0, z],
+        ]);
+    }
+    let on_block = [
+        [30.0, 8.0, 18.0],
+        [30.0, -8.0, 18.0],
+        [14.0, 8.0, 18.0],
+        [14.0, -8.0, 18.0],
+    ];
+    let on_fin = [[-6.0, 10.0, 22.0]];
+    let on_ledge = [[-3.0, 10.0, 12.5]];
+    let plate_posts: &[[f64; 3]] = &uprights;
+    let block_posts: &[[f64; 3]] = &on_block;
+    let fin_post: &[[f64; 3]] = &on_fin;
+    let plate_rims: &[[f64; 3]] = &rims;
+    let ledge_post: &[[f64; 3]] = &on_ledge;
+
+    let cases = [
+        (
+            "uprights first",
+            vec![plate_posts, block_posts, fin_post, plate_rims],
+            plate + added - block - fin,
+        ),
+        (
+            "uprights last",
+            vec![block_posts, fin_post, plate_rims, plate_posts],
+            plate + added - block - fin,
+        ),
+        (
+            "the ledge's edge",
+            vec![plate_posts, plate_rims, ledge_post],
+            plate + added - ledge,
+        ),
+    ];
+    for (name, picks, want) in cases {
+        let mut b = make_box([-40.0, -30.0, 0.0], [80.0, 60.0, 10.0]).unwrap();
+        for (corner, size) in [
+            ([-10.0, -10.0, 10.0], [4.0, 20.0, 20.0]),
+            ([-10.0, -10.0, 10.0], [7.0, 20.0, 5.0]),
+            ([14.0, -8.0, 10.0], [16.0, 16.0, 16.0]),
+        ] {
+            let part = make_box(corner, size).unwrap();
+            b = solidcore_ops::boolean::boolean(b, part, solidcore_ops::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        let edges: Vec<usize> = picks.concat().into_iter().map(|p| edge_at(&b, p)).collect();
+        let made = blend(&b, Blend::Round, &edges, &[5.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {report}");
+        assert!(made.dropped.iter().all(|d| !d), "{name}: {made:?}");
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{name}: volume {} vs {want}",
+            volume(&b)
+        );
+    }
+}
+
 /// #23551's two turns are for a plate's full round only: whatever else the kernel refuses as
 /// taking a face whole stays refused as before (above the full round, faces that become a
 /// point, a chamfer, unequal radii, open corners, a setback, a concave corner, uprights that
