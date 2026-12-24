@@ -4828,7 +4828,7 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
     for command in ["solid.revolve", "solid.coil"] {
         h.app.dialog = Some(Dialog::for_command(&h.app, command).unwrap());
         h.app.dialog.as_mut().unwrap().active = 1;
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, selection::AXIS_PICKS);
         h.app.set_origin_shown(false);
         // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
         assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
@@ -5746,6 +5746,56 @@ fn every_selection_field_label_is_translated() {
         }
     }
     assert!(missing.is_empty(), "selection fields without a message: {missing:#?}");
+}
+
+/// A pick field with a purpose takes exactly that purpose's kinds, in every command's dialog, and
+/// a field that takes them, or is named for the purpose, is built with its constructor: without it
+/// the field loses the filter, the hint, the axis drawn in the view and the name on its chip
+/// (#39314).
+#[test]
+fn fields_of_one_purpose_take_the_same_picks() {
+    use crate::selection::Purpose;
+    /// Fields still built by hand, as `command: label`. This list only gets shorter: build a new
+    /// field with its purpose's constructor (`SelInput::axis`) instead of adding it here.
+    const BY_HAND: [&str; 1] = ["construct.plane.axis_point: Axis"];
+    // The label such a field usually has, and the kinds it takes. A new purpose adds its own.
+    let listed = |purpose| match purpose {
+        Purpose::Other => None,
+        Purpose::Axis => Some(("Axis", selection::AXIS_PICKS)),
+    };
+    let h = fixture();
+    let mut fields: Vec<(String, SelInput)> = Vec::new();
+    for spec in solidcraft_engine::command_specs() {
+        let Some(d) = Dialog::for_command(&h.app, spec.id) else { continue };
+        fields.extend(d.inputs.into_iter().map(|input| (format!("{}: {}", spec.id, input.label), input)));
+    }
+    let axes: Vec<&str> = fields.iter().filter(|(_, input)| input.is_axis()).map(|(field, _)| field.as_str()).collect();
+    assert_eq!(
+        axes,
+        ["solid.revolve: Axis", "solid.coil: Axis", "solid.pattern.circular: Axis", "surface.revolve: Axis", "construct.plane.at_angle: Axis"],
+        "the axis fields a command's window opens with"
+    );
+    // Fields a window shows for one of its types only.
+    for (mode, name) in crate::dialogs_move::TYPES.iter().enumerate() {
+        fields.extend(crate::dialogs_move::inputs(mode).into_iter().map(|input| (format!("solid.move, {name}: {}", input.label), input)));
+    }
+    let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
+    fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+
+    let mut by_hand = std::collections::BTreeSet::new();
+    for (field, input) in &fields {
+        match listed(input.purpose) {
+            Some((_, accept)) => assert_eq!(input.accept, accept, "{field} takes other picks than its purpose, {:?}", input.purpose),
+            None => {
+                let (label, accept) = listed(Purpose::Axis).unwrap();
+                if input.accept == accept || input.label == label {
+                    by_hand.insert(field.as_str());
+                }
+            }
+        }
+    }
+    assert_eq!(by_hand.into_iter().collect::<Vec<_>>(), BY_HAND, "fields built by hand instead of with their purpose's constructor");
 }
 
 #[test]

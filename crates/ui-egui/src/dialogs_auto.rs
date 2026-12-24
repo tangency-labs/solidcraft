@@ -11,8 +11,8 @@
 //! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face,
-    selection, takes_as_axis,
+    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face, selection,
+    takes_as_axis,
 };
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -299,7 +299,7 @@ fn takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
         Sel::Face { body, index, .. } => inp.accept & FACES != 0 || planar_face(s, body, *index).is_some(),
         _ => true,
     };
-    (inp.multi || inp.items.is_empty()) && fits(inp.accept, sel) && planar_ok && (inp.accept != AXIS_PICKS || takes_as_axis(s, sel))
+    (inp.multi || inp.items.is_empty()) && fits(inp.accept, sel) && planar_ok && (!inp.is_axis() || takes_as_axis(s, sel))
 }
 
 /// Put every one of `picks` in an input of `d` that takes it, the first way `good` accepts.

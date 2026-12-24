@@ -5,7 +5,7 @@ macro_rules! dialog_descriptors {
     (
         $(#[$attr:meta])* $vis:vis enum $name:ident {
             $( $variant:ident ($command:literal, $title:literal,
-                [$(($label:literal, $accept:expr, $many:expr)),* $(,)?], $feature:pat) {
+                [$(($($input:tt)+)),* $(,)?], $feature:pat) {
                 $( $field:ident: $ty:ty = $default:expr => $restore:expr, )*
             } => $params:expr; )*
             ; custom { $($custom:tt)* }
@@ -28,7 +28,7 @@ macro_rules! dialog_descriptors {
 
             pub(crate) fn simple_inputs(&self) -> Vec<crate::selection::SelInput> {
                 match self {
-                    $( Self::$variant { .. } => vec![$(crate::selection::SelInput::new($label, $accept, $many)),*], )*
+                    $( Self::$variant { .. } => vec![$($crate::dialog_descriptor::dialog_input!($($input)+)),*], )*
                     _ => Vec::new(),
                 }
             }
@@ -66,4 +66,15 @@ macro_rules! dialog_descriptors {
     };
 }
 
-pub(crate) use dialog_descriptors;
+/// One input of a descriptor: `("Plane", PLANES, false)` for a plain one, or a field built for its
+/// purpose, `(SelInput::axis("Axis"))`.
+macro_rules! dialog_input {
+    ($label:literal, $accept:expr, $many:expr) => {
+        $crate::selection::SelInput::new($label, $accept, $many)
+    };
+    ($input:expr) => {
+        $input
+    };
+}
+
+pub(crate) use {dialog_descriptors, dialog_input};
