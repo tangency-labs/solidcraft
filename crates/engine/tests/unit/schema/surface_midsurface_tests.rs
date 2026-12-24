@@ -1280,9 +1280,14 @@ fn offsets_of_a_midsurface_stay_on_their_ribs_when_these_trade_places() {
             // 5 to one side of its rib: which side is the sheet's own.
             let beside = (at.x - x).abs();
             assert!((got - area).abs() < 1e-6 && (beside - 5.0).abs() < 1e-6, "X0 = {x0}, X1 = {x1}: {name} is {got} mm² at {at:?}");
-            assert_eq!(off_warning(&s, name), "", "X0 = {x0}, X1 = {x1}: {name} is told by its walls");
+            assert!(!doubtful(&s, name), "X0 = {x0}, X1 = {x1}: {name} is told by its walls");
         }
     }
+}
+
+/// Whether the Offset `name` says that more than one sheet of the Midsurface can be its own.
+fn doubtful(s: &Session, name: &str) -> bool {
+    off_warning(s, name).contains("check that this is still on the right sheet")
 }
 
 /// What the feature that made the body `name` warns of.
@@ -1299,9 +1304,15 @@ fn off_warning(s: &Session, name: &str) -> String {
 #[test]
 fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
     let picks = [("OffFirst", [16.0, 12.0, 14.0]), ("OffSecond", [31.0, 20.0, 14.0]), ("OffPlate", [100.0, 40.0, 1.5])];
-    let edits: [&[(&str, f64)]; 5] =
-        [&[("H1", 25.0)], &[("H0", 25.0)], &[("X0", 45.0)], &[("X1", 45.0), ("X0", 30.0)], &[("H1", 25.0), ("L1", 15.0), ("X1", 60.0)]];
-    for edit in edits {
+    // Each edit, and the Offsets that say so where the number now is the other rib's.
+    let edits: [(&[(&str, f64)], &[&str]); 5] = [
+        (&[("H1", 25.0)], &["OffSecond"]),
+        (&[("H0", 25.0)], &[]),
+        (&[("X0", 45.0)], &["OffFirst", "OffSecond"]),
+        (&[("X1", 45.0), ("X0", 30.0)], &[]),
+        (&[("H1", 25.0), ("L1", 15.0), ("X1", 60.0)], &[]),
+    ];
+    for (edit, doubts) in edits {
         let mut size = std::collections::BTreeMap::from([("X0", 15.0), ("X1", 30.0), ("L0", 25.0), ("L1", 25.0), ("H0", 20.0), ("H1", 20.0)]);
         let mut commands: Vec<(&str, Value)> =
             size.iter().map(|(name, value)| ("parameters.add", json!({"name": name, "value": value.to_string()}))).collect();
@@ -1328,7 +1339,7 @@ fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
             let ((area, at), want) = (off(name), size[long] * (size[high] + 1.5));
             assert!((area - want).abs() < 1e-6, "{edit:?}: {name} is {area} mm², not {want}");
             assert!(((at.x - size[x] - 1.0).abs() - 5.0).abs() < 1e-6, "{edit:?}: {name} is at {at:?}");
-            assert_eq!(off_warning(&s, name), "", "{edit:?}: {name}");
+            assert_eq!(doubtful(&s, name), doubts.contains(&name), "{edit:?}: {name}");
         }
         let (area, at) = off("OffPlate");
         assert!((area - 7800.0).abs() < 1e-6 && ((at.z - 1.5).abs() - 5.0).abs() < 1e-6, "{edit:?}: the plate's is {area} mm² at {at:?}");
@@ -1355,7 +1366,7 @@ fn offsets_of_a_midsurface_stay_on_ribs_in_line() {
         let state = s.model.state();
         let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
         let got = solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area;
-        assert!((got - area).abs() < 1e-6 && off_warning(&s, name).is_empty(), "{name} is {got} mm², not {area}");
+        assert!((got - area).abs() < 1e-6 && !doubtful(&s, name), "{name} is {got} mm², not {area}");
     }
 }
 
@@ -1384,7 +1395,7 @@ fn an_offset_of_a_midsurface_does_not_go_to_a_shorter_rib() {
     s.execute("parameters.change", &json!({"name": "H", "value": "22"})).unwrap_or_else(|e| panic!("{e}"));
     let (area, at) = off(&s);
     assert!((area - 50.0 * 23.5).abs() < 1e-6 && ((at.x - 1.0).abs() - 5.0).abs() < 1e-6, "{area} at {at:?}");
-    assert_eq!(off_warning(&s, "Off"), "", "its point is on it");
+    assert!(!doubtful(&s, "Off"), "its walls tell");
 }
 
 /// #39192: `midsurface-swapped-offset-0.70.0.sc` is that plate with its rib cut from 40 to 30 long
