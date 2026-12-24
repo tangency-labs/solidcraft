@@ -2659,6 +2659,8 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
 
+mod letter_raised_off_the_body_saved;
+
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
 /// circle round to it again, with an opening of radius 11 about the same centre, which touches the
 /// post's circle at (34, 0). Extruded 10 mm, the region between the arc, the post's circle and

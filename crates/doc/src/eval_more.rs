@@ -4764,6 +4764,50 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
     }
 }
 
+/// Why an Emboss is refused whose raised material stands apart from the bodies it joins
+/// (#34357): a plate raised from a sketch plane clear of the body, or over a body other than its
+/// targets. `name` is the body it would leave in `n` pieces; `None` for a raised piece that would
+/// be a body of its own. Unlike an Extrude Join, an Emboss has no New Body for a separate piece, so
+/// it is never what was meant.
+fn apart_message(name: Option<&str>, n: usize) -> String {
+    let what = match name {
+        Some(name) => format!("doesn't touch `{name}` and would leave it in {n} separate pieces"),
+        None => "doesn't touch any body and would be a body of its own".to_owned(),
+    };
+    format!("emboss: the raised profile {what}; draw the profile over the body, or pick a Target Face to raise it onto")
+}
+
+/// How many pieces `made` has, when one of them holds none of the material of `olds`, the bodies
+/// an Emboss joined into it: a piece raised clear of them. `None` when every piece holds some.
+/// Asked of each piece, not of the count of pieces before and after: a join that merges two bodies
+/// has one piece fewer, which would hide a piece apart. A piece the kernel cannot intersect counts
+/// as holding some, so the check never refuses an Emboss it cannot decide.
+fn pieces_apart(olds: &[&Body], made: &Body) -> Option<usize> {
+    let pieces = made.lumps().ok()?;
+    if pieces.len() < 2 && !olds.is_empty() {
+        // One piece joined onto the bodies holds them: a Join removes nothing.
+        return None;
+    }
+    let holds = |piece: &Body| olds.iter().any(|old| kernel::boolean(piece, old, BoolOp::Intersect).map_or(true, |hit| hit.is_some()));
+    (!pieces.iter().all(holds)).then_some(pieces.len())
+}
+
+/// Why an Emboss that took the bodies from `before` to `after` would be refused if it were made now
+/// (#34357): its raised profile leaves a piece clear of every body it changed or merged, or makes a
+/// body of its own. `None` when every piece holds material the bodies had. Asked by the commands that
+/// make or edit an Emboss, never by a rebuild: a saved design keeps such a piece, with a warning.
+pub fn emboss_apart(before: &ModelState, after: &ModelState) -> Option<String> {
+    let kept = |b: &ModelBody| after.body(&b.name).is_some_and(|now| now.body.same_shape(&b.body));
+    let olds: Vec<&Body> = before.bodies.iter().filter(|b| !kept(b)).map(|b| &b.body).collect();
+    after.bodies.iter().find_map(|now| {
+        let was = before.body(&now.name);
+        if was.is_some_and(|b| b.body.same_shape(&now.body)) {
+            return None;
+        }
+        pieces_apart(&olds, &now.body).map(|n| apart_message(was.map(|_| now.name.as_str()), n))
+    })
+}
+
 /// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across
 /// either the joined tool or the per-piece fallback so shallow emboss/deboss faces do not collapse
 /// onto the base face's geometric name (#26155).
