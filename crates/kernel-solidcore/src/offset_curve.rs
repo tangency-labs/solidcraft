@@ -972,14 +972,18 @@ fn offset_sources(region: &Region<'_>, sources: Vec<Source>, distance: f64, tole
 }
 
 /// The plane of the one-face sheet `face` as a square sheet that reaches past every one of its
-/// points by more than `distance`; none where the face is not flat or the
+/// points by more than `distance`, facing as the sheet does; none where the face is not flat or the
 /// sheet can't be made. A stop is passed on.
 fn wider_plane(face: &Body, distance: f64) -> Result<Option<Body>> {
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
     let r = face.record();
     let (Some(f), Some(at)) = (r.faces.first(), r.vertices.first()) else { return Ok(None) };
     let brep::Surface::Plane { u_axis, v_axis, .. } = f.surface else { return Ok(None) };
-    let plane = Plane { origin: at.point.into(), x: u_axis.into(), y: v_axis.into() };
+    // a sheet used against its surface's normal has it turned over ([`turned_alone`]): left of a curve
+    // on the one is left of it on the other only where the wider one is turned too
+    let y = Vec3::from(v_axis);
+    let y = if crate::surfaces::face_sides(r).first().copied().unwrap_or(true) { y } else { -y };
+    let plane = Plane { origin: at.point.into(), x: u_axis.into(), y };
     let w = 2.0 * (face.size() + distance);
     let outer = Loop2::polygon(&[Vec2::new(-w, -w), Vec2::new(w, -w), Vec2::new(w, w), Vec2::new(-w, w)]);
     match crate::patch_region(&plane, &Region2 { outer, holes: Vec::new() }) {
