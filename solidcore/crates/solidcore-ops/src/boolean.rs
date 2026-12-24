@@ -1732,6 +1732,27 @@ mod tests {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
     }
 
+    /// #39614: a tool left inside the body it was to be cut from is found, and nothing is where the
+    /// cut was done, where the tool lies clear of the body, touches it, or reaches into it by less
+    /// than what a boolean may leave.
+    #[test]
+    fn a_tool_left_in_the_body_is_found_and_one_that_misses_it_is_not() {
+        all_fixes();
+        let a = cube([0.0; 3]);
+        let left_in = |tool: &Body, result: &Body| uncut_at(&a, tool, result).unwrap();
+        for deep in [[0.5, 0.0, 0.0], [0.5, 0.5, 0.5], [0.99, 0.0, 0.0]] {
+            let tool = cube(deep);
+            let [x, y, z] = left_in(&tool, &a).unwrap();
+            assert!([x, y, z].iter().all(|c| (0.0..1.0).contains(c)), "{deep:?}");
+            let (from, tool_too) = (a.copy().unwrap(), tool.copy().unwrap());
+            let cut = boolean(from, tool_too, BooleanOp::Subtract).unwrap();
+            assert_eq!(left_in(&tool, &cut.unwrap()), None, "{deep:?}");
+        }
+        for clear in [[3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0 - 1e-4, 0.0, 0.0]] {
+            assert_eq!(left_in(&cube(clear), &a), None, "{clear:?}");
+        }
+    }
+
     /// #36862: two unit cubes, the second moved by half along x. The middle of the first's end face
     /// lies in the second, that of its start face clear of it. Each right answer passes at both, one
     /// that lost its part is shown wrong, and a point on neither boundary shows nothing.

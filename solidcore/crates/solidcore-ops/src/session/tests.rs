@@ -1368,3 +1368,64 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
 }
+
+/// #39614: an operation refused or wrong after a trace stepped past a side is done once more without
+/// such steps. That answer is taken only where it stands and is not wrong, else the first's refusal
+/// is. Without such a step nothing is asked of the answer and nothing is done again.
+#[test]
+fn an_operation_refused_or_wrong_with_a_step_past_a_side_is_done_again_without() {
+    let run = |step: bool, answers: [Result<u8>; 2]| {
+        let mut answers = answers.into_iter();
+        let ran = Cell::new(0);
+        let asked = Cell::new(false);
+        let answer = settling_steps_past_sides(
+            || {
+                ran.set(ran.get() + 1);
+                PAST_SIDES.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.are_left_out(), ran.get() == 2);
+                    if step {
+                        c.note();
+                    }
+                });
+                answers.next().unwrap()
+            },
+            |r| {
+                asked.set(true);
+                matches!(r, Ok(_) | Err(Error::Cancelled))
+            },
+            |r| {
+                asked.set(true);
+                // (an answer of 100 or more is wrong)
+                matches!(r, Ok(100..)).then_some(Err(Error::Argument))
+            },
+        );
+        (answer, ran.get(), asked.get())
+    };
+    let refused = || Err(Error::Empty);
+    assert!(matches!(run(true, [refused(), Ok(2)]), (Ok(2), 2, true)));
+    assert!(matches!(run(true, [Ok(100), Ok(2)]), (Ok(2), 2, true)));
+    assert!(matches!(run(true, [Ok(1), Ok(2)]), (Ok(1), 1, true)));
+    assert!(matches!(
+        run(true, [refused(), Ok(100)]),
+        (Err(Error::Empty), 2, true)
+    ));
+    assert!(matches!(
+        run(true, [Ok(100), Ok(101)]),
+        (Err(Error::Argument), 2, true)
+    ));
+    assert!(matches!(
+        run(true, [Ok(100), refused()]),
+        (Err(Error::Argument), 2, true)
+    ));
+    assert!(matches!(
+        run(true, [Err(Error::Cancelled), Ok(2)]),
+        (Err(Error::Cancelled), 1, true)
+    ));
+    assert!(matches!(run(false, [Ok(100), Ok(2)]), (Ok(100), 1, false)));
+    assert!(matches!(
+        run(false, [refused(), Ok(2)]),
+        (Err(Error::Empty), 1, false)
+    ));
+    assert!(!PAST_SIDES.with(|c| c.borrow().any()));
+}

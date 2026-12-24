@@ -12,19 +12,20 @@ use solidcore_ops::sweep::railed::arc_nurbs;
 use solidcore_ops::sweep::{loft, loft_runs, Curve, LoftCurve, LoftRunSection};
 use solidcore_ops::CheckLevel;
 
-/// A circle of radius `r` at the origin to a slot at `height`, `2 (l + h)` long and `2 h` wide,
-/// its wall `t` thick inside.
+/// A circle of radius `r` at the origin to a slot at `height`, moved sideways along its length by
+/// `aside`, `2 (l + h)` long and `2 h` wide, its wall `t` thick inside.
 #[derive(Debug, Clone, Copy)]
 struct Shell {
     r: f64,
     l: f64,
     h: f64,
+    aside: f64,
     height: f64,
     t: f64,
 }
 
 /// The four curves of each end, paired as the app pairs them: the slot's round, side, round and
-/// side, each with the arc of the circle between the directions of its ends.
+/// side, each with the arc of the circle between the directions of its ends from the slot's middle.
 fn sections(s: Shell) -> [Vec<LoftCurve>; 2] {
     let arc = |x: f64, z: f64, radius: f64, from: f64, turn: f64| {
         let start = [x + radius * from.cos(), radius * from.sin(), z];
@@ -38,7 +39,10 @@ fn sections(s: Shell) -> [Vec<LoftCurve>; 2] {
     let line = |x: f64, y: f64| LoftCurve {
         degree: 1,
         knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: vec![[x, y, s.height, 1.0], [-x, y, s.height, 1.0]],
+        points: vec![
+            [s.aside + x, y, s.height, 1.0],
+            [s.aside - x, y, s.height, 1.0],
+        ],
     };
     let q = s.h.atan2(s.l);
     let circle = [
@@ -49,9 +53,9 @@ fn sections(s: Shell) -> [Vec<LoftCurve>; 2] {
     ]
     .map(|(from, turn)| arc(0.0, 0.0, s.r, from, turn));
     let slot = [
-        arc(s.l, s.height, s.h, -FRAC_PI_2, PI),
+        arc(s.aside + s.l, s.height, s.h, -FRAC_PI_2, PI),
         line(s.l, s.h),
-        arc(-s.l, s.height, s.h, FRAC_PI_2, PI),
+        arc(s.aside - s.l, s.height, s.h, FRAC_PI_2, PI),
         line(-s.l, -s.h),
     ];
     let given = [circle.to_vec(), slot.to_vec()].map(|pieces| LoftRunSection {
@@ -156,8 +160,10 @@ fn volume(s: Shell, ends: &[Vec<LoftCurve>; 2]) -> f64 {
 }
 
 #[track_caller]
-fn builds(r: f64, [l, h]: [f64; 2], height: f64, t: f64) -> f64 {
-    let shell = Shell { r, l, h, height, t };
+fn builds(shell: Shell) -> f64 {
+    let Shell {
+        aside, height, t, ..
+    } = shell;
     let ends = sections(shell);
     let curves = ends.each_ref().map(|curves| {
         curves
@@ -175,7 +181,7 @@ fn builds(r: f64, [l, h]: [f64; 2], height: f64, t: f64) -> f64 {
     });
     let body = loft(&curves, 1, true).unwrap();
     let order = body.to_record().unwrap().1;
-    let open = [[0.1, 0.1, 0.0], [0.1, 0.1, height]]
+    let open = [[0.1, 0.1, 0.0], [aside + 0.1, 0.1, height]]
         .map(|p| body.face_at(&order, p, 1e-6).unwrap().unwrap());
     solidcore_ops::shell(&body, &order, &open, -t).unwrap();
     body.check_solid().unwrap();
@@ -194,8 +200,25 @@ fn builds(r: f64, [l, h]: [f64; 2], height: f64, t: f64) -> f64 {
 
 /// One of the four shells of the issue, with the volume 0.70.0 and 0.71.0 give for the app's loft.
 #[track_caller]
-fn builds_as_the_app_did(r: f64, slot: [f64; 2], height: f64, t: f64, app: f64) {
-    let got = builds(r, slot, height, t);
+fn builds_as_the_app_did(r: f64, [l, h]: [f64; 2], height: f64, t: f64, app: f64) {
+    let aside = 0.0;
+    builds_as_the_app_does(
+        Shell {
+            r,
+            l,
+            h,
+            aside,
+            height,
+            t,
+        },
+        app,
+    );
+}
+
+/// `shell`, with the volume the app gives for the same loft.
+#[track_caller]
+fn builds_as_the_app_does(shell: Shell, app: f64) {
+    let got = builds(shell);
     assert!(rel(got, app) < 1e-6, "{got} against the app's {app}");
 }
 
@@ -217,4 +240,34 @@ fn a_low_loft_from_a_circle_to_a_wide_slot_is_shelled() {
 #[test]
 fn a_loft_from_a_circle_to_a_slot_is_shelled_with_a_thick_wall() {
     builds_as_the_app_did(12.0, [5.0, 5.0], 10.0, 2.0, 1_229.024_548_3);
+}
+
+/// To a slot moved sideways: the cut by the upper plane comes to the side of a wall's offset, and
+/// touches a knot line there 2.8e-4 mm further on, 1.3e-7 of the wall's height beside the side. The
+/// trace has to go on to the knot line, though it is within the tolerance of the side already
+/// (tangency-labs/solidcraft#39614).
+#[test]
+fn a_loft_from_a_circle_to_a_slot_moved_sideways_is_shelled() {
+    let shell = Shell {
+        r: 5.47,
+        l: 4.14,
+        h: 6.44,
+        aside: 3.32,
+        height: 9.86,
+        t: 1.06,
+    };
+    builds_as_the_app_does(shell, 468.274_725_2);
+}
+
+#[test]
+fn a_low_loft_from_a_circle_to_a_slot_moved_sideways_is_shelled() {
+    let shell = Shell {
+        r: 5.69,
+        l: 5.33,
+        h: 6.03,
+        aside: 2.26,
+        height: 6.2,
+        t: 1.23,
+    };
+    builds_as_the_app_does(shell, 371.550_780_1);
 }
