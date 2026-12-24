@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
+use solidcraft_kernel::Ap242Edition;
 
 use super::check::whole;
 use super::sketch_import::{AngleDegrees, DrawingAlign};
@@ -176,6 +177,47 @@ pub struct ExportStepParams {
     /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
     #[serde(default)]
     pub instance_suffix: Option<bool>,
+    /// The edition of AP242 the file declares, for a receiver that asks for a later one. The model
+    /// and PMI records are the same in each. Default: 1.
+    #[serde(default)]
+    pub ap242_edition: Option<StepEditionParam>,
+}
+
+/// The AP242 edition a STEP export declares, by its number.
+#[derive(Clone, Copy, Debug)]
+pub struct StepEditionParam(pub Ap242Edition);
+
+impl<'de> Deserialize<'de> for StepEditionParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let edition = step_edition(Some(&Value::deserialize(d)?)).map_err(refuse::<D::Error>)?;
+        Ok(StepEditionParam(edition.unwrap_or_default()))
+    }
+}
+
+impl JsonSchema for StepEditionParam {
+    fn schema_name() -> Cow<'static, str> {
+        "StepEditionParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "1 (ISO 10303-242:2014, the default), 3 (2022) or 4 (2025)",
+            "type": "integer",
+            "enum": [1, 3, 4]
+        })
+    }
+}
+
+/// `ap242_edition` as `file.export_step` reads it: `None` when left out (Edition 1).
+pub(crate) fn step_edition(value: Option<&Value>) -> Result<Option<Ap242Edition>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(1) => Ok(Some(Ap242Edition::First)),
+            Some(3) => Ok(Some(Ap242Edition::Third)),
+            Some(4) => Ok(Some(Ap242Edition::Fourth)),
+            _ => Err(format!("`ap242_edition` must be 1, 3 or 4, not {v}")),
+        },
+    }
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -1218,6 +1260,9 @@ pub struct ExportResult {
     /// STEP with `stamp: true`: the provenance stamp its header carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<super::export_stamp::StampReport>,
+    /// STEP with `ap242_edition`: the edition the file declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ap242_edition: Option<u8>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,

@@ -8,6 +8,7 @@
 //! warning rather than a failure wherever the rest of the file is still usable.
 
 mod checks;
+mod free_curves;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -328,6 +329,9 @@ struct MappedItem {
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
+    /// Contexts whose angle unit cannot be read: the warning not yet given (no item of theirs
+    /// has read an angle so far) and the entities looked at for one.
+    angle_notes: HashMap<u64, (Option<String>, HashSet<u64>)>,
     warnings: BTreeMap<String, Noted>,
     /// Representation → its items and context.
     reps: HashMap<u64, (Vec<u64>, Option<u64>)>,
@@ -458,6 +462,7 @@ impl Reader {
         Self {
             ex,
             units: HashMap::new(),
+            angle_notes: HashMap::new(),
             warnings: BTreeMap::new(),
             reps: HashMap::new(),
             rep_links: HashMap::new(),
@@ -903,7 +908,22 @@ impl Reader {
         {
             self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
         }
+        self.note_angle_unit(rep, ctx);
         context_units(&self.ex, ctx, &mut self.units)
+    }
+
+    /// A context's angle unit that the file leaves out or cannot be read is said once, and only
+    /// when an item of one of its representations reads an angle.
+    fn note_angle_unit(&mut self, rep: u64, ctx: Option<u64>) {
+        let (Some(id), Some((items, _))) = (ctx, self.reps.get(&rep)) else { return };
+        let ex = &self.ex;
+        let (pending, seen) = self.angle_notes.entry(id).or_insert_with(|| (solidcore_step::units::angle_unit_note(ex, id), HashSet::new()));
+        if pending.is_some()
+            && solidcore_step::units::reads_angle(ex, items, seen)
+            && let Some(why) = pending.take()
+        {
+            self.warn(format!("representation context #{id}: {why}"));
+        }
     }
 
     /// The placement an item states: an AXIS2_PLACEMENT's frame, or a
@@ -2794,6 +2814,12 @@ impl LiveReading {
         if let Some(warning) = solidcore_record::step::protocol::declared(&ex.schemas).warning {
             rd.warn(warning);
         }
+        // Curves on their own are left out: the import takes solids and surfaces only.
+        let free = free_curves::find(&ex, rd.reps.values().map(|(items, _)| items.as_slice()));
+        let note = free.as_ref().map(|free| format!("{} not imported: curves that belong to no face or edge can't be imported yet", free.counted()));
+        if let Some(note) = &note {
+            rd.warn(note.clone());
+        }
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
@@ -2833,8 +2859,12 @@ impl LiveReading {
                 .filter(|issue| matches!(issue.kind, IssueKind::NotImported | IssueKind::Refused))
                 .map(|issue| issue.detail.as_str())
                 .collect();
-            let why = if failures.is_empty() {
-                warnings.into_iter().next().unwrap_or_else(|| "the file has no solids".into())
+            let only_curves = free.filter(|free| free.only && rd.plan.is_empty());
+            let why = if let Some(free) = only_curves {
+                format!("the file holds only free curves, which can't be imported yet: {}", free.counted())
+            } else if failures.is_empty() {
+                // The note on free curves is not why nothing was built.
+                warnings.into_iter().find(|w| note.as_ref() != Some(w)).unwrap_or_else(|| "the file has no solids".into())
             } else {
                 failures.join("; ")
             };
