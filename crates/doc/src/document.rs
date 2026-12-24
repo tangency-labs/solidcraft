@@ -2330,6 +2330,9 @@ pub enum FeatureKind {
         angle: Expr,
         neutral: PlaneRef,
         pull: Dir,
+        /// Find the reflect lines on the picked rounds and fill out to the plane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tangent: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
@@ -2490,6 +2493,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(unitless = ["X scale", "Y scale", "Z scale"])]
         factors: Option<[Expr; 3]>,
+        /// With `factors`: the X, Y and Z they scale along, turned by this rotation, as a box's
+        /// `turn`. `None` (as in older designs) scales along the component's own axes. Moving or
+        /// pasting the bodies into a component placed turned sets it, so they keep their shape
+        /// and their place in the world.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
+        turn: Option<crate::Mat>,
         /// A design saved before scaled bodies dropped their thread records keeps them: the scaled
         /// body still carries the records it had. Off in a Scale made now, which drops them and
         /// warns. Set by the format step of `scale-drops-thread-records`, and never by a command.
@@ -2944,6 +2953,11 @@ pub enum FeatureKind {
         /// face or `depth`. Ribs saved before this option grow to one side (#22902).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         symmetric: bool,
+        /// A mirrored or patterned copy of a one-sided wall along the normal grows to the side
+        /// of the sketch the rib's own wall took, carried to the copy. Ribs saved before this
+        /// decide again at each copy (#37240).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        copies_keep_side: bool,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {
@@ -3437,6 +3451,11 @@ pub enum FeatureKind {
         /// Where the wire ends; axial when absent.
         #[serde(default, skip_serializing_if = "CoilEndCut::is_axial")]
         end_cut: CoilEndCut,
+        /// How the coil was sized when it was made (#31021): the dialog's mode, the height as
+        /// typed and what it measures, so editing reopens it as it was made. The coil itself
+        /// reads only `pitch` and `turns`. Absent in older designs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sizing: Option<CoilSizing>,
         #[serde(default)]
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4430,6 +4449,20 @@ pub enum FeatureKind {
     /// (`surface.tspline`, #446): a T-spline, saved whole ([`crate::tspline_surface`]).
     SurfaceTspline {
         definition: Box<crate::tspline_surface::Definition>,
+        /// Sides of the cage tied to edge chains of other bodies or to sketch curves, at most one
+        /// per side ([`crate::tspline_surface::Attachment`]). Saved only when there is one; a sheet
+        /// without one is built as it always was.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attached: Vec<crate::tspline_surface::Attachment>,
+        /// A fill sewn into the body of its rim (Join, [`crate::tspline_surface::Sewn`]). Saved
+        /// only when sewn; a sheet without it is a body of its own, as it always was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sewn: Option<crate::tspline_surface::Sewn>,
+        /// How the cage started, when not as a flat grid ([`crate::tspline_surface::Start`]): a
+        /// fill of an opening, its rim and each free point's offset from the start the rim gives.
+        /// Saved only for a fill, so every other sheet saves exactly as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<crate::tspline_surface::Start>,
     },
     /// One surface patch through a network of two to four boundary curves of a sketch
     /// (`surface.boundary`, issue #763): the patch runs through the curves in loop order and leaves
@@ -4547,6 +4580,10 @@ pub enum FeatureKind {
         /// Without it an analytic face is refused, never converted behind the user's back.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         freeform: bool,
+        /// The moves given as expressions, worked out again on every evaluation and added to
+        /// `field`, which holds the moves given as numbers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        driven: Vec<DrivenMove>,
     },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
@@ -4639,6 +4676,11 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
+        /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
+        /// and both are read in the first surface's frame, as those designs were built.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
@@ -4664,6 +4706,9 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// As [`FeatureKind::SurfaceFillet`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     Move {
         bodies: Vec<BodyName>,
@@ -5078,6 +5123,34 @@ pub struct EditField {
 pub struct EditKnots {
     pub u: Vec<f64>,
     pub v: Vec<f64>,
+}
+
+/// Points of an Edit Face's field moved by a displacement given as expressions
+/// ([`FeatureKind::EditFace`]), so the edit follows the design's parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct DrivenMove {
+    /// The displacement along X, Y and Z of the body's frame.
+    #[walk(length = ["X offset", "Y offset", "Z offset"])]
+    pub by: [Expr; 3],
+    pub points: Vec<DrivenPoint>,
+}
+
+/// A point a [`DrivenMove`] moves: its u and v index in the field's net and how much of the
+/// displacement it takes (left out: all of it).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DrivenPoint {
+    pub at: [u32; 2],
+    #[serde(default = "whole_weight", skip_serializing_if = "is_whole_weight")]
+    pub weight: f64,
+}
+
+fn whole_weight() -> f64 {
+    1.0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_whole_weight(weight: &f64) -> bool {
+    *weight == 1.0
 }
 
 /// A net shared by every copy of the design (undo states, previews): a net of 65 536 points is
@@ -5663,6 +5736,13 @@ pub struct LoftSection {
     /// How the loft closes at `point`. Without a point it says nothing.
     #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
     pub tip: LoftTip,
+    /// A flat loop of a 3D sketch instead of a profile (#32026): the ids of the curves of its
+    /// outline, sorted, which find it among the sketch's planar 3D loops (`sketch.inspect`'s
+    /// `profiles_3d`, picked there by index) however they are numbered; its outline and holes
+    /// are the loop's exact curves in its own plane. `profiles` is then the empty index list.
+    /// Designs saved before it have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_3d: Vec<String>,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves
@@ -5774,6 +5854,29 @@ impl CoilEndCut {
         *self == Self::Axial
     }
 }
+
+/// How a coil was sized when it was made: which two of revolutions, height and pitch the dialog
+/// took, the height as typed and what the height measures (#31021, #20674, #20736). Kept with
+/// the feature so editing reopens the coil as it was made; the built coil reads only `pitch` and
+/// `turns`. Its expressions are not inputs: they are what the dialog was given, and a walked
+/// height would name a parameter the coil does not take.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoilSizing {
+    /// The dialog's Size by: `height_pitch` is height and pitch, `height_revolutions` is height
+    /// and revolutions; absent is revolutions and pitch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_by: Option<String>,
+    /// The height as typed, as an expression, before it worked out the turns; a parameter-driven
+    /// height keeps its parameter here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<Expr>,
+    /// What the height measures: absent or `center_line` is the helix's centre line, `overall`
+    /// the coil end to end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_measure: Option<String>,
+}
+
+impl crate::walk::Walk for CoilSizing {}
 
 fn is_zero_i8(v: &i8) -> bool {
     *v == 0
@@ -6235,13 +6338,13 @@ pub enum SolidSweepMotion {
     Path,
     /// In a straight line.
     Slide,
-    /// About an axis, short of a whole turn.
+    /// About an axis, up to a whole turn.
     Turn,
     /// About an axis while rising along it.
     Screw,
 }
 
-/// Reads a box's `turn`: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
+/// Reads the `turn` of a box, a wedge or a scale: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
 /// numbers is refused in words that name `turn`, instead of a bare shape error.
 fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::Mat>, D::Error> {
     use serde::Deserialize;
@@ -6249,7 +6352,7 @@ fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
         None => Ok(None),
         Some(v) => crate::Mat::deserialize(v)
             .map(Some)
-            .map_err(|e| serde::de::Error::custom(format!("a box's `turn` must be a rotation: a 4 x 4 matrix of numbers ({e})"))),
+            .map_err(|e| serde::de::Error::custom(format!("a feature's `turn` must be a rotation: a 4 x 4 matrix of numbers ({e})"))),
     }
 }
 
@@ -7201,7 +7304,9 @@ pub struct Feature {
     pub least_face_piece_order: bool,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
-    /// (`lineage::order_lumps`), saved as `[[id, name]]`. `Some([])` on a cut made since then until
+    /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
+    /// touching pieces apart records it too (#37253), with the name of a face the body had that
+    /// only that piece holds. `Some([])` on a cut made since then until
     /// it first splits a body. If it then splits one body, its largest piece keeps the name, and the
     /// next command that pins body names (not a drag or deferred evaluation) stores its key here,
     /// after which the name stays on that piece; a cut whose one split body cannot be measured
@@ -7209,6 +7314,8 @@ pub struct Feature {
     /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
     /// features too. Those, and a body split only after the record was stored, have their pieces
     /// ordered by their faces alone.
+    /// A join an older build made has it stored as its design opens, where the saved bodies tell
+    /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
@@ -7950,6 +8057,11 @@ pub struct Document {
     /// ignored by equality.
     #[serde(skip)]
     pub faces_renumbered: bool,
+    /// An older build saved this design, and may have named the pieces a join split a body into otherwise
+    /// than this one (#37253): the open compares them with its saved bodies. Saved only while that is still to
+    /// be done, so a later open does it; ignored by equality.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pieces_named_before: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8763,6 +8875,7 @@ impl Document {
         Document {
             load_warnings: Vec::new(),
             faces_renumbered: false,
+            pieces_named_before: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -9248,6 +9361,7 @@ impl Document {
         let Document {
             load_warnings,
             faces_renumbered: _,
+            pieces_named_before: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,
@@ -10553,7 +10667,8 @@ impl Document {
         }
     }
 
-    /// Delete features `ids` and the features whose sketches they are, and a deleted flange's
+    /// Delete features `ids` and the features whose sketches they are (but a T-spline Surface
+    /// whose sides run along them: [`FeatureKind::deleted_with_sketches`]), and a deleted flange's
     /// profile sketch that nothing else uses. Returns every deleted id, `ids` first.
     pub(crate) fn delete_features(&mut self, ids: &[u64]) -> Result<Vec<u64>> {
         let mut gone: Vec<u64> = Vec::with_capacity(ids.len());
@@ -10568,7 +10683,7 @@ impl Document {
         let dependants: Vec<u64> = self
             .features
             .iter()
-            .filter(|f| !gone.contains(&f.id) && f.kind.input_sketches().iter().any(|sketch| gone.contains(sketch)))
+            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with_sketches().iter().any(|sketch| gone.contains(sketch)))
             .map(|f| f.id)
             .collect();
         gone.extend(dependants);
