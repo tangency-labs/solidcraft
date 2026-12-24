@@ -8,6 +8,9 @@
 //! crossing was lost: the faces that meet there were never split. The height of the curve over
 //! the plane is a polynomial in each span, so its crossings are known without a search; the
 //! solve is then asked again beside each one it left out.
+//!
+//! The section of an extrusion by a plane along it asks the same of the profile (#37415): each
+//! place where the profile goes through the plane is a line of the section.
 
 use crate::curve::curve::Curve;
 use crate::error::Result;
@@ -23,7 +26,7 @@ const SAMPLES: u32 = 16;
 /// A parameter where a curve goes through a plane, and how far it is to the nearest other
 /// place where the curve meets the plane (or the end of the interval looked at).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Crossing {
+pub(crate) struct Crossing {
     /// The curve parameter.
     pub t: f64,
     /// The parameter distance to the nearest other one, or to an end.
@@ -134,7 +137,7 @@ struct Excursion {
 ///
 /// Those of the curve's evaluation.
 #[allow(clippy::too_many_arguments)] // the solve's own values, each used once
-pub(super) fn crossings_left_out(
+pub(crate) fn crossings_left_out(
     k: &Kernel,
     curve: &Curve,
     nurb: &NlCurve,

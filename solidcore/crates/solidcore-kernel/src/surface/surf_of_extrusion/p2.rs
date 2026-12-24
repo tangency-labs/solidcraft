@@ -120,6 +120,7 @@ use crate::surface::surface::p2::{
     base_global_surface_intersect_in, SurfaceIntersection, TsectCurveType, CONE_TYPE,
 };
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::plane_crossings::{crossings_left_out, Crossing};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
@@ -631,6 +632,72 @@ impl SurfOfExtrusion {
             other_uv_domain,
             approx_tol_3d,
         )
+    }
+
+    /// The parameters at which `gen`, this extrusion's generator, goes through `plane`, a plane
+    /// parallel to the extrusion, that are not among the analysis' answers: the point solutions
+    /// `points` and the `ranges` (not upstream, `surface::surface::plane_crossings`). None where
+    /// the operation takes no such crossings ([`crate::kernel::AddedCrossings`]), where the
+    /// generator's line lies off the plane's domain `domain`, and for a generator that is no
+    /// B-spline.
+    ///
+    /// # Errors
+    ///
+    /// Those of the generator's evaluation.
+    #[allow(clippy::too_many_arguments)] // the plane intersection's own values
+    fn crossings_left_out(
+        &self,
+        k: &Kernel,
+        gen: &Curve,
+        plane: &Plane,
+        domain: &Extent2d,
+        tol: f64,
+        points: &[(f64, f64)],
+        ranges: &[(f64, f64)],
+    ) -> Result<Vec<f64>> {
+        let readings = k.contact_readings();
+        let nurb = match gen.kind() {
+            CurveKind::BSpline(b) if readings.adds_crossings() => b.gw_nurb(),
+            _ => None,
+        };
+        let Some(nurb) = nurb else {
+            return Ok(Vec::new());
+        };
+        let known = |crossing: &Crossing| {
+            let near = 0.5 * crossing.alone;
+            let at =
+                |a: f64, b: f64| crossing.t >= a.min(b) - near && crossing.t <= a.max(b) + near;
+            points.iter().any(|&(t, _)| at(t, t)) || ranges.iter().any(|&(a, b)| at(a, b))
+        };
+        let on_face = |p: Point3| {
+            self.create_directrix_from_point(k, p, EFF_ZERO_SQRT)
+                .ok()
+                .and_then(|mut line| {
+                    let nurb = line.get_or_create_gw_nurb().ok()?;
+                    let (a, b) = (
+                        to_euclid(*nurb.cpts().first()?),
+                        to_euclid(*nurb.cpts().get(1)?),
+                    );
+                    plane.trim_plane_line_to_plane_domain(domain, a, b, tol)
+                })
+                .is_some()
+        };
+        let position = plane.position();
+        let (left_out, dips) = crossings_left_out(
+            k,
+            gen,
+            nurb,
+            &gen.natural_interval(),
+            (position.origin(), position.z_axis()),
+            tol,
+            on_face,
+            known,
+        )?;
+        if !left_out.is_empty() {
+            readings.crossings().note();
+            readings.crossings().note_dips(&dips);
+        }
+        Ok(left_out.into_iter().map(|crossing| crossing.t).collect())
     }
 
     /// [`Self::intersect_with_plane`] of the surface `this` holding this extrusion (the
@@ -1160,15 +1227,38 @@ impl SurfOfExtrusion {
             }
             // arrive here for the PointSolutions
 
+            // each point solution's parameter and residual, in parameter order
+            let mut sols: Vec<(f64, f64)> = sols
+                .iter()
+                .map(|s| (first_param(&s.start.parameters), s.start.solution_value))
+                .collect();
+            // Not upstream (#37415): the crossings of the plane the analysis left out beside a
+            // contact in the same span. The end faces' edges are given theirs by the solve of an
+            // edge with a face (#36862, `plane_crossings`); without a line here at the same place
+            // the side was not split, and its part before the crossing went with the part after.
+            let left_out = self.crossings_left_out(
+                k,
+                gen,
+                plane,
+                other_uv_domain,
+                approx_tol_3d.map_or(tol, |t| approx_tol3d(k, t)),
+                &sols,
+                &ranges,
+            )?;
+            if !left_out.is_empty() {
+                sols.extend(left_out.into_iter().map(|t| (t, 0.0)));
+                sols.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+
             // for every SweptCurve/Plane point intersection - build, trim and if
             // nonNULL, output a line
             let mut last_tangent = false;
             let mut last_crv_pt = Vec3::UNDEF;
             let mut first_crv_pt: Option<Point3> = None;
-            for (ii, sol) in sols.iter().enumerate() {
+            for (ii, &(param, value)) in sols.iter().enumerate() {
                 // create line segment intersection curve (Evaluate's status ignored
                 // upstream, which then reads the points)
-                let crv_pt = gen.evaluate(k, sol.start.parameters[0], 1, true, true)?;
+                let crv_pt = gen.evaluate(k, param, 1, true, true)?;
                 let (Some(&pt0), Some(&pt1)) = (crv_pt.first(), crv_pt.get(1)) else {
                     return Err(SolidError::surface(
                         OP_PLANE,
@@ -1238,10 +1328,9 @@ impl SurfOfExtrusion {
                 // boundaries; the solutions are sorted by param value - so just save
                 // the best one.
                 if ii > 0 {
-                    let value = sol.start.solution_value;
                     // remove multiple solutions due to tangent points
                     if tangent && last_tangent && last_crv_pt.distance(pt0) < tol {
-                        let prev = sols.get(ii - 1).map_or(0.0, |s| s.start.solution_value);
+                        let prev = sols.get(ii - 1).map_or(0.0, |s| s.1);
                         if value < prev {
                             // replace the last saved solution with this solution
                             out.curves_3d.pop();
@@ -1254,7 +1343,7 @@ impl SurfOfExtrusion {
                     // remove multiple solutions due to close curve start/end hits
                     // (the other end of the seam)
                     else if is_closed && first_crv_pt.is_some_and(|f| f.distance(pt0) < tol) {
-                        let first = sols.first().map_or(0.0, |s| s.start.solution_value);
+                        let first = sols.first().map_or(0.0, |s| s.1);
                         if value < first {
                             // replace the first saved solution with this solution
                             if !out.curves_3d.is_empty() {
