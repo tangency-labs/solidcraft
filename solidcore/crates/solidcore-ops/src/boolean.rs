@@ -20,7 +20,7 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, CarriedTolerance,
+    matched_tolerances, sized_tolerances, tangent_reach, CarriedTolerance,
 };
 use solidcore::curve::curve::CurveKind;
 use solidcore::error::boolean::BooleanFailure;
@@ -830,13 +830,15 @@ impl Held {
                 held.operands.push(brep_copy(k, b)?);
             }
             // the merge may take faces of two operands for one where they lie within their
-            // tolerances of each other, so an edge may move by all of these together
+            // tolerances of each other, so an edge may move by all of these together, and along a
+            // surface that touches another there by as far as the two stay that close
             let moved: f64 = operands
                 .iter()
                 .map(|b| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize))
                 .sum();
+            let aside = tangent_reach(k, operands, moved)?;
             for (_, tol, _) in &mut held.on_edges {
-                *tol = [*tol, moved].iter().sum();
+                *tol = [*tol, aside].iter().sum();
             }
         }
         Ok(held)
