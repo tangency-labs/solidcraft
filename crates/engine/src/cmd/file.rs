@@ -13279,9 +13279,10 @@ Shape { geometry Box { size 2 2 2 } }",
             path
         };
         let store = std::sync::Arc::new(Kept::default());
+        // Not from the model kept for the whole design, which needs no import.
         let open = |path: &std::path::Path| {
             let mut s = Session::default();
-            solidcraft_kernel::with_import_store(store.clone(), || s.execute("doc.open", &json!({"path": path}))).unwrap();
+            solidcraft_kernel::with_import_store(store.clone(), || s.execute("doc.open", &json!({"path": path, "reuse_import": false}))).unwrap();
             s
         };
         let bodies = |s: &Session| -> Vec<(String, String, Vec<String>)> {
