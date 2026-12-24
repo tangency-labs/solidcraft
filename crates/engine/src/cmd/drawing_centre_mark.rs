@@ -84,6 +84,11 @@ pub fn outline_rim(s: &Session, view: u64, body: &str, face: usize, path: &[u64]
         let Ok(resolved) = s.doc.resolve_centre_marks(&s.model, &probe, &[id]) else { continue };
         let Some(resolved) = resolved.first() else { continue };
         let (Status::Ok, Some(centre), Some(radius)) = (&resolved.status, resolved.centre, resolved.radius_mm) else { continue };
+        // An open arc seen at an angle has a centre to mark too, but the view draws it as an ellipse:
+        // no outline runs along the circle.
+        if resolved.projected_radii_mm.is_none_or(|seen| seen.iter().any(|r| (r - radius).abs() > 1e-6 * radius)) {
+            continue;
+        }
         let (at, out) = (on.frame.to_paper(centre), on.frame.to_paper(centre + basis.x * radius));
         let gap = (at_mm.dist(on.centre + at) - out.dist(at)).abs();
         if gap <= band_mm && best.is_none_or(|(_, nearest)| gap < nearest) {
