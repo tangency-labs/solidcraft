@@ -41,9 +41,8 @@
 //! beside the end found for it and turned sideways onto it in one step, a kink the check refuses;
 //! or it stopped 6e-5 mm before the circle, and the loop stayed open. No other crossing curve ends
 //! there (the circle is a touching curve), so the above leaves both. [`settled_end`] runs one span,
-//! from a station further back and arriving in the direction the trace had, to the end the trace
-//! turned onto, or to the side it stopped short of ([`side_ahead`]), under the same measurement and
-//! check. Any other end is left as it is.
+//! from a station further back, to where the trace was heading on that side ([`side_ahead`]), under
+//! the same measurement and check. Any other end is left as it is.
 //!
 //! Upstream: none.
 
@@ -502,13 +501,12 @@ fn first_side(p: Point3, d: Vec3, dom: &Extent2d) -> Option<(Point3, f64)> {
     first
 }
 
-/// Where a trace that stopped just short of a side of both domains, beside a point where the
-/// surfaces touch there, meets it: `ends`, its 3D and UV end points, at the parameter `t`, went on
-/// along `along`, the derivatives it arrived with. The end lies inside both domains; each UV line
+/// Where a trace that ran up to a side of both domains, beside a point where the surfaces touch
+/// there, meets it: from its UV points `from` at the parameter `t`, on along `along`, the
+/// derivatives of its 3D and UV curves there. Both points lie inside their domains; each UV line
 /// meets its domain's side within `reach` of parameter; the two surfaces' points there are within
-/// `tol_3d` of each other; and the surfaces' normals at the end are parallel within
-/// [`TOUCHING`]. `None` anywhere else: an end inside the domains is then where the trace had
-/// another reason to stop.
+/// `tol_3d` of each other; and the surfaces' normals at `from` are parallel within [`TOUCHING`].
+/// `None` anywhere else: a trace that ends inside the domains then had another reason to stop.
 #[allow(clippy::too_many_arguments)] // the two surfaces' data
 fn side_ahead(
     k: &Kernel,
@@ -516,13 +514,13 @@ fn side_ahead(
     srf2: &Surface,
     tol_3d: f64,
     uv_domains: &[Extent2d; 2],
-    ends: [Point3; 3],
+    from: [Point3; 2],
     along: [Vec3; 3],
     t: f64,
     start: bool,
     reach: f64,
 ) -> Result<Option<Target>> {
-    let ([_, e1, e2], [_, d1, d2]) = (ends, along);
+    let ([e1, e2], [_, d1, d2]) = (from, along);
     let [dom1, dom2] = uv_domains;
     if !(off_the_sides(e1, dom1) && off_the_sides(e2, dom2)) {
         return Ok(None);
@@ -567,9 +565,10 @@ fn side_ahead(
 
 /// The end of crossing curve `ii` that `start` names where the trace missed a node on the side of
 /// both faces by its last step: it turned sideways in its last short steps, so that the check
-/// refuses one of the three curves as traced, or it stopped short of the side ([`side_ahead`]).
-/// The curves then run one span to the end, arriving as the trace did before those steps, from the
-/// nearest of the [`STATIONS_BACK`] stations before the last long span's end whose span holds
+/// refuses one of the three curves as traced, or it stopped short of the side. The curves then run
+/// one span to where the trace was heading on that side ([`side_ahead`]), or to the end it turned
+/// onto where that finds none, arriving in the direction the last long span has. The span starts at
+/// the nearest of the [`STATIONS_BACK`] stations before that long span's end from which it holds
 /// ([`span_from`]). `None` where the end is neither, and where no station's span holds.
 #[allow(clippy::too_many_arguments)] // the intersector's curve arrays
 fn settled_end(
@@ -600,13 +599,17 @@ fn settled_end(
     let (Some(e3), Some(e1), Some(e2)) = (p3.end(start), q1.end(start), q2.end(start)) else {
         return Ok(None);
     };
-    let short_steps = t0 != t;
-    if !short_steps && !(off_the_sides(e1, &uv_domains[0]) && off_the_sides(e2, &uv_domains[1])) {
+    let stopped_short = off_the_sides(e1, &uv_domains[0]) && off_the_sides(e2, &uv_domains[1]);
+    if !stopped_short
+        && (t0 == t
+            || (passes(k, c3, None)? && passes(k, u1, Some(srf1))? && passes(k, u2, Some(srf2))?))
+    {
         return Ok(None);
     }
-    // the direction the last long span arrives in
-    let arrives = |c: &Curve| point_and_tangent(k, c, t0, start).map(|(_, d)| d);
-    let along = [arrives(c3)?, arrives(u1)?, arrives(u2)?];
+    // where the last long span ends, and the direction it arrives in
+    let (at1, d1) = point_and_tangent(k, u1, t0, start)?;
+    let (at2, d2) = point_and_tangent(k, u2, t0, start)?;
+    let along = [point_and_tangent(k, c3, t0, start)?.1, d1, d2];
     let reach = CRAWL_SHARE * (last - first);
     let ahead = side_ahead(
         k,
@@ -614,25 +617,20 @@ fn settled_end(
         srf2,
         tol_3d,
         uv_domains,
-        [e3, e1, e2],
+        [at1, at2],
         along,
-        t,
+        t0,
         start,
         reach,
     )?;
     let to = match ahead {
         Some(to) => to,
-        None if !short_steps => return Ok(None),
-        None => {
-            if passes(k, c3, None)? && passes(k, u1, Some(srf1))? && passes(k, u2, Some(srf2))? {
-                return Ok(None);
-            }
-            Target {
-                t,
-                ends: [e3, e1, e2],
-                arriving: Some(along),
-            }
-        }
+        None if stopped_short => return Ok(None),
+        None => Target {
+            t,
+            ends: [e3, e1, e2],
+            arriving: Some(along),
+        },
     };
     let top = p3.knots.len() - 1;
     for back in 1..=STATIONS_BACK {
