@@ -1,1 +1,0 @@
-exchange: a STEP part is read with the same edge tolerances whether the design certifies its geometry or not, so a very inaccurate part no longer gets one over 1 mm that nothing can measure or work on (#37364)
