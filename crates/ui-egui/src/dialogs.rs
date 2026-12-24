@@ -17230,7 +17230,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let (Some(points), Some(frame)) = (points, picked_in) {
                 let before = solidcraft_engine::doc::world_state(&placed, &s.model.state_before(id)).ok()?;
                 for (i, saved) in points.picks.iter().enumerate() {
-                    let Ok(point) = solidcraft_engine::doc::construct::move_point(&placed, &before, saved, &frame) else {
+                    use solidcraft_engine::doc::construct::{move_point, saved_copied_from};
+                    // A pick on a copied body shows on the geometry copied, not where the body is now.
+                    let copied = saved_copied_from(&placed, &s.model.state_before(id), &before, &f, i);
+                    let point = move_point(&placed, &before, saved, &frame)
+                        .and_then(|point| copied.and_then(|copied| copied.map_or(Ok(point), |copied| copied.carry(point))));
+                    let Ok(point) = point else {
                         // Leave a lost pick empty for repair instead of choosing another body.
                         continue;
                     };

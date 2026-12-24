@@ -15135,7 +15135,8 @@ pub(crate) fn move_motion(
         }
         let world = world_state(doc, st)?;
         let frame = crate::construct::saved_move_frame(doc, st, f)?;
-        crate::construct::move_delta(doc, &world, &points.picks, &frame)?
+        let copied = |i| crate::construct::saved_copied_from(doc, st, &world, f, i);
+        crate::construct::move_delta(doc, &world, &points.picks, &frame, &[copied(0)?, copied(1)?])?
     } else {
         Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?)
     };

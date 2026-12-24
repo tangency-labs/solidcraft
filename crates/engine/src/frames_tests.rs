@@ -639,6 +639,96 @@ fn point_to_point_copies_in_the_turned_placement_that_is_active() {
     }
 }
 
+/// A copy is taken from where the block was: its corner at x = 10 goes to the fixed x = 20 also
+/// after the block's part is at x = 15. Only the corner went along, so the copy went back to 15.
+#[test]
+fn point_to_point_copies_stay_when_the_part_copied_from_moves() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+        },
+        false,
+        (Active::Root, true),
+    );
+    let slide = |s: &mut Session, x: f64| run(s, "occurrence.move", json!({"occurrence":"Part:1","translate":[x,0,0],"capture":true}));
+    slide(&mut s, 10.);
+    let pair = json!([{"vertex":[10,0,0],"body":"Block"},{"point":[20,0,0]}]);
+    let reply = run(&mut s, "solid.move", json!({"bodies":["Block"],"copy":true,"point_to_point":pair}));
+    let twin = reply["created_bodies"][0].as_str().unwrap().to_string();
+    let at = |s: &Session, what: &str| {
+        let (min, max) = world_bbox(s, &twin);
+        assert!(near(min, Vec3::new(20., 0., 0.)) && near(max, Vec3::new(24., 3., 2.)), "{what}: {min:?} {max:?}");
+    };
+    at(&s, "made");
+    slide(&mut s, 5.);
+    assert!(near(world_bbox(&s, "Block").0, Vec3::new(15., 0., 0.)));
+    at(&s, "after the part moved");
+    let mut s = reopened(&s);
+    at(&s, "reopened");
+    // The corner picked again where it is now is the same corner of the copy.
+    let pair = json!([{"vertex":[15,0,0],"body":"Block"},{"point":[20,0,0]}]);
+    let params = json!({"bodies":["Block"],"copy":true,"point_to_point":pair});
+    run(&mut s, "timeline.redefine", json!({"feature":reply["feature"],"command":"solid.move","params":params}));
+    at(&s, "picked again");
+}
+
+/// Of two bodies copied from two parts, a point is read where its own body was copied from; a
+/// point on a body that is not copied is read where that body is now.
+#[test]
+fn point_to_point_copies_read_each_point_on_the_body_it_is_on() {
+    let mut s = Session::default();
+    for (part, body, x) in [("Near", "A", 10.), ("Far", "B", 100.), ("Goal", "Target", 200.)] {
+        run(&mut s, "component.create", json!({"name":part,"grounded":false}));
+        run(&mut s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":body}));
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence":format!("{part}:1"),"translate":[x,0,0],"capture":true}));
+    }
+    // B's corner at x = 100 goes to the target's at x = 200: both copies go 100 mm along X.
+    let pair = json!([{"vertex":[100,0,0],"body":"B"},{"vertex":[200,0,0],"body":"Target"}]);
+    let reply = run(&mut s, "solid.move", json!({"bodies":["A","B"],"copy":true,"point_to_point":pair}));
+    let copies: Vec<String> = serde_json::from_value(reply["created_bodies"].clone()).unwrap();
+    assert_eq!(copies.len(), 2, "{reply}");
+    let xs = |s: &Session| {
+        let mut xs: Vec<f64> = copies.iter().map(|name| world_bbox(s, name).0.x).collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    };
+    let along = |got: Vec<f64>, want: [f64; 2]| assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{got:?}, want {want:?}");
+    along(xs(&s), [110., 200.]);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Far:1","translate":[5,0,0],"capture":true}));
+    along(xs(&s), [110., 200.]);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Goal:1","translate":[7,0,0],"capture":true}));
+    along(xs(&s), [117., 207.]);
+    along(xs(&reopened(&s)), [117., 207.]);
+}
+
+/// Two cylinders stand on one circle of radius 5 about the origin. Its edge is each one's own: the
+/// Move takes the circle's centre from the cylinder named, as an edge and as a snap on it.
+#[test]
+fn point_to_point_names_a_shared_round_edge_on_the_body_given() {
+    for owner in ["Tall", "Short"] {
+        for snap in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"base":[0,0,0],"body_name":"Tall"}));
+            run(&mut s, "solid.cylinder", json!({"radius":5,"height":6,"base":[0,0,0],"operation":"new","body_name":"Short"}));
+            let from = if snap {
+                json!({"type":"snap","owner":owner,"kind":"centre","at":[0,0,0],"of":{"type":"edge","at":[0,-5,0]}})
+            } else {
+                json!({"edge":[0,-5,0],"body":owner})
+            };
+            let before = world_bbox(&s, owner).0;
+            let id = run(&mut s, "solid.move", json!({"bodies":[owner],"point_to_point":[from, {"point":[0,0,20]}]}))["feature"].as_u64().unwrap();
+            assert!(near(world_bbox(&s, owner).0 - before, Vec3::new(0., 0., 20.)), "{owner}, snap={snap}");
+            let saved = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+            let pick = &saved["point_to_point"]["picks"][0];
+            assert_eq!(pick["owner"], owner, "{saved}");
+            let made_by = s.doc.features.iter().find(|f| f.body_names.iter().any(|n| n == owner)).unwrap().id;
+            let edge = if snap { &pick["of"] } else { pick };
+            assert!(edge["name"].as_str().unwrap().contains(&format!("F{made_by}:")), "{saved}");
+        }
+    }
+}
+
 /// The picks on a second copy are named as the world names that copy, so renaming the part or the
 /// body renames them: the Move asked for repair after either.
 #[test]

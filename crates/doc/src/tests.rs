@@ -7584,7 +7584,7 @@ fn a_referenced_move_taken_into_a_turned_frame_keeps_its_captured_offset() {
     let FeatureKind::Move { translate, point_to_point: Some(points), .. } = &feature.kind else { panic!("a Move") };
     assert_eq!(points.captured.each_ref().map(String::as_str), translate.each_ref().map(|e| e.as_str()));
     let doc = Document::new("Turned frame");
-    let delta = crate::construct::move_delta(&doc, &Default::default(), &points.picks, &IDENTITY).unwrap();
+    let delta = crate::construct::move_delta(&doc, &Default::default(), &points.picks, &IDENTITY, &[None, None]).unwrap();
     assert!(delta.dist(Vec3::new(0.0, 10.0, 0.0)) < 1e-9, "{delta:?}");
     for (e, want) in translate.iter().zip([0.0, 10.0, 0.0]) {
         assert!((doc.eval(e, crate::expr::Kind::Length).unwrap() - want).abs() < 1e-9, "{translate:?}");

@@ -2,7 +2,7 @@
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::construct::{DatumItem, GeoRef, MovePick, MovePoints, ObjectAt, move_delta, move_frame, move_point};
+use solidcraft_doc::construct::{CopiedBodies, DatumItem, GeoRef, MovePick, MovePoints, ObjectAt, move_delta, move_frame, move_point};
 use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
     PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
@@ -5420,6 +5420,8 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
 /// on each rebuild.
 struct MoveWorld {
     doc: solidcraft_doc::Document,
+    /// The model as it is built, not placed.
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
     shown: std::sync::Arc<solidcraft_doc::ModelState>,
     built: std::sync::Arc<solidcraft_doc::ModelState>,
 }
@@ -5428,33 +5430,48 @@ impl MoveWorld {
     fn new(s: &Session) -> Result<Self> {
         let doc = s.placed_document().into_owned();
         let state = s.model.state();
-        let built = if doc.occurrences.is_empty() { state } else { solidcraft_doc::world_state(&doc, &state)?.into() };
-        Ok(Self { doc, shown: s.world_state()?, built })
+        let built = if doc.occurrences.is_empty() { state.clone() } else { solidcraft_doc::world_state(&doc, &state)?.into() };
+        Ok(Self { doc, state, shown: s.world_state()?, built })
     }
 
-    /// How far `points` move the bodies, in their `frame`.
-    fn delta(&self, points: &[MovePick; 2], frame: &solidcraft_doc::Mat) -> Result<Vec3> {
-        move_delta(&self.doc, &self.built, points, frame).map_err(|e| bad("solid.move", e.to_string()))
+    /// How far `points` move the bodies, in their `frame`. `on` says which of the bodies `copied`
+    /// each point is on.
+    fn delta(&self, points: &[MovePick; 2], frame: &solidcraft_doc::Mat, copied: &CopiedBodies, on: [Option<usize>; 2]) -> Result<Vec3> {
+        let refused = |e: solidcraft_doc::DocError| bad("solid.move", e.to_string());
+        let [from, to] = points;
+        let taken = [copied.source_of(&self.built, from, on[0]).map_err(refused)?, copied.source_of(&self.built, to, on[1]).map_err(refused)?];
+        move_delta(&self.doc, &self.built, points, frame, &taken).map_err(refused)
     }
 }
 
-/// `point_to_point`'s From and To, for bodies moved in `frame`. A point given as `{point}` is
-/// where the world shows it, and one in its saved form (`type`) in that frame already.
-fn move_points(s: &Session, pair: &Value, world: &MoveWorld, frame: &solidcraft_doc::Mat) -> Result<[MovePick; 2]> {
+/// The bodies a Point to Point Move moves or, with `copy_frames`, copies.
+struct MovedBodies<'a> {
+    frame: solidcraft_doc::Mat,
+    bodies: &'a [String],
+    copy_frames: &'a [solidcraft_doc::Mat],
+    copied: CopiedBodies<'a>,
+}
+
+/// `point_to_point`'s From and To for the `moved` bodies, and which of the copied ones each is on
+/// ([`MovePoints::copied`]). A point given as `{point}` is where the world shows it, and one in its
+/// saved form (`type`) in the bodies' frame already.
+fn move_points(s: &Session, pair: &Value, world: &MoveWorld, moved: &MovedBodies) -> Result<([MovePick; 2], [Option<usize>; 2])> {
     let cmd = "solid.move";
+    let frame = &moved.frame;
     let Some([from, to]) = pair.as_array().map(Vec::as_slice) else {
         return Err(bad(cmd, "point_to_point needs a From and a To point"));
     };
     // An edited Move's own picks stay as they are: the model may have changed since.
-    let saved: &[MovePick] = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
-        Some(FeatureKind::Move { point_to_point: Some(points), .. }) => &points.picks,
-        _ => &[],
+    let edited = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Move { point_to_point: Some(points), bodies, copy_frames, .. }) => Some((points, bodies, copy_frames)),
+        _ => None,
     };
-    let pick = |v: &Value, label: &str| -> Result<MovePick> {
+    let saved: &[MovePick] = edited.map_or(&[], |(points, ..)| &points.picks);
+    let pick = |v: &Value, label: &str| -> Result<(MovePick, Option<usize>)> {
         let mut pick = move_pick(s, v, label, &world.shown)?;
         if let GeoRef::Point { p } = pick.geo {
             if v.get("type").is_some() {
-                return Ok(pick);
+                return Ok((pick, None));
             }
             let fixed = MovePick::fixed(p, frame).map_err(|e| bad(cmd, e.to_string()))?;
             // The edit dialog gives a saved point back where the world shows it.
@@ -5462,11 +5479,18 @@ fn move_points(s: &Session, pair: &Value, world: &MoveWorld, frame: &solidcraft_
                 (GeoRef::Point { p: old }, GeoRef::Point { p: new }) => old.dist(*new) <= 1e-9 * (1.0 + old.len()),
                 _ => false,
             });
-            return Ok(kept.cloned().unwrap_or(fixed));
+            return Ok((kept.cloned().unwrap_or(fixed), None));
         }
-        if saved.contains(&pick) {
-            return Ok(pick);
+        if let Some(i) = saved.iter().position(|old| *old == pick) {
+            // The copies stay taken from where they were while the edit copies the same bodies.
+            let kept = edited.filter(|(_, bodies, frames)| frames.as_slice() == moved.copy_frames && bodies.iter().map(|b| &b.0).eq(moved.bodies));
+            let on = match kept {
+                Some((points, ..)) => points.copied.get(i).copied().flatten(),
+                None => moved.copied.index(&world.shown, &pick, moved.bodies),
+            };
+            return Ok((pick, on));
         }
+        let on = moved.copied.index(&world.shown, &pick, moved.bodies);
         // A face is picked anywhere on it and means its centre.
         if v.get("type").is_none() && matches!(pick.geo, GeoRef::Face { .. }) {
             let centre = move_point(&world.doc, &world.shown, &pick, frame).map_err(|e| bad(cmd, e.to_string()))?;
@@ -5474,9 +5498,14 @@ fn move_points(s: &Session, pair: &Value, world: &MoveWorld, frame: &solidcraft_
                 *at = centre;
             }
         }
-        pick.as_picked(&world.doc, &world.shown, &world.built, frame).map_err(|e| bad(cmd, e.to_string()))
+        let refused = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
+        let taken = moved.copied.source_of(&world.shown, &pick, on).map_err(refused)?;
+        let pick = pick.as_picked(&world.doc, &world.shown, &world.built, frame, taken.as_ref()).map_err(refused)?;
+        let on = on.filter(|_| !matches!(pick.geo, GeoRef::Point { .. }));
+        Ok((pick, on))
     };
-    Ok([pick(from, "From")?, pick(to, "To")?])
+    let ((from, from_on), (to, to_on)) = (pick(from, "From")?, pick(to, "To")?);
+    Ok(([from, to], [from_on, to_on]))
 }
 
 /// One of `point_to_point`'s picks, as it is given.
@@ -5510,6 +5539,20 @@ fn move_pick(s: &Session, v: &Value, label: &str, world: &solidcraft_doc::ModelS
         }
         _ => None,
     };
+    // An edge given by its place alone is the named body's, not that of the first body with one there.
+    let (on, given) = match &geo {
+        GeoRef::Snap { of, .. } => (of.as_ref(), v.get("of").unwrap_or(v)),
+        geo => (geo, v),
+    };
+    if let Some(owner) = &owner
+        && matches!(on, GeoRef::Edge { .. })
+        && given.get("name").is_none_or(Value::is_null)
+    {
+        let b = world.bodies.iter().find(|b| b.name == owner.0 && !b.body.is_mesh());
+        if !b.is_some_and(|b| geo.name_edge_on(b)) {
+            return Err(bad(cmd, format!("{label}: `{}` has no edge there", owner.0)));
+        }
+    }
     Ok(MovePick { geo, owner })
 }
 
@@ -5532,8 +5575,9 @@ fn move_placement(p: &Value) -> Result<Vec<u64>> {
 fn shared_move_offset(s: &Session, p: &Value) -> Result<Value> {
     let Some(pair) = p.get("point_to_point") else { return Ok(p.clone()) };
     let world = MoveWorld::new(s)?;
-    let frame = &solidcraft_doc::IDENTITY;
-    let delta = world.delta(&move_points(s, pair, &world, frame)?, frame)?;
+    let moved = MovedBodies { frame: solidcraft_doc::IDENTITY, bodies: &[], copy_frames: &[], copied: CopiedBodies::default() };
+    let (picks, on) = move_points(s, pair, &world, &moved)?;
+    let delta = world.delta(&picks, &moved.frame, &moved.copied, on)?;
     let mut fixed = p.clone();
     if let Some(obj) = fixed.as_object_mut() {
         obj.remove("point_to_point");
@@ -5578,10 +5622,13 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             let state = s.model.state();
             let first = resolved_body_names(s, &bodies, &body_features).iter().find_map(|name| state.body(name));
             let frame = move_frame(&world.doc, s.active_component, first, &copy_frames, &placement).map_err(|e| bad(cmd, e.to_string()))?;
-            let picks = move_points(s, pair, &world, &frame)?;
-            translate = point_expr(world.delta(&picks, &frame)?);
+            let copied =
+                CopiedBodies::new(&world.doc, &world.state, s.active_component, &copy_frames, &placement).map_err(|e| bad(cmd, e.to_string()))?;
+            let moved = MovedBodies { frame, bodies: &bodies, copy_frames: &copy_frames, copied };
+            let (picks, copied) = move_points(s, pair, &world, &moved)?;
+            translate = point_expr(world.delta(&picks, &frame, &moved.copied, copied)?);
             let captured = translate.each_ref().map(|e| e.as_str().to_owned());
-            Some(Box::new(MovePoints { picks, captured, placement }))
+            Some(Box::new(MovePoints { picks, captured, placement, copied }))
         }
         None => None,
     };

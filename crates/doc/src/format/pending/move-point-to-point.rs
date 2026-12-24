@@ -7,3 +7,6 @@
 //! along with that body's part. `placement` lists the occurrence ids, from the design down, of the
 //! placement the picks were made in: the moved body's part, or for a copy the part it is made in.
 //! It is left out for the first placement.
+//! `copied` says for a copy which of the Move's `bodies`, counted from 0, From and To are on
+//! (`null` for neither). Such a pick is read where `copy_frames` took that body from, not where the
+//! body's part is now. It is left out where neither is on a copied body.

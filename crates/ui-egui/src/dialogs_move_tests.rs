@@ -5049,6 +5049,38 @@ fn an_edited_point_to_point_shows_its_fixed_points_on_the_copy_they_were_picked_
     }
 }
 
+/// The origin picked as To is the design's origin, not a point of the moved block's part: the
+/// block's corner is on it also after the part is moved.
+#[test]
+fn point_to_point_onto_the_origin_stays_there_when_the_part_moves() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[30,20,10],"capture":true})).unwrap();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Vertex { body: "Block".into(), point: Vec3::new(30.0, 20.0, 10.0) }];
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    let d = h.app.dialog.clone().unwrap();
+    let p = params(&h.app, &d).unwrap();
+    assert_eq!(p["point_to_point"][1], json!({"type":"origin"}), "{p}");
+    // Another point with no body stays fixed.
+    let beside = Vec3::new(1.0, 0.0, 0.0);
+    let pick = Sel::Vertex { body: String::new(), point: beside };
+    assert_eq!(picked_reference(&h.app, &d, &pick, beside).unwrap(), json!({"point":[1.0, 0.0, 0.0]}));
+    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let saved = serde_json::to_value(h.app.session.doc.feature(id).unwrap()).unwrap();
+    assert_eq!(saved["point_to_point"]["picks"][1], json!({"type":"origin"}), "{saved}");
+    let corner = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Block").unwrap().mesh().bounds().min;
+    near(corner(&h), Vec3::ZERO);
+    h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[0,50,0],"capture":true})).unwrap();
+    near(corner(&h), Vec3::ZERO);
+}
+
 #[test]
 fn point_to_point_refuses_a_lost_reference_or_a_partial_pair() {
     let mut h = crate::scenario::Harness::new();

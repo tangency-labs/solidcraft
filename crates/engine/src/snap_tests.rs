@@ -391,6 +391,25 @@ fn a_move_from_the_middle_of_an_arc_in_two_pieces_starts_at_the_middle_shown() {
     }
 }
 
+/// A ball of radius 12.5 about (0, 0, 12.5), cut off level at z = 15, has its own centre, not that
+/// of its round rim at (0, 0, 15): a Point to Point Move from there to (10, 20, 42.5) goes
+/// (10, 20, 30) and keeps the pick.
+#[test]
+fn a_move_from_the_centre_of_a_cut_ball_keeps_the_balls_centre() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 12.5, "center": [0, 0, 12.5]}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 15], "length": 40, "width": 40, "height": 15, "operation": "cut"}));
+    let st = s.model.state();
+    let b = st.bodies.first().unwrap();
+    let from = json!({"type":"snap","kind":"centre","at":[0, 0, 12.5],"of":{"type":"face","at":[-12.5, 0, 12.5]}});
+    let before = b.mesh().bounds().min;
+    run(&mut s, "solid.move", json!({"bodies":[b.name],"point_to_point":[from, {"point":[10, 20, 42.5]}]}));
+    let moved = s.model.state().bodies.first().unwrap().mesh().bounds().min - before;
+    assert!(moved.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "{moved:?}");
+    let saved = serde_json::to_value(s.doc.features.last().unwrap()).unwrap();
+    assert_eq!(saved["point_to_point"]["picks"][0]["type"], "snap", "{saved}");
+}
+
 /// The plate with its four upright edges rounded.
 fn rounded_plate() -> Session {
     let mut s = plate();

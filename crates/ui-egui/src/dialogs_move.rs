@@ -1857,7 +1857,8 @@ fn picked_reference(app: &SolveApp, d: &Dialog, pick: &Sel, p: Vec3) -> Result<V
                 }
             }
             if body.is_empty() {
-                return Ok(fixed());
+                // The origin point is the design's origin, wherever the moved part goes.
+                return Ok(if p == Vec3::ZERO { json!({"type": "origin"}) } else { fixed() });
             }
             let st = world()?;
             let b = st.body(body).ok_or_else(repick)?;
