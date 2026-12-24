@@ -24784,9 +24784,10 @@ fn a_slot_round_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
 /// shorter than the blend. Before #35655 the outer wall's seam was moved off them, the inner
 /// wall's could not be, and the blend was built on the cup as it was; since, both are moved, and
 /// the three larger rounds and the chamfer are refused there. With the seams left where they are
-/// they build. What each round takes off is the reviewer's measurement on main, the chamfer's is
-/// measured on main too. The cup is turned about -Z, as the app turns a profile drawn on the
-/// XZ plane (towards the sketch's normal, -Y).
+/// they build. What each round takes off is the reviewer's measurement on main. The chamfer's is
+/// measured on main too, after #38206 (the distance is measured on the cone), and is the same
+/// with the slot turned away from the seam. The cup is turned about -Z, as the app turns a
+/// profile drawn on the XZ plane (towards the sketch's normal, -Y).
 #[test]
 fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
@@ -24828,7 +24829,7 @@ fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
         (Blend::Round, 1.6102, 23.7111),
         (Blend::Round, 1.695, 26.4258),
         (Blend::Round, 1.7289, 27.5571),
-        (Blend::Chamfer, 1.5, 47.6933),
+        (Blend::Chamfer, 1.5, 49.9155),
     ] {
         let cup =
             solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true)
