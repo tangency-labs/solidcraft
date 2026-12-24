@@ -1082,6 +1082,57 @@ fn a_large_cylinder_resting_on_a_box_edge_unions() {
     }
 }
 
+/// solidcraft#38338: a counterbore in a floor (z = 10) with a pin whose circle touches the
+/// counterbore's from inside, the pin's top above the floor. The counterbore's column, from z = 5
+/// to 15, less that part: what is left is the column over the counterbore's floor less the pin.
+/// The column's wall and the counterbore's face each other over the counterbore's height, and the
+/// pin parts neither: one copy of the two stays.
+#[test]
+fn a_counterbores_column_less_the_part_with_a_pin_touching_its_wall_keeps_the_wall_once() {
+    all_fixes();
+    // the counterbore's middle, floor and radius, then the pin's
+    let parts = [
+        (
+            [23.045, -14.199, 8.632],
+            1.715,
+            [23.360_943, -13.623_131],
+            1.058_155,
+            11.419,
+        ),
+        (
+            [22.991, -12.981, 5.463],
+            1.018,
+            [22.886_856, -12.694_989],
+            0.713_618,
+            10.82,
+        ),
+        (
+            [9.414, -13.304, 8.09],
+            0.821,
+            [9.802_362, -13.701_627],
+            0.265_183,
+            10.923,
+        ),
+    ];
+    for ([x, y, floor], hole, [px, py], pin, top) in parts {
+        let base = make_box([0.0, -30.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let bore = solidcore_ops::make_cylinder([x, y, floor], hole, 30.0).unwrap();
+        let bored = boolean(base, bore, BooleanOp::Subtract).unwrap().unwrap();
+        // from 1 under the counterbore's floor
+        let post =
+            solidcore_ops::make_cylinder([px, py, floor - 1.0], pin, top - floor + 1.0).unwrap();
+        let part = boolean(bored, post, BooleanOp::Union).unwrap().unwrap();
+        let column = solidcore_ops::make_cylinder([x, y, 5.0], hole, 10.0).unwrap();
+        let left = boolean(column, part, BooleanOp::Subtract).unwrap().unwrap();
+        let want = PI * (hole * hole * (15.0 - floor) - pin * pin * (top - floor));
+        assert!(
+            near(volume(&left), want),
+            "hole {hole}: {}, closed form {want}",
+            volume(&left)
+        );
+    }
+}
+
 /// A cylinder r 9 lying along x on a box's top face (z = 0), sunk `d` into it, joined. Where
 /// the end caps (x = ±15) meet the top face, the line x = ±15, z = 0 touches each cap's
 /// circle at the circle's vertex, a hair inside it. The sector test at that vertex read the
