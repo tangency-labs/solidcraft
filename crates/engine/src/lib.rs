@@ -9187,6 +9187,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        rounds_named_before: _,
+        renamed_faces: _,
         joins_saved_as_one: _,
         weld_touches: _,
         body_name_log: _,

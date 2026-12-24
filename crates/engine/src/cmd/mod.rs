@@ -379,6 +379,7 @@ mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
 pub(crate) mod piece_names;
+mod round_names;
 pub use piece_names::KEPT_AS_ONE;
 mod plugin;
 #[cfg(test)]

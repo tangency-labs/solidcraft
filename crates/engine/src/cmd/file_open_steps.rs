@@ -88,7 +88,7 @@ impl OpenSteps {
         // The file's cache from another build is neither taken, shown nor compared with a kept
         // model taken: it is read only otherwise (#29815).
         // Or for the names it has the pieces of the design's joins under (#37253).
-        if !reused || doc.pieces_named_before {
+        if !reused || super::super::piece_names::named_before(&doc) {
             super::read_stale(&mut file.stale, &mut unread);
         }
         let names = if reused { file.stale.take() } else { None };
@@ -243,7 +243,7 @@ impl OpenSteps {
         // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
         let mut opened = opened;
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        if !rebuild && opened.doc.pieces_named_before {
+        if !rebuild && super::super::piece_names::named_before(&opened.doc) {
             let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
             self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
         }

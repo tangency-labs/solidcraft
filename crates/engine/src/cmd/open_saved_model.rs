@@ -1865,17 +1865,34 @@ impl Session {
         }
     }
 
+    /// The faces of rounds have their names of today ([`super::round_names`]), in the undo and redo steps
+    /// too: after an edit the saved bodies no longer say which faces they were.
+    fn rounds_named(&mut self) {
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.rounds_named_before) {
+            Arc::make_mut(&mut step.doc).rounds_named_before = false;
+        }
+        if self.doc.rounds_named_before {
+            let saved = Arc::ptr_eq(&self.saved, &self.doc);
+            self.doc_mut().rounds_named_before = false;
+            if saved {
+                self.saved = self.doc.clone();
+            }
+        }
+    }
+
     /// The names of the pieces joins split bodies into are settled ([`super::piece_names`]), in the undo
     /// and redo steps too, so what to check is said once.
     fn pieces_named(&mut self) {
-        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.pieces_named_before) {
-            Arc::make_mut(&mut step.doc).pieces_named_before = false;
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| super::piece_names::named_before(&step.doc)) {
+            let doc = Arc::make_mut(&mut step.doc);
+            (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
         }
-        if !self.doc.pieces_named_before {
+        if !super::piece_names::named_before(&self.doc) {
             return;
         }
         let saved = Arc::ptr_eq(&self.saved, &self.doc);
-        self.doc_mut().pieces_named_before = false;
+        let doc = self.doc_mut();
+        (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
         if saved {
             self.saved = self.doc.clone();
         }
@@ -1932,6 +1949,7 @@ impl Session {
             if let Some(realigned) = &realigned {
                 self.take_piece_names(realigned);
             }
+            self.rounds_named();
             // The next rebuild settles the names of the pieces the edit made, of a join it switched
             // on; those stored now are not looked at again.
             // Edited meanwhile: what was worked out is of the design before the edit, and is not

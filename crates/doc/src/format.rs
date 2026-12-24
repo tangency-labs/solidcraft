@@ -692,6 +692,7 @@ pub fn read(s: &str) -> Result<Document> {
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
         d.pieces_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), PIECES_NAMED);
+        d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         let [renumbered, kept] = marked(s);
         Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
@@ -704,6 +705,7 @@ pub fn read(s: &str) -> Result<Document> {
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     d.pieces_named_before |= DESIGN.predates_change(version, applied.as_deref(), PIECES_NAMED);
+    d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     Ok(d)
 }
 
@@ -1009,6 +1011,9 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
 /// The change since which every open settles which piece of a join keeps the body's name: see
 /// [`Document::pieces_named_before`].
 const PIECES_NAMED: &str = "join-piece-names-settled";
+/// The change since which the faces of rounds have the names of today: see
+/// [`Document::rounds_named_before`].
+const ROUNDS_NAMED: &str = "round-face-names-settled";
 
 /// Told by an upgrade step as the first field of the design it rewrote, never saved: see
 /// [`Document::faces_renumbered`].
@@ -4333,6 +4338,24 @@ mod tests {
         assert!(d.pieces_named_before, "saved unsettled");
         d.pieces_named_before = false;
         assert!(!d.to_json().contains("pieces_named_before"));
+    }
+
+    /// #36528: the open gives the steps on faces of rounds their names of today in a design from
+    /// before that was done, however it is upgraded, and leaves this build's own designs alone.
+    #[test]
+    fn a_design_says_whether_its_faces_of_rounds_have_the_names_of_today() {
+        let named_before = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().rounds_named_before
+        };
+        assert!(named_before("22\"") && named_before("98\"") && named_before("99\""), "0.70.0 and older");
+        assert!(named_before(r#"100","format_pending":["join-piece-names-settled"]"#), "a build before this change");
+        let mut d = Document::from_json(&Document::default().to_json()).unwrap();
+        assert!(!d.rounds_named_before, "saved by this build");
+        // Saved by this build while the open was still to name them.
+        d.rounds_named_before = true;
+        d = Document::from_json(&d.to_json()).unwrap();
+        assert!(d.rounds_named_before, "saved unsettled");
     }
 
     /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that

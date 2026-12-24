@@ -1579,78 +1579,124 @@ fn copy_area(s: &Session) -> f64 {
     solidcraft_kernel::measure(&state.body("Copy").unwrap().body).unwrap().area
 }
 
-/// Names 0.70.0 could give the top of [`copy_beside_a_round`]'s block, as pieces of the round beside
-/// it: a number alone finds nothing now, and one with faces around it finds a piece of the round.
-const TOP_NAMED_AFTER_ITS_ROUND: [&str; 3] = ["F2:blend(F1:+x|F1:+z)#3", "F2:blend(F1:+x|F1:+z)#[F1:+y,F3:+y]#3", "F2:blend(F1:+x|F1:+z)#[F1:+y]"];
-
-/// [`copy_beside_a_round`] without the copy, so that one face only is at each point.
-fn block_with_rounds() -> Session {
-    let mut doc = copy_beside_a_round([20.0, 15.0, 10.0], "F1:+z");
-    doc["features"].as_array_mut().unwrap().retain(|f| f["name"] != "Copied");
-    reopened_from(&doc)
+/// [`copy_beside_a_round`] opened from a file with no bodies, which an older build saved.
+fn opened_without_bodies(pick: [f64; 3], saved: &str) -> Session {
+    let mut doc = copy_beside_a_round(pick, saved);
+    doc["rounds_named_before"] = json!(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.json");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
 }
 
-/// #36528: 0.70.0 could name a face beside a round as a numbered piece of that round. Once the face
-/// has its own name, the saved point says which face was picked: the top between the two rounds
-/// less the slot, 36 x 30 - 3 x 2 mm², not a piece of a round, pi / 2 x 2 x 14 mm² = 44.0 mm².
+fn asks_again(s: &Session) -> bool {
+    let copied = s.doc.find_feature("Copied").unwrap().id;
+    s.model.result(copied).and_then(|r| r.error.as_ref()).is_some_and(|e| e.to_string().contains("reselect"))
+}
+
+/// #36528: 0.70.0 could name a face beside a round as a numbered piece of that round. With no saved
+/// body to tell the face by, its saved point does where the name finds nothing: the top between the
+/// two rounds less the slot, 36 x 30 - 3 x 2 mm², not a piece of a round, pi / 2 x 2 x 14 mm² =
+/// 44.0 mm². The step has the top's name then, and a longer block's top is copied, 10 mm longer.
 #[test]
 fn a_face_saved_as_a_piece_of_the_round_beside_it_is_found_at_its_saved_point() {
-    let mut s = block_with_rounds();
-    for saved in TOP_NAMED_AFTER_ITS_ROUND {
-        let copied = reopened_from(&copy_beside_a_round([20.0, 15.0, 10.0], saved));
-        assert!((copy_area(&copied) - 1074.0).abs() < 1e-6, "{saved}: {}", copy_area(&copied));
-        assert_eq!(found_face(&s, saved, [20.0, 15.0, 10.0]).as_deref(), Some("F1:+z"));
-    }
-    // A shell's inner wall is named after the wall it was offset from: 1 mm below the top.
-    run(&mut s, "solid.shell", json!({"faces": [[20, 15, 0]], "body": "Body1", "thickness": 1}));
+    let top = [20.0, 15.0, 10.0];
+    let mut s = opened_without_bodies(top, "F2:blend(F1:+x|F1:+z)#3");
     no_errors(&s);
-    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
-    let inner = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).find(|n| n.ends_with(":inner(F1:+z)")).unwrap();
-    for name in TOP_NAMED_AFTER_ITS_ROUND {
-        let saved = inner.replace("F1:+z", name);
-        assert_eq!(found_face(&s, &saved, [20.0, 15.0, 9.0]).as_deref(), Some(inner), "{saved}");
-    }
-}
-
-/// The saved point decides only where it can: a name that still fits is followed as before, and
-/// where neither the name nor the point says which face it was, it has to be picked again.
-#[test]
-fn a_numbered_piece_of_a_round_is_never_guessed() {
-    let [_, saved, _] = TOP_NAMED_AFTER_ITS_ROUND;
-    let piece = "F2:blend(F1:+x|F1:+z)#[F1:+y,F3:+y]";
-    let half = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
-    let on_round = [38.0 + half, 22.0, 8.0 + half];
-    let mut s = block_with_rounds();
-    assert_eq!(found_face(&s, saved, on_round).as_deref(), Some(piece));
-    // On the edge of the top and a side, and on the round of the other edge.
-    assert_eq!(found_face(&s, saved, [20.0, 0.0, 10.0]), None);
-    assert_eq!(found_face(&s, saved, [2.0 - half, 15.0, 8.0 + half]), None);
-    // A longer block takes the round 10 mm on, and its old point is inside the block, on no face.
-    // The piece's own name follows it. A number that no piece has any more does not say that it was
-    // this piece.
+    assert!((copy_area(&s) - 1074.0).abs() < 1e-6, "{}", copy_area(&s));
+    assert_eq!(s.doc.find_feature("Copied").unwrap().face_names, ["F1:+z"]);
+    assert!(!s.is_dirty() && s.undo.is_empty(), "nothing unsaved and nothing to undo");
     run(&mut s, "parameters.change", json!({"name": "long", "expression": "50 mm"}));
     no_errors(&s);
-    assert_eq!(found_face(&s, piece, on_round).as_deref(), Some(piece));
-    assert_eq!(found_face(&s, saved, on_round), None);
+    // The slot stays at x = 35 to 65: it cuts the top from there to its round at x = 48.
+    assert!((copy_area(&s) - (46.0 * 30.0 - 13.0 * 2.0)).abs() < 1e-6, "{}", copy_area(&s));
+    // A name that finds a piece of the round and a point on the top: either can be the one meant.
+    assert!(asks_again(&opened_without_bodies(top, "F2:blend(F1:+x|F1:+z)#[F1:+y]")));
+    // A name that fits, at a point on no face: the name stands.
+    let piece = "F2:blend(F1:+x|F1:+z)#[F1:+y,F3:+y]";
+    let half = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let kept = opened_without_bodies([38.0 + half, 22.0, 8.0 + half], piece);
+    no_errors(&kept);
+    assert_eq!(kept.doc.find_feature("Copied").unwrap().face_names, [piece]);
+}
+
+/// Fixture `file`, opened and rebuilt: shown at once as 0.70.0 saved it and rebuilt beside the window,
+/// and rebuilt before it is shown.
+fn both_opens(file: &str) -> [Session; 2] {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut window = crate::session();
+    window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut window, "doc.open", json!({"path": path.to_string_lossy()}));
+    window.settle_recheck(true);
+    let mut rebuilt = crate::session();
+    run(&mut rebuilt, "doc.open", json!({"path": path.to_string_lossy()}));
+    for s in [&window, &rebuilt] {
+        no_errors(s);
+        assert!(!s.is_dirty() && s.undo.is_empty(), "nothing unsaved and nothing to undo");
+    }
+    [window, rebuilt]
 }
 
 /// `post-side-named-after-its-rim-round-0.70.0.sc` was saved by SolidCraft 0.70.0: a 20 x 20 mm
 /// post with a side boss whose foot is rounded 4 mm, both rims rounded 2 mm, and `Copy`, an Offset
-/// of 0 mm of the post's side, which 0.70.0 named as piece 6 of the rims' round (#36528). Opened
-/// in a window and rebuilt, the copy is still the side.
+/// of 0 mm of the post's side, which 0.70.0 named as piece 6 of the rims' round (#36528). The copy
+/// is still the side, and is the side of a post 5 mm higher too: 2 pi x 10 x 5 mm² more.
 #[test]
 fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/post-side-named-after-its-rim-round-0.70.0.sc");
-    let mut s = crate::session();
-    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    let saved = copy_area(&s);
-    s.settle_recheck(true);
-    no_errors(&s);
-    assert!((copy_area(&s) - saved).abs() < 1e-3, "opened: {} mm², saved {saved} mm²", copy_area(&s));
-    let mut rebuilt = crate::session();
-    run(&mut rebuilt, "doc.open", json!({"path": path.to_string_lossy()}));
-    run(&mut rebuilt, "timeline.compute_all", json!({}));
-    no_errors(&rebuilt);
-    assert!((copy_area(&rebuilt) - saved).abs() < 1e-3, "rebuilt: {} mm², saved {saved} mm²", copy_area(&rebuilt));
+    for mut s in both_opens("post-side-named-after-its-rim-round-0.70.0.sc") {
+        assert_eq!(s.doc.features.last().unwrap().face_names, ["F1:side"]);
+        let side = copy_area(&s);
+        // The side between the rounds is 2 pi x 10 x 16 mm² less the hole the boss's foot leaves in it,
+        // which is inside a square of the foot's width.
+        let whole = 2.0 * std::f64::consts::PI * 10.0 * 16.0;
+        assert!(side < whole && side > 0.5 * whole, "{side} mm² of {whole} mm²");
+        let post = s.doc.features[0].name.clone();
+        run(&mut s, "timeline.edit", json!({"feature": post, "set": {"height": 25}}));
+        no_errors(&s);
+        let more = copy_area(&s) - side;
+        assert!((more - 100.0 * std::f64::consts::PI).abs() < 1e-3, "{more} mm² more");
+    }
+}
+
+/// `post-rim-round-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: the same post, and `Copy`, an
+/// Offset of 0 mm of the piece of the lower rim's round under the boss, 21.472 mm². `post-shelled-0.70.0.sc`
+/// has rims rounded 1.7 mm and is shelled 1 mm through the boss's end, and the piece is 17.155 mm²;
+/// its body holds faces 0.70.0 did not check. The copies are still those pieces, whatever pieces the
+/// round has now.
+#[test]
+fn a_rim_rounds_piece_picked_in_0_70_0_is_still_that_piece() {
+    for (file, saved) in [("post-rim-round-piece-0.70.0.sc", 21.472_437_723), ("post-shelled-0.70.0.sc", 17.155_207_453)] {
+        for s in both_opens(file) {
+            // Two builds may fit the piece's ends a micrometre apart.
+            assert!((copy_area(&s) - saved).abs() < 5e-3, "{file}: {} mm²", copy_area(&s));
+        }
+    }
+}
+
+/// `disc-chamfer-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: a disc of radius 20 mm (`D`) and
+/// height 12 mm (`H`), its upper rim chamfered 2 mm and cut by a slot 2 mm wide, and `K`, an Offset of
+/// 0 mm of one piece of the chamfer, 133.052 mm². A disc of radius 22 mm and height 11 mm has its top at
+/// the point the piece was picked at, 588 mm²: the copy is still the chamfer's piece.
+///
+/// The piece runs from the slot's wall, 1 mm beside the axis, to the chamfer's seam, a plane through
+/// the axis that no edit turns. At radius r it is so r (`turn` - asin(1 / r)) long, and r asin(1 / r) is
+/// 1 + 1 / 6r² to within 1e-6. Over the chamfer, from radius R - 2 to R and sqrt 2 long per mm of that,
+/// its area is sqrt 2 ((2R - 2) `turn` - 2 - (1 / (R - 2) - 1 / R) / 6).
+#[test]
+fn a_chamfers_piece_picked_in_0_70_0_stays_it_when_the_top_comes_to_its_point() {
+    let slope = std::f64::consts::SQRT_2;
+    let slot = |radius: f64| 2.0 + (1.0 / (radius - 2.0) - 1.0 / radius) / 6.0;
+    let saved = 133.051_755_019;
+    let turn = (saved / slope + slot(20.0)) / 38.0;
+    let larger = slope * (42.0 * turn - slot(22.0));
+    let area = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("K").unwrap().body).unwrap().area;
+    for mut s in both_opens("disc-chamfer-piece-0.70.0.sc") {
+        assert!((area(&s) - saved).abs() < 1e-3, "{} mm²", area(&s));
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": "22 mm"}));
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "11 mm"}));
+        no_errors(&s);
+        assert!((area(&s) - larger).abs() < 1e-3, "{} mm², not {larger}", area(&s));
+    }
 }
