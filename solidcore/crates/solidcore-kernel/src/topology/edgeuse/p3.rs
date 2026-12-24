@@ -2977,9 +2977,8 @@ fn refit_raising_trim(
 /// B-rep check's limit: never decreasing in `B`, and at least `B`, up to that limit (past it,
 /// `2 * upstream`, below `B`: the unproved fallback below).
 ///
-/// If the resulting raise would take the edge where it cannot stay ([`raise_refused`]: past the
-/// record limit, or past what the B-rep check allows it), keep its zone when it is proved to
-/// cover the new trim, rounding, and the other uses of the edge.
+/// If the resulting raise would take a recordable edge past the record limit, keep its zone
+/// when it is proved to cover the new trim, rounding, and the other uses of the edge.
 ///
 /// A `B` above twice `upstream` raises the edge only where the B-rep check accepts the
 /// tolerance it leaves ([`within_edge_tolerance_limit`]); past that, upstream's raise. A bound
@@ -3066,27 +3065,16 @@ pub fn trim_raise_distance(
         Some(bound) if bound < upstream && covers(bound, tol.max(2.0 * bound))? => bound,
         _ => upstream,
     };
-    if !raise_refused(b, tol, 2.0 * distance) {
+    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
+    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
+    if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
         return Ok(distance);
     }
-    // The edge can keep its existing zone when the bound fits inside it.
+    // A readable record can keep its existing zone when the bound fits inside it.
     let Some(bound) = bound_at(tol)?.filter(|bound| bound.is_finite() && *bound <= tol) else {
         return Ok(distance);
     };
     Ok(if covers(bound, tol)? { 0.0 } else { distance })
-}
-
-/// Not upstream: whether raising an edge of `b` from the tolerance `tol` to `raised` takes it
-/// from where it may be to where it cannot stay: past what a body's record holds (#37093), or
-/// past what the B-rep check allows an edge ([`within_edge_tolerance_limit`];
-/// tangency-labs/solidcraft#38418). An imported edge 0.0055 off its plane is read with a zone of
-/// 0.00825, 1.5 times that, which covers the trim and which the check of a body of 1e-5 allows;
-/// the trim the check itself built raised it to 0.011, and the check then refused the part.
-fn raise_refused(b: &Brep, tol: f64, raised: f64) -> bool {
-    let record =
-        crate::curve::from_parameters::zone_tolerance(crate::curve::from_parameters::MAX_TOLERANCE);
-    (tol <= record && raised > record)
-        || (within_edge_tolerance_limit(b, tol) && !within_edge_tolerance_limit(b, raised))
 }
 
 /// Not upstream: [`trim_raise_distance`] with "Certify geometry" off ([`Kernel::uncertified`]),
@@ -3105,10 +3093,9 @@ fn raise_refused(b: &Brep, tol: f64, raised: f64) -> bool {
 ///   distance of every other UV trim of the edge and of the curve to every other face that
 ///   holds no trim ([`sampled_other_trims_gap`]), as the proof lowers it only where the proved
 ///   distances are covered; otherwise upstream's raise, which covers `2 s`.
-/// - A raise that takes the edge where it cannot stay ([`raise_refused`]) keeps its zone where
-///   `2 s` and the other uses' sampled distances are within it, as the proof keeps it; elsewhere
-///   the proof decides (`None`): no edge is taken past the record limit or the check's on a
-///   sample.
+/// - A raise past the record limit keeps a recordable edge's zone where `2 s` and the other
+///   uses' sampled distances are within it, as the proof keeps it; elsewhere the proof decides
+///   (`None`): no edge is taken past the record limit on a sample.
 ///
 /// `None` where the trim is not sampled (an evaluation fails): the caller proves it.
 ///
@@ -3141,12 +3128,16 @@ fn sampled_trim_raise_distance(
         Ok(lowered_covers_rounding(b, e, need, zone)?
             && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| 2.0 * gap <= zone))
     };
+    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
+    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     let distance = if seen > upstream {
         // (a raise the B-rep check refuses, or one that takes a recordable edge past what the
         // record holds, is never taken on a sample: the proof decides, which keeps upstream's
         // raise where it does not enclose the trim, as midway through an offset where a trim
         // already lies on the moved face and its edge's curve does not yet)
-        if !within_edge_tolerance_limit(b, need) || raise_refused(b, tol, need) {
+        if !within_edge_tolerance_limit(b, need)
+            || (tol <= record_zone_limit && need > record_zone_limit)
+        {
             return Ok(None);
         }
         seen
@@ -3155,7 +3146,7 @@ fn sampled_trim_raise_distance(
     } else {
         upstream
     };
-    if !raise_refused(b, tol, 2.0 * distance) {
+    if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
         return Ok(Some(distance));
     }
     // (kept on the samples where they fit the zone twice over; else the proof decides, which
@@ -6907,45 +6898,6 @@ mod tests {
             raise, proved,
             "raised by {raise:e} where the proof raises by {proved:e} (end gap {ends:e})"
         );
-    }
-
-    /// tangency-labs/solidcraft#38418: a box edge with a trim `d` off it, given the distance `d`
-    /// (a raise to `2 d`), where the check allows an edge under `L`, 1000 times the body's
-    /// tolerance. In parts of `L`:
-    /// - `d` 0.55 at a tolerance of 0.825 (as an import reads the edge): 1.1 is refused and 0.825
-    ///   covers 0.55, so nothing is raised.
-    /// - `d` 0.4 at 0.6: 0.8 is allowed, so the edge is raised as before.
-    /// - `d` 0.55 at 0.5: the tolerance does not cover the trim, so it is raised, for the check
-    ///   to refuse.
-    /// - `d` 0.67 at 1.005: the check refuses the edge as it is, so it is raised as before.
-    ///
-    /// The same with "Certify geometry" off.
-    #[test]
-    fn a_covered_trim_does_not_raise_its_edge_past_what_the_check_allows() {
-        for (d, held, raises) in [
-            (0.55, 0.825, false),
-            (0.4, 0.6, true),
-            (0.55, 0.5, true),
-            (0.67, 1.005, true),
-        ] {
-            let limit = {
-                let (_, b, _, _) = box_with_moved_trim(0.0);
-                crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()
-            };
-            let d = d * limit;
-            for certify in [true, false] {
-                let (mut k, mut b, e, eu) = box_with_moved_trim(d);
-                edge_set_tolerance(&mut b, e, held * limit).unwrap();
-                k.certify_geometry = certify;
-                let trim = b.edgeuse(eu).unwrap().uv_trim_curve.clone().unwrap();
-                let raise = trim_raise_distance(&k, &mut b, eu, &trim, d).unwrap();
-                let want = if raises { d } else { 0.0 };
-                assert!(
-                    (raise - want).abs() <= 1e-3 * d,
-                    "trim {d:e} off at {held} of the limit, certify {certify}: {raise:e} against {want:e}"
-                );
-            }
-        }
     }
 
     /// A file import's sampled trim raise makes the same edges keep upstream's distance, not be

@@ -204,6 +204,14 @@ pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE
 /// Test #59), and the reader gives such an edge [`pcurve::SURFACE_GAP_MARGIN`] times its gap.
 pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / pcurve::SURFACE_GAP_MARGIN;
 
+/// An edge's record tolerance over its gap once the kernel attaches a trim to it: twice the
+/// trim's distance as the kernel holds it (`trim_raise_distance`), which is half the record's.
+const TRIMMED_GAP_FACTOR: f64 = 4.0;
+/// How much more than its loosest edge needs a body's tolerance is given
+/// ([`Assembly::tolerance_for_loose_edges`]): the kernel's bound on a trim's distance may lie a
+/// hundredth above the gap.
+const LOOSE_EDGE_MARGIN: f64 = 1.02;
+
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
 pub struct Solid {
@@ -1112,6 +1120,20 @@ impl<'t> Assembly<'t> {
         Ok(())
     }
 
+    /// The body's tolerance: the file's, or a little more where an edge lies so far off its face
+    /// that the check takes it as read and refuses it once the kernel attaches a trim, which
+    /// raises it ([`TRIMMED_GAP_FACTOR`]; tangency-labs/solidcraft#38418). That is from a quarter to
+    /// a third of `LARGE_SMALL_SIZE_RATIO` times the file's tolerance, so the body's grows by about a
+    /// third at most. From [`REFUSED_GAP_RATIO`] on the note asks for a better file, and the body
+    /// keeps the file's.
+    fn tolerance_for_loose_edges(&self) -> f64 {
+        let widest = self.raised_edges.values().fold(0.0, |a: f64, &gap| a.max(gap));
+        if widest >= REFUSED_GAP_RATIO * self.tol {
+            return self.tol;
+        }
+        self.tol.max(LOOSE_EDGE_MARGIN * TRIMMED_GAP_FACTOR * widest / solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO)
+    }
+
     /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
     /// and where that edge runs. From a gap of [`REFUSED_GAP_RATIO`] times the body's tolerance on,
     /// the tolerance the reader gives the edge is one the check refuses: the faces themselves have
@@ -1849,6 +1871,16 @@ impl<'t> Assembly<'t> {
             edge.uses = order.into_iter().map(|i| edge.uses.get(i).copied().ok_or("radial edge use reference")).collect::<Result<Vec<_>, &str>>()?;
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
+        let loose = self.tolerance_for_loose_edges();
+        if loose > brep.tolerance {
+            brep.tolerance = loose;
+            for edge in &mut brep.edges {
+                edge.tolerance = edge.tolerance.max(loose);
+            }
+            for vertex in &mut brep.vertices {
+                vertex.tolerance = vertex.tolerance.max(loose);
+            }
+        }
         let mut flipped_shells = false;
         let mut sides_known = false;
         if reoriented {

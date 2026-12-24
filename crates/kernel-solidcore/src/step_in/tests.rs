@@ -14080,7 +14080,8 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
 /// times that, 0.01. The reader gives an edge three times its gap, 1.5 times as the kernel holds
 /// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
 /// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
-/// advice. Now it is joined, and the part 0.0067 off is refused and says what to do.
+/// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
+/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
 ///
 /// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
 /// its area times the gap, `400 x gap`.
