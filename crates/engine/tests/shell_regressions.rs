@@ -896,3 +896,127 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }
+
+/// The volume left of the block `[length, width, height]` named A shelled `wall` with the face at
+/// `open` left out, or the refusal. Each slot is a box `(corner, size, angle, to)` turned by
+/// `angle` degrees about the z axis through the origin, moved by `to` and cut out of A.
+#[allow(clippy::type_complexity)] // a row of the tests below
+fn turned_slots_shelled(
+    [length, width, height]: [f64; 3],
+    slots: &[([f64; 3], [f64; 3], f64, [f64; 3])],
+    open: [f64; 3],
+    wall: f64,
+) -> Result<f64, String> {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": length, "width": width, "height": height, "operation": "new", "body_name": "A"}));
+    for (i, (corner, [l, w, h], angle, to)) in slots.iter().enumerate() {
+        let name = format!("S{i}");
+        run(&mut s, "solid.box", json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "new", "body_name": name}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": angle, "translate": to}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": [name], "operation": "cut"}));
+    }
+    s.execute("solid.shell", &json!({"faces": [open], "thickness": wall})).map_err(|e| e.to_string())?;
+    sound(&s);
+    Ok(volume(&s))
+}
+
+/// #38534: four turned slots in a block, shelled 2.5 with the bottom open. By hand, layer by
+/// layer: the block less the slots is 11747.842. The hollow is the block moved in by 2.5, from
+/// the bottom up to 2.5 under the top, less each slot grown by 2.5 to every side. Its area is
+/// 237.245348 up to 7.959040 (2.5 under the third and the fourth slot), 39.657174 up to 11.627507,
+/// 96.082475 up to 14.959040, 202.801358 up to 17.102299, and the whole 19 x 25 = 475 up to 17.5:
+/// 1888.245 + 145.481 + 320.102 + 434.656 + 188.908 = 2977.392. That leaves 8770.450.
+///
+/// The part has a sliver of a floor, 0.0087 x 0.0325, and the check of the wall found no point
+/// inside it, so the shell was refused.
+#[test]
+fn a_block_with_four_turned_slots_and_a_sliver_of_a_floor_is_shelled() {
+    let got = turned_slots_shelled(
+        [30.0, 24.0, 20.0],
+        &[
+            ([-4.3067365, -4.8251095, 10.45904], [8.613473, 9.650219, 2.0], 44.99999063801583, [11.178148, 14.212831, 0.0]),
+            ([-13.822536, -4.4915975, 10.45904], [27.645072, 8.983195, 4.1432590000000005], 255.00002334312904, [18.247766, 17.651424, 0.0]),
+            ([-12.0912855, -4.3932975, -1.0], [24.182571, 8.786595, 10.127507], 314.9999917618903, [18.332768, 17.761663, 0.0]),
+            ([-10.1206325, -4.471697, 10.45904], [20.241265, 8.943394, 2.0], 239.9999882666041, [13.639194, 9.874573, 0.0]),
+        ],
+        [6.536775217819359, 8.975165350146296, 0.0],
+        2.5,
+    )
+    .unwrap();
+    assert!((got - 8770.450497).abs() < 1e-3, "{got}");
+}
+
+/// #38534: a slot through the whole block and three more, shelled 3 with the top open. By hand,
+/// layer by layer: the block less the slots is 31435.489. The hollow is the block moved in by 3
+/// (49.232891 x 21.394986), from 3 up to the top, less each slot grown by 3 to every side. Its
+/// area is 674.647853 up to 5.522229, 603.931473 up to 8.808202, 632.107215 up to 15.823291, and
+/// 699.856006 up to the top: 1701.616 + 1984.503 + 4434.288 + 5026.596 = 13147.003. That leaves
+/// 18288.486.
+///
+/// The slot through the block parts the hollow in two, 7748.890 and 5398.113, and both reach the
+/// top. The larger was left solid, 26037.377, without a word. The shell may be refused, but never
+/// so.
+#[test]
+fn a_shell_is_refused_where_one_of_two_hollows_under_its_open_top_is_lost() {
+    let shelled = turned_slots_shelled(
+        [55.232891, 27.394986, 23.00562],
+        &[
+            ([-11.0, -2.0, -1.0], [22.0, 4.0, 25.00562], 314.9999917618903, [33.0, 14.0, 0.0]),
+            ([-3.5, -5.0, 8.522229], [7.0, 10.0, 4.301062], 300.0000139811449, [34.0, 10.0, 0.0]),
+            ([-15.0, -3.0, -1.0], [30.0, 6.0, 6.808202], 300.0000139811449, [29.0, 13.0, 0.0]),
+            ([-5.5, -1.0, 8.522229], [11.0, 2.0, 15.483391000000001], 180.00001984784282, [19.0, 20.0, 0.0]),
+        ],
+        [41.493248921499756, 14.330023483352976, 23.00562],
+        3.0,
+    );
+    if let Ok(got) = shelled {
+        assert!((got - 18288.486001).abs() < 1e-3, "{got}");
+    }
+}
+
+/// #38534: four turned slots, two of them through the block, shelled 3 with the top open. By
+/// hand, layer by layer: the block less the slots is 11389.652. The hollow is the block moved in
+/// by 3, from 3 up to the top, less each slot grown by 3 to every side. Its area is 143.012962 up
+/// to 11.234669, 156.134352 up to 12.805489, and 282.415707 up to the top at 14.111917:
+/// 1177.664 + 245.259 + 368.956 = 1791.879. That leaves 9597.773.
+///
+/// The top opens on three pieces of it. The one that runs over the last slot, only 1.306 high
+/// there, is 825.966, and it was left solid, 10423.738, without a word: no point of the top over
+/// it is two walls from every other face. The shell may be refused, but never so.
+#[test]
+fn a_shell_is_refused_where_a_low_hollow_under_its_open_top_is_lost() {
+    let shelled = turned_slots_shelled(
+        [33.97072586547241, 28.871672695645316, 14.111916754516818],
+        &[
+            (
+                [-3.5997348826791744, -2.041187513995889, -1.0],
+                [7.199469765358349, 4.082375027991778, 9.234669066660059],
+                243.55226584668665,
+                [12.495929203540548, 13.731182338773571, 0.0],
+            ),
+            (
+                [-5.521671197702197, -3.004737183067453, -1.0],
+                [11.043342395404395, 6.009474366134906, 16.11191675451682],
+                228.5149201085385,
+                [19.86926579560308, 8.194701288545435, 0.0],
+            ),
+            (
+                [-4.150970706348954, -3.595368406443399, -1.0],
+                [8.301941412697907, 7.190736812886798, 16.11191675451682],
+                63.66029703261921,
+                [11.397378299688112, 17.038371323237385, 0.0],
+            ),
+            (
+                [-6.573782173701074, -5.132987627357164, 5.088648815056742],
+                [13.147564347402149, 10.265975254714329, 4.716840501191894],
+                89.41835999121487,
+                [21.115030502642988, 17.149966409014844, 0.0],
+            ),
+        ],
+        [11.935341718654168, 24.357862008594232, 14.111916754516818],
+        3.0,
+    );
+    if let Ok(got) = shelled {
+        assert!((got - 9597.772632).abs() < 1e-3, "{got}");
+    }
+}
