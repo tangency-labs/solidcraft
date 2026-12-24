@@ -71,6 +71,7 @@
 //! - **Loops.** The step-off loops of both classifications keep upstream's bound (20
 //!   rounds of growing step-offs). No recursion.
 
+use crate::boolean::merge::p4::analytic_surface;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::euclidian_step_off;
 use crate::curve::curve::Curve;
@@ -581,6 +582,16 @@ fn on_plane(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
         .as_ref()
         .ok_or_else(|| null(OP_RADIAL, "face without surface"))?
         .is_kind_of(PLANE_TYPE)
+}
+
+/// Whether the face surface of a loop edge use is exact ([`analytic_surface`]), not fitted.
+fn on_exact_surface(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
+    let face = eu1::face(brep, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))?;
+    Ok(brep
+        .face(face)?
+        .surface
+        .as_ref()
+        .is_some_and(analytic_surface))
 }
 
 /// Whether the faces of two loop edge uses may lie on different surfaces, so that their
@@ -1110,6 +1121,12 @@ const OVERSTEP_HALVINGS: u32 = 8;
 /// and the rest of the torus were one surface. The step is halved back towards the last one on
 /// every face, and the faces that part before the end take the main exit; where none is seen
 /// to, the reading is the one the overlong step gave.
+///
+/// Only between two exact surfaces ([`on_exact_surface`]), whose distance is the shapes' own. A
+/// fitted surface is off the one it stands for by its fit's error, so its distance from that one
+/// holds the error too, and passing the tolerance somewhere before a face ends shows no parting:
+/// a twisted sweep's skinned arc wall and the cylinder it was swept along are one there. Its
+/// coincidence is read at the step that leaves the face.
 struct Overstep {
     /// The class the overlong step gave.
     reading: RadialSectorClass,
@@ -1341,24 +1358,34 @@ fn sector_classify(
             // against the radial partner's normal, which for ang2 is another face at the
             // sector angle: past 90 degrees the coincident pair is taken for opposite sides.
             let coincident = if ang2 <= ang3 + EFF_ZERO && ang2 < 0.5 * PI / 180.0 {
-                Some(if norm1.dot(norm3) >= 0.0 {
+                let reading = if norm1.dot(norm3) >= 0.0 {
                     RadialSectorClass::CoincidentSector
                 } else {
                     RadialSectorClass::CoincidentSectorMate
-                })
+                };
+                Some((reading, sector_eu))
             } else if ang3 <= ang2 + EFF_ZERO && ang3 < 0.5 * PI / 180.0 {
-                Some(if norm2.dot(s3.tangent.cross(bin3)) >= 0.0 {
+                let reading = if norm2.dot(s3.tangent.cross(bin3)) >= 0.0 {
                     RadialSectorClass::CoincidentRadial
                 } else {
                     RadialSectorClass::CoincidentRadialMate
-                })
+                };
+                Some((reading, eu_radial))
             } else {
                 None
             };
-            if let Some(reading) = coincident {
+            if let Some((reading, face_eu)) = coincident {
                 // (not upstream) a coincidence held back while the steps grew: the faces may
-                // part between the last step on them all and this one ([`Overstep`])
-                if held && !lamina_edge && !sector_left && !radial_left {
+                // part between the last step on them all and this one, where both surfaces are
+                // exact ([`Overstep`])
+                let classify_brep = other_brep.as_deref().unwrap_or(&*brep);
+                if held
+                    && !lamina_edge
+                    && !sector_left
+                    && !radial_left
+                    && on_exact_surface(brep, face_eu)?
+                    && on_exact_surface(classify_brep, classify_eu)?
+                {
                     let mut over = Overstep {
                         reading,
                         on: last_round_step,
