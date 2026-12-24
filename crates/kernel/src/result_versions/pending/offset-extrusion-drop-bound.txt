@@ -1,1 +1,0 @@
-offset: surface-of-extrusion faces and their offsets bound UV trim boundary fix-ups through their exact NURB net (#32149)
