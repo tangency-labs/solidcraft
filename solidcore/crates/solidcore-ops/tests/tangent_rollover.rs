@@ -5052,6 +5052,84 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
     );
 }
 
+/// A disc (radius 5, height 5) with a boss (radius 2.5, height 10) on it: a ledge `w` = 2.5 wide.
+fn boss_on_a_disc() -> Body {
+    boolean(
+        make_cylinder([0.0, 0.0, 0.0], 5.0, 5.0).unwrap(),
+        make_cylinder([0.0, 0.0, 5.0], 2.5, 10.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// #22150: a round at the boss's foot a little wider than the ledge rolls on the disc's rim, the
+/// ball only a few degrees past the ledge (2.2 at r 2.6, 9.6 at r 3, both within the tangency
+/// tolerance; 30 at r 5). By Pappus: the ball's centre is `c = 2.5 + r` from the axis and
+/// `s = sqrt(r^2 - (r - w)^2)` above the ledge; with `u = c - x`, `u` from `d = r - w` to `r`,
+/// the fill is `2 pi ∫ (c - u) (s - sqrt(r^2 - u^2)) du`, which is
+/// `2 pi (c w s - s^3 / 6 - c (pi r^2 / 4 - d s / 2 - r^2 asin(d / r) / 2))`, on the disc's
+/// `125 pi` and the boss's `62.5 pi`. Upright, and turned a quarter about x and moved.
+#[test]
+fn a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim() {
+    let quarter_about_x_and_moved = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [20.0, -30.0, 7.0, 1.0],
+    ];
+    // on the foot's circle, away from the seam
+    let p = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    for r in [2.6_f64, 3.0, 5.0] {
+        let (w, c, d) = (2.5, 2.5 + r, r - 2.5);
+        let s = (r * r - d * d).sqrt();
+        let below = PI * r * r / 4.0 - d * s / 2.0 - r * r * (d / r).asin() / 2.0;
+        let fill = 2.0 * PI * (c * w * s - s * s * s / 6.0 - c * below);
+        let closed = 187.5 * PI + fill;
+        for moved in [false, true] {
+            fixes();
+            let b = boss_on_a_disc();
+            let at = if moved {
+                b.transform(&quarter_about_x_and_moved).unwrap();
+                [p + 20.0, -35.0, p + 7.0]
+            } else {
+                [p, p, 5.0]
+            };
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("r {r}, moved {moved}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r {r}, moved {moved}: {report}");
+            let volume = b.volume(1e-10).unwrap();
+            assert!(
+                (volume - closed).abs() < 1e-6,
+                "r {r}, moved {moved}: volume {volume}, closed form {closed}"
+            );
+        }
+    }
+}
+
+/// [`boss_on_a_disc`] at r 2.51: the ball would touch the rim 0.23 degrees past the ledge,
+/// within the angle tolerance (0.5 degrees) of the ledge's own plane: still refused.
+#[test]
+fn a_boss_foot_round_a_hair_wider_than_its_ledge_is_refused() {
+    fixes();
+    let b = boss_on_a_disc();
+    let p = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let e = edge_at(&b, [p, p, 5.0]);
+    match blend(&b, Blend::Round, &[e], &[2.51], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            ..
+        }) => assert!(
+            size > 0.0 && size <= 2.5,
+            "a size that fits the ledge of 2.5: {size}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The step of [`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`] built from cylinders
 /// turned about their axis by every quarter turn, with the lower one also upright or turned over
 /// (half a turn about x, its axis down, z still 0..10), so the two seams meet or sit a quarter or
