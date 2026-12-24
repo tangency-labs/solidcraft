@@ -364,6 +364,17 @@ fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
     assert_eq!(read.pack.rules.len(), 2);
 }
 
+/// A number added to a length without a unit is taken, as packs with one were before, and the
+/// value is named (#39398).
+#[test]
+fn a_packs_added_numbers_without_a_unit_are_named() {
+    let csv = "name,thickness,k_factor,bend_radius,gap,min_bend_radius\nA,0.06 in,0.44,Thickness + 0.02,2 * Thickness,\nB,0.06 in,0.44,Thickness + 0.02 in,0.5 mm,Thickness + 1\n";
+    let read = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let named: Vec<_> = read.pack.rules.iter().map(PackRule::lengths_without_a_unit).collect();
+    assert_eq!(named, [vec!["bend_radius"], vec!["min_bend_radius"]]);
+    assert!(standard().rules.iter().all(|r| r.lengths_without_a_unit().is_empty()));
+}
+
 #[test]
 fn a_semicolon_separated_csv_pack_is_read_with_its_decimal_commas() {
     let csv = "Name;Thickness;K_Factor;Bend_Radius;Material\r\nShop CRS 16;1,52 mm;0,42;\"0,8 * Thickness\";CRS\r\n";
