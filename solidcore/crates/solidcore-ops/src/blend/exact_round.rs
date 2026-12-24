@@ -22,15 +22,14 @@
 
 use solidcore::blend::exact_round::{
     self as x, arc, ball_centre, corner_face, curve_points, grown, interval_has_length,
-    is_plain_conic, keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve,
-    round_face, ruled_points, same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge,
-    Round, RoundFace, Side,
+    keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve, round_face,
+    same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge, Round, RoundFace, Side,
 };
 use solidcore::eval as k;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::{EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel};
-use solidcore_convert::brep::{to_kernel, to_record, Unsupported};
+use solidcore_convert::brep::{to_kernel_with_bare_uses, to_record, Unsupported};
 use solidcore_convert::{record_curve, record_curve2, record_surface};
 use solidcore_record::brep::{self as r, Curve2, Loop, OrientedEdge, OrientedFace, Shell};
 
@@ -49,17 +48,20 @@ pub(crate) struct Rounded {
     pub made: Vec<u32>,
     /// What each face of `made` is, its definition's inputs.
     pub made_as: Vec<Made>,
+    /// The uses (each `(face, loop, position)`, sorted) whose pcurves the kernel makes.
+    pub bare: Vec<(u32, u32, u32)>,
 }
 
 /// What a face the rounds made is.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Made {
-    /// A round of `radius` on the input faces `supports` (side 0's, side 1's), its axis
-    /// through `centre`.
+    /// A round of `radius` on the input faces `supports` (side 0's, side 1's), its spine
+    /// through `centre`: a line, or with `arc` a circle about the supports' common axis.
     Round {
         supports: [u32; 2],
         radius: f64,
         centre: x::V3,
+        arc: bool,
     },
     /// A corner's patch on the ball of `radius` about `centre`.
     Corner { centre: x::V3, radius: f64 },
@@ -122,21 +124,10 @@ struct Ending {
     end: EndAt,
 }
 
-/// What a cylinder or cone face away from the rounds, and a circle or an ellipse on a plane
-/// face, does to the closed form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Curved {
-    /// It stops it: the rounds go to the fillet sessions, whose results saved designs hold.
-    Refused,
-    /// It is held clear of the rounds by its box: for rounds nothing else builds.
-    Boxed,
-}
-
 /// The input record as the rounds read it: each face's surface and each edge's curve in the
 /// kernel's terms, each face's outward side, each edge's uses and each vertex's edges.
 struct Input<'a> {
     rec: &'a r::Brep,
-    curved: Curved,
     surfaces: Vec<Option<k::Surface>>,
     nets: Vec<Option<k::Surface>>,
     curves: Vec<Option<k::Curve>>,
@@ -172,17 +163,11 @@ impl Input<'_> {
 /// The record with the edges `picked` (record indices) rounded with `radii` (one, or one per
 /// edge), or `None` where this construction does not cover the rounds (they are left to the
 /// fillet sessions).
-pub(crate) fn round(
-    k: &Kernel,
-    rec: &r::Brep,
-    picked: &[u32],
-    radii: &[f64],
-    curved: Curved,
-) -> Option<Rounded> {
+pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) -> Option<Rounded> {
     if picked.is_empty() || !(radii.len() == 1 || radii.len() == picked.len()) {
         return None;
     }
-    let input = read(rec, curved)?;
+    let input = read(rec)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
     let (endings, ending_at) = endings(&input, &mut rounds, &round_of, false)?;
     if !clear(&input, &rounds, &endings, &ending_at) {
@@ -260,7 +245,7 @@ pub(crate) fn full_round_shorts(
     if picked.is_empty() || !(radii.len() == 1 || radii.len() == picked.len()) {
         return None;
     }
-    let input = read(rec, Curved::Refused)?;
+    let input = read(rec)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
     // only the corners at the shorts' ends are read: the turns are the fillet sessions', so
     // a vertex [`round`] does not build (two rounds and a sharp edge, #30470) is theirs too
@@ -320,7 +305,7 @@ pub(crate) fn full_round_shorts(
 }
 
 /// The record read for the rounds, `None` for anything but one solid of faces.
-fn read(rec: &r::Brep, curved: Curved) -> Option<Input<'_>> {
+fn read(rec: &r::Brep) -> Option<Input<'_>> {
     let [outer, inside] = rec.regions.as_slice() else {
         return None;
     };
@@ -402,7 +387,6 @@ fn read(rec: &r::Brep, curved: Curved) -> Option<Input<'_>> {
         .collect();
     Some(Input {
         rec,
-        curved,
         surfaces,
         nets,
         curves,
@@ -676,25 +660,20 @@ fn clear(
         if let Some(points) = surface_points(surface, None) {
             return x::bounds(&points);
         }
-        let boxed = input.curved == Curved::Boxed;
-        let mut points = if x::is_plane(surface) {
-            Vec::new()
-        } else if boxed {
-            ruled_points(surface)?
-        } else {
+        if !x::is_plane(surface) {
             return None;
-        };
+        }
+        let mut points = Vec::new();
         for l in &face.loops {
             match l {
                 Loop::Edges { edges } => {
                     for u in edges {
                         let e = input.rec.edges.get(u.edge as usize)?;
-                        let curve = input.curves.get(u.edge as usize)?.as_ref()?;
-                        let form = input.forms.get(u.edge as usize)?.as_ref();
-                        if !boxed && is_plain_conic(curve, form) {
-                            return None;
-                        }
-                        points.extend(curve_points(curve, form, e.interval)?);
+                        points.extend(curve_points(
+                            input.curves.get(u.edge as usize)?.as_ref()?,
+                            input.forms.get(u.edge as usize)?.as_ref(),
+                            e.interval,
+                        )?);
                     }
                 }
                 Loop::Vertex { vertex } => points.push(input.point(*vertex)?),
@@ -1126,8 +1105,7 @@ fn build(
             // a plane face the rounds change: its pcurves anew, its domain round its loops,
             // which must still be simple and nested as they were
             let (plane, _) = input.plane(fi)?;
-            let made = (edges.as_slice(), vertices.as_slice(), changed.as_slice());
-            replane(&mut face, plane, made, tolerance, input.curved)?;
+            replane(&mut face, plane, &edges, &vertices, &changed, tolerance)?;
         }
         face_source.push(Some(fi));
         shell.push(OrientedFace {
@@ -1190,6 +1168,7 @@ fn build(
             supports: [rd.uses[0].face, rd.uses[1].face],
             radius: rd.round.radius(),
             centre: ends.get(ri)?[0].centre,
+            arc: false,
         });
     }
     // each corner's patch: the ball's triangle between its three contacts, bounded by the three
@@ -1342,6 +1321,7 @@ fn build(
         made,
         made_as,
         record: part.brep,
+        bare: Vec::new(),
     })
 }
 
@@ -1412,9 +1392,10 @@ fn start_of(edges: &[r::Edge], u: &OrientedEdge) -> Option<u32> {
 fn replane(
     face: &mut r::Face,
     plane: &k::Surface,
-    (edges, vertices, changed): (&[r::Edge], &[r::Vertex], &[bool]),
+    edges: &[r::Edge],
+    vertices: &[r::Vertex],
+    changed: &[bool],
     tolerance: f64,
-    curved: Curved,
 ) -> Option<()> {
     // per use: its curve and form, interval, vertices and their points, changed, loop
     type Use = (
@@ -1439,9 +1420,6 @@ fn replane(
                 Some(n) => Some(solidcore_convert::curve(n).ok()?),
                 None => None,
             };
-            if curved == Curved::Refused && is_plain_conic(&curve, form.as_ref()) {
-                return None;
-            }
             let is_changed = changed.get(u.edge as usize).copied().unwrap_or(true);
             match plane_pcurve(plane, &curve, form.as_ref(), e.interval) {
                 Some((pcurve, points)) => {
@@ -1541,7 +1519,6 @@ pub(super) fn round_on(
     b: &Brep,
     picked: &[EdgeId],
     radii: &[f64],
-    curved: Curved,
 ) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>> {
     // [`round`] covers straight edges only, and the record's curve is a line exactly where the
     // kernel's is (`record_of` in solidcore's `curve::from_parameters`): an edge on any other
@@ -1556,14 +1533,31 @@ pub(super) fn round_on(
     let Some((copy, rec, order, at)) = record_of(k, b, picked)? else {
         return Ok(None);
     };
-    let Some(rounded) = round(k, &rec, &at, radii, curved) else {
+    let Some(rounded) = round(k, &rec, &at, radii) else {
         return Ok(None);
     };
-    let (mut out, made_order) = match to_kernel(k, &rounded.record, true) {
-        Ok(x) => x,
-        Err(Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    };
+    on_kernel(k, &copy, &order, &rounded)
+}
+
+/// `rounded` (built on the record of `copy`, whose entities `order` lists) as the kernel's
+/// body: every entity it keeps from the input carrying `copy`'s attributes, each round and
+/// corner its definition; and the faces the rounds made. `None` where the kernel does not take
+/// the record or a definition.
+///
+/// # Errors
+/// A cancellation, and the kernel's failures putting attributes on the result.
+fn on_kernel(
+    k: &mut Kernel,
+    copy: &Brep,
+    order: &solidcore_convert::brep::Order,
+    rounded: &Rounded,
+) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>> {
+    let (mut out, made_order) =
+        match to_kernel_with_bare_uses(k, &rounded.record, true, &rounded.bare) {
+            Ok(x) => x,
+            Err(Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
     let pairs = |sources: &[Option<u32>], from: &[EntityRef], to: &[EntityRef]| {
         sources
             .iter()
@@ -1614,6 +1608,7 @@ pub(super) fn round_on(
                 supports: [s0, s1],
                 radius,
                 centre,
+                arc,
             } => {
                 let (Some(a), Some(b)) = (result_face(s0), result_face(s1)) else {
                     return Ok(None);
@@ -1623,6 +1618,7 @@ pub(super) fn round_on(
                     supports: [a, b],
                     radius,
                     centre,
+                    arc,
                 });
             }
             Made::Corner { centre, radius } => kept_corners.push(KeptCorner {
@@ -1640,5 +1636,6 @@ pub(super) fn round_on(
     Ok(Some((out, made)))
 }
 
+pub(crate) mod chain;
 #[cfg(test)]
 mod tests;

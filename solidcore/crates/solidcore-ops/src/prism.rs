@@ -911,25 +911,43 @@ pub fn extrude_planar_regions(
     )
 }
 
-/// The solid of one outline, `outer`, from `levels[0]` to `levels[1]` above `plane`, with one
-/// side face to each of its segments: a whole circle makes one cylinder face, where
-/// [`extrude_planar_regions`] reads its union back as two halves.
+/// The solid of the kernel's `region` in `frame`'s coordinates between the levels `[lo, hi]`
+/// ([`extrude::extrude_region`]).
 ///
 /// # Errors
-/// [`Error::Profile`] for an outline the kernel refuses; the kernel's error.
-pub(crate) fn extrude_outline(plane: &Plane, outer: &Loop2, levels: [f64; 2]) -> Result<Body> {
-    let region = convert::region2(&Region2 {
-        outer: outer.clone(),
-        holes: Vec::new(),
-    });
-    checked(std::iter::once(&region), EXTRUDE_TOLERANCE)?;
-    let target = convert::plane(plane);
-    run("extrude_outline", |k| {
-        let b = extrude::extrude_region(k, &target, &region, levels[0], levels[1])?;
+/// The kernel's errors from the extrusion; [`Error::Empty`], [`Error::NotSolid`].
+pub(crate) fn extrude_in_frame(
+    frame: &Frame,
+    region: &kp::Region2,
+    [lo, hi]: [f64; 2],
+) -> Result<Body> {
+    let made = run("extrude_in_frame", |k| {
+        let b = extrude::extrude_region(k, frame, region, lo, hi)?;
         Ok(Out(finish(k, b, Expect::SOLID)?))
-    })?
-    .0
-    .map(Body::new)
+    })?;
+    made.0.map(Body::new)
+}
+
+/// [`extrude_in_frame`] of the record's `region` on `plane`, as it is: it is one simple region
+/// already, so it is not united or read back first.
+///
+/// # Errors
+/// As [`extrude_in_frame`].
+pub(crate) fn extrude_section(plane: &Plane, region: &Region2, levels: [f64; 2]) -> Result<Body> {
+    extrude_in_frame(&convert::plane(plane), &convert::region2(region), levels)
+}
+
+/// The region that `region`, without holes, passes through as it turns counter-clockwise by
+/// `angle` about its plane's origin ([`solidcore::sweep::swept_volume::turned::outline`]);
+/// `None` where the kernel does not show its outline.
+pub(crate) fn outline_turned(region: &Region2, angle: f64, tolerance: f64) -> Option<Region2> {
+    let mut turned = convert::region2(region);
+    turned.outer.segs = solidcore::sweep::swept_volume::turned::outline(
+        &turned.outer.segs,
+        angle,
+        tolerance.max(EXTRUDE_TOLERANCE),
+    )?;
+    Some(convert::record_region2(&turned))
 }
 
 /// A uniform prism along a plane's normal, as [`prism_section`] proves it.
@@ -957,13 +975,30 @@ impl Answer for PrismSection {}
 pub fn prism_section(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
     let f = convert::plane(plane);
     let s = read_body("prism_section", body, |k, b| Ok(measure::section(k, b, &f)))?;
-    Ok(s.map(|s| PrismSection {
+    Ok(s.as_ref().map(record_section))
+}
+
+/// [`prism_section`], a drawn profile's arcs extruded read as walls too
+/// ([`measure::section_extruded`]).
+///
+/// # Errors
+/// Those of the session.
+pub(crate) fn prism_section_extruded(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
+    let f = convert::plane(plane);
+    let s = read_body("prism_section_extruded", body, |k, b| {
+        Ok(measure::section_extruded(k, b, &f))
+    })?;
+    Ok(s.as_ref().map(record_section))
+}
+
+fn record_section(s: &measure::PrismSection) -> PrismSection {
+    PrismSection {
         lo: s.lo,
         hi: s.hi,
         region: convert::record_region2(&s.region),
         tolerance: s.tolerance,
         volume: s.volume,
-    }))
+    }
 }
 
 /// Whether `a` and `b` are proved the same uniform prism ([`measure::equivalent`]): `None` when
@@ -1140,6 +1175,14 @@ pub fn region_reach_lower_projected(
 #[must_use]
 pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
     convert::region2(region).extent_along(convert::vec2(d), eps)
+}
+
+/// How far `region` reaches behind the point `p` against the unit `d`: `d · p` less its least
+/// coordinate along `d` ([`region_extent_along`], within `eps`; [`kp::Region2::reach_behind`]).
+/// `None` where [`region_extent_along`] is, or for a `p` that is not finite.
+#[must_use]
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    convert::region2(region).reach_behind(convert::vec2(p), convert::vec2(d), eps)
 }
 
 /// Where a point lies against a planar region ([`region_place`]).

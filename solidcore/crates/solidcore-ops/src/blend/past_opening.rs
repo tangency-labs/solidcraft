@@ -15,7 +15,7 @@
 
 use solidcore::blend::fill_past_rim::Piece;
 use solidcore::blend::past_opening::{edges_through, join_run_on, plan, PastOpening, Support};
-use solidcore::blend::through_opening::{self, ThroughOpening};
+use solidcore::blend::round_into_wall::{end_points, is_an_end};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -53,10 +53,6 @@ fn v2(q: [f64; 2]) -> Vec2 {
 
 /// The opening's column: its floor's outline extruded along the walls' direction.
 fn column(p: &PastOpening) -> Result<Body> {
-    column_from(&p.profile, p.frame, p.levels)
-}
-
-fn outline(pieces: &[Piece]) -> Loop2 {
     let seg = |piece: &Piece| match *piece {
         Piece::Line { a, b } => Seg2::Line { a: v2(a), b: v2(b) },
         Piece::Arc {
@@ -71,13 +67,9 @@ fn outline(pieces: &[Piece]) -> Loop2 {
             sweep,
         },
     };
-    Loop2 {
-        segs: pieces.iter().map(seg).collect(),
-    }
-}
-
-fn column_from(profile: &[Vec<Piece>], frame: [Vec3; 3], levels: [f64; 2]) -> Result<Body> {
-    let mut loops = profile.iter().map(|l| outline(l));
+    let mut loops = p.profile.iter().map(|l| Loop2 {
+        segs: l.iter().map(seg).collect(),
+    });
     let Some(outer) = loops.next() else {
         return Err(Error::Exception);
     };
@@ -85,7 +77,7 @@ fn column_from(profile: &[Vec<Piece>], frame: [Vec3; 3], levels: [f64; 2]) -> Re
         outer,
         holes: loops.collect(),
     };
-    let [origin, x, y] = frame;
+    let [origin, x, y] = p.frame;
     crate::prism::extrude_planar_regions(
         &Plane {
             origin: r3(origin),
@@ -93,21 +85,9 @@ fn column_from(profile: &[Vec<Piece>], frame: [Vec3; 3], levels: [f64; 2]) -> Re
             y: r3(y),
         },
         &[region],
-        levels[0],
-        levels[1],
+        p.levels[0],
+        p.levels[1],
     )
-}
-
-/// The opening of `p` as a solid, one side face to each piece of its rim and so to each of its
-/// walls: a round hole's wall is one face, which [`column`]'s planar union would halve.
-fn opening_column(p: &ThroughOpening) -> Result<Body> {
-    let [origin, x, y] = p.frame;
-    let plane = Plane {
-        origin: r3(origin),
-        x: r3(x),
-        y: r3(y),
-    };
-    crate::prism::extrude_outline(&plane, &outline(&p.profile), p.levels)
 }
 
 /// The material of one of the round's faces carried on, within `column`: `None` where a
@@ -185,7 +165,8 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
 /// `order`), refused as overflowing its end on an opening's wall, built as the module says.
 /// `body` takes the result; the faces the round made, by index in its face list. `None`,
 /// `body` untouched, where the kernel plans no such end, a boolean gives nothing, the edges are
-/// not found again on the filled part, or the round there is refused.
+/// not found again on the filled part, one of them runs on past the openings there into an edge
+/// that was not picked, or the round there is refused.
 ///
 /// # Errors
 /// The round's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -233,9 +214,10 @@ pub(super) fn round_past_opening(
             }
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((plans, mids, expect))))
+        let ends = end_points(b, &picked)?;
+        Ok(Ok::<_, Error>(Some((plans, mids, ends, expect))))
     })??;
-    let Some((plans, mids, expect)) = planned else {
+    let Some((plans, mids, ends, expect)) = planned else {
         return Ok(None);
     };
     // the part filled within each column with its round's two faces' material, and the
@@ -313,6 +295,7 @@ pub(super) fn round_past_opening(
     let found = with_body("round_past_opening", &filled, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
+        let mut on = Vec::new();
         for m in &mids {
             let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
             if through.is_empty() {
@@ -322,15 +305,31 @@ pub(super) fn round_past_opening(
                 if let Some(i) = native.iter().position(|&n| n == e) {
                     if !at.contains(&i) {
                         at.push(i);
+                        on.push(e);
                     }
                 }
             }
         }
-        Ok(Ok(Some(at)))
+        Ok(Ok(Some((at, end_points(b, &on)?))))
     })??;
-    let Some(mapped) = found else {
+    let Some((mapped, run_to)) = found else {
         return Ok(None);
     };
+    // (#38092) an opening across an edge parts it in two, and the fill joins them again: a piece
+    // that was not picked stays sharp, so where a picked edge now runs on past the opening into
+    // one, the round is not built here
+    for q in run_to {
+        if is_an_end(q, &ends, tolerance) {
+            continue;
+        }
+        let mut within = false;
+        for col in &columns {
+            within = within || col.classify_point(a3(q))? != PointClass::Outside;
+        }
+        if !within {
+            return Ok(None);
+        }
+    }
     let chain = crate::blend::tangent_chain(&filled, None, &mapped, &[], TURN_OVER_ANGLE)?;
     let mut at = mapped.clone();
     for &i in &chain.members {
@@ -381,162 +380,6 @@ pub(super) fn round_past_opening(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(_) => return Ok(None),
     };
-    finish_replay((body, seen), filled, rounded, tools, expect, options)
-}
-
-/// A convex planar round across certified through openings, after every older retry.
-pub(super) fn round_through_openings(
-    body: &Body,
-    order: Option<&crate::Order>,
-    edges: &[usize],
-    each: &[f64],
-    options: BlendOptions,
-    split: SplitEnds,
-) -> Result<Option<Vec<usize>>> {
-    use crate::session::read_locked;
-
-    let Some(&radius) = each.first() else {
-        return Ok(None);
-    };
-    if each.iter().any(|&r| r != radius) {
-        return Ok(None);
-    }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
-    let planned = with_body("round_through_openings", &snapshot, |k, b| {
-        let native = copied_order
-            .as_ref()
-            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let mut picked = Vec::new();
-        for &i in edges {
-            let Some(&e) = native.get(i) else {
-                return Ok(Ok(None));
-            };
-            if !b.edge_list().contains(&e) {
-                return Ok(Ok(None));
-            }
-            picked.push(e);
-        }
-        let Some(plans) = through_opening::plan(k, b, &picked, radius)? else {
-            return Ok(Ok(None));
-        };
-        if plans.is_empty() {
-            return Ok(Ok(None));
-        }
-        let mut mids = Vec::new();
-        for e in picked {
-            let Some(mid) = edge_point(k, b, e)? else {
-                return Ok(Ok(None));
-            };
-            mids.push(mid);
-        }
-        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((plans, mids, expect))))
-    })??;
-    let Some((plans, mids, expect)) = planned else {
-        return Ok(None);
-    };
-    let mut filled = snapshot.copy()?;
-    let mut tools = Vec::new();
-    for p in &plans {
-        let col = opening_column(p)?;
-        // An extra lump in the void invalidates the certificate for this snapshot.
-        if crate::boolean::boolean(col.copy()?, snapshot.copy()?, BooleanOp::Intersect)?.is_some() {
-            return Ok(None);
-        }
-        let inherited = with_body("round_through_openings", &col, |k, b| {
-            read_locked(&snapshot, |source| {
-                through_opening::inherit(k, source, b, p)
-            })
-        })?;
-        if !inherited {
-            return Ok(None);
-        }
-        let Some(joined) = crate::boolean::boolean(filled, col.copy()?, BooleanOp::Union)? else {
-            return Ok(None);
-        };
-        filled = joined;
-        tools.push(col);
-    }
-    let vanished = with_body("round_through_openings", &filled, |k, b| {
-        read_locked(&snapshot, |source| {
-            through_opening::vanished(k, source, b, &plans)
-        })
-    })?;
-    if !vanished {
-        return Ok(None);
-    }
-    let tolerance = plans.iter().map(|p| p.tolerance).fold(0.0_f64, f64::max);
-    let mapped = with_body("round_through_openings", &filled, |k, b| {
-        let mut at = Vec::new();
-        for &mid in &mids {
-            // The original edge did not touch any rim; filling cannot change its location.
-            let found = edges_through(k, b, Vec3::new(mid[0], mid[1], mid[2]), tolerance)?;
-            if found.is_empty() {
-                return Ok(Ok(None));
-            }
-            for e in found {
-                let Some(i) = b.edge_list().iter().position(|&n| n == e) else {
-                    return Ok(Ok(None));
-                };
-                if !at.contains(&i) {
-                    at.push(i);
-                }
-            }
-        }
-        Ok(Ok::<_, Error>(Some(at)))
-    })??;
-    let Some(at) = mapped else {
-        return Ok(None);
-    };
-    let inner = BlendOptions {
-        judge: None,
-        ..options
-    };
-    let rounded = match blend_impl_in(
-        &filled,
-        None,
-        Blend::Round,
-        &at,
-        &vec![radius; at.len()],
-        &[],
-        &[],
-        Corners::Filled,
-        inner,
-        InTurn::Yes,
-        split,
-    ) {
-        Ok(made) => made.made,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e)
-        }
-        // a hole or a boss that was not filled can still keep the round from the closed form
-        Err(_) => {
-            let each = vec![radius; at.len()];
-            match super::rounds_clear_of_curved(&filled, None, &at, &each, inner)? {
-                Some(made) => made.made,
-                None => return Ok(None),
-            }
-        }
-    };
-    finish_replay((body, seen), filled, rounded, tools, expect, options)
-}
-
-/// Keep the made-face marks through the recut, heal cusps, check and publish atomically.
-fn finish_replay(
-    target: (&Body, u64),
-    filled: Body,
-    rounded: Vec<usize>,
-    tools: Vec<Body>,
-    expect: crate::body::Expect,
-    options: BlendOptions,
-) -> Result<Option<Vec<usize>>> {
-    let (body, seen) = target;
     with_body("round_past_opening", &filled, |_, b| {
         let faces = b.face_list().to_vec();
         for i in &rounded {

@@ -1409,24 +1409,39 @@ fn boss_on_disc() -> (Body, Vec<usize>) {
     (part, edges)
 }
 
-/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. From
-/// there they are refused naming 0.5 while they leave some of the wall standing.
+/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. Past
+/// that the two quarter rounds cross on the wall, and the body is the one at the wall's height:
+/// the top's round, then the foot's on the floor and on it ([`boss_rounded_top_then_foot`]).
+///
+/// At r 0.6, heights from the floor, the top's ball centre is at (9.4, 0.4) and the foot's at
+/// (9.4 + sqrt(1.4), 0.6), 1.2 apart: the two touch at height 0.5, on the top's round and past
+/// the 0.4 of wall it leaves. By discs the top takes off pi*1.524425 and the foot adds
+/// pi*1.395555 to the pi*3704 of the part: 11636.05. At r 0.99 the same body may be built, or
+/// the rounds refused naming 0.5.
 #[test]
-fn rounds_that_overlap_on_a_boss_wall_are_refused() {
+fn rounds_that_overlap_on_a_boss_wall_lie_one_on_the_other() {
     all_fixes();
     let (part, edges) = boss_on_disc();
     let c = part.copy().unwrap();
     blend(&c, Blend::Round, &edges, &[0.5], &[], Corners::Filled).unwrap();
     assert!(c.check(CheckLevel::All).unwrap().is_valid());
-    for r in [0.6, 0.99] {
-        let c = part.copy().unwrap();
-        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
-            Err(Error::TooLarge {
-                size,
-                why: Some(RoomReason::BandsOverlap),
-                ..
-            }) if (size - 0.5).abs() < 1e-9 => {}
-            other => panic!("{r}: {other:?}"),
+    assert!((boss_rounded_top_then_foot(0.6, 0.6) - 11_636.05).abs() < 0.01);
+    for picks in [[edges[0], edges[1]], [edges[1], edges[0]]] {
+        for r in [0.6, 0.99] {
+            let c = part.copy().unwrap();
+            match blend(&c, Blend::Round, &picks, &[r], &[], Corners::Filled) {
+                Ok(_) => {
+                    let (got, want) = (volume(&c), boss_rounded_top_then_foot(r, r));
+                    assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+                    assert!(rel(got, want) < 1e-7, "{r}: {got} {want}");
+                }
+                Err(Error::TooLarge {
+                    size,
+                    why: Some(RoomReason::BandsOverlap),
+                    ..
+                }) if r > 0.6 && (size - 0.5).abs() < 1e-9 => {}
+                other => panic!("{r}: {other:?}"),
+            }
         }
     }
 }
@@ -1459,6 +1474,97 @@ fn rounds_as_high_as_a_boss_wall_on_both_its_edges_close() {
             other => panic!("{r}: {other:?}"),
         }
     }
+}
+
+/// The volume of [`boss_on_disc`] with the boss's top edge rounded by `top`, then its foot by
+/// `foot`, whose ball touches the floor and the top's round (it is too high for the wall left,
+/// 1 - `top`, and the two contacts are on the round, not past it).
+///
+/// In the plane of the axis the top's ball centre is at (a, zc) = (10 - `top`, 1 - `top`), heights
+/// from the floor. The foot's is `foot` up and `top` + `foot` from it, so at
+/// q = a + sqrt((`top` + `foot`)^2 - (`foot` - zc)^2). The two circles touch at the height
+/// zt = zc + (`foot` - zc) `top` / (`top` + `foot`). By discs, with
+/// G(c, s, r, t) the integral of (c + s sqrt(r^2 - t^2))^2 from 0 to t:
+/// - the top's round takes off pi (10^2 `top` - G(a, 1, `top`, `top`));
+/// - the foot's adds pi times G(q, -1, `foot`, t) over its height, t from -`foot` to zt - `foot`,
+///   less the boss's own 10^2 zc and G(a, 1, `top`, zt - zc) there.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn boss_rounded_top_then_foot(top: f64, foot: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let g = |c: f64, s: f64, r: f64, t: f64| {
+        let chord = (r * r - t * t).max(0.0).sqrt();
+        c * c * t + s * c * (t * chord + r * r * det::asin(t / r)) + r * r * t - t * t * t / 3.0
+    };
+    let (a, zc) = (10.0 - top, 1.0 - top);
+    let reach = top + foot;
+    let q = a + (reach * reach - (foot - zc) * (foot - zc)).sqrt();
+    let zt = zc + (foot - zc) * top / reach;
+    let off = 100.0 * top - g(a, 1.0, top, top);
+    let added = g(q, -1.0, foot, zt - foot)
+        - g(q, -1.0, foot, -foot)
+        - 100.0 * zc
+        - g(a, 1.0, top, zt - zc);
+    pi * (4000.0 + 100.0 - 396.0 - off + added)
+}
+
+/// A boss 1 high with its top edge rounded, then its foot by more than the wall left between
+/// them: the foot's ball rolls on past the wall onto the top's round, a thin torus.
+#[test]
+fn a_boss_foot_round_rolls_onto_the_round_above_it() {
+    all_fixes();
+    for (top, foot) in [(0.8, 0.5), (0.6, 0.6), (0.6, 0.7)] {
+        let (part, edges) = boss_on_disc();
+        blend(
+            &part,
+            Blend::Round,
+            &edges[1..],
+            &[top],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let at = [edge_at(&part, [0.0, -10.0, 10.0])];
+        blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let (got, want) = (volume(&part), boss_rounded_top_then_foot(top, foot));
+        assert!(rel(got, want) < 1e-7, "{top} {foot}: {got} {want}");
+    }
+}
+
+/// [`boss_rounded_top_then_foot`] on a boss of radius 36.09 and height 1.946 on a plate 7.218
+/// thick of radius 81.1827, no bore: a ring 35 times its tube. The same sections give, with
+/// a = 36.09 - 0.7227 and zc = 1.946 - 0.7227, the volume 157533.690.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_wide_low_boss_foot_round_rolls_onto_the_round_above_it() {
+    all_fixes();
+    let (radius, height, top, foot) = (36.09, 1.946, 0.7227, 1.9);
+    let plate = make_cylinder([0.0; 3], 81.1827, 7.218).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 7.218], radius, height).unwrap();
+    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let at = [edge_at(&part, [0.0, -radius, 7.218 + height])];
+    blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
+    let at = [edge_at(&part, [0.0, -radius, 7.218])];
+    blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled).unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    let pi = std::f64::consts::PI;
+    let g = |c: f64, s: f64, r: f64, t: f64| {
+        let chord = (r * r - t * t).max(0.0).sqrt();
+        c * c * t + s * c * (t * chord + r * r * det::asin(t / r)) + r * r * t - t * t * t / 3.0
+    };
+    let (a, zc) = (radius - top, height - top);
+    let reach = top + foot;
+    let q = a + (reach * reach - (foot - zc) * (foot - zc)).sqrt();
+    let zt = zc + (foot - zc) * top / reach;
+    let off = radius * radius * top - g(a, 1.0, top, top);
+    let added = g(q, -1.0, foot, zt - foot)
+        - g(q, -1.0, foot, -foot)
+        - radius * radius * zc
+        - g(a, 1.0, top, zt - zc);
+    let want = pi * (81.1827 * 81.1827 * 7.218 + radius * radius * height - off + added);
+    assert!((want - 157_533.690).abs() < 1e-3, "{want}");
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
 
 /// SolidCraft #19967's block, 5 tall: a tangent chain (the wall x = 4.5 and the arc r 4.5 on to
@@ -1750,6 +1856,109 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     assert_eq!(corner_faces, 2);
 }
 
+/// Two rounds that meet where the edge turns by a fraction of a degree, just where the flat top runs
+/// on into the round (radius 2) of the bar's end: the side wall turns there, to run
+/// `rise` out or in over the last 2 (0.0035 is a tenth of a degree, 0.105 three). The two
+/// rounds are tangent to the top, and so to each other, where their shared edge starts, and two
+/// curves of their intersection cross at that point: the trace left along the top, and the round
+/// was refused ("failure to calculate intersection of two fillet surfaces"). Along the straight
+/// top the round takes `(1 - pi / 4) r^2` by the mm, and about that over the corner. Larger rounds at
+/// the larger turns reach the seam of the side's two walls further apart than the tolerance, and are
+/// refused for that.
+#[test]
+fn rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round() {
+    all_fixes();
+    let (all, small) = ([0.02, 0.1, 0.3, 1.0], [0.02, 0.1]);
+    for (rise, rounds) in [
+        (-0.035, &small[..]),
+        (-0.0105, &all[..]),
+        (0.0, &all[..]),
+        (0.0035, &all[..]),
+        (0.0105, &all[..]),
+        (0.035, &small[..]),
+        (0.105, &small[..1]),
+    ] {
+        let p = [
+            [-20.0, 0.0],
+            [-2.0, 0.0],
+            [0.0, rise],
+            [0.0, 15.0],
+            [-20.0, 15.0],
+        ];
+        let sides: Vec<Curve> = (0..5)
+            .map(|i| {
+                let ([ax, ay], [bx, by]) = (p[i], p[(i + 1) % 5]);
+                Curve::Line {
+                    start: [ax, ay, 0.0],
+                    end: [bx, by, 0.0],
+                }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let before = extrude(&sides, up, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let end = edge_at(&before, [0.0, 10.0, 8.0]);
+        blend(&before, Blend::Round, &[end], &[2.0], &[], Corners::Filled).unwrap();
+        for &r in rounds {
+            let what = format!("rise {rise}, round {r}");
+            let after = before.copy().unwrap();
+            let top = edge_at(&after, [-10.0, 0.0, 8.0]);
+            let chain = tangent_chain(&after, None, &[top], &[], 0.17).unwrap();
+            assert_eq!(chain.members.len(), 3, "{what}: the chain");
+            let radii = [r; 3];
+            blend(
+                &after,
+                Blend::Round,
+                &chain.members,
+                &radii,
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let within = |b: &Body, x: f64, length: f64| {
+                let slab = make_box([x, -2.0, 4.0], [length, 8.0, 5.0]).unwrap();
+                let b = b.copy().unwrap();
+                let part = boolean(b, slab, BooleanOp::Intersect);
+                part.unwrap().unwrap().volume(1e-12).unwrap()
+            };
+            let by_mm = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+            let taken = |x, length| within(&before, x, length) - within(&after, x, length);
+            let along = taken(-15.0, 10.0);
+            assert!(
+                (along - 10.0 * by_mm).abs() < 1e-7,
+                "{what}: {along} along the top"
+            );
+            let corner = taken(-2.25, 0.5);
+            let want = 0.5 * by_mm;
+            assert!(
+                (corner - want).abs() < 0.06 * want,
+                "{what}: {corner}, not about {want}"
+            );
+        }
+    }
+}
+
+/// While a caller only searches for a size that fits, a size is not tried one side first: the
+/// wall's height, which builds when it is asked for, is refused there as too large, at once.
+#[test]
+fn a_size_search_does_not_round_a_boss_wall_one_side_first() {
+    all_fixes();
+    let (part, edges) = boss_on_disc();
+    for r in [0.6, 1.0] {
+        let c = part.copy().unwrap();
+        let _ = attempts::take_jsonl();
+        let refused = with_estimated_sizes(|| {
+            blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap_err()
+        });
+        let log = attempts::take_jsonl();
+        assert!(
+            matches!(refused, Error::TooLarge { .. }),
+            "{r}: {refused:?}"
+        );
+        assert!(!log.contains("_first_in_turns"), "{r}");
+    }
+}
+
 /// Bar 90 x 9 x 10, with the X-axis ring spanning x = 50..62.
 /// Work in the ring's YZ section, with its centre translated to (0, 0).
 /// Its outer circle has R = 25, the bar top is z = 5, its near side y = 23.5.
@@ -1859,14 +2068,15 @@ fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
     }
 }
 
-/// The ring's foot and the bar's edge again, with a 3 mm hole through the bar at (10, 4) that the
-/// 3 mm round of the edge runs across: the foot first, then the edge with the hole filled and cut
-/// again. The hole takes pi*1.5^2*10, less what the round has already taken there: chord
-/// 2*sqrt(1.5^2-(y-4)^2) times the height 3-sqrt(9-(3-y)^2) over y = 2.5..3.
+/// The ring's foot and the bar's edge again, with a 3 mm hole through the bar at (10, 4). A round
+/// of the edge wider than 2.5 runs across it, and the two were refused together (a contact line
+/// leaves the face it rolls on) where one after the other built. The hole takes pi*1.5^2*10, less
+/// what the round has already taken there: chord 2*sqrt(1.5^2-(y-4)^2) times the height
+/// r-sqrt(r^2-(r-y)^2) over y = 2.5..r.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
     all_fixes();
-    let pi = std::f64::consts::PI;
     let hole = built(|k| create_cylinder(k, Vec3::new(10.0, 4.0, -8.0), 1.5, 16.0));
     let part = boolean(bar_with_near_ring_foot(), hole, BooleanOp::Subtract)
         .unwrap()
@@ -1876,24 +2086,28 @@ fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
         edge_at(&part, [25.0, 0.0, 5.0]),
         edge_at(&part, [56.0, a, 5.0]),
     ];
-    let (base, cove, removed) = near_ring_round_volumes(3.0);
-    // y = 2.5 + t^2 takes the square root's end out of the integral; Simpson's rule in t
-    let (n, end) = (4096, 0.5_f64.sqrt());
-    let step = end / f64::from(n);
-    let shared = |t: f64| {
-        let u = t * t;
-        4.0 * u * (3.0 - u).sqrt() * (3.0 - (9.0 - (0.5 - u) * (0.5 - u)).sqrt())
-    };
-    let inner: f64 = (1..n)
-        .map(|i| if i % 2 == 0 { 2.0 } else { 4.0 } * shared(f64::from(i) * step))
-        .sum();
-    let shared = (shared(0.0) + inner + shared(end)) * step / 3.0;
-    let want = base + cove - removed - pi * 2.25 * 10.0 + shared;
-    for edges in [picks, [picks[1], picks[0]]] {
-        let out = part.copy().unwrap();
-        blend(&out, Blend::Round, &edges, &[3.0], &[], Corners::Filled).unwrap();
-        let got = volume(&out);
-        assert!(rel(got, want) < 1e-6, "{got} (want {want})");
+    for r in [2.4, 2.6, 3.0, 3.5] {
+        let (base, cove, removed) = near_ring_round_volumes(r);
+        // y = 2.5 + t^2 takes the square root's end out of the integral; Simpson's rule in t
+        let (n, end) = (4096, (r - 2.5).max(0.0).sqrt());
+        let step = end / f64::from(n);
+        let shared = |t: f64| {
+            let u = t * t;
+            let left = r - 2.5 - u;
+            4.0 * u * (3.0 - u).sqrt() * (r - (r * r - left * left).sqrt())
+        };
+        let inner: f64 = (1..n)
+            .map(|i| if i % 2 == 0 { 2.0 } else { 4.0 } * shared(f64::from(i) * step))
+            .sum();
+        let shared = (shared(0.0) + inner + shared(end)) * step / 3.0;
+        let want = base + cove - removed - std::f64::consts::PI * 22.5 + shared;
+        for edges in [picks, [picks[1], picks[0]]] {
+            let out = part.copy().unwrap();
+            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert!(out.check(CheckLevel::All).unwrap().is_valid(), "r={r}");
+            let got = volume(&out);
+            assert!(rel(got, want) < 1e-7, "r={r}: {got} (want {want})");
+        }
     }
 }
 

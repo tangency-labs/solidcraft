@@ -1034,6 +1034,10 @@ pub struct KeptRound {
     pub radius: f64,
     /// A point of its axis.
     pub centre: V3,
+    /// It runs along an arc about its supports' common axis (the circle class), not a line:
+    /// the class reads each support's quadric and the ball's offset from it where the ball
+    /// touches it (`centre` dropped onto the support), not at the middle of its box.
+    pub arc: bool,
 }
 
 /// A corner face of a body built from [`corner_face`], for [`keep_definitions`]: the face, its
@@ -1049,7 +1053,8 @@ pub struct KeptCorner {
 }
 
 /// Each round's and corner's face of `b` given the definition the fillet sessions give theirs:
-/// a round, the exact round of the line class on its two planes (#2485); a corner, the ball's
+/// a round, the exact round of the line class on its two planes, or of the circle class on
+/// its plane and its cylinder (#2485); a corner, the ball's
 /// corner on its sphere bounded by its loop's curves (#2357); each certified on its face's net,
 /// as the sessions certify theirs.
 ///
@@ -1077,7 +1082,22 @@ pub fn keep_definitions(
         for ((&f, uv), offset) in round.supports.iter().zip(&mut uv).zip(&mut offsets) {
             let face = b.face(f)?;
             let surface = face.surface.as_ref().ok_or_else(missing)?;
-            *uv = face.uv_domain.evaluate(0.5, 0.5);
+            *uv = if round.arc {
+                // where the ball touches it: a curved support's offset from the ball's centre
+                // is the radius there only
+                let drop = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+                    k,
+                    centre,
+                    &face.uv_domain,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )?;
+                if !drop.success {
+                    return Err(missing());
+                }
+                drop.result_uv
+            } else {
+                face.uv_domain.evaluate(0.5, 0.5)
+            };
             let at = surface.evaluate_point(k, *uv)?;
             let normal = surface.evaluate_normal(k, *uv, KnotSide::Left, KnotSide::Left)?;
             *offset = (centre - at).dot(normal);
@@ -1094,8 +1114,36 @@ pub fn keep_definitions(
             ball_on_collapsed: false,
             radii_can_change: false,
         };
-        let definition =
-            ExactRound::create(k, ExactClass::Line, [s0, s1], round.radius, None, inputs)?;
+        let class = if round.arc {
+            ExactClass::Circle
+        } else {
+            ExactClass::Line
+        };
+        let definition = ExactRound::create(k, class, [s0, s1], round.radius, None, inputs)?;
+        let surface = b
+            .face_mut(round.face)?
+            .surface
+            .as_mut()
+            .ok_or_else(missing)?;
+        // a round along an arc held as its torus is held as the fillet sessions hold the
+        // circle class's rounds: the surface of revolution its net is (the section turned about
+        // the axis, the same net and parameters), which its record keeps with its definition
+        if round.arc
+            && matches!(
+                surface.kind(),
+                crate::surface::surface::SurfaceKind::Torus(_)
+            )
+        {
+            let form = crate::blend::fillet_section::station::as_b_spline(k, surface)?
+                .ok_or_else(missing)?
+                .into_owned();
+            let mut revolution =
+                crate::surface::implicit::AnalyticSupport::derive_revolution(k, &form)?;
+            // the face owns it as it owned the torus, at the face's tolerance
+            revolution.set_owner(surface.set_owner(None));
+            *surface = revolution;
+            b.sync_face_surface_tolerance(round.face)?;
+        }
         let surface = b
             .face_mut(round.face)?
             .surface
@@ -1345,20 +1393,14 @@ pub fn plane_loops_hold(
     // nesting: the loop of the largest area is the outer, every other one lies inside it
     let loops = edges.iter().map(|e| e.r#loop).max().map_or(0, |m| m + 1);
     if loops > 1 {
-        // known only by its box
-        let plain = |e: &PlaneEdge<'_>| is_plain_conic(e.curve, e.nurbs);
         let polys: Vec<Vec<[f64; 2]>> = (0..loops)
             .map(|li| {
                 edges
                     .iter()
                     .zip(&pieces)
                     .filter(|(e, _)| e.r#loop == li)
-                    .flat_map(|(e, p)| match p {
+                    .flat_map(|(_, p)| match p {
                         Piece::Path(x) => x.clone(),
-                        // a whole circle is one edge: its box's diagonal alone has no area
-                        Piece::Box(lo, hi) if plain(e) => {
-                            vec![*lo, [hi[0], lo[1]], *hi, [lo[0], hi[1]]]
-                        }
                         Piece::Box(lo, hi) => vec![*lo, *hi],
                     })
                     .collect()
@@ -1375,13 +1417,6 @@ pub fn plane_loops_hold(
             .iter()
             .enumerate()
             .max_by(|a, b| area(a.1).total_cmp(&area(b.1)))?;
-        // on a face with such a curve, only an outer loop followed all the way says what lies
-        // inside it: a box holds its curve, not the region the curve bounds
-        let boxed =
-            |(e, p): (&PlaneEdge<'_>, &Piece)| e.r#loop == outer && matches!(p, Piece::Box(..));
-        if edges.iter().any(plain) && edges.iter().zip(&pieces).any(boxed) {
-            return None;
-        }
         for (li, p) in polys.iter().enumerate() {
             if li != outer && !p.iter().all(|x| inside_polygon(*x, ring)) {
                 return Some(false);
@@ -1492,14 +1527,10 @@ pub fn margin(radius: f64, tolerance: f64) -> f64 {
 }
 
 /// Points whose box holds an edge on `curve` over `interval`: a line's ends, a NURBS form's or
-/// a spline's control points, or the enclosing corners of a circle or ellipse in its own
-/// frame. The conic's whole curve is enclosed even when `interval` trims it to an arc.
-/// `None` for another curve.
+/// a spline's control points. `None` for another curve.
 #[must_use]
 pub fn curve_points(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<Vec<V3>> {
     match nurbs.unwrap_or(curve) {
-        Curve::Circle { frame, radius } => conic_corners(frame, [*radius; 2]),
-        Curve::Ellipse { frame, radii } => conic_corners(frame, *radii),
         Curve::Line { start, end } => {
             let dir = sub(*end, *start);
             Some(
@@ -1518,24 +1549,6 @@ pub fn curve_points(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) ->
     }
 }
 
-/// cos(t) and sin(t) both lie in [-1, 1], so the conic lies in this rectangle's
-/// convex hull. Affine projection into any plane preserves that enclosure.
-fn conic_corners(frame: &Frame, radii: [f64; 2]) -> Option<Vec<V3>> {
-    let x = scale(frame.x_axis, radii[0]);
-    let y = scale(frame.y_axis, radii[1]);
-    let points = vec![
-        add(frame.origin, add(x, y)),
-        add(frame.origin, sub(x, y)),
-        sub(frame.origin, add(x, y)),
-        add(frame.origin, sub(y, x)),
-    ];
-    points
-        .iter()
-        .flatten()
-        .all(|v| v.is_finite())
-        .then_some(points)
-}
-
 /// Points whose box holds a face's surface: its NURBS form's control net (the whole surface),
 /// or a spline surface's own. `None` for another surface (a plane's box is its edges').
 #[must_use]
@@ -1551,39 +1564,13 @@ pub fn surface_points(surface: &Surface, nurbs: Option<&Surface>) -> Option<Vec<
     }
 }
 
-/// The points to add to those of a face's edges so that their box holds the face: none on a
-/// cylinder, the apex on a cone. Every point of such a face lies on a stretch of a straight
-/// line of its surface that ends on the face's edges, or at the apex, so the edges' and the
-/// apex's convex hull holds the face. `None` for another surface.
-#[must_use]
-pub fn ruled_points(surface: &Surface) -> Option<Vec<V3>> {
-    match surface {
-        Surface::Cylinder { .. } => Some(Vec::new()),
-        Surface::Cone {
-            frame,
-            radius_at_origin,
-            half_angle,
-        } => {
-            let axis = cross(frame.x_axis, frame.y_axis);
-            let to_apex = -radius_at_origin / det::tan(*half_angle);
-            let apex = add(frame.origin, scale(axis, to_apex));
-            apex.iter().all(|x| x.is_finite()).then(|| vec![apex])
-        }
-        _ => None,
-    }
-}
-
-/// Whether `curve` is a circle or an ellipse with no rational form.
-#[must_use]
-pub fn is_plain_conic(curve: &Curve, nurbs: Option<&Curve>) -> bool {
-    nurbs.is_none() && matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. })
-}
-
 /// Whether `surface` is a plane.
 #[must_use]
 pub fn is_plane(surface: &Surface) -> bool {
     Plane::of(surface).is_some()
 }
+
+pub mod chain;
 
 #[cfg(test)]
 mod tests;
