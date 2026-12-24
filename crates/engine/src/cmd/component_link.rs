@@ -4142,7 +4142,7 @@ fn inherit_faces(
             if let Some(face_name) = &old.name {
                 let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_look(body, *i, face_name)).collect();
                 if solidcraft_doc::naming::is_split_piece_match(body, face_name, &named) {
-                    blocked.extend(named);
+                    blocked.extend(solidcraft_doc::appearance::seam_connected_split_pieces(body, face_name, &named));
                 } else {
                     blocked.extend(solidcraft_doc::naming::faces_with_stem(body, face_name));
                 }

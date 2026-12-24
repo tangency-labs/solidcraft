@@ -11523,3 +11523,26 @@ fn a_combine_join_of_a_shown_tool_into_a_hidden_target_shows_the_result() {
     run(&mut s, "solid.combine", json!({"target": "bottom_plate", "tools": ["post"], "operation": "join"}));
     assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), true), ("top_plate".to_string(), false)]);
 }
+
+/// Regression for #34786 review: a cylinder (r = 4, h = 11.5) split in half along Y and painted
+/// red on the seam-crossing half in 0.70.0 saved only one of its two seam pieces
+/// (`F1:side#[F3:split:left]#2`). Opening it must colour the whole painted half across the
+/// cylinder's own seam (`pi * 4 * 11.5 = 144.513 mm^2`, both seam pieces) and leave the other
+/// half across the split lines unpainted.
+#[test]
+fn a_split_cylinder_painted_in_0_70_0_opens_with_whole_half_coloured() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-cylinder-seam-appearance-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let state = s.model.state();
+    let body = state.body("B").expect("body B");
+    let colors = s.doc.face_colors(body);
+    let red = solidcraft_doc::appearance::Look::custom([255, 0, 0], 1.0);
+    let red_faces: Vec<usize> = colors.iter().filter(|(_, look)| look == &red).map(|(i, _)| *i).collect();
+    assert_eq!(red_faces.len(), 2, "both seam pieces of the painted half must be red: {colors:?}");
+    let face_infos = body.body.faces(0.05).unwrap();
+    let red_area: f64 = red_faces.iter().map(|idx| face_infos.iter().find(|f| f.index == *idx).expect("face info").area).sum();
+    let half_area = std::f64::consts::PI * 4.0 * 11.5;
+    assert!((red_area - half_area).abs() < 1e-3, "expected full painted half area {half_area:.6} mm^2, got {red_area:.6} mm^2");
+    assert_eq!(colors.len(), 2, "other half across the split lines must stay unpainted: {colors:?}");
+}
