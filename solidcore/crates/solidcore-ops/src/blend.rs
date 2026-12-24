@@ -5920,13 +5920,16 @@ fn blend_routes(
         // round step's top edge and its foot) have no free ends to cross past, so
         // [`crossing_in_turns`] never takes them: the outside round first, then the foot's on
         // it, as a straight step's build. An outside round that reaches past the end of an
-        // inside one beside it (no edge for one of its rails): the inside round first.
+        // inside one beside it (no edge for one of its rails): the inside round first. With an
+        // opening beside them too, the refusal is of the rail that leaves its face there: the
+        // inside round first again, each turn with the routes a round asked alone has, which
+        // take it across the opening.
         Err(refused)
             if ((unmapped_edge.get() && matches!(refused, Error::BlendFailed { .. }))
                 || matches!(
                     refused,
                     Error::TooLarge {
-                        why: Some(RoomReason::BandsOverlap),
+                        why: Some(RoomReason::BandsOverlap | RoomReason::RailLeavesFace),
                         ..
                     }
                 ))
@@ -5948,7 +5951,9 @@ fn blend_routes(
                 edge_turns,
                 split,
             };
-            let (name, sides) = if matches!(refused, Error::TooLarge { .. }) {
+            let refused_for = |reason: RoomReason| matches!(&refused, Error::TooLarge { why: Some(why), .. } if *why == reason);
+            let alone = refused_for(RoomReason::RailLeavesFace);
+            let (name, sides) = if refused_for(RoomReason::BandsOverlap) {
                 (
                     "ops.blend.convex_first_in_turns",
                     [Side::Convex, Side::Concave],
@@ -5959,7 +5964,9 @@ fn blend_routes(
                     [Side::Concave, Side::Convex],
                 )
             };
-            match crate::attempts::run_opt(name, || sides_in_turns(body, asked, options, sides)) {
+            match crate::attempts::run_opt(name, || {
+                sides_in_turns(body, asked, options, sides, alone)
+            }) {
                 Ok(Some(made)) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     Err(e)
@@ -6215,12 +6222,14 @@ enum Side {
 /// map), outside edges first where the two overlap on the wall between them.
 /// A tangent chain or a shared vertex must never be split between those turns. `None`, `body`
 /// untouched, where the picks are all of one side, a turn is refused, or the turns leave some
-/// of a picked edge sharp ([`left_sharp`]).
+/// of a picked edge sharp ([`left_sharp`]). `alone`: each turn builds as a round asked alone does
+/// ([`Turned::alone`]).
 fn sides_in_turns(
     body: &Body,
     asked: Asked<'_>,
     options: BlendOptions,
     sides: [Side; 2],
+    alone: bool,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -6284,7 +6293,7 @@ fn sides_in_turns(
         strips: 0,
         measured: false,
         tag: SIDE_PICKED_ID,
-        alone: false,
+        alone,
     };
     let Some((out, made, seen)) = in_turns(body, turned, &[0, 1])? else {
         return Ok(None);
