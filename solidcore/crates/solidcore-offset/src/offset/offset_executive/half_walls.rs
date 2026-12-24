@@ -28,6 +28,7 @@ use std::collections::BTreeSet;
 use super::cavity::{points_along_rounds, solid_where_hollow};
 use super::consumed::{faces_on_planes, match_plane, plane, Plane};
 use super::p2::{faces_meeting_across, local_operation_simple, ShellOptions};
+use super::step_gaps::LoopGaps;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
@@ -150,8 +151,19 @@ fn cavity_moving(
     let Some(open) = faces_on_planes(&copy, openings)? else {
         return Ok(None);
     };
-    let mut made =
-        super::isolated::whole_private_cavity(kernel, &mut copy, options, &open, false, true)?;
+    // (the caller measures every wall of the shell)
+    kernel.open_ahead.keep(true);
+    let made = super::isolated::whole_private_cavity(
+        kernel,
+        &mut copy,
+        options,
+        &open,
+        false,
+        LoopGaps::default(),
+        true,
+    );
+    kernel.open_ahead.keep(false);
+    let mut made = made?;
     let solid =
         bp1::num_faces(&made) > 0 && crate::query::api_queries::brep_is_manifold_solid(&made)?;
     if !solid || touches(kernel, &mut made, &insets, hair)? {

@@ -264,8 +264,9 @@ fn on_one_of(
 /// behind them, or with the body's face on the region's side.
 ///
 /// `cache` is the body's point-solve cache; the body's editing is disabled for the
-/// solves (`SmTemporaryChangeValue`) and restored after. A body's face in `open`, one the
-/// shell leaves open, is not counted ahead.
+/// solves (`SmTemporaryChangeValue`) and restored after. Where the kernel keeps such regions
+/// ([`Kernel::open_ahead`]), a body's face in `open`, one the shell leaves open, is not counted
+/// ahead; a region kept for that is noted there.
 ///
 /// # Errors
 ///
@@ -284,12 +285,18 @@ pub(super) fn is_cavity_region(
     body.set_editing_enabled(false);
     let status = count_behind_ahead(kernel, body, cache, result, region, wall, open);
     body.set_editing_enabled(previous);
-    let (behind, ahead) = status?;
-    Ok(behind > 0 && ahead == 0)
+    let (behind, ahead, open_ahead) = status?;
+    // (not the fork's, solidcraft#36836) a face the shell leaves open has no wall: the cavity
+    // runs up to it, so it can lie the wall ahead of the cavity's floor
+    let cavity = behind > 0 && ahead == 0 && (open_ahead == 0 || kernel.open_ahead.kept());
+    if cavity && open_ahead > 0 {
+        kernel.open_ahead.note();
+    }
+    Ok(cavity)
 }
 
 /// The counts of the region's faces with the body's face `wall` behind them and ahead
-/// of them (`lBehind`, `lAhead`).
+/// of them (`lBehind`, `lAhead`), those with only one of `open` ahead apart.
 fn count_behind_ahead(
     kernel: &Kernel,
     body: &mut Brep,
@@ -298,10 +305,11 @@ fn count_behind_ahead(
     region: RegionId,
     wall: f64,
     open: &[FaceId],
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, usize)> {
     let hit = 10.0 * body.tolerance();
     let mut behind = 0_usize;
     let mut ahead = 0_usize;
+    let mut open_ahead = 0_usize;
     let shells = result.region(region)?.get_shells(None, |_, _| Ok(false))?;
     for shell in shells {
         let faceuses = result.shell(shell)?.get_faceuses()?;
@@ -357,19 +365,18 @@ fn count_behind_ahead(
             }
             let is_behind = on_body(kernel, body, cache, point - normal * wall, hit)?;
             let ahead_at = point + normal * wall;
-            // (not the fork's, solidcraft#36836) a face the shell leaves open has no wall: the
-            // cavity runs up to it, so it can lie the wall ahead of the cavity's floor
-            let is_ahead = on_body(kernel, body, cache, ahead_at, hit)?
-                && !on_one_of(kernel, body, open, ahead_at, hit)?;
+            let is_ahead = on_body(kernel, body, cache, ahead_at, hit)?;
             if is_behind {
                 behind += 1;
             }
-            if is_ahead {
+            if is_ahead && on_one_of(kernel, body, open, ahead_at, hit)? {
+                open_ahead += 1;
+            } else if is_ahead {
                 ahead += 1;
             }
         }
     }
-    Ok((behind, ahead))
+    Ok((behind, ahead, open_ahead))
 }
 
 /// (not upstream, solidcraft#32440) The grid each wall gives points from in

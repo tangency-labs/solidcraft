@@ -127,3 +127,22 @@ fn a_shell_keeps_the_thin_hollow_beside_a_round() {
         assert!((got - 4994.4527).abs() < 1e-3, "{got}");
     }
 }
+
+/// A 29 x 24 x 14 block with a slot of 24 x 6 x 4 and a closed hollow of 1 x 1 x 1 that touches it at
+/// one corner, twice the wall under the open top, shelled by 2. The hollow of the shell came to 1 from
+/// the closed one instead of 2: 5087 left. The shell is right or refused.
+///
+/// By hand: the body is 9744 - 576 - 1 = 9167. The hollow is 25 * 20 * 12 = 6000, less the slot moved
+/// out by the wall, 24 * 10 * 8 = 1920, and what the closed one moved out, 5 * 5 * 5, has outside
+/// that, 125 - 4 * 4 * 4 = 61: 4019.
+#[test]
+fn a_shell_keeps_the_whole_wall_round_a_small_hollow_at_a_slots_corner() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 29, "width": 24, "height": 14}));
+    run(&mut s, "solid.box", json!({"corner": [24, 7, 9], "length": 1, "width": 1, "height": 1, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-1, 8, 5], "length": 25, "width": 6, "height": 4, "operation": "cut"}));
+    if s.execute("solid.shell", &json!({"faces": [[12, 19, 14]], "thickness": 2})).is_ok() {
+        let got = volume(&mut s);
+        assert!((got - 5148.0).abs() < 1e-6, "{got}");
+    }
+}

@@ -32,7 +32,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::offset::offset_executive::reach::smooth_openings;
-use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
+use crate::query::api_queries::{
+    face_bounding_box, face_classify_uv, face_closest_point_in_shape, face_normal_at_point,
+};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
     face_distance_lower_bound, measurable, plane_distance_lower_bound,
@@ -956,7 +958,9 @@ pub(crate) fn walls_stand(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId]
 /// (not upstream, solidcraft#36836) Whether every face of the hollow of the inward shell `made` of
 /// the solid `b` is the inset of one face of `b` that is not `open`: all of it lies `wall` from
 /// that face's surface. A hollow whose narrow edge is cut off ends there in a face that is no
-/// inset, farther than the wall from the body, which [`wall_kept`] does not ask about.
+/// inset, farther than the wall from the body, which [`wall_kept`] does not ask about. One can end
+/// in a face the wall from a face's surface on its other side, which is no inset either: the wall
+/// has to lie behind the hollow's face.
 ///
 /// The surface is taken past the face, as the hollow's sharp corners reach past it
 /// ([`distance_to_surface`]). Tested at a point inside each face and along its edges, to the
@@ -1000,18 +1004,30 @@ pub(crate) fn hollow_of_insets(
         for e in face_edges(made, f)? {
             within = within.max(on + edge::tolerance(made, e)?);
         }
-        let mut points = vec![inside];
-        points.extend(edge_points(k, made, f)?);
+        let Some(out) = outer_faceuse(made, f)? else {
+            return Ok(false);
+        };
+        let normal = match face_normal_at_point(k, &mut probe, f, inside, within, out) {
+            Ok(n) => n,
+            Err(e) if e.is_operation_failure() => None,
+            Err(e) => return Err(e),
+        };
+        let Some(normal) = normal else {
+            return Ok(false);
+        };
+        // (each point, and how far it is from the surface: the first lies on it)
+        let mut points = vec![(inside - normal.value * wall, 0.0), (inside, wall)];
+        points.extend(edge_points(k, made, f)?.into_iter().map(|p| (p, wall)));
         let mut inset = false;
         for &w in &walls {
             let mut holds = true;
-            for &p in &points {
+            for &(p, asked) in &points {
                 let far = match distance_to_surface(k, b, w, p) {
                     Ok(d) => d,
                     Err(e) if e.is_operation_failure() => f64::INFINITY,
                     Err(e) => return Err(e),
                 };
-                let off = (far - wall).abs();
+                let off = (far - asked).abs();
                 if off.is_nan() || off > within {
                     holds = false;
                     break;
