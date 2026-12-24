@@ -1042,29 +1042,49 @@ impl Document {
         if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
             return Err(not_straight());
         }
-        let ends = b.body.topology().edge_vertices(edge).ok_or_else(not_straight)?;
+        self.placed_ends(b, edge, path)?.ok_or_else(not_straight)
+    }
+
+    /// The two ends of the edge `pick` names, straight or curved, exactly and in the design's frame,
+    /// in the order [`Document::edge_corner_edges`] counts them. A closed edge's are one point.
+    pub fn edge_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<[Vec3; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick)?;
+        let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
+        self.placed_ends(b, edge, path)?.ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` has no ends", b.name)))
+    }
+
+    /// The points of the two vertices of edge `edge` of `b`, placed through `path`; `None` without them.
+    fn placed_ends(&self, b: &ModelBody, edge: usize, path: &[u64]) -> Result<Option<[Vec3; 2]>> {
         let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
-        let [Some(start), Some(end)] = ends.map(vertex) else { return Err(not_straight()) };
+        let Some([Some(start), Some(end)]) = b.body.topology().edge_vertices(edge).map(|ends| ends.map(vertex)) else { return Ok(None) };
         let frame = self.body_frame_at(b, path)?;
-        Ok([apply_point(&frame, start), apply_point(&frame, end)])
+        Ok(Some([apply_point(&frame, start), apply_point(&frame, end)]))
     }
 
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
-    /// on that body even when another body touches the same point (#25108).
-    pub fn edge_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<Vec<usize>> {
+    /// on that body even when another body touches the same point (#25108). `ends` are the ends
+    /// (0 its start, 1 its end) to try, in order.
+    pub fn edge_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64], ends: &[usize]) -> Result<Vec<usize>> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
         let (body_name, candidates) = {
             let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
             let topology = b.body.topology();
-            let ends = topology.edge_vertices(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?;
-            if ends[0] == ends[1] {
+            let vertices = topology.edge_vertices(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?;
+            if vertices[0] == vertices[1] {
                 return Err(DocError::Invalid(format!("edge {edge} of `{}` is closed and has no ends", b.name)));
             }
             let named = BodyEdges::new(b);
-            let candidates: [Vec<usize>; 2] = ends.map(|v| {
-                (0..topology.edge_count()).filter(|&i| topology.edge_vertices(i).is_some_and(|e| e.contains(&v)) && named.name(i).is_some()).collect()
-            });
+            let candidates: Vec<Vec<usize>> = ends
+                .iter()
+                .filter_map(|&end| vertices.get(end))
+                .map(|v| {
+                    (0..topology.edge_count())
+                        .filter(|&i| topology.edge_vertices(i).is_some_and(|e| e.contains(v)) && named.name(i).is_some())
+                        .collect()
+                })
+                .collect();
             (b.name.clone(), candidates)
         };
         let mut last_err = DocError::Invalid(format!("edge {edge} of `{body_name}` has no corner uniquely named by its edges"));
@@ -1543,6 +1563,14 @@ impl Document {
     /// dimension lost.
     pub fn finds_one(&self, model: &Model, reference: Reference<'_>) -> bool {
         Lookup::new(self, model).finds_one(reference)
+    }
+
+    /// Whether `reference` names, on `model`, the wall or a rim of one whole round hole or boss:
+    /// the faces a face's name finds are all walls of one, or the edges an edge's name finds are all
+    /// pieces of its rims ([`Lookup::whole_round`]). Its axis is then a derived feature of size a
+    /// frame can control (#35507). Else the status that says why not.
+    pub fn whole_round(&self, model: &Model, reference: Reference<'_>) -> std::result::Result<(), Status> {
+        Lookup::new(self, model).whole_round(reference)
     }
 
     /// Whether every reference `point` depends on still finds the one thing it names on `model`.
@@ -2625,6 +2653,64 @@ impl<'a> Lookup<'a> {
                 let body = self.body(&face.body, face.origin_feature, &face.path).ok().and_then(|(i, _)| self.state.bodies.get(i));
                 body.is_some_and(|b| faces_named(b, &face.name).0.len() == 1)
             }
+        }
+    }
+
+    /// [`Document::whole_round`]: the faces or edges `reference` finds, on its body, are walls of one
+    /// whole round hole or boss, or pieces of its rims, as the kernel finds them
+    /// ([`solidcraft_kernel::like_features`]: cylinder faces joined along edges and bounded only by
+    /// circles square to their axis at two levels, read from the body's exact surfaces and curves).
+    /// A half cylinder, a slot's end, a fillet, a cone, a sphere and a circle no such wall ends on
+    /// are none; nor is a wall the kernel holds only as a spline, or a mesh body. The edges are the
+    /// ones the name finds, never the lines drawn for them. A name that finds walls or rims of more
+    /// than one hole or boss is ambiguous, with them as its candidates.
+    pub(super) fn whole_round(&mut self, reference: Reference<'_>) -> std::result::Result<(), Status> {
+        let (i, picked, what) = match reference {
+            Reference::Face(face) => {
+                let (i, _) = self.body(&face.body, face.origin_feature, &face.path)?;
+                let b = self.state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let (found, _) = faces_named(b, &face.name);
+                if found.is_empty() {
+                    return Err(self.lost_face(i, &face.name));
+                }
+                (i, found, format!("face `{}` isn't the wall of a whole round hole or boss", face.name))
+            }
+            Reference::Edge(edge) => {
+                // From the name alone: the body's edges it finds, not the lines drawn for them.
+                let (i, _) = self.body(&edge.body, edge.origin_feature, &edge.path)?;
+                let pieces = match self.names(i)?.matching(&edge.name) {
+                    Some(EdgeMatch::Edge(e)) => vec![e],
+                    Some(EdgeMatch::Pieces(pieces)) => pieces,
+                    None => return Err(self.lost_edge(i, &edge.name)),
+                };
+                if pieces.is_empty() {
+                    return Err(self.lost_edge(i, &edge.name));
+                }
+                (i, pieces, format!("edge `{}` isn't a rim of a whole round hole or boss", edge.name))
+            }
+            Reference::Point(_) => return Err(Status::Unmeasurable("a point is no round hole or boss".into())),
+        };
+        let b = self.state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let features = solidcraft_kernel::like_features(&b.body).map_err(|e| Status::Unmeasurable(format!("{what}: {e}")))?;
+        let face = matches!(reference, Reference::Face(_));
+        let of = |f: &solidcraft_kernel::RoundFeature| if face { f.faces.clone() } else { f.rims.clone() };
+        let held: Vec<Vec<usize>> = features.iter().flatten().map(of).collect();
+        if held.iter().any(|of| picked.iter().all(|p| of.contains(p))) {
+            Ok(())
+        } else if held.iter().filter(|of| picked.iter().any(|p| of.contains(p))).count() > 1
+            && picked.iter().all(|p| held.iter().any(|of| of.contains(p)))
+        {
+            // A name that finds walls or rims of more than one: which it means is for the pick to say.
+            let body = match reference {
+                Reference::Face(face) => face.body.clone(),
+                Reference::Edge(edge) => edge.body.clone(),
+                Reference::Point(_) => String::new(),
+            };
+            let candidate =
+                |index: usize| if face { Candidate::Face { body: body.clone(), index } } else { Candidate::Edge { body: body.clone(), index } };
+            Err(Status::Ambiguous(picked.iter().take(MAX_CANDIDATES).map(|p| candidate(*p)).collect()))
+        } else {
+            Err(Status::Unmeasurable(format!("{what} (a full turn of a cylinder between two circles square to its axis): give its size dimension")))
         }
     }
 

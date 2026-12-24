@@ -1076,8 +1076,8 @@ fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result:
 /// within those `t` mm exactly when that volume shares volume with it, or comes closer than the
 /// clearance. That grows with `t`, so the first contact is found by halving `t` until the last
 /// clear length and the first one in contact are `tolerance` apart; the stop is the clear one.
-/// Where the kernel cannot join that volume into one solid (a ring on its edge moved a little),
-/// its parts are tested one by one ([`solidcraft_kernel::swept_parts`]): together they are the same.
+/// Where the kernel does not join that volume directly ([`solidcraft_kernel::swept_volume_direct`];
+/// a ring on its edge moved a little), its parts are tested one by one ([`solidcraft_kernel::swept_parts`]): together they are the same.
 /// No part is passed through, however thin, and no contact is missed between samples.
 ///
 /// Where it starts, a pair that overlaps is left out (a plug partly in its socket is pushed on);
@@ -1207,7 +1207,7 @@ pub(super) fn seat(
             let (Some(slot), Some(apart)) = (swept.get_mut(f.moving), apart.get_mut(f.moving)) else { continue };
             if slot.is_none() {
                 let refused = |e| bad(cmd, format!("{} could not be swept along the move to find where it stops: {e}", a.name));
-                let joined = if *apart { None } else { Some(solidcraft_kernel::swept_volume(&a.body, &motion)) };
+                let joined = if *apart { None } else { Some(solidcraft_kernel::swept_volume_direct(&a.body, &motion)) };
                 let parts = match joined {
                     Some(Ok(volume)) => vec![volume],
                     Some(Err(_)) if cancelled() => return Err(bad(cmd, "cancelled")),
