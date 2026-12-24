@@ -164,6 +164,9 @@ pub struct RunOut {
     /// The picks this one prism carries, along x × y from the origin. Stopped
     /// short of either end it would leave part of a pick sharp.
     picks: [f64; 2],
+    /// The picks on the edge's line that this prism can run on through, its own among them, along
+    /// x × y from the origin: no unpicked edge lies between them ([`bound_run`]).
+    run: [f64; 2],
     /// Whether a preceding pick can carry the same section through to this edge.
     pub shared: bool,
     /// A point within the section at the edge's middle, halfway from the edge to the blend's
@@ -584,11 +587,11 @@ impl RunOut {
             .collect()
     }
 
-    /// The faces of `b` at the vertices on the edge's line from the first picked end to the last,
-    /// the edge's own two among them.
+    /// The faces of `b` at the vertices on the edge's line from the first picked end the fill can
+    /// run through to the last, the edge's own two among them.
     fn faces_at_ends(&self, b: &Brep) -> Result<Vec<FaceId>> {
         let along = self.x.cross(self.y);
-        let [from, to] = self.picks;
+        let [from, to] = self.run;
         let mut at_ends: Vec<FaceId> = Vec::new();
         for v in b.vertex_list().to_vec() {
             let p = vertex::point(b, v)? - self.origin;
@@ -615,9 +618,9 @@ impl RunOut {
     /// Read off the edges of `b` that lie in the face's plane, those of any face in it. Edges joined
     /// to one that has a vertex on the blended edge's line are the face's outline and the
     /// openings that cut the edge. Any other that comes within the blend's reach of the line,
-    /// between the picks' ends, bounds an opening of its own. An edge is read at 65 places, and
-    /// what lies between them is taken in by a hundredth of the length they show: a circle's bulge
-    /// past a chord is a five-thousandth of its circumference.
+    /// between the ends of the picks the fill can run through, bounds an opening of its own. An edge
+    /// is read at 65 places, and what lies between them is taken in by a hundredth of the length
+    /// they show: a circle's bulge past a chord is a five-thousandth of its circumference.
     ///
     /// # Errors
     /// Those of the topology walks and of evaluating the edges.
@@ -627,7 +630,7 @@ impl RunOut {
             return Ok(false);
         };
         let along = self.x.cross(self.y);
-        let [from, to] = self.picks;
+        let [from, to] = self.run;
         let near = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(self.tolerance);
         // each edge in the plane: its vertices, and whether it comes within the blend
         let mut edges: Vec<([Option<VertexId>; 2], bool)> = Vec::new();
@@ -3697,7 +3700,11 @@ fn bound_run(
         if apart(q.edge)? {
             continue;
         }
-        p.shared |= ends.include(span) && earlier;
+        if ends.include(span) {
+            p.shared |= earlier;
+            let ([from, to], [a, z]) = (p.run, span);
+            p.run = [from.min(a), to.max(z)];
+        }
         if let Some(other) = short.as_mut() {
             other.include(span);
         }
@@ -4089,6 +4096,7 @@ pub(crate) fn one(
         strip_stops: None,
         loose_stops: None,
         picks: [0., length],
+        run: [0., length],
         shared: false,
         inside: mid + bisector * (face_at / 2.0),
         face_point: mid + bisector * face_at,
