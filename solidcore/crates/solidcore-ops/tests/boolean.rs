@@ -6787,6 +6787,98 @@ fn a_torus_a_hair_past_a_coaxial_cylinder_keeps_its_band() {
     );
 }
 
+/// tangency-labs/solidcraft#34750 (#31836): a 30/8 torus, k times as large, and a coaxial cylinder
+/// or cone whose wall passes g inside the tube's outer side, square to a direction leaning by
+/// `lean` from the radius. The torus's own seam circle, its outer equator, lies between the two
+/// circles they cross in and splits the torus's band in two faces (docs/booleans.md §6). At
+/// k 300 and 1000 the torus's part inside the wall and its part outside it were refused ("keeps
+/// faces that bound no material") or failed the check. A leaning wall puts the seam off the
+/// band's middle: at a lean of 2e-5 it is 0.16 from it, of the 0.69 to either circle.
+///
+/// With d = b − g the wall's distance from the tube's centre and w = √(b² − d²), the part outside
+/// is the tube's segment past d turned about the axis: area A = b² (x − sin x) / 2,
+/// sin (x / 2) = w / b, its centroid (2/3) w³ / A from the tube's centre along the lean, so
+/// 2π (a A + (2/3) w³ cos lean). The torus is 2π² a b², the wall's solid of height h a frustum.
+/// The part outside is a ring as thin as g, so it is read to 1e-5 of itself.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_torus_a_hair_past_a_coaxial_wall_keeps_the_band_its_seam_splits() {
+    all_fixes();
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let mut wrong = Vec::new();
+    for (k, g, lean, at, turned) in [
+        (1000.0, 2e-5, 0.0_f64, [0.0; 3], false),
+        (1000.0, 3e-5, 0.0, far, true),
+        (1000.0, 2.5e-5, 1e-5, [0.0; 3], true),
+        (1000.0, 3e-5, 2e-5, far, false),
+        (300.0, 2.05e-5, -1e-5, [0.0; 3], true),
+        (1.0, 4e-5, 0.0, far, true),
+        (0.01, 2e-5, 0.0, [0.0; 3], false),
+    ] {
+        let (a, b): (f64, f64) = (30.0 * k, 8.0 * k);
+        let (d, h) = (b - g, 4.0 * b);
+        let w = ((b - d) * (b + d)).sqrt();
+        let x = 2.0 * det::asin(w / b);
+        // x − sin x as its series: x is under 0.05
+        let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0 + x.powi(7) / 5040.0;
+        let area = 0.5 * b * b * x_less_sin;
+        let outside = 2.0 * PI * (a * area + 2.0 / 3.0 * w.powi(3) * det::cos(lean));
+        let torus = 2.0 * PI * PI * a * b * b;
+        let radius = |z: f64| a + (d - z * det::sin(lean)) / det::cos(lean);
+        let (low, high) = (radius(-0.5 * h), radius(0.5 * h));
+        let wall = PI * h * (low * low + low * high + high * high) / 3.0;
+        let base = [at[0], at[1], at[2] - 0.5 * h];
+        let operands = || {
+            let tube = solidcore_ops::make_torus(at, a, b).unwrap();
+            let within = if lean == 0.0 {
+                solidcore_ops::make_cylinder(base, low, h)
+            } else {
+                make_cone(base, low, high, h)
+            }
+            .unwrap();
+            if turned {
+                tube.transform(&turn).unwrap();
+                within.transform(&turn).unwrap();
+            }
+            (tube, within)
+        };
+        for (what, op, swapped, want) in [
+            ("inside", BooleanOp::Intersect, false, torus - outside),
+            ("outside", BooleanOp::Subtract, false, outside),
+            (
+                "wall less torus",
+                BooleanOp::Subtract,
+                true,
+                wall - torus + outside,
+            ),
+            ("union", BooleanOp::Union, false, wall + outside),
+        ] {
+            let (tube, within) = operands();
+            let (first, second) = if swapped {
+                (within, tube)
+            } else {
+                (tube, within)
+            };
+            let name = format!("k {k} g {g:e} lean {lean:e} turned {turned} {what}");
+            let got = match boolean(first, second, op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{name}: {:?}", other.err()));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let bound = if what == "outside" { 1e-5 } else { 1e-10 } * want;
+            let off = volume(&got) - want;
+            if !report.is_valid() || got.solid_count().unwrap() != 1 || off.abs() > bound {
+                wrong.push(format!("{name}: {off:e} off {want}, {}", report.text));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The record index of the face of `r` all of whose vertices have coordinate `axis` at `at`.
 fn flat_record_face(r: &Record, axis: usize, at: f64) -> usize {
     (0..r.faces.len())
