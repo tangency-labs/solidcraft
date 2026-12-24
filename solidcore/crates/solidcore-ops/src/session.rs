@@ -369,7 +369,19 @@ fn settling<T>(
 ///
 /// # Errors
 /// Those of `attempt`.
-pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+pub fn settling_crossings<T>(attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    settling_crossings_where(attempt, |r| {
+        matches!(r, Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. }))
+    })
+}
+
+/// [`settling_crossings`] of an operation whose answer may be a body that does not hold up: done
+/// once more where crossings were added and the first answer does not stand (`stands`, which is to
+/// be `true` for stopped work).
+pub fn settling_crossings_where<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let crossings = own.crossings().watched();
     let first = reading_contacts(own.clone().with_crossings(&crossings), &mut attempt);
@@ -378,10 +390,7 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     }
     // (an attempt this one is part of adds them too)
     own.crossings().note();
-    if matches!(
-        first,
-        Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
-    ) {
+    if stands(&first) {
         return first;
     }
     // (its failure's words and code are not the next answer's)

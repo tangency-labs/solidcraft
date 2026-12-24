@@ -1441,11 +1441,27 @@ const SPLIT_BODY: &str = "split body";
 /// `body` cut in two by `cut` (SMLib's slice of its tagged copy, giving the parts behind and in
 /// front of the tool's surface), the parts in the tool's order of sides (`flip`: the tool's side
 /// is its surface's back), each solid of a part its own body. The body whole where the tool
-/// cuts nothing.
+/// cuts nothing. Where a part does not stand and the kernel added a crossing on the way, the cut is
+/// made once more without ([`solidcore_ops::session::settling_crossings_where`], #37600).
 fn sliced(
     body: &Body,
     flip: bool,
-    cut: impl FnOnce(&solidcraft_smlib::Brep) -> solidcraft_smlib::Result<Option<(solidcraft_smlib::Brep, solidcraft_smlib::Brep)>>,
+    cut: impl Fn(&solidcraft_smlib::Brep) -> solidcraft_smlib::Result<Option<(solidcraft_smlib::Brep, solidcraft_smlib::Brep)>>,
+) -> Result<Vec<Body>> {
+    solidcore_ops::session::settling_crossings_where(
+        || sliced_once(body, flip, &cut),
+        |r| match r {
+            Ok(parts) => parts.iter().all(|part| crate::smlib_boolean::stands(Ok(Some(part)))),
+            Err(e) => crate::smlib_boolean::stopped(e),
+        },
+    )
+}
+
+/// [`sliced`], cut once.
+fn sliced_once(
+    body: &Body,
+    flip: bool,
+    cut: impl Fn(&solidcraft_smlib::Brep) -> solidcraft_smlib::Result<Option<(solidcraft_smlib::Brep, solidcraft_smlib::Brep)>>,
 ) -> Result<Vec<Body>> {
     let counts = record::counts(&[body]);
     let whole = || crate::boolean_record::operand(body, 0, &counts);

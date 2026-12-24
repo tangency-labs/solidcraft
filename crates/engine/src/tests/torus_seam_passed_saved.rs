@@ -116,6 +116,46 @@ fn a_cylinder_a_hair_off_a_torus_at_its_seam_still_builds_what_it_did() {
     }
 }
 
+/// #37600: the same for Split Body with the cylinder's wall as the tool, its whole surface, so the
+/// torus comes apart into what lies inside the endless cylinder and the rest. Split with the
+/// crossings beside the seam, the parts were bodies that failed the check.
+#[test]
+fn a_body_split_by_a_cylinder_a_hair_off_a_torus_at_its_seam_still_splits() {
+    // the tube's radius (the torus's major is 10), the cylinder's axis, radius, from z, height, turn
+    for (minor, at, (radius, low, height), turn) in [
+        (2.5, [9.310_000_1, 0.0], (3.19, -1.764, 5.88), 35.13),
+        (2.5, [8.500_000_01, 0.0], (4.0, -0.3, 1.0), 313.1),
+        (5.48, [9.595_068_424_927_007, 6.302_781_895_716_27], (4.0, -0.3, 1.0), 35.13),
+    ] {
+        let (minor, at, radius): (f64, [f64; 2], f64) = (minor, at, radius);
+        let base = [at[0], at[1], low];
+        let mut s = Session::default();
+        run(&mut s, "solid.torus", json!({"center": [0, 0, 0], "major": 10, "minor": minor, "operation": "new", "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": base, "axis": [0, 0, 1], "radius": radius, "height": height, "operation": "new", "body_name": "B"}),
+        );
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [0, 0, 1], "angle": turn, "origin": base}));
+        let wall = [at[0] - radius * 0.3_f64.det_cos(), at[1] + radius * 0.3_f64.det_sin(), 0.1];
+        run(&mut s, "solid.split_body", json!({"body": "A", "tool": {"body": "B", "point": wall}}));
+
+        let apart = (at[0] * at[0] + at[1] * at[1]).sqrt();
+        let inside = integral(-FRAC_PI_2, FRAC_PI_2, |t| {
+            let wide = minor * t.det_cos();
+            (shared_area(10.0 + wide, radius, apart) - shared_area(10.0 - wide, radius, apart)) * wide
+        });
+        let torus = TAU * PI * 10.0 * minor * minor;
+        let mut want = [inside, torus - inside, PI * radius * radius * height];
+        let state = s.model.state();
+        let mut made: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        want.sort_by(f64::total_cmp);
+        made.sort_by(f64::total_cmp);
+        assert_eq!(made.len(), 3, "{at:?}: {made:?}");
+        assert!(made.iter().zip(want).all(|(made, want)| (made - want).abs() < 1e-6 * want), "{at:?}: {made:?}, by integration {want:?}");
+    }
+}
+
 /// `torus-seam-passed-by-turned-cylinder-0.69.0.sc`, saved by SolidCraft 0.69.0: #37600's torus
 /// (major 10, minor 2.5) joined with a cylinder (radius 4, z from -1 to 10) whose axis is 8.500002
 /// from the torus's, so that its wall is 2e-6 past the outer equator where both of the torus's
