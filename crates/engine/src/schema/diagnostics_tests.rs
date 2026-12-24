@@ -1,8 +1,9 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     CrashReport, CrashReportList, CrashReportParams, CrashReportsClearParams, CrashReportsCleared, CrashReportsParams, CrashTestMode,
-    CrashTestParams, ProfileParams, ValidationParams,
+    CrashTestParams, ProfileParams, ReportIssueParams, ReportIssueStatusParams, ValidationParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -15,7 +16,12 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CrashReportsClearParams>(), &["id"]);
     assert_keys(input_schema_for::<CrashTestParams>(), &["mode"]);
     assert_keys(input_schema_for::<ProfileParams>(), &["enabled", "reset", "top", "trace"]);
-    assert_keys(input_schema_for::<ValidationParams>(), &["mode"]);
+    assert_keys(input_schema_for::<ValidationParams>(), &["mode", "prove"]);
+    assert_keys(
+        input_schema_for::<ReportIssueParams>(),
+        &["app", "crash", "description", "design", "log", "repro", "screenshot", "system", "title", "type"],
+    );
+    assert_keys(input_schema_for::<ReportIssueStatusParams>(), &["report"]);
 }
 
 #[test]
@@ -29,19 +35,27 @@ fn strict_keeps_todays_errors() {
         ("diagnostics.profile", json!({"trace": 5})),
         ("diagnostics.validation", json!({"mode": "each step"})),
         ("diagnostics.validation", json!({"mode": true})),
+        ("diagnostics.report_issue", json!({"title": ""})),
+        ("diagnostics.report_issue_status", json!({"report": "r-none"})),
     ]);
 }
 
 /// The crash test runs only with SOLIDCRAFT_CRASH_TEST set, so its mode is checked here: the
-/// schema lists the three modes (one `const` each, with what it breaks), the type reads them,
+/// schema lists the five modes (one `const` each, with what it breaks), the type reads them,
 /// and anything else gets the handler's message.
 #[test]
-fn the_crash_test_mode_is_one_of_three() {
+fn the_crash_test_mode_is_one_of_five() {
     let schema = input_schema_for::<CrashTestParams>();
     let schema = schema.as_value();
     let listed: Vec<&str> = schema["$defs"]["CrashTestMode"]["oneOf"].as_array().into_iter().flatten().filter_map(|m| m["const"].as_str()).collect();
-    assert_eq!(listed, ["panic", "kernel", "abort"], "{schema}");
-    for (mode, want) in [("panic", CrashTestMode::Panic), ("kernel", CrashTestMode::Kernel), ("abort", CrashTestMode::Abort)] {
+    assert_eq!(listed, ["panic", "kernel", "worker", "worker_raw", "abort"], "{schema}");
+    for (mode, want) in [
+        ("panic", CrashTestMode::Panic),
+        ("kernel", CrashTestMode::Kernel),
+        ("worker", CrashTestMode::Worker),
+        ("worker_raw", CrashTestMode::WorkerRaw),
+        ("abort", CrashTestMode::Abort),
+    ] {
         let p = json!({ "mode": mode });
         assert_eq!(serde_json::from_value::<CrashTestParams>(p.clone()).ok().map(|p| p.mode), Some(want), "{mode}");
         assert!(conforms(schema, schema, &p), "{p}");
@@ -49,7 +63,7 @@ fn the_crash_test_mode_is_one_of_three() {
     for mode in [json!("Panic"), json!("explode"), json!(""), json!(1), json!(null)] {
         let p = json!({ "mode": mode });
         let error = serde_json::from_value::<CrashTestParams>(p.clone()).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(error.contains("must be panic, kernel or abort"), "{p}: {error}");
+        assert!(error.contains("must be panic, kernel, worker, worker_raw or abort"), "{p}: {error}");
         assert!(!mode.as_str().is_some_and(|m| listed.contains(&m)), "{p}");
     }
 }
@@ -140,13 +154,12 @@ fn diagnostics_profile_reports_commands_features_and_the_kernel() {
     assert_eq!((t["trace"].as_str(), t["enabled"].as_bool()), (Some(path.as_str()), Some(false)));
     let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(trace["traceEvents"].as_array().unwrap().iter().any(|e| e["ph"] == "X" && e["name"] == "solid.box"), "{trace}");
-    // Other tests run commands (this one among them) while it records, so the rows after the
-    // reset can hold theirs too. The wall time shows the reset: it starts again at the call that
-    // reset it, whose own span ends after the reset and is the one row certain to be there.
-    let after = s.execute("diagnostics.profile", &json!({})).unwrap();
+    // A reset starts a new recording: spans opened before it, including the reset call's
+    // own span, are not counted. Other tests can still record concurrently, so the wall
+    // time (not an assertion about which rows are present) shows that the reset occurred.
+    let after = s.execute("diagnostics.profile", &json!({"top": 0})).unwrap();
     assert!(after["wall_ms"].as_f64().unwrap() <= since_trace.elapsed().as_secs_f64() * 1000.0 + 0.001, "{after}");
-    let rows = after["rows"].as_array().unwrap();
-    assert!(rows.iter().any(|x| x["category"] == "command" && x["name"] == "diagnostics.profile"), "{after}");
+    assert_eq!(after["rows_total"].as_u64(), Some(after["rows"].as_array().unwrap().len() as u64), "{after}");
     assert_eq!(after["enabled"], json!(false), "{after}");
     let _ = std::fs::remove_dir_all(&dir);
 }

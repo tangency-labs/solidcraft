@@ -12,11 +12,12 @@
 //! the previous or next change (one pixel with ⌥ or where there is none), Space asks to play it.
 //! The ends and the length are fields too; a field's value may be typed relative, as `+30`.
 
+use cad_geom::det::DetMath;
 use egui::{Color32, Mesh, Pos2, Rect, Sense, Stroke, Ui, vec2};
 
 use crate::ui_kit;
 
-use crate::theme::Tokens;
+use solidcraft_theme::Tokens;
 
 /// The part of a range a gesture moves, and that playing moves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,7 +110,7 @@ const RULER: f32 = 14.0;
 const BARS: f32 = 40.0;
 
 fn id(key: &str) -> egui::Id {
-    egui::Id::new(("sc_range_track", key))
+    egui::Id::unique(("sc_range_track", key))
 }
 
 fn state(ctx: &egui::Context, key: &str) -> State {
@@ -172,7 +173,7 @@ fn next_change(changes: &[f64], v: f64, dir: f64) -> Option<f64> {
 
 /// Bar and tick steps: 1, 2 or 5 times a power of ten, at least `min` apart.
 fn nice_step(min: f64) -> f64 {
-    let k = 10f64.powf(min.max(1e-300).log10().floor());
+    let k = 10f64.det_powf(min.max(1e-300).det_log10().floor());
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * k).find(|s| *s >= min).unwrap_or(10.0 * k)
 }
 
@@ -280,7 +281,7 @@ pub(super) fn range_track(ui: &mut Ui, track: &Track) -> Outcome {
             st.loupe = Some(view);
         }
         if zoom != 0.0 || pinch != 1.0 {
-            let k = (-f64::from(zoom) * ZOOM).exp() / f64::from(pinch);
+            let k = (-f64::from(zoom) * ZOOM).det_exp() / f64::from(pinch);
             let at = v_of(axis_of(on_strip(p), view), p.x).clamp(view[0], view[1]);
             view = fit([at - (at - view[0]) * k, at + (view[1] - at) * k], span);
             st.loupe = Some(view);
@@ -482,7 +483,7 @@ pub(super) fn range_track(ui: &mut Ui, track: &Track) -> Outcome {
 
     // The ruler: steps of 1, 2 or 5 times a power of ten, at least 60 points apart.
     let step = nice_step(60.0 * per_point);
-    let decimals = (-step.log10().floor()).clamp(0.0, 9.0) as usize;
+    let decimals = (-step.det_log10().floor()).clamp(0.0, 9.0) as usize;
     let font = egui::FontId::proportional(t.font_micro);
     let mut v = (view[0] / step).ceil() * step;
     for _ in 0..64 {
@@ -527,7 +528,7 @@ pub(super) fn range_track(ui: &mut Ui, track: &Track) -> Outcome {
     }
 
     // The ends and the length as numbers.
-    let decimals = if track.integer { 0 } else { (-(per_point.max(1e-12)).log10()).ceil().clamp(0.0, 6.0) as usize };
+    let decimals = if track.integer { 0 } else { (-(per_point.max(1e-12)).det_log10()).ceil().clamp(0.0, 6.0) as usize };
     let speed = if track.integer { 1.0 } else { per_point };
     ui.horizontal(|ui| {
         let field = |ui: &mut Ui, v: &mut f64| ui_kit::track_number(ui, v, speed, decimals).changed();

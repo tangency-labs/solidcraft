@@ -4,44 +4,135 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
-use solidcraft_doc::{FeatureKind, PlaneRef};
+use serde_json::Value;
+use solidcraft_doc::construct::GeoRef;
+use solidcraft_doc::{AxisRef, FeatureKind, PlaneRef};
 
 use super::CommandSpec;
-use crate::params::{bad, name_or_id_values, vec3};
+use crate::params::{bad, move3, name_or_id_values};
+use crate::schema::timeline_clipboard::{CopyParams, CopyResult, PasteError, PasteParams, PasteResult, Pasted};
+use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
+const COPY_CONTRACT: TypedContract<CopyParams> = TypedContract::new();
+const PASTE_CONTRACT: TypedContract<PasteParams> = TypedContract::new();
+
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("timeline.copy", "Copy Features", copy).icon("copy").noundo().params("features: [ids or names] (in timeline order on paste)"),
-    CommandSpec::new("timeline.paste", "Paste Features", paste).icon("paste").params(
-        "translate?: [x,y,z] (moves the copies' geometry); component?: where the copies go (default: the active one), \
+    CommandSpec::new("timeline.copy", "Copy Features", crate::checked!("timeline.copy", copy))
+        .icon("copy")
+        .noundo()
+        .contract(&COPY_CONTRACT)
+        .output(output_schema_for::<CopyResult>)
+        .params("features: [ids or names] (in timeline order on paste)"),
+    CommandSpec::new("timeline.paste", "Paste Features", crate::checked!("timeline.paste", paste))
+        .begins_edit()
+        .icon("paste")
+        .contract(&PASTE_CONTRACT)
+        .output(output_schema_for::<PasteResult>)
+        .params(
+            "translate?: [x,y,z] (moves the copies' geometry); component?: where the copies go (default: the active one), \
          component_path?: its placement (default: the active one, else its only one); the copies go at the marker, each where \
          its original is in the world (copies into their own component keep its coordinates); body transfers are left out; \
          from_design?: true to paste sketch features from the host's cross-design clipboard snapshot",
-    ),
+        ),
 ];
 
-fn copy(s: &mut Session, p: &Value) -> Result<Value> {
+/// A command's reply as JSON: they build their replies from the types their output schemas
+/// describe, so the two can't drift apart.
+fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The `features` of `timeline.copy`: named or numbered, both kinds in one list, 1…1000 of them.
+/// The reader the command's contract uses too.
+pub(crate) fn copy_keys(p: &Value) -> Result<&[Value]> {
     let cmd = "timeline.copy";
-    // The features are named or numbered, and both kinds can sit in one list.
     let keys = name_or_id_values(cmd, p, "features")?;
     if keys.is_empty() || keys.len() > 1000 {
         return Err(bad(cmd, "`features` must list 1…1000 features"));
     }
+    Ok(keys)
+}
+
+/// A `component_path` of `timeline.paste`: 0 to 64 occurrence ids. The reader both pastes and the
+/// command's contract use.
+pub(crate) fn component_path_form(v: &Value) -> Option<Vec<u64>> {
+    v.as_array().filter(|a| a.len() <= 64).and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
+}
+
+fn copy(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "timeline.copy";
+    let keys = copy_keys(p)?;
     let ids = keys.iter().map(|key| super::edit::feature_id(s, Some(key), cmd)).collect::<Result<Vec<_>>>()?;
     // Keep timeline order so sketches come before the features that use them.
     let copied: Vec<solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
     s.clipboard = copied;
     s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of_features(s)));
-    Ok(json!({"copied": names}))
+    reply(cmd, CopyResult { copied: names, param_warnings: Vec::new() })
+}
+
+/// What a pasted feature's exact face attachment follows: the paste's move and the bodies it copies.
+struct AnchorPaste<'a> {
+    cmd: &'a str,
+    m: &'a solidcraft_doc::Mat,
+    shift: &'a solidcraft_doc::Mat,
+    frame_change: &'a BTreeMap<u64, solidcraft_doc::Mat>,
+    sketches: &'a BTreeMap<u64, u64>,
+    bodies: &'a BTreeMap<String, String>,
+    comp: u64,
+    author_path: &'a [u64],
+    moved: bool,
+}
+
+impl AnchorPaste<'_> {
+    /// An attachment to a face the paste copies follows the copy into its placement; one to a face
+    /// it leaves behind stays on that face, and is refused when the paste moves.
+    fn apply(&self, anchor: &mut solidcraft_doc::FaceAnchor, what: &str, notices: &mut Vec<String>) -> Result<()> {
+        let internal = self.bodies.contains_key(&anchor.target.body);
+        if !internal && self.moved {
+            return Err(bad(
+                self.cmd,
+                "a moved paste (translated, or into a component placed elsewhere) retains an external exact face attachment; \
+                 explicitly convert it to a fixed plane first",
+            ));
+        }
+        if internal {
+            let source = solidcraft_doc::mat_mul(self.shift, self.frame_change.get(&anchor.component).unwrap_or(&solidcraft_doc::IDENTITY));
+            anchor.reframe_placement(self.m, &source)?;
+        } else {
+            notices.push(format!("pasted {what} retains external exact face attachment to {}", anchor.target.body));
+        }
+        anchor.remap_target(self.sketches, self.bodies)?;
+        if internal {
+            anchor.component = self.comp;
+            anchor.path = self.author_path.to_vec();
+        }
+        anchor.author_path = self.author_path.to_vec();
+        Ok(())
+    }
+}
+
+/// The body names features after the rolled-back marker give their bodies. A copy pasted at the
+/// marker goes in before them: named after one of those bodies, it takes that body's place and the
+/// later features that name it, and the body is renamed.
+pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
+    let mut names: std::collections::BTreeSet<String> = later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect();
+    // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
+    for f in later {
+        if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
+            names.extend(given.values().filter(|n| !n.is_empty()).cloned());
+        }
+    }
+    names
 }
 
 /// Origin planes become explicit planes so a translation can move them.
 pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
     match p {
         PlaneRef::Origin { name } => {
-            if let Some(plane) = solidcore_record::Plane::named(name) {
+            if let Some(plane) = cad_values::Plane::named(name) {
                 *p = PlaneRef::Custom { plane };
             }
         }
@@ -63,7 +154,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "nothing copied (timeline.copy first)"));
     }
     let translate = match p.get("translate") {
-        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
+        Some(v) => Some(move3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
         None => None,
     };
     // A body transfer records which component bodies moved to, but the copies go into the
@@ -81,34 +172,31 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 Value::String(name) => name.clone(),
                 _ => return Err(bad(cmd, "`component` must be a component id or name")),
             };
-            s.doc.find_component(&key).ok_or_else(|| bad(cmd, format!("no component `{key}`")))?
+            s.doc.resolve_component(&key).map_err(|error| bad(cmd, error.to_string()))?.ok_or_else(|| bad(cmd, format!("no component `{key}`")))?
         }
     };
     let given_path = match p.get("component_path") {
         None => None,
-        Some(v) => Some(
-            v.as_array()
-                .filter(|a| a.len() <= 64)
-                .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
-                .ok_or_else(|| bad(cmd, "`component_path` must list 0..64 occurrence ids"))?,
-        ),
+        Some(v) => Some(component_path_form(v).ok_or_else(|| bad(cmd, "`component_path` must list 0..64 occurrence ids"))?),
     };
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
     let mut used: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
+    used.extend(later_body_names(s));
     let mut notices: Vec<String> = transfers.iter().map(|f| format!("{} is a body transfer and was not pasted", f.name)).collect();
     // The placement the copies are authored in: the one named, the active one (into the active
     // component, as before), else the target's only (or active) placement.
     let author_path = match given_path {
         Some(path) => path,
         None if comp == s.active_component => s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(comp)),
-        None => super::component::placing::placement_of(s, &s.placed_document(), comp, None, "component_path", cmd)?.0,
+        None => super::component::placing::placement_of(s, &s.design_document(), comp, None, "component_path", cmd)?.0,
     };
-    solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), comp, &author_path)?;
+    solidcraft_doc::EmbossFace::component_frame(&s.design_document(), comp, &author_path)?;
     // A copy from another component goes where its original is in the world: its geometry moves
     // from its component's frame (its first placement, where its bodies have their own names)
-    // into the target's.
-    let placed = s.placed_document();
+    // into the target's. The design's placements: an exploded view shown is left out, or the copy
+    // would keep its offset once the view is closed.
+    let placed = s.design_document();
     let target_frame = placed.path_transform(comp, &author_path).ok_or_else(|| bad(cmd, "that path is not a placement of the target"))?;
     let to_target = solidcraft_doc::mat_inverse(&target_frame).ok_or_else(|| bad(cmd, "the target's frame is not invertible"))?;
     let frame_change: BTreeMap<u64, solidcraft_doc::Mat> = feats
@@ -127,7 +215,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         shift[3][1] = t.y;
         shift[3][2] = t.z;
     }
+    let world_shift = solidcraft_doc::mat_mul(&target_frame, &solidcraft_doc::mat_mul(&shift, &to_target));
+    let copied_frames: BTreeMap<u64, solidcraft_doc::Mat> =
+        feats.iter().map(|f| (f.id, solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY)))).collect();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
+    // The parameters of the originals' dimensions and inputs, by the names their copies have.
+    let mut parameters: BTreeMap<String, String> = BTreeMap::new();
+    // Every parameter the paste makes for a dimension: two dimensions of a copy can share one
+    // original parameter (an offset's instances), and each gets its own.
+    let mut fresh_params: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut made = Vec::new();
     for f in feats {
         let mut kind = f.kind.clone();
@@ -136,30 +232,58 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
+        if let FeatureKind::Coil { axis_ref: Some(AxisRef::Model { geo: GeoRef::PlacedEdge { body, .. } }), .. } = &f.kind
+            && let FeatureKind::Coil {
+                axis_ref: Some(AxisRef::Model { geo: GeoRef::PlacedEdge { path, author_path: author, at, name, .. } }), ..
+            } = &mut kind
+        {
+            if bodies.contains_key(body.as_ref()) {
+                let source_frame = s.model.state().body(body.as_ref()).and_then(|source| copied_frames.get(&source.feature)).unwrap_or(&m);
+                *at = solidcraft_doc::apply_point(source_frame, *at);
+                *name = solidcraft_doc::remap_topology(name, &sketches, &bodies);
+                path.clone_from(&author_path);
+            }
+            author.clone_from(&author_path);
+        }
+        if let FeatureKind::Sketch { plane, sketch } = &mut kind {
+            // Same-design pasted sketch links keep referring to their original definitions.
+            solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
+            // Construction planes copied earlier in the selection have already been remapped.
+            // Their definitions move too, unlike the external sources of sketch links.
+            solidcraft_doc::reframe_plane_placements(plane, &m, |id| {
+                sketches
+                    .iter()
+                    .find(|(_, mapped)| **mapped == id)
+                    .and_then(|(old, _)| copied_frames.get(old))
+                    .copied()
+                    .unwrap_or(solidcraft_doc::IDENTITY)
+            })?;
+        }
+        let anchors = AnchorPaste {
+            cmd,
+            m: &m,
+            shift: &shift,
+            frame_change: &frame_change,
+            sketches: &sketches,
+            bodies: &bodies,
+            comp,
+            author_path: &author_path,
+            moved,
+        };
+        // A trim's face targets are pasted as a sketch's face is: onto the pasted face.
+        if let FeatureKind::FrameTrim { to, .. } = &mut kind {
+            for target in to {
+                if let solidcraft_doc::frame::TrimTarget::Plane { plane } = target
+                    && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+                {
+                    anchors.apply(anchor, "trim", &mut notices)?;
+                }
+            }
+        }
         if let FeatureKind::Sketch { plane, .. } = &mut kind
             && let Some(anchor) = super::sketch::face::anchor_mut(plane)
         {
-            let internal = bodies.contains_key(&anchor.target.body);
-            if !internal && moved {
-                return Err(bad(
-                    cmd,
-                    "a moved paste (translated, or into a component placed elsewhere) retains an external exact face attachment; \
-                     explicitly convert it to a fixed plane first",
-                ));
-            }
-            if !internal {
-                notices.push(format!("pasted sketch retains external exact face attachment to {}", anchor.target.body));
-            }
-            if internal {
-                let source = solidcraft_doc::mat_mul(&shift, frame_change.get(&anchor.component).unwrap_or(&solidcraft_doc::IDENTITY));
-                anchor.reframe_placement(&m, &source)?;
-            }
-            anchor.remap_target(&sketches, &bodies)?;
-            if internal {
-                anchor.component = comp;
-                anchor.path = author_path.clone();
-            }
-            anchor.author_path = author_path.clone();
+            anchors.apply(anchor, "sketch", &mut notices)?;
             let target = anchor.target.clone();
             if let FeatureKind::Sketch { sketch, .. } = &mut kind {
                 for link in &mut sketch.links {
@@ -174,11 +298,34 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        let built: Vec<String> = s
-            .model
-            .result(f.id)
-            .map(|result| result.state.bodies.iter().filter(|body| body.feature == f.id).map(|body| body.name.clone()).collect())
-            .unwrap_or_default();
+        // A construction pick on a sketch or a body this paste copied is on the copy.
+        kind.remap_pasted_picks(&sketches, &bodies)?;
+        // The bodies it makes, apart from the material a cut that keeps what it removes keeps: those
+        // are named in its `kept_names`.
+        let bodies_made = |kept: bool| -> Vec<String> {
+            s.model
+                .result(f.id)
+                .map(|result| {
+                    result
+                        .state
+                        .bodies
+                        .iter()
+                        .filter(|body| body.feature == f.id && body.kept_removed == kept)
+                        .map(|body| body.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let built = bodies_made(false);
+        let kept_names: Vec<String> = bodies_made(true)
+            .into_iter()
+            .map(|shown| {
+                let name = solidcraft_doc::copy_name(&shown, |n| used.contains(n));
+                used.insert(name.clone());
+                bodies.insert(shown, name.clone());
+                name
+            })
+            .collect();
         let outputs = if f.body_names.is_empty() { built.clone() } else { f.body_names.clone() };
         // A later feature names a body as the model shows it, and that is not always the name stored
         // on the feature: solids that share a label are stored as `X`, `X`, `X` and shown as `X`,
@@ -198,12 +345,37 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
             // Each dimension of the copy gets its own parameter, with the same expression.
-            for c in &mut sketch.constraints {
-                if let Some(pn) = c.param.clone() {
+            for param in sketch.dimension_params_mut() {
+                if let Some(pn) = param.clone() {
                     let (e, u) = doc.param(&pn).map(|x| (x.expr.clone(), x.unit.clone())).unwrap_or_else(|| (pn.clone(), "mm".into()));
-                    c.param = Some(doc.new_model_param(&e, &u));
+                    let fresh = doc.new_model_param(&e, &u)?;
+                    parameters.insert(pn, fresh.clone());
+                    fresh_params.insert(fresh.clone());
+                    *param = Some(fresh);
                 }
             }
+            let mut taken_driven = std::collections::BTreeSet::new();
+            for param in sketch.driven_dimension_params_mut() {
+                if let Some(pn) = param.clone() {
+                    let mut n = 2usize;
+                    let fresh = loop {
+                        let cand = format!("{pn}_{n}");
+                        let taken = doc.param(&cand).is_some()
+                            || doc.text_param(&cand).is_some()
+                            || doc.is_driven_param(&cand)
+                            || doc.features.iter().any(|x| x.param_names.iter().any(|y| y == &cand))
+                            || taken_driven.contains(&cand);
+                        if !taken {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    taken_driven.insert(fresh.clone());
+                    parameters.insert(pn, fresh.clone());
+                    *param = Some(fresh);
+                }
+            }
+            super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
         if moved {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
@@ -218,26 +390,78 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             Vec::new()
         };
-        // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`.
-        let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n));
-        let id = doc.add_feature(kind, Some(&name))?;
+        // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`, past a name that
+        // would clash (a sketch's in any letter case).
+        let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n) || doc.name_clash(&kind, n, comp));
+        let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
-            nf.component = comp;
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            nf.plain_face_names = false;
+            // A copied Tab and Slot keeps its original's plate face history (#26957).
+            nf.plate_face_history = f.plate_face_history;
+            // It keeps its own settings: a cut keeps the material it removes, a join its touching
+            // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
+            // design and Paste New keep them.
+            nf.keep_removed = f.keep_removed;
+            nf.kept_names = kept_names;
+            nf.touching = f.touching;
+            nf.suppressed = f.suppressed;
+            for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {
+                parameters.insert(old.clone(), new.clone());
+            }
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);
         names.insert(f.name.clone(), new_name.clone());
-        made.push(json!({"id": id, "name": new_name, "from": f.name}));
+        made.push(Pasted { id, name: new_name, from: f.name.clone() });
+    }
+    // A copy's dimension or input that names an original's dimension or input names the copy's
+    // instead, as a copy into a new component does: changing or deleting the original leaves the
+    // copy as it was pasted.
+    if !parameters.is_empty() {
+        let doc = s.doc_mut();
+        for p in doc.params.iter_mut().filter(|p| fresh_params.contains(&p.name)) {
+            p.expr = solidcraft_doc::clone_expression(&p.expr, &parameters);
+        }
+        for pasted in &made {
+            if let Some(f) = doc.feature_mut(pasted.id) {
+                f.kind.clone_expressions(&parameters);
+                if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                    super::clipboard_foreign::clone_sketch_word_and_pattern_expressions(sketch, &parameters);
+                }
+            }
+        }
+    }
+    if s.pending_moves.is_empty() {
+        for pasted in &made {
+            solidcraft_doc::project::capture_missing_sketch_references(s.doc_mut(), pasted.id, Some(target_frame))?;
+        }
+    } else {
+        // Capture from the same pending design placements used to position the pasted geometry.
+        let mut placed = s.design_document().into_owned();
+        for pasted in &made {
+            solidcraft_doc::project::capture_missing_sketch_references(&mut placed, pasted.id, Some(target_frame))?;
+            if let (Some(captured), Some(stored)) = (placed.feature(pasted.id), s.doc_mut().feature_mut(pasted.id)) {
+                stored.kind = captured.kind.clone();
+            }
+        }
+    }
+    // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
+    solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
+    for pasted in &made {
+        let frame = s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind));
+        if let Some(f) = s.doc_mut().feature_mut(pasted.id) {
+            f.profile_frame = frame;
+        }
     }
     s.refresh();
-    let errors: Vec<Value> = made
+    let errors: Vec<PasteError> = made
         .iter()
-        .filter_map(|m| m["id"].as_u64())
-        .filter_map(|id| s.model.result(id).and_then(|r| r.error.clone()).map(|e| json!({"feature": id, "error": e})))
+        .map(|m| m.id)
+        .filter_map(|id| s.model.result(id).and_then(|r| r.error.clone()).map(|error| PasteError { feature: id, error }))
         .collect();
-    Ok(json!({"pasted": made, "errors": errors, "notices":notices}))
+    reply(cmd, PasteResult { pasted: made, errors, notices, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]
@@ -276,6 +500,144 @@ mod tests {
     }
 
     #[test]
+    fn pasting_features_rejects_an_ambiguous_destination_component() {
+        let mut source = Session::default();
+        run(&mut source, "sketch.create", json!({"plane":"XY","name":"Source"}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features":["Source"]}));
+        let mut target = Session::default();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            ids.push(run(&mut target, "component.create", json!({"name":"A","activate":false}))["component"].as_u64().unwrap());
+        }
+        target.clipboard = source.clipboard.clone();
+        target.foreign_copy = source.foreign_copy.clone();
+        let doc = target.doc.clone();
+        let undo = target.undo.len();
+        for foreign in [false, true] {
+            let error = target.execute("timeline.paste", &json!({"component":"A","from_design":foreign})).unwrap_err().to_string();
+            assert!(error.contains("ambiguous component `A`"), "{error}");
+            for id in &ids {
+                assert!(error.contains(&id.to_string()), "{error}");
+            }
+            assert_eq!(target.doc, doc);
+            assert_eq!(target.undo.len(), undo);
+        }
+    }
+
+    /// A pasted sketch's name skips a sketch name in another letter case, in its own design and
+    /// in another one: two sketches clash in any case, and the paste was refused.
+    #[test]
+    fn a_pasted_sketch_skips_a_sketch_name_in_another_letter_case() {
+        let mut s = Session::default();
+        for name in ["Outline", "outline (2)"] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "timeline.copy", json!({"features": ["Outline"]}));
+        let r = run(&mut s, "timeline.paste", json!({}));
+        assert_eq!(r["pasted"][0]["name"], "Outline (3)");
+        let mut target = Session::default();
+        run(&mut target, "sketch.create", json!({"plane": "XY", "name": "outline"}));
+        run(&mut target, "sketch.finish", json!({}));
+        target.foreign_copy = s.foreign_copy.clone();
+        let r = run(&mut target, "timeline.paste", json!({"from_design": true}));
+        assert_eq!(r["pasted"][0]["name"], "Outline (2)");
+    }
+
+    /// A body copy pasted with the history rolled back skips the names of bodies the features
+    /// after the marker make: named after one of them, it took that body's place and its later
+    /// features, and the body was renamed.
+    #[test]
+    fn a_body_pasted_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        let later = run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Cube (2)"}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.copy", json!({"features": ["Box1"]}));
+        run(&mut s, "timeline.paste", json!({}));
+        run(&mut s, "solid.move", json!({"bodies": ["Cube (2)", "Cube (3)"], "translate": [0, 0, 50]}));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        let pasted = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let state = s.model.state();
+        let body =
+            |name: &str| state.body(name).unwrap_or_else(|| panic!("no body {name}: {:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()));
+        assert_eq!(body("Cube (2)").feature, later, "the body the later box makes keeps its name");
+        assert!((body("Cube (2)").mesh().bounds().min.z - 50.0).abs() < 1e-9, "and the move that names it");
+        assert!((body("Cube (3)").mesh().bounds().min.z - 50.0).abs() < 1e-9);
+        assert_eq!(body("Cube (4)").feature, pasted);
+        assert!(body("Cube (4)").mesh().bounds().min.z.abs() < 1e-9);
+        drop(state);
+        // Bodies copied and pasted (Ctrl+C, Ctrl+V on bodies) skip them too.
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        assert_eq!(run(&mut s, "component.copy_bodies", json!({"bodies": ["Cube"]}))["bodies"], json!(["Cube (5)"]));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let state = s.model.state();
+        assert_eq!(state.body("Cube (2)").map(|b| b.feature), Some(later));
+        assert!(state.body("Cube (2)").is_some_and(|b| (b.mesh().bounds().min.z - 50.0).abs() < 1e-9), "the move still moves it");
+        assert!(state.body("Cube (5)").is_some_and(|b| b.mesh().bounds().min.z.abs() < 1e-9));
+        drop(state);
+        // And so do bodies pasted from another design.
+        let mut other = Session::default();
+        run(&mut other, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube (2)"}));
+        s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&other, vec!["Cube (2)".into()], Vec::new()).unwrap()));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        assert_eq!(run(&mut s, "component.paste_from_design", json!({}))["bodies"], json!(["Cube (2)(2)"]));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(s.model.state().body("Cube (2)").map(|b| b.feature), Some(later));
+        // A Frame Member made later that names its line's body `Frame (2)` keeps that name.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Frame"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 100], "p1": [700, 500]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        let member =
+            run(&mut s, "frame.member", json!({"sketch": "Rails", "profile": tube, "names": {"l1": "Frame (2)"}}))["feature"].as_u64().unwrap();
+        assert_eq!(s.model.state().body("Frame (2)").map(|b| b.feature), Some(member));
+        run(&mut s, "timeline.copy", json!({"features": ["Box1"]}));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        run(&mut s, "timeline.paste", json!({}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let state = s.model.state();
+        assert_eq!(state.body("Frame (2)").map(|b| b.feature), Some(member), "{:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert!(state.body("Frame (3)").is_some_and(|b| b.mesh().bounds().max.x < 11.0));
+    }
+
+    /// A pasted feature keeps its own settings, as Paste New and a paste from another design
+    /// keep them: a cut that keeps the material it removes keeps it, a join that keeps touching
+    /// pieces one body keeps them so, and a suppressed feature stays suppressed.
+    #[test]
+    fn a_pasted_feature_keeps_its_kept_material_touching_and_suppression() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "PlateBox", "body_name": "Plate", "length": 40, "width": 10, "height": 10}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [6, 4], "p1": [8, 6]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = json!({"sketch": "Hole", "distance": 10, "operation": "cut", "targets": ["Plate"], "name": "Core", "keep_removed": true, "body_name": "Slug"});
+        run(&mut s, "solid.extrude", cut);
+        run(&mut s, "solid.box", json!({"name": "BoxA", "length": 10, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"name": "BoxB", "length": 10, "width": 10, "height": 10, "corner": [10, 30, 0], "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join", "touching": "one_body", "name": "J"}));
+        run(&mut s, "solid.box", json!({"name": "Off", "length": 2, "width": 2, "height": 2, "corner": [60, 0, 0], "body_name": "Nub"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Off", "suppressed": true}));
+        run(&mut s, "timeline.copy", json!({"features": ["PlateBox", "Hole", "Core", "BoxA", "BoxB", "J", "Off"]}));
+        run(&mut s, "timeline.paste", json!({"translate": [0, 0, 50]}));
+        let state = s.model.state();
+        let volume = |name: &str| state.body(name).map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(f64::NAN));
+        let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+        assert!(volume("Slug (2)").is_some_and(|v| (v - 40.0).abs() < 1e-6), "the copied cut keeps its slug: {names:?}");
+        assert!(volume("Plate (2)").is_some_and(|v| (v - 3960.0).abs() < 1e-6), "{names:?}");
+        assert!(volume("A (2)").is_some_and(|v| (v - 2000.0).abs() < 1e-6), "the copied join keeps its pieces one body: {names:?}");
+        assert_eq!(names.len(), 6, "{names:?}");
+        let pasted = |name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap();
+        assert!(pasted("Off (2)").suppressed, "a suppressed feature pastes suppressed");
+        assert!(pasted("Core (2)").keep_removed);
+        assert_eq!(pasted("Core (2)").kept_names, ["Slug (2)"]);
+        assert!(pasted("Core (2)").body_names.is_empty(), "{:?}", pasted("Core (2)").body_names);
+    }
+
+    #[test]
     fn foreign_sketch_paste_keeps_parameter_graph_snapshot_and_undo() {
         let mut source = dimensioned_sketch();
         run(&mut source, "timeline.copy", json!({"features": ["S"]}));
@@ -310,7 +672,7 @@ mod tests {
 
     #[test]
     fn foreign_sketch_paste_preserves_world_position_in_a_placed_component() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let mut source = dimensioned_sketch();
         let arc = [Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.), Vec3::new(-1., 0., 0.)];
@@ -373,13 +735,40 @@ mod tests {
         }
     }
 
+    /// A sketch pasted from another design while an exploded view moves the target is where the
+    /// original is once the target is shown assembled again.
+    #[test]
+    fn foreign_sketch_pasted_while_an_exploded_view_is_shown_keeps_its_world_position() {
+        let mut source = dimensioned_sketch();
+        run(&mut source, "timeline.copy", json!({"features": ["S"]}));
+        let mut target = Session::default();
+        let made = run(&mut target, "component.create", json!({"name": "Target", "activate": false}));
+        let component = made["component"].as_u64().unwrap();
+        let occurrence = made["occurrence"].as_u64().unwrap();
+        run(&mut target, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+        run(&mut target, "occurrence.move", json!({"occurrence": occurrence, "translate": [100, 20, 30]}));
+        run(&mut target, "component.create", json!({"name": "B", "parent": 0, "activate": false}));
+        let view =
+            run(&mut target, "explode.create", json!({"moves": [{"occurrence": occurrence, "translate": [0, 0, 40]}]}))["view"].as_u64().unwrap();
+        run(&mut target, "explode.show", json!({"view": view}));
+        target.foreign_copy = source.foreign_copy.clone();
+        let id = run(&mut target, "timeline.paste", json!({"from_design": true, "component": component, "component_path": [occurrence]}))["pasted"]
+            [0]["id"]
+            .as_u64()
+            .unwrap();
+        run(&mut target, "explode.show", json!({}));
+        let original = source.world_state().unwrap().sketch(1).unwrap().plane;
+        let pasted = target.world_state().unwrap().sketch(id).unwrap().plane;
+        assert!(pasted.origin.dist(original.origin) < 1e-6, "{original:?} vs {pasted:?}");
+    }
+
     #[test]
     fn foreign_sketch_paste_refuses_external_references_and_bad_parameters_atomically() {
         let mut source = dimensioned_sketch();
         let mut target = dimensioned_sketch();
         // The same numeric ID in the target must never become the sketch's missing plane.
         if let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &mut source.doc_mut().feature_mut(1).unwrap().kind {
-            *plane = solidcraft_doc::PlaneRef::Construction { feature: 1.into() };
+            *plane = solidcraft_doc::PlaneRef::Construction { feature: 1.into(), placement: None };
         }
         run(&mut source, "timeline.copy", json!({"features": ["S"]}));
         target.foreign_copy = source.foreign_copy.clone();
@@ -446,6 +835,22 @@ mod tests {
         assert!(solidcraft_doc::Document::from_json(&target.doc.to_json()).is_ok());
     }
 
+    /// A plane offset typed as a formula (`=height`, #4681) in an inch design keeps its size when
+    /// pasted into a millimetre one: the inch is written after the expression, without the `=`.
+    #[test]
+    fn foreign_sketch_paste_keeps_the_unit_of_an_offset_typed_as_a_formula() {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units":"in"}));
+        run(&mut source, "parameters.add", json!({"name":"height","expression":"2","unit":""}));
+        run(&mut source, "sketch.create", json!({"plane":"XY","offset":"=height","name":"Raised"}));
+        run(&mut source, "sketch.line", json!({"points":[[0,0],[10,0]]}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features":["Raised"]}));
+        let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+        let id = run(&mut target, "timeline.paste", json!({"from_design":true}))["pasted"][0]["id"].as_u64().unwrap();
+        assert!((target.model.state().sketch(id).unwrap().plane.origin.z - 50.8).abs() < 1e-9);
+    }
+
     #[test]
     fn foreign_sketch_paste_copies_equation_parameters_but_not_the_local_variable() {
         let mut source = Session::default();
@@ -496,6 +901,32 @@ mod tests {
         assert_eq!(s.doc.model_body_component(state.body("Block (2)").unwrap()), a);
     }
 
+    /// An exploded view shown while pasting is display only: once the design is shown assembled
+    /// again, the copy is where the original is, as it is without the view.
+    #[test]
+    fn features_pasted_while_an_exploded_view_is_shown_stay_where_they_were() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "body_name": "Block"}));
+        let made = run(&mut s, "component.create", json!({"name": "A", "activate": false}));
+        let (a, at) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        run(&mut s, "occurrence.ground", json!({"occurrence": at, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": at, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+        // An exploded view needs two placements: B stays put.
+        run(&mut s, "component.create", json!({"name": "B", "parent": 0, "activate": false}));
+        let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": at, "translate": [0, 50, 0]}]}))["view"].as_u64().unwrap();
+        run(&mut s, "explode.show", json!({"view": view}));
+        run(&mut s, "timeline.copy", json!({"features": ["S", "Extrude1"]}));
+        let r = run(&mut s, "timeline.paste", json!({"component": a, "component_path": [at]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        run(&mut s, "explode.show", json!({}));
+        let world = s.world_state().unwrap();
+        let (original, copy) = (world.body("Block").unwrap().mesh().bounds(), world.body("Block (2)").unwrap().mesh().bounds());
+        assert!(copy.min.dist(original.min) < 1e-6 && copy.max.dist(original.max) < 1e-6, "{original:?} vs {copy:?}");
+    }
+
     /// A sketch attached to a face of a body that isn't copied with it can't be carried into a
     /// component placed elsewhere: the paste is refused, saying to make its plane fixed first.
     #[test]
@@ -544,6 +975,51 @@ mod tests {
         assert!(t.execute("timeline.paste", &json!({})).is_err());
     }
 
+    /// A pasted dimension or feature input that names a dimension of the copied features names the
+    /// copy's own: changing or deleting the original leaves the copy as it was pasted.
+    #[test]
+    fn pasted_expressions_name_the_pasted_dimensions() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+        let side = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 10}))["param"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": format!("{side} / 2")}));
+        run(&mut s, "sketch.finish", json!({}));
+        let depth = run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": side, "name": "E"}))["feature"].as_u64().unwrap();
+        let depth = s.doc.feature(depth).and_then(|f| f.param_names.first().cloned()).unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 50], "radius": 1}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": format!("{depth} / 5")}));
+        // A pattern's count is an expression outside the feature's inputs.
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [50, 60], "count": format!("{depth} / (5 mm)")}));
+        // Two offset rings share one offset parameter; each copy's follows the copy.
+        run(&mut s, "sketch.offset", json!({"curves": ["c1"], "distance": format!("{depth} / 10"), "side": [50, 55], "instances": 2}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "timeline.copy", json!({"features": ["S", "E", "T"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [30, 0, 0]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let pasted: Vec<u64> = (0..3).map(|k| r["pasted"][k]["id"].as_u64().unwrap()).collect();
+        let copy = |s: &Session| (sketch_area(s, pasted[0]), sketch_area(s, pasted[2]));
+        let before = copy(&s);
+        assert!((before.0 - 50.0).abs() < 1e-6, "{before:?}");
+        let copied_volume = volume(&mut s) / 2.0;
+        assert!((copied_volume - 500.0).abs() < 1e-6, "{copied_volume}");
+        // The original grows; the copy keeps its 10 × 5 × 10 block and its circle.
+        run(&mut s, "parameters.change", json!({"name": side, "expression": "20 mm"}));
+        assert_eq!(copy(&s), before, "the copy's dimensions follow the copy");
+        assert!((volume(&mut s) - (20.0 * 10.0 * 20.0 + 500.0)).abs() < 1e-6, "the copy's depth follows the copy");
+        for id in &pasted {
+            let f = s.doc.feature(*id).unwrap();
+            let mut exprs: Vec<String> = f.kind.expressions().into_iter().map(|e| e.to_string()).collect();
+            if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+                exprs.extend(sketch.dimension_params().into_iter().filter_map(|n| s.doc.param(n).map(|p| p.expr.clone())));
+            }
+            let named: Vec<String> = exprs.iter().flat_map(|e| solidcraft_doc::expr::references(e)).collect();
+            assert!(!named.contains(&side) && !named.contains(&depth), "{}: {named:?}", f.name);
+        }
+    }
+
     #[test]
     fn paste_at_a_marker_inside_a_timeline_folder_joins_the_folder() {
         let mut s = Session::default();
@@ -554,7 +1030,8 @@ mod tests {
                 json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name, "body_name": body}),
             );
         }
-        let group = run(&mut s, "timeline.group", json!({"name": "Pair", "features": ["First", "Second"]}))["group"].as_u64().unwrap();
+        let made = run(&mut s, "timeline.group", json!({"name": "Pair", "features": ["First", "Second"]}));
+        let group = solidcraft_doc::ids::ObjectId::from_json(&made["group"]).unwrap();
         run(&mut s, "timeline.copy", json!({"features": ["Source"]}));
         run(&mut s, "timeline.roll_to", json!({"position": 1}));
 
@@ -852,6 +1329,77 @@ mod tests {
         // (one moved 50 mm), which the boolean and the measure each round in their own way:
         // a few 1e-6 mm³ on 5000.
         assert!((v("Plate") - v("Plate (2)")).abs() < 1e-8 * v("Plate"), "each plate carries one spring: {} vs {}", v("Plate"), v("Plate (2)"));
+    }
+
+    #[test]
+    fn a_pasted_coil_follows_the_pasted_edge_into_a_component() {
+        let mut s = Session::default();
+        let base = run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"name":"Base","body_name":"Block"}));
+        let name = format!("F{}:-x|F{}:-y", base["feature"], base["feature"]);
+        run(
+            &mut s,
+            "solid.coil",
+            json!({"axis":{"type":"placed_edge","body":"Block","path":[],"at":[0,0,5],"name":name},
+                   "diameter":20,"pitch":6,"revolutions":2,"section_size":2,"body_name":"Spring","name":"Wind"}),
+        );
+        let component = run(&mut s, "component.create", json!({"name":"Copy Part","activate":false}));
+        run(&mut s, "timeline.copy", json!({"features":["Base","Wind"]}));
+        let pasted = run(&mut s, "timeline.paste", json!({"translate":[50,0,0],"component":component["component"]}));
+        assert_eq!(pasted["errors"].as_array().map(Vec::len), Some(0), "{pasted}");
+        let state = s.world_state().unwrap();
+        let bounds = |name: &str| state.body(name).unwrap().body.exact_bounds().unwrap();
+        assert!((bounds("Spring (2)").min.x - bounds("Spring").min.x - 50.).abs() < 1e-6);
+    }
+
+    /// One construction feature's point, or its axis's origin and direction, as evaluated.
+    fn construct_at(s: &Session, id: u64) -> (cad_values::Vec3, cad_values::Vec3) {
+        use solidcraft_doc::construct::ConstructGeom;
+        match s.model.state().construct.iter().find(|c| c.feature == id).map(|c| c.geom.clone()) {
+            Some(ConstructGeom::Point(p)) => (p, cad_values::Vec3::new(0.0, 0.0, 0.0)),
+            Some(ConstructGeom::Axis { origin, dir }) => (origin, dir),
+            other => panic!("feature {id} is no point or axis: {other:?}"),
+        }
+    }
+
+    /// A construction point or axis pasted with the sketch or the body it is built on is built on
+    /// the copy: it moves with the paste, and deleting the original leaves it standing.
+    #[test]
+    fn pasted_construction_is_built_on_the_pasted_sketch_and_body() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "S", "point": "p3"}, "name": "Corner"}));
+        run(&mut s, "construct.axis.edge", json!({"edge": {"sketch": "S", "curve": "l1"}, "name": "Hinge"}));
+        run(&mut s, "solid.cylinder", json!({"radius": "10 mm", "height": "20 mm", "body_name": "Sleeve", "name": "Tube"}));
+        run(&mut s, "construct.point.center", json!({"of": {"edge": [10, 0, 20]}, "name": "Mid"}));
+        run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [10, 0, 10]}, "name": "Spin"}));
+        run(&mut s, "timeline.copy", json!({"features": ["S", "Corner", "Hinge", "Tube", "Mid", "Spin"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 30]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let id = |k: usize| r["pasted"][k]["id"].as_u64().unwrap();
+        let near = |a: cad_values::Vec3, b: [f64; 3]| a.dist(cad_values::Vec3::new(b[0], b[1], b[2])) < 1e-6;
+        let check = |s: &Session| {
+            let (corner, _) = construct_at(s, id(1));
+            assert!(near(corner, [60.0, 10.0, 30.0]), "the corner of the pasted sketch: {corner:?}");
+            let (hinge, along) = construct_at(s, id(2));
+            assert!(
+                hinge.y.abs() < 1e-6 && (hinge.z - 30.0).abs() < 1e-6 && along.y.abs() < 1e-9 && along.z.abs() < 1e-9,
+                "the pasted sketch's edge: {hinge:?} {along:?}"
+            );
+            let (mid, _) = construct_at(s, id(4));
+            assert!(near(mid, [50.0, 0.0, 50.0]), "the centre of the pasted cylinder's rim: {mid:?}");
+            let (spin, _) = construct_at(s, id(5));
+            assert!((spin.x - 50.0).abs() < 1e-6 && spin.y.abs() < 1e-6, "the pasted cylinder's axis: {spin:?}");
+        };
+        check(&s);
+        // The originals go; the copies stay as they were.
+        let originals: Vec<Value> = ["S", "Tube"].iter().map(|n| json!({"type": "feature", "id": s.doc.find_feature(n).unwrap().id})).collect();
+        run(&mut s, "selection.delete", json!({"items": originals}));
+        for k in [1, 2, 4, 5] {
+            assert!(s.model.result(id(k)).and_then(|r| r.error.clone()).is_none(), "{:?}", s.model.result(id(k)).and_then(|r| r.error.clone()));
+        }
+        check(&s);
     }
 
     /// A copied body transfer is left out of a paste: the copies go into the component they are
