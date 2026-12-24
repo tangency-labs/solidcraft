@@ -1,0 +1,1 @@
+blend: a round on an upright edge beside a taller round boss keeps the boss's top when the boss's seam lies between the edge and the round's contact line (#38671)

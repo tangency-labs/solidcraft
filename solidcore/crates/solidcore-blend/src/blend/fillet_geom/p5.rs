@@ -2769,6 +2769,8 @@ impl FilletBrep {
                 }
             }
         }
+        // whether the surfaces met below are those of the original edge's own faces
+        let mut along_original = true;
         // Past a tangent side edge (`make_nx1_corner_topology`), the extended edge
         // bounds the end face and a face that is not the side face this edge runs in:
         // its extension is where that side face meets the end face's extension
@@ -2781,6 +2783,7 @@ impl FilletBrep {
                     .end_face
                     .ok_or_else(|| broken_link(OP_EXT_EDGE, NO_EXTENDED_END_FACE))?;
                 faces = vec![side, end_face];
+                along_original = false;
             }
         }
         let mut tol = edge::tolerance(target, orig_edge)?;
@@ -2842,26 +2845,13 @@ impl FilletBrep {
         // (`turned_back_arc`).
         let turned_back = the_corner.turned_back_arcs.contains(&Some(e));
         let curve_3d = if turned_back {
-            let mut leaving = None;
-            for (fv, far_at_start) in [(start_fv, true), (end_fv, false)] {
-                let on = self.fillet_vertex(fv)?.point_classification().object();
-                if let Some(EntityRef::Vertex(far)) = on {
-                    if let Some(along_n) =
-                        crate::blend::fillet_corner::topology::nx1_end::tangent_leaving(
-                            k, target, orig_edge, far,
-                        )?
-                    {
-                        leaving = Some((far_at_start, along_n));
-                        break;
-                    }
-                }
-            }
             // (the cap edge is made with an end on N's vertex: a defect otherwise)
-            let (far_at_start, along_n) =
-                leaving.ok_or_else(|| defect(OP_EXT_EDGE, TURNED_BACK_OFF_N))?;
+            let (far_at_start, along_n) = self
+                .end_on_edge(k, [start_fv, end_fv], target, orig_edge)?
+                .ok_or_else(|| defect(OP_EXT_EDGE, TURNED_BACK_OFF_N))?;
             turned_back_arc(
                 k,
-                [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?],
+                ends,
                 far_at_start,
                 along_n,
                 [&surface1, &surface2],
@@ -2869,7 +2859,7 @@ impl FilletBrep {
                 angle_tol,
             )?
         } else {
-            srf_srf_intersection(
+            let cut = srf_srf_intersection(
                 k,
                 self,
                 Some(start_fv),
@@ -2883,12 +2873,117 @@ impl FilletBrep {
                 false,
                 None,
             )?
-            .curve_3d
+            .curve_3d;
+            // Not upstream (solidcraft#38671): the intersection is cut between the parameters
+            // its ends drop to. Where the faces meet in a closed curve (a rib's top and a
+            // boss: a circle that starts at the boss's seam) and it starts between the ends,
+            // that piece runs the long way round, over the edge N it should continue: the cap
+            // covered the boss's whole section, and the boss above it was trimmed away. The
+            // edge is then the other way round. Surfaces that are not N's own faces' (past a
+            // tangent side edge, above) do not meet along N. Where the test fails or there is
+            // no other way round, the curve stays as it was cut.
+            let other_way = match &cut {
+                Some(curve) if along_original => self.other_way_off_edge(
+                    k,
+                    [start_fv, end_fv],
+                    target,
+                    orig_edge,
+                    curve,
+                    [&surface1, &surface2],
+                    tol,
+                    angle_tol,
+                ),
+                _ => Ok(None),
+            };
+            match other_way {
+                Ok(Some(curve)) => Some(curve),
+                Err(c) if c.is_cancelled() => return Err(c),
+                Ok(None) | Err(_) => cut,
+            }
         };
         let curve = curve_3d.ok_or_else(|| broken_link(OP_EXT_EDGE, SSI_NO_CURVE))?;
         // both UV curves are deleted
         set_edge_curve(self.brep_mut(), e, Some(curve))?;
         Ok(())
+    }
+
+    /// Not upstream (solidcore-native): which of the fillet vertices `ends` (a fillet edge's
+    /// start and end) lies on an end vertex of the target edge `n` (`SM_FV_ON_VERTEX`): whether
+    /// it is the start, and `n`'s tangent leaving that vertex. `None` where neither does.
+    ///
+    /// # Errors
+    /// Those of the fillet vertices, the topology walks and the evaluation.
+    fn end_on_edge(
+        &self,
+        k: &Kernel,
+        ends: [VertexId; 2],
+        target: &Brep,
+        n: EdgeId,
+    ) -> Result<Option<(bool, Vec3)>> {
+        let [start_fv, end_fv] = ends;
+        for (fv, at_start) in [(start_fv, true), (end_fv, false)] {
+            let on = self.fillet_vertex(fv)?.point_classification().object();
+            if let Some(EntityRef::Vertex(far)) = on {
+                if let Some(along_n) =
+                    crate::blend::fillet_corner::topology::nx1_end::tangent_leaving(
+                        k, target, n, far,
+                    )?
+                {
+                    return Ok(Some((at_start, along_n)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Not upstream (solidcraft#38671): the other way round between the fillet vertices `ends`,
+    /// for a fillet edge that continues the target edge `n` (N) past its end and was cut out of
+    /// the intersection of `surfaces` as `curve`, over N: it leaves N's end to N's side and
+    /// does not end on N (within `tol`), so all of N lies under it. The edge that continues N
+    /// leaves that end against it ([`turned_back_arc`]). `None` where `curve` does not run over
+    /// N, where no end lies on N's, and for a closed N, which leaves its vertex both ways.
+    ///
+    /// # Errors
+    /// Those of [`Self::end_on_edge`], the evaluation, the closest point and
+    /// [`turned_back_arc`].
+    #[allow(clippy::too_many_arguments)]
+    fn other_way_off_edge(
+        &self,
+        k: &Kernel,
+        ends: [VertexId; 2],
+        target: &Brep,
+        n: EdgeId,
+        curve: &Curve,
+        surfaces: [&Surface; 2],
+        tol: f64,
+        angle_tol: f64,
+    ) -> Result<Option<Curve>> {
+        if edge::is_closed(target, n)? {
+            return Ok(None);
+        }
+        let Some((at_start, along_n)) = self.end_on_edge(k, ends, target, n)? else {
+            return Ok(None);
+        };
+        let [start, end] = ends;
+        let points = [self.vertex_point(start)?, self.vertex_point(end)?];
+        let ivl = curve.natural_interval();
+        let (at, rail_end) = if at_start {
+            (ivl.min(), points[1])
+        } else {
+            (ivl.max(), points[0])
+        };
+        let derivatives = curve.evaluate(k, at, 1, !at_start, true)?;
+        let over_n = derivatives.get(1).is_some_and(|&tangent| {
+            let leaving = if at_start { tangent } else { -tangent };
+            leaving.dot(along_n) > 0.0
+        });
+        if !over_n
+            || !crate::query::edge::closest_point(k, target, n, rail_end)?
+                .is_some_and(|c| c.distance > tol)
+        {
+            return Ok(None);
+        }
+        turned_back_arc(k, points, at_start, along_n, surfaces, tol, angle_tol)
     }
 
     /// `SmFilletEdge::CalcEdgeOnTangentSeam` (the fork's tangency-labs/smlib@856b54e,

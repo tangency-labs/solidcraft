@@ -1426,3 +1426,91 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
         );
     }
 }
+
+/// A 240 x 240 x 10 plate, its top at z = 0, with a boss of radius 10 and height 20 about +Z
+/// whose seam is at `seam` degrees, and a rib 6 wide and 12 high from the boss's axis along +X
+/// to x = 25.
+fn rib_at_a_taller_boss(seam: f64) -> Body {
+    let plate = make_box([-120.0, -120.0, -10.0], [240.0, 240.0, 10.0]).unwrap();
+    let boss = seam_at(make_cylinder([0.0; 3], 10.0, 20.0).unwrap(), seam);
+    let base = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let rib = make_box([0.0, -3.0, 0.0], [25.0, 6.0, 12.0]).unwrap();
+    boolean(base, rib, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// tangency-labs/solidcraft#38671: the upright edge where a rib (half width b = 3, 12 high, its
+/// end at x = 25) meets a taller round boss (R = 10, 20 high), rounded with r = 1.5, alone and
+/// with the rib's foot on that side, wherever the boss's seam lies. The round's cap in the rib's
+/// top plane continues the rib's top edge along the boss. With the seam between that edge's end
+/// U and the round's contact line C it was cut the long way round the boss, and the boss above
+/// the rib (pi 10^2 8 = 2513.274) was gone with no error.
+///
+/// By hand, seen along Z with the boss's axis at O:
+/// - before the round: the plate 240^2 10, the boss pi R^2 20, and the rib 12 (2 b 25) less its
+///   overlap with the boss, 12 (b sqrt(R^2 - b^2) + R^2 asin(b / R)): 583374.136;
+/// - the round's axis A = (D, b + r) touches the rib's side y = b from outside at T = (D, b) and
+///   the boss from outside, so |OA| = R + r and D = sqrt((R + r)^2 - (b + r)^2). The contact
+///   line is at the angle phi = asin((b + r) / (R + r)) = 23.036 degrees, the picked edge
+///   U = (sqrt(R^2 - b^2), b) at theta = asin(b / R) = 17.458 degrees. The round fills the
+///   quadrilateral O U T A less the boss's sector between theta and phi and less the ball's
+///   sector between A O and A T, of the angle pi / 2 - phi: 0.189199 by 12 high, 2.270;
+///   583376.406 in all;
+/// - the foot's round adds, over each y = b + r - s with s in [0, r], the height r - q with
+///   q = sqrt(r^2 - s^2), from the rib's end x = 25 in to the upright's round (x = D - q), or,
+///   past its contact line (s < r sin phi), to the boss (x = sqrt(R^2 - y^2)): 7.362, integrated
+///   by the middles of equal steps.
+#[test]
+fn an_upright_rib_edge_at_a_taller_boss_keeps_the_boss_wherever_its_seam_is() {
+    let (big, half, r, high, long) = (10.0_f64, 3.0_f64, 1.5_f64, 12.0_f64, 25.0_f64);
+    let u = (big * big - half * half).sqrt();
+    let theta = (half / big).asin();
+    let phi = ((half + r) / (big + r)).asin();
+    let d = ((big + r).powi(2) - (half + r).powi(2)).sqrt();
+    let before = 240.0 * 240.0 * 10.0
+        + std::f64::consts::PI * big * big * 20.0
+        + high * (2.0 * half * long - (half * u + big * big * theta));
+    // the shoelace over O, U, T, A
+    let quadrilateral = 0.5 * ((u * half - d * half) + (d * (half + r) - d * half));
+    let corner = quadrilateral
+        - 0.5 * big * big * (phi - theta)
+        - 0.5 * r * r * (std::f64::consts::FRAC_PI_2 - phi);
+    let upright_alone = before + high * corner;
+    assert!((upright_alone - 583_376.406).abs() < 1e-3);
+    let steps = 200_000;
+    let foot: f64 = (0..steps)
+        .map(|i| {
+            let s = r * (f64::from(i) + 0.5) / f64::from(steps);
+            let q = (r * r - s * s).sqrt();
+            let from = if s < r * phi.sin() {
+                (big * big - (half + r - s).powi(2)).sqrt()
+            } else {
+                d - q
+            };
+            (r - q) * (long - from)
+        })
+        .sum::<f64>()
+        * r
+        / f64::from(steps);
+
+    // The issue's part: its seam 35.13 degrees from +X, its rib turned to 55.380 degrees, so
+    // the seam lies 20.25 degrees round from the rib (between U and C on the rib's -Y side,
+    // mirrored here). Two more there, one before U, one past C and past where the foot's
+    // contact line meets the boss (asin((b + r) / R) = 26.744 degrees), and one far off.
+    for seam in [20.25, 18.0, 22.5, 17.0, 28.0, 200.0] {
+        let part = rib_at_a_taller_boss(seam);
+        for (with_foot, want) in [(false, upright_alone), (true, upright_alone + foot)] {
+            let case = format!("the seam at {seam} degrees, with the foot: {with_foot}");
+            let mut picks = vec![edge_near(&part, [u, half, 0.5 * high])];
+            if with_foot {
+                picks.push(edge_near(&part, [18.0, half, 0.0]));
+            }
+            let sizes = vec![r; picks.len()];
+            let b = part.copy().unwrap();
+            blend(&b, Blend::Round, &picks, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-3, "{case}: {got} against {want}");
+        }
+    }
+}
