@@ -1406,6 +1406,11 @@ fn a_query_stops_at_its_limit_and_refuses_what_it_does_not_know() {
 #[test]
 fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum() {
     let (mut s, plane, diameter, height) = rules_fixture();
+    // Datum C is a sphere, which gives no direction, and D a free-form wall, whose direction isn't known.
+    run(&mut s, "solid.sphere", json!({"diameter": 20, "center": [60, 20, 60], "operation": "new", "body_name": "Ball"}));
+    for at in [json!([60, 20, 70]), json!([20, 108, 2.5])] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
     let top = json!({"face": [60, 20, 30]});
     let bottom = json!({"face": [60, 20, 0]});
     let side = json!({"face": [0, 20, 10]});
@@ -1439,8 +1444,16 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
         (&front, "perpendicularity", false, &["B"], "flat_face", ""),
         (&front, "perpendicularity", false, &["A", "B"], "flat_face", ""),
         (&front, "parallelism", false, &["A", "B"], "flat_face", "angle_mismatch"),
-        // One datum of a system at the angle is enough.
-        (&side, "parallelism", false, &["A", "B"], "flat_face", ""),
+        // Of several datums the first decides, so their order does: A is square to the side, B along it.
+        (&side, "parallelism", false, &["A", "B"], "flat_face", "angle_mismatch"),
+        (&side, "parallelism", false, &["B", "A"], "flat_face", ""),
+        (&side, "perpendicularity", false, &["A", "B"], "flat_face", ""),
+        (&side, "perpendicularity", false, &["B", "A"], "flat_face", "angle_mismatch"),
+        // A sphere leaves it to the next one; one whose direction isn't known doesn't.
+        (&side, "perpendicularity", false, &["C", "A"], "flat_face", ""),
+        (&side, "parallelism", false, &["C", "A", "B"], "flat_face", "angle_mismatch"),
+        (&side, "perpendicularity", false, &["C"], "flat_face", "unchecked"),
+        (&side, "perpendicularity", false, &["D", "A"], "flat_face", "unchecked"),
         // A sloped datum plane.
         (&slope, "angularity", false, &["A"], "flat_face", ""),
         (&slope, "parallelism", false, &["A"], "flat_face", "angle_mismatch"),
@@ -1541,6 +1554,11 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
             run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
         }
     }
+    // The reason names the datum that decides, and no other.
+    let datums = json!([{"letters": "C"}, {"letters": "A"}, {"letters": "B"}]);
+    let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": side, "characteristic": "parallelism", "datums": datums}));
+    let own = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "parallelism").unwrap();
+    assert_eq!(own["why_not"], "parallelism is for 0° to the first datum with a direction, and A is at 90°");
 }
 
 /// #36558: without the pick itself `annotation.choices` answers as it did, for a kind of pick only.
@@ -1571,6 +1589,8 @@ fn choices_answer_for_a_pick_only_when_it_is_given_and_look_through_the_componen
     assert_eq!(rule(&mut s, top.clone(), "parallelism"), "");
     assert_eq!(rule(&mut s, top.clone(), "perpendicularity"), "angle_mismatch");
     assert_eq!(rule(&mut s, top.clone(), "circular_runout"), "");
+    // A side: A is square to it, but B's axis lies along it, and a frame could name B first.
+    assert_eq!(rule(&mut s, json!({"face": [0, 20, 10]}), "parallelism"), "");
     // The bottom is datum A itself, which it can't name: B is left.
     assert_eq!(rule(&mut s, json!({"face": [60, 20, 0]}), "parallelism"), "");
     // The hole is datum B itself: no other datum gives an axis.
@@ -1747,6 +1767,35 @@ fn a_datum_not_found_leaves_self_datum_unchecked_and_choices_bring_the_model_up_
     assert!(!s.model.is_stale());
 }
 
+/// #36558: a diameter on one placement of a part is lost when that placement is deleted, though the
+/// part and its hole are still there. As a datum it gives no axis then that a runout is judged by.
+#[test]
+fn a_diameter_on_a_deleted_placement_is_lost_and_gives_no_datum_axis() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [40, 25, -1], "axis": "Z", "radius": 8, "height": 14, "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [200, 0, 0]}))["occurrence"].clone();
+    run(&mut s, "solid.cylinder", json!({"base": [240, 25, 40], "axis": "Z", "radius": 10, "height": 30, "body_name": "Shaft"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [248, 25, 12], "body": "Plate", "path": [copy]}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [300, 60]}));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [300, 80]}));
+    let runout = json!({"plane": plane, "controls": {"face": [250, 25, 55]}, "at": [260, -20], "characteristic": "circular_runout", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    let frame = run(&mut s, "annotation.frame.add", runout)["id"].clone();
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!((&checked["findings"], checked.get("unchecked")), (&json!([]), None), "{checked}");
+
+    run(&mut s, "selection.delete", json!({"occurrences": [copy]}));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "lost", "count": 2}]), "the dimension and the datum on it: {checked}");
+    let unchecked = checked["unchecked"].as_array().unwrap();
+    assert_eq!((unchecked.len(), &unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (1, &json!("no_datum_axis"), &frame), "{checked}");
+    let listed = run(&mut s, "annotation.list", json!({"kind": "dimension"}));
+    assert_eq!(listed["items"][0]["status"], "lost", "{listed}");
+}
+
 /// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
 /// for a frame that fits and one that doesn't, and no finding.
 #[test]
@@ -1771,7 +1820,7 @@ fn a_rule_not_listed_for_a_standard_leaves_its_frames_unchecked() {
         .flat_map(|frame| [(frame, iso), (frame, asme)])
         .map(|(frame, standard)| {
             let on = element(&s, on_plane, &now, &frame.controls);
-            let asked = Asked { characteristic: frame.characteristic, zone: frame.zone.shape, on: &on, datums: &known };
+            let asked = Asked { characteristic: frame.characteristic, zone: frame.zone.shape, on: &on, datums: &known, named: true };
             let verdict = judge(&iso_only, standard, &asked);
             (verdict.mismatches.len(), verdict.unchecked.len())
         })
