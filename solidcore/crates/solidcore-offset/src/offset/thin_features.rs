@@ -667,21 +667,33 @@ fn part_from_neighbours(k: &Kernel, b: &mut Brep, on: FaceId, faces: &[FaceId]) 
     Ok(!parted.is_empty())
 }
 
+/// A feature [`take_off`] took off a body.
+struct TakenOff {
+    /// The body without the feature, closed by a planar cap on the footprint.
+    base: Brep,
+    /// The feature, closed by the same cap.
+    feature: Brep,
+    /// Where the wall under the footprint is then thicker than asked, if it is
+    /// ([`thicker_under_a_cap`]).
+    thick: Option<ThickWall>,
+    /// Whether the feature touched a neighbour ([`part_from_neighbours`]).
+    parted: bool,
+}
+
 /// `b` with `faces` taken off as a feature: the base and the feature, each closed by a planar
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
 /// search goes on to the next candidate), or has room for a cavity of `wall`. The room is
-/// not looked for where the certificate shows there is none ([`proved_thin`]). With them, where
-/// the wall under its footprint is then thicker than asked, if it is ([`thicker_under_a_cap`]);
+/// not looked for where the certificate shows there is none ([`proved_thin`]). A thicker wall is
 /// not asked of a dome whose inset is a `void` of its own, which the shell cuts out
-/// ([`dome_void`]). Last, whether it touched a neighbour ([`part_from_neighbours`]).
+/// ([`dome_void`]).
 fn take_off(
     k: &mut Kernel,
     b: &Brep,
     faces: &[FaceId],
     wall: f64,
     void: bool,
-) -> Result<Option<(Brep, Brep, Option<ThickWall>, bool)>> {
+) -> Result<Option<TakenOff>> {
     // the footprint capped with its plane (the module's claim holds over a planar one only):
     // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
     // hole's edges can lie too far off the face for the cap's rim to come out; over any other
@@ -721,7 +733,12 @@ fn take_off(
     // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
     // modelled thread's winding faces the search took a minute and a half (solidcraft#29710)
     if proved_thin(k, b, faces, wall)? {
-        return Ok(Some((base, feature, None, parted)));
+        return Ok(Some(TakenOff {
+            base,
+            feature,
+            thick: None,
+            parted,
+        }));
     }
     // a feature with room for a cavity is not one the wall fills
     Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
@@ -731,7 +748,12 @@ fn take_off(
             } else {
                 thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
             };
-            Some((base, feature, thick, parted))
+            Some(TakenOff {
+                base,
+                feature,
+                thick,
+                parted,
+            })
         }
         _ => None,
     })
@@ -839,24 +861,22 @@ fn taking_off(
                 },
                 _ => None,
             };
-            let Some((base, feature, wall_there, touched)) =
-                take_off(k, &current, &faces, wall, void.is_some())?
-            else {
+            let Some(off) = take_off(k, &current, &faces, wall, void.is_some())? else {
                 continue;
             };
-            if wall_there.is_some() && !wide.allowed(k, wall)? {
+            if off.thick.is_some() && !wide.allowed(k, wall)? {
                 continue;
             }
             // [`Wide`] keeps the parts 0.69.0 made, and it refused every feature that had to be
             // parted from its neighbour: none comes off beside a wall left thicker than asked
-            if (parted || touched) && (wall_there.is_some() || !thick.is_empty()) {
+            if (parted || off.parted) && (off.thick.is_some() || !thick.is_empty()) {
                 continue;
             }
-            parted |= touched;
-            thick.extend(wall_there);
+            parted |= off.parted;
+            thick.extend(off.thick);
             voids.extend(void);
-            taken.push(feature);
-            current = base;
+            taken.push(off.feature);
+            current = off.base;
             took = true;
         }
         if !took {
