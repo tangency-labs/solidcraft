@@ -1212,8 +1212,9 @@ pub struct ExportResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum StepExportResult {
+    // Boxed: the reply for a file is far larger than a dry run's (clippy::large_enum_variant).
     /// The file written.
-    Written(ExportResult),
+    Written(Box<ExportResult>),
     /// With `dry_run`: what the file would hold.
     DryRun(StepDryRun),
 }
