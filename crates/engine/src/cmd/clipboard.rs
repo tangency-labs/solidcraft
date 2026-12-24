@@ -67,19 +67,27 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep timeline order so sketches come before the features that use them.
     let copied: Vec<solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
-    s.clipboard_ups = copied.iter().filter_map(|f| Some((f.id, up_frame(s, f)?))).collect();
+    s.clipboard_ups = up_frames(s, &copied);
     s.clipboard = copied;
     s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of_features(s)));
     reply(cmd, CopyResult { copied: names, param_warnings: Vec::new() })
 }
 
-/// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer. It is read as `f` is copied, as
-/// its surfaces can be gone or rolled back when it is pasted, and a transfer that took the surface
-/// out of the frame it was made in is not pasted.
+/// What [`Session::clipboard_ups`] keeps of `copied`, in the order of the history: only a Surface
+/// Chamfer by two sizes has an up to turn. Where the history is rolled back before one, its
+/// surfaces are read in a copy of the design, built once, to the last of them.
+fn up_frames(s: &Session, copied: &[solidcraft_doc::Feature]) -> std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)> {
+    let two_sided = |f: &&solidcraft_doc::Feature| matches!(&f.kind, FeatureKind::SurfaceChamfer { distance2, angle, .. } if distance2.is_some() || angle.is_some());
+    let built = copied.iter().rfind(two_sided).and_then(|f| super::edit::built_to(s, f.id));
+    let s = built.as_ref().unwrap_or(s);
+    copied.iter().filter(two_sided).filter_map(|f| Some((f.id, up_frame(s, f)?))).collect()
+}
+
+/// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer, in `s`, where what it is made on
+/// is built. It is read as `f` is copied, as its surfaces can be gone or rolled back when it is
+/// pasted, and a transfer that took the surface out of the frame it was made in is not pasted.
 fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<(u64, solidcraft_doc::Mat)> {
     let FeatureKind::SurfaceChamfer { a, b, .. } = &f.kind else { return None };
-    let built = super::edit::built_to(s, f.id);
-    let s = built.as_ref().unwrap_or(s);
     let before = s.model.state_before(f.id);
     let body = before.seam_frame_body(a, b)?;
     let (carried, _) = solidcraft_doc::carried_between(&s.doc, body.feature, f.id, std::slice::from_ref(&body.name));
