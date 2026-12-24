@@ -77,11 +77,17 @@ pub struct SourceModel<'a> {
     /// The values the features are evaluated with, which the origin of a stated axis is read
     /// with: the design's own when none are given.
     pub values: Option<&'a BTreeMap<String, crate::expr::Value>>,
+    /// The same model before it was moved into that frame, each body in its own component's
+    /// frame, where an edge of one placement of a component (`GeoRef::PlacedEdge`) is found and
+    /// then placed by that placement: in `state` the body stands there already. `state` itself
+    /// when it was not moved.
+    pub unframed: &'a ModelState,
 }
 impl<'a> SourceModel<'a> {
-    /// `state`, in the frame of `component`, read with the values of `doc`.
-    pub fn new(doc: &'a Document, component: u64, state: &'a ModelState) -> Self {
-        Self { doc, component, state, values: None }
+    /// `state`, in the frame of `component`, moved there from `unframed`, read with the values
+    /// of `doc`.
+    pub fn new(doc: &'a Document, component: u64, state: &'a ModelState, unframed: &'a ModelState) -> Self {
+        Self { doc, component, state, values: None, unframed }
     }
 }
 /// The words a tool has for the profile it reads.

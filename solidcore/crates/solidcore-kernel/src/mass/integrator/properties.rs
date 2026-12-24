@@ -708,6 +708,26 @@ fn face_properties_in(
         .surface
         .as_ref()
         .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutSurface))?;
+    let mut domain = b.face(f)?.uv_domain;
+    // a plane whose trims lie far out in its domain: integrated where they are near its
+    // uv origin (#38453)
+    let near = near_plane(surface, &trims)?;
+    let surface = match &near {
+        Some((by, plane)) => {
+            for c in &mut trims {
+                shifted(k, c, by)?;
+            }
+            let o = by.origin();
+            domain = Extent2d::from_bounds(
+                domain.u_min() + o.x,
+                domain.v_min() + o.y,
+                domain.u_max() + o.x,
+                domain.v_max() + o.y,
+            );
+            plane
+        }
+        None => surface,
+    };
     // set for the integration alone (after the face's box, which may fill the surface's
     // caches), and restored when the guard drops, on every path
     let _unclamped = if closed {
@@ -719,7 +739,7 @@ fn face_properties_in(
         k,
         surface,
         &trims,
-        &b.face(f)?.uv_domain,
+        &domain,
         &fbox,
         orientation,
         accuracy,
@@ -730,24 +750,9 @@ fn face_properties_in(
         rough,
     )
 }
-/// Not upstream: the move by whole periods that puts a face's `trims` onto its B-spline
-/// surface's knot range along a direction it closes in, where their control points' box lies a
-/// whole period or more off it (a face whose trims a builder left a period round); `None` where
-/// none is needed or none puts them all on it. The surface is the same there, but the integral
-/// over trims off the range is taken on its clamped or continued evaluation, which is not: the
-/// face's integration and its closure ([`gap_closure`]) both run on the trims moved
-/// ([`shifted`]).
-///
-/// The move is the one that puts the box's low end on the range, taken only where it puts the
-/// whole box there (to a billionth of the period): a trim lies within its control points' box
-/// (positive weights), so then every trim does. Trims across the seam, or a box wider than the
-/// range, are left where they are. The direction must close exactly ([`closes_exactly`]).
-fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placement>> {
-    use crate::surface::surface::SurfaceKind;
-    let SurfaceKind::BSpline(base) = surface.kind() else {
-        return Ok(None);
-    };
-    let domain = base.natural_uv_domain();
+/// The box `(low, high)` of the control points of `trims`, which holds every trim: `None`
+/// where a trim is not a B-spline or has a weight that is not positive.
+fn trims_control_box(trims: &[Curve]) -> Result<Option<([f64; 2], [f64; 2])>> {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for c in trims {
@@ -770,6 +775,30 @@ fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placem
             }
         }
     }
+    Ok(Some((lo, hi)))
+}
+
+/// Not upstream: the move by whole periods that puts a face's `trims` onto its B-spline
+/// surface's knot range along a direction it closes in, where their control points' box lies a
+/// whole period or more off it (a face whose trims a builder left a period round); `None` where
+/// none is needed or none puts them all on it. The surface is the same there, but the integral
+/// over trims off the range is taken on its clamped or continued evaluation, which is not: the
+/// face's integration and its closure ([`gap_closure`]) both run on the trims moved
+/// ([`shifted`]).
+///
+/// The move is the one that puts the box's low end on the range, taken only where it puts the
+/// whole box there (to a billionth of the period): a trim lies within its control points' box
+/// (positive weights), so then every trim does. Trims across the seam, or a box wider than the
+/// range, are left where they are. The direction must close exactly ([`closes_exactly`]).
+fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placement>> {
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::BSpline(base) = surface.kind() else {
+        return Ok(None);
+    };
+    let domain = base.natural_uv_domain();
+    let Some((lo, hi)) = trims_control_box(trims)? else {
+        return Ok(None);
+    };
     let mut shift = Vec3::new(0.0, 0.0, 0.0);
     let ranges = [
         (domain.u_min(), domain.u_max(), SurfParamType::U),
@@ -875,7 +904,80 @@ fn closes_exactly(
     Ok(true)
 }
 
-/// A 2D trim moved by a [`period_shift`].
+/// How far, in multiples of the size of its trims' box, a plane face's trims may lie from
+/// its uv origin before [`face_properties_in`] integrates it on the plane moved to them
+/// ([`near_plane`]): [`FAR_SIZES`], for the reason a body is moved to the world origin there.
+///
+/// A trim point at uv distance `d` from the origin is rounded to about `EPSILON * d`, and so
+/// is the iso-u integral up to it, while the error each piece of the integral along the trim
+/// is held to scales with the face's own size. A disc 3e-5 across in the middle of the
+/// 79322-wide domain of a block's face (#38453) has trim points rounded to 7.3e-12, a
+/// quarter of a millionth of the disc: the integral along its trim is no more exact than
+/// that, a few hundred times what the step control asks of a piece at the finest accuracy
+/// (1e-9), and the pieces are halved until there are too many of them (status 1022),
+/// wherever the body is: moving it to the world origin moves no uv.
+const NEAR_PLANE_SIZES: f64 = FAR_SIZES;
+
+/// Not upstream (#38453): for a plane face whose `trims` lie more than [`NEAR_PLANE_SIZES`] of
+/// their box's size from its uv origin, the move of the trims that puts their box's middle on
+/// it (for [`shifted`]) and the same plane parametrised from there: its origin the point at
+/// that middle, its axes and scales the same (its placement copied), its analytic domain moved
+/// with the trims and its evaluation flags kept. Every trim point and iso-u integral is then as exact, relative to the
+/// face, as on a face near the origin. `None` for any other surface, trims near enough, or a
+/// trim that is not a B-spline with positive weights or does not move by itself
+/// ([`Curve::transforms_by_itself`]).
+///
+/// The box is that of the trims' control points ([`trims_control_box`]). The moved trims are the same curves: their control points lie within a factor of two of
+/// the middle (the box is far narrower than its distance from the origin), so each
+/// subtraction of it is exact. The new origin is rounded once, to the precision of a point
+/// at the middle, as every point of the face was before: the face moves by that rounding as
+/// a whole, not at each sample.
+fn near_plane(surface: &Surface, trims: &[Curve]) -> Result<Option<(Axis2Placement, Surface)>> {
+    use crate::surface::plane::Plane;
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    if trims.is_empty() || !trims.iter().all(Curve::transforms_by_itself) {
+        return Ok(None);
+    }
+    let Some(([u0, v0], [u1, v1])) = trims_control_box(trims)? else {
+        return Ok(None);
+    };
+    let size = (u1 - u0).max(v1 - v0);
+    let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let reach = u.abs().max(v.abs());
+    if !(size.is_finite() && reach.is_finite() && size > 0.0 && reach > NEAR_PLANE_SIZES * size) {
+        return Ok(None);
+    }
+    let base = plane.base();
+    let domain = plane.step_uv_domain();
+    let mut position = *plane.position();
+    position.set_origin(plane.evaluate_point_fast(crate::math::Point2::new(u, v)));
+    let mut moved = Plane::from_stored(
+        position,
+        plane.uv_scale(),
+        Extent2d::from_bounds(
+            domain.u_min() - u,
+            domain.v_min() - v,
+            domain.u_max() - u,
+            domain.v_max() - v,
+        ),
+        crate::nurbs::b_spline_surface::BSplineSurface::new(),
+    );
+    moved.set_out_of_bounds_enabled(base.is_out_of_bounds_enabled());
+    moved
+        .base()
+        .set_continues_past_domain_in_place(base.continues_past_domain());
+    let by = Axis2Placement::new(
+        Point3::new(-u, -v, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    Ok(Some((by, Surface::from(moved))))
+}
+
+/// A 2D trim moved by a [`period_shift`] or a [`near_plane`].
 fn shifted(k: &Kernel, c: &mut Curve, by: &Axis2Placement) -> Result<()> {
     c.transform(k, by, None)?;
     c.convert_to_2d(k)
@@ -5681,6 +5783,82 @@ mod tests {
                 (c.centroid - centre).length() <= 1e-6 * r,
                 "{base:?}: {c:?}"
             );
+        }
+    }
+
+    /// #38455: a trim that rises off `v = 0` by less than `1 / f64::MAX` makes iso-u pieces so
+    /// short that one over their length is not finite: they are measured as any other. A
+    /// cylinder of radius 2 and height 3, turned about x by the 3-4-5 rotation so its side has
+    /// volume moments, its bottom circle's trim on the side drawn from `v = 0` to `v = rise`:
+    /// its volume is still `pi r^2 h` and its area `2 pi r (r + h)`.
+    #[test]
+    fn a_trim_that_rises_by_next_to_nothing_is_measured() {
+        use crate::surface::surface::SurfaceKind;
+        let (r, h) = (2.0, 3.0);
+        for rise in [f64::from_bits(1), 1e-309, 1e-300, 1e-24] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, r, h)
+                    .unwrap();
+            let about_x = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.6, -0.8, 0.0],
+                [0.0, 0.8, 0.6, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            let mut raised = 0;
+            for f in faces(&b).unwrap() {
+                let surface = crate::topology::face::p2::surface(&b, f).unwrap().unwrap();
+                if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    continue;
+                }
+                boundary(&k, &mut QueryTopology::Mutable((&mut b).into()), f).unwrap();
+            }
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for u in uses {
+                let Some(trim) = b.edgeuse(u).unwrap().uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                let ivl = trim.natural_interval();
+                let from = trim.evaluate_point(&k, ivl.min()).unwrap();
+                let to = trim.evaluate_point(&k, ivl.max()).unwrap();
+                let mid = trim
+                    .evaluate_point(&k, 0.5 * (ivl.min() + ivl.max()))
+                    .unwrap();
+                if [from, mid, to].iter().any(|p| p.y != 0.0) {
+                    continue;
+                }
+                let line = crate::nurbs::b_spline_curve::BSplineCurve::create_line_segment(
+                    2,
+                    Vec3::new(from.x, 0.0, 0.0),
+                    Vec3::new(to.x, rise, 0.0),
+                )
+                .unwrap();
+                b.edgeuse_mut(u).unwrap().uv_trim_curve = Some(line.into());
+                raised += 1;
+            }
+            assert!(raised > 0, "a trim along v = 0 on the side");
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            let c = brep_mass_properties_estimated(
+                &k,
+                &mut b,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &attrs,
+            )
+            .unwrap_or_else(|e| panic!("rise {rise:e}: {e}"));
+            let volume = PI * r * r * h;
+            assert!(
+                (c.volume - volume).abs() <= 1e-7 * volume,
+                "rise {rise:e}: {c:?}"
+            );
+            let area = 2.0 * PI * r * (r + h);
+            assert!((c.area - area).abs() <= 1e-7 * area, "rise {rise:e}: {c:?}");
         }
     }
 
