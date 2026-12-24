@@ -648,6 +648,85 @@ fn faces_the_comparison_could_not_read_make_a_warning() {
     assert_eq!(super::warnings([("A", 0), ("A (2)", 3)]).len(), 1);
 }
 
+/// Insert `stl` (an ASCII STL file's text) as a mesh body; its name.
+fn insert_stl(s: &mut Session, tag: &str, stl: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("solidcraft-compare-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("scan.stl");
+    std::fs::write(&path, stl).unwrap();
+    run(s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    names.into_iter().next().unwrap_or_default()
+}
+
+/// A box from the origin to `size` as an ASCII STL, its bottom given as triangles of its own.
+fn box_stl(size: [f64; 3], bottom: &[[[f64; 3]; 3]]) -> String {
+    let [x, y, z] = size;
+    let quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| [[a, b, c], [a, c, d]];
+    let sides = [
+        quad([0.0, 0.0, z], [x, 0.0, z], [x, y, z], [0.0, y, z]),
+        quad([0.0, 0.0, 0.0], [x, 0.0, 0.0], [x, 0.0, z], [0.0, 0.0, z]),
+        quad([x, 0.0, 0.0], [x, y, 0.0], [x, y, z], [x, 0.0, z]),
+        quad([x, y, 0.0], [0.0, y, 0.0], [0.0, y, z], [x, y, z]),
+        quad([0.0, y, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, z], [0.0, y, z]),
+    ];
+    let mut out = String::from("solid scan\n");
+    for t in sides.iter().flatten().chain(bottom) {
+        out += "facet normal 0 0 0\nouter loop\n";
+        for [px, py, pz] in t {
+            out += &format!("vertex {px} {py} {pz}\n");
+        }
+        out += "endloop\nendfacet\n";
+    }
+    out + "endsolid scan\n"
+}
+
+/// A mesh body (a scan) against the solid it was made from: the kernel cuts no mesh body, so the
+/// region's volume is estimated along lines, from where they cross the solid's exact faces and
+/// the mesh's own triangles. The mesh is a 40 × 30 × 12 mm box, the solid the same box 10 high:
+/// one region only the mesh has, 2 mm deep at most, of 40 × 30 × 2 = 2400 mm³ (its lines are about
+/// a sixtieth of its sides apart, so the estimate is a few percent off at most).
+#[test]
+fn a_mesh_body_against_a_solid_has_its_volume_estimated() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Part"}));
+    let bottom = [[[0.0, 0.0, 0.0], [0.0, 30.0, 0.0], [40.0, 30.0, 0.0]], [[0.0, 0.0, 0.0], [40.0, 30.0, 0.0], [40.0, 0.0, 0.0]]];
+    let scan = insert_stl(&mut s, "closed-scan", &box_stl([40.0, 30.0, 12.0], &bottom));
+    let r = run(&mut s, "inspect.compare", json!({"a": "Part", "b": scan}));
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 1, "{r}");
+    let g = &rs[0];
+    assert_eq!((g["side"].as_str(), g["measured_by"].as_str()), (Some("only_in_b"), Some("sampled")), "{g}");
+    assert!(close(f(&g["volume_mm3"]), 2400.0, 0.05), "{g}");
+    let c = &g["center"];
+    assert!((f(&c[0]) - 20.0).abs() < 0.5 && (f(&c[1]) - 15.0).abs() < 0.5 && (f(&c[2]) - 11.0).abs() < 0.01, "{g}");
+    assert!((f(&g["max_deviation_mm"]) - 2.0).abs() < 1e-9, "{g}");
+}
+
+/// A scan with a gap still has an inside: the solid's faces under the scan's extra material lie in
+/// it, so only the scan has material there. The scan is a 10 × 10 × 12 mm box whose bottom lacks
+/// the corner triangle with 0.015 mm sides (all of the gap is within the tolerance, 0.01 mm, of its
+/// longest side, so the gap itself is no region), the solid the same box 10 high. Its top lies up
+/// to 2 mm from the scan. The scan encloses no volume, so none is measured.
+#[test]
+fn the_material_of_a_scan_with_a_gap_is_on_the_scans_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Part"}));
+    let (p, q) = ([0.015, 0.0, 0.0], [0.0, 0.015, 0.0]);
+    let (b, c, d) = ([10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]);
+    let scan = insert_stl(&mut s, "open-scan", &box_stl([10.0, 10.0, 12.0], &[[p, c, b], [p, q, c], [q, d, c]]));
+    let r = run(&mut s, "inspect.compare", json!({"a": "Part", "b": scan}));
+    let rs = regions(&r);
+    assert!(!rs.is_empty(), "{r}");
+    for g in &rs {
+        assert_eq!(g["side"], "only_in_b", "{g}");
+        assert!(g["not_measured"].as_str().is_some_and(|w| w.contains("encloses no volume")), "{g}");
+    }
+    assert!((f(&r["deviation"]["max_mm"]) - 2.0).abs() < 1e-9, "{}", r["deviation"]);
+}
+
 #[test]
 fn inspect_compare_stops_when_cancelled() {
     let mut s = moved_hole();
