@@ -282,7 +282,13 @@ enum Entity {
 /// The point a note anchors to when the caller names none: where the selection points, the
 /// newest item first, or the origin when nothing is selected (#16015).
 pub(super) fn anchor_from_selection(s: &Session) -> Vec3 {
-    s.selection.iter().rev().find_map(|sel| anchor_of(s, sel)).unwrap_or(Vec3::ZERO)
+    point_from_selection(s).unwrap_or(Vec3::ZERO)
+}
+
+/// The point the selection gives a note, if an item in it names one: also a plane, an axis, a sketch
+/// point or an assembly part, which [`target_from_selection`] has no name for.
+pub fn point_from_selection(s: &Session) -> Option<Vec3> {
+    s.selection.iter().rev().find_map(|sel| anchor_of(s, sel))
 }
 
 /// The element the item `anchor_from_selection` takes its point from refers to, when that item

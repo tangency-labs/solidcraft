@@ -25,8 +25,6 @@ pub(crate) struct State {
     /// Edit was just clicked: its text field takes the keyboard when it is first drawn.
     edit_opened: bool,
     show_done: bool,
-    /// Text the header action copies on the next frame (it runs without the egui context).
-    copy_pending: Option<String>,
     /// How high each note's row was when it was last drawn, and the list's width then: a row out
     /// of view only takes its place.
     row_heights: HashMap<ObjectId, f32>,
@@ -40,22 +38,17 @@ pub(crate) fn toggle(app: &mut SolveApp) {
     }
 }
 
-/// The open notes as text for an agent, copied to the clipboard (the panel's header action).
+/// The open notes as text for an agent, copied to the clipboard (the panel's header action). The app
+/// writes it on the next frame, so it is copied while the panel is folded too.
 pub(crate) fn copy_for_agent(app: &mut SolveApp) {
-    let text = agent_text(app);
-    app.notes.copy_pending = Some(text);
+    app.clipboard_text = Some(agent_text(app));
     app.set_status(tr("ui.notes_copied"), false);
 }
 
 /// The panel's content.
 pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.notes.document != app.session.document_id {
-        // A copy asked for before the first frame survives.
-        let copy_pending = app.notes.copy_pending.take();
-        app.notes = State { document: app.session.document_id.clone(), copy_pending, ..State::default() };
-    }
-    if let Some(text) = app.notes.copy_pending.take() {
-        ui.ctx().copy_text(text);
+        app.notes = State { document: app.session.document_id.clone(), ..State::default() };
     }
     let top = ui.cursor().top();
     let t = solidcraft_theme::Tokens::get();
@@ -98,12 +91,7 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// The text field and button that make a note on the selection.
 fn new_note(app: &mut SolveApp, ui: &mut egui::Ui, t: &solidcraft_theme::Tokens) {
-    let target = selection_target(app);
-    let on = match &target {
-        Some(target) => trf("ui.notes_new_on", &[("target", target)]),
-        None => tr("ui.notes_new_nothing_selected").to_string(),
-    };
-    ui.label(RichText::new(on).color(t.text_dim).size(t.font_caption));
+    ui.label(RichText::new(goes_where(app)).color(t.text_dim).size(t.font_caption));
     let id = egui::Id::unique("notes-panel-draft");
     let mut draft = std::mem::take(&mut app.notes.draft);
     // Kept while there is text, or the field and Add note would move at the first letter typed.
@@ -303,6 +291,16 @@ fn named(target: &NoteTarget, number: &str) -> String {
     trf(key, &[("body", &target.body), ("index", number)])
 }
 
+/// Where a note made now goes, for the line above its text.
+fn goes_where(app: &SolveApp) -> String {
+    match selection_target(app) {
+        Some(target) => trf("ui.notes_new_on", &[("target", &target)]),
+        // A plane, an axis, a sketch point or an assembly part.
+        None if solidcraft_engine::cmd::note_point_from_selection(&app.session).is_some() => tr("ui.notes_new_at_selection").to_string(),
+        None => tr("ui.notes_new_nothing_selected").to_string(),
+    }
+}
+
 /// What a note made now would be on: the item the engine takes the anchor from.
 fn selection_target(app: &SolveApp) -> Option<String> {
     // The engine's rule, so the label names what `note.add` will save as the target.
@@ -377,6 +375,31 @@ mod tests {
         assert!(where_text(&h.app, &note).starts_with(&format!("edge {} of \"Box\" at ", index + 1)), "{}", where_text(&h.app, &note));
         let copied = agent_text(&h.app);
         assert!(copied.contains(&format!("edge {} (index {index}) of \"Box\" at ", index + 1)), "{copied}");
+    }
+
+    /// A plane gives the note its point but is no face, edge or body: the panel doesn't say that
+    /// nothing is selected.
+    #[test]
+    fn a_note_on_a_plane_is_not_said_to_go_at_the_origin() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(goes_where(&h.app), "Nothing selected: the note goes at the origin.");
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"})).unwrap();
+        h.app.run("select.set", json!({"items": [{"type": "plane", "name": "Shelf"}]})).unwrap();
+        assert_eq!(goes_where(&h.app), "The note goes where the selection is.");
+        h.app.run("note.add", json!({"text": "Raise this"})).unwrap();
+        let note = h.app.session.doc.notes[0].clone();
+        assert!((note.anchor.z - 10.0).abs() < 1e-9 && note.target.is_none(), "{:?}", note.anchor);
+        show_note(&mut h.app, &note);
+        assert_eq!(h.app.status.as_ref().unwrap().0, "This note isn't tied to a face, edge or body.");
+    }
+
+    /// The header's copy button works while the panel is folded, when its content is not drawn.
+    #[test]
+    fn the_header_copies_without_the_panel_being_drawn() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "Thicker"})).unwrap();
+        copy_for_agent(&mut h.app);
+        assert!(h.app.clipboard_text.as_deref().is_some_and(|text| text.contains("Thicker")));
     }
 
     /// The list reads in the design's unit; the copied text stays in millimetres, as commands read it.
